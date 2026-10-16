@@ -853,3 +853,1098 @@ pub enum SelectedPortDataSnapshot {
     /// Exact immutable value retained independently of the table borrow.
     Value(OwnedTerm),
 }
+
+impl PortTable {
+    /// Borrow the selected busy-port event FIFO for prepared publication.
+    #[doc(hidden)]
+    pub fn guard_busy_suspends(&mut self) -> GuardedBusyPortSuspends<'_> {
+        GuardedBusyPortSuspends {
+            pending: &mut self.busy_suspends,
+        }
+    }
+
+    /// Observe the actual installed control callback family before RECEIVE.
+    /// No driver operation or reply decoding occurs at this boundary.
+    #[doc(hidden)]
+    pub fn selected_control_callback_available(
+        &self,
+        port: &DreamPort,
+    ) -> Result<bool, PortIdentityError> {
+        let id = self.require_local_port(port)?;
+        Ok(self.port_exists(id)
+            && (self.ip_tracers.contains_key(&id)
+                || self
+                    .ports
+                    .get(&id)
+                    .is_some_and(|port| port.file_tracer_is_live())
+                || self.inet_drivers.contains_key(&id)
+                || self.classic_ports.contains_key(&id)))
+    }
+
+    /// Prepare one selected `port_get_data/1` destination build input.
+    #[doc(hidden)]
+    pub fn selected_port_data_plan(
+        &self,
+        port: &DreamPort,
+    ) -> Result<Option<crate::ResidentPortBuildPlan>, PortIdentityError> {
+        Ok(self
+            .get_port_data_owned(port)?
+            .map(crate::ResidentPortBuildPlan::Data))
+    }
+
+    /// Write selected bytes through the decoded default command policy.
+    #[doc(hidden)]
+    pub fn write(
+        &mut self,
+        port: &DreamPort,
+        data: &[u8],
+    ) -> Result<PortWrite, crate::SelectedPortWriteError> {
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(data.len())
+            .map_err(|_| crate::SelectedPortWriteError::SystemLimit)?;
+        owned.extend_from_slice(data);
+        match self.write_owned_command_policy(
+            port,
+            owned,
+            crate::ResidentPortCommandPolicy::default(),
+        ) {
+            Ok(crate::ResidentPortCommandAdmission::Write(write)) => Ok(write),
+            Ok(crate::ResidentPortCommandAdmission::Busy) => {
+                unreachable!("the default selected command policy parks on busy")
+            }
+            Err(crate::ResidentPortCommandError::Badarg)
+            | Err(crate::ResidentPortCommandError::Notsup) => {
+                Err(crate::SelectedPortWriteError::Badarg)
+            }
+            Err(crate::ResidentPortCommandError::SystemLimit) => {
+                Err(crate::SelectedPortWriteError::SystemLimit)
+            }
+        }
+    }
+
+    /// Write owned bytes and retain one selected send return through a park.
+    #[doc(hidden)]
+    pub fn write_owned_return(
+        &mut self,
+        port: &DreamPort,
+        data: Vec<u8>,
+        return_value: crate::SelectedPortWriteReturn,
+    ) -> Result<
+        PortWrite,
+        (
+            crate::SelectedPortWriteError,
+            crate::SelectedPortWriteReturn,
+        ),
+    > {
+        let port_id = match self.require_local_port(port) {
+            Ok(port_id) => port_id,
+            Err(_) => return Err((crate::SelectedPortWriteError::Badarg, return_value)),
+        };
+        if let Some((ram, _, _)) = self.ram_files.get_mut(&port_id) {
+            let prepared = match ram.prepare_command(&data) {
+                Ok(prepared) => prepared,
+                Err(crate::ram_file::RamFilePrepareError::Storage) => {
+                    return Err((crate::SelectedPortWriteError::SystemLimit, return_value));
+                }
+            };
+            self.io_accounting.record_output(data.len());
+            if let Some(prepared) = prepared {
+                prepared.commit(ram);
+                self.pending_messages.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(PortWrite {
+                outcome: crate::SelectedPortWriteOutcome::Return(
+                    dreamvm_resources::native_trap::SelectedTrapAdmission::Immediate(return_value),
+                ),
+                suspended: false,
+            });
+        }
+        if !self.ports.contains_key(&port_id) {
+            return Err((crate::SelectedPortWriteError::Badarg, return_value));
+        }
+        let (already_busy, port_ident) = {
+            let port = self
+                .ports
+                .get(&port_id)
+                .expect("the selected write validated the exact live port");
+            (port.selected_busy_snapshot(), port.id.clone())
+        };
+        let current_pid = dreamvm_resources::async_bif::current_pid();
+        if already_busy
+            && let Err(error) = self.reserve_selected_busy_suspend(current_pid.is_some())
+        {
+            return Err((error, return_value));
+        }
+        if !already_busy {
+            let port = self
+                .ports
+                .get_mut(&port_id)
+                .expect("the selected write validated the exact live port");
+            match port.write_owned_with_busy_snapshot(data, false) {
+                Ok(write) => {
+                    drop(write.outcome);
+                    return Ok(PortWrite {
+                        outcome: crate::SelectedPortWriteOutcome::Return(
+                            dreamvm_resources::native_trap::SelectedTrapAdmission::Immediate(
+                                return_value,
+                            ),
+                        ),
+                        suspended: false,
+                    });
+                }
+                Err(error) => return Err((error, return_value)),
+            }
+        }
+
+        let port = self
+            .ports
+            .get_mut(&port_id)
+            .expect("the selected write validated the exact live port");
+        let write = port.write_owned_return_with_busy_snapshot(data, return_value, true)?;
+        if let Some(pid) = current_pid {
+            self.record_busy_suspend(pid, port_ident);
+        }
+        debug_assert!(write.suspended);
+        Ok(write)
+    }
+
+    /// Apply one decoded selected command policy with a single busy read.
+    ///
+    /// `force` rejects every current DREAM driver as `notsup`. `nosuspend`
+    /// returns `Busy` without framing or accounting bytes when the sole busy
+    /// snapshot is set. An ordinary busy command reserves its system-monitor
+    /// event before the driver accepts the payload, then passes that same
+    /// snapshot into the asynchronous write.
+    #[doc(hidden)]
+    pub fn write_owned_command_policy(
+        &mut self,
+        port: &DreamPort,
+        data: Vec<u8>,
+        policy: crate::ResidentPortCommandPolicy,
+    ) -> Result<crate::ResidentPortCommandAdmission, crate::ResidentPortCommandError> {
+        let map_error = |error: crate::SelectedPortWriteError| match error {
+            crate::SelectedPortWriteError::Badarg => crate::ResidentPortCommandError::Badarg,
+            crate::SelectedPortWriteError::SystemLimit => {
+                crate::ResidentPortCommandError::SystemLimit
+            }
+        };
+        let port_id = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortCommandError::Badarg)?;
+        if !self.port_exists(port_id) {
+            return Err(crate::ResidentPortCommandError::Badarg);
+        }
+        if policy.force {
+            return Err(crate::ResidentPortCommandError::Notsup);
+        }
+        if let Some((ram, _, _)) = self.ram_files.get_mut(&port_id) {
+            let prepared = ram.prepare_command(&data).map_err(
+                |crate::ram_file::RamFilePrepareError::Storage| {
+                    crate::ResidentPortCommandError::SystemLimit
+                },
+            )?;
+            self.io_accounting.record_output(data.len());
+            if let Some(prepared) = prepared {
+                prepared.commit(ram);
+                self.pending_messages.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(crate::ResidentPortCommandAdmission::Write(PortWrite {
+                outcome: crate::SelectedPortWriteOutcome::Command(
+                    dreamvm_resources::native_trap::SelectedTrapAdmission::Immediate(
+                        crate::PortWriteCompletion::Success,
+                    ),
+                ),
+                suspended: false,
+            }));
+        }
+        let Some(already_busy) = self.ports.get(&port_id).map(Port::selected_busy_snapshot) else {
+            return Err(crate::ResidentPortCommandError::Badarg);
+        };
+        if policy.nosuspend && already_busy {
+            return Ok(crate::ResidentPortCommandAdmission::Busy);
+        }
+        let current_pid = dreamvm_resources::async_bif::current_pid();
+        if already_busy {
+            self.reserve_selected_busy_suspend(current_pid.is_some())
+                .map_err(map_error)?;
+        }
+        let port = self
+            .ports
+            .get_mut(&port_id)
+            .expect("the selected command retains the exact live OS port");
+        let port_identity = port.id.clone();
+        let write = port
+            .write_owned_with_busy_snapshot(data, already_busy)
+            .map_err(map_error)?;
+        if write.suspended
+            && let Some(pid) = current_pid
+        {
+            self.record_busy_suspend(pid, port_identity);
+        }
+        Ok(crate::ResidentPortCommandAdmission::Write(write))
+    }
+
+    /// Resolve the original canonical UDP reply route without a provider lookup.
+    #[doc(hidden)]
+    pub fn classic_datagram_delivery_route(
+        &self,
+        port: &DreamPort,
+    ) -> Result<
+        Option<Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>>,
+        PortIdentityError,
+    > {
+        let id = self.require_local_port(port)?;
+        Ok(match self.classic_ports.get(&id) {
+            Some(ClassicPortSeat::Live { resource, .. }) => resource.datagram_delivery_route(),
+            _ => None,
+        })
+    }
+
+    /// Prepare the original canonical UDP command without a host effect.
+    /// This borrows only the table's same-resource Live seat. The caller must
+    /// decode and qualify the reference, admit its reply notice and activity,
+    /// and retain the original bytes across every pre-effect refusal.
+    ///
+    /// # Errors
+    /// Returns the original command with a scalar refusal before any effect.
+    #[doc(hidden)]
+    pub fn prepare_classic_datagram_command_owned(
+        &self,
+        port: &DreamPort,
+        data: Vec<u8>,
+    ) -> Result<
+        dreamvm_bif_inet::PreparedClassicUdpCommand,
+        (crate::ResidentPortCommandError, Vec<u8>),
+    > {
+        let id = match self.require_local_port(port) {
+            Ok(id) => id,
+            Err(_) => return Err((crate::ResidentPortCommandError::Badarg, data)),
+        };
+        let Some(ClassicPortSeat::Live { resource, .. }) = self.classic_ports.get(&id) else {
+            return Err((crate::ResidentPortCommandError::Badarg, data));
+        };
+        dreamvm_bif_inet::prepare_classic_udp_command(resource, data)
+            .map_err(|data| (crate::ResidentPortCommandError::Badarg, data))
+    }
+
+    /// Prepare the exact classic callback input from its original qualified
+    /// iodata. UDP uses flat bytes; TCP preserves the actual outputv windows.
+    /// Pending and unrelated driver rows never enter this callback source.
+    ///
+    /// # Errors
+    /// Returns semantic or storage refusal before any callback effect. The
+    /// Home caller retains the same original owned source for retry.
+    #[doc(hidden)]
+    pub fn prepare_classic_driver_command_owned(
+        &self,
+        port: &DreamPort,
+        data: dreamvm_term::OwnedTerm,
+    ) -> Result<dreamvm_bif_inet::PreparedClassicDriverCommand, crate::ResidentPortCallError> {
+        use crate::ResidentPortCallError as Error;
+        let id = self.require_local_port(port).map_err(|_| Error::Badarg)?;
+        let Some(ClassicPortSeat::Live { resource, .. }) = self.classic_ports.get(&id) else {
+            return Err(Error::Badarg);
+        };
+        let source = resource.as_resource_ref();
+        if resource.datagram_delivery_route().is_some() {
+            let bytes = crate::decode_owned_port_iodata(data)?;
+            dreamvm_bif_inet::prepare_classic_udp_command(resource, bytes)
+                .map(dreamvm_bif_inet::PreparedClassicDriverCommand::from)
+                .map_err(|_| Error::Badarg)
+        } else {
+            let vector = crate::decode_owned_port_output_vector(data)?;
+            dreamvm_bif_inet::prepare_classic_tcp_command(&source, vector.bytes, vector.windows)
+                .map(dreamvm_bif_inet::PreparedClassicDriverCommand::from)
+                .map_err(|_| Error::Badarg)
+        }
+    }
+
+    /// Borrow the original same-VM callback notice route for any classic driver.
+    #[doc(hidden)]
+    pub fn classic_driver_delivery_route(
+        &self,
+        port: &DreamPort,
+    ) -> Result<
+        Option<Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>>,
+        PortIdentityError,
+    > {
+        let id = self.require_local_port(port)?;
+        Ok(match self.classic_ports.get(&id) {
+            Some(ClassicPortSeat::Live { resource, .. }) => Some(resource.delivery_registry()),
+            _ => None,
+        })
+    }
+
+    /// Qualify a genuine flat output callback before traversing original iodata.
+    /// Linked inet rows have no such callback.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_flat_command_callback_available(&self, port: &DreamPort) -> bool {
+        let Ok(id) = self.require_local_port(port) else {
+            return false;
+        };
+        self.ports.contains_key(&id)
+            || self.ram_files.contains_key(&id)
+            || self.ip_tracers.contains_key(&id)
+    }
+
+    /// Admit the original flat command without entering its output callback.
+    /// RAM/IP driver decoding remains after RECEIVE. OS preserves its original
+    /// busy snapshot and dormant worker; `None` is the nosuspend busy result.
+    ///
+    /// # Errors
+    /// Returns typed refusal before any driver effect. The caller retains the
+    /// original flat bytes and arbitrary owned input for retry.
+    ///
+    /// # Panics
+    /// Panics if the exact OS-only admission returns a different driver kind.
+    #[doc(hidden)]
+    pub fn prepare_flat_port_command(
+        &mut self,
+        port: &DreamPort,
+        bytes: &[u8],
+        policy: crate::ResidentPortCommandPolicy,
+        bang: bool,
+    ) -> Result<Option<SelectedFlatPortCommandDriver>, crate::ResidentPortCommandError> {
+        use crate::ResidentPortCommandError as Error;
+        let id = self.require_local_port(port).map_err(|_| Error::Badarg)?;
+        if policy.force {
+            return Err(Error::Notsup);
+        }
+        if self.ram_files.contains_key(&id) {
+            return Ok(Some(SelectedFlatPortCommandDriver::Ram));
+        }
+        if self.ip_tracers.contains_key(&id)
+            || self.ports.get(&id).is_some_and(|p| p.is_file_tracer())
+        {
+            return Ok(Some(SelectedFlatPortCommandDriver::Tracer));
+        }
+        let Some(port_object) = self.ports.get(&id) else {
+            return Err(Error::Badarg);
+        };
+        let already_busy = port_object.selected_busy_snapshot();
+        if policy.nosuspend && already_busy {
+            return Ok(None);
+        }
+        let mut commands = Vec::new();
+        commands
+            .try_reserve_exact(1)
+            .map_err(|_| Error::SystemLimit)?;
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| Error::SystemLimit)?;
+        owned.extend_from_slice(bytes);
+        if bang && !already_busy {
+            let write = port_object
+                .prepare_selected_trace_write(owned)
+                .map_err(|(error, _)| match error {
+                    crate::SelectedPortWriteError::Badarg => Error::Badarg,
+                    crate::SelectedPortWriteError::SystemLimit => Error::SystemLimit,
+                })?;
+            commands.push(PreparedOwnedPortCommand {
+                port: port.clone(),
+                attributed: dreamvm_resources::async_bif::current_pid(),
+                suspended: false,
+                write: PreparedOwnedPortWrite::Accepted(write),
+            });
+            return Ok(Some(SelectedFlatPortCommandDriver::Os(commands)));
+        }
+
+        match self.prepare_os_command_with_busy_snapshot(port, owned, already_busy)? {
+            SelectedPortCommandPreparation::Busy => Ok(None),
+            SelectedPortCommandPreparation::Prepared(command) => {
+                commands.push(command.into_owned());
+                Ok(Some(SelectedFlatPortCommandDriver::Os(commands)))
+            }
+            SelectedPortCommandPreparation::Tracer(_) => {
+                unreachable!("the exact Home table admitted an OS command")
+            }
+        }
+    }
+
+    /// Prepare one selected command without queue, driver, or accounting work.
+    ///
+    /// OS workers wait on a private start latch until the lexical trap and
+    /// continuation are installed. RAM-file bytes return to the upper frame so
+    /// it can enter the driver's borrowing transaction in that same frame.
+    #[doc(hidden)]
+    pub fn prepare_port_command_owned(
+        &mut self,
+        port: &DreamPort,
+        data: Vec<u8>,
+        policy: crate::ResidentPortCommandPolicy,
+    ) -> Result<SelectedPortCommandPreparation<'_>, crate::ResidentPortCommandError> {
+        let port_id = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortCommandError::Badarg)?;
+        if !self.port_exists(port_id) {
+            return Err(crate::ResidentPortCommandError::Badarg);
+        }
+        if policy.force {
+            return Err(crate::ResidentPortCommandError::Notsup);
+        }
+        if self.ram_files.contains_key(&port_id) {
+            return Err(crate::ResidentPortCommandError::Badarg);
+        }
+        if let Some((tracer, _, _, _)) = self.ip_tracers.get_mut(&port_id) {
+            let payload_len = data.len();
+            let frame = tracer
+                .prepare_output(data)
+                .map_err(|_| crate::ResidentPortCommandError::SystemLimit)?;
+            let profile_activity = self
+                .profile_activity
+                .reserve(port.clone(), Arc::clone(&tracer.profile_active_workers))
+                .map_err(|()| crate::ResidentPortCommandError::SystemLimit)?;
+            return Ok(SelectedPortCommandPreparation::Tracer(
+                PreparedPortTracerCommand {
+                    port_id,
+                    frame: PreparedTracerFrame::Ip(frame),
+                    profile_activity,
+                    payload_len,
+                },
+            ));
+        }
+        if let Some(file) = self.ports.get(&port_id).filter(|p| p.is_file_tracer()) {
+            if !file.file_tracer_is_live() || u32::try_from(data.len()).is_err() {
+                return Err(crate::ResidentPortCommandError::Badarg);
+            }
+            let payload_len = data.len();
+            let profile_activity = self
+                .profile_activity
+                .reserve(port.clone(), file.profile_active_workers())
+                .map_err(|()| crate::ResidentPortCommandError::SystemLimit)?;
+            return Ok(SelectedPortCommandPreparation::Tracer(
+                PreparedPortTracerCommand {
+                    port_id,
+                    frame: PreparedTracerFrame::File(data),
+                    profile_activity,
+                    payload_len,
+                },
+            ));
+        }
+        let Some(os_port) = self.ports.get(&port_id) else {
+            return Err(crate::ResidentPortCommandError::Badarg);
+        };
+        let already_busy = os_port.selected_busy_snapshot();
+        if policy.nosuspend && already_busy {
+            return Ok(SelectedPortCommandPreparation::Busy);
+        }
+        self.prepare_os_command_with_busy_snapshot(port, data, already_busy)
+    }
+
+    fn prepare_os_command_with_busy_snapshot(
+        &mut self,
+        port: &DreamPort,
+        data: Vec<u8>,
+        already_busy: bool,
+    ) -> Result<SelectedPortCommandPreparation<'_>, crate::ResidentPortCommandError> {
+        let port_id = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortCommandError::Badarg)?;
+        let attributed = dreamvm_resources::async_bif::current_pid();
+        if already_busy {
+            self.reserve_selected_busy_suspend(attributed.is_some())
+                .map_err(|error| match error {
+                    crate::SelectedPortWriteError::Badarg => {
+                        crate::ResidentPortCommandError::Badarg
+                    }
+                    crate::SelectedPortWriteError::SystemLimit => {
+                        crate::ResidentPortCommandError::SystemLimit
+                    }
+                })?;
+        }
+        let write = self
+            .ports
+            .get(&port_id)
+            .expect("the selected command retains the exact OS port")
+            .prepare_owned_with_busy_snapshot(data, already_busy)
+            .map_err(|error| match error {
+                crate::SelectedPortWriteError::Badarg => crate::ResidentPortCommandError::Badarg,
+                crate::SelectedPortWriteError::SystemLimit => {
+                    crate::ResidentPortCommandError::SystemLimit
+                }
+            })?;
+        Ok(SelectedPortCommandPreparation::Prepared(
+            PreparedPortCommand {
+                table: self,
+                port: port.clone(),
+                attributed,
+                suspended: already_busy,
+                write,
+            },
+        ))
+    }
+
+    /// Prepare one RAM-file command without changing file or table state.
+    ///
+    /// `Ok(None)` means the exact live target is not a RAM-file port. A
+    /// returned guard borrows the table until its allocation-free commit, so
+    /// the driver and prepared file state remain unchanged. Its restricted
+    /// trace capability can publish preceding events without mutating the file.
+    #[doc(hidden)]
+    pub fn prepare_ram_file_command<'table, 'command>(
+        &'table mut self,
+        port: &DreamPort,
+        data: &'command [u8],
+    ) -> Result<Option<PreparedPortRamCommand<'table, 'command>>, crate::ResidentPortCommandError>
+    {
+        let port_id = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortCommandError::Badarg)?;
+        if !self.port_exists(port_id) {
+            return Err(crate::ResidentPortCommandError::Badarg);
+        }
+        let io_accounting = Arc::clone(&self.io_accounting);
+        let pending_messages = Arc::clone(&self.pending_messages);
+        let Some((file, _, _)) = self.ram_files.get_mut(&port_id) else {
+            return Ok(None);
+        };
+        let active_workers = Arc::clone(&file.profile_active_workers);
+        let command = file.prepare_command(data).map_err(
+            |crate::ram_file::RamFilePrepareError::Storage| {
+                crate::ResidentPortCommandError::SystemLimit
+            },
+        )?;
+        let profile_activity = self
+            .profile_activity
+            .reserve(port.clone(), active_workers)
+            .map_err(|()| crate::ResidentPortCommandError::SystemLimit)?;
+        Ok(Some(PreparedPortRamCommand {
+            table: self,
+            port_id,
+            command,
+            profile_activity,
+            io_accounting,
+            pending_messages,
+            payload_len: data.len(),
+        }))
+    }
+
+    /// Admit raw TCP shutdown at the exact original canonical Live row.
+    ///
+    /// # Errors
+    /// Storage or unjoined deferred-output refusal preserves the original call.
+    #[doc(hidden)]
+    pub fn prepare_classic_control_shutdown(
+        &self,
+        port: &DreamPort,
+        operation: u32,
+        data: &[u8],
+    ) -> Result<
+        Option<dreamvm_bif_inet::PreparedClassicShutdownControl>,
+        crate::ResidentPortControlError,
+    > {
+        let key = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if !self.port_exists(key) {
+            return Err(crate::ResidentPortControlError::Badarg);
+        }
+        match self.classic_ports.get(&key) {
+            Some(ClassicPortSeat::Live {
+                port: current,
+                resource,
+                ..
+            }) if current == port => resource
+                .prepare_control_shutdown(operation, data, self.home)
+                .map_err(|()| crate::ResidentPortControlError::SystemLimit),
+            _ => Ok(None),
+        }
+    }
+
+    /// Admit raw SETOPTS from the original canonical classic Live resource.
+    #[doc(hidden)]
+    pub fn prepare_classic_control_setopts(
+        &self,
+        port: &DreamPort,
+        operation: u32,
+        data: &[u8],
+    ) -> Result<
+        Option<dreamvm_bif_inet::PreparedClassicSetoptsControl>,
+        crate::ResidentPortControlError,
+    > {
+        let key = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if !self.port_exists(key) {
+            return Err(crate::ResidentPortControlError::Badarg);
+        }
+        match self.classic_ports.get(&key) {
+            Some(ClassicPortSeat::Live {
+                port: current,
+                resource,
+                ..
+            }) if current == port => resource
+                .prepare_control_setopts(operation, data)
+                .map_err(|()| crate::ResidentPortControlError::SystemLimit),
+            _ => Ok(None),
+        }
+    }
+
+    /// Prepare query bytes from the original canonical classic Live row.
+    /// No placeholder inet driver or derived weak lookup participates.
+    #[doc(hidden)]
+    pub fn prepare_classic_control_query(
+        &self,
+        port: &DreamPort,
+        operation: u32,
+        data: &[u8],
+    ) -> Result<
+        Option<dreamvm_bif_inet::PreparedClassicControlQuery>,
+        crate::ResidentPortControlError,
+    > {
+        let key = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if !self.port_exists(key) {
+            return Err(crate::ResidentPortControlError::Badarg);
+        }
+        match self.classic_ports.get(&key) {
+            Some(ClassicPortSeat::Live {
+                port: current,
+                resource,
+                ..
+            }) if current == port => resource
+                .prepare_control_query(operation, data)
+                .map_err(|()| crate::ResidentPortControlError::SystemLimit),
+            _ => Ok(None),
+        }
+    }
+
+    /// Prepare a linked inet control reply without publishing socket state.
+    ///
+    /// `Ok(None)` means the port belongs to another driver. An inet command
+    /// whose protocol is pending returns `Badarg`; this remains an explicit
+    /// integration dependency for the full `prim_inet` protocol. The initial
+    /// cut covers `INET_REQ_OPEN` and descriptor-local fixed-width SETOPTS
+    /// and GETOPTS records.
+    #[doc(hidden)]
+    pub fn prepare_inet_driver_control(
+        &mut self,
+        port: &DreamPort,
+        operation: u32,
+        data: &[u8],
+    ) -> Result<Option<PreparedInetPortControl<'_>>, crate::ResidentPortControlError> {
+        const INET_CONTROL_MAGIC: u32 = 0x03f1_a300;
+        const INET_REQ_OPEN: u32 = 1;
+        const INET_REQ_NAME: u32 = 5;
+        const INET_REQ_SETOPTS: u32 = 7;
+        const INET_REQ_GETOPTS: u32 = 8;
+        const INET_REQ_GETFD: u32 = 14;
+        const INET_REQ_GETTYPE: u32 = 15;
+        const INET_REQ_GETSTATUS: u32 = 16;
+
+        let port_id = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if !self.port_exists(port_id) {
+            return Err(crate::ResidentPortControlError::Badarg);
+        }
+        let Some((driver, _, owner, ..)) = self.inet_drivers.get_mut(&port_id) else {
+            return Ok(None);
+        };
+        let active_workers = driver.profile_active_workers();
+        let owner = owner.clone();
+        let kind = if driver.protocol() == dreamvm_bif_inet::InetDriverProtocol::Udp {
+            dreamvm_resources::socket_delivery::SocketKind::Udp
+        } else {
+            dreamvm_resources::socket_delivery::SocketKind::Tcp
+        };
+        let command = operation.checked_sub(INET_CONTROL_MAGIC);
+        let prepared = match command {
+            Some(INET_REQ_GETSTATUS) => {
+                let reply = driver.local_status_reply();
+                let mut owned = Vec::new();
+                owned
+                    .try_reserve_exact(reply.len())
+                    .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
+                owned.extend_from_slice(&reply);
+                Ok(Some(PreparedInetPortControl {
+                    reply: owned,
+                    effect: PreparedInetPortControlEffect::None,
+                    profile_activity: None,
+                }))
+            }
+            Some(INET_REQ_GETFD) => {
+                let fd_reply = driver.local_fd_reply();
+                let reply: &[u8] = fd_reply
+                    .as_ref()
+                    .map_or(b"\0einval", |reply| reply.as_slice());
+                let mut owned = Vec::new();
+                owned
+                    .try_reserve_exact(reply.len())
+                    .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
+                owned.extend_from_slice(reply);
+                Ok(Some(PreparedInetPortControl {
+                    reply: owned,
+                    effect: PreparedInetPortControlEffect::None,
+                    profile_activity: None,
+                }))
+            }
+            Some(INET_REQ_GETTYPE) => {
+                let type_reply = driver.local_type_reply();
+                let reply: &[u8] = match &type_reply {
+                    Some(reply) => reply,
+                    None => b"\0einval",
+                };
+                let mut owned = Vec::new();
+                owned
+                    .try_reserve_exact(reply.len())
+                    .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
+                owned.extend_from_slice(reply);
+                Ok(Some(PreparedInetPortControl {
+                    reply: owned,
+                    effect: PreparedInetPortControlEffect::None,
+                    profile_activity: None,
+                }))
+            }
+            Some(INET_REQ_NAME) => {
+                let reply = match driver.local_name_reply() {
+                    Ok(reply) => reply,
+                    Err(InetDriverNameError::Unopened) => {
+                        let mut reply = Vec::new();
+                        reply
+                            .try_reserve_exact(1 + b"ebadf".len())
+                            .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
+                        reply.push(0);
+                        reply.extend_from_slice(b"ebadf");
+                        reply
+                    }
+                    Err(InetDriverNameError::Host(error)) => {
+                        selected_inet_control_reply(Some(InetDriverOpenError::Host(error)))?
+                    }
+                    Err(InetDriverNameError::Invalid) => {
+                        selected_inet_control_reply(Some(InetDriverOpenError::Invalid))?
+                    }
+                    Err(InetDriverNameError::Storage) => {
+                        return Err(crate::ResidentPortControlError::SystemLimit);
+                    }
+                };
+                Ok(Some(PreparedInetPortControl {
+                    reply,
+                    effect: PreparedInetPortControlEffect::None,
+                    profile_activity: None,
+                }))
+            }
+            Some(INET_REQ_GETOPTS) => {
+                let reply = match driver.local_getopts(data) {
+                    Ok(reply) => reply,
+                    Err(InetDriverGetoptsError::Invalid) => {
+                        selected_inet_control_reply(Some(InetDriverOpenError::Invalid))?
+                    }
+                    Err(InetDriverGetoptsError::Unsupported) => {
+                        return Err(crate::ResidentPortControlError::Badarg);
+                    }
+                    Err(InetDriverGetoptsError::Storage) => {
+                        return Err(crate::ResidentPortControlError::SystemLimit);
+                    }
+                };
+                Ok(Some(PreparedInetPortControl {
+                    reply,
+                    effect: PreparedInetPortControlEffect::None,
+                    profile_activity: None,
+                }))
+            }
+            Some(INET_REQ_SETOPTS) => {
+                let options = driver
+                    .prepare_local_setopts(data)
+                    .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+                let mut notices = Vec::new();
+                let count = options.passive_notices();
+                if count != 0 {
+                    let deliveries = dreamvm_resources::socket_delivery::current_registry()
+                        .filter(|route| route.accepts_owner(&owner))
+                        .ok_or(crate::ResidentPortControlError::Badarg)?;
+                    notices
+                        .try_reserve_exact(count)
+                        .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
+                    for _ in 0..count {
+                        notices.push(
+                            deliveries
+                                .prepare_passive_notice(owner.clone(), port.clone(), kind)
+                                .map_err(|_| crate::ResidentPortControlError::SystemLimit)?,
+                        );
+                    }
+                }
+                let error = (!options.accepted()).then_some(InetDriverOpenError::Invalid);
+                Ok(Some(PreparedInetPortControl {
+                    reply: selected_inet_control_reply(error)?,
+                    effect: PreparedInetPortControlEffect::Setopts { options, notices },
+                    profile_activity: None,
+                }))
+            }
+            Some(INET_REQ_OPEN) => {
+                let (open, error) = match driver.prepare_open(data) {
+                    Ok(open) => (Some(open), None),
+                    Err(InetDriverOpenError::ResourceLimit) => {
+                        return Err(crate::ResidentPortControlError::SystemLimit);
+                    }
+                    Err(error) => (None, Some(error)),
+                };
+                Ok(Some(PreparedInetPortControl {
+                    reply: selected_inet_control_reply(error)?,
+                    effect: open.map_or(
+                        PreparedInetPortControlEffect::None,
+                        PreparedInetPortControlEffect::Open,
+                    ),
+                    profile_activity: None,
+                }))
+            }
+            _ => Err(crate::ResidentPortControlError::Badarg),
+        }?;
+        let mut prepared = prepared.expect("one supported inet control has a prepared reply");
+        let activity = self
+            .profile_activity
+            .reserve(port.clone(), active_workers)
+            .map_err(|()| crate::ResidentPortControlError::SystemLimit)?;
+        prepared.profile_activity = Some(activity);
+        Ok(Some(prepared))
+    }
+
+    /// Parse one linked inet bind request without mutating the host socket.
+    ///
+    /// `None` means a live non-inet port. The inner error is an OTP private
+    /// control reply, not a process exception; callers may encode it through
+    /// [`selected_inet_bind_reply`] without admitting a host effect.
+    #[doc(hidden)]
+    pub fn prepare_inet_bind_request(
+        &self,
+        port: &DreamPort,
+        data: &[u8],
+    ) -> Result<
+        Option<Result<InetDriverBindRequest, InetDriverBindError>>,
+        crate::ResidentPortControlError,
+    > {
+        let port_id = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if !self.port_exists(port_id) {
+            return Err(crate::ResidentPortControlError::Badarg);
+        }
+        Ok(self
+            .inet_drivers
+            .get(&port_id)
+            .map(|(driver, ..)| driver.prepare_bind_request(data)))
+    }
+
+    /// Reserve both runnable-port edges for a BIND or LISTEN callback.
+    ///
+    /// The scheduler calls this only after the private request parser finds a
+    /// live inet driver. The token has no table borrow, so the admitted host
+    /// effect can borrow the same slot before the token commits and drops.
+    #[doc(hidden)]
+    pub fn prepare_inet_driver_callback_activity(
+        &self,
+        port: &DreamPort,
+    ) -> Result<Option<PreparedInetPortActivity>, crate::ResidentPortControlError> {
+        let id = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if !self.port_exists(id) {
+            return Err(crate::ResidentPortControlError::Badarg);
+        }
+        let Some((driver, ..)) = self.inet_drivers.get(&id) else {
+            return Ok(None);
+        };
+        let profile_activity = self
+            .profile_activity
+            .reserve(port.clone(), driver.profile_active_workers())
+            .map_err(|()| crate::ResidentPortControlError::SystemLimit)?;
+        Ok(Some(PreparedInetPortActivity { profile_activity }))
+    }
+
+    /// Run one source-free bind request after the scheduler admits a one-shot
+    /// terminal, retaining the returned result for destination retries.
+    ///
+    /// `None` is a live non-inet port. A stale socket generation never runs
+    /// the host syscall and is reported separately from OTP's private bind
+    /// errors. This method must not be called again for a `Finished` result.
+    #[doc(hidden)]
+    pub fn bind_inet_driver_after_admission(
+        &mut self,
+        port: &DreamPort,
+        request: &InetDriverBindRequest,
+    ) -> Result<Option<InetDriverBindEffectResult>, crate::ResidentPortControlError> {
+        let port_id = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if !self.port_exists(port_id) {
+            return Err(crate::ResidentPortControlError::Badarg);
+        }
+        Ok(self
+            .inet_drivers
+            .get_mut(&port_id)
+            .map(|(driver, ..)| driver.bind_after_admission(request)))
+    }
+
+    /// Parse one linked TCP LISTEN backlog without touching the socket.
+    ///
+    /// `None` is a live non-inet port. The inner error is an OTP private
+    /// control reply, including `exbadport` for a UDP linked driver.
+    #[doc(hidden)]
+    pub fn prepare_inet_listen_request(
+        &self,
+        port: &DreamPort,
+        data: &[u8],
+    ) -> Result<
+        Option<Result<InetDriverListenRequest, InetDriverListenError>>,
+        crate::ResidentPortControlError,
+    > {
+        let port_id = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if !self.port_exists(port_id) {
+            return Err(crate::ResidentPortControlError::Badarg);
+        }
+        Ok(self
+            .inet_drivers
+            .get(&port_id)
+            .map(|(driver, ..)| driver.prepare_listen_request(data)))
+    }
+
+    /// Run one source-free LISTEN request after the scheduler admits its trap.
+    ///
+    /// `None` is a live non-inet port. The caller must save the exact
+    /// `Finished` result for destination retries, never invoking this twice.
+    #[doc(hidden)]
+    pub fn listen_inet_driver_after_admission(
+        &mut self,
+        port: &DreamPort,
+        request: &InetDriverListenRequest,
+    ) -> Result<Option<InetDriverListenEffectResult>, crate::ResidentPortControlError> {
+        let port_id = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if !self.port_exists(port_id) {
+            return Err(crate::ResidentPortControlError::Badarg);
+        }
+        Ok(self
+            .inet_drivers
+            .get_mut(&port_id)
+            .map(|(driver, ..)| driver.listen_after_admission(request)))
+    }
+
+    /// Reserve the one possible selected busy-suspend record before writing.
+    fn reserve_selected_busy_suspend(
+        &mut self,
+        attributed: bool,
+    ) -> Result<(), crate::SelectedPortWriteError> {
+        if !attributed {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_busy_suspend_reservation) {
+            return Err(crate::SelectedPortWriteError::SystemLimit);
+        }
+        self.busy_suspends
+            .try_reserve(1)
+            .map_err(|_| crate::SelectedPortWriteError::SystemLimit)
+    }
+
+    fn record_busy_suspend(&mut self, pid: DreamPid, port: DreamPort) {
+        self.busy_suspends.push_back(SelectedBusyPortSuspend {
+            source: (pid, port),
+            recipients: None,
+            delivered: 0,
+        });
+    }
+
+    /// Install one selected immutable opaque data owner on a live port.
+    ///
+    /// The source is conserved on a missing port. A successful replacement
+    /// returns the displaced owner so its destructor can run under scheduler
+    /// containment after the table borrow has ended.
+    ///
+    /// # Errors
+    ///
+    /// Returns the foreign identity rejection together with the exact input
+    /// owner, without mutating this table.
+    #[doc(hidden)]
+    pub fn set_port_data_owned(
+        &mut self,
+        port: &DreamPort,
+        data: OwnedTerm,
+    ) -> Result<SelectedPortDataSet, (PortIdentityError, OwnedTerm)> {
+        let port_id = match self.require_local_port(port) {
+            Ok(port_id) => port_id,
+            Err(error) => return Err((error, data)),
+        };
+        if !self.port_exists(port_id) {
+            return Ok(SelectedPortDataSet::Missing(data));
+        }
+        if !self.port_data.contains_key(&port_id) {
+            #[cfg(test)]
+            if std::mem::take(&mut self.fail_next_port_data_reservation) {
+                return Err((PortIdentityError::Storage, data));
+            }
+            if self.port_data.try_reserve(1).is_err() {
+                return Err((PortIdentityError::Storage, data));
+            }
+        }
+        let previous = self.port_data.insert(port_id, data);
+        Ok(SelectedPortDataSet::Stored(SelectedPortDataUpdate {
+            previous,
+        }))
+    }
+
+    /// Reserve one selected opaque-data replacement while the exact source
+    /// remains owned by a borrowing commit guard.
+    ///
+    /// Every map growth point completes before the caller publishes its BEAM
+    /// terminal. The returned guard then commits without allocation.
+    #[doc(hidden)]
+    pub fn prepare_port_data_owned(
+        &mut self,
+        port: &DreamPort,
+        source: OwnedTerm,
+    ) -> Result<SelectedPortDataPreparation<'_>, (PortIdentityError, OwnedTerm)> {
+        let port_id = match self.require_local_port(port) {
+            Ok(port_id) => port_id,
+            Err(error) => return Err((error, source)),
+        };
+        if !self.port_exists(port_id) {
+            return Ok(SelectedPortDataPreparation::Missing(source));
+        }
+        if !self.port_data.contains_key(&port_id) {
+            #[cfg(test)]
+            if std::mem::take(&mut self.fail_next_port_data_reservation) {
+                return Err((PortIdentityError::Storage, source));
+            }
+            if self.port_data.try_reserve(1).is_err() {
+                return Err((PortIdentityError::Storage, source));
+            }
+        }
+        Ok(SelectedPortDataPreparation::Prepared(PreparedPortDataSet {
+            table: self,
+            port_id,
+            source,
+        }))
+    }
+
+    /// Snapshot one live selected port's immutable opaque data owner.
+    ///
+    /// The outer `Option` distinguishes a missing port from its initial
+    /// `undefined` slot. A stored value is cloned while the table remains
+    /// borrowed and survives independently through destination construction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortIdentityError::NonLocalPort`] for an identity outside
+    /// this table's VM domain.
+    #[doc(hidden)]
+    pub fn get_port_data_owned(
+        &self,
+        port: &DreamPort,
+    ) -> Result<Option<SelectedPortDataSnapshot>, PortIdentityError> {
+        let port_id = self.require_local_port(port)?;
+        if !self.port_exists(port_id) {
+            return Ok(None);
+        }
+        Ok(Some(match self.port_data.get(&port_id) {
+            Some(data) => SelectedPortDataSnapshot::Value(data.clone()),
+            None => SelectedPortDataSnapshot::Undefined,
+        }))
+    }
+}
