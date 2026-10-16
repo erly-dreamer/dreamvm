@@ -535,3 +535,77 @@ clean(L,C,A) -> gen_tcp:close(C),gen_tcp:close(A),gen_tcp:close(L).
     );
     assert_eq!(verdict(&run_probe(SOURCE, true)), stock);
 }
+
+#[test]
+fn linked_prim_inet_fdopen_keeps_read_side_after_write_failure() {
+    const SOURCE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok,L}=gen_tcp:listen(0,[binary,{active,false}]), {ok,P}=inet:port(L),
+    {ok,C}=gen_tcp:connect({127,0,0,1},P,[binary,{active,false}],3000),
+    {ok,A}=gen_tcp:accept(L,3000), {ok,Fd}=prim_inet:getfd(C), true=is_integer(Fd),
+    {ok,W}=prim_inet:fdopen(tcp,inet,stream,Fd),
+    ok=prim_inet:setopts(W,[{mode,binary},{active,false}]),
+    ok=prim_inet:shutdown(C,write),
+    First=prim_inet:send(W,<<"closed-write">>),
+    Second=prim_inet:send(W,<<"closed-again">>),
+    ok=gen_tcp:send(A,<<"read-stays-open">>),
+    Read=prim_inet:recv(W,0,3000),
+    io:format("FD_WRITE_TERMINAL=~0p~n",[{First,Second,Read,prim_inet:getfd(W) =:= {ok,Fd}}]),
+    prim_inet:close(W),gen_tcp:close(C),gen_tcp:close(A),gen_tcp:close(L).
+"#;
+    let stock = verdict(&run_probe(SOURCE, false));
+    assert_eq!(
+        stock,
+        "FD_WRITE_TERMINAL={{error,closed},{error,closed},{ok,<<\"read-stays-open\">>},true}"
+    );
+    assert_eq!(verdict(&run_probe(SOURCE, true)), stock);
+}
+
+#[test]
+fn linked_prim_inet_fdopen_retains_unconnected_setup_owner() {
+    const SOURCE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok,Raw}=socket:open(inet,stream,tcp), {ok,Fd}=socket:getopt(Raw,otp,fd), true=is_integer(Fd),
+    {ok,W}=prim_inet:fdopen(tcp,inet,stream,Fd,false),
+    ok=prim_inet:setopts(W,[{mode,binary},{active,false},{reuseaddr,true}]),
+    {ok,P}=prim_inet:bind(W,{127,0,0,1},0),
+    ok=prim_inet:listen(W,5), {ok,{{127,0,0,1},P}}=prim_inet:sockname(W),
+    {ok,C}=gen_tcp:connect({127,0,0,1},P,[binary,{active,false}],3000),
+    {ok,A}=prim_inet:accept(W,3000), ok=gen_tcp:send(C,<<"external-listener">>),
+    {ok,<<"external-listener">>}=prim_inet:recv(A,0,3000),
+    ok=prim_inet:close(A),ok=prim_inet:close(W),
+    io:format("FD_LISTENER=~0p~n",[{socket:getopt(Raw,socket,type),socket:getopt(Raw,otp,fd) =:= {ok,Fd}}]),
+    gen_tcp:close(C),socket:close(Raw),
+    {ok,L}=gen_tcp:listen(0,[binary,{active,false}]), {ok,LP}=inet:port(L),
+    {ok,RawC}=socket:open(inet,stream,tcp), {ok,CFd}=socket:getopt(RawC,otp,fd),
+    {ok,CW}=prim_inet:fdopen(tcp,inet,stream,CFd,false),
+    ok=prim_inet:setopts(CW,[{mode,binary},{active,false}]),
+    ok=prim_inet:connect(CW,{127,0,0,1},LP,3000), {ok,CA}=gen_tcp:accept(L,3000),
+    ok=gen_tcp:send(CA,<<"external-connect">>), {ok,<<"external-connect">>}=prim_inet:recv(CW,0,3000),
+    ok=prim_inet:close(CW),
+    io:format("FD_CONNECT=~0p~n",[{socket:getopt(RawC,socket,type),socket:getopt(RawC,otp,fd) =:= {ok,CFd}}]),
+    gen_tcp:close(CA),gen_tcp:close(L),socket:close(RawC),
+    {ok,RawU}=socket:open(inet,dgram,udp), {ok,UFd}=socket:getopt(RawU,otp,fd),
+    {ok,UW}=prim_inet:fdopen(udp,inet,dgram,UFd,false),
+    ok=prim_inet:setopts(UW,[{mode,binary},{active,false}]),
+    {ok,UP}=prim_inet:bind(UW,{127,0,0,1},0),
+    {ok,U}=gen_udp:open(0,[binary,{active,false}]),
+    ok=gen_udp:send(U,{127,0,0,1},UP,<<"external-bind">>),
+    {ok,{_,_,<<"external-bind">>}}=prim_inet:recvfrom(UW,0,3000),
+    ok=prim_inet:close(UW),
+    io:format("FD_DATAGRAM_BIND=~0p~n",[{socket:getopt(RawU,socket,type),socket:getopt(RawU,otp,fd) =:= {ok,UFd}}]),
+    gen_udp:close(U),socket:close(RawU).
+"#;
+    let stock = verdict(&run_probe(SOURCE, false));
+    assert_eq!(
+        stock,
+        concat!(
+            "FD_LISTENER={{ok,stream},true}\n",
+            "FD_CONNECT={{ok,stream},true}\n",
+            "FD_DATAGRAM_BIND={{ok,dgram},true}"
+        )
+    );
+    assert_eq!(verdict(&run_probe(SOURCE, true)), stock);
+}

@@ -125,6 +125,30 @@ impl std::os::fd::AsRawFd for SocketDescriptor {
     }
 }
 
+/// Re-poll a read or write that failed with a transient errno.
+///
+/// `inet_drv.c` never reports `EAGAIN`/`EWOULDBLOCK` to the socket owner: the
+/// input callback answers 0 and stays armed, send and accept do the same, and
+/// send also loops on `EINTR` (`tcp_inet_input`, `tcp_sendv`, `tcp_inet_ctl`
+/// accept). A read or write here that surfaces either must therefore retry
+/// (`Interrupted`) or re-arm (`WouldBlock`) rather than become a
+/// `{tcp_error, S, Reason}` or `{error, Reason}`.
+fn poll_retrying_transient<T>(
+    cx: &mut Context<'_>,
+    mut attempt: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<T>>,
+) -> Poll<std::io::Result<T>> {
+    loop {
+        match attempt(cx) {
+            Poll::Ready(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Poll::Ready(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// A connected classic-socket read half. Delegates `AsyncRead` to the concrete
 /// TCP or Unix half so the framing and active-mode reader code is unaware of the
 /// address family.
@@ -141,9 +165,10 @@ impl AsyncRead for OwnedReadHalf {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            OwnedReadHalf::Tcp(s) => Pin::new(s).poll_read(cx, buf),
-            OwnedReadHalf::Unix(s) => Pin::new(s).poll_read(cx, buf),
+        let this = self.get_mut();
+        poll_retrying_transient(cx, |cx| match this {
+            OwnedReadHalf::Tcp(s) => Pin::new(&mut *s).poll_read(cx, buf),
+            OwnedReadHalf::Unix(s) => Pin::new(&mut *s).poll_read(cx, buf),
             OwnedReadHalf::External(socket) => {
                 let length = std::task::ready!(socket.poll_read(cx, buf.initialize_unfilled()))?;
                 buf.advance(length);
@@ -259,10 +284,11 @@ impl AsyncWrite for OwnedWriteHalf {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut().0.as_mut() {
+        let this = self.get_mut();
+        poll_retrying_transient(cx, |cx| match this.0.as_mut() {
+            Some(WriteHalfKind::Tcp(s)) => Pin::new(&mut *s).poll_write(cx, buf),
+            Some(WriteHalfKind::Unix(s)) => Pin::new(&mut *s).poll_write(cx, buf),
             Some(WriteHalfKind::External(s)) => s.poll_write(cx, buf),
-            Some(WriteHalfKind::Tcp(s)) => Pin::new(s).poll_write(cx, buf),
-            Some(WriteHalfKind::Unix(s)) => Pin::new(s).poll_write(cx, buf),
             Some(WriteHalfKind::Registered(socket, _)) => loop {
                 let mut ready = std::task::ready!(socket.poll_write_ready(cx))?;
                 match ready.try_io(|socket| std::io::Write::write(&mut socket.get_ref(), buf)) {
@@ -766,16 +792,14 @@ impl DatagramSocket {
         }
     }
 
-    pub(crate) async fn send(&self, bytes: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Self::External(io) => std::future::poll_fn(|cx| io.poll_write(cx, bytes)).await,
-            Self::Inet(io) => io.send(bytes).await,
-            Self::Unix(io) => io.send(bytes).await,
-            Self::Registered(io) => {
-                io.async_io(tokio::io::Interest::WRITABLE, |io| io.send(bytes))
-                    .await
-            }
-            Self::Sctp(_) => Err(unsupported_for_sctp()),
+    /// One non-blocking send on the connected peer. OTP's inet driver never
+    /// parks a datagram send: a full send buffer answers `{error, eagain}`
+    /// (`packet_inet_command`), so there is no writability wait to outlive a
+    /// close or a killed caller. `EINTR` is reported too, as OTP's UDP branch
+    /// replies with the errno unretried.
+    pub(crate) fn send(&self, bytes: &[u8]) -> std::io::Result<usize> {
+        if matches!(self, Self::Sctp(_)) {
+            return Err(unsupported_for_sctp());
         }
         nix::sys::socket::send(self.as_raw_fd(), bytes, nix::sys::socket::MsgFlags::empty())
             .map_err(std::io::Error::from)
@@ -835,7 +859,13 @@ impl DatagramSocket {
     /// source address.
     pub(crate) async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            DatagramSocket::External(s) => std::future::poll_fn(|cx| s.poll_read(cx, buf)).await,
+            DatagramSocket::External(s) => {
+                s.async_io(tokio::io::Interest::READABLE, || {
+                    nix::sys::socket::recv(s.as_raw_fd(), buf, nix::sys::socket::MsgFlags::empty())
+                        .map_err(std::io::Error::from)
+                })
+                .await
+            }
             DatagramSocket::Inet(s) => s.recv(buf).await,
             DatagramSocket::Registered(s) => {
                 s.async_io(tokio::io::Interest::READABLE, |socket| {
@@ -896,13 +926,15 @@ impl DatagramSocket {
                     Endpoint::Unix(path) => crate::raw_sockopt::sendto_local_address(path)
                         .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?,
                 };
-                s.async_io(tokio::io::Interest::WRITABLE, || {
-                    crate::raw_sockopt::sendto_ordinal(s.as_raw_fd(), data, 0, &address)
-                })
-                .await
+                crate::raw_sockopt::sendto_ordinal(s.as_raw_fd(), data, 0, &address)
             }
-
-            (DatagramSocket::Inet(s), Endpoint::Inet(addr)) => s.send_to(data, *addr).await,
+            // The syscalls bypass Tokio's readiness cache on purpose: a
+            // cleared writable edge would otherwise answer `eagain` for a
+            // socket the kernel would accept.
+            (DatagramSocket::Inet(s), Endpoint::Inet(addr)) => {
+                rustix::net::sendto(s, data, rustix::net::SendFlags::empty(), addr)
+                    .map_err(std::io::Error::from)
+            }
             (DatagramSocket::Registered(s), Endpoint::Inet(addr)) => {
                 let address = socket2::SockAddr::from(*addr);
                 s.get_ref().send_to(data, &address)
@@ -2595,9 +2627,11 @@ impl SocketState {
         stream: AcceptedStream,
         owner: Option<Pid>,
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let stream = match stream {
-            AcceptedStream::External(io) => return Self::from_external(io, owner, io_accounting),
+            AcceptedStream::External(io) => {
+                return Ok(Self::from_external(io, owner, io_accounting));
+            }
             stream => stream,
         };
         // Cache addresses before splitting the stream. Both calls are sync
@@ -2609,8 +2643,7 @@ impl SocketState {
             stream
                 .owned_fd()
                 .expect("ordinary stream owns its descriptor")
-                .try_clone_to_owned()
-                .expect("fd dup for socket options"),
+                .try_clone_to_owned()?,
         ));
         Ok(Self::with_descriptor(
             stream,
@@ -2618,20 +2651,6 @@ impl SocketState {
             io_accounting,
             socket_fd,
         ))
-    }
-
-    pub(crate) fn from_external(
-        stream: Arc<crate::socket_descriptor::ClassicExternalSocket>,
-        owner: Option<Pid>,
-        io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
-    ) -> Self {
-        let descriptor = Arc::new(SocketDescriptor::External(Arc::clone(&stream)));
-        Self::with_descriptor(
-            AcceptedStream::External(stream),
-            owner,
-            io_accounting,
-            descriptor,
-        )
     }
 
     pub(crate) fn from_external(
