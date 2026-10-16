@@ -93899,69 +93899,96 @@ impl ProcessKernel {
                     kind,
                     ack,
                 } => {
-                    use dreamvm_resources::SelectedTimerArmResult;
-                    let admitted = self.with_rescheduled_resident_mut(pid, |process| {
-                        if matches!(
-                            process.status,
-                            ProcessStatus::Exiting(_) | ProcessStatus::Exited
-                        ) {
-                            return Err(());
-                        }
-                        process.prepare_recipient_bif_timer()
-                    }) == Some(Ok(()));
-                    if !admitted || self.state.reserve_selected_timer_insertion().is_err() {
-                        ack.complete(SelectedTimerArmResult::SystemLimit);
+                    #[cfg(not(feature = "beam"))]
+                    {
+                        let _ = (deadline, kind);
+                        drop(ack);
                         if let Some(incident) = retire_selected_send_values(payload) {
                             crate::host_attachment::retire_panic_contained(incident);
                         }
-                        continue;
                     }
-                    let reference = self.state.reserve_selected_timer_ref();
-                    let payload = match build_selected_timer_payload(
-                        &self.state,
-                        &reference,
-                        payload,
-                        kind,
-                    ) {
-                        Ok(payload) => payload,
-                        Err(_) => {
-                            ack.complete(SelectedTimerArmResult::SystemLimit);
+                    #[cfg(feature = "beam")]
+                    {
+                        use dreamvm_resources::SelectedTimerArmResult;
+                        let admitted = self
+                            .with_rescheduled_resident_mut(pid, |process| {
+                                if matches!(
+                                    process.status,
+                                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                                ) {
+                                    return None;
+                                }
+                                Some(process.prepare_recipient_bif_timer())
+                            })
+                            .flatten();
+                        if admitted.is_none() {
+                            // Target retirement selects the original no-timer Ref.
+                            drop(ack);
+                            if let Some(incident) = retire_selected_send_values(payload) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
                             continue;
                         }
-                    };
-                    if let Err((_reference, _destination, payload)) =
-                        self.state.commit_selected_timer(
-                            reference.clone(),
-                            deadline,
-                            dreamvm_timer::SelectedTimerDestination::Pid(pid.clone()),
+                        if admitted == Some(Err(()))
+                            || self.state.reserve_selected_timer_insertion().is_err()
+                        {
+                            ack.complete(SelectedTimerArmResult::SystemLimit);
+                            if let Some(incident) = retire_selected_send_values(payload) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            continue;
+                        }
+                        let reference = self.state.reserve_selected_timer_ref();
+                        let payload = match build_selected_timer_payload(
+                            &self.state,
+                            &reference,
                             payload,
                             kind,
-                        )
-                    {
-                        ack.complete(SelectedTimerArmResult::SystemLimit);
-                        if let Some(incident) = retire_selected_send_values(payload) {
-                            crate::host_attachment::retire_panic_contained(incident);
+                        ) {
+                            Ok(payload) => payload,
+                            Err(_) => {
+                                ack.complete(SelectedTimerArmResult::SystemLimit);
+                                continue;
+                            }
+                        };
+                        if let Err((_reference, _destination, payload)) =
+                            self.state.commit_selected_timer(
+                                reference.clone(),
+                                deadline,
+                                dreamvm_timer::SelectedTimerDestination::Pid(pid.clone()),
+                                payload,
+                                kind,
+                            )
+                        {
+                            ack.complete(SelectedTimerArmResult::SystemLimit);
+                            if let Some(incident) = retire_selected_send_values(payload) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            continue;
                         }
-                        continue;
+                        let held = self
+                            .with_resident(pid, |process| process.is_suspended())
+                            .unwrap_or(false);
+                        let entry = if held {
+                            dreamvm_process::ResidentBifTimer::Paused(
+                                self.state
+                                    .timers_mut()
+                                    .take_selected_for_pause(
+                                        &reference,
+                                        pid,
+                                        dreamvm_timer::now_ms(),
+                                    )
+                                    .expect("the exact recipient owns its newly committed timer"),
+                            )
+                        } else {
+                            dreamvm_process::ResidentBifTimer::Active
+                        };
+                        self.with_rescheduled_resident_mut(pid, |process| {
+                            process.commit_recipient_bif_timer(reference.clone(), entry)
+                        })
+                        .expect("the original timer recipient retains its admitted slot");
+                        ack.complete(SelectedTimerArmResult::Armed(reference));
                     }
-                    let held = self
-                        .with_resident(pid, |process| process.is_suspended())
-                        .unwrap_or(false);
-                    let entry = if held {
-                        dreamvm_process::ResidentBifTimer::Paused(
-                            self.state
-                                .timers_mut()
-                                .take_selected_for_pause(&reference, pid, dreamvm_timer::now_ms())
-                                .expect("the exact recipient owns its newly committed timer"),
-                        )
-                    } else {
-                        dreamvm_process::ResidentBifTimer::Active
-                    };
-                    self.with_rescheduled_resident_mut(pid, |process| {
-                        process.commit_recipient_bif_timer(reference.clone(), entry)
-                    })
-                    .expect("the original timer recipient retains its admitted slot");
-                    ack.complete(SelectedTimerArmResult::Armed(reference));
                 }
 
                 Signal::ProcessSuspensionRequest {
