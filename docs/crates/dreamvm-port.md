@@ -132,32 +132,36 @@ The table includes these descriptors in `ports/0`, info, connect, monitor,
 close, owner-exit, and shutdown bookkeeping under the same VM-owned Port
 identity. The selected control boundary prepares an unpublished socket and
 exact reply bytes for `INET_REQ_OPEN`, then installs the socket only after the
-caller result is committed. `INET_REQ_SETOPTS` now stages the descriptor-local
-header, mode, delivery, buffer, packet, packet-size, exit-on-close, and line
-delimiter fields in one copied state before committing its success reply. OTP
-ignores a trailing 1-4 option bytes, and the selected parser does too. An
-unknown complete option returns `einval` while committing its valid prefix.
-`INET_REQ_GETOPTS` reads back the supported descriptor-local fields in request
-order, with OTP's 64 KiB reply bound and full `einval` reply for an invalid ID.
-`INET_REQ_NAME` reads the sole socket's local address into OTP's family, port,
-and address byte grammar; an unopened socket keeps OTP's `ebadf` reply.
-`INET_REQ_GETTYPE` reads the family and actual socket type committed by OPEN.
-Before OPEN it returns `einval`, and request data is ignored.
-`INET_REQ_GETSTATUS` reads the same descriptor's OTP state word: unopened 0,
-open or bound 1, listening 9. It also ignores request data.
-Selected `INET_REQ_BIND` first parses an owned address. The scheduler admits
-the exact direct-port trap before the port table binds its sole socket, then
-stores the private reply in the trap recipe. Destination refusal rebuilds
-from those saved bytes without replaying the host bind. A stale socket
-generation produces the private bad-port reply without a syscall.
-Selected TCP `INET_REQ_LISTEN` validates the unsigned two-byte backlog and
-socket generation without a host effect. The scheduler admits a trap before
-calling `listen(2)` on that same socket, then saves the private success or
-errno reply for destination retry. The descriptor enters listening state only
-after a successful host result. An unopened TCP or UDP driver returns the
-private bad-port reply.
-Socket and event options, later control commands, and port commands remain
-required before pure BEAM `prim_inet` can use these slots end to end.
+caller result is committed. Later setup controls retain one original host
+result and preallocated reply at the Home FIFO head while same-Port backing
+admission is refused. TCP CONNECT shares the original registered descriptor
+with its sole accepted wait; successful promotion retires that wait before
+re-registering the same socket, preserving options, ownership and membership.
+UDP CONNECT is synchronous and retains its original reconnect source at that
+Home head. No descriptor clone, locator row or second live membership is
+introduced by promotion.
+
+Raw TCP RECV and UDP RECVFROM admit the original descriptor's passive permit
+and u16 async reference before publishing acceptance. Caller death discards
+only its reply; completion, timeout and close release the original permit.
+The existing multiaccept queue is independent. Pending descriptor operations
+use one-pass nominated polling, gated by the original installed-seat count;
+ready receipts enter the existing delivery FIFO once. Cohort storage is
+reserved before withdrawal against the stable installed-seat bound.
+
+SETOPTS applies its original accepted prefix against the current same-generation
+socket after activity callbacks, preserving concurrent unrelated local fields.
+Its passive notices retain VM-scoped admission and bind the current Port owner
+before effects. Invalid complete records return EINVAL after the valid prefix;
+OTP's trailing incomplete fixed-width suffix remains ignored. Before OPEN,
+kernel records are accepted without effects. GETOPTS, NAME/PEER, GETTYPE,
+GETSTATUS and GETSTAT reuse actual descriptor state or canonical backing.
+TCP shutdown and UDP/TCP commands reuse the original socket owners.
+
+The remaining direct protocol includes FDOPEN/IGNOREFD, TCP UNRECV, fake
+address aliases, legacy interface/service controls, UDP disconnect and variable
+option tails. Canonical high-level socket support does not close these raw
+linked-driver operations.
 
 The selected lexical boundary represents each live operation with a
 purpose-specific `ResidentPortCall`: listing, open, command, control, close,

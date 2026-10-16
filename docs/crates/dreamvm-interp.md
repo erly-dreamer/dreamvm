@@ -1254,8 +1254,13 @@ process context instead of entering the stateless dispatcher.
 A local call into an ordinary registered public provider retains its selected
 call at the exact callee entry. On replay that entry marker validates the same
 activated owner, function, arity and provider before consuming the completed
-holder. It does not advance into the preloaded bytecode fallback or repeat the
-local call's frame and trace admission.
+holder. A provider's NotHandled result may instead enter the retained BEAM
+body only at that exact local replacement marker, before any terminal, pinned
+result or retirement effect exists. The same request, dispatch owner, IP,
+function, arity, tail role and immutable marker successor must still match.
+Canonical holder retirement precedes advancing past the marker; the original
+entry charge, caller frame, code lease and named-entry trace receipt remain.
+Other dispatch sites preserve their existing failure behavior.
 
 Resident transaction failure withdraws an abandoned Rustler call holder before
 publishing its replacement exception. The existing contained-drop boundary

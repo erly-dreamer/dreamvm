@@ -141,34 +141,34 @@ socket, following pinned `inet_drv.c::tcp_inet_start` and `udp_inet_start`;
 `INET_REQ_OPEN` opens the socket later. `dreamvm-port` retains it under the
 BEAM Port identity. The selected open control prepares a socket without
 publishing it, so a refused caller result drops only the candidate socket.
-The selected SETOPTS descriptor-local fields also commit after the caller
-result, and GETOPTS reads those same fields from the port descriptor. Socket
-NAME reads its local address without changing state. GETTYPE reads the family
-and actual socket type from the committed OPEN descriptor. GETSTATUS reads the
-descriptor state set by OPEN and LISTEN. Socket and event
-options, later control and command operations still
-need their selected producer and scheduler terminal before that route has
-public parity.
-The linked descriptor shares a runnable-port activity count with its prepared
-ordinary control guard. That guard reserves a bounded active/inactive pair
-after preparing its exact reply and effect, then records the pair around the
-committed callback. A rejected result leaves the descriptor and profile stream
-unchanged. The scheduler adds the caller pair for `exclusive` profiling and
-drains the VM-wide order before further BEAM dispatch.
-System-profile ETF output to a linked inet Port follows OTP's ordinary driver
-command callback. The selected descriptor currently reaches only Unopened,
-Open, and Listening, where that output has no connected send effect. The Port
-table records this as an explicit no-output disposition. Adding a connected
-descriptor state must provide its prepared output effect before profile events
-may be committed to it.
-The descriptor can parse OTP's bind address tags into a source-free request;
-its one-shot bind method is available only after the scheduler has admitted
-the effect and will reject a stale socket generation without a host syscall.
-The TCP LISTEN request similarly holds an unsigned backlog and socket
-generation. Its host effect updates the sole descriptor to listening only on
-success; the selected control route admits and saves its reply through a trap.
-Existing Rust-native public socket entry points remain their current owners
-until the linked protocol can replace their complete consumer path.
+Linked TCP CONNECT and LISTEN, UDP BIND and CONNECT, and passive receive
+use that same descriptor and Port. Successful setup promotes only its backing
+into the existing canonical socket owner. Host success remains behind the
+original Home reply barrier until backing admission succeeds; destination
+refusal never repeats the syscall. TCP CONNECT preserves its opened socket on
+host error and closes it on timeout. Accepted receives retain the original
+passive slot through caller death, discarding only the dead caller's reply.
+Listener accepts retain their distinct multiaccept queue.
+
+Raw SETOPTS applies the admitted prefix in its original order. Kernel options
+before OPEN are accepted but ignored, as in the OTP driver; after OPEN they
+operate on the same socket. A later malformed or rejected option preserves
+earlier effects. GETOPTS reads the original local fields and actual kernel
+options. NAME, PEER, GETTYPE, GETSTATUS, GETSTAT and output subscriptions use
+the original descriptor or promoted backing. TCP and UDP commands reuse the
+existing framing and datagram delivery owners.
+
+Original activity admission precedes host effects. Observer activation runs
+outside the table loan, then the consumed callback requalifies its exact Port,
+descriptor generation and state. SETOPTS reads current local fields and binds
+passive notices to the current same-Port owner under the original VM notice
+credit. Captured-caller async replies keep their original recipient. Independent
+sources retire outside loans even after callback or destructor panic.
+
+The direct protocol remains partial. FD adoption and readiness withdrawal,
+TCP UNRECV, fake address aliases, legacy interface and service queries,
+UDP disconnect, and remaining variable option records still need their original
+protocol consumers. These are not completed by canonical high-level birth.
 
 ## Runtime model
 
@@ -1323,10 +1323,11 @@ claims that the behavior is permanently out of scope.
   socket callbacks use the original scheduler for driver effects. Native Rust
   Resource adapters remain a separate typed boundary. This supported birth
   path does not complete direct `prim_inet:open/3,4`: the linked `tcp_inet`
-  and `udp_inet` descriptor protocol has OPEN, local option and state controls,
-  but its complete lifecycle and command protocol remain incomplete. The
-  direct-driver gap must close through that original descriptor protocol,
-  rather than a Resource-returning replacement for OTP's port guards.
+  and `udp_inet` route now reuses the original descriptor for setup, connected
+  commands, receives and options. FDOPEN/IGNOREFD, UNRECV, address aliases,
+  legacy interface/service controls, UDP disconnect and remaining variable
+  option records remain incomplete. These must close through the original
+  descriptor protocol, rather than a Resource-returning replacement.
 - `gen_sctp` is hosted natively (see the supported surface above) with three
   deliberate boundaries. The default selected composition has no direct
   `gen_sctp:controlling_process/2` provider row; the interpreter admits the
