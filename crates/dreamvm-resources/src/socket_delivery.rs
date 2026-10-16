@@ -83,6 +83,7 @@ use dreamvm_term::{
 use dreamvm_term::{Pid, VmIdentityDomain};
 
 use crate::http_delivery::HttpParsed;
+use crate::native_message_inbox::DrainDisposition;
 
 /// The exact socket identity published in an active delivery.
 /// Classic inet sockets use their canonical VM port; modern and native
@@ -1740,19 +1741,26 @@ impl SocketDeliveryRegistry {
     /// Panics if a saved drain decision has no corresponding original notice,
     /// or if the supplied owner predicate panics.
     pub fn drain_where(&self, owner_keep: impl Fn(&Pid) -> bool) -> Vec<PendingDelivery> {
-        self.drain_where_with_driver_home(owner_keep, None)
+        self.drain_where_with_driver_home(|owner| owner_keep(owner).into(), None)
     }
 
     /// Drain ordinary recipients and original driver notices for one restored Home.
+    ///
+    /// `owner_class` may also `Discard` a queued control notice whose recipient
+    /// no longer exists in the VM. Such a notice is resident on no scheduler,
+    /// so leaving it would strand it, and the slow drain path, for the VM's
+    /// lifetime. A discarded `Closed` receipt is settled as if its recipient
+    /// vanished. Socket readers are still only ever taken or left.
     ///
     /// # Panics
     /// The owner predicate may panic; every selection is computed before withdrawal.
     #[doc(hidden)]
     pub fn drain_where_with_driver_home(
         &self,
-        owner_keep: impl Fn(&Pid) -> bool,
+        owner_class: impl Fn(&Pid) -> DrainDisposition,
         home: Option<usize>,
     ) -> Vec<PendingDelivery> {
+        let owner_keep = |owner: &Pid| owner_class(owner) == DrainDisposition::Take;
         if self.registered_count.load(Ordering::Relaxed) == 0
             && self.pending_passive_count.load(Ordering::Relaxed) == 0
         {
@@ -1776,7 +1784,7 @@ impl SocketDeliveryRegistry {
         // gone, and the recovered guard a later caller sees would be silently
         // short. Deciding first keeps the queue intact through a panic, and the
         // partition below is infallible.
-        let selected: Vec<bool> = reg
+        let selected: Vec<DrainDisposition> = reg
             .pending_passive
             .iter()
             .map(|pending| {
@@ -1784,24 +1792,27 @@ impl SocketDeliveryRegistry {
                 if reg.held_inet_reply_owner.as_ref() == Some(&pending.owner)
                     && matches!(pending.notice, PreparedSocketNoticeKind::InetReply { .. })
                 {
-                    return false;
+                    return DrainDisposition::Leave;
                 }
                 match &pending.notice {
                     PreparedSocketNoticeKind::DriverFailure { home: original, .. } => {
-                        home == Some(*original)
+                        (home == Some(*original)).into()
                     }
-                    _ => owner_keep(&pending.owner),
+                    _ => owner_class(&pending.owner),
                 }
             })
             .collect();
+        let mut discarded = Vec::new();
         // Retain the queue allocation promised to accepted subscription credits.
         // The original population is visited once, preserving kept FIFO order.
-        for chosen in selected {
+        for disposition in selected {
             let pending = reg
                 .pending_passive
                 .pop_front()
                 .expect("one decision names one original notice");
-            if chosen {
+            if disposition == DrainDisposition::Discard {
+                discarded.push(pending);
+            } else if disposition == DrainDisposition::Take {
                 out.push(PendingDelivery {
                     owner: pending.owner,
                     socket: pending.socket,
@@ -1980,6 +1991,13 @@ impl SocketDeliveryRegistry {
             }
         }
 
+        drop(reg);
+        // Settle outside the registry lock: completion runs the scheduler wake.
+        for pending in discarded {
+            if let PreparedSocketNoticeKind::Closed { receipt } = pending.notice {
+                receipt.complete();
+            }
+        }
         out
     }
 }
@@ -4107,6 +4125,33 @@ mod tests {
         assert!(receipt.is_published());
         assert_eq!(reg.inner.lock().unwrap().reserved_notices, 0);
         assert!(reg.drain().is_empty());
+    }
+
+    #[test]
+    fn notices_for_an_exited_owner_are_discarded_and_settled() {
+        let reg = Arc::new(test_registry());
+        let owner = test_pid(&reg, 42);
+        let port = reg.identity_domain.mint_port(7).expect("local port");
+        let (closed, receipt) =
+            SocketDeliveryRegistry::prepare_tcp_closed_notice(&reg, owner.clone(), port).unwrap();
+        closed.commit();
+        assert!(reg.notify_passive(owner.clone(), dummy_socket_ref(), SocketKind::Tcp));
+
+        // A sibling scheduler's process stays queued.
+        assert!(
+            reg.drain_where_with_driver_home(|_| DrainDisposition::Leave, None)
+                .is_empty()
+        );
+        assert_eq!(reg.pending_passive_count.load(Ordering::Relaxed), 2);
+        assert!(!receipt.is_published());
+
+        // A process that left the VM can never take them: drop, do not strand.
+        assert!(
+            reg.drain_where_with_driver_home(|_| DrainDisposition::Discard, None)
+                .is_empty()
+        );
+        assert_eq!(reg.pending_passive_count.load(Ordering::Relaxed), 0);
+        assert!(receipt.is_published(), "a discarded Closed receipt settles");
     }
 
     #[test]

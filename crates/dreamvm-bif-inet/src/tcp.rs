@@ -3320,7 +3320,20 @@ pub fn bif_send_2_selected<'call>(
     } else {
         data
     };
-    let sending = crate::resource::socket_send_port_command(&inner, data, command_bytes);
+    // The write is committed once admitted: like OTP's driver queue it finishes
+    // even if the sender dies or times out while the peer is slow. Cancelling it
+    // mid-frame would splice the next sender's bytes onto a truncated packet.
+    let sending = dreamvm_resources::native_trap::run_detached(
+        crate::resource::socket_send_port_command(&inner, data, command_bytes),
+    );
+    let sending = async move {
+        sending.await.unwrap_or_else(|| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "send task ended",
+            ))
+        })
+    };
     match trap_io_build(
         async move {
             let result = match send_timeout_ms {

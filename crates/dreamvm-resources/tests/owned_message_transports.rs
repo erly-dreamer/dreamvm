@@ -233,6 +233,26 @@ fn distribution_message_variants_retain_destination_and_delivery_metadata() {
 }
 
 #[test]
+fn native_inbox_discards_messages_for_pids_that_left_the_vm() {
+    use dreamvm_resources::native_message_inbox::DrainDisposition;
+    let inbox = NativeMessageInbox::new();
+    inbox.push(pid(4), message("live", StagedToken::Preserve, false));
+    inbox.push(pid(5), message("sibling", StagedToken::Preserve, false));
+    inbox.push(pid(6), message("dead", StagedToken::Preserve, false));
+
+    let taken = inbox.drain_where(|to| match to {
+        to if to == &pid(4) => DrainDisposition::Take,
+        to if to == &pid(5) => DrainDisposition::Leave,
+        _ => DrainDisposition::Discard,
+    });
+
+    assert_eq!(taken.len(), 1);
+    assert_eq!(inbox.len(), 1, "only the sibling's message stays queued");
+    let remaining = inbox.drain_where(|_| true.into());
+    assert_eq!(remaining[0].to, pid(5));
+}
+
+#[test]
 fn native_inbox_cancellation_and_selective_drain_keep_exact_owners() {
     let inbox = NativeMessageInbox::new();
     let kept_owner = message("kept", StagedToken::Preserve, false);
@@ -245,7 +265,7 @@ fn native_inbox_cancellation_and_selective_drain_keep_exact_owners() {
     );
 
     assert_eq!(inbox.remove_where(|entry| entry.to == pid(5)), 1);
-    let drained = inbox.drain_where(|to| to == &pid(4));
+    let drained = inbox.drain_where(|to| (to == &pid(4)).into());
     assert_eq!(drained.len(), 1);
     assert_eq!(
         drained[0]

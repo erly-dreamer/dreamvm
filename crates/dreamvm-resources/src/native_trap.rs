@@ -29,6 +29,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -36,6 +37,7 @@ use dreamvm_error::{ResumeRecipe, TrapCompletion};
 
 use crate::async_bif;
 use crate::cancel::{CancelOnDrop, CancelToken};
+use crate::native_panic::CaughtDispatch;
 use crate::socket_delivery::{self, SocketDeliveryWaker};
 
 // Keep the original future's cancellation destructor in its admission context.
@@ -50,6 +52,9 @@ impl<F: Future> Future for AccountedFuture<F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
+        // A panic in the host future is contained by its Tokio task, so the
+        // daemon panic hook must not treat it as a VM crash.
+        let _caught = CaughtDispatch::new();
         let _scope = this
             .context
             .as_ref()
@@ -70,6 +75,30 @@ impl<F> Drop for AccountedFuture<F> {
             .map(dreamvm_alloc::AccountingContext::enter);
         drop(self.future.take());
     }
+}
+
+/// Run `future` to completion on its own task, even if the caller is dropped.
+///
+/// A host trap aborts its producer when the parked process dies. That is right
+/// for a wait with no effect yet (accept, recv, a command parked on a busy
+/// port), but wrong for a write that has been admitted: OTP hands such bytes to
+/// the driver queue before the caller waits, so a dying caller cannot truncate
+/// them. Wrapping the admitted part keeps the write whole; the caller sees
+/// `None` only if the detached task panicked or its runtime shut down.
+///
+/// The task starts when the returned future is first polled, which must happen
+/// inside a Tokio runtime (every host trap producer is).
+#[doc(hidden)]
+pub async fn run_detached<F>(future: F) -> Option<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let future = AccountedFuture {
+        future: Some(Box::pin(future)),
+        context: dreamvm_alloc::capture_context(),
+    };
+    tokio::spawn(future).await.ok()
 }
 
 /// Selected admission of one host-valued asynchronous operation.
@@ -97,14 +126,43 @@ pub enum SelectedTrapAdmissionError {
     Storage,
 }
 
-/// Store `data` in `slot`, then fire the completion wake. The store
-/// happens-before the wake (they share the slot's lock), so a scheduler
-/// re-polling on the wake sees the filled slot.
-fn store_and_wake<T>(slot: &Arc<Mutex<Option<T>>>, wake: &SocketDeliveryWaker, data: T) {
+/// Publish `data` in `slot`. The producer's [`ProducerExit`] then wakes the
+/// scheduler when its body ends, so a re-polling scheduler sees the filled slot.
+fn publish<T>(slot: &Arc<Mutex<Option<T>>>, data: T) {
     *slot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(data);
-    wake.wake();
+}
+
+/// Held by a producer body. However the body ends (result stored, cancelled,
+/// or a panic unwinding past the store), it marks the producer ended and then
+/// wakes the scheduler, so a parked caller learns of a dead task promptly.
+///
+/// The flag, not the task handle, is what the trap polls: the wake can arrive
+/// before the runtime marks the handle finished.
+struct ProducerExit {
+    ended: Arc<AtomicBool>,
+    wake: SocketDeliveryWaker,
+}
+
+impl ProducerExit {
+    fn new(wake: SocketDeliveryWaker) -> (Self, Arc<AtomicBool>) {
+        let ended = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                ended: Arc::clone(&ended),
+                wake,
+            },
+            ended,
+        )
+    }
+}
+
+impl Drop for ProducerExit {
+    fn drop(&mut self) {
+        self.ended.store(true, Ordering::Release);
+        self.wake.wake();
+    }
 }
 
 /// The outcome of one trap poll: a filled slot, a genuinely dead producer, or
@@ -144,30 +202,36 @@ fn poll_slot<T>(slot: &Mutex<Option<T>>, is_finished: impl Fn() -> bool) -> Slot
     SlotPoll::Pending
 }
 
-enum TrapProducer {
+enum TrapTask {
     Tokio(tokio::task::JoinHandle<()>),
     Fallback(crate::blocking_pool::FallbackTask<()>),
 }
 
+struct TrapProducer {
+    task: TrapTask,
+    ended: Arc<AtomicBool>,
+}
+
 impl TrapProducer {
     fn is_finished(&self) -> bool {
-        match self {
-            Self::Tokio(handle) => handle.is_finished(),
-            Self::Fallback(handle) => handle.is_finished(),
-        }
+        self.ended.load(Ordering::Acquire)
+            || match &self.task {
+                TrapTask::Tokio(handle) => handle.is_finished(),
+                TrapTask::Fallback(handle) => handle.is_finished(),
+            }
     }
 
     fn poll_finished(&mut self, context: &mut Context<'_>) -> Poll<()> {
-        match self {
-            Self::Tokio(handle) => Pin::new(handle).poll(context).map(|_| ()),
-            Self::Fallback(handle) => Pin::new(handle).poll(context).map(|_| ()),
+        match &mut self.task {
+            TrapTask::Tokio(handle) => Pin::new(handle).poll(context).map(|_| ()),
+            TrapTask::Fallback(handle) => Pin::new(handle).poll(context).map(|_| ()),
         }
     }
 }
 
 impl Drop for TrapProducer {
     fn drop(&mut self) {
-        if let Self::Tokio(handle) = self {
+        if let TrapTask::Tokio(handle) = &self.task {
             // Dropping a JoinHandle otherwise detaches the operation. The
             // original trap owner must cancel its pending async source.
             // Started blocking jobs retain their cooperative cancellation law.
@@ -309,34 +373,41 @@ where
                     .map_err(|_| BlockingSubmitError::Saturated)?,
             };
             let store = Arc::clone(&slot);
-            let worker_wake = wake.clone();
+            let (exit, ended) = ProducerExit::new(wake.clone());
             let worker_cancel = cancel.clone();
             let work = move || {
+                let _exit = exit;
+                // Tokio contains a worker panic; the daemon hook must not
+                // report it as a VM crash.
+                let _caught = CaughtDispatch::new();
                 let _allocation_scope = allocation_context
                     .as_ref()
                     .map(dreamvm_alloc::AccountingContext::enter);
                 if worker_cancel.is_cancelled() {
-                    worker_wake.wake();
                     return;
                 }
                 crate::blocking_pool::run_tracked(accounting.as_deref(), move || {
                     let result = op(worker_cancel, Some(admission));
-                    store_and_wake(&store, &worker_wake, result)
+                    publish(&store, result)
                 })
             };
-            TrapProducer::Tokio(handle.spawn_blocking(work))
+            TrapProducer {
+                task: TrapTask::Tokio(handle.spawn_blocking(work)),
+                ended,
+            }
         }
         Err(_) => {
             let store = Arc::clone(&slot);
-            let worker_wake = wake.clone();
+            let (exit, ended) = ProducerExit::new(wake.clone());
             let op_cancel = cancel.clone();
             let task =
                 crate::blocking_pool::spawn_fallback(accounting.as_deref(), cancel, move || {
+                    let _exit = exit;
                     let _allocation_scope = allocation_context
                         .as_ref()
                         .map(dreamvm_alloc::AccountingContext::enter);
                     let result = op(op_cancel, admission);
-                    store_and_wake(&store, &worker_wake, result)
+                    publish(&store, result)
                 })
                 .map_err(|error| match error {
                     crate::blocking_pool::FallbackSubmitError::Saturated => {
@@ -346,7 +417,10 @@ where
                         BlockingSubmitError::Closed
                     }
                 })?;
-            TrapProducer::Fallback(task)
+            TrapProducer {
+                task: TrapTask::Fallback(task),
+                ended,
+            }
         }
     };
     Ok(BlockingTask { slot, producer })
@@ -433,17 +507,22 @@ where
         let wake = socket_delivery::waker();
         let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
         let store = Arc::clone(&slot);
+        let (exit, ended) = ProducerExit::new(wake);
         let join_handle = handle.spawn(async move {
+            let _exit = exit;
             let data = io.await;
             let _allocation_scope = allocation_context
                 .as_ref()
                 .map(dreamvm_alloc::AccountingContext::enter);
-            store_and_wake(&store, &wake, data);
+            publish(&store, data);
         });
         tracing::trace!(target: "dreamvm_resources::trap", "host_trap_future_resume_armed");
         return Ok(SelectedTrapAdmission::Trap(finish_slot_resume_future(
             slot,
-            TrapProducer::Tokio(join_handle),
+            TrapProducer {
+                task: TrapTask::Tokio(join_handle),
+                ended,
+            },
             None,
             build,
             dead,
@@ -571,6 +650,9 @@ where
     let store = Arc::clone(&slot);
     let worker_cancel = cancel.clone();
     let work = move || {
+        // The worker contains its own panic below, so the daemon hook must not
+        // report it as a VM crash.
+        let _caught = CaughtDispatch::new();
         let _allocation_scope = allocation_context
             .as_ref()
             .map(dreamvm_alloc::AccountingContext::enter);
@@ -621,13 +703,19 @@ where
                     return Err((BlockingSubmitError::Saturated, source));
                 }
             };
-            TrapProducer::Tokio(handle.spawn_blocking(move || {
-                let _admission = admission;
-                crate::blocking_pool::run_tracked(accounting.as_deref(), work)
-            }))
+            TrapProducer {
+                task: TrapTask::Tokio(handle.spawn_blocking(move || {
+                    let _admission = admission;
+                    crate::blocking_pool::run_tracked(accounting.as_deref(), work)
+                })),
+                ended: Arc::new(AtomicBool::new(false)),
+            }
         }
         Err(_) => match crate::blocking_pool::spawn_fallback(accounting.as_deref(), cancel, work) {
-            Ok(task) => TrapProducer::Fallback(task),
+            Ok(task) => TrapProducer {
+                task: TrapTask::Fallback(task),
+                ended: Arc::new(AtomicBool::new(false)),
+            },
             Err(error) => {
                 let source = slot
                     .lock()
@@ -969,5 +1057,132 @@ mod resume_tests {
         async_bif::clear_current_pid();
         crate::blocking_pool::clear_current();
         drop(reservations);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn panicking_blocking_producer_wakes_the_scheduler_for_its_dead_recipe() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&wakes);
+        socket_delivery::current_or_fallback().register_waker(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        async_bif::set_current_pid(test_pid());
+        let dead_built = Arc::new(AtomicUsize::new(0));
+        let built = Arc::clone(&dead_built);
+        let mut future = trap_blocking_resume_future_with(
+            |_cancel| -> u32 { panic!("deliberate native worker panic") },
+            |_| panic!("a panicked worker publishes no result"),
+            move || {
+                built.fetch_add(1, Ordering::SeqCst);
+                return_ok()
+            },
+        )
+        .expect("yielding worker is admitted");
+        async_bif::clear_current_pid();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while wakes.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "a panicking producer never woke the scheduler"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // The wake alone must be enough: no second event arrives to re-poll.
+        let mut context = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            future.as_mut().poll(&mut context),
+            Poll::Ready(TrapCompletion::Resume(_))
+        ));
+        assert_eq!(dead_built.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn contained_worker_panics_are_marked_as_caught_dispatch() {
+        async_bif::set_current_pid(test_pid());
+        let tokio_worker = trap_blocking_resume_future_with(
+            |_cancel| crate::native_panic::in_caught_dispatch(),
+            |caught| {
+                assert!(caught, "tokio blocking worker runs under CaughtDispatch");
+                return_ok()
+            },
+            return_ok,
+        )
+        .expect("yielding worker is admitted");
+        let sourced = trap_blocking_resume_future_with_source(
+            (),
+            |(), _cancel| crate::native_panic::in_caught_dispatch(),
+            |caught, ()| {
+                assert_eq!(
+                    caught,
+                    Some(true),
+                    "source-bearing worker runs under CaughtDispatch"
+                );
+                return_ok()
+            },
+        )
+        .unwrap_or_else(|_| panic!("source-bearing worker is admitted"));
+        async_bif::clear_current_pid();
+        assert!(matches!(
+            await_completion(tokio_worker).await,
+            TrapCompletion::Resume(_)
+        ));
+        assert!(matches!(
+            await_completion(sourced).await,
+            TrapCompletion::Resume(_)
+        ));
+    }
+
+    #[test]
+    fn fallback_worker_panics_are_marked_as_caught_dispatch() {
+        let (seen, observed) = std::sync::mpsc::channel();
+        let task = crate::blocking_pool::spawn_fallback(None, CancelToken::new(), move || {
+            seen.send(crate::native_panic::in_caught_dispatch())
+                .expect("observe fallback worker");
+            panic!("deliberate fallback worker panic")
+        })
+        .unwrap_or_else(|_| panic!("fallback worker is admitted"));
+        assert!(
+            observed
+                .recv_timeout(Duration::from_secs(2))
+                .expect("fallback worker runs"),
+            "the fallback worker contains its panic under CaughtDispatch"
+        );
+        drop(task);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn detached_work_survives_the_death_of_its_trap_owner() {
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let (finished_tx, finished) = tokio::sync::oneshot::channel();
+        async_bif::set_current_pid(test_pid());
+        let admitted = trap_future_resume_host(
+            async move {
+                run_detached(async move {
+                    started_tx.send(()).expect("observe committed write");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    finished_tx.send(()).expect("observe committed write");
+                })
+                .await
+            },
+            || None,
+            |_| return_ok(),
+            return_ok,
+        )
+        .expect("host trap admission");
+        async_bif::clear_current_pid();
+        let SelectedTrapAdmission::Trap(trap) = admitted else {
+            panic!("attributed caller owns the trap");
+        };
+        tokio::time::timeout(Duration::from_secs(2), started)
+            .await
+            .expect("committed work starts")
+            .expect("start signal");
+        // The caller dies while the committed work is still waiting.
+        drop(trap);
+        tokio::time::timeout(Duration::from_secs(2), finished)
+            .await
+            .expect("committed work runs to completion")
+            .expect("detached task reports");
     }
 }

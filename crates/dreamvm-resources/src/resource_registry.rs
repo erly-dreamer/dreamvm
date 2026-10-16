@@ -112,7 +112,7 @@ impl ResourceOwnerRegistry {
             pid: owner,
             key,
             registry: Arc::downgrade(self),
-            lease,
+            lease: Some(lease),
         })
     }
 
@@ -142,7 +142,7 @@ impl ResourceOwnerRegistry {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !owner.lease.active.load(Ordering::Acquire) {
+        if !owner.lease().active.load(Ordering::Acquire) {
             return Err(ResourceOwnerError::OwnerExited);
         }
         self.register_locked(&mut state, owner.key, identity, hook);
@@ -150,7 +150,7 @@ impl ResourceOwnerRegistry {
             registry: Arc::downgrade(self),
             identity,
             owner: owner.key,
-            lease: Arc::clone(&owner.lease),
+            lease: Arc::clone(owner.lease()),
         })
     }
 
@@ -186,7 +186,7 @@ impl ResourceOwnerRegistry {
             .insert(identity, hook);
     }
 
-    fn unregister(&self, identity: usize, lease_owner: LocalPidKey, lease: &Arc<OwnerLease>) {
+    fn unregister(&self, identity: usize, lease_owner: LocalPidKey, lease: Arc<OwnerLease>) {
         let mut state = self
             .state
             .lock()
@@ -201,27 +201,28 @@ impl ResourceOwnerRegistry {
             }
         }
         // Owner exit may already have removed the hook. Its final registration
-        // still retires the exact lease while this same state guard is held.
-        if Arc::strong_count(lease) == 1
-            && state
-                .leases
-                .get(&lease_owner)
-                .is_some_and(|stored| std::ptr::eq(stored.as_ptr(), Arc::as_ptr(lease)))
-        {
-            state.leases.remove(&lease_owner);
-        }
+        // still retires the lease record while this same state guard is held.
+        Self::retire_lease(&mut state, lease_owner, lease);
     }
 
-    fn remove_lease_if_last(&self, owner: LocalPidKey, lease: &Arc<OwnerLease>) {
+    fn release_lease(&self, owner: LocalPidKey, lease: Arc<OwnerLease>) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if Arc::strong_count(lease) == 1
-            && state
-                .leases
-                .get(&owner)
-                .is_some_and(|stored| std::ptr::eq(stored.as_ptr(), Arc::as_ptr(lease)))
+        Self::retire_lease(&mut state, owner, lease);
+    }
+
+    /// Drop one holder's lease inside the critical section, then forget the
+    /// owner's record if that was its last holder. Dropping after the lock is
+    /// released would let two final holders each still see the other's count.
+    /// A record that now names a newer, live lease is left alone.
+    fn retire_lease(state: &mut RegistryState, owner: LocalPidKey, lease: Arc<OwnerLease>) {
+        drop(lease);
+        if state
+            .leases
+            .get(&owner)
+            .is_some_and(|stored| stored.strong_count() == 0)
         {
             state.leases.remove(&owner);
         }
@@ -297,10 +298,15 @@ pub struct ResourceOwner {
     pid: Pid,
     key: LocalPidKey,
     registry: Weak<ResourceOwnerRegistry>,
-    lease: Arc<OwnerLease>,
+    /// Always `Some` until `Drop` hands the lease to the registry to retire.
+    lease: Option<Arc<OwnerLease>>,
 }
 
 impl ResourceOwner {
+    fn lease(&self) -> &Arc<OwnerLease> {
+        self.lease.as_ref().expect("a live owner holds its lease")
+    }
+
     /// Capture the BEAM process running in the current interpreter slot.
     ///
     /// This method never consults test fallback state. The returned capability
@@ -341,7 +347,9 @@ impl Drop for ResourceOwner {
         let Some(registry) = self.registry.upgrade() else {
             return;
         };
-        registry.remove_lease_if_last(self.key, &self.lease);
+        if let Some(lease) = self.lease.take() {
+            registry.release_lease(self.key, lease);
+        }
     }
 }
 
@@ -397,13 +405,13 @@ impl OwnerRegistration {
 
     pub(crate) fn unregister(self) {
         if let Some(registry) = self.registry.upgrade() {
-            registry.unregister(self.identity, self.owner, &self.lease);
+            registry.unregister(self.identity, self.owner, self.lease);
         }
     }
 
     pub(crate) fn release_lease(self) {
         if let Some(registry) = self.registry.upgrade() {
-            registry.remove_lease_if_last(self.owner, &self.lease);
+            registry.release_lease(self.owner, self.lease);
         }
     }
 }
@@ -515,5 +523,56 @@ mod tests {
         assert_eq!(registry.state.lock().unwrap().leases.len(), 1);
         drop(resource);
         assert!(registry.state.lock().unwrap().leases.is_empty());
+    }
+
+    #[test]
+    fn final_holder_retires_the_lease_record() {
+        let key = LocalPidKey::new(1, 0);
+        let mut state = RegistryState::default();
+        let lease = Arc::new(OwnerLease {
+            active: AtomicBool::new(true),
+        });
+        state.leases.insert(key, Arc::downgrade(&lease));
+        let other = Arc::clone(&lease);
+
+        ResourceOwnerRegistry::retire_lease(&mut state, key, lease);
+        assert_eq!(state.leases.len(), 1, "another holder remains");
+        ResourceOwnerRegistry::retire_lease(&mut state, key, other);
+        assert!(
+            state.leases.is_empty(),
+            "the final holder removes the record"
+        );
+    }
+
+    /// Best effort: the window is two threads between lock release and field
+    /// drop, so this catches the old count-under-lock decision only rarely.
+    #[test]
+    fn concurrent_final_retirements_leave_no_lease_record() {
+        let vm = VmIdentityDomain::new();
+        let registry = Arc::new(ResourceOwnerRegistry::new(vm.clone()));
+        let pid = vm.mint_pid(1, 0).unwrap();
+        for _ in 0..2_000 {
+            let owner = registry.owner(pid.clone()).unwrap();
+            let first = Resource::new_unregistered(Probe);
+            let second = Resource::new_unregistered(Probe);
+            first.track_owner(&owner).unwrap();
+            second.track_owner(&owner).unwrap();
+            drop(owner);
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let racer = {
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    drop(second);
+                })
+            };
+            barrier.wait();
+            drop(first);
+            racer.join().unwrap();
+            assert!(
+                registry.state.lock().unwrap().leases.is_empty(),
+                "a lease record outlived its last holder"
+            );
+        }
     }
 }

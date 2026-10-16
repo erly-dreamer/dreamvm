@@ -180,8 +180,8 @@ fn two_schedulers_have_disjoint_async_inboxes_even_with_colliding_pids() {
     // Each VM, draining its own inbox with a "take everything local" filter,
     // sees ONLY its own completion. (`drain_where(|_| true)` is the N=1 call
     // shape; the per-VM `Arc` is what isolates, not the filter.)
-    let mut drained_a = inbox_a.drain_where(|_| true);
-    let mut drained_b = inbox_b.drain_where(|_| true);
+    let mut drained_a = inbox_a.drain_where(|_| true.into());
+    let mut drained_b = inbox_b.drain_where(|_| true.into());
 
     assert_eq!(drained_a.len(), 1, "VM A drains exactly its own completion");
     assert_eq!(drained_a[0].to, colliding_a);
@@ -199,7 +199,7 @@ fn two_schedulers_have_disjoint_async_inboxes_even_with_colliding_pids() {
 
     // After draining A, A is empty -- B's completion was never in A's inbox.
     assert!(
-        inbox_a.drain_where(|_| true).is_empty(),
+        inbox_a.drain_where(|_| true.into()).is_empty(),
         "VM A's inbox holds nothing from VM B"
     );
 }

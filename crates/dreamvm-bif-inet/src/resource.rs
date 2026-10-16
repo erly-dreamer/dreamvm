@@ -7596,11 +7596,11 @@ mod tests {
         failure.commit_driver_failure(Some(erly_symbols::Atom::known("econnreset")), true, true);
         assert!(
             registry
-                .drain_where_with_driver_home(|_| true, Some(0))
+                .drain_where_with_driver_home(|_| true.into(), Some(0))
                 .is_empty(),
             "ordinary recipient membership cannot steal another driver's Home"
         );
-        let failure = registry.drain_where_with_driver_home(|_| false, Some(1));
+        let failure = registry.drain_where_with_driver_home(|_| false.into(), Some(1));
         assert_eq!(
             failure.len(),
             1,
@@ -7612,7 +7612,7 @@ mod tests {
             } if reason.as_str() == "econnreset"));
         assert!(
             registry
-                .drain_where_with_driver_home(|_| true, Some(1))
+                .drain_where_with_driver_home(|_| true.into(), Some(1))
                 .is_empty()
         );
 
@@ -7722,7 +7722,7 @@ mod tests {
         );
         assert!(
             registry
-                .drain_where_with_driver_home(|_| true, Some(1))
+                .drain_where_with_driver_home(|_| true.into(), Some(1))
                 .is_empty(),
             "successful deferred syscall cancels its original failure credit"
         );

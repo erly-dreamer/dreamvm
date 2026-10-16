@@ -22,7 +22,7 @@
 //! siblings. A BIF captures that `Arc` before starting an asynchronous task;
 //! the completed task pushes to the captured inbox. Each scheduler drains only
 //! messages for pids it owns through [`NativeMessageInbox::drain_where`], leaving the rest for a
-//! sibling. Different VMs never share an inbox, even when their local pid
+//! sibling and discarding messages for pids that no longer exist. Different VMs never share an inbox, even when their local pid
 //! numbers happen to match.
 //!
 //! The free-function surface resolves through a slot-local
@@ -59,6 +59,24 @@ use dreamvm_term::Pid;
 use erly_symbols::Atom;
 
 use crate::cross_sched::OwnedMessageEnvelope;
+
+/// What a draining scheduler does with a queued message for one local pid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainDisposition {
+    /// The pid is resident on this scheduler: deliver the message now.
+    Take,
+    /// The pid may be resident on a sibling scheduler: leave it queued.
+    Leave,
+    /// The pid is gone from the VM: drop the message. It can never be delivered.
+    Discard,
+}
+
+impl From<bool> for DrainDisposition {
+    /// `true` takes the message, `false` leaves it queued.
+    fn from(take: bool) -> Self {
+        if take { Self::Take } else { Self::Leave }
+    }
+}
 
 /// One native message pending delivery to a pid.
 #[derive(Debug, Clone)]
@@ -162,10 +180,12 @@ impl NativeMessageInbox {
         drained
     }
 
-    /// Drain only the completions whose destination satisfies `keep`, leaving
-    /// the rest queued for another scheduler's slot (see the module docs for the
-    /// multi-scheduler rationale).
-    pub fn drain_where(&self, keep: impl Fn(&Pid) -> bool) -> Vec<PidMessage> {
+    /// Drain only the completions that `classify` takes, leaving the rest
+    /// queued for another scheduler's slot (see the module docs for the
+    /// multi-scheduler rationale) and dropping those it discards. A message for
+    /// a process that has exited is resident on no scheduler, so without
+    /// `Discard` it would stay queued, and be rescanned, for the VM's lifetime.
+    pub fn drain_where(&self, classify: impl Fn(&Pid) -> DrainDisposition) -> Vec<PidMessage> {
         if self.queued.load(Ordering::Relaxed) == 0 {
             return Vec::new();
         }
@@ -174,32 +194,35 @@ impl NativeMessageInbox {
             .buf
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Ask `keep` about every queued message BEFORE taking ownership of the
-        // buffer. A caller predicate is arbitrary code that can panic; deciding
-        // first means a panic unwinds with the queue still intact, so the
-        // recovered guard a later caller sees has lost nothing. Partitioning
-        // afterwards is infallible.
-        let selected: Vec<bool> = buf.iter().map(|c| keep(&c.to)).collect();
-        if !selected.contains(&true) {
+        // Ask `classify` about every queued message BEFORE taking ownership of
+        // the buffer. A caller predicate is arbitrary code that can panic;
+        // deciding first means a panic unwinds with the queue still intact, so
+        // the recovered guard a later caller sees has lost nothing.
+        // Partitioning afterwards is infallible.
+        let selected: Vec<DrainDisposition> = buf.iter().map(|c| classify(&c.to)).collect();
+        if selected.iter().all(|d| *d == DrainDisposition::Leave) {
             // Preserve the previous nonempty scan's capacity target without
             // repartitioning messages belonging to another scheduler.
             buf.shrink_to_fit();
             self.queued.store(buf.len(), Ordering::Relaxed);
             return Vec::new();
         }
-        // Partition matching completions into `taken`; the rest
-        // stay (order-preserving for both, so per-destination FIFO holds).
+        // Partition by disposition; taken and kept messages stay
+        // order-preserving, so per-destination FIFO holds.
         let mut taken = Vec::new();
+        let mut discarded = Vec::new();
         let mut remain = Vec::with_capacity(buf.len());
-        for (c, chosen) in std::mem::take(&mut *buf).into_iter().zip(selected) {
-            if chosen {
-                taken.push(c);
-            } else {
-                remain.push(c);
+        for (c, disposition) in std::mem::take(&mut *buf).into_iter().zip(selected) {
+            match disposition {
+                DrainDisposition::Take => taken.push(c),
+                DrainDisposition::Leave => remain.push(c),
+                DrainDisposition::Discard => discarded.push(c),
             }
         }
         *buf = remain;
         self.queued.store(buf.len(), Ordering::Relaxed);
+        drop(buf);
+        drop(discarded);
         taken
     }
 

@@ -43,7 +43,7 @@ fn populate(
 
 fn scan(inbox: &NativeMessageInbox, lane: &str, pid: &Pid, expected: usize) -> usize {
     if lane == "pid" {
-        let taken = inbox.drain_where(|to| to == pid);
+        let taken = inbox.drain_where(|to| (to == pid).into());
         assert_eq!(taken.len(), expected);
         for entry in taken {
             assert_eq!(&entry.to, pid);
@@ -187,7 +187,7 @@ fn selective_drains_preserve_fifo_and_predicate_panic_custody() {
             };
             let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if lane == "pid" {
-                    drop(inbox.drain_where(|_| panic_on_fourth()));
+                    drop(inbox.drain_where(|_| panic_on_fourth().into()));
                 } else {
                     drop(inbox.drain_registered_where(|_| panic_on_fourth()));
                 }
@@ -198,7 +198,7 @@ fn selective_drains_preserve_fifo_and_predicate_panic_custody() {
             // and retain the exact detached payloads and metadata.
             let taken: Vec<_> = if lane == "pid" {
                 inbox
-                    .drain_where(|to| to == &pid)
+                    .drain_where(|to| (to == &pid).into())
                     .into_iter()
                     .map(|e| e.message)
                     .collect()
@@ -289,7 +289,7 @@ fn noncontiguous_selection_keeps_both_fifos() {
         }
         let taken: Vec<_> = if lane == "pid" {
             inbox
-                .drain_where(|to| to == &pid)
+                .drain_where(|to| (to == &pid).into())
                 .into_iter()
                 .map(|entry| entry.message)
                 .collect()
@@ -336,20 +336,20 @@ fn sparse_capacity_census() {
         };
         let burst = capacity();
         if lane == "pid" {
-            drop(inbox.drain_where(|to| to == &pid));
+            drop(inbox.drain_where(|to| (to == &pid).into()));
         } else {
             drop(inbox.drain_registered_where(|to| to.as_str() == "server"));
         }
         assert_eq!(ids(&inbox, lane), [4095]);
         let sparse = capacity();
         if lane == "pid" {
-            assert!(inbox.drain_where(|_| false).is_empty());
+            assert!(inbox.drain_where(|_| false.into()).is_empty());
         } else {
             assert!(inbox.drain_registered_where(|_| false).is_empty());
         }
         let rescanned = capacity();
         if lane == "pid" {
-            drop(inbox.drain_where(|_| true));
+            drop(inbox.drain_where(|_| true.into()));
         } else {
             drop(inbox.drain_registered_where(|_| true));
         }
@@ -371,8 +371,8 @@ fn handoff_capacity_census() {
         let inbox = NativeMessageInbox::new();
         populate(&inbox, lane, 4096, 4095, &pid, &other);
         if lane == "pid" {
-            drop(inbox.drain_where(|to| to == &pid));
-            let taken = inbox.drain_where(|_| true);
+            drop(inbox.drain_where(|to| (to == &pid).into()));
+            let taken = inbox.drain_where(|_| true.into());
             assert_eq!(taken.len(), 1);
             assert_eq!(taken[0].message.payload().as_portable_small(), Some(4095));
             println!(

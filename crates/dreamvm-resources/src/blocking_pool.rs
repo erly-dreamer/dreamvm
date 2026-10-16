@@ -135,6 +135,9 @@ impl FallbackBlockingPool {
             let result = if cancel.is_cancelled() {
                 Err(FallbackTaskError::Cancelled)
             } else {
+                // The panic is contained here; the daemon hook must not
+                // report it as a VM crash.
+                let _caught = crate::native_panic::CaughtDispatch::new();
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
                     .map_err(|_| FallbackTaskError::Panicked)
             };

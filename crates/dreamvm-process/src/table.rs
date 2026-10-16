@@ -11644,6 +11644,12 @@ impl ProcessState {
         self.os_signal_inbox.prune_subscriber(sig_name, pid);
     }
 
+    /// Drop every native signal subscription held by an exited process.
+    #[doc(hidden)]
+    pub fn remove_signal_subscriber(&mut self, pid: &Pid) {
+        self.os_signal_inbox.remove_pid(pid);
+    }
+
     /// Queue one off-VM remote channel monitor for distribution transport.
     #[doc(hidden)]
     #[allow(

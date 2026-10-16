@@ -218,6 +218,7 @@ use dreamvm_resources::RustPanicMessage;
 #[cfg(all(test, feature = "beam"))]
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::cross_sched::{MigrationOverride, MigrationOverrideReservationError};
+use dreamvm_resources::native_message_inbox::DrainDisposition;
 use dreamvm_resources::{CrossSchedulerActivity, ResourceOwner, ResourceOwnerRegistry};
 #[cfg(feature = "beam")]
 use dreamvm_resources::{OwnedMessageEnvelope, OwnedMessagePayload, StagedToken};
@@ -78506,6 +78507,7 @@ impl ProcessKernel {
         let mut lease = residents.lease_selected_closing(&closing, &owner_exit);
         let owner_down = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             resource_owner_registry.fire_owner_down(&pid);
+            state.remove_signal_subscriber(&pid);
         }));
         retain_first_panic(owner_down, &mut first);
         #[cfg(feature = "beam")]
@@ -78618,6 +78620,7 @@ impl ProcessKernel {
         let mut lease = residents.lease_selected_closing(&closing, &owner_exit);
         let owner_down = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             resource_owner_registry.fire_owner_down(&pid);
+            state.remove_signal_subscriber(&pid);
         }));
         retain_first_panic(owner_down, &mut first);
         #[cfg(feature = "beam")]
@@ -97401,6 +97404,23 @@ impl ProcessKernel {
     /// `ResidentOps` binding.
     pub(crate) fn contains_resident(&self, pid: &DreamPid) -> bool {
         matches!(self.residents.observe(pid), Ok(Some(_)))
+    }
+
+    /// Decide what this scheduler does with a native notice for `pid`: take it
+    /// when the process is resident here, leave it for a sibling scheduler
+    /// while the process is alive elsewhere, and discard it once the process
+    /// is gone from the VM, since no scheduler will ever hold it again.
+    pub(crate) fn drain_disposition(&self, pid: &DreamPid) -> DrainDisposition {
+        if pid.local_parts(self.state().identity_domain()).is_none() {
+            return DrainDisposition::Leave;
+        }
+        if self.contains_resident(pid) {
+            DrainDisposition::Take
+        } else if self.state().live_set_handle().contains(pid) {
+            DrainDisposition::Leave
+        } else {
+            DrainDisposition::Discard
+        }
     }
 
     pub(crate) fn matches_local_resident_observation(

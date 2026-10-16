@@ -470,6 +470,21 @@ impl OsSignalInbox {
         true
     }
 
+    /// Remove every subscription held by an exited native process.
+    pub fn remove_pid(&self, pid: &Pid) {
+        let Some(key) = self.local_pid_key(pid) else {
+            return;
+        };
+        let mut state = self
+            .subscriptions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.subscribers.retain(|_, subscribers| {
+            subscribers.retain(|subscriber| subscriber.key != key);
+            !subscribers.is_empty()
+        });
+    }
+
     /// Configure whether this VM delivers a signal to `erl_signal_server`.
     pub fn set_server_delivery(&self, signal_name: &str, enabled: bool) {
         let mut state = self
@@ -500,6 +515,22 @@ mod tests {
 
     fn inbox() -> OsSignalInbox {
         OsSignalInbox::new(VmIdentityDomain::new())
+    }
+
+    #[test]
+    fn exited_pid_loses_every_subscription() {
+        let domain = VmIdentityDomain::new();
+        let inbox = OsSignalInbox::new(domain.clone());
+        let dead = domain.mint_pid(1, 0).expect("test pid");
+        let live = domain.mint_pid(2, 0).expect("test pid");
+        inbox.subscribe(dead.clone(), "sigterm");
+        inbox.subscribe(dead.clone(), "sigcont");
+        inbox.subscribe(live, "sigcont");
+
+        inbox.remove_pid(&dead);
+
+        assert!(!inbox.has_native_subscribers("sigterm"));
+        assert!(inbox.has_native_subscribers("sigcont"));
     }
 
     #[test]

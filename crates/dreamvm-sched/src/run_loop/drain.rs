@@ -14071,12 +14071,7 @@ impl Scheduler {
                 self.env
                     .socket_delivery_registry
                     .drain_where_with_driver_home(
-                        |owner| {
-                            owner
-                                .local_parts(kernel.state().identity_domain())
-                                .is_some()
-                                && kernel.contains_resident(owner)
-                        },
+                        |owner| kernel.drain_disposition(owner),
                         Some(self.id.get() as usize),
                     ),
             ),
@@ -14584,10 +14579,10 @@ impl Scheduler {
         // OTP shape: `inet_drv.c` `async_reply` ->
         // `{inet_async, ListenSocket, Ref, {ok, AcceptedSocket} | {error, Reason}}`.
         let kernel = &self.kernel;
-        let completions = self.env.native_message_inbox.drain_where(|to| {
-            to.local_parts(kernel.state().identity_domain()).is_some()
-                && kernel.contains_resident(to)
-        });
+        let completions = self
+            .env
+            .native_message_inbox
+            .drain_where(|to| kernel.drain_disposition(to));
         for completion in completions {
             let owner = completion.to;
             if self.kernel.with_resident(&owner, |_| ()).is_none() {

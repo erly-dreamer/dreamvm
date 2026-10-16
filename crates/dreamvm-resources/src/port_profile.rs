@@ -372,16 +372,18 @@ impl PortActivityToken {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let previous = self.active_workers.fetch_add(1, Ordering::AcqRel);
         state.reserved -= 1;
-        if previous == 0 {
-            self.journal.record(
+        let recorded = previous == 0
+            && self.journal.record(
                 &mut state,
                 &self.port,
                 true,
                 Some(&self.captured_activation),
-            )
-        } else {
-            false
-        }
+            );
+        drop(state);
+        // Returned capacity must reach a reader parked in `reserve_reader`;
+        // without a recorded edge no `pop` will ever announce it.
+        self.journal.capacity_notify.notify_waiters();
+        recorded
     }
 }
 
@@ -402,6 +404,8 @@ impl Drop for PortActivityToken {
         } else {
             state.reserved -= 2;
         }
+        drop(state);
+        self.journal.capacity_notify.notify_waiters();
     }
 }
 
@@ -409,6 +413,36 @@ impl Drop for PortActivityToken {
 mod tests {
     use super::*;
     use dreamvm_term::VmIdentityDomain;
+
+    #[tokio::test]
+    async fn released_reservations_wake_a_reader_parked_at_capacity() {
+        let domain = VmIdentityDomain::new();
+        let port = domain.mint_port(1).expect("local port");
+        // No timestamp source is bound: profiling is off, so no edge is ever
+        // recorded and capacity returns only through token release.
+        let journal = PortProfileJournal::new(Arc::new(Notify::new()));
+        let active = Arc::new(AtomicUsize::new(0));
+        let mut held = Vec::new();
+        while let Ok(token) = journal.reserve(port.clone(), Arc::clone(&active)) {
+            held.push(token);
+        }
+        let reader = {
+            let journal = Arc::clone(&journal);
+            let port = port.clone();
+            let active = Arc::clone(&active);
+            tokio::spawn(async move { journal.reserve_reader(&port, &active).await.is_some() })
+        };
+        tokio::task::yield_now().await;
+        assert!(!reader.is_finished(), "journal is at capacity");
+
+        held.pop();
+
+        let admitted = tokio::time::timeout(std::time::Duration::from_secs(2), reader)
+            .await
+            .expect("returned capacity wakes the parked reader")
+            .expect("reader task");
+        assert!(admitted);
+    }
 
     #[test]
     fn selected_port_activity_retains_order_until_worker_finishes() {

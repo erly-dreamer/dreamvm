@@ -433,7 +433,10 @@ impl TraceLifecycleOwnerGrant {
             return None;
         }
         let owner = self.owner.upgrade()?;
-        let mut state = owner.state.lock().expect("trace lifecycle lock poisoned");
+        let mut state = owner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.generation != request.generation
             || state.topology != self.topology
             || !matches!(owner.phase(), Phase::Gathering | Phase::Exclusive)
@@ -934,6 +937,28 @@ mod tests {
         let exclusive = second
             .try_exclusive()
             .unwrap_or_else(|_| panic!("current owner restored"));
+        exclusive.release();
+    }
+
+    #[test]
+    fn issuer_seat_visit_survives_a_panic_inside_a_publication_closure() {
+        let control = Arc::new(TraceLifecycleControl::new(1));
+        let mut owners = control.try_set_owners(1).expect("actual owner grant");
+        let reservation = control
+            .try_reserve()
+            .unwrap_or_else(|_| panic!("first request"));
+        let request = control.request().expect("accepted coordinate");
+        assert!(owners[0].acknowledge(&request));
+        let exclusive = reservation
+            .try_exclusive()
+            .unwrap_or_else(|_| panic!("owner restored"));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            exclusive.with_current(|| panic!("publication closure bug"))
+        }));
+        assert!(panicked.is_err());
+        // The coordinator state is untouched by the unwind, so the poisoned
+        // lock must not turn the next visit into a scheduler-thread panic.
+        let _ = owners[0].next_issuer_seat(&request, 1);
         exclusive.release();
     }
 

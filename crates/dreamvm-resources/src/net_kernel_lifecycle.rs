@@ -48,12 +48,17 @@ impl NetKernelHostLifecycle {
     }
 
     /// Reserve a producer credit unless this incarnation is stopping.
+    ///
+    /// Admission and `stop` form a store-then-load handshake over two atomics
+    /// (`active_tasks`/`stopping`). Acquire/Release does not order a store
+    /// before a later load of another location, so every access on that pair
+    /// is `SeqCst`; otherwise `stop` could see no tasks while a task saw no stop.
     pub fn begin_task(&self) -> Option<NetKernelHostTaskGuard> {
-        if self.state.stopping.load(Ordering::Acquire) {
+        if self.state.stopping.load(Ordering::SeqCst) {
             return None;
         }
-        self.state.active_tasks.fetch_add(1, Ordering::AcqRel);
-        if self.state.stopping.load(Ordering::Acquire) {
+        self.state.active_tasks.fetch_add(1, Ordering::SeqCst);
+        if self.state.stopping.load(Ordering::SeqCst) {
             self.finish_task();
             return None;
         }
@@ -63,7 +68,7 @@ impl NetKernelHostLifecycle {
     }
 
     fn finish_task(&self) {
-        let previous = self.state.active_tasks.fetch_sub(1, Ordering::AcqRel);
+        let previous = self.state.active_tasks.fetch_sub(1, Ordering::SeqCst);
         debug_assert!(previous > 0, "net_kernel task count underflow");
         self.state.changed.notify_waiters();
     }
@@ -71,11 +76,11 @@ impl NetKernelHostLifecycle {
     /// Wait until this incarnation selects stop.
     pub async fn cancelled(&self) {
         loop {
-            if self.state.stopping.load(Ordering::Acquire) {
+            if self.state.stopping.load(Ordering::SeqCst) {
                 return;
             }
             let changed = self.state.changed.notified();
-            if self.state.stopping.load(Ordering::Acquire) {
+            if self.state.stopping.load(Ordering::SeqCst) {
                 return;
             }
             changed.await;
@@ -84,14 +89,14 @@ impl NetKernelHostLifecycle {
 
     /// Stop admission and wake the original producers without joining them.
     pub fn begin_stop(&self) {
-        self.state.stopping.store(true, Ordering::Release);
+        self.state.stopping.store(true, Ordering::SeqCst);
         self.state.changed.notify_waiters();
     }
 
     /// Whether this original incarnation has selected stop.
     #[must_use]
     pub fn is_stopping(&self) -> bool {
-        self.state.stopping.load(Ordering::Acquire)
+        self.state.stopping.load(Ordering::SeqCst)
     }
 
     /// Stop task admission and wait until every task and watcher has settled.
@@ -102,11 +107,11 @@ impl NetKernelHostLifecycle {
     pub async fn stop(&self) {
         self.begin_stop();
         loop {
-            if self.state.active_tasks.load(Ordering::Acquire) == 0 {
+            if self.state.active_tasks.load(Ordering::SeqCst) == 0 {
                 return;
             }
             let changed = self.state.changed.notified();
-            if self.state.active_tasks.load(Ordering::Acquire) == 0 {
+            if self.state.active_tasks.load(Ordering::SeqCst) == 0 {
                 return;
             }
             changed.await;

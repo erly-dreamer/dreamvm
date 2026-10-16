@@ -14923,6 +14923,33 @@ mod tests {
     }
 
     #[test]
+    fn terminating_a_native_subscriber_removes_its_signal_subscriptions() {
+        use dreamvm_process::SpawnOpts;
+
+        let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
+        let subscriber = scheduler.test_admit_resident(SpawnOpts::default());
+        scheduler.test_with_resident_ops(|residents| {
+            residents.subscribe_signal(subscriber.clone(), "sigterm")
+        });
+        assert!(
+            scheduler
+                .vm_registries()
+                .os_signal_inbox
+                .has_native_subscribers("sigterm")
+        );
+
+        scheduler.terminate_process(&subscriber, ExitReason::Kill);
+
+        assert!(
+            !scheduler
+                .vm_registries()
+                .os_signal_inbox
+                .has_native_subscribers("sigterm"),
+            "a dead process must not keep a signal watcher armed"
+        );
+    }
+
+    #[test]
     fn selected_signal_fanout_prunes_dead_native_targets_after_advancing() {
         use dreamvm_process::SpawnOpts;
 
