@@ -41185,7 +41185,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             )
             .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
         let payload =
-            build_selected_timer_payload(&self.context.state, &timer_ref, payload, request.kind)?;
+            build_selected_timer_payload(self.context.state, &timer_ref, payload, request.kind)?;
         let result_ref = timer_ref.clone();
         let plan = match PreparedTermBuildPlan::build(0, move |builder, roots| {
             if !roots.is_empty() {
@@ -90829,27 +90829,28 @@ impl ProcessKernel {
                         Some((Result::SystemLimit, false)),
                     );
                 };
-                if first {
-                    if let Some((reference, moved_wheel)) = self
+                if first
+                    && let Some((reference, moved_wheel)) = self
                         .with_resident(pid, dreamvm_process::Process::receive_timer_pause_snapshot)
                         .flatten()
-                    {
-                        if timers.try_reserve(1).is_err() {
-                            return self.finish_selected_suspension_fold(
-                                pid,
-                                request,
-                                Some((Result::SystemLimit, false)),
-                            );
-                        }
-                        let wheel = if dreamvm_timer::arming_home_of_ref(&reference)
-                            == self.state.cross_sched_home()
-                        {
-                            self.state.timers_mut().retirement_receipt()
-                        } else {
-                            moved_wheel.expect("moving an armed receive preserves its original cancellation custody")
-                        };
-                        timers.push((reference, wheel));
+                {
+                    if timers.try_reserve(1).is_err() {
+                        return self.finish_selected_suspension_fold(
+                            pid,
+                            request,
+                            Some((Result::SystemLimit, false)),
+                        );
                     }
+                    let wheel = if dreamvm_timer::arming_home_of_ref(&reference)
+                        == self.state.cross_sched_home()
+                    {
+                        self.state.timers_mut().retirement_receipt()
+                    } else {
+                        moved_wheel.expect(
+                            "moving an armed receive preserves its original cancellation custody",
+                        )
+                    };
+                    timers.push((reference, wheel));
                 }
                 let mut local = Vec::new();
                 let mut remote = Vec::new();
