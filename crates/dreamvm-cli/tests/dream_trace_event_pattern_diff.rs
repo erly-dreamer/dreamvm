@@ -289,3 +289,97 @@ fn trace_event_pattern_matches_otp() {
          --- DREAM ---\n{dream}\n--- OTP ---\n{otp}"
     );
 }
+
+// Event-time controls use the same real escript surface as the original
+// readback law, but compare complete identity-free event payloads.
+const FILTER_PROBE: &str = r#"
+main(_) ->
+    io:format("SEND_FILTER=~0p~n", [filtered(send)]),
+    io:format("RECV_FILTER=~0p~n", [filtered('receive')]),
+    halt(0).
+
+filtered(Kind) ->
+    Parent = self(),
+    {P, Watch} = spawn_monitor(fun() -> worker(Parent) end),
+    Head = case Kind of send -> ['_','$1']; 'receive' -> ['_','_','$1'] end,
+    1 = erlang:trace_pattern(Kind, [{Head,[{'=:=','$1',hit}],[{message,tagged}]}], []),
+    1 = erlang:trace(P, true, [Kind]),
+    case Kind of
+        send -> P ! send;
+        'receive' -> P ! hit, P ! miss, P ! done
+    end,
+    receive
+        {done,P} -> ok;
+        {'DOWN',Watch,process,P,Reason} -> error({worker_failed,Reason})
+    after 10000 -> error(worker_timeout)
+    end,
+    Ref = erlang:trace_delivered(P),
+    receive {trace_delivered,P,Ref} -> ok after 10000 -> error(trace_timeout) end,
+    Events = drain(P, Parent),
+    1 = erlang:trace(P, false, [Kind]),
+    1 = erlang:trace_pattern(Kind, true, []),
+    P ! stop,
+    receive {'DOWN',Watch,process,P,normal} -> ok after 5000 -> error(exit_timeout) end,
+    Events.
+
+worker(Parent) ->
+    receive
+        send -> Parent ! hit, Parent ! miss, Parent ! {done,self()}, worker(Parent);
+        done -> Parent ! {done,self()}, worker(Parent);
+        stop -> ok;
+        _ -> worker(Parent)
+    end.
+
+drain(P, Parent) ->
+    receive
+        {trace,P,send,Message,Parent,Extra} -> [{send,Message,Extra}|drain(P,Parent)];
+        {trace,P,send,Message,Parent} -> [{send,Message}|drain(P,Parent)];
+        {trace,P,'receive',Message,Extra} -> [{'receive',Message,Extra}|drain(P,Parent)];
+        {trace,P,'receive',Message} -> [{'receive',Message}|drain(P,Parent)]
+    after 0 -> []
+    end.
+"#;
+
+#[test]
+fn trace_message_event_narrowing_matches_pinned_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        return;
+    };
+    let source = format!("#!/usr/bin/env escript\n%%! -noshell\n{FILTER_PROBE}");
+    let script = executable_tempfile("trace-message-narrowing", ".escript", source);
+    let run_checked = |command: &mut Command| {
+        let output = command.output().expect("spawn bounded trace event control");
+        assert!(
+            output.status.success(),
+            "event control failed: {:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("trace event output is UTF-8")
+    };
+    let oracle = run_checked(
+        Command::new("timeout")
+            .arg("30")
+            .arg(otp_root.join("bin/escript"))
+            .arg(&script),
+    );
+    assert_eq!(
+        oracle,
+        "SEND_FILTER=[{send,hit,tagged}]\nRECV_FILTER=[{'receive',hit,tagged}]\n"
+    );
+    for schedulers in ["1", "2"] {
+        let dream = run_checked(
+            Command::new("timeout")
+                .arg("30")
+                .arg(dream_bin())
+                .arg("escript")
+                .arg(&script)
+                .env("DREAM_OTP_ROOT", &otp_root)
+                .env("DREAM_SCHEDULERS", schedulers)
+                .env("RUST_LOG", "off"),
+        );
+        assert_eq!(dream, oracle);
+    }
+}
