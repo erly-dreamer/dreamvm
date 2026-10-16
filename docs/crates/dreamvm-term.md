@@ -211,6 +211,14 @@ remain the original qualified completed source until canonical inline output
 is installed. Its pinned backing and charge remain accounted through normal
 root retirement; an inline result contains no active writer epoch.
 
+Source-free builder advancement, result-cohort construction, inert plan
+restoration and selected build sessions live in the safe
+`execution_word/region_set/storage/term_build.rs` child. Session sealing,
+source census and map sorting keep their original budgets and cancellation
+state. Shared placement data and mixed destination root-binding preparation
+remain with the parent kernel's checked admission and installation. The child
+forbids unsafe code and preserves existing exports and evidence paths.
+
 Safe binary-match source, cursor and extraction operations live in the
 `execution_word/region_set/storage/binary_match.rs` child with unsafe code
 forbidden. The parent storage kernel retains raw descriptors, checked owner
