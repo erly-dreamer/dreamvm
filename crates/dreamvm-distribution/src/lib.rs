@@ -84,6 +84,7 @@ pub mod cn_san_verifier;
 pub mod dist_link_table;
 pub mod dist_out_queue;
 pub mod error;
+mod peer_connection;
 pub mod router;
 pub mod server;
 pub mod term_conv;

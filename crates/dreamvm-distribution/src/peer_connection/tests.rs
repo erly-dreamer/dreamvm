@@ -1,4 +1,6 @@
 use super::*;
+use crate::client::{DistClient, default_dflags};
+use erly_erldist_tokio::{ConnectOptions, HandshakeIdentity, HandshakeRole, connect_at};
 
 /// A linked or monitoring process cannot tell one connection-loss cause
 /// from another: OTP's teardown hardcodes `noconnection` for both signal
