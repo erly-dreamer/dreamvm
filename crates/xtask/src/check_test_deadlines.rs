@@ -562,15 +562,15 @@ fn summed_budget(
     consts: &BTreeMap<String, Duration>,
     spawners: &BTreeMap<String, u64>,
 ) -> Duration {
-    let code = without_virtual_clock_advances(&without_string_literals(body));
+    let code = without_string_literals(body);
     let locals = declarations(&code, "let", consts);
+    let mut named = consts.clone();
+    named.extend(locals.values);
+    let code = without_virtual_clock_advances(&locals.remaining, &named);
     // A `const` declared inside the body is already in `consts`, which was read
     // from the whole file; this pass only removes the declaration so its
     // literal and its name are not both charged.
-    let mut remaining = declarations(&locals.remaining, "const", consts).remaining;
-
-    let mut named = consts.clone();
-    named.extend(locals.values);
+    let mut remaining = declarations(&code, "const", consts).remaining;
 
     let mut total = 0u64;
     let mut cursor = 0usize;
@@ -602,7 +602,7 @@ fn summed_budget(
 /// A synchronous advance of an actual virtual-clock handle spends virtual
 /// time, not wall clock. Recognize only direct enable_virtual_clock bindings;
 /// an ambiguous shadowed binding remains charged conservatively.
-fn without_virtual_clock_advances(text: &str) -> String {
+fn without_virtual_clock_advances(text: &str, durations: &BTreeMap<String, Duration>) -> String {
     let mut handles = BTreeMap::new();
     let mut cursor = 0;
     while cursor < text.len() {
@@ -664,7 +664,12 @@ fn without_virtual_clock_advances(text: &str) -> String {
             if at > 0 && matches!(remaining.as_bytes()[at - 1], b'.' | b':') {
                 continue;
             }
-            remaining.replace_range(open + 1..close, &" ".repeat(close - open - 1));
+            let operand = remaining[open + 1..close].trim();
+            // Compound operands can perform real waits before producing a
+            // duration. Leave them entirely charged instead of hiding work.
+            if duration_literal(operand).is_some() || durations.contains_key(operand) {
+                remaining.replace_range(open + 1..close, &" ".repeat(close - open - 1));
+            }
         }
     }
     remaining
@@ -1504,6 +1509,21 @@ slow-timeout = { period = "60s", terminate-after = 6 }
         assert_eq!(
             summed_budget(body, &BTreeMap::new(), &BTreeMap::new()),
             Duration::from_secs(29)
+        );
+    }
+
+    #[test]
+    fn a_real_wait_nested_in_an_advance_operand_stays_charged() {
+        let body = r#"
+            let clock = scheduler.enable_virtual_clock();
+            clock.advance({
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                Duration::ZERO
+            });
+        "#;
+        assert_eq!(
+            summed_budget(body, &BTreeMap::new(), &BTreeMap::new()),
+            Duration::from_secs(20)
         );
     }
 

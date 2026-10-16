@@ -4,13 +4,15 @@ Coverage status for OTP stdlib modules and the Phoenix/Elixir stack.
 
 Ground-truth methodology:
 
-- **BIF presence**: `grep -rln "#\[bif\]|BIF_REGISTRY" crates/`; each
-  crate's dispatch table is the authoritative inventory of what is
-  implemented natively in Rust.
-- **Intercept-vs-auto-load**: the `try_intercept_*` functions in
-  `crates/dreamvm-interp/src/lib.rs` each represent a "stubbed" entry
-  at the VM layer. Absent = the module is either auto-loaded from a
-  real `.beam` file on the code path, or unimplemented.
+- **BIF presence**: `#[bif]`, static BIF registry entries, and crate-default
+  BIF declarations identify native function implementations.
+- **Interpreter intercepts**: `try_intercept_*` functions in
+  `crates/dreamvm-interp/src/lib.rs` identify operations handled by the VM
+  instead of ordinary bytecode dispatch.
+- **Native hosted processes**: built-in child factories in
+  `dreamvm-host-runtime` own processes such as `auth` and `net_kernel`
+  behind their ordinary OTP wrappers. Their factory admission guards and
+  runtime installation identify this native behavior independently of BIFs.
 - **Acceptance evidence**: the maintained acceptance and differential suites
   exercise a 3-node Phoenix LiveView + PubSub + Presence cluster as well as
   focused OTP surfaces. Modules are marked faithful only at the level those
@@ -20,12 +22,12 @@ Status key:
 
 - **faithful**: DREAM's behaviour on real `.beam` inputs matches
   C BEAM at the documented acceptance or differential-test boundary.
-- **partial**: some functions are implemented natively; others are
-  auto-loaded from OTP `.beam` files or raise undef.
+- **partial**: some functions or process behaviors are implemented natively;
+  the remaining surface runs OTP `.beam` files or raises undef.
 - **stubbed**: the module is intercepted in the VM dispatch loop
   and returns a no-op or synthetic result instead of running the real
   OTP code.
-- **auto-loaded**: no native BIFs; DREAM auto-loads the real OTP
+- **auto-loaded**: no native implementation; DREAM auto-loads the real OTP
   `.beam` file from the code path. Faithfulness depends on which
   opcodes that module uses; any unsupported opcode raises
   `UnsupportedInstruction`.
