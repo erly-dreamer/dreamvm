@@ -31,6 +31,33 @@ use dreamvm_term::{
 };
 use num_bigint::BigInt as NumBigInt;
 
+#[cfg(not(feature = "small-integer-providers"))]
+type SelectedUnaryNumber = TermNumber;
+
+#[cfg(feature = "small-integer-providers")]
+enum SelectedUnaryNumber {
+    Small(i64),
+    Integer(NumBigInt),
+    Float(f64),
+}
+
+#[cfg(feature = "small-integer-providers")]
+fn selected_unary_number(
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<Option<SelectedUnaryNumber>, RegionSetTermProjectionRejection> {
+    // Negation of the canonical minimum must retain boxed promotion even
+    // though its positive magnitude fits in Rust's wider i64 range.
+    if let Some(small) = value.as_small()
+        && small != dreamvm_term::fixnum::FIXNUM_MIN
+    {
+        return Ok(Some(SelectedUnaryNumber::Small(small)));
+    }
+    value.as_number().map(|number| number.map(|number| match number {
+        TermNumber::Integer(value) => SelectedUnaryNumber::Integer(value),
+        TermNumber::Float(value) => SelectedUnaryNumber::Float(value),
+    }))
+}
+
 /// Convert a selected integer with OTP's word-at-a-time `big_to_double`
 /// rounding order. `num_traits::ToPrimitive` rounds the complete integer and
 /// can differ at a limb boundary.
@@ -142,7 +169,11 @@ pub fn bif_neg_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    let number = match args.with_term_ref(0, |value| value.as_number()) {
+    #[cfg(feature = "small-integer-providers")]
+    let projected = args.with_term_ref(0, selected_unary_number);
+    #[cfg(not(feature = "small-integer-providers"))]
+    let projected = args.with_term_ref(0, |value| value.as_number());
+    let number = match projected {
         Ok(Ok(Some(number))) => number,
         Ok(Ok(None)) => {
             return call
@@ -162,8 +193,16 @@ pub fn bif_neg_selected<'call>(
     };
 
     let result = match number {
-        TermNumber::Integer(value) => TermNumber::Integer(-value),
-        TermNumber::Float(value) => TermNumber::Float(-value),
+        #[cfg(feature = "small-integer-providers")]
+        SelectedUnaryNumber::Small(value) => {
+            return match call.return_small(args, -value) {
+                Ok(outcome) => outcome,
+                Err(rejection) => call.raise(selected_install_exception(rejection))
+                    .expect("a rejected negation build leaves the exception terminal available"),
+            };
+        }
+        SelectedUnaryNumber::Integer(value) => TermNumber::Integer(-value),
+        SelectedUnaryNumber::Float(value) => TermNumber::Float(-value),
     };
     match call.return_built(args, &[], move |builder| {
         let value = match result {
@@ -847,6 +886,15 @@ pub fn bif_div_selected<'call>(
             return Ok(SelectedDivOperands::Badarith);
         }
 
+        #[cfg(feature = "small-integer-providers")]
+        if let (Some(left), Some(right)) = (left.as_small(), right.as_small()) {
+            let result = left / right;
+            if (dreamvm_term::fixnum::FIXNUM_MIN..=dreamvm_term::fixnum::FIXNUM_MAX)
+                .contains(&result)
+            {
+                return Ok(SelectedDivOperands::Small(result));
+            }
+        }
         match (left.as_number()?, right.as_number()?) {
             (Some(TermNumber::Integer(left)), Some(TermNumber::Integer(right)))
                 if right != NumBigInt::ZERO =>
@@ -857,6 +905,14 @@ pub fn bif_div_selected<'call>(
         }
     });
     let (left, right) = match operands {
+        #[cfg(feature = "small-integer-providers")]
+        Ok(Ok(SelectedDivOperands::Small(result))) => {
+            return match call.return_small(args, result) {
+                Ok(outcome) => outcome,
+                Err(rejection) => call.raise(selected_install_exception(rejection))
+                    .expect("a rejected integer build leaves the exception terminal available"),
+            };
+        }
         Ok(Ok(SelectedDivOperands::Integers(left, right))) => (left, right),
         Ok(Ok(SelectedDivOperands::Badarith)) => {
             return call
@@ -893,6 +949,8 @@ pub fn bif_div_selected<'call>(
 }
 
 enum SelectedDivOperands {
+    #[cfg(feature = "small-integer-providers")]
+    Small(i64),
     Integers(NumBigInt, NumBigInt),
     Badarith,
     InvariantMismatch,
@@ -946,6 +1004,11 @@ pub fn bif_rem_selected<'call>(
             return Ok(SelectedRemOperands::Badarith);
         }
 
+        #[cfg(feature = "small-integer-providers")]
+        if let (Some(left), Some(right)) = (left.as_small(), right.as_small()) {
+            let result = left % right;
+            return Ok(SelectedRemOperands::Small(result));
+        }
         match (left.as_number()?, right.as_number()?) {
             (Some(TermNumber::Integer(left)), Some(TermNumber::Integer(right)))
                 if right != NumBigInt::ZERO =>
@@ -956,6 +1019,14 @@ pub fn bif_rem_selected<'call>(
         }
     });
     let (left, right) = match operands {
+        #[cfg(feature = "small-integer-providers")]
+        Ok(Ok(SelectedRemOperands::Small(result))) => {
+            return match call.return_small(args, result) {
+                Ok(outcome) => outcome,
+                Err(rejection) => call.raise(selected_install_exception(rejection))
+                    .expect("a rejected integer build leaves the exception terminal available"),
+            };
+        }
         Ok(Ok(SelectedRemOperands::Integers(left, right))) => (left, right),
         Ok(Ok(SelectedRemOperands::Badarith)) => {
             return call
@@ -992,6 +1063,8 @@ pub fn bif_rem_selected<'call>(
 }
 
 enum SelectedRemOperands {
+    #[cfg(feature = "small-integer-providers")]
+    Small(i64),
     Integers(NumBigInt, NumBigInt),
     Badarith,
     InvariantMismatch,
@@ -1038,17 +1111,25 @@ pub fn bif_abs_selected<'call>(
         }
         TermIntegerSignMagnitude::Negative(_) | TermIntegerSignMagnitude::NegativeOverflow => {
             let number = selected_abs_number(call, args);
-            let TermNumber::Integer(value) = (match number {
+            let number = match number {
                 Ok(number) => number,
                 Err(outcome) => return outcome,
-            }) else {
+            };
+            #[cfg(feature = "small-integer-providers")]
+            if let SelectedUnaryNumber::Small(value) = number {
+                return match call.return_small(args, -value) {
+                    Ok(outcome) => outcome,
+                    Err(rejection) => selected_abs_exception(call, selected_install_exception(rejection)),
+                };
+            }
+            let SelectedUnaryNumber::Integer(value) = number else {
                 return selected_abs_exception(call, ExceptionSpec::RustPanic);
             };
             selected_abs_return_built(call, args, TermNumber::Integer(-value))
         }
         TermIntegerSignMagnitude::Float => {
             let number = selected_abs_number(call, args);
-            let TermNumber::Float(value) = (match number {
+            let SelectedUnaryNumber::Float(value) = (match number {
                 Ok(number) => number,
                 Err(outcome) => return outcome,
             }) else {
@@ -1067,8 +1148,12 @@ pub fn bif_abs_selected<'call>(
 fn selected_abs_number<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
-) -> Result<TermNumber, NativeOutcome<'call>> {
-    match args.with_term_ref(0, |value| value.as_number()) {
+) -> Result<SelectedUnaryNumber, NativeOutcome<'call>> {
+    #[cfg(feature = "small-integer-providers")]
+    let projected = args.with_term_ref(0, selected_unary_number);
+    #[cfg(not(feature = "small-integer-providers"))]
+    let projected = args.with_term_ref(0, |value| value.as_number());
+    match projected {
         Ok(Ok(Some(number))) => Ok(number),
         Ok(Ok(None)) => Err(selected_abs_exception(call, ExceptionSpec::RustPanic)),
         Ok(Err(rejection)) => Err(selected_abs_exception(

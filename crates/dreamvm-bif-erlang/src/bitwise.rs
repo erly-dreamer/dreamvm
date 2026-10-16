@@ -186,6 +186,10 @@ pub fn bif_bor_selected<'call>(
         if left_class != LexicalTermClass::Integer || right_class != LexicalTermClass::Integer {
             return Ok(SelectedBorOperands::Badarith);
         }
+        #[cfg(feature = "small-integer-providers")]
+        if let (Some(left), Some(right)) = (left.as_small(), right.as_small()) {
+            return Ok(SelectedBorOperands::Small(left | right));
+        }
         match (left.as_number()?, right.as_number()?) {
             (Some(TermNumber::Integer(left)), Some(TermNumber::Integer(right))) => {
                 Ok(SelectedBorOperands::Integers(left, right))
@@ -194,6 +198,13 @@ pub fn bif_bor_selected<'call>(
         }
     });
     let (left, right) = match operands {
+        #[cfg(feature = "small-integer-providers")]
+        Ok(Ok(SelectedBorOperands::Small(result))) => {
+            return match call.return_small(args, result) {
+                Ok(outcome) => outcome,
+                Err(rejection) => selected_bitwise_exception(call, selected_bitwise_install_exception(rejection)),
+            };
+        }
         Ok(Ok(SelectedBorOperands::Integers(left, right))) => (left, right),
         Ok(Ok(SelectedBorOperands::Badarith)) => {
             return selected_bitwise_exception(call, ExceptionSpec::Badarith);
@@ -233,6 +244,8 @@ pub fn bif_bor_selected<'call>(
 }
 
 enum SelectedBorOperands {
+    #[cfg(feature = "small-integer-providers")]
+    Small(i64),
     Integers(NumBigInt, NumBigInt),
     Badarith,
     InvariantMismatch,
@@ -265,6 +278,10 @@ pub fn bif_bxor_selected<'call>(
         if left_class != LexicalTermClass::Integer || right_class != LexicalTermClass::Integer {
             return Ok(SelectedBxorOperands::Badarith);
         }
+        #[cfg(feature = "small-integer-providers")]
+        if let (Some(left), Some(right)) = (left.as_small(), right.as_small()) {
+            return Ok(SelectedBxorOperands::Small(left ^ right));
+        }
         match (left.as_number()?, right.as_number()?) {
             (Some(TermNumber::Integer(left)), Some(TermNumber::Integer(right))) => {
                 Ok(SelectedBxorOperands::Integers(left, right))
@@ -273,6 +290,13 @@ pub fn bif_bxor_selected<'call>(
         }
     });
     let (left, right) = match operands {
+        #[cfg(feature = "small-integer-providers")]
+        Ok(Ok(SelectedBxorOperands::Small(result))) => {
+            return match call.return_small(args, result) {
+                Ok(outcome) => outcome,
+                Err(rejection) => selected_bitwise_exception(call, selected_bitwise_install_exception(rejection)),
+            };
+        }
         Ok(Ok(SelectedBxorOperands::Integers(left, right))) => (left, right),
         Ok(Ok(SelectedBxorOperands::Badarith)) => {
             return selected_bitwise_exception(call, ExceptionSpec::Badarith);
@@ -315,6 +339,8 @@ pub fn bif_bxor_selected<'call>(
 }
 
 enum SelectedBxorOperands {
+    #[cfg(feature = "small-integer-providers")]
+    Small(i64),
     Integers(NumBigInt, NumBigInt),
     Badarith,
     InvariantMismatch,
@@ -345,12 +371,23 @@ pub fn bif_bnot_selected<'call>(
         if operand.class()? != LexicalTermClass::Integer {
             return Ok(SelectedBnotOperand::Badarith);
         }
+        #[cfg(feature = "small-integer-providers")]
+        if let Some(value) = operand.as_small() {
+            return Ok(SelectedBnotOperand::Small(!value));
+        }
         match operand.as_number()? {
             Some(TermNumber::Integer(value)) => Ok(SelectedBnotOperand::Integer(value)),
             _ => Ok(SelectedBnotOperand::InvariantMismatch),
         }
     });
     let operand = match operand {
+        #[cfg(feature = "small-integer-providers")]
+        Ok(Ok(SelectedBnotOperand::Small(result))) => {
+            return match call.return_small(args, result) {
+                Ok(outcome) => outcome,
+                Err(rejection) => selected_bitwise_exception(call, selected_bitwise_install_exception(rejection)),
+            };
+        }
         Ok(Ok(SelectedBnotOperand::Integer(value))) => value,
         Ok(Ok(SelectedBnotOperand::Badarith)) => {
             return selected_bitwise_exception(call, ExceptionSpec::Badarith);
@@ -393,6 +430,8 @@ pub fn bif_bnot_selected<'call>(
 }
 
 enum SelectedBnotOperand {
+    #[cfg(feature = "small-integer-providers")]
+    Small(i64),
     Integer(NumBigInt),
     Badarith,
     InvariantMismatch,
