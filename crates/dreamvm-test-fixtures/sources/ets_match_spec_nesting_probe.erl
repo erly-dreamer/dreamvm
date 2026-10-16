@@ -1,5 +1,5 @@
 -module(ets_match_spec_nesting_probe).
--export([main/1]).
+-export([main/1, sparse/1]).
 
 outcome(Fun) ->
     try Fun() of
@@ -188,3 +188,39 @@ main(_) ->
     ReceiveAfter = erlang:trace_info('receive', match_spec),
     print("receive_preserved", ReceiveBefore =:= ReceiveAfter),
     halt(0).
+
+%% OTP dmc_one_term triggers global match_compact only when a numbered head
+%% variable reaches the initial variable heap size. The copied execution
+%% source changes while trace_info and lint diagnostics retain source labels.
+sparse(_) ->
+    lists:foreach(
+      fun({Name, Head}) ->
+          Table = [{Head, [], [{const, '$4294967296'}]}],
+          Trace = [{[Head], [], [{message, {const, '$4294967296'}}]}],
+          print(Name, {ets:match_spec_run([value], ets:match_spec_compile(Table)),
+                       erlang:match_spec_test(value, Table, table),
+                       erlang:match_spec_test([value], Trace, trace)})
+      end,
+      [{sparse_24, '$24'}, {sparse_25, '$25'}]),
+    lists:foreach(
+      fun({Name, Head}) ->
+          Spec = [{Head, [{'==', {const, '$4294967296'}, {const, '$0'}}], [yes]}],
+          print(Name, ets:match_spec_run([value], ets:match_spec_compile(Spec)))
+      end,
+      [{sparse_guard_24, '$24'}, {sparse_guard_25, '$25'}]),
+    Literal = {'$4294967296', ['$025', '$2147483648'],
+               #{'$4294967296' => '$25'}},
+    Spec = [{'$25', [], [{const, Literal}]}],
+    print(sparse_literal, ets:match_spec_run([value], ets:match_spec_compile(Spec))),
+    Clauses = [{{'$25', miss}, [], [true]},
+               {'$0', [], [{const, {'$25', '$0'}}]}],
+    print(sparse_clauses,
+          ets:match_spec_run([value], ets:match_spec_compile(Clauses))),
+    Trace = [{['$25'], [], [{message, {const, Literal}}]}],
+    MFA = {?MODULE, const_key_spec, 1},
+    1 = erlang:trace_pattern(MFA, Trace, [local]),
+    print(sparse_readback, erlang:trace_info(MFA, match_spec) =:= {match_spec, Trace}),
+    print(sparse_trace, erlang:match_spec_test([value], Trace, trace)),
+    print(sparse_lint,
+          erlang:match_spec_test([value], [{['$25'], [{is_integer, '$99'}], []}], trace)),
+    1 = erlang:trace_pattern(MFA, false, [local]).

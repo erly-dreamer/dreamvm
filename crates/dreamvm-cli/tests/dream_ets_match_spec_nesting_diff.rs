@@ -41,7 +41,7 @@ fn canonical_otp() -> Option<OtpInstallation> {
 
 // This match-spec runtime probe uses committed bytecode. Source-escript
 // compilation is covered separately and would run Core/SSA before any row.
-fn run_nesting_fixture(otp_root: &std::path::Path, dream: bool) -> String {
+fn run_nesting_fixture(otp_root: &std::path::Path, dream: bool, entry: &str) -> String {
     let directory = support::tempdir("match-spec nesting-parity");
     std::fs::write(
         directory.join("ets_match_spec_nesting_probe.beam"),
@@ -59,13 +59,13 @@ fn run_nesting_fixture(otp_root: &std::path::Path, dream: bool) -> String {
     }
     // An ordinary child preserves the escript worker's default trap_exit=false;
     // calling main directly from init's eval process would change those rows.
+    let eval = format!(
+        "{{_Pid, Ref}} = spawn_monitor(fun() -> ets_match_spec_nesting_probe:{entry}([]) end), receive {{'DOWN', Ref, process, _, normal}} -> halt(0); {{'DOWN', Ref, process, _, Reason}} -> erlang:display({{ets_match_spec_nesting_probe_failed, Reason}}), halt(1) end."
+    );
     let out = command
         .args(["-noshell", "-pa"])
         .arg(&directory)
-        .args([
-            "-eval",
-            "{_Pid, Ref} = spawn_monitor(fun() -> ets_match_spec_nesting_probe:main([]) end), receive {'DOWN', Ref, process, _, normal} -> halt(0); {'DOWN', Ref, process, _, Reason} -> erlang:display({ets_match_spec_nesting_probe_failed, Reason}), halt(1) end.",
-        ])
+        .args(["-eval", &eval])
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
@@ -166,7 +166,7 @@ fn match_spec_nesting_is_bounded_with_otp_error_semantics() {
     let Some(installation) = canonical_otp() else {
         return;
     };
-    let otp_output = run_nesting_fixture(installation.root(), false);
+    let otp_output = run_nesting_fixture(installation.root(), false, "main");
     let otp = result_lines(&otp_output);
     assert_eq!(
         otp,
@@ -238,10 +238,35 @@ fn match_spec_nesting_is_bounded_with_otp_error_semantics() {
         "pinned OTP nesting baseline changed:\n{otp_output}",
     );
 
-    let dream_output = run_nesting_fixture(installation.root(), true);
+    let dream_output = run_nesting_fixture(installation.root(), true, "main");
     let dream = result_lines(&dream_output);
     assert_eq!(
         dream, otp,
         "DREAM match-spec nesting or validation diverged from pinned OTP:\n{dream_output}",
     );
+}
+
+#[test]
+fn sparse_match_variables_rewrite_the_complete_execution_source_like_otp() {
+    let Some(installation) = canonical_otp() else {
+        return;
+    };
+    let otp = run_nesting_fixture(installation.root(), false, "sparse");
+    assert_eq!(
+        otp.lines().collect::<Vec<_>>(),
+        [
+            "sparse_24|{['$4294967296'],{ok,'$4294967296',[],[]},{ok,'$4294967296',[],[]}}",
+            "sparse_25|{['$0'],{ok,'$0',[],[]},{ok,'$0',[],[]}}",
+            "sparse_guard_24|[]",
+            "sparse_guard_25|[yes]",
+            "sparse_literal|[{'$0',['$025','$2147483648'],#{'$0' => '$1'}}]",
+            "sparse_clauses|[{'$1','$0'}]",
+            "sparse_readback|true",
+            "sparse_trace|{ok,{'$0',['$025','$2147483648'],#{'$0' => '$1'}},[],[]}",
+            "sparse_lint|{error,[{error,\"Variable $99 is unbound.\"}]}",
+        ],
+        "pinned OTP sparse rewrite baseline changed: {otp}",
+    );
+    let dream = run_nesting_fixture(installation.root(), true, "sparse");
+    assert_eq!(dream, otp, "complete sparse match-spec source diverged");
 }
