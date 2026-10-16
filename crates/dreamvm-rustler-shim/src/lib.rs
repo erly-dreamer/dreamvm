@@ -732,9 +732,10 @@ impl<'call> Env<'call> {
     /// The returned byte count includes the ETF version byte and the complete
     /// first term but excludes arbitrary trailing bytes. Malformed input and
     /// `COMPRESSED_EXT` return `None`, matching Rustler 0.37.4's
-    /// `enif_binary_to_term` wrapper. DREAM bounds the first term to 32 MiB but
-    /// applies no default nesting-depth ceiling; its scanner, constructor, and
-    /// cleanup are iterative. This operation is available in ordinary NIF
+    /// `enif_binary_to_term` wrapper. DREAM applies no default size or
+    /// nesting-depth policy ceiling. ETF wire widths, checked lengths, and
+    /// allocation refusal still constrain decoding; its scanner, constructor,
+    /// and cleanup are iterative. This operation is available in ordinary NIF
     /// calls, module-load callbacks, resource destructor/down callbacks, and
     /// admitted dirty calls. Decoding retains an immutable semantic document.
     /// Its supported projections can inspect that document, and
@@ -752,7 +753,7 @@ impl<'call> Env<'call> {
     ///
     /// Malformed input and `COMPRESSED_EXT` still return `None`; trailing bytes
     /// are accepted and excluded from the returned consumed count. The same
-    /// 32 MiB size bound and default-unbounded iterative depth contract as
+    /// size, allocation, and iterative depth contract as
     /// [`Env::binary_to_term`] applies. This operation is available in ordinary
     /// NIF calls, module-load callbacks, resource destructor/down callbacks,
     /// and admitted dirty calls. Selected resource callbacks receive the same
