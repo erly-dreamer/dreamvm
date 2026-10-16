@@ -4025,6 +4025,9 @@ pub struct PortTable {
     /// Selected unit-test fault at the exact reserve-before-close boundary.
     #[cfg(any(test, feature = "fault-inject"))]
     fail_next_monitor_down_reservation: bool,
+    /// Refuse the original linked backing preparation before ownership moves.
+    #[cfg(any(test, feature = "fault-inject"))]
+    fail_next_linked_backing_preparation: bool,
     /// Selected fault after one withdrawn OS port arms descriptor closure.
     #[cfg(test)]
     fail_next_shutdown_port_close: bool,
@@ -4839,6 +4842,8 @@ impl PortTable {
             pending_port_delivery_credits: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "fault-inject"))]
             fail_next_monitor_down_reservation: false,
+            #[cfg(any(test, feature = "fault-inject"))]
+            fail_next_linked_backing_preparation: false,
             #[cfg(test)]
             fail_next_shutdown_port_close: false,
             #[cfg(test)]
@@ -4861,6 +4866,13 @@ impl PortTable {
     #[must_use]
     pub fn identity_domain(&self) -> &VmIdentityDomain {
         &self.identity_domain
+    }
+
+    /// Refuse one linked setup backing preparation after the host effect.
+    #[cfg(any(test, feature = "fault-inject"))]
+    #[doc(hidden)]
+    pub fn fail_next_linked_backing_preparation_for_test(&mut self) {
+        self.fail_next_linked_backing_preparation = true;
     }
 
     /// Reject the next selected monitor-DOWN reserve before close mutation.

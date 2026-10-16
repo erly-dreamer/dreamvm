@@ -19506,3 +19506,7 @@ pub(crate) mod child_request_perf;
 #[cfg(test)]
 #[path = "port_link_tests.rs"]
 mod port_link_tests;
+
+#[cfg(all(test, feature = "beam", feature = "fault-inject"))]
+#[path = "linked_setup_tests.rs"]
+mod linked_setup_tests;

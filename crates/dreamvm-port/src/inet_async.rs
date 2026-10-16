@@ -997,6 +997,11 @@ impl PortTable {
                     | ClassicIoOutcome::ListenerBound
             )
         ) {
+            #[cfg(any(test, feature = "fault-inject"))]
+            if std::mem::take(&mut self.fail_next_linked_backing_preparation) {
+                self.restore_linked_async_io(key, false, operation);
+                return;
+            }
             if self.classic_ports.try_reserve(1).is_err() {
                 self.restore_linked_async_io(key, false, operation);
                 return;
