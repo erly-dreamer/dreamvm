@@ -333,6 +333,17 @@ enum EnvelopeProbeNext {
     Storage,
 }
 
+impl EnvelopeProbeNext {
+    /// The header path to read and whether the envelope retains its reference.
+    fn header_request(self) -> Option<(OwnedTermRolePath, bool)> {
+        match self {
+            Self::Header(path) => Some((path, false)),
+            Self::ReferenceHeader(path) => Some((path, true)),
+            Self::Storage => None,
+        }
+    }
+}
+
 impl EnvelopeProbe {
     fn get(&self, path: OwnedTermRolePath) -> Result<EnvelopeHeader, EnvelopeProbeNext> {
         self.headers
@@ -343,6 +354,30 @@ impl EnvelopeProbe {
                 header => header.clone(),
             })
             .ok_or(EnvelopeProbeNext::Header(path))
+    }
+
+    /// Remember one probed header. A reference header the envelope will retain
+    /// (`publish_reference`) publishes its recovery edges now; any other
+    /// MagicRef stays marked so a mismatch publishes nothing.
+    fn record(
+        &mut self,
+        path: OwnedTermRolePath,
+        mut header: EnvelopeHeader,
+        deferred_magic: Vec<dreamvm_term::DeferredMagicReferenceSave>,
+        publish_reference: bool,
+    ) -> Result<(), ()> {
+        if publish_reference {
+            for publication in deferred_magic {
+                publication.publish().map_err(|_| ())?;
+            }
+            self.headers.retain(|(known, _)| *known != path);
+        } else if !deferred_magic.is_empty()
+            && let EnvelopeHeader::Ref(reference) = header
+        {
+            header = EnvelopeHeader::MagicRef(reference);
+        }
+        self.headers.push((path, header));
+        Ok(())
     }
 
     fn get_reference(&self, path: OwnedTermRolePath) -> Result<EnvelopeHeader, EnvelopeProbeNext> {
@@ -440,7 +475,7 @@ impl EnvelopeProbe {
                     EnvelopeHeader::Atom(atom) if atom.as_str() == "$gen_timeout" => {}
                     _ => return Ok(OpenGenServerDeliveryDraft::info()),
                 }
-                let reference = match self.get(root.tuple_field(1).map_err(storage)?)? {
+                let reference = match self.get_reference(root.tuple_field(1).map_err(storage)?)? {
                     EnvelopeHeader::Ref(reference) => reference,
                     _ => return Ok(OpenGenServerDeliveryDraft::info()),
                 };
@@ -518,82 +553,33 @@ impl OpenGenServerDeliverySession {
                         },
                     };
                 }
-                Err(EnvelopeProbeNext::Storage) => break,
-                Err(EnvelopeProbeNext::Header(path) | EnvelopeProbeNext::ReferenceHeader(path)) => {
+                Err(request) => {
+                    let Some((path, publish_reference)) = request.header_request() else {
+                        break;
+                    };
                     if self.probe.headers.try_reserve(1).is_err() {
                         break;
                     }
-                    let mut paths = Vec::new();
-                    if paths.try_reserve_exact(1).is_err() {
-                        break;
-                    }
-                    paths.push(path.clone());
-                    let selection = match self
-                        .source
-                        .clone()
-                        .select_same_backing_roles(paths.into_boxed_slice())
-                    {
-                        Ok(selection) => selection,
-                        Err(failure)
-                            if failure.rejection
-                                == dreamvm_term::OwnedTermRoleSelectionRejection::Storage =>
-                        {
-                            break;
-                        }
-                        Err(_) => {
+                    let (header, deferred_magic) = match read_header(&self.source, path.clone()) {
+                        HeaderRead::Header(header, deferred_magic) => (header, deferred_magic),
+                        HeaderRead::Storage => break,
+                        HeaderRead::Failed => {
                             return OpenGenServerDeliveryProgress::Failed {
                                 source: self.source,
                                 work_charged: charged,
                             };
                         }
                     };
-                    let header_source = selection
-                        .into_roles()
-                        .pop()
-                        .expect("one envelope header role");
-                    let mut cursor = dreamvm_term::OwnedTermVisitCursor::new(header_source);
-                    let mut visitor = EnvelopeHeaderVisitor(None);
-                    loop {
-                        match cursor.resume(&mut visitor, 1) {
-                            Ok(dreamvm_term::OwnedTermVisitCursorProgress::NeedCapacity {
-                                required,
-                                ..
-                            }) => {
-                                if cursor.reserve_work_capacity(required).is_err() {
-                                    return OpenGenServerDeliveryProgress::Pending {
-                                        session: self,
-                                        work_charged: charged,
-                                    };
-                                }
-                            }
-                            Err(failure) => {
-                                if matches!(
-                                    failure.rejection,
-                                    dreamvm_term::OwnedTermVisitCursorRejection::Storage
-                                ) {
-                                    return OpenGenServerDeliveryProgress::Pending {
-                                        session: self,
-                                        work_charged: charged,
-                                    };
-                                }
-                                if matches!(
-                                    failure.rejection,
-                                    dreamvm_term::OwnedTermVisitCursorRejection::Resource
-                                ) {
-                                    visitor.0 = Some(EnvelopeHeader::Other);
-                                }
-                                break;
-                            }
-                            _ => break,
-                        }
-                    }
-                    let Some(header) = visitor.0 else {
+                    if self
+                        .probe
+                        .record(path, header, deferred_magic, publish_reference)
+                        .is_err()
+                    {
                         return OpenGenServerDeliveryProgress::Failed {
                             source: self.source,
-                            work_charged: charged,
+                            work_charged: charged + 1,
                         };
-                    };
-                    self.probe.headers.push((path, header));
+                    }
                     charged += 1;
                 }
             }
@@ -1287,9 +1273,32 @@ fn read_metadata_header(
     source: &OwnedTerm,
     path: OwnedTermRolePath,
 ) -> Result<Option<EnvelopeHeader>, ()> {
+    match read_header(source, path) {
+        // Metadata never retains the deferred recovery edges: it only classifies.
+        HeaderRead::Header(header, _) => Ok(Some(header)),
+        HeaderRead::Storage => Ok(None),
+        HeaderRead::Failed => Err(()),
+    }
+}
+
+enum HeaderRead {
+    Header(
+        EnvelopeHeader,
+        Vec<dreamvm_term::DeferredMagicReferenceSave>,
+    ),
+    /// Transient work storage could not be reserved; the caller retries later.
+    Storage,
+    Failed,
+}
+
+/// Read the root announcement at `path`, holding any MagicRef recovery edges
+/// back so a probe of an untouched foreign owner publishes nothing.
+fn read_header(source: &OwnedTerm, path: OwnedTermRolePath) -> HeaderRead {
+    use dreamvm_term::OwnedTermVisitCursorRejection as Rejection;
+
     let mut paths = Vec::new();
     if paths.try_reserve_exact(1).is_err() {
-        return Ok(None);
+        return HeaderRead::Storage;
     }
     paths.push(path);
     let selection = match source
@@ -1300,37 +1309,40 @@ fn read_metadata_header(
         Err(failure)
             if failure.rejection == dreamvm_term::OwnedTermRoleSelectionRejection::Storage =>
         {
-            return Ok(None);
+            return HeaderRead::Storage;
         }
-        Err(_) => return Err(()),
+        Err(_) => return HeaderRead::Failed,
     };
     let mut cursor = dreamvm_term::OwnedTermVisitCursor::new_with_deferred_magic(
-        selection.into_roles().pop().expect("one metadata header"),
+        selection.into_roles().pop().expect("one header role"),
     );
     let mut visitor = EnvelopeHeaderVisitor(None);
     loop {
         match cursor.resume(&mut visitor, 1) {
             Ok(dreamvm_term::OwnedTermVisitCursorProgress::NeedCapacity { required, .. }) => {
                 if cursor.reserve_work_capacity(required).is_err() {
-                    return Ok(None);
+                    return HeaderRead::Storage;
                 }
             }
             Err(failure) => {
-                use dreamvm_term::OwnedTermVisitCursorRejection as Rejection;
                 match failure.rejection {
-                    Rejection::Storage => return Ok(None),
+                    Rejection::Storage => return HeaderRead::Storage,
                     Rejection::Resource | Rejection::PrivateTerm => {
                         visitor.0 = Some(EnvelopeHeader::Other)
                     }
                     Rejection::Visitor(()) => {}
-                    _ => return Err(()),
+                    _ => return HeaderRead::Failed,
                 }
                 break;
             }
             _ => break,
         }
     }
-    visitor.0.map(Some).ok_or(())
+    let Some(header) = visitor.0 else {
+        return HeaderRead::Failed;
+    };
+    let (_, deferred_magic) = cursor.into_source_and_deferred_magic();
+    HeaderRead::Header(header, deferred_magic)
 }
 
 #[allow(
@@ -1622,115 +1634,49 @@ impl<T: Decode> SelectedDeliverySession<T> {
                                 roles,
                             };
                         }
-                        Err(EnvelopeProbeNext::Storage) => {
-                            self.phase = SelectedDeliveryPhase::Probe { source, probe };
-                            return SelectedDeliveryProgress::Pending {
-                                session: self,
-                                work_charged: charged,
+                        Err(request) => {
+                            let Some((path, publish_reference)) = request.header_request() else {
+                                self.phase = SelectedDeliveryPhase::Probe { source, probe };
+                                return SelectedDeliveryProgress::Pending {
+                                    session: self,
+                                    work_charged: charged,
+                                };
                             };
-                        }
-                        Err(
-                            request @ (EnvelopeProbeNext::Header(_)
-                            | EnvelopeProbeNext::ReferenceHeader(_)),
-                        ) => {
-                            let publish_reference =
-                                matches!(request, EnvelopeProbeNext::ReferenceHeader(_));
-                            let path = match request {
-                                EnvelopeProbeNext::Header(path)
-                                | EnvelopeProbeNext::ReferenceHeader(path) => path,
-                                EnvelopeProbeNext::Storage => unreachable!("header request"),
-                            };
-                            let mut paths = Vec::new();
-                            if probe.headers.try_reserve(1).is_err()
-                                || paths.try_reserve_exact(1).is_err()
-                            {
+                            if probe.headers.try_reserve(1).is_err() {
                                 self.phase = SelectedDeliveryPhase::Probe { source, probe };
                                 return SelectedDeliveryProgress::Pending {
                                     session: self,
                                     work_charged: charged,
                                 };
                             }
-                            paths.push(path.clone());
-                            let selection = match source.clone().select_same_backing_roles(paths.into_boxed_slice()) {
-                                Ok(selection) => selection,
-                                Err(failure) if failure.rejection == dreamvm_term::OwnedTermRoleSelectionRejection::Storage => {
+                            let (header, deferred_magic) = match read_header(&source, path.clone())
+                            {
+                                HeaderRead::Header(header, deferred_magic) => {
+                                    (header, deferred_magic)
+                                }
+                                HeaderRead::Storage => {
                                     self.phase = SelectedDeliveryPhase::Probe { source, probe };
-                                    return SelectedDeliveryProgress::Pending { session: self, work_charged: charged };
+                                    return SelectedDeliveryProgress::Pending {
+                                        session: self,
+                                        work_charged: charged,
+                                    };
                                 }
-                                Err(_) => return SelectedDeliveryProgress::Failed { source, work_charged: charged },
+                                HeaderRead::Failed => {
+                                    return SelectedDeliveryProgress::Failed {
+                                        source,
+                                        work_charged: charged,
+                                    };
+                                }
                             };
-                            let mut cursor =
-                                dreamvm_term::OwnedTermVisitCursor::new_with_deferred_magic(
-                                    selection.into_roles().pop().expect("one header role"),
-                                );
-                            let mut visitor = EnvelopeHeaderVisitor(None);
-                            loop {
-                                match cursor.resume(&mut visitor, 1) {
-                                    Ok(
-                                        dreamvm_term::OwnedTermVisitCursorProgress::NeedCapacity {
-                                            required,
-                                            ..
-                                        },
-                                    ) => {
-                                        if cursor.reserve_work_capacity(required).is_err() {
-                                            self.phase =
-                                                SelectedDeliveryPhase::Probe { source, probe };
-                                            return SelectedDeliveryProgress::Pending {
-                                                session: self,
-                                                work_charged: charged,
-                                            };
-                                        }
-                                    }
-                                    Err(failure) => {
-                                        use dreamvm_term::OwnedTermVisitCursorRejection as Rejection;
-                                        match failure.rejection {
-                                            Rejection::Storage => {
-                                                self.phase =
-                                                    SelectedDeliveryPhase::Probe { source, probe };
-                                                return SelectedDeliveryProgress::Pending {
-                                                    session: self,
-                                                    work_charged: charged,
-                                                };
-                                            }
-                                            Rejection::Resource | Rejection::PrivateTerm => {
-                                                visitor.0 = Some(EnvelopeHeader::Other)
-                                            }
-                                            Rejection::Visitor(()) => {}
-                                            _ => {
-                                                return SelectedDeliveryProgress::Failed {
-                                                    source,
-                                                    work_charged: charged,
-                                                };
-                                            }
-                                        }
-                                        break;
-                                    }
-                                    _ => break,
-                                }
-                            }
-                            let Some(mut header) = visitor.0 else {
+                            if probe
+                                .record(path, header, deferred_magic, publish_reference)
+                                .is_err()
+                            {
                                 return SelectedDeliveryProgress::Failed {
                                     source,
-                                    work_charged: charged,
+                                    work_charged: charged + 1,
                                 };
-                            };
-                            let (_, deferred_magic) = cursor.into_source_and_deferred_magic();
-                            if publish_reference {
-                                for publication in deferred_magic {
-                                    if publication.publish().is_err() {
-                                        return SelectedDeliveryProgress::Failed {
-                                            source,
-                                            work_charged: charged + 1,
-                                        };
-                                    }
-                                }
-                                probe.headers.retain(|(known, _)| *known != path);
-                            } else if !deferred_magic.is_empty()
-                                && let EnvelopeHeader::Ref(reference) = header
-                            {
-                                header = EnvelopeHeader::MagicRef(reference);
                             }
-                            probe.headers.push((path, header));
                             charged += 1;
                             self.phase = SelectedDeliveryPhase::Probe { source, probe };
                         }
@@ -2201,6 +2147,84 @@ mod tests {
             decode_owned::<Atom>(OwnedDecodeSession::new(message)).as_str(),
             "timeout"
         );
+    }
+
+    /// Probing an envelope header must not publish a MagicRef recovery edge for a
+    /// message that stays an untouched foreign owner.
+    #[test]
+    fn open_gen_server_probe_publishes_no_recovery_for_foreign_magic_ref() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static SAVES: AtomicUsize = AtomicUsize::new(0);
+        fn count_save(
+            _payload: &Arc<dyn std::any::Any + Send + Sync>,
+            _reference: &Ref,
+        ) -> Result<(), dreamvm_term::MagicReferenceSaveError> {
+            SAVES.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        let domain = VmIdentityDomain::new();
+        let identity = domain
+            .mint_magic_ref(dreamvm_term::magic_ref_counter_words(9_002))
+            .unwrap();
+        let payload = dreamvm_term::MagicPayload::with_save_hook(Arc::new(0_u8), count_save);
+        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+            assert!(roots.is_empty());
+            let magic = builder.magic_reference(identity.clone(), payload.clone())?;
+            let payload = builder.small(1)?;
+            let message = builder.tuple(&[magic, payload])?;
+            builder.select_result(message)
+        })
+        .unwrap();
+        let (message, _fixture) = materialize(domain, plan);
+        assert_eq!(SAVES.load(Ordering::SeqCst), 0);
+        let OpenGenServerDelivery::Info(_) = drive_open(classify_open_gen_server(message)) else {
+            panic!("a magic-ref-tagged tuple is an ordinary info message")
+        };
+        assert_eq!(SAVES.load(Ordering::SeqCst), 0);
+    }
+
+    /// The reply reference an open gen-call retains is the one probe that does
+    /// publish its recovery edge.
+    #[test]
+    fn open_gen_server_call_publishes_recovery_for_its_magic_reply_ref() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static SAVES: AtomicUsize = AtomicUsize::new(0);
+        fn count_save(
+            _payload: &Arc<dyn std::any::Any + Send + Sync>,
+            _reference: &Ref,
+        ) -> Result<(), dreamvm_term::MagicReferenceSaveError> {
+            SAVES.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        let domain = VmIdentityDomain::new();
+        let caller = domain.mint_pid(61, 0).unwrap();
+        let identity = domain
+            .mint_magic_ref(dreamvm_term::magic_ref_counter_words(9_003))
+            .unwrap();
+        let payload = dreamvm_term::MagicPayload::with_save_hook(Arc::new(0_u8), count_save);
+        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+            assert!(roots.is_empty());
+            let gen_call = builder.atom(Atom::known("$gen_call"))?;
+            let caller = builder.pid(caller.clone())?;
+            let magic = builder.magic_reference(identity.clone(), payload.clone())?;
+            let from = builder.tuple(&[caller, magic])?;
+            let request = builder.small(1)?;
+            let call = builder.tuple(&[gen_call, from, request])?;
+            builder.select_result(call)
+        })
+        .unwrap();
+        let (call, _fixture) = materialize(domain, plan);
+        assert_eq!(SAVES.load(Ordering::SeqCst), 0);
+        let OpenGenServerDelivery::Call { .. } = drive_open(classify_open_gen_server(call)) else {
+            panic!("expected an open gen-call")
+        };
+        assert_eq!(SAVES.load(Ordering::SeqCst), 1);
     }
 
     #[test]
