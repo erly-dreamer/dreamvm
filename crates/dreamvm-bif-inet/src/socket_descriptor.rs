@@ -174,18 +174,19 @@ pub(crate) struct ClassicExternalSocket {
 }
 
 impl ClassicExternalSocket {
-    pub(crate) fn new(fd: RawFd) -> io::Result<Self> {
+    pub(crate) fn new(fd: RawFd) -> io::Result<std::sync::Arc<Self>> {
         let descriptor = Nonowning(fd);
         let read = tokio::io::unix::AsyncFd::new(Readiness::new(descriptor, false)?)?;
         let write = tokio::io::unix::AsyncFd::new(Readiness::new(descriptor, true)?)?;
-        descriptor.nonblocking()?;
-        #[cfg(target_vendor = "apple")]
-        descriptor.write_integer_option(libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)?;
-        Ok(Self {
+        let socket = std::sync::Arc::new(Self {
             descriptor,
             read,
             write,
-        })
+        });
+        descriptor.nonblocking()?;
+        #[cfg(target_vendor = "apple")]
+        descriptor.write_integer_option(libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)?;
+        Ok(socket)
     }
 
     pub(crate) fn descriptor(&self) -> Nonowning {
@@ -444,4 +445,32 @@ pub(super) fn duplicate(fd: RawFd) -> io::Result<OwnedFd> {
 
 pub(super) fn integer_option(fd: RawFd, option: i32) -> io::Result<i32> {
     Nonowning(fd).read_integer_option(libc::SOL_SOCKET, option)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    fn close_on_exec(fd: RawFd) -> bool {
+        // SAFETY: F_GETFD takes no pointer argument.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0);
+        flags & libc::FD_CLOEXEC != 0
+    }
+
+    #[test]
+    fn duplicated_descriptor_is_close_on_exec() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let duplicate = duplicate(listener.as_raw_fd()).unwrap();
+        assert!(close_on_exec(duplicate.as_raw_fd()));
+    }
+
+    #[test]
+    fn accepted_descriptor_is_close_on_exec() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let accepted = Nonowning(listener.as_raw_fd()).accept().unwrap();
+        assert!(close_on_exec(accepted.as_raw_fd()));
+    }
 }

@@ -6207,7 +6207,7 @@ pub(crate) fn read_requested_kernel_opts(fd: impl AsFd, mask: KernelOptMask) -> 
 // FDOPEN ordinals have no Rust borrow. Keep owned descriptor queries on
 // their original socket2 path and use the same bounded raw kernel boundary
 // only for the externally owned alternative.
-fn read_external_kernel_opts(
+pub(crate) fn read_external_kernel_opts(
     fd: crate::socket_descriptor::Nonowning,
     #[cfg(feature = "getopts-requested-kernel")] mask: KernelOptMask,
 ) -> KernelOptSnapshot {
