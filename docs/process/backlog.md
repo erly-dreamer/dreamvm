@@ -175,6 +175,21 @@ ADR 0029 owns the architecture. Task guides live in
   producer overrides, pinned OTP/Elixir source acquisition, and a deliberate
   runtime-content manifest. Drive virtual-resource additions from real
   application behavior.
+- **Self-hosted parallel Elixir compilation.** The retained ported-NIF
+  application's ordinary default Mix producer can terminate with the boot
+  driver's drained-queue sibling-wait diagnostic. Pinned OTP completes
+  `Kernel.ParallelCompiler.compile(["lib/ported_nif/native.ex",
+  "lib/ported_nif.ex"], return_diagnostics: true)` from
+  `examples/ported-nif`; the current DREAM control produces no result within
+  its bounded diagnostic run. Compiling `native.ex` alone completes on both,
+  and a small failed-on-load module with a consumer also completes on both.
+  Finite all-home queue and original-worker reduction snapshots show active
+  compilation during the diagnostic window. They do not establish the cause
+  of the later producer failure or prove deadlock. Resolve the original
+  compiler completion and boot-driver liveness boundary without raising its
+  budget or treating static sibling capability as progress. The Rustler
+  assembly uses the existing explicit host compiler tool while its executable
+  and complete profile probes run on current DREAM.
 - **Application-scale compilation.** Keep `Node::compile_and_load` small and
   ergonomic for generated Erlang modules. A real application compiler should
   consume bundle or development-overlay files, preserve source identity,

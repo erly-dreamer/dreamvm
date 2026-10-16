@@ -12,7 +12,11 @@ examples/ported-nif/dreamvm elixir -e 'Application.ensure_all_started(:ported_ni
 ```
 
 The build manifest uses the ordinary Mix application producer and native-crate
-registration. The resulting executable carries OTP, Elixir, the compiled
+registration. Its explicit compiler tool uses the repository-pinned host Mix
+through the existing [acceptance compiler](../../scripts/acceptance-host-mix.sh).
+Run `mise install` before building. This compiler selection affects build-time
+BEAM generation; the assembled application and paired probes execute on DREAM.
+The resulting executable carries OTP, Elixir, the compiled
 application and its linked Rust callbacks. It does not load the stock native
 library. The Rust crate also retains its `cdylib` output for the stock oracle.
 

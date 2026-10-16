@@ -4,6 +4,7 @@ profile = "elixir"
 [[beam_projects]]
 kind = "mix"
 project = "."
+tool = "../../scripts/acceptance-host-mix.sh"
 
 [native]
 crates = [{ name = "ported-nif-rustler", path = "native/rustler", rustler_shim = true }]
