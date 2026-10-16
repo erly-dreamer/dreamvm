@@ -372,7 +372,7 @@ therefore resume an already-ready trap through the existing candidate drain.
 Final suspender-exit release also admits the original General Service seat
 before withdrawing its hold when recipient timers still need restoration.
 Both installed Store and extracted resident preparation use that same seat.
-The status remains suspended until the complete timer cohort is rearmed;
+Exact timer custody holds execution until the complete cohort is rearmed;
 service completes this restoration before accepting another timer arm or
 resuming the body. Pending old-home pause receipts remain with their original
 signal-fold holder, including when the suspender exits before they settle.

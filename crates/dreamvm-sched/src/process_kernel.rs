@@ -90687,8 +90687,7 @@ impl ProcessKernel {
     pub(crate) fn settle_suspension_timer_release(&mut self, pid: &DreamPid) -> bool {
         let restore = self
             .with_resident(pid, |process| {
-                process.status == ProcessStatus::Suspended
-                    && process.suspend_count() == 0
+                process.suspend_count() == 0
                     && process.has_suspension_timer_custody()
                     && !process.has_pending_suspension_timer_pause()
                     && !process.inbox.has_pending_direct_kill()
@@ -105521,6 +105520,180 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
+        }
+    }
+
+    /// Exercise the original exit-release and direct signal consumer together.
+    /// This constructed owner boundary complements the paired real BEAM laws.
+    #[cfg(feature = "beam")]
+    #[test]
+    fn final_suspender_exit_rearms_before_direct_timer_arm_and_preserves_kill() {
+        fn finish_exit(kernel: &mut ProcessKernel, pid: &DreamPid) {
+            for _ in 0..64 {
+                if !kernel.contains_resident(pid) {
+                    return;
+                }
+                let due = kernel.pending_owner_exit_retry_deadline().unwrap();
+                match kernel.drive_due_pending_owner_exit(due) {
+                    Some(PendingSelectedOwnerExitDrive::Prepared(terminal)) => {
+                        kernel.finish_prepared_selected_resident_terminal(terminal);
+                    }
+                    Some(PendingSelectedOwnerExitDrive::Reparked) => {}
+                    _ => panic!("the original terminal remains driveable"),
+                }
+            }
+            panic!("the original terminal did not finish");
+        }
+        for (fatal, restored_trap) in [(false, false), (false, true), (true, false)] {
+            let mut kernel = claimed_kernel();
+            let suspender = kernel.spawn_resident(SpawnOpts::default());
+            let target = kernel.spawn_resident(SpawnOpts::default());
+            kernel
+                .with_resident_mut(&suspender, |process| {
+                    let receipt = process
+                        .prepare_selected_suspend_origin(target.clone(), false, false)
+                        .unwrap()
+                        .unwrap();
+                    process.commit_selected_suspend_origin(receipt);
+                    process.activate_selected_suspend_origin(&target);
+                })
+                .unwrap();
+            kernel
+                .with_rescheduled_resident_mut(&target, |process| {
+                    let hold = process
+                        .prepare_selected_suspend_hold(suspender.clone())
+                        .unwrap();
+                    process.commit_selected_suspend_hold(hold);
+                    process.status = ProcessStatus::Suspended;
+                    process.prepare_recipient_bif_timer().unwrap();
+                })
+                .unwrap();
+            let old = kernel.state.reserve_selected_timer_ref();
+            kernel.state.reserve_selected_timer_insertion().unwrap();
+            kernel
+                .state
+                .commit_selected_timer(
+                    old.clone(),
+                    u64::MAX - 1,
+                    dreamvm_timer::SelectedTimerDestination::Pid(target.clone()),
+                    OwnedTerm::portable_small(41).unwrap(),
+                    dreamvm_timer::DeliveryKind::Bare,
+                )
+                .unwrap();
+            let timer = kernel
+                .state
+                .timers_mut()
+                .take_selected_for_pause(&old, &target, dreamvm_timer::now_ms())
+                .unwrap();
+            kernel
+                .with_resident_mut(&target, |process| {
+                    process.commit_recipient_bif_timer(
+                        old.clone(),
+                        dreamvm_process::ResidentBifTimer::Paused(timer),
+                    );
+                })
+                .unwrap();
+
+            kernel.exit_process(&suspender, ExitReason::Normal);
+            finish_exit(&mut kernel, &suspender);
+            if restored_trap {
+                // A separate original trap owner can restore its parked status
+                // before the admitted timer Service runs. Custody still gates it.
+                kernel.with_resident_owner(|owner| {
+                    assert!(owner.install_pending_trap(&target, Box::pin(std::future::pending())));
+                });
+            }
+            kernel
+                .with_resident(&target, |process| {
+                    assert_eq!(process.suspend_count(), 0);
+                    assert_eq!(
+                        process.status,
+                        if restored_trap {
+                            ProcessStatus::TrapWaiting
+                        } else {
+                            ProcessStatus::Suspended
+                        }
+                    );
+                    assert_eq!(process.recipient_paused_timer_count(), 1);
+                })
+                .unwrap();
+            assert!(kernel.resident_has_pending_service(&target));
+
+            let (ack, _wait) =
+                dreamvm_resources::SelectedTimerArmAck::channel(kernel.state.mint_ref());
+            let delivery = kernel
+                .state
+                .prepare_resident_delivery_route(&target)
+                .unwrap()
+                .unwrap()
+                .prepare_recipient_timer_arm(
+                    u64::MAX - 1,
+                    OwnedTerm::portable_small(42).unwrap(),
+                    dreamvm_timer::DeliveryKind::Bare,
+                    ack,
+                )
+                .unwrap();
+            kernel
+                .with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                })
+                .unwrap();
+            assert!(matches!(
+                kernel.drain_selected_resident_staging(&target, None),
+                ResidentStagedDrainOutcome::SignalBoundary {
+                    retirement_incident: false
+                }
+            ));
+            if fatal {
+                kernel
+                    .with_resident_mut(&target, |process| {
+                        process.push_signal(Signal::Exit {
+                            from: suspender.clone(),
+                            origin: dreamvm_process::ResidentSignalExitOrigin::LocalSource,
+                            reason: ExitReason::Kill,
+                            link_exit: false,
+                            normal_kills: false,
+                            trace_token: None,
+                            priority: false,
+                        });
+                    })
+                    .unwrap();
+            }
+            // Deliberately call the direct canonical consumer, without the
+            // scheduler wake callback that also owns normal Service progress.
+            kernel.drain_native_process_signals_without_service(&target);
+            if fatal {
+                finish_exit(&mut kernel, &target);
+                assert!(!kernel.contains_resident(&target));
+                assert!(kernel.state.timers().is_empty());
+            } else {
+                kernel
+                    .with_resident(&target, |process| {
+                        assert_eq!(
+                            process.status,
+                            if restored_trap {
+                                assert!(process.pending_trap.is_some());
+                                ProcessStatus::TrapWaiting
+                            } else {
+                                ProcessStatus::Runnable
+                            }
+                        );
+                        assert_eq!(process.recipient_paused_timer_count(), 0);
+                        let active = process.prepare_recipient_active_timer_snapshot().unwrap();
+                        assert_eq!(active.len(), 2);
+                        for (reference, _) in active {
+                            assert_ne!(reference, old);
+                            assert!(
+                                kernel
+                                    .state
+                                    .timers()
+                                    .read(&reference, dreamvm_timer::now_ms())
+                                    .is_some()
+                            );
+                        }
+                    })
+                    .unwrap();
+            }
         }
     }
 

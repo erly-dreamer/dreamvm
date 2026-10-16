@@ -15089,7 +15089,7 @@ impl Scheduler {
             if self
                 .kernel
                 .with_resident(&pid, |process| {
-                    process.has_suspend_hold() || process.status == ProcessStatus::Suspended
+                    process.has_suspend_hold() || process.has_suspension_timer_custody()
                 })
                 == Some(true)
             {
@@ -15262,7 +15262,7 @@ impl Scheduler {
             .kernel
             .with_resident(pid, |process| {
                 process.pending_trap.is_some()
-                    && (process.has_suspend_hold() || process.status == ProcessStatus::Suspended)
+                    && (process.has_suspend_hold() || process.has_suspension_timer_custody())
             })
             .unwrap_or(false)
         {
