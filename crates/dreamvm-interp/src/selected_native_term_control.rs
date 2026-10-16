@@ -1404,6 +1404,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
             TermControlOperation::Move
                 | TermControlOperation::Allocate
                 | TermControlOperation::Deallocate
+                | TermControlOperation::Trim
                 | TermControlOperation::IsInteger
                 | TermControlOperation::IsGe
                 | TermControlOperation::GcBif2
@@ -1636,6 +1637,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                 dreamvm_native_statepoint::TermControlFlow::Operation {
                     operation: dreamvm_native_statepoint::TermControlOperation::Allocate
                         | dreamvm_native_statepoint::TermControlOperation::Deallocate
+                        | dreamvm_native_statepoint::TermControlOperation::Trim
                         | dreamvm_native_statepoint::TermControlOperation::IsInteger
                         | dreamvm_native_statepoint::TermControlOperation::IsGe
                         | dreamvm_native_statepoint::TermControlOperation::GcBif2
@@ -1805,6 +1807,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                             | dreamvm_native_statepoint::TermControlOperation::Move
                             | dreamvm_native_statepoint::TermControlOperation::Allocate
                             | dreamvm_native_statepoint::TermControlOperation::Deallocate
+                            | dreamvm_native_statepoint::TermControlOperation::Trim
                             | dreamvm_native_statepoint::TermControlOperation::IsInteger
                             | dreamvm_native_statepoint::TermControlOperation::IsGe
                             | dreamvm_native_statepoint::TermControlOperation::GcBif2

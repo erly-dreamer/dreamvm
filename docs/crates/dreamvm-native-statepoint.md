@@ -64,7 +64,12 @@ CompilerExecutionIr, not runtime words or a reconstruction certificate. The
 existing must-initialized engine supplies operand proofs through the separate
 tuple/map and integer admission sets. The term-control transaction extension
 uses that engine's bounded register extent for ordinary frames and retains
-source-derived receive scan and message-resume backedges. A backward CallOnly
+source-derived receive scan and message-resume backedges. Term-only Trim
+admission validates the original open frame and maps each surviving Y
+initialization bit from its original pre-transfer slot, clearing the discarded
+extent. The existing semantic liveness mapping and canonical interpreter Trim
+own root rebasing and physical slot retirement. Integer admission is unchanged.
+A backward CallOnly
 still requires its exact arity, function entry, frame state and source-atomic
 Deallocate/CallOnly pair. Other tail calls remain unpaid before-instruction
 escapes; handlers and unrelated backward edges refuse. Function-clause failure

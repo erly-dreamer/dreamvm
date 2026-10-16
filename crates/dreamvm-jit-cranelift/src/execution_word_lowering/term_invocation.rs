@@ -71,6 +71,7 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'pla
             },
             dreamvm_native_statepoint::TermControlOperation::Allocate
             | dreamvm_native_statepoint::TermControlOperation::Deallocate
+            | dreamvm_native_statepoint::TermControlOperation::Trim
             | dreamvm_native_statepoint::TermControlOperation::IsInteger
             | dreamvm_native_statepoint::TermControlOperation::IsGe
             | dreamvm_native_statepoint::TermControlOperation::GcBif2

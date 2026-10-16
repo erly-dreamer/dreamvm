@@ -258,6 +258,7 @@ pub(super) fn native_term_operation_matches_instruction(
                 Instruction::Allocate { .. } | Instruction::AllocateHeap { .. }
             )
             | (Operation::Deallocate, Instruction::Deallocate { .. })
+            | (Operation::Trim, Instruction::Trim { .. })
             | (Operation::IsInteger, Instruction::IsInteger { .. })
             | (Operation::IsGe, Instruction::IsGe { .. })
             | (Operation::GcBif2, Instruction::GcBif2 { .. })

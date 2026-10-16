@@ -66,6 +66,28 @@ impl InitializedIntegerWords {
         Ok(())
     }
 
+    fn trimmed_y(
+        self,
+        words: u16,
+        remaining: u16,
+    ) -> Result<Self, IntegerRecursionInitializationRejection> {
+        if words
+            .checked_add(remaining)
+            .is_none_or(|slots| usize::from(slots) > REGISTER_LIMIT)
+        {
+            return Err(IntegerRecursionInitializationRejection::ProofLimit);
+        }
+        let mut after = self;
+        after.y = [0; 2];
+        for index in 0..remaining {
+            after.set(
+                Register::Y(index),
+                self.contains(Register::Y(index + words)),
+            )?;
+        }
+        Ok(after)
+    }
+
     fn intersection(self, other: Self) -> Self {
         Self {
             x: [self.x[0] & other.x[0], self.x[1] & other.x[1]],
@@ -227,7 +249,8 @@ fn prove_initialization(
         ) || (term_control
             && matches!(
                 opcode,
-                Instruction::IsMap { .. }
+                Instruction::Trim { .. }
+                    | Instruction::IsMap { .. }
                     | Instruction::IsTuple { .. }
                     | Instruction::IsTaggedTuple { .. }
                     | Instruction::TestArity { .. }
@@ -284,12 +307,28 @@ fn prove_initialization(
                     after.y = [0; 2];
                 }
                 FrameTransfer::Close { .. } => after.y = [0; 2],
+                FrameTransfer::Trim { words, remaining } if term_control => {
+                    let slots = words
+                        .checked_add(*remaining)
+                        .ok_or(IntegerRecursionInitializationRejection::Semantic)?;
+                    if facts
+                        .instruction(source)
+                        .and_then(|node| node.pre_state())
+                        .map(|state| state.frame)
+                        != Some(dreamvm_ir::FrameState::Open { slots })
+                    {
+                        return Err(IntegerRecursionInitializationRejection::Semantic);
+                    }
+                    after.y = before.trimmed_y(*words, *remaining)?.y;
+                }
                 _ => {
                     return Err(IntegerRecursionInitializationRejection::UnsupportedInitialization);
                 }
             }
             match opcode {
-                Instruction::Allocate { .. } | Instruction::AllocateHeap { .. } => {}
+                Instruction::Allocate { .. }
+                | Instruction::AllocateHeap { .. }
+                | Instruction::Trim { .. } => {}
                 Instruction::Move { src, dst } => {
                     let valid = match src {
                         Operand::Register(register) => before.contains(*register),
@@ -323,4 +362,124 @@ fn prove_initialization(
         execution: facts.compiler_execution_ir(),
         states,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_initialization_uses_original_slots_and_clears_discarded_bits() {
+        let mut before = InitializedIntegerWords {
+            x: [0; 2],
+            y: [0; 2],
+        };
+        for register in [
+            Register::X(0),
+            Register::Y(0),
+            Register::Y(2),
+            Register::Y(3),
+        ] {
+            before.set(register, true).unwrap();
+        }
+        let after = before.trimmed_y(1, 3).unwrap();
+        assert!(!after.contains(Register::Y(0)), "old Y1 is uninitialized");
+        assert!(after.contains(Register::Y(1)));
+        assert!(after.contains(Register::Y(2)));
+        assert!(
+            !after.contains(Register::Y(3)),
+            "discarded extent is not a root"
+        );
+        assert!(after.contains(Register::X(0)));
+        let again = after.trimmed_y(1, 2).unwrap();
+        assert!(again.contains(Register::Y(0)));
+        assert!(again.contains(Register::Y(1)));
+        assert!(!again.contains(Register::Y(2)));
+        assert!(before.trimmed_y(u16::MAX, 1).is_err());
+        assert!(before.trimmed_y(128, 1).is_err());
+    }
+
+    #[test]
+    fn real_callback_trim_has_original_frame_bounds_and_sealed_successor() {
+        let bifs = dreamvm_bif_erlang::BifTable::new();
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "native_gen_server_transaction",
+        ))
+        .unwrap();
+        let mut module = dreamvm_ir::lower(&repr, &bifs).unwrap();
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == 3 && module.atom(function.name).unwrap().as_str() == "handle_call"
+            })
+            .unwrap();
+        let proof = prove_term_control_initialization(&module, function).unwrap();
+        let plan = crate::prepare_term_control_plan(&module, function).unwrap();
+        let mut trims = 0;
+        for site in plan.sites() {
+            let Instruction::Trim { words, remaining } =
+                module.instructions[site.source.offset.index()]
+            else {
+                continue;
+            };
+            trims += 1;
+            let crate::TermControlFlow::Operation {
+                operation: crate::TermControlOperation::Trim,
+                success: Some(next),
+                failure: None,
+            } = site.flow
+            else {
+                panic!("trim must keep its original successor")
+            };
+            let next = plan.sites()[next as usize].source;
+            let before = proof.at(site.source).unwrap();
+            let after = proof.at(next).unwrap();
+            for index in 0..remaining {
+                assert_eq!(
+                    after.contains(Register::Y(index)),
+                    before.contains(Register::Y(index + words))
+                );
+            }
+            for index in remaining..128 {
+                assert!(!after.contains(Register::Y(index)));
+            }
+        }
+        assert!(
+            trims > 0,
+            "real compiler must exercise the original transfer"
+        );
+        assert!(
+            prove_integer_recursion_initialization(&module, function).is_err(),
+            "integer profile stays unchanged"
+        );
+        let trim = plan
+            .sites()
+            .iter()
+            .find(|site| {
+                matches!(
+                    module.instructions[site.source.offset.index()],
+                    Instruction::Trim { .. }
+                )
+            })
+            .unwrap()
+            .source
+            .offset
+            .index();
+        module.instructions[trim] = Instruction::Trim {
+            words: 127,
+            remaining: 127,
+        };
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == 3 && module.atom(function.name).unwrap().as_str() == "handle_call"
+            })
+            .unwrap();
+        assert!(
+            crate::prepare_term_control_plan(&module, function).is_err(),
+            "a mismatched original frame must refuse"
+        );
+    }
 }

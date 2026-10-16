@@ -41,6 +41,8 @@ pub enum TermControlOperation {
     Allocate,
     /// Close the source-bound Y-register frame.
     Deallocate,
+    /// Discard and rebase the original source-bound Y frame.
+    Trim,
     /// Original integer type guard.
     IsInteger,
     /// Original signed greater-than-or-equal guard.
@@ -382,6 +384,15 @@ fn prepare_term_control_plan_inner(
                 }
                 Some(TermControlOperation::Deallocate)
             }
+            Instruction::Trim { words, remaining } => {
+                let slots = words
+                    .checked_add(*remaining)
+                    .ok_or(TermControlRejection::Semantic)?;
+                if state.frame != (dreamvm_ir::FrameState::Open { slots }) {
+                    return Err(TermControlRejection::Unsupported);
+                }
+                Some(TermControlOperation::Trim)
+            }
             Instruction::IsInteger { .. } => Some(TermControlOperation::IsInteger),
             Instruction::IsGe { .. } => Some(TermControlOperation::IsGe),
             Instruction::GcBif2 { .. } => Some(TermControlOperation::GcBif2),
@@ -665,6 +676,7 @@ fn prepare_term_control_plan_inner(
                     TermControlOperation::Wait => 26,
                     TermControlOperation::Badmatch => 27,
                     TermControlOperation::SelectVal => 28,
+                    TermControlOperation::Trim => 29,
                 };
                 digest.update(tag.to_le_bytes());
                 for target in [success, failure] {

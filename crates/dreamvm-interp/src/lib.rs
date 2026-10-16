@@ -93879,6 +93879,52 @@ mod tests {
     }
 
     #[test]
+    fn canonical_trim_rebases_survivors_and_retires_discarded_root_slots() {
+        let proof = dreamvm_term::execution_word_proof();
+        let retained = [proof.small(31).unwrap(), proof.small(32).unwrap()];
+        let dead = [proof.small(41).unwrap(), proof.small(42).unwrap()];
+        let mut process = make_process();
+        process.y_stack = vec![retained[1], retained[0], dead[1], dead[0]];
+        process.y_top = 4;
+        process.stack_words = 4;
+        let bifs = BifTable::new();
+        let module = minimal_module(vec![
+            Instruction::Trim {
+                words: 2,
+                remaining: 2,
+            },
+            Instruction::Return,
+        ]);
+        test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None)
+            .op_trim(&2, &module)
+            .unwrap();
+        assert_eq!(process.ip, 1);
+        assert_eq!(process.y_top, 2);
+        assert_eq!(process.stack_words, 2);
+        assert_eq!(&process.y_stack[..2], &[retained[1], retained[0]]);
+        assert_eq!(&process.y_stack[2..], &[proof.nil(), proof.nil()]);
+        let mut roots = Vec::new();
+        process.visit_execution_roots_mut(
+            InterpreterExecutionRootLifecycle::Running {
+                x_extent: 0,
+                y_extent: process.y_top,
+            },
+            |_, root| roots.push(*root),
+            |_, _, _, _, _| {},
+            |_, _, _, _| {},
+            |_, _, _, _| {},
+            |_, _, _, _, _| {},
+            |_, _, _, _, _, _| {},
+        );
+        for word in retained {
+            assert_eq!(roots.iter().filter(|root| **root == word).count(), 1);
+        }
+        for word in dead {
+            assert!(!roots.contains(&word));
+        }
+    }
+
+    #[test]
     fn record_gc_live_clamps_above_x_reg_count() {
         let mut process = make_process();
         // A bogus live value well above 1024 must clamp; the GC must never
