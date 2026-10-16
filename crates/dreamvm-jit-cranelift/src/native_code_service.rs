@@ -5027,6 +5027,12 @@ mod tests {
             ) -> dreamvm_sched::SelectedNativeServiceConstruction {
                 self.builds
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let head = self
+                    .module
+                    .function_at_ip(self.entry)
+                    .expect("original callback");
+                dreamvm_native_statepoint::prepare_term_control_plan(&self.module, head)
+                    .expect("original callback must retain native admission");
                 let limits = plan.limits();
                 let (construction, provider) = execution_word_invocation::build_selected(plan);
                 let service = provider.upgrade().expect("original service");
