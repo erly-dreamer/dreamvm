@@ -379,20 +379,24 @@ struct ResidentActivatedOperandCoordinate {
     value: ModuleValue,
 }
 
-fn prepare_resident_module_literal_batch(
+fn prepare_resident_module_literal_batch<I>(
     execution_owner: &ExecutionModuleDispatchBorrow,
     definition_owner: Option<&ExecutionModuleDispatchBorrow>,
-    coordinates: &[ResidentActivatedOperandCoordinate],
+    coordinates: I,
     lease: &SchedulerTermLease,
-) -> Result<PreparedModuleLiteralValueBatch, ModuleLiteralValueBatchPreparationRejection> {
-    if coordinates.is_empty() {
+) -> Result<PreparedModuleLiteralValueBatch, ModuleLiteralValueBatchPreparationRejection>
+where
+    I: ExactSizeIterator<Item = ResidentActivatedOperandCoordinate>,
+{
+    let coordinate_count = coordinates.len();
+    if coordinate_count == 0 {
         return Ok(PreparedModuleLiteralValueBatch::empty());
     }
     let mut selections = Vec::<ActivatedModuleLiteralSelection<'_>>::new();
     selections
-        .try_reserve_exact(coordinates.len())
+        .try_reserve_exact(coordinate_count)
         .map_err(|_| ModuleLiteralValueBatchPreparationRejection::Storage)?;
-    if selections.capacity() != coordinates.len() {
+    if selections.capacity() != coordinate_count {
         return Err(ModuleLiteralValueBatchPreparationRejection::Storage);
     }
     for coordinate in coordinates {
@@ -5991,18 +5995,18 @@ impl ResidentExceptionRootSelection {
             if activated_values.is_empty() {
                 return Ok(None);
             }
-            let mut coordinates = Vec::new();
-            coordinates
-                .try_reserve_exact(activated_values.len())
-                .map_err(|_| ModuleLiteralValueBatchPreparationRejection::Storage)?;
-            coordinates.extend(activated_values.iter().copied().map(|value| {
-                ResidentActivatedOperandCoordinate {
-                    owner: ResidentActivatedOperandOwner::Execution,
-                    value,
-                }
-            }));
-            return prepare_resident_module_literal_batch(owner, None, &coordinates, lease)
-                .map(Some);
+            return prepare_resident_module_literal_batch(
+                owner,
+                None,
+                activated_values.iter().copied().map(|value| {
+                    ResidentActivatedOperandCoordinate {
+                        owner: ResidentActivatedOperandOwner::Execution,
+                        value,
+                    }
+                }),
+                lease,
+            )
+            .map(Some);
         }
         let (owner, value) = match &self.kind {
             ResidentExceptionRootSelectionKind::Activated { owner, value }
@@ -6021,7 +6025,8 @@ impl ResidentExceptionRootSelection {
             owner: ResidentActivatedOperandOwner::Execution,
             value,
         }];
-        prepare_resident_module_literal_batch(owner, None, &coordinates, lease).map(Some)
+        prepare_resident_module_literal_batch(owner, None, coordinates.iter().copied(), lease)
+            .map(Some)
     }
 }
 
@@ -6530,7 +6535,12 @@ impl ModuleInfoMaterializationRequest {
         &self,
         lease: &SchedulerTermLease,
     ) -> Result<PreparedModuleLiteralValueBatch, ModuleLiteralValueBatchPreparationRejection> {
-        prepare_resident_module_literal_batch(&self.owner, None, &self.literals, lease)
+        prepare_resident_module_literal_batch(
+            &self.owner,
+            None,
+            self.literals.iter().copied(),
+            lease,
+        )
     }
 
     /// Rebuild the semantic answer plan without consuming this retry carrier.
@@ -7917,7 +7927,12 @@ impl ResidentStatelessBifRequest {
         &self,
         lease: &SchedulerTermLease,
     ) -> Result<PreparedModuleLiteralValueBatch, ModuleLiteralValueBatchPreparationRejection> {
-        prepare_resident_module_literal_batch(&self.owner, None, &self.activated, lease)
+        prepare_resident_module_literal_batch(
+            &self.owner,
+            None,
+            self.activated.iter().copied(),
+            lease,
+        )
     }
 
     /// Borrow one original activated literal role from this exact request.
@@ -10045,7 +10060,7 @@ impl OperandMaterializationRequest {
             owner: ResidentActivatedOperandOwner::Execution,
             value: self.value,
         }];
-        prepare_resident_module_literal_batch(&self.owner, None, &coordinates, lease)
+        prepare_resident_module_literal_batch(&self.owner, None, coordinates.iter().copied(), lease)
     }
 }
 
@@ -10167,7 +10182,7 @@ impl ListDeconstructionRequest {
             owner: ResidentActivatedOperandOwner::Execution,
             value: self.value,
         }];
-        prepare_resident_module_literal_batch(&self.owner, None, &coordinates, lease)
+        prepare_resident_module_literal_batch(&self.owner, None, coordinates.iter().copied(), lease)
     }
 }
 
@@ -10227,7 +10242,7 @@ impl TupleElementProjectionRequest {
             owner: ResidentActivatedOperandOwner::Execution,
             value: self.value,
         }];
-        prepare_resident_module_literal_batch(&self.owner, None, &coordinates, lease)
+        prepare_resident_module_literal_batch(&self.owner, None, coordinates.iter().copied(), lease)
     }
 
     /// Exact tuple child selected by the validated opcode.
@@ -10336,7 +10351,12 @@ impl UpdateRecordMaterializationRequest {
         &self,
         lease: &SchedulerTermLease,
     ) -> Result<PreparedModuleLiteralValueBatch, ModuleLiteralValueBatchPreparationRejection> {
-        prepare_resident_module_literal_batch(&self.owner, None, &self.activated, lease)
+        prepare_resident_module_literal_batch(
+            &self.owner,
+            None,
+            self.activated.iter().copied(),
+            lease,
+        )
     }
 
     /// Rebuild the sealed shallow-copy plan without consuming retry state.
@@ -10578,7 +10598,12 @@ impl SelectValMaterializationRequest {
         &self,
         lease: &SchedulerTermLease,
     ) -> Result<PreparedModuleLiteralValueBatch, ModuleLiteralValueBatchPreparationRejection> {
-        prepare_resident_module_literal_batch(&self.owner, None, &self.values, lease)
+        prepare_resident_module_literal_batch(
+            &self.owner,
+            None,
+            self.values.iter().copied(),
+            lease,
+        )
     }
 }
 
@@ -10755,7 +10780,7 @@ impl PutRecordMaterializationRequest {
         prepare_resident_module_literal_batch(
             &self.execution_owner,
             self.definition_owner.as_ref(),
-            &self.activated,
+            self.activated.iter().copied(),
             lease,
         )
     }
@@ -12183,7 +12208,7 @@ impl WritableConstructionActivatedSource {
             owner: ResidentActivatedOperandOwner::Execution,
             value: self.value,
         }];
-        prepare_resident_module_literal_batch(&self.owner, None, &coordinates, lease)
+        prepare_resident_module_literal_batch(&self.owner, None, coordinates.iter().copied(), lease)
     }
 }
 
@@ -35555,7 +35580,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         let literals = prepare_resident_module_literal_batch(
                             &holder.owner,
                             None,
-                            &coordinates,
+                            coordinates.iter().copied(),
                             lease,
                         )
                         .map_err(|rejection| match rejection {
@@ -39891,7 +39916,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         match prepare_resident_module_literal_batch(
                             &holder.owner,
                             None,
-                            &coordinate,
+                            coordinate.iter().copied(),
                             lease,
                         ) {
                             Ok(literals) => literals,
