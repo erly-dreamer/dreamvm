@@ -5601,14 +5601,7 @@ impl Scheduler {
         let Some(mut prepared) = prepared else {
             return Ok((terminal(Err(Error::Badarg), false), None));
         };
-        let mut reply = Vec::new();
-        if reply
-            .try_reserve_exact(prepared.reply_bytes().len())
-            .is_err()
-        {
-            return Err(data);
-        }
-        reply.extend_from_slice(prepared.reply_bytes());
+        let reply = prepared.take_reply();
         let activity = prepared.take_profile_activity();
         let executed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = prepared.commit();

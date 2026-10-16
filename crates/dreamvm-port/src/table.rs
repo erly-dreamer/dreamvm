@@ -2038,6 +2038,16 @@ enum PreparedInetPortControlEffect<'table> {
 }
 
 impl PreparedInetPortControl<'_> {
+    /// Withdraw the admitted reply bytes without committing the driver effect.
+    ///
+    /// Leaves this guard's reply empty while retaining its effect and callback
+    /// activity. Install the reply before committing the original guard; dropping
+    /// the guard still abandons its unpublished effect.
+    #[doc(hidden)]
+    pub fn take_reply(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.reply)
+    }
+
     /// Retain the original activity outside the borrowing driver commit.
     #[doc(hidden)]
     pub fn take_profile_activity(

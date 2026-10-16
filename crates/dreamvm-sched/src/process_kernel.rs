@@ -37884,7 +37884,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             )
                         }
                     } else {
-                        let control = port_table
+                        let mut control = port_table
                             .prepare_inet_driver_control(&port, operation, &data)
                             .map_err(|failure| match failure {
                                 ResidentPortControlError::Badarg => {
@@ -37895,11 +37895,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 }
                             })?
                             .ok_or(ResidentStatelessBifFailure::Dispatch)?;
-                        let mut reply = Vec::new();
-                        reply
-                            .try_reserve_exact(control.reply_bytes().len())
-                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                        reply.extend_from_slice(control.reply_bytes());
+                        let reply = control.take_reply();
                         (
                             reply,
                             RunningSelectedPortControlEffect::Inet(control),
@@ -60144,9 +60140,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         if roots.is_empty() {
             return Ok(Vec::new());
         }
-        self.task
-            .interp
-            .resident_yielding_root_category_ordinals(roots)?;
+        self.task.interp.validate_resident_yielding_roots(roots)?;
         let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
         let root_plan = RootCountPlan::running(
             self.resident.process(),
@@ -60679,9 +60673,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             roots.push(key);
             roots.push(value);
         }
-        self.task
-            .interp
-            .resident_yielding_root_category_ordinals(&roots)?;
+        self.task.interp.validate_resident_yielding_roots(&roots)?;
 
         let mut indices = Vec::new();
         let mut scratch = Vec::new();
@@ -60940,9 +60932,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .task
             .interp
             .prepare_resident_yielding_build_target(dreamvm_error::YieldingBuildTarget::Return)?;
-        self.task
-            .interp
-            .resident_yielding_root_category_ordinals(&[root])?;
+        self.task.interp.validate_resident_yielding_roots(&[root])?;
         self.task
             .interp
             .publish_resident_yielding_return_root(target, root);

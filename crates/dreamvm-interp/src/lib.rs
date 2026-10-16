@@ -52680,14 +52680,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         for root in roots {
             words.push(wrapper.roots.word(*root)?);
         }
-        let mut owned = Vec::new();
-        owned
-            .try_reserve_exact(roots.len())
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
         let cohort = scope
             .detach_owned_term_cohort(lease, &words)
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
-        owned.extend(cohort.into_terms());
+        let owned = cohort.into_exact_terms();
         if owned.len() != roots.len() {
             return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
         }
@@ -54332,6 +54328,32 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .len()
                 .saturating_add(holder.map_snapshots.slots.len())
         })
+    }
+
+    /// Validate retained yielding roots without building an ordinal mapping.
+    ///
+    /// Checks the current holder and each root's wrapper generation, slot
+    /// generation and occupied state in slice order. No roots are consumed or
+    /// changed, and no term projection or storage reservation is performed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidRoot` if the holder is absent or any root is foreign,
+    /// released or stale.
+    #[doc(hidden)]
+    pub fn validate_resident_yielding_roots(
+        &self,
+        roots: &[dreamvm_error::YieldingRootId],
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        let slab = &self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots;
+        for root in roots {
+            slab.validate(*root)?;
+        }
+        Ok(())
     }
 
     /// Translate continuation-local root IDs into their category ordinals.
@@ -81102,21 +81124,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             execution_owner.shared()
         };
-        let Some(definition) = definition_owner
-            .module()
-            .records
-            .iter()
-            .find(|definition| {
-                definition_owner
-                    .activated_module()
-                    .atom(definition.name)
-                    .is_some_and(|name| name.atom() == &record_name)
-            })
-            .cloned()
-        else {
+        let Some(definition) = definition_owner.module().records.iter().find(|definition| {
+            definition_owner
+                .activated_module()
+                .atom(definition.name)
+                .is_some_and(|name| name.atom() == &record_name)
+        }) else {
             return badrecord(self.process, *id_value, execution_owner.shared());
         };
-        if external && !definition.is_exported {
+        let is_exported = definition.is_exported;
+        if external && !is_exported {
             return badrecord(self.process, *id_value, execution_owner.shared());
         }
 
@@ -81270,7 +81287,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             PutRecordBuildRecipe::Record {
                 module: record_module,
                 name: record_name,
-                is_exported: definition.is_exported,
+                is_exported,
                 fields: recipe_fields.into_boxed_slice(),
                 local_root_count: sources.len(),
             },

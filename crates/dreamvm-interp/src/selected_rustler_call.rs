@@ -421,11 +421,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .argument_sources
                 .try_reserve_exact(count)
                 .map_err(|_| (ResidentStatelessBifFailure::HolderAllocation, 0))?;
-            let mut sources = std::collections::VecDeque::new();
             let mut arguments = Vec::new();
-            sources
-                .try_reserve_exact(count)
-                .map_err(|_| (ResidentStatelessBifFailure::HolderAllocation, 0))?;
             arguments
                 .try_reserve_exact(count)
                 .map_err(|_| (ResidentStatelessBifFailure::HolderAllocation, 0))?;
@@ -434,7 +430,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             else {
                 unreachable!("the exact source cohort is checked before transfer")
             };
-            sources.extend(cohort.into_terms());
+            let sources = std::collections::VecDeque::from(cohort.into_exact_terms());
             holder.stage = ResidentRustlerCallStage::Documents {
                 sources,
                 session: None,
