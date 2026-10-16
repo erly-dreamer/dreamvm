@@ -748,6 +748,23 @@ mod tests {
             {
                 return true;
             }
+            if path.file_name().is_some_and(|name| name == "tests.rs") {
+                let directory = path.parent().expect("a source file has a parent");
+                // Rust's conventional external test module is test-only when
+                // its declaring parent gates it, not merely by its filename.
+                for parent in [
+                    directory.with_extension("rs"),
+                    directory.join("mod.rs"),
+                    directory.join("lib.rs"),
+                    directory.join("main.rs"),
+                ] {
+                    if std::fs::read_to_string(parent)
+                        .is_ok_and(|source| source.contains("#[cfg(test)]\nmod tests;"))
+                    {
+                        return true;
+                    }
+                }
+            }
             source
                 .find("#[cfg(test)]\nmod tests")
                 .is_some_and(|test_module| offset > test_module)
