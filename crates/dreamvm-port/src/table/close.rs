@@ -677,3 +677,484 @@ impl PreparedPortClose<'_> {
         closed
     }
 }
+
+impl PortTable {
+    /// Panic after the next prepared OS port arms descriptor closure.
+    #[cfg(test)]
+    pub(super) fn fail_next_shutdown_port_close_for_test(&mut self) {
+        self.fail_next_shutdown_port_close = true;
+    }
+
+    /// Validate one selected live port and reserve its complete monitor-DOWN
+    /// cohort before any destructive close mutation.
+    ///
+    /// A dead local port returns `Ok(None)`. Reservation failure leaves the
+    /// live port, owner link, monitor set, and pending-DOWN queue unchanged.
+    #[doc(hidden)]
+    pub fn prepare_port_close(
+        &mut self,
+        port: &DreamPort,
+    ) -> Result<Option<PreparedPortClose<'_>>, PortIdentityError> {
+        let id = self.require_local_port(port)?;
+        let owner = if let Some(port) = self.ports.get(&id) {
+            port.owner_pid.clone()
+        } else if let Some((_ram, _port, owner)) = self.ram_files.get(&id) {
+            owner.clone()
+        } else if let Some((_driver, _port, owner, ..)) = self.inet_drivers.get(&id) {
+            owner.clone()
+        } else if let Some((_tracer, _port, owner, _name)) = self.ip_tracers.get(&id) {
+            owner.clone()
+        } else if let Some(ClassicPortSeat::Live { resource, .. }) = self.classic_ports.get(&id) {
+            let Some(owner) = resource.owner() else {
+                return Ok(None);
+            };
+            owner
+        } else {
+            return Ok(None);
+        };
+        let accept_sources = self.prepare_classic_accept_close_sources(id)?;
+        let links = self.id_gen.selected_port_links(id)?;
+        let down_count = self.monitored_by.get(&id).map_or(0, Vec::len);
+        self.reserve_selected_monitor_downs(down_count)?;
+        let profile_activity = self
+            .profile_activity
+            .reserve(port.clone(), self.selected_profile_workers_for_port(id))
+            .map_err(|()| PortIdentityError::Storage)?;
+        Ok(Some(PreparedPortClose {
+            table: self,
+            port: port.clone(),
+            owner,
+            links,
+            deliver_closed: false,
+            profile_activity,
+            accept_sources,
+        }))
+    }
+
+    /// Prepare a bang-op close and its owner acknowledgement before removal.
+    #[doc(hidden)]
+    pub fn prepare_port_bang_close(
+        &mut self,
+        port: &DreamPort,
+        connected: &DreamPid,
+    ) -> Result<Option<PreparedPortClose<'_>>, PortIdentityError> {
+        let id = self.require_local_port(port)?;
+        self.require_local_pid(connected)?;
+        let Some(owner) = self.owner_snapshot(port)? else {
+            return Ok(None);
+        };
+        if &owner != connected {
+            return Ok(None);
+        }
+        let accept_sources = self.prepare_classic_accept_close_sources(id)?;
+        let links = self.id_gen.selected_port_links(id)?;
+        let down_count = self.monitored_by.get(&id).map_or(0, Vec::len);
+        self.reserve_selected_monitor_downs(down_count)?;
+        self.reserve_pending_port_delivery_capacity(1)?;
+        let profile_activity = self
+            .profile_activity
+            .reserve(port.clone(), self.selected_profile_workers_for_port(id))
+            .map_err(|()| PortIdentityError::Storage)?;
+        Ok(Some(PreparedPortClose {
+            table: self,
+            port: port.clone(),
+            owner,
+            links,
+            deliver_closed: true,
+            profile_activity,
+            accept_sources,
+        }))
+    }
+
+    /// Close one selected port while preserving its displaced data source.
+    ///
+    /// The caller retires `SelectedClosedPort::into_parts().2` only after the
+    /// port-table borrow and every destination publication authority have been
+    /// restored. OS descriptor work uses its original admitting runtime, which
+    /// must remain alive through scheduler teardown; no runtime enter guard is
+    /// required on this thread.
+    #[doc(hidden)]
+    pub fn close_port(
+        &mut self,
+        port: &DreamPort,
+    ) -> Result<Option<SelectedClosedPort>, PortIdentityError> {
+        self.close_port_with_owned_reason(port, &normal_owned_down_reason())
+    }
+
+    /// Close a selected port while retaining one immutable monitor reason.
+    ///
+    /// Every monitor receives a clone of the same immutable owner. No term is
+    /// rebuilt or detached after the exiting process retires.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
+    /// this table's identity domain.
+    pub fn close_port_with_owned_reason(
+        &mut self,
+        port: &DreamPort,
+        reason: &OwnedTerm,
+    ) -> Result<Option<SelectedClosedPort>, PortIdentityError> {
+        let Some(prepared) = self.prepare_port_close(port)? else {
+            return Ok(None);
+        };
+        Ok(Some(prepared.commit(reason).0))
+    }
+
+    /// Consume one selected allocation-complete close authority.
+    ///
+    /// The selected preparation and commit run synchronously under the sole
+    /// mutable port table. The live entry therefore cannot change between
+    /// them, and every monitor-DOWN append fits the capacity reserved by the
+    /// preparation.
+    #[doc(hidden)]
+    fn commit_prepared_port_close(
+        &mut self,
+        port_identity: DreamPort,
+        prepared_owner: DreamPid,
+        reason: &OwnedTerm,
+        mut accept_sources: Vec<ClassicAsyncAcceptState>,
+    ) -> SelectedClosedPort {
+        let port_id = self
+            .require_local_port(&port_identity)
+            .expect("a prepared selected close retains one local port");
+        let port_data = self.port_data.remove(&port_id);
+        if matches!(
+            self.classic_ports.get(&port_id),
+            Some(ClassicPortSeat::Live { .. })
+        ) {
+            let Some(ClassicPortSeat::Live {
+                port,
+                resource,
+                mut accepts,
+            }) = self.classic_ports.remove(&port_id)
+            else {
+                unreachable!("selected classic close retains a live seat");
+            };
+            {
+                self.installed_classic_accepts -= accepts.operations.len();
+            }
+            self.close_classic_accept_operations(&port, &mut accepts, &mut accept_sources);
+            let live_close_observer =
+                self.drain_monitors_to_downs_canonical(port_id, &port, reason);
+            let close_incident = None;
+            return SelectedClosedPort {
+                driver_retirement: Some(SelectedPortDriverRetirement::ClassicAccepts(
+                    accepts,
+                    accept_sources,
+                )),
+                live_close_observer,
+                deferred_os_port: None,
+                callbacks_pending: false,
+                port,
+                owner: prepared_owner,
+                port_data,
+                classic_resource: Some(resource),
+                close_incident,
+                observer_incident: None,
+                observer_activity: None,
+            };
+        }
+        if let Some((ram, id, owner)) = self.ram_files.remove(&port_id) {
+            subtract_pending_messages(&self.pending_messages, ram.pending_len());
+            let live_close_observer = self.drain_monitors_to_downs_canonical(port_id, &id, reason);
+            debug_assert_eq!(owner, prepared_owner);
+            return SelectedClosedPort {
+                driver_retirement: Some(SelectedPortDriverRetirement::Ram(ram)),
+                live_close_observer,
+                deferred_os_port: None,
+                callbacks_pending: false,
+                port: id,
+                owner,
+                port_data,
+                classic_resource: None,
+                close_incident: None,
+                observer_incident: None,
+                observer_activity: None,
+            };
+        }
+        if let Some((driver, id, owner, operation)) = self.inet_drivers.remove(&port_id) {
+            let retired_future = self.close_linked_async_io(operation);
+            let live_close_observer = self.drain_monitors_to_downs_canonical(port_id, &id, reason);
+            debug_assert_eq!(owner, prepared_owner);
+            return SelectedClosedPort {
+                driver_retirement: Some(SelectedPortDriverRetirement::Inet(driver, retired_future)),
+                live_close_observer,
+                deferred_os_port: None,
+                callbacks_pending: false,
+                port: id,
+                owner,
+                port_data,
+                classic_resource: None,
+                close_incident: None,
+                observer_incident: None,
+                observer_activity: None,
+            };
+        }
+        if let Some((tracer, id, owner, name)) = self.ip_tracers.remove(&port_id) {
+            let live_close_observer = self.drain_monitors_to_downs_canonical(port_id, &id, reason);
+            debug_assert_eq!(owner, prepared_owner);
+            return SelectedClosedPort {
+                driver_retirement: Some(SelectedPortDriverRetirement::Ip(tracer, name)),
+                live_close_observer,
+                deferred_os_port: None,
+                callbacks_pending: false,
+                port: id,
+                owner,
+                port_data,
+                classic_resource: None,
+                close_incident: None,
+                observer_incident: None,
+                observer_activity: None,
+            };
+        }
+        let port = self
+            .ports
+            .remove(&port_id)
+            .expect("a prepared selected close retains one live port");
+        subtract_pending_messages(&self.pending_messages, port.pending_message_count());
+        let live_close_observer = self.drain_monitors_to_downs_canonical(port_id, &port.id, reason);
+        debug_assert_eq!(port.owner_pid, prepared_owner);
+        SelectedClosedPort {
+            driver_retirement: None,
+            live_close_observer,
+            port: port.id.clone(),
+            owner: port.owner_pid.clone(),
+            deferred_os_port: Some(port),
+            callbacks_pending: false,
+            port_data,
+            classic_resource: None,
+            close_incident: None,
+            observer_incident: None,
+            observer_activity: None,
+        }
+    }
+
+    /// Exercise physical component shutdown without a result or DOWN cohort.
+    /// Production callers preadmit trace retirement around each original seat.
+    #[cfg(test)]
+    pub(super) fn shutdown_close_ports_for_owner(
+        &mut self,
+        owner: &DreamPid,
+        mut retire: impl FnMut(SelectedPortShutdown),
+    ) -> Result<Option<Box<dyn std::any::Any + Send>>, PortIdentityError> {
+        self.require_local_pid(owner)?;
+        let mut incident = None;
+        while let Some(port) = self.shutdown_next_port(Some(owner))? {
+            let closed = self.shutdown_take_port(&port)?;
+            #[cfg(any(test, feature = "fault-inject"))]
+            if std::mem::take(&mut self.fail_next_shutdown_port_close) {
+                Self::retain_first_incident(
+                    &mut incident,
+                    std::panic::catch_unwind(|| {
+                        panic!("injected selected shutdown post-close failure")
+                    }),
+                );
+            }
+            Self::retain_first_incident(
+                &mut incident,
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| retire(closed))),
+            );
+        }
+        Ok(incident)
+    }
+
+    /// Borrow the next actual shutdown seat without changing it or opening a
+    /// resource locator. None selects the complete original local table.
+    ///
+    /// # Errors
+    /// Returns a foreign owner refusal before observing any seat.
+    #[doc(hidden)]
+    pub fn shutdown_next_port(
+        &self,
+        owner: Option<&DreamPid>,
+    ) -> Result<Option<DreamPort>, PortIdentityError> {
+        if let Some(owner) = owner {
+            self.require_local_pid(owner)?;
+        }
+        let matches = |actual: &DreamPid| owner.is_none_or(|owner| owner == actual);
+        if let Some(port) = self.ports.values().find(|port| matches(&port.owner_pid)) {
+            return Ok(Some(port.id.clone()));
+        }
+        if let Some((_, port, ..)) = self
+            .ram_files
+            .values()
+            .find(|(_, _, actual, ..)| matches(actual))
+        {
+            return Ok(Some(port.clone()));
+        }
+        if let Some((_, port, ..)) = self
+            .inet_drivers
+            .values()
+            .find(|(_, _, actual, ..)| matches(actual))
+        {
+            return Ok(Some(port.clone()));
+        }
+        if let Some((_, port, _, _)) = self
+            .ip_tracers
+            .values()
+            .find(|(_, _, actual, _)| matches(actual))
+        {
+            return Ok(Some(port.clone()));
+        }
+        Ok(self.classic_ports.values().find_map(|seat| match seat {
+            ClassicPortSeat::Live { port, resource, .. }
+                if owner.is_none_or(|owner| resource.owner().as_ref() == Some(owner)) =>
+            {
+                Some(port.clone())
+            }
+            _ => None,
+        }))
+    }
+
+    /// Withdraw the exact original shutdown seat and its Live row without
+    /// observer callbacks, resource closure or DOWN publication. Pending accept
+    /// source retirement storage is admitted before canonical withdrawal.
+    /// The caller retains its trace guard from preadmission through withdrawal.
+    ///
+    /// # Errors
+    /// Returns identity refusal before removal.
+    ///
+    /// # Panics
+    /// Panics if the caller did not retain the same actual table seat.
+    #[doc(hidden)]
+    pub fn shutdown_take_port(
+        &mut self,
+        port: &DreamPort,
+    ) -> Result<SelectedPortShutdown, PortIdentityError> {
+        let key = self.require_local_port(port)?;
+        let mut accept_sources = self.prepare_classic_accept_close_sources(key)?;
+        let mut closed = SelectedPortShutdown {
+            callbacks_pending: true,
+            live_close_observer: None,
+            port: port.clone(),
+            os_port: None,
+            sources: SelectedPortRetirement {
+                driver_retirement: None,
+                closing_name_route: None,
+                port_data: None,
+                classic_resource: None,
+                close_incident: None,
+                observer_incident: None,
+                observer_activity: None,
+            },
+        };
+        if let Some(actual) = self.ports.get(&key) {
+            assert_eq!(&actual.id, port, "shutdown retains the exact full Port");
+            let actual = self.ports.remove(&key).expect("same original OS seat");
+            subtract_pending_messages(&self.pending_messages, actual.pending_message_count());
+            closed.os_port = Some(actual);
+        } else if let Some((_, actual, _)) = self.ram_files.get(&key) {
+            assert_eq!(actual, port, "shutdown retains the exact full Port");
+            let (ram, _, _) = self.ram_files.remove(&key).expect("same original RAM seat");
+            subtract_pending_messages(&self.pending_messages, ram.pending_len());
+            closed.sources.driver_retirement = Some(SelectedPortDriverRetirement::Ram(ram));
+        } else if let Some((_, actual, ..)) = self.inet_drivers.get(&key) {
+            assert_eq!(actual, port, "shutdown retains the exact full Port");
+            let (driver, _, _, operation) = self
+                .inet_drivers
+                .remove(&key)
+                .expect("same original inet seat");
+            let retired_future = self.close_linked_async_io(operation);
+            closed.sources.driver_retirement =
+                Some(SelectedPortDriverRetirement::Inet(driver, retired_future));
+        } else if let Some((_, actual, _, _)) = self.ip_tracers.get(&key) {
+            assert_eq!(actual, port, "shutdown retains the exact full Port");
+            let (tracer, _, _, name) = self.ip_tracers.remove(&key).expect("same original IP seat");
+            closed.sources.driver_retirement = Some(SelectedPortDriverRetirement::Ip(tracer, name));
+        } else {
+            let Some(ClassicPortSeat::Live { port: actual, .. }) = self.classic_ports.get(&key)
+            else {
+                panic!("shutdown retains the same original Live seat");
+            };
+            assert_eq!(actual, port, "shutdown retains the exact full Port");
+            let Some(ClassicPortSeat::Live {
+                resource,
+                mut accepts,
+                ..
+            }) = self.classic_ports.remove(&key)
+            else {
+                unreachable!("same original classic seat");
+            };
+            {
+                self.installed_classic_accepts -= accepts.operations.len();
+            }
+            self.close_classic_accept_operations(port, &mut accepts, &mut accept_sources);
+            closed.sources.driver_retirement = Some(SelectedPortDriverRetirement::ClassicAccepts(
+                accepts,
+                accept_sources,
+            ));
+            closed.sources.classic_resource = Some(resource);
+        }
+        closed.sources.port_data = self.port_data.remove(&key);
+        self.monitored_by.remove(&key);
+        closed.live_close_observer = self.id_gen.withdraw_selected_port(key);
+        Ok(closed)
+    }
+
+    /// Remove one naturally terminated selected port without dropping its
+    /// opaque data source under table authority.
+    ///
+    /// Monitor-DOWN capacity is reserved before any mutation. The caller must
+    /// retire the returned data owner under containment after restoring every
+    /// scheduler publication authority.
+    #[doc(hidden)]
+    pub fn remove_port(
+        &mut self,
+        port: &DreamPort,
+    ) -> Result<SelectedPortRemoval, PortIdentityError> {
+        self.remove_port_with_reason(port, &normal_owned_down_reason())
+    }
+
+    pub(super) fn remove_port_with_reason(
+        &mut self,
+        port: &DreamPort,
+        reason: &OwnedTerm,
+    ) -> Result<SelectedPortRemoval, PortIdentityError> {
+        let port_id = self.require_local_port(port)?;
+        let mut removal = SelectedPortRemoval {
+            removed: false,
+            callbacks_pending: false,
+            sources: SelectedPortRetirement {
+                driver_retirement: None,
+                closing_name_route: None,
+                port_data: None,
+                classic_resource: None,
+                close_incident: None,
+                observer_incident: None,
+                observer_activity: None,
+            },
+        };
+        if matches!(
+            self.classic_ports.get(&port_id),
+            Some(ClassicPortSeat::Pending { .. })
+        ) {
+            return Ok(removal);
+        }
+        let down_count = self.monitored_by.get(&port_id).map_or(0, Vec::len);
+        self.reserve_selected_monitor_downs(down_count)?;
+        removal.sources.port_data = self.port_data.remove(&port_id);
+        let driver = if let Some(port) = self.ports.remove(&port_id) {
+            subtract_pending_messages(&self.pending_messages, port.pending_message_count());
+            Some(SelectedPortDriverRetirement::Os(port))
+        } else if let Some((ram, _, _)) = self.ram_files.remove(&port_id) {
+            subtract_pending_messages(&self.pending_messages, ram.pending_len());
+            Some(SelectedPortDriverRetirement::Ram(ram))
+        } else if let Some((driver, _, _, operation)) = self.inet_drivers.remove(&port_id) {
+            let retired_future = self.close_linked_async_io(operation);
+            Some(SelectedPortDriverRetirement::Inet(driver, retired_future))
+        } else if let Some((tracer, _, _, name)) = self.ip_tracers.remove(&port_id) {
+            Some(SelectedPortDriverRetirement::Ip(tracer, name))
+        } else {
+            None
+        };
+        if let Some(driver) = driver {
+            removal.sources.driver_retirement = Some(driver);
+            removal.sources.closing_name_route =
+                self.drain_monitors_to_downs_canonical(port_id, port, reason);
+            removal.callbacks_pending = true;
+            removal.removed = true;
+        }
+        Ok(removal)
+    }
+}
