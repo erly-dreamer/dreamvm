@@ -50176,6 +50176,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        table: &mut dreamvm_port::PortTable,
         mut pending: crate::port_home_operation::PendingResidentPortHome,
     ) -> RunningResidentMaterialization<
         crate::port_home_operation::PendingResidentPortHome,
@@ -50205,6 +50206,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return RunningResidentMaterialization::Fatal(Failure::StaleRequest);
                 }
             };
+            let observation =
+                match table.prepare_port_busy_suspend(&self.process().pid, &pending.port) {
+                    Ok(observation) => observation,
+                    Err(_) => return RunningResidentMaterialization::Retry(pending),
+                };
             let ResultSource::BusySend(wait) =
                 std::mem::replace(&mut completion.result, ResultSource::IncidentOnly)
             else {
@@ -50224,6 +50230,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             task.interp.park_selected_busy_port_send(original);
             self.process_mut().busy_port_send = Some(resume);
+            observation.commit();
             let _ = bang.request.take();
             let containment = bang
                 .containment
@@ -50354,6 +50361,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        table: &mut dreamvm_port::PortTable,
         mut pending: crate::port_home_operation::PendingResidentPortHome,
     ) -> RunningResidentMaterialization<
         crate::port_home_operation::PendingResidentPortHome,
@@ -50377,7 +50385,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return RunningResidentMaterialization::Fatal(Failure::StaleRequest);
         }
         if pending.bang.is_some() {
-            return self.settle_running_bang_port_home(task, heap_scope, pending);
+            return self.settle_running_bang_port_home(task, heap_scope, table, pending);
         }
         let Phase::Completed(completion) = &pending.phase else {
             return RunningResidentMaterialization::Retry(pending);

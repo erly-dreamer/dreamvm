@@ -13,6 +13,22 @@ pub enum SelectedPortSendBusyAdmission {
     Drain(crate::SelectedPortBusyDrain),
 }
 
+/// Original busy observation reserved before the caller installs its drain wait.
+#[doc(hidden)]
+#[must_use = "commit only after the original busy caller is parked"]
+pub struct PreparedPortBusySuspend<'table> {
+    table: &'table mut PortTable,
+    caller: DreamPid,
+    port: DreamPort,
+}
+
+impl PreparedPortBusySuspend<'_> {
+    /// Append to the existing monitor FIFO after the exact park is published.
+    pub fn commit(self) {
+        self.table.record_busy_suspend(self.caller, self.port);
+    }
+}
+
 /// Borrowing selected OS-port command with a dormant host worker.
 #[doc(hidden)]
 #[must_use = "a prepared port command must install its trap or retire"]
@@ -1117,12 +1133,11 @@ impl PortTable {
     /// Decide busy before flattening or packet framing an original port send.
     ///
     /// # Errors
-    /// Returns original identity or monitor-storage refusal before publication.
+    /// Returns original identity refusal before publication.
     #[doc(hidden)]
     pub fn prepare_port_send_busy(
         &mut self,
         port: &DreamPort,
-        caller: &DreamPid,
         nosuspend: bool,
     ) -> Result<SelectedPortSendBusyAdmission, crate::ResidentPortCommandError> {
         use crate::ResidentPortCommandError as Error;
@@ -1138,10 +1153,26 @@ impl PortTable {
             return Ok(Admission::NoSuspend);
         }
         let drain = original.selected_busy_drain();
-        self.reserve_selected_busy_suspend(true)
-            .map_err(|_| Error::SystemLimit)?;
-        self.record_busy_suspend(caller.clone(), port.clone());
         Ok(Admission::Drain(drain))
+    }
+
+    /// Reserve the original busy observation on the caller's monitor FIFO.
+    ///
+    /// # Errors
+    /// Returns monitor-storage refusal without publishing the observation.
+    #[doc(hidden)]
+    pub fn prepare_port_busy_suspend(
+        &mut self,
+        caller: &DreamPid,
+        port: &DreamPort,
+    ) -> Result<PreparedPortBusySuspend<'_>, crate::ResidentPortCommandError> {
+        self.reserve_selected_busy_suspend(true)
+            .map_err(|_| crate::ResidentPortCommandError::SystemLimit)?;
+        Ok(PreparedPortBusySuspend {
+            table: self,
+            caller: caller.clone(),
+            port: port.clone(),
+        })
     }
 
     /// Admit the original flat command without entering its output callback.

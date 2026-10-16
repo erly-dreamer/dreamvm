@@ -2635,7 +2635,12 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::PortHome(pending) => {
-            match active_kernel.settle_running_port_home(task, heap_scope, pending) {
+            match active_kernel.settle_running_port_home(
+                task,
+                heap_scope,
+                &mut slot.io.port_table,
+                pending,
+            ) {
                 RunningResidentMaterialization::Retry(pending) => {
                     PendingResidentMaterializationAttempt::PortHomePostlease(pending)
                 }
@@ -6193,11 +6198,12 @@ impl Scheduler {
                     // must see zero effective flags (OTP `all_trace_flags` ->
                     // `F_SENSITIVE`, every event bit clear).
                     task.interp.trace_flags = proc.flags.effective_trace_flags();
-                    task.interp.sync_saved_call_recording(if proc.flags.sensitive {
-                        None
-                    } else {
-                        proc.flags.save_calls_depth
-                    });
+                    task.interp
+                        .sync_saved_call_recording(if proc.flags.sensitive {
+                            None
+                        } else {
+                            proc.flags.save_calls_depth
+                        });
                 }
 
                 if sigq_over_cap {
@@ -13477,7 +13483,9 @@ mod suspended_signal_service_tests {
                 "the owner records one completed collection, independent of reply count"
             );
             assert!(matches!(
-                sched.kernel.drain_selected_resident_staging(&requester, None),
+                sched
+                    .kernel
+                    .drain_selected_resident_staging(&requester, None),
                 crate::process_kernel::ResidentStagedDrainOutcome::Drained {
                     retirement_incident: false,
                 }
