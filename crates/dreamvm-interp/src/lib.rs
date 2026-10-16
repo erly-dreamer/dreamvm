@@ -68198,15 +68198,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
         let private_query = match (module_name, func_name, arity) {
-            ("dreamvm_user_io", "project_init_argument", 1) => Some("get_argument"),
-            ("dreamvm_user_io", "project_init_arguments", 0) => Some("get_arguments"),
-            ("dreamvm_user_io", "project_plain_init_arguments", 0) => Some("get_plain_arguments"),
+            ("dreamvm_user_io", "project_init_argument", 1) => {
+                Some(("get_argument", "project_init_argument"))
+            }
+            ("dreamvm_user_io", "project_init_arguments", 0) => {
+                Some(("get_arguments", "project_init_arguments"))
+            }
+            ("dreamvm_user_io", "project_plain_init_arguments", 0) => {
+                Some(("get_plain_arguments", "project_plain_init_arguments"))
+            }
             _ => None,
         };
         if module_name != "init" && private_query.is_none() {
             return None;
         }
-        let query_name = private_query.unwrap_or(func_name);
+        let query_name = private_query.map_or(func_name, |(query, _)| query);
         if matches!(
             (query_name, arity),
             ("get_argument", 1) | ("get_arguments", 0) | ("get_plain_arguments", 0)
@@ -68256,8 +68262,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         return Some(Err(self
                             .process
                             .request_bif_badarg_materialization(
-                                module_name,
-                                func_name,
+                                "dreamvm_user_io",
+                                private_query.expect("private query admission").1,
                                 arity as usize,
                             )
                             .unwrap_or_else(
