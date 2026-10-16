@@ -164,6 +164,92 @@ impl Readiness {
     }
 }
 
+/// Read and write readiness for a classic FDOPEN wrapper. Only the event
+/// queues are owned; retiring the wrapper never closes or shuts down the
+/// externally owned socket ordinal.
+pub(crate) struct ClassicExternalSocket {
+    descriptor: Nonowning,
+    read: tokio::io::unix::AsyncFd<Readiness>,
+    write: tokio::io::unix::AsyncFd<Readiness>,
+}
+
+impl ClassicExternalSocket {
+    pub(crate) fn new(fd: RawFd) -> io::Result<Self> {
+        let descriptor = Nonowning(fd);
+        let read = tokio::io::unix::AsyncFd::new(Readiness::new(descriptor, false)?)?;
+        let write = tokio::io::unix::AsyncFd::new(Readiness::new(descriptor, true)?)?;
+        descriptor.nonblocking()?;
+        Ok(Self {
+            descriptor,
+            read,
+            write,
+        })
+    }
+
+    pub(crate) fn descriptor(&self) -> Nonowning {
+        self.descriptor
+    }
+
+    pub(crate) fn poll_read(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        bytes: &mut [u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        if bytes.is_empty() {
+            return std::task::Poll::Ready(Ok(0));
+        }
+        loop {
+            match nix::sys::socket::recv(
+                self.descriptor.0,
+                bytes,
+                nix::sys::socket::MsgFlags::empty(),
+            ) {
+                Ok(length) => return std::task::Poll::Ready(Ok(length)),
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(nix::errno::Errno::EAGAIN) => {}
+                Err(error) => {
+                    return std::task::Poll::Ready(Err(io::Error::from_raw_os_error(error as i32)));
+                }
+            }
+            let mut ready = std::task::ready!(self.read.poll_read_ready(cx))?;
+            if !self.read.get_ref().ready()? {
+                ready.clear_ready();
+            }
+        }
+    }
+
+    pub(crate) fn poll_write(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        loop {
+            match nix::sys::socket::send(
+                self.descriptor.0,
+                bytes,
+                nix::sys::socket::MsgFlags::empty(),
+            ) {
+                Ok(length) => return std::task::Poll::Ready(Ok(length)),
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(nix::errno::Errno::EAGAIN) => {}
+                Err(error) => {
+                    return std::task::Poll::Ready(Err(io::Error::from_raw_os_error(error as i32)));
+                }
+            }
+            let mut ready = std::task::ready!(self.write.poll_read_ready(cx))?;
+            if !self.write.get_ref().ready()? {
+                ready.clear_ready();
+            }
+        }
+    }
+}
+
+impl AsRawFd for ClassicExternalSocket {
+    fn as_raw_fd(&self) -> RawFd {
+        self.descriptor.0
+    }
+}
+
 /// An ordinal supplied by Erlang. This is neither a Rust borrow nor an owner;
 /// every operation asks the kernel to validate it again.
 #[derive(Clone, Copy)]
