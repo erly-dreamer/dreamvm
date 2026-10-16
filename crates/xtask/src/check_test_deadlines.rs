@@ -646,12 +646,15 @@ fn without_virtual_clock_advances(text: &str, durations: &BTreeMap<String, Durat
             .ends_with(".enable_virtual_clock()");
         handles
             .entry(name)
-            .and_modify(|known| *known = false)
-            .or_insert(virtual_clock);
+            .and_modify(|bound| *bound = None)
+            .or_insert(virtual_clock.then_some(end + 1));
         cursor = end + 1;
     }
     let mut remaining = text.to_owned();
-    for (handle, _) in handles.into_iter().filter(|(_, known)| *known) {
+    for (handle, bound) in handles
+        .into_iter()
+        .filter_map(|(handle, bound)| bound.map(|bound| (handle, bound)))
+    {
         let call = format!("{handle}.advance");
         let mut cursor = 0;
         while let Some(offset) = find_call(&remaining[cursor..], &call) {
@@ -661,7 +664,7 @@ fn without_virtual_clock_advances(text: &str, durations: &BTreeMap<String, Durat
                 break;
             };
             cursor = close + 1;
-            if at > 0 && matches!(remaining.as_bytes()[at - 1], b'.' | b':') {
+            if at < bound || (at > 0 && matches!(remaining.as_bytes()[at - 1], b'.' | b':')) {
                 continue;
             }
             let operand = remaining[open + 1..close].trim();
@@ -1520,6 +1523,19 @@ slow-timeout = { period = "60s", terminate-after = 6 }
                 tokio::time::sleep(Duration::from_secs(20)).await;
                 Duration::ZERO
             });
+        "#;
+        assert_eq!(
+            summed_budget(body, &BTreeMap::new(), &BTreeMap::new()),
+            Duration::from_secs(20)
+        );
+    }
+
+    #[test]
+    fn an_advance_before_the_virtual_binding_stays_charged() {
+        let body = r#"
+            clock.advance(Duration::from_secs(20));
+            let clock = scheduler.enable_virtual_clock();
+            clock.advance(Duration::from_secs(3_600));
         "#;
         assert_eq!(
             summed_budget(body, &BTreeMap::new(), &BTreeMap::new()),
