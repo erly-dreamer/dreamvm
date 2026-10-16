@@ -651,6 +651,17 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   `dreamvm-sched`, so land it as one cross-crate rename when those files are
   quiet.
 
+- **Message-delivery observability counters have no producers.** Under
+  `test-observability`, the local-delivery, mailbox-enqueue, payload/off-heap
+  copy, alias-stage, and I/O-reply-intercept counters in
+  `dreamvm-process/src/message_observation.rs` are never written outside
+  `cfg(test)`: the `ProcessState::record_resident_*`, `record_transfer_delivery`,
+  `record_fast_*`, and `record_io_reply_intercept` wrappers in `table.rs` have no
+  callers, and the alias `Transfer` stage and `record_alias_revalidation` are
+  `cfg(test)`. The CLI observation report and the scope doc's conservation laws
+  still read them as live. Either wire the producers from the delivery paths or
+  delete the counters, the wrappers, the CLI report lines, and the laws together.
+
 ### Acceptance and test infrastructure
 
 - **Durable worktree build isolation.** The local tracked Cargo-config override

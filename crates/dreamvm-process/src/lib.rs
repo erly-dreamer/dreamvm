@@ -410,15 +410,15 @@ pub use signals::{ExitReason, MonitorRef, SignalDispatch};
 pub use table::remove_process_halted;
 pub use table::{
     BadSpawnOpt, DistExitTarget, DistMonitorTarget, DistSendTarget, DistSpawnCleanupRegistry,
-    DistSpawnCleanupState, DistSpawnLinkOutcome, DistSpawnOptions, DistSpawnOutcome,
-    DistSpawnReplyAction, DistSpawnReplyInput, DistSpawnReplyOutcome, DistSpawnReplyResult,
-    DistSpawnReplyState, FastSend, LocalPidKey, NameRegError, NameRegistrationFailure,
-    OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistExit,
-    PendingDistLink, PendingDistLinkExit, PendingDistLinkExitDrain, PendingDistMonitor,
-    PendingDistNameMonitorBind, PendingDistRelationshipNoproc, PendingDistSpawnLink,
-    PendingDistSpawnMonitor, PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
+    DistSpawnCleanupState, DistSpawnLinkOutcome, DistSpawnOptions, DistSpawnReplyAction,
+    DistSpawnReplyInput, DistSpawnReplyOutcome, DistSpawnReplyResult, DistSpawnReplyState,
+    LocalPidKey, NameRegError, NameRegistrationFailure, OffVmRemoteAction,
+    OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistExit, PendingDistLink,
+    PendingDistLinkExit, PendingDistLinkExitDrain, PendingDistMonitor, PendingDistNameMonitorBind,
+    PendingDistRelationshipNoproc, PendingDistSpawnLink, PendingDistSpawnMonitor,
+    PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
     PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor, ProcessSnapshot,
-    ProcessState, ProcessTable, RegName, SendError, SpawnLimitError,
+    ProcessState, ProcessTable, RegName, SpawnLimitError,
 };
 #[doc(hidden)]
 pub use table::{

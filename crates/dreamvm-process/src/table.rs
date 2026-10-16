@@ -122,7 +122,6 @@ use crate::live_set::{DirectoryGeneration, PublicationPhase, RouteEpoch, SharedL
 use crate::name_registry::{RegisteredId, SharedNameRegistry};
 use crate::pending_work_limits::{
     PendingWorkDefaultsCache, PendingWorkDefaultsStore, PendingWorkKind, PendingWorkLimit,
-    PendingWorkLimits,
 };
 use crate::pid_directory::{
     FreshPidReservation, PidActivationError, PidDirectory, PidMigrationError, ResidentCloseClaim,
@@ -130,9 +129,9 @@ use crate::pid_directory::{
 };
 use crate::pid_gen::PidGenerator;
 use crate::process::{
-    ExitStatusReason, FiberCallTarget, FiberPark, OutgoingMonitorTarget, PendingIntrospect,
-    PidRegistrySet, PortRegistryMap, Process, ProcessPriority, ProcessStatus, SpawnDefaultsStore,
-    SpawnIntent, SpawnOpts, TrapFuture, process_status_atom_name,
+    ExitStatusReason, FiberCallTarget, FiberPark, OutgoingMonitorTarget, PidRegistrySet,
+    PortRegistryMap, Process, ProcessPriority, ProcessStatus, SpawnDefaultsStore, SpawnOpts,
+    TrapFuture, process_status_atom_name,
 };
 #[cfg(feature = "inbound-name-monitor-index")]
 use inbound_name_monitors::InboundDistNameMonitors;
@@ -227,49 +226,6 @@ pub struct DistSpawnOptions {
 // DistSpawnOutcome -- transport-neutral result of applying a remote
 // DOP_SPAWN_REQUEST to the local process table.
 // ---------------------------------------------------------------------------
-
-/// Transport-neutral result of local admission for a remote spawn request.
-///
-/// The scheduler joins child admission, remote relationships, and reply
-/// publication before the distribution adapter writes the wire response.
-///
-/// OTP: `erl_create_process` (the child-creation plus `SPO_LINK` dist-link
-/// insertion and the `SPO_MONITOR` dist-monitor insertion) and the
-/// `DOP_SPAWN_REQUEST` handling in the distribution layer. On success OTP
-/// replies with `{DOP_SPAWN_REPLY, Ref, To, Flags, Pid}` where `Flags` bit 0
-/// (`ERTS_DIST_SPAWN_FLAG_LINK`) is set when the link was established and bit 1
-/// (`ERTS_DIST_SPAWN_FLAG_MONITOR`) when a monitor was established. The only
-/// failure the receiver can hit after option parsing is `am_system_limit` from
-/// a failed `erl_create_process`.
-#[derive(Debug, Clone)]
-pub enum DistSpawnOutcome {
-    /// The child was created locally. `link_setup` is `true` when the request
-    /// carried the link option and the remote parent was recorded in the
-    /// child's link set (driving the reverse DOP_EXIT on the child's death).
-    /// `monitor_setup` is `true` when the request carried the monitor option
-    /// and the remote requester was recorded in the child's `monitors_in`
-    /// (driving the reverse DOP_MONITOR_P_EXIT on the child's death).
-    Spawned {
-        /// The newly spawned local child pid.
-        child: Pid,
-        /// Whether a link to the remote parent was established (reply bit 0).
-        link_setup: bool,
-        /// Whether a monitor (remote requester -> new child) was established
-        /// (reply bit 1, `ERTS_DIST_SPAWN_FLAG_MONITOR`).
-        monitor_setup: bool,
-    },
-    /// Spawn failed: the `+P` process-table limit was hit. The reply carries
-    /// `am_system_limit`, matching OTP.
-    Failed,
-    /// The request's option list was outside the set the receiver accepts, so
-    /// no child was created. The reply carries `am_badopt` with a zero flag
-    /// word and the connection stays up.
-    ///
-    /// OTP: `dist.c:2930-2935` -- any non-zero `erts_parse_spawn_opts` return
-    /// becomes `error = am_badopt` and falls into `dist_spawn_error:`, which
-    /// sends `erts_dsig_send_spawn_reply(..., make_small(0), error, token)`.
-    BadOpt,
-}
 
 // ---------------------------------------------------------------------------
 // ProcessSnapshot -- plain-data crashdump snapshot of one process
@@ -511,19 +467,6 @@ impl DistSendTarget {
             }
         }
     }
-}
-
-/// Invalid target encountered while preparing a message send.
-///
-/// Only one variant today (the target term wasn't a recognised shape);
-/// callers map it to BEAM's `badarg`. Kept a sum type rather than
-/// `Result<_, ()>` so a future variant (e.g. "target node atom not
-/// interned") can be added without rewriting call sites.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SendError {
-    /// The target term was not a pid, atom, `{Name, Node}` tuple, or
-    /// alias ref -- BEAM's `!` and `erlang:send/2,3` raise `badarg`.
-    BadTarget,
 }
 
 /// One selected outbound distribution send with canonical owned roots.
@@ -2197,28 +2140,6 @@ impl LocalPidKey {
     fn packed_for(&self, domain: &VmIdentityDomain) -> Option<PackedLocalPidKey> {
         self.domain.same_vm(domain).then_some(self.packed)
     }
-}
-
-/// Classification of local send delivery and its optional scheduling wake.
-#[derive(Debug)]
-pub enum FastSend {
-    /// A less-common semantic is in play (cross-scheduler routing, route
-    /// directory, active sender seq-trace token, remote target, io-reply
-    /// waiter): the caller requires the full selected send preparation boundary.
-    Fallback,
-    /// The target is a local dead pid: BEAM silent drop, no wake.
-    DeadDrop,
-    /// Delivered, but the target was NOT parked in a plain `receive` (already
-    /// `Runnable`/queued, a trap, or suspended). The caller records a PLAIN
-    /// wake and the scheduler resolves wake-eligibility at drain time -- the
-    /// pre-classification path, unchanged.
-    DeliveredPlain(Pid),
-    /// Delivered AND the target was parked in `receive` (`Waiting`): the table
-    /// flipped it to `Runnable` under the delivery borrow and read its
-    /// scheduler priority. The caller records a PREFLIPPED wake carrying
-    /// `(pid, priority)`; the scheduler enqueues it with no second table lookup
-    /// and no `wake_eligible` re-check.
-    DeliveredPreflipped(Pid, ProcessPriority),
 }
 
 /// The live-process map, keyed by a packed local-pid `u64` instead of the full
@@ -5305,21 +5226,6 @@ impl PreparedSelectedOwnerExit {
             .iter_mut()
             .find(|seat| &seat.alias == alias)
             .and_then(|seat| seat.sender.take())
-    }
-
-    /// Replace every prepared owner before startup or host selection.
-    ///
-    /// A rootless scheduler watcher first prepares a portable scalar reason so
-    /// the complete relationship and supplemental census can be frozen. This
-    /// method atomically replaces that placeholder across external cleanup,
-    /// startup, both live-host roles, relationships, distribution, and off-VM
-    /// callers before any consumer observes it.
-    #[doc(hidden)]
-    pub fn replace_preselection_reason(
-        &mut self,
-        replacement: OwnedTerm,
-    ) -> Result<(), SelectedOwnerExitReasonReplacementFailure> {
-        self.replace_reason_owners(replacement, true)
     }
 
     /// Replace every still-parked deferred reason owner exactly once.
@@ -14676,66 +14582,36 @@ impl ProcessState {
 }
 
 impl ProcessTable {
-    /// Create an empty process table with a local PID generator.
-    ///
-    /// `atom_table` is an `Arc<AtomTable>` shared with the `Scheduler` so
-    /// atom indices interned by either party refer to the same underlying
-    /// table and compare correctly.
-    ///
-    /// `export_lookup` is pre-populated with an `EmptyExportLookup` so bare
-    /// test paths that never call [`Self::set_export_lookup`] still have a
-    /// working registry to query (returning `false` for every non-builtin MFA,
-    /// the same observable behaviour as the previous `None` sentinel).
-    /// `Scheduler::new` overwrites the default with the live registry before
-    /// any BEAM code runs.
     /// The OTP default for `+P` (`ERTS_DEFAULT_MAX_PROCESSES`).
     pub const DEFAULT_MAX_PROCESSES: u32 = crate::ProcessLimit::DEFAULT.get();
 
     /// Create an empty process table with one coherent local identity domain.
+    ///
+    /// `atom_table` is shared with the `Scheduler`, so atom indices interned by
+    /// either party refer to the same table.
     pub fn new(atom_table: Arc<AtomTable>) -> Self {
-        Self::new_with_defaults(
+        Self::new_with_runtime_limits(
             atom_table,
             Arc::new(SpawnDefaultsStore::new()),
             Arc::new(PendingWorkDefaultsStore::new()),
+            crate::ProcessLimit::default(),
         )
     }
 
     /// Create an empty table inside an established VM identity domain.
     #[doc(hidden)]
     pub fn new_in_domain(atom_table: Arc<AtomTable>, domain: VmIdentityDomain) -> Self {
-        let pid_gen = Arc::new(PidGenerator::new());
-        Self::with_arc_pid_gen_and_defaults_in_domain(
-            pid_gen,
+        let pid_directory = PidDirectory::new(
+            domain.clone(),
+            Arc::new(PidGenerator::new()),
+            Self::DEFAULT_MAX_PROCESSES,
+        );
+        Self::with_pid_directory_and_defaults_in_domain(
+            pid_directory,
             atom_table,
             Arc::new(SpawnDefaultsStore::new()),
             Arc::new(PendingWorkDefaultsStore::new()),
             domain,
-        )
-    }
-
-    /// Create an empty process table with an explicit VM-owned defaults store.
-    pub fn new_with_spawn_defaults(
-        atom_table: Arc<AtomTable>,
-        spawn_defaults: Arc<SpawnDefaultsStore>,
-    ) -> Self {
-        Self::new_with_defaults(
-            atom_table,
-            spawn_defaults,
-            Arc::new(PendingWorkDefaultsStore::new()),
-        )
-    }
-
-    /// Create an empty table with both VM-owned default stores.
-    pub fn new_with_defaults(
-        atom_table: Arc<AtomTable>,
-        spawn_defaults: Arc<SpawnDefaultsStore>,
-        pending_work_defaults: Arc<PendingWorkDefaultsStore>,
-    ) -> Self {
-        Self::new_with_runtime_limits(
-            atom_table,
-            spawn_defaults,
-            pending_work_defaults,
-            crate::ProcessLimit::default(),
         )
     }
 
@@ -14779,61 +14655,6 @@ impl ProcessTable {
             snapshot.merge_from(outbox.authority_observation.take());
         }
         snapshot
-    }
-
-    /// Create a table with shared PID state inside an established VM domain.
-    #[doc(hidden)]
-    pub fn with_arc_pid_gen_in_domain(
-        pid_gen: Arc<PidGenerator>,
-        atom_table: Arc<AtomTable>,
-        domain: VmIdentityDomain,
-    ) -> Self {
-        Self::with_arc_pid_gen_and_defaults_in_domain(
-            pid_gen,
-            atom_table,
-            Arc::new(SpawnDefaultsStore::new()),
-            Arc::new(PendingWorkDefaultsStore::new()),
-            domain,
-        )
-    }
-
-    /// Create a table inside an already-established VM identity domain.
-    #[doc(hidden)]
-    pub fn with_arc_pid_gen_and_defaults_in_domain(
-        pid_gen: Arc<PidGenerator>,
-        atom_table: Arc<AtomTable>,
-        spawn_defaults: Arc<SpawnDefaultsStore>,
-        pending_work_defaults: Arc<PendingWorkDefaultsStore>,
-        identity_domain: VmIdentityDomain,
-    ) -> Self {
-        let pid_directory = PidDirectory::new(
-            identity_domain.clone(),
-            pid_gen,
-            Self::DEFAULT_MAX_PROCESSES,
-        );
-        Self::with_pid_directory_and_defaults_in_domain(
-            pid_directory,
-            atom_table,
-            spawn_defaults,
-            pending_work_defaults,
-            identity_domain,
-        )
-    }
-
-    /// Create an empty sibling table under an existing VM PID-directory root.
-    #[doc(hidden)]
-    pub fn with_pid_directory_in_domain(
-        pid_directory: Arc<PidDirectory>,
-        atom_table: Arc<AtomTable>,
-        identity_domain: VmIdentityDomain,
-    ) -> Self {
-        Self::with_pid_directory_and_defaults_in_domain(
-            pid_directory,
-            atom_table,
-            Arc::new(SpawnDefaultsStore::new()),
-            Arc::new(PendingWorkDefaultsStore::new()),
-            identity_domain,
-        )
     }
 
     /// Create a sibling table under an existing VM PID-directory root.
@@ -14923,17 +14744,6 @@ impl ProcessTable {
         let _ = self.pid_directory.set_limit(limit);
     }
 
-    /// Current VM-wide `+P` admission count for fault-injection assertions.
-    ///
-    /// This is not a process-discovery API. It exists only in fault-injection
-    /// builds so scheduler transaction tests can prove an abandoned private
-    /// candidate returns exactly the slot it reserved.
-    #[cfg(feature = "fault-inject")]
-    #[doc(hidden)]
-    pub fn fault_inject_admitted_process_count(&self) -> u32 {
-        self.pid_directory.admitted_count()
-    }
-
     /// Return the provenance-bearing PID stored for a resident process.
     ///
     /// Source-erased visible fields are not accepted as lookup authority. The
@@ -14966,11 +14776,6 @@ impl ProcessTable {
     /// Drain transient apply runners abandoned by fibers that exited.
     pub fn take_pending_fiber_apply_cancels(&mut self) -> Vec<Pid> {
         self.pending_fiber_apply_cancels.drain().collect()
-    }
-
-    /// Whether at least one native process subscribed to `sig_name`.
-    pub fn has_signal_subscribers(&self, sig_name: &str) -> bool {
-        self.os_signal_inbox.has_native_subscribers(sig_name)
     }
 
     /// Consume the one-shot self-GC request flag set by an explicit
@@ -15060,27 +14865,6 @@ impl ProcessTable {
             .insert((peer_node, ref_), target);
     }
 
-    /// Snapshot resident process links whose remote half belongs to `node`.
-    ///
-    /// A distributed-spawn reply installs its process-owned link before the
-    /// daemon can bind the connection record. A same-cycle nodedown therefore
-    /// uses this snapshot as a backstop so that confirmed links still receive
-    /// `noconnection` even when the connection snapshot was taken first.
-    pub fn remote_link_pairs(&self, node: &str) -> Vec<(Pid, Pid)> {
-        let mut pairs = Vec::new();
-        for (local, process) in self.processes.iter() {
-            let Some(rare) = process.rare_opt() else {
-                continue;
-            };
-            for remote in rare.links.sorted_values() {
-                if remote.to_erly().node().as_str() == node {
-                    pairs.push((local.clone(), remote));
-                }
-            }
-        }
-        pairs
-    }
-
     /// Record one pending distributed-spawn reply on its requesting process.
     ///
     /// Process teardown transfers any sent link/monitor cleanup into the
@@ -15122,24 +14906,6 @@ impl ProcessTable {
             .is_some_and(|rare| rare.dist_spawn_reply_state.contains_key(request_ref))
     }
 
-    /// Return the configured VM-wide late-spawn cleanup budget.
-    #[must_use]
-    pub fn dist_spawn_cleanup_limit(&self) -> DistributedSpawnCleanupLimit {
-        self.dist_spawn_cleanup.limit()
-    }
-
-    /// Claim a pending quarantine for one direct connection driver.
-    #[must_use]
-    pub fn take_dist_spawn_cleanup_quarantine(&self, node: &NodeName) -> bool {
-        let epoch = self.identity_domain.connected_node_epoch(node.as_atom());
-        self.dist_spawn_cleanup
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pending_quarantines
-            .remove(&(node.clone(), epoch))
-    }
-
     /// Whether retained post-requester cleanup exists (tests/diagnostics).
     #[must_use]
     pub fn has_dist_spawn_cleanup(&self, requester: &Pid, request_ref: &DreamRef) -> bool {
@@ -15160,16 +14926,6 @@ impl ProcessTable {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entries
             .contains_key(&(pid_key, ref_key))
-    }
-
-    /// Resolve one resident process's effective pending-work limits.
-    #[must_use]
-    pub fn effective_pending_work_limits(&self, pid: &Pid) -> Option<PendingWorkLimits> {
-        let process = self.get(pid)?;
-        Some(
-            self.pending_work_defaults
-                .effective(process.pending_work_limits()),
-        )
     }
 
     /// Resolve one effective finite pending-work limit for a local process.
@@ -15206,12 +14962,6 @@ impl ProcessTable {
             PendingWorkKind::PendingMessages => effective.pending_messages(),
             PendingWorkKind::PendingSignals => effective.pending_signals(),
         }
-    }
-
-    /// Return whether any resident process has explicit pending-work constraints.
-    #[must_use]
-    pub fn has_pending_work_limited_processes(&self) -> bool {
-        !self.pending_work_limited_processes.is_empty()
     }
 
     /// Iterate only resident processes with explicit pending-work constraints.
@@ -15728,49 +15478,11 @@ impl ProcessTable {
         self.processes.pids()
     }
 
-    /// Read every resident in turn without collecting their identities.
-    ///
-    /// The allocation-free enumeration a per-iteration scheduler question
-    /// wants, where [`Self::iter_pids`] is for a caller that must keep the
-    /// identities past the walk. The resident-store owner answers the same
-    /// question through its own slot scan.
-    pub fn visit_residents(&self, mut visit: impl FnMut(&Process)) {
-        for (_pid, process) in self.processes.iter() {
-            visit(process);
-        }
-    }
-
-    /// The number of processes parked with a pending trap future.
-    ///
-    /// Identified by `TrapWaiting` status AND a non-`None` `pending_trap` -- the
-    /// same predicate `Scheduler::has_pending_traps` gates on. Derived by scan,
-    /// deliberately NOT a maintained counter: a scan cannot fall out of sync
-    /// with the several park/clear/reap sites, and the trap set is small.
-    /// This includes async socket and TLS traps as well as blocking/offload work,
-    /// so it is scheduler bookkeeping rather than a blocking-pool utilization
-    /// metric. O(n_processes).
-    pub fn pending_trap_count(&self) -> usize {
-        self.iter_pids()
-            .filter(|pid| {
-                self.get(pid)
-                    .map(|p| p.status == ProcessStatus::TrapWaiting && p.pending_trap.is_some())
-                    .unwrap_or(false)
-            })
-            .count()
-    }
-
     /// Re-publish a still-pending spawn intent that could not be consumed yet.
     pub fn publish_spawn_intent(&mut self, pid: &Pid) {
         if let Some(exact_pid) = self.get(pid).map(|process| process.pid.clone()) {
             self.pending_work.spawn_intents.publish(&exact_pid);
         }
-    }
-
-    /// Take a spawn intent from a published candidate, if one is still present.
-    pub fn take_spawn_intent(&mut self, pid: &Pid) -> Option<SpawnIntent> {
-        self.processes
-            .get_mut_by_key(self.packed_local_pid_key(pid)?)
-            .and_then(|proc| proc.spawn_intent.take())
     }
 
     /// Published candidates whose processes may carry a pending spawn intent.
@@ -15780,30 +15492,6 @@ impl ProcessTable {
     /// by another path before the scheduler consumes the index.
     pub fn pids_with_spawn_intents(&mut self) -> Vec<Pid> {
         self.pending_work.spawn_intents.drain()
-    }
-
-    /// Queue a parked introspection request and publish the target PID.
-    ///
-    /// Returning `true` is an acceptance guarantee: the request will either be
-    /// served by the target or resolved by exit cleanup. An `Exiting` record is
-    /// still present while links and monitors unwind, but it can no longer run
-    /// an interpreter slot. Rejecting it here closes the exit-after-drain race
-    /// where new work could otherwise be parked after cleanup had already
-    /// resolved the target's accepted requests.
-    pub fn push_pending_introspect(&mut self, pid: &Pid, request: PendingIntrospect) -> bool {
-        let Some(proc) = self.get_mut(pid) else {
-            return false;
-        };
-        if matches!(
-            proc.status,
-            ProcessStatus::Exiting(_) | ProcessStatus::Exited
-        ) {
-            return false;
-        }
-        proc.pending_introspect_mut().push(request);
-        let exact_pid = proc.pid.clone();
-        self.pending_work.introspect.publish(&exact_pid);
-        true
     }
 
     /// Prepare and consume the exact next selected introspection signal.
