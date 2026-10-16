@@ -89152,9 +89152,9 @@ impl ProcessKernel {
         source: dreamvm_nif::SelectedEncodeSource,
         reply: std::sync::mpsc::Sender<bool>,
     ) -> bool {
-        let local = self.services.identity_domain().clone();
-        let parked = caller.local_parts(&local).is_some()
-            && target.local_parts(&local).is_some()
+        let local = self.services.identity_domain();
+        let parked = caller.local_parts(local).is_some()
+            && target.local_parts(local).is_some()
             && self.with_resident(&caller, |process| {
                 process.status == ProcessStatus::TrapWaiting && process.pending_trap.is_some()
             }) == Some(true)
@@ -89176,7 +89176,7 @@ impl ProcessKernel {
             return false;
         }
 
-        let recipe = match source.seal_in(&local) {
+        let recipe = match source.seal_in(self.services.identity_domain()) {
             Ok(recipe) => recipe,
             Err(failure) => {
                 drop(failure);
