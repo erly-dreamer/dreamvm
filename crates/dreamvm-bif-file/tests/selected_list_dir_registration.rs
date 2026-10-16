@@ -48,7 +48,7 @@ fn public_file_bifs_have_one_selected_lexical_registration() {
             matches!(registration.cost_model, BifCostModel::Constant(expected) if expected == cost),
             "{module}:{function}/{arity} cost model"
         );
-        assert!(registration.origin.ends_with("dreamvm_bif_file::selected"));
+        assert!(registration.origin.ends_with("dreamvm_bif_file::path_selected"));
     }
 }
 
@@ -82,6 +82,6 @@ fn process_file_bifs_have_one_selected_lexical_registration() {
             matches!(registration.cost_model, BifCostModel::Constant(expected) if expected == cost),
             "{module}:{function}/{arity} cost model"
         );
-        assert!(registration.origin.ends_with("dreamvm_bif_file::selected"));
+        assert!(registration.origin.ends_with("dreamvm_bif_file::path_selected"));
     }
 }
