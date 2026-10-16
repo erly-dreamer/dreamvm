@@ -302,7 +302,8 @@ start_user_drv() ->
 %% shutdown requests. DREAM's Rust boot driver uses this BEAM relay for that
 %% mailbox boundary. The loaded public init wrappers send their original
 %% requests here; private projections read the canonical launch arguments only
-%% from this registered process. Suspension therefore delays queries normally.
+%% from this original boot process, including after name removal. Suspension
+%% therefore delays queries normally.
 %%
 %% Application masters also relay io_requests through init as their group
 %% leader. Forward those requests to the current user device, as init.erl does,

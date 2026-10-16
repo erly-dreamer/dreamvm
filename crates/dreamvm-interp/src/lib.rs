@@ -68186,7 +68186,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         future
     }
 
-    /// Project canonical launch arguments in the registered init relay, or
+    /// Project canonical launch arguments in the original boot init relay, or
     /// directly for a host without that owner. Public queries otherwise use
     /// the loaded OTP wrapper and its original request/reply mailbox protocol.
     fn try_intercept_init(
@@ -68256,8 +68256,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let init = AtomIndex::pack(erly_symbols::Atom::known("init"), 0, 0);
                 let registered = context.services.whereis_name(&init);
                 if private_query.is_some() {
-                    let qualified = matches!((registered, context.current_process.as_ref()),
-                        (Some(dreamvm_process::RegName::Pid(pid)), Some(current)) if pid == *current.pid);
+                    let qualified = context.current_process.as_ref().is_some_and(|current| {
+                        context.services.identity_domain().init_process_pid() == *current.pid
+                    });
                     if !qualified {
                         return Some(Err(self
                             .process
