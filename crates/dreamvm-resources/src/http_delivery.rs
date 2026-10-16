@@ -579,6 +579,6 @@ impl DeferredMessageBuilder for SelectedDeferredHttpMessageBuilder {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux", not(loom)))]
 #[path = "http_delivery_perf.rs"]
 mod perf;

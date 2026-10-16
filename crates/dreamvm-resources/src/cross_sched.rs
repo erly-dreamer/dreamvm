@@ -4962,7 +4962,7 @@ mod poisoning_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux", not(loom)))]
 #[path = "native_recipe_perf.rs"]
 mod recipe_perf;
 

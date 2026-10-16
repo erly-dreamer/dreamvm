@@ -312,6 +312,6 @@ pub fn current_or_fallback() -> Arc<NativeMessageInbox> {
     current_inbox().unwrap_or_else(fallback_inbox)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux", not(loom)))]
 #[path = "native_message_inbox_perf.rs"]
 mod perf;

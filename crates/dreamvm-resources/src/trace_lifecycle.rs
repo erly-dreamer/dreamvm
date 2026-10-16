@@ -975,6 +975,6 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", not(loom)))]
 #[path = "trace_lifecycle_perf.rs"]
 mod perf;
