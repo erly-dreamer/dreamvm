@@ -66,12 +66,17 @@ nested_try_shallow_control() ->
     nested_try(1).
 
 %% Keep a tail-recursive consumer for repeated real-BEAM execution without
-%% turning the fixture into a synthetic interpreter-algorithm benchmark.
-repeat_nested_try(0, Depth) ->
-    {done, Depth};
-repeat_nested_try(Count, Depth) when Count > 0 ->
+%% turning the fixture into a synthetic interpreter-algorithm benchmark. The
+%% returned requested count is observable only after every iteration reaches
+%% the zero-count clause.
+repeat_nested_try(Count, Depth) when Count >= 0 ->
+    repeat_nested_try(Count, Count, Depth).
+
+repeat_nested_try(Requested, 0, Depth) ->
+    {done, Depth, Requested};
+repeat_nested_try(Requested, Remaining, Depth) when Remaining > 0 ->
     Depth = nested_try(Depth),
-    repeat_nested_try(Count - 1, Depth).
+    repeat_nested_try(Requested, Remaining - 1, Depth).
 
 catch_class(Fun) ->
     try guard(Fun)

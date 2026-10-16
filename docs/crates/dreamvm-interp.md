@@ -1155,6 +1155,12 @@ only the initialized tail above that ceiling. The Y vector retains its capacity
 for later frames. Catch-restorable values remain in the complete root inventory;
 already dead slots are not cleared repeatedly during a deep unwind.
 
+The private `catch-y-ceiling-cursor` Cargo feature is a direct, default-off
+candidate. When enabled, each live catch entry retains one `usize` prefix
+maximum of its Y ceiling; the default build keeps the original catch-depth
+scan and owner-entry layout. The candidate has no runtime adoption or
+performance claim until it is separately qualified.
+
 ### BIF and runtime-call precedence
 
 External calls consult registered BIF and process-BIF tables before executing a

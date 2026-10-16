@@ -114,7 +114,7 @@ fn nested_try_normal_returns_cover_deep_and_shallow_controls() {
     );
     assert_eq!(
         run_with_args("repeat_nested_try", &[integer(2), integer(128)]),
-        Term::Tuple(vec![atom("done"), integer(128)]),
+        Term::Tuple(vec![atom("done"), integer(128), integer(2)]),
         "the tail-recursive consumer repeats real nested-try calls"
     );
 }

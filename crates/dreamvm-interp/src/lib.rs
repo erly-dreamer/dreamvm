@@ -88385,6 +88385,24 @@ mod tests {
     #[test]
     fn catch_y_ceiling_cursor_tracks_nonmonotonic_push_pop_and_clear() {
         let mut process = make_process();
+        let word = |value: i64| {
+            dreamvm_term::execution_word_proof()
+                .small(value)
+                .expect("a small integer test sentinel is representable")
+        };
+        process.y_stack = (0_i64..11).map(word).collect();
+        process.y_top = 2;
+        process.push_return_frame(ReturnFrame {
+            return_ip: 0,
+            return_module: None,
+            caller_y_top: 5,
+            caller_stack_words: 0,
+            return_trace: None,
+            resident_ets_fold: None,
+            retained_y_ceiling: 0,
+            debugger_saved_x: None,
+            native_caller: None,
+        });
         let module = activated_empty_test_module(
             "catch_y_ceiling_cursor_test",
             Vec::new(),
@@ -88412,6 +88430,16 @@ mod tests {
             "the stored cursor is a prefix maximum, not the last raw depth"
         );
 
+        process.scrub_unrestorable_y_tail();
+        assert_eq!(process.y_stack.len(), 9);
+        assert_eq!(process.y_stack[8], word(8));
+        assert_eq!(process.y_top, 2, "scrubbing preserves the active watermark");
+        assert_eq!(
+            process.call_stack.last().unwrap().retained_y_ceiling,
+            5,
+            "the saved return frame remains a live restoration edge"
+        );
+
         process.pop_catch_frame();
         assert_eq!(
             process
@@ -88420,6 +88448,12 @@ mod tests {
                 .unwrap()
                 .retained_y_ceiling,
             9
+        );
+        process.scrub_unrestorable_y_tail();
+        assert_eq!(
+            process.y_stack.len(),
+            9,
+            "the inner depth-4 catch does not lower the prefix maximum"
         );
         process.pop_catch_frame();
         assert_eq!(
@@ -88430,6 +88464,9 @@ mod tests {
                 .retained_y_ceiling,
             7
         );
+        process.scrub_unrestorable_y_tail();
+        assert_eq!(process.y_stack.len(), 7, "popping the nonmonotonic depth-9 maximum exposes 7");
+        assert_eq!(process.y_stack[6], word(6));
         process.pop_catch_frame();
         assert_eq!(
             process
@@ -88447,6 +88484,22 @@ mod tests {
                 .map_or(0, |entry| entry.retained_y_ceiling),
             0
         );
+        process.scrub_unrestorable_y_tail();
+        assert_eq!(
+            process.y_stack.len(),
+            5,
+            "after the last catch is removed the saved return ceiling still retains Y[0..5]"
+        );
+        assert_eq!(process.y_stack[4], word(4));
+        assert_eq!(process.y_top, 2);
+        process.call_stack.pop();
+        process.scrub_unrestorable_y_tail();
+        assert_eq!(
+            process.y_stack.len(),
+            2,
+            "only active y_top remains after the return edge is removed"
+        );
+        assert_eq!(process.y_stack[1], word(1));
 
         for depth in [3, 1, 5] {
             process.push_catch_frame(frame(depth), owner.catch_owner());
