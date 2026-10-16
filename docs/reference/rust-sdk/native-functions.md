@@ -51,8 +51,11 @@ cargo run -p dreamvm-cli -- build --manifest examples/ported-nif/dream.build.tom
 cargo xtask check-rustler-oracle --dream-executable examples/ported-nif/dreamvm
 ```
 
-The command without `--dream-executable` checks only the stock oracle. The
-external linked-Rustler consumer loads a committed BEAM wrapper through
+This example's manifest uses pinned host Mix to compile its BEAM modules.
+The comparison executes those modules and their linked callbacks on the
+assembled DREAM runtime. The command without `--dream-executable` checks only
+the stock oracle. The external linked-Rustler consumer loads a committed BEAM
+wrapper through
 the public VM builder and checks normal callbacks, exceptions, dirty CPU and
 I/O resource calls, repeated-load rejection, and independent VM activation.
 Selected `dreamvm-nif` tests cover typed resource encoding and decoding, and
