@@ -49,7 +49,7 @@ rustdoc, guides or references if an accepted change alters a user contract.
 
 | Priority | Current evidence | Change and verification |
 | --- | --- | --- |
-| High | `src/execution_word/region_set/storage.rs` combines the audited raw kernel with safe continuation clusters and roughly 43,000 lines of tests. Portable-hash state, advancement and transfer are far apart. | Move tests to `storage/tests.rs`, preserving `execution_word::region_set::storage::tests` and adjusting its `include_str!` path. Extract portable hashing into a safe child module with `forbid(unsafe_code)` and existing reexports, then binary-match and source-free builder/session clusters. Keep shared placement DTOs at the seam, one checked reader/writer, and raw detach projection in the audited kernel. Qualify direct-crate, feature and current Miri filters after each move. |
+| High | Storage tests are separate in `storage/tests.rs`; portable-hash state, advancement and transfer share the safe `storage/portable_hash.rs` child. The audited raw kernel still contains binary-match and source-free builder/session clusters. | Extract those cohesive safe clusters without changing the checked reader/writer or raw detach projection. Keep shared placement DTOs at the seam and preserve existing reexports. Qualify direct-crate, feature and current Miri filters after each move. |
 
 ## Binary preparation
 

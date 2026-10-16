@@ -9,7 +9,10 @@ foreign-handle check precede the original node publication.
 
 The B5 storage tests live in the private `storage/tests.rs` child module.
 Their module paths and access to the original checked storage kernel stay
-unchanged; the extraction does not add an owner or alter term behavior.
+unchanged. Portable-hash state, bounded advancement and owner transfer live
+together in `storage/portable_hash.rs`, which forbids unsafe code and uses the
+parent kernel's checked projections. Existing reexports retain the same API;
+these module boundaries add no owner or term behavior.
 
 Resident HAMT origin descriptors retain their key/value words in one fixed
 array inside the existing private record. Record extent, child offsets and
