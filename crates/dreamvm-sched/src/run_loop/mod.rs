@@ -12164,9 +12164,9 @@ impl Scheduler {
             if let Ok(handle) = tokio::runtime::Handle::try_current()
                 && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
             {
-                let port_notify = Arc::clone(self.io.port_table.data_notify());
-                let inbox_notify = Arc::clone(&self.io.sched_inbox_notify);
-                let socket_notify = Arc::clone(&self.io.socket_delivery_notify);
+                let port_notify = self.io.port_table.data_notify();
+                let inbox_notify = &self.io.sched_inbox_notify;
+                let socket_notify = &self.io.socket_delivery_notify;
                 tokio::task::block_in_place(|| {
                     handle.block_on(async move {
                         let sleep = tokio::time::sleep(std::time::Duration::from_millis(wait_ms));
@@ -12336,11 +12336,11 @@ impl Scheduler {
         if let Ok(handle) = tokio::runtime::Handle::try_current()
             && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
         {
-            let port_notify = Arc::clone(self.io.port_table.data_notify());
-            let inbox_notify = Arc::clone(&self.io.sched_inbox_notify);
-            let socket_notify = Arc::clone(&self.io.socket_delivery_notify);
+            let port_notify = self.io.port_table.data_notify();
+            let inbox_notify = &self.io.sched_inbox_notify;
+            let socket_notify = &self.io.socket_delivery_notify;
             let ingress_notify = self.kernel.external_ingress_notify();
-            let lifecycle = Arc::clone(&self.env.trace_lifecycle);
+            let lifecycle = &self.env.trace_lifecycle;
             tokio::task::block_in_place(|| {
                 handle.block_on(async move {
                     let sleep = tokio::time::sleep(std::time::Duration::from_millis(max_wait_ms));

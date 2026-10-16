@@ -80329,10 +80329,10 @@ impl ProcessKernel {
         self.reply_scope.clone()
     }
 
-    /// Clone the wake signal used by application-facing ingress.
+    /// Borrow the wake signal used by application-facing ingress.
     #[cfg(feature = "beam")]
-    pub(crate) fn external_ingress_notify(&self) -> Arc<tokio::sync::Notify> {
-        Arc::clone(&self.external_ingress_notify)
+    pub(crate) fn external_ingress_notify(&self) -> &Arc<tokio::sync::Notify> {
+        &self.external_ingress_notify
     }
 
     #[cfg(feature = "beam")]
@@ -83797,7 +83797,7 @@ impl ProcessKernel {
             && let Ok(handle) = tokio::runtime::Handle::try_current()
             && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
         {
-            let ingress = Arc::clone(&self.external_ingress_notify);
+            let ingress = &self.external_ingress_notify;
             tokio::task::block_in_place(|| {
                 handle.block_on(async move {
                     tokio::select! {
