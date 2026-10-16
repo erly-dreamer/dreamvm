@@ -72055,7 +72055,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             return Err(self.selected_module_info_badarg(arity));
         };
-        let owner = ExecutionModuleOwner::activated(activated).dispatch_borrow();
+        let owner = ExecutionModuleDispatchBorrow(ExecutionModuleOwner::activated(activated).record);
         if !ready_replay {
             trace_call_ext_intercept(site.is_tail(), "erlang", "get_module_info", dest_arity);
         }
