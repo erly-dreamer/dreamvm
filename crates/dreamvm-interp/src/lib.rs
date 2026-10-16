@@ -5998,12 +5998,13 @@ impl ResidentExceptionRootSelection {
             return prepare_resident_module_literal_batch(
                 owner,
                 None,
-                activated_values.iter().copied().map(|value| {
-                    ResidentActivatedOperandCoordinate {
+                activated_values
+                    .iter()
+                    .copied()
+                    .map(|value| ResidentActivatedOperandCoordinate {
                         owner: ResidentActivatedOperandOwner::Execution,
                         value,
-                    }
-                }),
+                    }),
                 lease,
             )
             .map(Some);
@@ -10598,12 +10599,7 @@ impl SelectValMaterializationRequest {
         &self,
         lease: &SchedulerTermLease,
     ) -> Result<PreparedModuleLiteralValueBatch, ModuleLiteralValueBatchPreparationRejection> {
-        prepare_resident_module_literal_batch(
-            &self.owner,
-            None,
-            self.values.iter().copied(),
-            lease,
-        )
+        prepare_resident_module_literal_batch(&self.owner, None, self.values.iter().copied(), lease)
     }
 }
 
