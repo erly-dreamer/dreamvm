@@ -226,11 +226,6 @@ fn registered_probe_src(uname: &str, cookie: &str) -> String {
 ///   loads and purges through its own code server and never starts them; the
 ///   loader config `erl_prim_loader` would own is seeded directly
 ///   (`dreamvm_sched::ensure_prim_loader_config`).
-/// - `net_sup`, `auth`, `erl_epmd` -- `erl_distribution`'s subtree
-///   (`lib/kernel/src/kernel.erl::start_distribution/0`). DREAM owns
-///   distribution natively and withholds `-name`/`-sname` from OTP, so that
-///   subtree starts nothing; `net_kernel` is DREAM's own registration and IS
-///   required below.
 /// - `inet_gethost_native`, `inet_gethost_native_sup` -- the `inet_gethost`
 ///   port program's supervision pair. DREAM resolves names natively.
 /// - `standard_error_sup`, `standard_error_writer` -- OTP's `standard_error` is
@@ -239,9 +234,6 @@ fn registered_probe_src(uname: &str, cookie: &str) -> String {
 const DREAM_PEER_ABSENT: &[&str] = &[
     "erl_prim_loader",
     "erts_code_purger",
-    "net_sup",
-    "auth",
-    "erl_epmd",
     "inet_gethost_native",
     "inet_gethost_native_sup",
     "standard_error_sup",
@@ -273,8 +265,8 @@ fn probe_field(out: &str, key: &str) -> Vec<String> {
 /// The assertion is derived from the pinned OTP at run time (ADR 0008): it
 /// takes OTP's own answer for the same peer and requires DREAM's peer to carry
 /// every name in it, minus the documented [`DREAM_PEER_ABSENT`] boundaries.
-/// Nothing here is a frozen DREAM number, so the day DREAM grows `auth` the
-/// only edit is deleting a line from that list.
+/// The original distribution subtree, including `net_sup`, `auth` and
+/// `erl_epmd`, is required alongside the native `net_kernel` child.
 ///
 /// Both engines start their own peer under a private epmd, because the peer is
 /// the subject. Only names reach the output -- the child's node name is random
