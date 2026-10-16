@@ -332,11 +332,16 @@ impl PreparedLinkedInetControl {
                 table.data_notify.notify_one();
                 Ok(())
             }
-            LinkedInetControlAction::Setopts(port, request, notices) => {
-                let (driver, actual, _, _) =
+            LinkedInetControlAction::Setopts(port, request, mut notices) => {
+                let (driver, actual, owner, _) =
                     table.inet_drivers.get_mut(&self.key).ok_or(Error::Badarg)?;
                 if actual != &port {
                     return Err(Error::Badarg);
+                }
+                for notice in &mut notices {
+                    if !notice.bind_passive_owner(&port, owner) {
+                        return Err(Error::Badarg);
+                    }
                 }
                 let mut notices = notices.into_iter();
                 let result = match driver.setopts_after_admission(request, || {

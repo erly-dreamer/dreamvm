@@ -6,6 +6,11 @@ segment and returns unchanged custody on allocation or receiver refusal.
 The scheduler retains failed admission in the original FIFO head.
 
 
+Prepared passive socket notices retain their original same-VM queue credit and
+Port identity. The original callback may bind only that passive event's scalar
+recipient to its current controlling owner before option effects. Captured-caller
+inet replies and other notice purposes cannot be rebound.
+
 The distribution inbox also carries the original native-fiber send receipt.
 Its canonical VM Ref qualifies the exact pending operation without importing a
 process-layer generation type. Fallible single-event admission returns the same

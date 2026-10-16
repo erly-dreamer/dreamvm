@@ -924,6 +924,27 @@ impl std::fmt::Debug for PreparedSocketNotice {
     }
 }
 impl PreparedSocketNotice {
+    /// Bind a passive event's recipient at its original callback execution.
+    /// The admitted same-VM queue credit and socket identity stay unchanged.
+    /// Captured-caller replies and other notice purposes cannot be rebound.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn bind_passive_owner(&mut self, port: &dreamvm_term::Port, owner: &Pid) -> bool {
+        if !self.registry.accepts_owner(owner) {
+            return false;
+        }
+        let Some(pending) = self.pending.as_mut() else {
+            return false;
+        };
+        if !matches!((&pending.notice, &pending.socket),
+            (PreparedSocketNoticeKind::Passive, SocketIdentity::Port(original)) if original == port)
+        {
+            return false;
+        }
+        pending.owner = owner.clone();
+        true
+    }
+
     /// Fill the original deferred driver outcome and consume its admitted credit.
     ///
     /// # Panics
@@ -4211,6 +4232,49 @@ mod tests {
 
         reg.arm(id, ActiveMode::Once, owner, None);
         assert_eq!(reg.drain().len(), 1, "the buffered message was not lost");
+    }
+
+    #[test]
+    fn prepared_passive_notice_binds_only_same_vm_execution_owner() {
+        let registry = Arc::new(test_registry());
+        let original = test_pid(&registry, 81);
+        let current = test_pid(&registry, 82);
+        let foreign = VmIdentityDomain::new().mint_pid(83, 0).unwrap();
+        let port = registry.identity_domain().mint_port(9).unwrap();
+        let mut notice = registry
+            .prepare_passive_notice(original.clone(), port.clone(), SocketKind::Udp)
+            .unwrap();
+        assert!(!notice.bind_passive_owner(&port, &foreign));
+        assert!(
+            !notice
+                .bind_passive_owner(&registry.identity_domain().mint_port(10).unwrap(), &current)
+        );
+        assert_eq!(registry.inner.lock().unwrap().reserved_notices, 1);
+        assert!(notice.bind_passive_owner(&port, &current));
+        assert_eq!(registry.inner.lock().unwrap().reserved_notices, 1);
+        notice.commit();
+        assert!(registry.drain_where(|pid| pid == &original).is_empty());
+        let delivered = registry.drain_where(|pid| pid == &current);
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].owner, current);
+        assert!(
+            delivered[0]
+                .socket
+                .same_identity(&SocketIdentity::Port(port.clone()))
+        );
+        assert!(matches!(delivered[0].message, SocketMessage::Passive));
+        assert!(registry.drain().is_empty());
+        assert_eq!(registry.inner.lock().unwrap().reserved_notices, 0);
+
+        let mut captured = registry
+            .prepare_empty_out_notice(original.clone(), port.clone())
+            .unwrap();
+        assert!(!captured.bind_passive_owner(&port, &current));
+        captured.commit();
+        assert!(registry.drain_where(|pid| pid == &current).is_empty());
+        let delivered = registry.drain_where(|pid| pid == &original);
+        assert_eq!(delivered.len(), 1);
+        assert!(matches!(delivered[0].message, SocketMessage::EmptyOutQueue));
     }
 
     #[test]
