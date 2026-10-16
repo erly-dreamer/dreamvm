@@ -127,6 +127,7 @@ main(_) ->
     W ! go,
     {Commands, Alive, Busy} = receive
         {monitor, _, busy_port, _} ->
+            io:format("busy_status -> ~p~n", [process_info(W, status)]),
             ok = file:write_file(Gate, <<>>),
             receive {done, N, A} -> {N, A, 1}
             after remaining(Deadline) -> {timeout, timeout, 1} end;
@@ -249,6 +250,7 @@ fn a_busy_port_send_traces_once_per_do_send_attempt() {
             // Without back pressure the probe measures nothing, so a run that
             // never suspended fails rather than passing vacuously.
             "suspended_at_least_once -> true",
+            "busy_status -> {status,suspended}",
             "port_alive -> true",
             "commands -> 64",
             "done -> ok",
