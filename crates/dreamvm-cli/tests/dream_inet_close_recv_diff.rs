@@ -235,7 +235,7 @@ struct Run {
     elapsed: Duration,
 }
 
-fn run_bounded(mut command: Command) -> Run {
+fn run_bounded(mut command: Command, wall: Duration) -> Run {
     let started = Instant::now();
     let mut child = command
         .stdout(Stdio::piped())
@@ -246,7 +246,7 @@ fn run_bounded(mut command: Command) -> Run {
     loop {
         match child.try_wait().expect("poll probe") {
             Some(_) => break,
-            None if started.elapsed() >= WALL => {
+            None if started.elapsed() >= wall => {
                 let _ = child.kill();
                 timed_out = true;
                 break;
@@ -322,7 +322,7 @@ fn closing_a_datagram_socket_ends_its_receives_like_otp() {
     // Bound to a local: a `TempFile` deletes its path when it drops.
     let script = executable_tempfile("udp-sctp-close-recv-probe", ".escript", PROBE_SRC);
 
-    let oracle = run_bounded(escript_command(&script, false, &otp_root));
+    let oracle = run_bounded(escript_command(&script, false, &otp_root), WALL);
     assert!(
         !oracle.timed_out,
         "the OTP oracle must not hang (took {:?}):\n{}",
@@ -360,7 +360,7 @@ fn closing_a_datagram_socket_ends_its_receives_like_otp() {
         );
     }
 
-    let dream = run_bounded(escript_command(&script, true, &otp_root));
+    let dream = run_bounded(escript_command(&script, true, &otp_root), WALL);
     assert!(
         !dream.timed_out,
         "DREAM hung closing a datagram socket (ran {:?} before the {WALL:?} bound). \
@@ -394,4 +394,87 @@ fn closing_a_datagram_socket_ends_its_receives_like_otp() {
          second with `ealready` (see docs/reference/otp-parity-gaps.md), so both \
          park and both must be woken"
     );
+}
+
+/// A receive owns the original descriptor's single asynchronous operation.
+/// Refusing another caller must preserve the first result and later reuse.
+const RECEIVE_SLOT_SRC: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok,L} = gen_tcp:listen(0, [binary,{active,false},{reuseaddr,true}]),
+    {ok,P} = inet:port(L),
+    {ok,C} = gen_tcp:connect({127,0,0,1}, P, [binary,{active,false}], 3000),
+    {ok,S} = gen_tcp:accept(L, 3000),
+    exercise(tcp, S, fun(T) -> gen_tcp:recv(S, 0, T) end,
+             fun(B) -> gen_tcp:send(C, B) end),
+    gen_tcp:close(S), gen_tcp:close(C), gen_tcp:close(L),
+    U = udp(),
+    {ok,UP} = inet:port(U),
+    {ok,UC} = gen_udp:open(0, [binary,{active,false}]),
+    exercise(udp, U, fun(T) ->
+        case gen_udp:recv(U, 0, T) of
+            {ok,{_,_,B}} -> {ok,B};
+            E -> E
+        end
+    end, fun(B) -> gen_udp:send(UC, {127,0,0,1}, UP, B) end),
+    gen_udp:close(U), gen_udp:close(UC),
+    halt(0).
+udp() ->
+    {ok,S} = gen_udp:open(0, [binary,{active,false}]), S.
+parked(P, 0) -> erlang:error({not_parked,P});
+parked(P, N) ->
+    case process_info(P, status) of
+        {status,waiting} -> ok;
+        _ -> timer:sleep(1), parked(P, N-1)
+    end.
+exercise(Tag, _S, Recv, Send) ->
+    Parent = self(),
+    First = spawn(fun() -> Parent ! {first,Recv(infinity)} end),
+    parked(First, 1000),
+    Busy = Recv(100),
+    ok = Send(<<"first">>),
+    Original = receive {first,V} -> V after 3000 -> no_original end,
+    Timeout = Recv(0),
+    ok = Send(<<"next">>),
+    Reuse = Recv(3000),
+    io:format("~p_slot -> ~0p~n", [Tag,{Busy,Original,Timeout,Reuse}]).
+"#;
+
+#[test]
+fn passive_receive_slot_preserves_original_completion_and_reuse() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = executable_tempfile("passive-receive-slot", ".escript", RECEIVE_SLOT_SRC);
+    let oracle = run_bounded(
+        escript_command(&script, false, &otp_root),
+        Duration::from_secs(30),
+    );
+    assert!(
+        !oracle.timed_out,
+        "OTP receive slot stalled: {}",
+        oracle.text
+    );
+    let expected = "{{error,ealready},{ok,<<\"first\">>},{error,timeout},{ok,<<\"next\">>}}";
+    for tag in ["tcp_slot", "udp_slot"] {
+        assert_eq!(verdict(&oracle.text, tag), expected, "{}", oracle.text);
+    }
+    let dream = run_bounded(
+        escript_command(&script, true, &otp_root),
+        Duration::from_secs(30),
+    );
+    assert!(
+        !dream.timed_out,
+        "DREAM receive slot stalled: {}",
+        dream.text
+    );
+    for tag in ["tcp_slot", "udp_slot"] {
+        assert_eq!(
+            verdict(&dream.text, tag),
+            expected,
+            "DREAM: {}\nOTP: {}",
+            dream.text,
+            oracle.text
+        );
+    }
 }
