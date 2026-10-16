@@ -104,6 +104,43 @@ Elixir external-fun/autoload repair is complete, and its named suites have
 completed, classified records. The outstanding recording details below remain
 inputs to that plan.
 
+### `dreamvm-term` dead evidence and twin algorithms
+
+Remaining structure work in `dreamvm-term` after the dead-code and
+duplicate-helper cleanup:
+
+- **Unread evidence fields.** The resumable progress enums and snapshot
+  selections in `persistent_map_store.rs` (`OwnedSemantic*Progress`
+  `work_charged`, the map-sort and nested-store-sort `request`,
+  `PersistentMapSnapshotSelection` `end`/`has_more`, and the persistent
+  mutation, discovery, and projection-rejection payloads) are produced on
+  every yield but read by no production caller. Each carries a scoped
+  `allow(dead_code)` naming this entry. Delete the fields with their
+  constructors, or wire a real consumer.
+- **Eager and resumable twins.** `TermBuilder::canonical_map` and
+  `SelectedTermBuildMapSort`, and the matching census pair, implement one
+  merge-sort-and-dedup and one reachability walk twice (an inline loop over
+  `PreparedSemanticOperation`, and an explicit phase machine over
+  `OwnedSemanticPairCursor`). Driving the machine to completion inside the
+  eager path changes the comparison engine and its work accounting, so
+  measure canonical-map term builds (`maps:from_list`-shaped encodes) before
+  and after. `run_prepared_hash`/`run_prepared_compare` in the persistent map
+  store re-walk the borrowed hash/compare engines the same way and can be
+  parameterized over scratch buffers.
+- **Equality and ordering header walks.** `resume_exact_header_pair` and
+  `resume_ordered_header_pair` share a field schedule but differ in early-out
+  and metadata rules; merge only with a differential test over every header
+  shape.
+- **Build/projection layout twins.** `array_layout`, `extend`, and
+  `packed_start_bytes` each have a projection edition that differs only in the
+  error constructor; a small `LayoutRejection` trait would remove them but
+  touches every call site.
+- **Fault seams on production signatures.** `FragmentHeapCopyFaultPoint`
+  arguments, `otp_hamt` `fail_reserve` controls, and the `drop_probe` fields
+  are threaded through production types. Move them behind test-only types,
+  keeping the twelve `#[cfg(test)]` `_with_fault` wrappers in `storage.rs` as
+  the model.
+
 ### Share the inert-transfer cohort ceremony across recipes
 
 `dreamvm-messaging` `Dest` (`DestTransfer` plus `DestCohortForward`,

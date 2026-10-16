@@ -50303,15 +50303,11 @@ fn initialize_collected_direct_tails_and_starts(
             return Err(B5RelocationRejection::CandidateReachabilityMismatch);
         };
         for byte_index in 0..bytes {
-            let mut packed = 0_u8;
-            for within_byte in 0..STARTS_PER_BYTE {
-                let index = byte_index * STARTS_PER_BYTE + within_byte;
-                if index >= capacity {
-                    continue;
-                }
-                let shape = collection.destination_start(space, index);
-                packed |= (shape as u8) << (within_byte * 2);
-            }
+            let packed = pack_start_byte(byte_index, |index| {
+                Ok::<_, B5RelocationRejection>(
+                    (index < capacity).then(|| collection.destination_start(space, index)),
+                )
+            })?;
             write_relocated_start_byte(draft, space, offset, byte_index, packed)?;
             faults.check(match space {
                 DirectSpace::Young => RelocationFaultPoint::AfterYoungStartByte(byte_index + 1),
@@ -50383,18 +50379,14 @@ fn initialize_relocated_start_bytes(
     };
     let offset = offset.expect("an inhabited relocation has both start sections");
     for byte_index in 0..bytes {
-        let mut packed = 0_u8;
-        for within_byte in 0..STARTS_PER_BYTE {
-            let index = byte_index * STARTS_PER_BYTE + within_byte;
+        let packed = pack_start_byte(byte_index, |index| {
             let shape = if index < live_len {
                 source.start(space, index)?
             } else {
                 DirectStartShape::Vacant
             };
-            if index < capacity {
-                packed |= (shape as u8) << (within_byte * 2);
-            }
-        }
+            Ok::<_, B5RelocationRejection>((index < capacity).then_some(shape))
+        })?;
         write_relocated_start_byte(draft, space, offset, byte_index, packed)?;
         faults.check(match space {
             DirectSpace::Young => RelocationFaultPoint::AfterYoungStartByte(byte_index + 1),
@@ -53261,11 +53253,9 @@ fn initialize_term_build_starts(
         return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
     };
     for byte_index in 0..draft.plan.young_start_bytes {
-        let mut packed = 0_u8;
-        for within_byte in 0..STARTS_PER_BYTE {
-            let index = byte_index * STARTS_PER_BYTE + within_byte;
+        let packed = pack_start_byte(byte_index, |index| {
             if index >= young_capacity {
-                continue;
+                return Ok(None);
             }
             let shape = if index < source.descriptor.young_len {
                 source
@@ -53279,8 +53269,8 @@ fn initialize_term_build_starts(
             } else {
                 DirectStartShape::Vacant
             };
-            packed |= (shape as u8) << (within_byte * 2);
-        }
+            Ok::<_, RegionSetTermBuildRejection>(Some(shape))
+        })?;
         write_relocated_start_byte(draft, DirectSpace::Young, offset, byte_index, packed)
             .map_err(map_term_build_relocation_rejection)?;
         faults
@@ -53628,28 +53618,24 @@ fn initialize_fragment_starts(
         .ok_or(FragmentHeapCopyRejection::Capacity)?
         / STARTS_PER_BYTE;
     for byte_index in 0..draft.plan.young_start_bytes {
-        let mut packed = 0_u8;
-        for within_byte in 0..STARTS_PER_BYTE {
-            let index = byte_index * STARTS_PER_BYTE + within_byte;
+        let packed = pack_start_byte(byte_index, |index| {
             if index >= young_capacity {
-                continue;
+                return Ok(None);
             }
             let shape = if index < source.descriptor.young_len {
                 source
                     .start(DirectSpace::Young, index)
                     .map_err(map_fragment_relocation_rejection)?
+            } else if index < young_len {
+                plan.direct_starts
+                    .get(index - source.descriptor.young_len)
+                    .copied()
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?
             } else {
-                if index < young_len {
-                    plan.direct_starts
-                        .get(index - source.descriptor.young_len)
-                        .copied()
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?
-                } else {
-                    DirectStartShape::Vacant
-                }
+                DirectStartShape::Vacant
             };
-            packed |= (shape as u8) << (within_byte * 2);
-        }
+            Ok::<_, FragmentHeapCopyRejection>(Some(shape))
+        })?;
         write_relocated_start_byte(draft, DirectSpace::Young, offset, byte_index, packed)
             .map_err(map_fragment_relocation_rejection)?;
         if young_len > source.descriptor.young_len
@@ -53690,11 +53676,9 @@ fn initialize_multi_fragment_starts(
         .flat_map(|plan| plan.direct_starts.iter())
         .chain(additional_starts.iter());
     for byte_index in 0..draft.plan.young_start_bytes {
-        let mut packed = 0_u8;
-        for within_byte in 0..STARTS_PER_BYTE {
-            let index = byte_index * STARTS_PER_BYTE + within_byte;
+        let packed = pack_start_byte(byte_index, |index| {
             if index >= young_capacity {
-                continue;
+                return Ok(None);
             }
             let shape = if index < source.descriptor.young_len {
                 source
@@ -53708,8 +53692,8 @@ fn initialize_multi_fragment_starts(
             } else {
                 DirectStartShape::Vacant
             };
-            packed |= (shape as u8) << (within_byte * 2);
-        }
+            Ok::<_, FragmentHeapCopyRejection>(Some(shape))
+        })?;
         write_relocated_start_byte(draft, DirectSpace::Young, offset, byte_index, packed)
             .map_err(map_fragment_relocation_rejection)?;
         if young_len > source.descriptor.young_len
@@ -58395,6 +58379,24 @@ fn initialize_direct_words(
     #[cfg(not(test))]
     let _ = faults;
     Ok(())
+}
+
+/// Pack the two-bit start shapes of one prefix byte.
+///
+/// `shape_at` yields `None` for a slot past the capacity, whose bits stay zero.
+#[inline]
+fn pack_start_byte<E>(
+    byte_index: usize,
+    mut shape_at: impl FnMut(usize) -> Result<Option<DirectStartShape>, E>,
+) -> Result<u8, E> {
+    let mut packed = 0_u8;
+    for within_byte in 0..STARTS_PER_BYTE {
+        let index = byte_index * STARTS_PER_BYTE + within_byte;
+        if let Some(shape) = shape_at(index)? {
+            packed |= (shape as u8) << (within_byte * 2);
+        }
+    }
+    Ok(packed)
 }
 
 fn initialize_start_bytes(
