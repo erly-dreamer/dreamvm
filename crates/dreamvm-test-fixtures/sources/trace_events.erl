@@ -13,7 +13,7 @@
 -export([enable_receive_trace/2, enable_send_trace/2, builtin_module_trace/2]).
 -export([open_ip_tracer/1, ip_tracer_owner/0, send_via_ip_tracer/3]).
 -export([run_chain/1, chain_f/1, chain_g/1, chain_h/1]).
--export([message_process_dump/0, message_dump_worker/1]).
+-export([message_process_dump/0, message_dump_worker/1, trace_wrapper_calls/0]).
 
 -export([reject_bytecode_tracer/0, enabled/3, trace/5]).
 
@@ -189,4 +189,42 @@ message_dump_events(P, Parent) ->
         {trace,P,send,Message,Parent} -> [{send,Message}|message_dump_events(P,Parent)];
         {trace,P,send,Message,Parent,Result} -> [{send,Message,Result}|message_dump_events(P,Parent)]
     after 0 -> []
+    end.
+
+%% The real public wrappers call keyfind while checking tracer modules.
+%% Observe those calls with their original caller instead of making a fake
+%% keyfind call solely to trigger tracing. OTP erlang.erl keeps both wrappers.
+trace_wrapper_calls() ->
+    lists:foreach(fun(Mode) ->
+        Tracer = spawn(fun() -> wrapper_collect([]) end),
+        erlang:trace_pattern({lists, keyfind, 3},
+                             [{'_', [], [{message, {caller}}]}],
+                             [local, call_count]),
+        erlang:trace(self(), true, [call, {tracer, Tracer}]),
+        case Mode of
+            flags -> ok;
+            pattern -> erlang:trace_pattern({erlang, abs, 1}, true, [call_count])
+        end,
+        erlang:trace(self(), false, [call]),
+        Ref = erlang:trace_delivered(self()),
+        receive {trace_delivered, _, Ref} -> ok
+        after 5000 -> error(trace_barrier_timeout)
+        end,
+        Count = erlang:trace_info({lists, keyfind, 3}, call_count),
+        Tracer ! {finish, self()},
+        Events = receive {events, Messages} -> Messages
+                 after 5000 -> error(collector_timeout)
+                 end,
+        Normalized = lists:map(fun
+            ({trace, Pid, call, {lists, keyfind, [Flag, 1, Flags]}, Caller})
+              when Pid =:= self() -> {Flag, Flags, Caller}
+        end, Events),
+        io:format("TRACE_WRAPPER=~w~n", [{Mode, Count, Normalized}])
+    end, [flags, pattern]),
+    ok.
+
+wrapper_collect(Events) ->
+    receive
+        {finish, Parent} -> Parent ! {events, lists:reverse(Events)};
+        Event -> wrapper_collect([Event | Events])
     end.

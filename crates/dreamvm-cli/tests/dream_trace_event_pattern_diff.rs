@@ -538,13 +538,13 @@ fn send_message_silent_actions_match_pinned_otp() {
     }
 }
 
-#[test]
-fn send_message_process_dump_uses_original_stack() {
+fn committed_trace_control(entry: &str, expected: &str) {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
-    let directory = support::tempdir("trace-send-process-dump");
+    let directory = support::tempdir("trace-committed-control");
+    let evaluation = format!("trace_events:{entry}(), halt(0).");
     std::fs::write(
         directory.join("trace_events.beam"),
         dreamvm_test_fixtures::fixture_bytes("trace_events"),
@@ -569,9 +569,9 @@ fn send_message_process_dump_uses_original_stack() {
             .arg(otp_root.join("bin/erl"))
             .args(["-noshell", "-pa"])
             .arg(&directory)
-            .args(["-eval", "trace_events:message_process_dump(), halt(0)."]),
+            .args(["-eval", &evaluation]),
     );
-    assert_eq!(oracle, "PROCESS_DUMP=[{send,hit}]\n");
+    assert_eq!(oracle, expected);
     for schedulers in ["1", "2"] {
         let dream = run_checked(
             Command::new("timeout")
@@ -580,11 +580,25 @@ fn send_message_process_dump_uses_original_stack() {
                 .arg("erl")
                 .args(["-noshell", "-pa"])
                 .arg(&directory)
-                .args(["-eval", "trace_events:message_process_dump(), halt(0)."])
+                .args(["-eval", &evaluation])
                 .env("DREAM_OTP_ROOT", &otp_root)
                 .env("DREAM_SCHEDULERS", schedulers)
                 .env("RUST_LOG", "off"),
         );
         assert_eq!(dream, oracle);
     }
+}
+
+#[test]
+fn send_message_process_dump_uses_original_stack() {
+    committed_trace_control("message_process_dump", "PROCESS_DUMP=[{send,hit}]\n");
+}
+
+#[test]
+fn public_trace_wrappers_preserve_real_keyfind_calls() {
+    committed_trace_control(
+        "trace_wrapper_calls",
+        "TRACE_WRAPPER={flags,{call_count,2},[{tracer,[call],{erlang,ensure_tracer_module_loaded,2}}]}\n\
+         TRACE_WRAPPER={pattern,{call_count,3},[{meta,[call_count],{erlang,ensure_tracer_module_loaded,2}},{tracer,[call],{erlang,ensure_tracer_module_loaded,2}}]}\n",
+    );
 }
