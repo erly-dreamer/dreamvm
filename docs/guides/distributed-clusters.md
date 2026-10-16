@@ -52,6 +52,12 @@ explicit empty string. Cookie values supplied through configuration,
 `DREAM_COOKIE`, or `ERL_COOKIE` preserve the same distinction between an absent
 value and an empty value, following the normal configuration precedence.
 
+`erlang:set_cookie/1` changes the default for new incoming and outgoing
+handshakes. `erlang:set_cookie/2` sets a peer-specific override. Both accept
+the empty cookie atom. Each handshake selects its cookie after identifying
+the peer and keeps it through authentication; established connections do not
+reauthenticate when the cookie changes.
+
 The cookie is authentication, not authorization. A node that connects is a peer
 with full access, so distribution belongs on a trusted network or behind mutual
 TLS — not exposed to the internet with a strong cookie and nothing else.

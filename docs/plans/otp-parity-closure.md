@@ -90,11 +90,10 @@ and multihoming need exact accepted/rejected behavior and observable effects.
 Live SCTP address layouts and `connectx_init` retain their OS/library blockers.
 Do not encode a guessed sockaddr layout that a kernel accepts incorrectly.
 
-Resolve inbound cookie changes through the erly per-accept owner, distributed
-spawn seq-trace serial/event arithmetic, tick intensity and node-state
-reporting, and peer/slave cookie propagation. Healed-partition application
-behavior needs a harness that can sever a link without the seed dialer
-immediately restoring it.
+Resolve distributed spawn seq-trace serial/event arithmetic, tick intensity
+and node-state reporting, and peer/slave cookie propagation. Healed-partition
+application behavior needs a harness that can sever a link without the seed
+dialer immediately restoring it.
 
 Keep archive/path, common-module startup, and linked-driver gaps explicit in
 the register. A deliberately absent C-driver protocol must not be advertised

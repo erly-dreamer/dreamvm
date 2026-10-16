@@ -1316,31 +1316,6 @@ must identify the actual build profile and workload.
   skips` per runner closes the last hole, an entry that ships with no
   `oracle_tag` at all and is dropped by the dispatch helper's leading `?`.
 
-### Distribution residuals
-
-The register owns the current row. These notes retain the reproducer and
-cross-repository boundary; verify the present owner before implementing a fix.
-
-- **A cookie changed after boot does not reach the inbound handshake.**
-  Outgoing handshakes resolve the cookie from the VM cookie store at dial time
-  (`VmCookieResolver` -> `DistCookieResolver`); the acceptor still authenticates
-  against the cookie erly's `bind` captured, so the two directions can disagree.
-
-  ```erlang
-  %% node under test, both engines
-  {ok, _} = net_kernel:start([Sname, shortnames]),
-  true = erlang:set_cookie(node(), newck77),   %% then idle
-
-  %% a separate C BEAM node holding the new cookie dials in
-  net_adm:ping(NodeUnderTest).                 %% OTP: pong, DREAM: pang
-  ```
-
-  Closing it needs erly's `DistListener` to expose a per-accept cookie (a
-  resolver hook, mirroring `DistCookieResolver`) before any DREAM-side wiring;
-  the cookie currently lives in `erly-erldist-tokio`'s listener as a plain
-  `String` fixed at `bind`. Do not work around it by rebinding the listener --
-  that changes the port and drops every established peer.
-
 ### Distribution seq-trace and spawn parity
 
 The remaining items share the current `DistEvent::SpawnRequest` /
