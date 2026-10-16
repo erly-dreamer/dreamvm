@@ -79084,15 +79084,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 false
             };
             if !dispatched {
-                // Owned `AtomIndex` copies of the target MFA are
-                // only needed on this not-dispatched path: the
-                // D1b auto-load fallback (`signal_autoload`) and
-                // the undef-with-MFA synthesis (`Exception`) both
-                // consume them by value into owned-data sinks. The
-                // dispatched fast path (the common case) pays no
-                // clone.
-                let target_module = target_module.clone();
-                let target_function = target_function.clone();
                 // D1b auto-load hook. Module absent ->
                 // signal a load (the scheduler, or the
                 // apply_fun inline retry, resolves it on
@@ -79128,15 +79119,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // so it is consulted first; only the DEFAULT handler goes on
                 // to the module's own `'$handle_undefined_function'/2`.
                 let dispatched_to_handler = match self.try_dispatch_error_handler(
-                    &target_module,
-                    &target_function,
+                    target_module,
+                    target_function,
                     dest_arity,
                     false,
                 )? {
                     UndefinedFunctionHandlerDisposition::StockDefault => self
                         .try_dispatch_module_undefined_handler_with_entry(
-                            &target_module,
-                            &target_function,
+                            target_module,
+                            target_function,
                             dest_arity,
                             UndefinedFunctionEntryMode::Opcode { is_tail: false },
                             current_owner_for_handler,
@@ -79182,8 +79173,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // Static BIF table was already consulted by
             // the outer match arm above; this branch only
             // handles cross-module user code.
-            let target_module = target_module.clone();
-            let target_function = target_function.clone();
             let (module_present, target) = match target_resolution {
                 DirectMfaTargetResolution::CurrentExport { owner, entry_ip } => {
                     (true, Some((owner, entry_ip)))
@@ -79432,12 +79421,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 false
             };
             if !dispatched {
-                // Owned MFA copies only needed on the not-dispatched
-                // path (autoload / undef synthesis); the dispatched
-                // tail-call fast path pays no clone. See the non-tail
-                // CallExt arm for the borrow rationale (D1b).
-                let target_module = target_module.clone();
-                let target_function = target_function.clone();
                 // D1b auto-load hook (tail-call). resume_ip
                 // is this CallExtOnly so the load + re-run
                 // re-executes the tail call. Module present
@@ -79453,15 +79436,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     );
                 }
                 let dispatched_to_handler = match self.try_dispatch_error_handler(
-                    &target_module,
-                    &target_function,
+                    target_module,
+                    target_function,
                     dest_arity,
                     true,
                 )? {
                     UndefinedFunctionHandlerDisposition::StockDefault => self
                         .try_dispatch_module_undefined_handler_with_entry(
-                            &target_module,
-                            &target_function,
+                            target_module,
+                            target_function,
                             dest_arity,
                             UndefinedFunctionEntryMode::Opcode { is_tail: true },
                             current_owner_for_handler,
@@ -79497,8 +79480,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // by `apply_fun`. Fall back to `self.process.module_table`
             // for cross-module tail dispatch so a fun body
             // can tail-call user code in another module.
-            let target_module = target_module.clone();
-            let target_function = target_function.clone();
             let (module_present, target) = match target_resolution {
                 DirectMfaTargetResolution::CurrentExport { owner, entry_ip } => {
                     (true, Some((owner, entry_ip)))
@@ -79555,15 +79536,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
                 {
                     let dispatched_to_handler = match self.try_dispatch_error_handler(
-                        &target_module,
-                        &target_function,
+                        target_module,
+                        target_function,
                         dest_arity,
                         true,
                     )? {
                         UndefinedFunctionHandlerDisposition::StockDefault => self
                             .try_dispatch_module_undefined_handler(
-                                &target_module,
-                                &target_function,
+                                target_module,
+                                target_function,
                                 dest_arity,
                                 true,
                             )?,
