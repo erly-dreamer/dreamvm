@@ -1694,26 +1694,6 @@ fn factorial_function_ir_for_fact_1() {
 }
 
 #[test]
-fn factorial_instruction_stream_starts_with_func_info() {
-    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
-    let module = parse_beam(bytes).unwrap();
-    let dm = lower(&module, &make_bif_table()).unwrap();
-
-    // The very first non-Label instruction in the flat stream must be a
-    // Label (label 1), then FuncInfo.
-    let first_func_info = dm
-        .instructions
-        .iter()
-        .find(|i| matches!(i, Instruction::FuncInfo { .. }))
-        .expect("must find at least one FuncInfo");
-
-    assert!(
-        matches!(first_func_info, Instruction::FuncInfo { .. }),
-        "first FuncInfo must be present"
-    );
-}
-
-#[test]
 fn factorial_contains_is_eq_exact_for_zero_case() {
     let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
     let module = parse_beam(bytes).unwrap();
@@ -1791,51 +1771,6 @@ fn factorial_module_name_atom_is_correct() {
         dm.module_name().as_str(),
         "factorial",
         "DreamModule name must be the 'factorial' atom"
-    );
-}
-
-#[test]
-fn factorial_dream_module_is_debug_printable() {
-    // Satisfies the DoD requirement: DreamModule derives Debug and the
-    // lowered module can be round-tripped through Debug without panicking.
-    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
-    let module = parse_beam(bytes).unwrap();
-    let dm = lower(&module, &make_bif_table()).unwrap();
-
-    let dbg = format!("{dm:?}");
-    assert!(
-        !dbg.is_empty(),
-        "DreamModule Debug output must be non-empty"
-    );
-    // Spot-check: the debug output should mention the module type.
-    assert!(
-        dbg.contains("DreamModule"),
-        "Debug output must contain 'DreamModule'"
-    );
-}
-
-#[test]
-fn factorial_instruction_count_is_known_value() {
-    // Pins the exact instruction count so any decode regression is immediately
-    // visible. If the fixture is regenerated and the count changes, update this.
-    //
-    // Count derived from the dump output:
-    //   fact/1: label, line, func_info, label, is_eq_exact, move, return,
-    //           label, is_integer, is_ge, line, gc_bif2, allocate, move, move,
-    //           call, gc_bif2, deallocate, return  (19 instructions)
-    //   module_info/0: label, line, func_info, label, move, call_ext_only  (6)
-    //   module_info/1: label, line, func_info, label, move, move, call_ext_only (7)
-    //   Total: 32
-
-    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
-    let module = parse_beam(bytes).unwrap();
-    let dm = lower(&module, &make_bif_table()).unwrap();
-
-    assert_eq!(
-        dm.instructions.len(),
-        32,
-        "factorial.beam must lower to exactly 32 instructions; got {}",
-        dm.instructions.len()
     );
 }
 

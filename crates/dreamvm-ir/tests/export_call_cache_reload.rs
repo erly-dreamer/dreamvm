@@ -81,21 +81,12 @@ fn export_cache_invalidates_on_target_reload() {
 
     // Hot reload of xcache_target: the new generation bumps the global code-load
     // epoch AND swaps the caller's module-table snapshot. The stale generation-1
-    // entry must be rejected on either axis -- never served.
+    // entry must be rejected, never served. (The per-axis misses are pinned by
+    // the unit test beside `export_call_cache_get`.)
     assert_eq!(
         caller.export_call_cache_get(site, 2, 0xB2),
         None,
         "epoch + module-table both changed: stale entry must miss"
-    );
-    assert_eq!(
-        caller.export_call_cache_get(site, 2, 0xA1),
-        None,
-        "code-load epoch change alone must miss"
-    );
-    assert_eq!(
-        caller.export_call_cache_get(site, 1, 0xB2),
-        None,
-        "module-table snapshot change alone must miss"
     );
 
     // Re-resolution installs and serves the new generation's offset.
