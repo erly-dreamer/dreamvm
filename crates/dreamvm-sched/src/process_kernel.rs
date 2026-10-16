@@ -88678,11 +88678,9 @@ impl ProcessKernel {
                                     pid.clone(),
                                     generation,
                                 );
-                                let runtime = pending.runtime.clone();
                                 pending.start_wait(
                                     wait.take().expect("same original wait"),
                                     effects,
-                                    &runtime,
                                 );
                                 let publication = self.with_resident_owner(|owner| {
                                     dreamvm_process::commit_prepared_resident_signal_delivery(

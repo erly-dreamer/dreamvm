@@ -85,7 +85,6 @@ impl PendingResidentPrimitivePortConnect {
         &mut self,
         wait: SelectedPrimitivePortConnectWait,
         effects: dreamvm_node_substrate::ResidentHostEffects,
-        handle: &tokio::runtime::Handle,
     ) {
         let resume_ip = self.resume_ip;
         let port = self
@@ -94,7 +93,7 @@ impl PendingResidentPrimitivePortConnect {
             .expect("one original connect token")
             .port()
             .clone();
-        self.worker = Some(handle.spawn(async move {
+        self.worker = Some(self.runtime.spawn(async move {
             let outcome = wait.await;
             let completion =
                 dreamvm_node_substrate::ResidentHostOp::PrimitivePortConnectCompleted {
