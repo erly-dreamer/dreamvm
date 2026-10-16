@@ -65,6 +65,11 @@ empty code path and a minimal empty runtime bundle. A bare configuration does
 not discover a host OTP installation, start distribution or EPMD, install
 signal handlers, or start an OTP application controller.
 
+OTP application bring-up establishes the VM's stable init identity. Local-fun
+metadata and ETF encoding report that identity independently of later name
+registration changes. A bare application-only VM has no live init process to
+report; calling BEAM code alone does not bring up OTP services.
+
 `Vm::stop` consumes the VM, performs a bounded drain, and joins its
 scheduler thread. See [Shut down explicitly](#shut-down-explicitly) for the
 limits of that drain.

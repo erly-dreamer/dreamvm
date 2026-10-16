@@ -1008,9 +1008,13 @@ known-node visibility is qualified against OTP; this does not claim identical
 node-table collection timing.
 Destination term-plan preparation qualifies external refs, ports, pids, and
 magic-reference identities before writing a candidate. A local fun retains its
-normalized Internal init-process creator. ETF validates and discards the
-external wire creator, following OTP; it does not retain that identity as the
-resident fun's creator. Fragment manifest preparation applies the same
+reserved Internal domain anchor. Observable fun metadata and ETF output
+project the write-once boot init identity from that same domain. Closures
+created before explicit OTP bring-up observe its later admission without
+changing the stored anchor, equality or descriptor validation. The domain
+retains numeric fields, not a PID or runtime lease. ETF validates and discards
+the external wire creator, following OTP; it does not retain that identity as
+the resident fun's creator. Fragment manifest preparation applies the same
 admission to detached and module literal carriers. Refusal leaves the resident source unchanged; successful
 same-VM copies preserve the shared membership until the last resident or
 Fragment owner retires. Pending-node preparation reserves capacity and an

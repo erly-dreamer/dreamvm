@@ -110,70 +110,13 @@ fn dream_result(fixture: &str, function: &str) -> EtfTerm {
 }
 
 fn assert_matches_otp(fixture: &str, call: &str, note: &str) {
-    assert_matches_otp_except(fixture, call, note, &[]);
-}
-
-/// Compare DREAM against the pinned-OTP oracle row by row.
-///
-/// Each fixture returns a tuple of `{Label, Value}` pairs, so a divergence
-/// names itself. `recorded_divergences` lists the labels where DREAM is KNOWN
-/// to differ today; each is registered in
-/// `docs/reference/otp-parity-gaps.md`. Those rows are asserted to still
-/// differ rather than skipped, so closing the gap fails this test and forces
-/// the register row to be retired with the fix. Every other row must match
-/// exactly.
-fn assert_matches_otp_except(
-    fixture: &str,
-    call: &str,
-    note: &str,
-    recorded_divergences: &[(&str, &str)],
-) {
     let expected = otp_oracle(call);
     let actual = dream_result(fixture, "run");
-    if recorded_divergences.is_empty() {
-        assert_eq!(
-            actual, expected,
-            "{fixture} diverged from pinned OTP 29.0.5.\n{note}\n--- OTP ---\n{expected:?}\n\
-             --- DREAM ---\n{actual:?}"
-        );
-        return;
-    }
-
-    let expected_rows = labelled_rows(&expected, fixture, "OTP");
-    let actual_rows = labelled_rows(&actual, fixture, "DREAM");
     assert_eq!(
-        actual_rows.len(),
-        expected_rows.len(),
-        "{fixture} returned a different number of rows on DREAM ({}) than on \
-         pinned OTP ({})",
-        actual_rows.len(),
-        expected_rows.len()
+        actual, expected,
+        "{fixture} diverged from pinned OTP 29.0.5.\n{note}\n--- OTP ---\n{expected:?}\n\
+         --- DREAM ---\n{actual:?}"
     );
-
-    for ((actual_label, actual_value), (expected_label, expected_value)) in
-        actual_rows.iter().zip(expected_rows.iter())
-    {
-        assert_eq!(
-            actual_label, expected_label,
-            "{fixture} row order diverged: DREAM {actual_label:?} vs OTP {expected_label:?}"
-        );
-        match recorded_divergences
-            .iter()
-            .find(|(label, _)| label == actual_label)
-        {
-            Some((_, register_note)) => assert_ne!(
-                actual_value, expected_value,
-                "{fixture} row {actual_label:?} now MATCHES pinned OTP. That is good \
-                 news: retire its row from docs/reference/otp-parity-gaps.md and drop \
-                 it from this test's recorded divergences.\nRegistered as: {register_note}"
-            ),
-            None => assert_eq!(
-                actual_value, expected_value,
-                "{fixture} row {actual_label:?} diverged from pinned OTP 29.0.5.\n{note}\n\
-                 --- OTP ---\n{expected_value:?}\n--- DREAM ---\n{actual_value:?}"
-            ),
-        }
-    }
 }
 
 /// Split a `{{Label, Value}, ...}` fixture result into its labelled rows.
@@ -274,30 +217,37 @@ fn apply_exception_identity_matches_pinned_otp() {
 /// VMs read the same committed FunT chunk.
 #[test]
 fn fun_identity_matches_pinned_otp() {
-    assert_matches_otp_except(
-        "convergence_fun_identity",
-        "convergence_fun_identity:run()",
-        "A fun_info key set that differs from OTP's is a fun-representation \
-         divergence. `uniq`, `new_uniq`, `index` and `new_index` come from the \
-         same committed FunT chunk on both VMs, so they must be identical.",
-        // DREAM returns OTP's `erts_init_process_id` CONSTANT (<0.0.0>) for a
-        // local fun's creator, which is the right value on OTP because init is
-        // the first process spawned there. DREAM's boot does not place `init`
-        // at <0.0.0>, so the reported creator is a dead pid instead of the live
-        // init process. Registered in docs/reference/otp-parity-gaps.md.
-        &[
-            (
-                "local_creator",
-                "erlang:fun_info(Fun, pid) reports a dead <0.0.0> rather than \
-                 DREAM's live init process",
-            ),
-            (
-                "received_creator",
-                "erlang:fun_info(Fun, pid) reports a dead <0.0.0> rather than \
-                 DREAM's live init process",
-            ),
-        ],
-    );
+    let fixture = "convergence_fun_identity";
+    let expected = otp_oracle("convergence_fun_identity:run()");
+    let actual = dream_result(fixture, "run");
+    let expected_rows = labelled_rows(&expected, fixture, "OTP");
+    let actual_rows = labelled_rows(&actual, fixture, "minimal DREAM");
+    assert_eq!(actual_rows.len(), expected_rows.len());
+    let pair = |name, value| EtfTerm::Tuple(vec![metadata_atom(name), metadata_atom(value)]);
+    let minimal_creator = EtfTerm::Tuple(vec![
+        metadata_atom("dead"),
+        pair("is_self", "false"),
+        pair("is_init", "false"),
+    ]);
+    let booted_creator = EtfTerm::Tuple(vec![
+        pair("registered", "init"),
+        pair("is_self", "false"),
+        pair("is_init", "true"),
+    ]);
+    for ((actual_label, actual), (expected_label, expected)) in
+        actual_rows.iter().zip(expected_rows.iter())
+    {
+        assert_eq!(actual_label, expected_label);
+        if matches!(actual_label.as_str(), "local_creator" | "received_creator") {
+            // This bare Vm consumer deliberately does not bring up OTP. Pin
+            // both environments exactly instead of exempting creator values.
+            // The full CLI and explicit-boot controls qualify the live identity.
+            assert_eq!(actual, &minimal_creator);
+            assert_eq!(expected, &booted_creator);
+        } else {
+            assert_eq!(actual, expected, "fun identity row {actual_label}");
+        }
+    }
 }
 
 fn metadata_atom(name: &str) -> EtfTerm {

@@ -7149,3 +7149,13 @@ checkpoint, selected BEAM entry, reduction or allocation yield, explicit yield,
 wait or trap park releases that deferral. The canonical call frame, paid native
 source and original trap future remain the execution owners; there is no
 second scheduling queue or saved-history continuation.
+
+## Stable boot init identity
+
+Explicit CLI and embedded OTP bring-up admit the original live init relay
+through the boot owner after its creation succeeds. The existing VM identity
+domain retains its numeric identity once, independently of the mutable name
+registry. Neither ordinary registration nor a generic BootExecutor call
+assigns this identity. Minimal application-only schedulers do not start init
+implicitly. A pre-boot closure keeps its original domain anchor and projects
+the later admitted identity through fun metadata and ETF output.

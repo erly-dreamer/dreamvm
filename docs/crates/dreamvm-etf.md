@@ -107,7 +107,10 @@ The codec covers integers, floats, atoms, pids, ports, references, tuples,
 proper and improper lists, binaries, bitstrings, maps, big integers,
 external and local funs, and native records. A local closure requires its
 VM identity anchor and 16-byte uniq; its creator is normalized to the VM's
-init process on the wire, following OTP. Fun arity and environment lengths
+stable boot init process on the wire, following OTP. Both immutable and
+selected encoders project that identity at output, so an older closure does
+not retain a pre-boot reserved pair as its observable creator. Unregistering
+the init name does not change the identity. Fun arity and environment lengths
 obey ETF field limits. Unsupported shapes return typed errors rather than
 truncation or panic.
 

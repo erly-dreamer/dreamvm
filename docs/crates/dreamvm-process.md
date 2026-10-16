@@ -2230,7 +2230,9 @@ Fun metadata calls borrow a local-name lookup for the duration of that lexical
 context. It observes the exact installed fun identity and returns only a
 canonical name atom or absence; it admits no executable generation and
 retains no code owner. The context also supplies the canonical local init PID
-required by OTP's fun metadata, without changing the stored creator identity.
+required by OTP's fun metadata, without changing the stored creator anchor.
+Explicit OTP bring-up admits that identity once in the original VM domain;
+ordinary registration, unregistration and process exit never replace it.
 
 One selected process-BIF effect may request synchronous self-GC. It owns only
 the `major` or `minor` scalar mode and can pair only with a synchronous return;

@@ -133,6 +133,11 @@ same result and process-state rules. VM-provided builtin funs work without a
 loaded OTP wrapper module. An invalid fun or wrong argument count includes the
 runtime's `dreamvm_native_apply:apply/2` entry frame in its exception stacktrace.
 Accepted tail calls discard that frame, even if the called function raises.
+
+After OTP bring-up, `erlang:fun_info(Fun, pid)` reports the VM's original init
+process for a local fun, even if another process created the fun. Its ETF
+encoding uses that same identity. Unregistering the `init` name does not change
+it. A fun's reported PID does not identify the process that executes it.
 Thread calls use the same method names without `.await`.
 
 A target entered directly from Rust does not emit an initial function-call
