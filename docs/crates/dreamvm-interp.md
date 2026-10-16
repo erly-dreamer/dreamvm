@@ -1,5 +1,11 @@
 # dreamvm-interp
 
+Fixed BIF opcodes resolved through a process-provider alias retain the original
+inline call owner during scheduler settlement. Exact replay validation precedes
+consumption of a completed terminal; only unfinished calls materialize and invoke
+the provider. Completed return and exception replay uses the existing one-shot
+consumer, including destination, code-owner and site qualification.
+
 Remote `erts_internal:process_flag/3` materializes its original operands in
 the existing inline process-call holder. The provider executes once, and its
 rootless reference result stays in the existing one-shot terminal while the

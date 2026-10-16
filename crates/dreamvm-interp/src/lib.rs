@@ -79708,6 +79708,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.cur_module.owner().dispatch_borrow(),
                 operands,
             )?;
+            // Preparation validates the original site, owner and destination.
+            // A completed call consumes its retained terminal instead of
+            // materializing and invoking the process provider again.
+            if self
+                .process
+                .resident_stateless_bif
+                .as_ref()
+                .is_some_and(|holder| holder.terminal.is_some())
+            {
+                return self.finish_resident_stateless_bif_replay();
+            }
             let call = self.process.materialized_inline_process_bif_call(
                 process_index,
                 site,
