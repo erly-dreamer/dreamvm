@@ -389,7 +389,7 @@ pub(super) fn diagnostic_producer(
 }
 
 impl DiagnosticLoweringCapture {
-    fn new(source_ips: &[usize]) -> Self {
+    pub(super) fn new(source_ips: &[usize]) -> Self {
         let mut sources = Vec::new();
         let mut beam_sources = HashMap::new();
         for &offset in source_ips {
