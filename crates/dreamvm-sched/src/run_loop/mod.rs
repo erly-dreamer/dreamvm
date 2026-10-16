@@ -1494,10 +1494,20 @@ impl SelectedNativeCrashReportEncode {
 
 impl Encode for SelectedNativeCrashReportEncode {
     fn selected_owned_role_count(&self) -> usize {
-        3 + self.neighbours.iter().map(|info| {
-            info.values.len() + 1 + usize::from(info.dictionary[2].as_portable_atom().is_none_or(|atom| atom.as_str() != "undefined"))
-                + usize::from(info.initial_call.is_some())
-        }).sum::<usize>()
+        3 + self
+            .neighbours
+            .iter()
+            .map(|info| {
+                info.values.len()
+                    + 1
+                    + usize::from(
+                        info.dictionary[2]
+                            .as_portable_atom()
+                            .is_none_or(|atom| atom.as_str() != "undefined"),
+                    )
+                    + usize::from(info.initial_call.is_some())
+            })
+            .sum::<usize>()
     }
 
     fn encode_selected<'build>(
@@ -1540,31 +1550,58 @@ impl Encode for SelectedNativeCrashReportEncode {
         for neighbour in self.neighbours.iter().rev() {
             let mut fields = nil;
             for key in [
-                "pid", "registered_name", "process_label", "initial_call", "current_function",
-                "ancestors", "message_queue_len", "links", "trap_exit", "status", "heap_size",
-                "stack_size", "reductions", "current_stacktrace",
-            ].into_iter().rev() {
+                "pid",
+                "registered_name",
+                "process_label",
+                "initial_call",
+                "current_function",
+                "ancestors",
+                "message_queue_len",
+                "links",
+                "trap_exit",
+                "status",
+                "heap_size",
+                "stack_size",
+                "reductions",
+                "current_stacktrace",
+            ]
+            .into_iter()
+            .rev()
+            {
                 let value = match key {
                     "pid" => context.pid(neighbour.pid.clone())?,
                     "process_label" => context.owned_role(neighbour.dictionary[0].clone())?,
                     "ancestors" => {
                         let value = &neighbour.dictionary[2];
-                        if value.as_portable_atom().is_some_and(|atom| atom.as_str() == "undefined") { nil }
-                        else { context.owned_role(value.clone())? }
+                        if value
+                            .as_portable_atom()
+                            .is_some_and(|atom| atom.as_str() == "undefined")
+                        {
+                            nil
+                        } else {
+                            context.owned_role(value.clone())?
+                        }
                     }
                     "initial_call" if neighbour.initial_call.is_some() => {
-                        let initial = neighbour.initial_call.as_ref().expect("selected initial call");
+                        let initial = neighbour
+                            .initial_call
+                            .as_ref()
+                            .expect("selected initial call");
                         let module = context.owned_role(initial.module.clone())?;
                         let function = context.owned_role(initial.function.clone())?;
                         let mut arguments = nil;
                         for index in (1..=initial.arity).rev() {
-                            let argument = context.atom(erly_symbols::Atom::known(&format!("Argument__{index}")))?;
+                            let argument = context
+                                .atom(erly_symbols::Atom::known(&format!("Argument__{index}")))?;
                             arguments = context.cons(argument, arguments)?;
                         }
                         context.tuple(&[module, function, arguments])?
                     }
                     _ => {
-                        let index = native_crash_report::INFO_KEYS.iter().position(|candidate| *candidate == key).expect("fixed process-info field");
+                        let index = native_crash_report::INFO_KEYS
+                            .iter()
+                            .position(|candidate| *candidate == key)
+                            .expect("fixed process-info field");
                         context.owned_role(neighbour.values[index].clone())?
                     }
                 };
@@ -1722,6 +1759,34 @@ enum PendingActiveBeamOutcome {
 }
 
 impl PendingActiveBeamCompletion {
+    #[cfg(test)]
+    pub(crate) fn retain_unanswered_native_report_for_test(
+        &mut self,
+        wait: dreamvm_resources::ResidentIntrospectReplyWait,
+    ) {
+        let source = SelectedNativeCrashReportEncode {
+            source: self.pid.clone(),
+            group_leader: self.pid.clone(),
+            initial_call: None,
+            ancestors: OwnedTerm::portable_nil(),
+            class: erly_symbols::Atom::known("error"),
+            reason: OwnedTerm::portable_nil(),
+            stacktrace: OwnedTerm::portable_nil(),
+            timestamp_us: 0,
+            neighbours: Vec::new(),
+        };
+        let mut pending = native_crash_report::PendingNativeCrashReport::new(
+            source,
+            dreamvm_bif_erlang::vm_registries::SystemLoggerDestination::Disabled,
+            Vec::new(),
+        )
+        .expect("test report admission");
+        pending
+            .neighbours
+            .accept_query(self.pid.clone(), native_crash_report::Query::Info, wait);
+        self.native_crash_report = Some(pending);
+    }
+
     pub(crate) fn new(pid: DreamPid, result: OwnedTerm, post_effect: PostBeamSlotEffect) -> Self {
         Self {
             pid,
@@ -2096,24 +2161,48 @@ impl BeamSlotDriver<'_> {
         let timestamp_us = dreamvm_bif_erlang::os_system_time_us();
         let native_crash_report = if original_rust && log_if_undelivered {
             let source = SelectedNativeCrashReportEncode::snapshot(
-                active, task, heap_scope, class, value.clone(), stacktrace.clone(), timestamp_us,
+                active,
+                task,
+                heap_scope,
+                class,
+                value.clone(),
+                stacktrace.clone(),
+                timestamp_us,
             );
-            source.and_then(|source| {
-                let mut links = Vec::new();
-                if let Some(rare) = active.process().rare_opt() {
-                    links.try_reserve_exact(rare.links.len()).map_err(|_| ())?;
-                    links.extend(rare.links.iter().filter(|pid| !rare.links_unlinking.contains_key(pid)).cloned());
-                    links.sort();
-                }
-                native_crash_report::PendingNativeCrashReport::new(source, system_logger.clone(), links)
-            }).ok()
-        } else { None };
+            source
+                .and_then(|source| {
+                    let mut links = Vec::new();
+                    if let Some(rare) = active.process().rare_opt() {
+                        links.try_reserve_exact(rare.links.len()).map_err(|_| ())?;
+                        links.extend(
+                            rare.links
+                                .iter()
+                                .filter(|pid| !rare.links_unlinking.contains_key(pid))
+                                .cloned(),
+                        );
+                        links.sort();
+                    }
+                    native_crash_report::PendingNativeCrashReport::new(
+                        source,
+                        system_logger.clone(),
+                        links,
+                    )
+                })
+                .ok()
+        } else {
+            None
+        };
         let emulator_report = if original_rust {
             None
         } else {
             PendingEmulatorErrorReport::prepare(
-                active, system_logger, caught_reason.clone(), distributed, timestamp_us,
-            ).ok()
+                active,
+                system_logger,
+                caught_reason.clone(),
+                distributed,
+                timestamp_us,
+            )
+            .ok()
         };
         *post_effect = PostBeamSlotEffect::ApplyException {
             pid: pid.clone(),
@@ -11627,7 +11716,8 @@ impl Scheduler {
                             self.apply_original_home_port_request(source);
                             Some(Ok(false))
                         } else {
-                            self.kernel.advance_selected_port_home(&pid, &mut self.io.port_table)
+                            self.kernel
+                                .advance_selected_port_home(&pid, &mut self.io.port_table)
                         };
                         (pid, progress)
                     }

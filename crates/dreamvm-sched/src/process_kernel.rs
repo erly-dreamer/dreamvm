@@ -107876,7 +107876,12 @@ mod tests {
     #[cfg(feature = "beam")]
     #[test]
     fn parked_rust_terminal_restore_refusal_keeps_original_owner_and_cause() {
-        for (uncaught, force_immediate) in [(true, false), (false, false), (true, true)] {
+        for (uncaught, force_immediate, report_wait) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
             let mut scheduler =
                 crate::Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new())
                     .unwrap();
@@ -107918,20 +107923,26 @@ mod tests {
             } else {
                 "boom"
             }));
+            let (report_ack, report_reply) =
+                dreamvm_resources::ResidentIntrospectReplyAck::channel();
             if uncaught {
                 kernel
                     .residents
                     .with_beam_task_mut(&pid, |task| {
+                        let mut terminal =
+                            crate::run_loop::PendingActiveBeamCompletion::port_signal_exit(
+                                pid.clone(),
+                                reason.clone(),
+                            );
+                        if report_wait {
+                            terminal.retain_unanswered_native_report_for_test(report_reply);
+                        }
                         task.process_apply_parent.as_mut().unwrap()[0].result =
                             Some(crate::task::ProcessApplySettlement::Terminal {
                                 force_immediate,
                                 containment_retirement: None,
                                 reason: reason.clone(),
-                                completion:
-                                    crate::run_loop::PendingActiveBeamCompletion::port_signal_exit(
-                                        pid.clone(),
-                                        reason.clone(),
-                                    ),
+                                completion: terminal,
                                 incident: None,
                             });
                     })
@@ -107939,7 +107950,7 @@ mod tests {
                     .unwrap();
             }
             kernel.host_attachments.reject_next_apply_restore_for_test();
-            if uncaught && !force_immediate {
+            if uncaught && !force_immediate && !report_wait {
                 assert!(!kernel.restore_process_apply_parent(&pid));
             } else {
                 assert!(matches!(
@@ -107973,9 +107984,11 @@ mod tests {
                         match &parent.result {
                             Some(crate::task::ProcessApplySettlement::Terminal {
                                 reason: retained,
+                                completion,
                                 ..
                             }) => {
                                 assert_eq!(retained.as_portable_atom(), reason.as_portable_atom());
+                                assert_eq!(completion.native_crash_report.is_some(), report_wait);
                                 true
                             }
                             None => false,
@@ -107986,7 +107999,7 @@ mod tests {
                     .unwrap(),
                 uncaught
             );
-            if uncaught && !force_immediate {
+            if uncaught && !force_immediate && !report_wait {
                 assert!(kernel.restore_process_apply_parent(&pid));
             }
             for _ in 0..64 {
@@ -108010,9 +108023,13 @@ mod tests {
             ));
             assert_eq!(
                 exits.load(Ordering::SeqCst),
-                usize::from(uncaught && !force_immediate)
+                usize::from(uncaught && !force_immediate && !report_wait)
             );
             assert_eq!(drops.load(Ordering::SeqCst), 1);
+            // Keep the query producer unresolved through complete physical
+            // close. Neither its absence nor restore refusal may hold the
+            // original host/capture retirement hostage to diagnostics.
+            drop(report_ack);
         }
     }
 
