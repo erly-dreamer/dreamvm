@@ -55,7 +55,8 @@ end.
 This captures the target's BEAM continuation, not its Rust stack. A native
 body without an active BEAM continuation does not fabricate BEAM frames.
 
-To retain recent BEAM calls in another local process, enable its call history:
+To retain recent BEAM calls and message events in another local process, enable
+its call history:
 
 ```erlang
 PreviousDepth = process_flag(Pid, save_calls, 16),
@@ -65,8 +66,15 @@ process_info(Pid, last_calls).
 `process_flag/3` accepts only `save_calls`, with a depth from zero through
 10000. It returns the previous depth and replaces the history buffer; zero
 disables recording. The target processes the change in signal order. An
-invalid flag, depth, or nonlocal or exited target raises `badarg`. This records
-BEAM calls, not the Rust body's stack.
+invalid flag, depth, or nonlocal or exited target raises `badarg`.
+
+`last_calls` returns the retained entries from oldest to newest: `{Module,
+Function, Arity}` tuples and the atoms `send`, `'receive'`, and `timeout`.
+Accepted sends are recorded even when the destination is already gone; refused
+`noconnect` or `nosuspend` sends add no send event. Receive entries mean matched
+mailbox removal, and timeout entries mean the timeout branch actually ran.
+Setting `sensitive` freezes the existing history until sensitivity is disabled.
+This history does not represent the Rust body's stack.
 
 ## Read the native process view
 

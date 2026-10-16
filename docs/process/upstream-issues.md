@@ -41,6 +41,25 @@ upstream with the reduced compile example and proposed higher-ranked signature.
 
 ## Erlang/OTP
 
+### Sensitive saved-call documentation promises events the runtime suppresses
+
+- **Project / module:** Erlang/OTP, `erts/preloaded/src/erlang.erl`,
+  `process_flag(sensitive, Boolean)` documentation.
+- **Status:** noted
+- **Reference release:** OTP 29.0.5
+
+The documentation says sensitivity suppresses saved MFA calls but continues to
+append send, receive and timeout events. `erl_trace.c::save_calls` instead
+guards the entire append with `!ERTS_IS_PROC_SENSITIVE`, and the existing
+`sensitive_SUITE:save_calls` expects frozen history. The committed
+`process_flag_selected:save_calls_sensitive/0` control enables a parked target
+remotely, then sets sensitivity, sends and consumes a message and executes a
+timeout. Its exact stock result remains
+`{last_calls,['receive',{erlang,process_flag,2}]}`: the initial receive and
+flag-setting call survive, while subsequent events do not append. DREAM follows
+the runtime and test contract, preserving the buffer rather than clearing it.
+
+
 <a id="otp-prim-socket-local-domain-counter"></a>
 
 ### `prim_socket` counts AF_LOCAL descriptors as IPv6 instead of local
