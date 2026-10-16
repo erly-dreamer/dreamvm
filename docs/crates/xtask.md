@@ -76,8 +76,10 @@ Layer + integrity gates (wired into `just gate`):
   `__private` re-exports whole crates and so is structurally immune, which is
   why only the shim is checked.
 - `check-compat-matrix`: cross-check `docs/reference/beam-compat-matrix.md`
-  against the BIF inventory: missing rows, stale rows, status
-  mismatches.
+  against the BIF, interpreter, and built-in native hosted-child inventories:
+  missing rows, stale rows, and status mismatches. Hosted names come from the
+  original installed factories' admission guards, including `auth` and
+  `net_kernel`, rather than reclassifying their OTP wrappers as auto-loaded.
 - `check-doc-style`: enforce the double-hyphen rule on the
   documentation ladder (`docs/` plus the top-level `*.md` files).
   CLI flag names, fenced and indented code blocks, inline code spans
@@ -123,6 +125,9 @@ Layer + integrity gates (wired into `just gate`):
   it at, and the DURATION operand of a coreutils `timeout(1)` spawn. A name
   resolves only when its declaration binds nothing but a duration, so a `let`
   holding the RESULT of a bounded call is not mistaken for a budget.
+  Synchronous `advance` operands on directly bound `enable_virtual_clock()`
+  handles spend virtual time and are excluded; real waits and unrecognized
+  or shadowed handles keep their wall-clock charge.
 
   The `timeout` operand is charged once per call to the function or closure that
   spawns it, which is the one place this check resolves calls rather than

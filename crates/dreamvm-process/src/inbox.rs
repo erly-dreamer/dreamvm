@@ -1872,10 +1872,17 @@ impl ResidentSendTraceRecipe {
 
     /// Prepare the exact `[Target, Message]` arguments for this send event.
     /// The original recipe retains both sources until its filter completes.
+    ///
+    /// # Errors
+    /// Returns the original allocation or term-plan construction rejection.
     #[doc(hidden)]
-    pub fn match_spec_arguments(&self) -> Result<(Vec<OwnedTerm>, PreparedTermBuildPlan), ()> {
+    pub fn match_spec_arguments(
+        &self,
+    ) -> Result<(Vec<OwnedTerm>, PreparedTermBuildPlan), RegionSetTermBuildRejection> {
         let mut sources = Vec::new();
-        sources.try_reserve_exact(2).map_err(|_| ())?;
+        sources
+            .try_reserve_exact(2)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         sources.push(self.message.clone());
         let target = self.target.clone();
         if let ResidentSendTraceRecipeTarget::Owned(target) = &target {
@@ -1912,8 +1919,7 @@ impl ResidentSendTraceRecipe {
             let tail = builder.cons(message, tail)?;
             let arguments = builder.cons(target, tail)?;
             builder.select_result(arguments)
-        })
-        .map_err(|_| ())?;
+        })?;
         Ok((sources, plan))
     }
 

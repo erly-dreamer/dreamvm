@@ -562,7 +562,7 @@ fn summed_budget(
     consts: &BTreeMap<String, Duration>,
     spawners: &BTreeMap<String, u64>,
 ) -> Duration {
-    let code = without_string_literals(body);
+    let code = without_virtual_clock_advances(&without_string_literals(body));
     let locals = declarations(&code, "let", consts);
     // A `const` declared inside the body is already in `consts`, which was read
     // from the whole file; this pass only removes the declaration so its
@@ -597,6 +597,77 @@ fn summed_budget(
     }
     total = total.saturating_add(call_resolved_timeout_millis(body, spawners));
     Duration::from_millis(total)
+}
+
+/// A synchronous advance of an actual virtual-clock handle spends virtual
+/// time, not wall clock. Recognize only direct enable_virtual_clock bindings;
+/// an ambiguous shadowed binding remains charged conservatively.
+fn without_virtual_clock_advances(text: &str) -> String {
+    let mut handles = BTreeMap::new();
+    let mut cursor = 0;
+    while cursor < text.len() {
+        cursor = skip_trivia(text, cursor);
+        if cursor == text.len() {
+            break;
+        }
+        let at = cursor;
+        cursor += text[at..]
+            .chars()
+            .next()
+            .expect("one code character")
+            .len_utf8();
+        if !text[at..].starts_with("let") {
+            continue;
+        }
+        cursor = at + 3;
+        if (at > 0 && is_ident_byte(text.as_bytes()[at - 1]))
+            || text
+                .as_bytes()
+                .get(cursor)
+                .is_some_and(|byte| is_ident_byte(*byte))
+        {
+            continue;
+        }
+        let mut start = skip_whitespace(text, cursor);
+        if text[start..].starts_with("mut ") {
+            start = skip_whitespace(text, start + 4);
+        }
+        let Some((name, after_name)) = identifier_at(text, start) else {
+            continue;
+        };
+        let Some(assigned) = assignment_at(text, after_name) else {
+            continue;
+        };
+        let Some(end) = text[assigned..].find(';').map(|offset| assigned + offset) else {
+            continue;
+        };
+        let virtual_clock = text[assigned..end]
+            .trim()
+            .ends_with(".enable_virtual_clock()");
+        handles
+            .entry(name)
+            .and_modify(|known| *known = false)
+            .or_insert(virtual_clock);
+        cursor = end + 1;
+    }
+    let mut remaining = text.to_owned();
+    for (handle, _) in handles.into_iter().filter(|(_, known)| *known) {
+        let call = format!("{handle}.advance");
+        let mut cursor = 0;
+        while let Some(offset) = find_call(&remaining[cursor..], &call) {
+            let at = cursor + offset;
+            let open = at + call.len();
+            let Some(close) = matching_paren(&remaining, open) else {
+                break;
+            };
+            cursor = close + 1;
+            if at > 0 && matches!(remaining.as_bytes()[at - 1], b'.' | b':') {
+                continue;
+            }
+            remaining.replace_range(open + 1..close, &" ".repeat(close - open - 1));
+        }
+    }
+    remaining
 }
 
 /// The sum of every `from_secs`/`from_millis` literal in `text`, in
@@ -1415,6 +1486,49 @@ slow-timeout = { period = "60s", terminate-after = 6 }
         assert_eq!(
             summed_budget(body, &consts, &BTreeMap::new()),
             Duration::from_secs(240)
+        );
+    }
+
+    #[test]
+    fn virtual_clock_advances_do_not_spend_wall_clock_budgets() {
+        let body = r#"
+            let clock = scheduler.enable_virtual_clock();
+            clock.freeze();
+            clock.advance(Duration::from_secs(3_600));
+            let jump = Duration::from_secs(7_200);
+            clock.advance(jump);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            unrelated.advance(Duration::from_secs(11));
+            object.clock.advance(Duration::from_secs(13));
+        "#;
+        assert_eq!(
+            summed_budget(body, &BTreeMap::new(), &BTreeMap::new()),
+            Duration::from_secs(29)
+        );
+    }
+
+    #[test]
+    fn commented_clock_bindings_do_not_exempt_real_advances() {
+        let body = r#"
+            // let clock = scheduler.enable_virtual_clock();
+            clock.advance(Duration::from_secs(20));
+        "#;
+        assert_eq!(
+            summed_budget(body, &BTreeMap::new(), &BTreeMap::new()),
+            Duration::from_secs(20)
+        );
+    }
+
+    #[test]
+    fn ambiguous_clock_shadowing_keeps_the_wall_budget() {
+        let body = r#"
+            let clock = scheduler.enable_virtual_clock();
+            let clock = real_clock();
+            clock.advance(Duration::from_secs(20));
+        "#;
+        assert_eq!(
+            summed_budget(body, &BTreeMap::new(), &BTreeMap::new()),
+            Duration::from_secs(20)
         );
     }
 

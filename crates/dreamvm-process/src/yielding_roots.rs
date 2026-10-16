@@ -542,176 +542,6 @@ impl ResidentYieldingSemanticPair {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use core::num::NonZeroU64;
-    use dreamvm_error::{YieldingResumeFailure, YieldingRootId};
-
-    fn root(wrapper: u64, slot: usize, generation: u64) -> YieldingRootId {
-        YieldingRootId::from_resident_parts(
-            NonZeroU64::new(wrapper).unwrap(),
-            slot,
-            NonZeroU64::new(generation).unwrap(),
-        )
-    }
-
-    #[test]
-    fn installed_roots_reject_foreign_released_and_stale_ids() {
-        let proof = dreamvm_term::execution_word_proof();
-        let value = proof.small(17).unwrap();
-        let wrapper = NonZeroU64::new(7).unwrap();
-        let mut slab = ResidentYieldingRootSlab::from_slots(
-            wrapper,
-            vec![
-                ResidentYieldingRootSlot {
-                    generation: NonZeroU64::MIN,
-                    value: Some(value),
-                    previous_free: None,
-                    next_free: None,
-                },
-                ResidentYieldingRootSlot {
-                    generation: NonZeroU64::MIN,
-                    value: None,
-                    previous_free: None,
-                    next_free: None,
-                },
-            ],
-        )
-        .unwrap();
-        let original = root(7, 0, 1);
-        let released = root(7, 1, 1);
-        let foreign = root(8, 0, 1);
-
-        assert_eq!(slab.word(original).unwrap(), value);
-        assert_eq!(slab.word(foreign), Err(YieldingResumeFailure::InvalidRoot));
-        assert_eq!(slab.word(released), Err(YieldingResumeFailure::InvalidRoot));
-
-        let retained = slab.retain(original).unwrap();
-        assert_eq!(retained, root(7, 1, 2));
-        assert_eq!(slab.root_count(), 2);
-        slab.release(retained).unwrap();
-        assert_eq!(slab.root_count(), 1);
-        assert_eq!(slab.word(retained), Err(YieldingResumeFailure::InvalidRoot));
-
-        let reused = slab.retain(original).unwrap();
-        assert_eq!(reused, root(7, 1, 3));
-        assert_eq!(slab.word(retained), Err(YieldingResumeFailure::InvalidRoot));
-        assert_eq!(slab.word(reused).unwrap(), value);
-    }
-
-    #[test]
-    fn portable_hash_source_transfer_is_one_shot_and_exactly_recoverable() {
-        let proof = dreamvm_term::execution_word_proof();
-        let value = proof.small(31).unwrap();
-        let source = root(12, 0, 1);
-        let mut slab = ResidentYieldingRootSlab::from_slots(
-            NonZeroU64::new(12).unwrap(),
-            vec![ResidentYieldingRootSlot {
-                generation: NonZeroU64::MIN,
-                value: Some(value),
-                previous_free: None,
-                next_free: None,
-            }],
-        )
-        .unwrap();
-
-        assert_eq!(slab.take(source), Ok(value));
-        assert_eq!(slab.root_count(), 0);
-        assert_eq!(slab.take(source), Err(YieldingResumeFailure::InvalidRoot));
-        slab.restore_taken(source, value).unwrap();
-        assert_eq!(slab.word(source), Ok(value));
-        assert_eq!(slab.root_count(), 1);
-    }
-
-    fn slot(value: Option<super::ProcessWord>, generation: u64) -> ResidentYieldingRootSlot {
-        ResidentYieldingRootSlot {
-            generation: NonZeroU64::new(generation).unwrap(),
-            value,
-            previous_free: None,
-            next_free: None,
-        }
-    }
-
-    #[test]
-    fn large_slab_ranks_match_complete_collector_order_after_reuse_and_restore() {
-        let proof = dreamvm_term::execution_word_proof();
-        let mut slab =
-            ResidentYieldingRootSlab::from_slots(NonZeroU64::new(21).unwrap(), Vec::new()).unwrap();
-        let mut live = Vec::new();
-        for value in 0..8193 {
-            live.push(Some(slab.insert(proof.small(value).unwrap()).unwrap()));
-        }
-        for index in (1..live.len()).step_by(3) {
-            slab.release(live[index].take().unwrap()).unwrap();
-        }
-        // Rollback removes a vacancy from the middle of the intrusive chain.
-        let restored = live[3000].unwrap();
-        let value = slab.take(restored).unwrap();
-        let other = live[6000].take().unwrap();
-        slab.release(other).unwrap();
-        slab.restore_taken(restored, value).unwrap();
-        let reused = slab.insert(proof.small(9999).unwrap()).unwrap();
-        assert_eq!(reused.resident_parts().1, other.resident_parts().1);
-        assert_eq!(slab.word(other), Err(YieldingResumeFailure::InvalidRoot));
-        live[6000] = Some(reused);
-
-        let mut observed = Vec::new();
-        slab.visit_roots_mut(|word| observed.push(*word));
-        let mut ordinal = 0;
-        for root in live.into_iter().flatten() {
-            assert_eq!(slab.category_ordinal(root).unwrap(), ordinal);
-            assert_eq!(slab.word(root).unwrap(), observed[ordinal]);
-            ordinal += 1;
-        }
-        assert_eq!(ordinal, slab.root_count());
-    }
-
-    #[test]
-    fn failed_new_slot_reservation_keeps_root_identity_and_occupancy() {
-        let proof = dreamvm_term::execution_word_proof();
-        let value = proof.small(41).unwrap();
-        let mut slab = ResidentYieldingRootSlab::from_slots(
-            NonZeroU64::new(22).unwrap(),
-            vec![slot(Some(value), 1)],
-        )
-        .unwrap();
-        let original = root(22, 0, 1);
-        slab.fail_next_index_reserve = true;
-        assert_eq!(slab.insert(value), Err(YieldingResumeFailure::Allocation));
-        assert_eq!(slab.root_count(), 1);
-        assert_eq!(slab.word(original), Ok(value));
-        assert_eq!(slab.category_ordinal(original), Ok(0));
-        assert_eq!(slab.slots.len(), slab.occupancy_index.len());
-        let inserted = slab.insert(value).unwrap();
-        assert_eq!(inserted, root(22, 1, 1));
-        assert_eq!(slab.category_ordinal(inserted), Ok(1));
-    }
-
-    #[test]
-    fn exhausted_slot_generation_never_reenters_vacancy_chain() {
-        let proof = dreamvm_term::execution_word_proof();
-        let value = proof.small(43).unwrap();
-        let mut slab = ResidentYieldingRootSlab::from_slots(
-            NonZeroU64::new(23).unwrap(),
-            vec![slot(Some(value), u64::MAX)],
-        )
-        .unwrap();
-        let exhausted = root(23, 0, u64::MAX);
-        let taken = slab.take(exhausted).unwrap();
-        slab.restore_taken(exhausted, taken).unwrap();
-        assert_eq!(slab.word(exhausted), Ok(value));
-        slab.release(exhausted).unwrap();
-        let fresh = slab.insert(value).unwrap();
-        assert_eq!(fresh, root(23, 1, 1));
-        assert_eq!(
-            slab.word(exhausted),
-            Err(YieldingResumeFailure::InvalidRoot)
-        );
-        assert_eq!(slab.category_ordinal(fresh), Ok(0));
-    }
-}
-
 pub struct ResidentYieldingSemanticPairOwnerFlight {
     identity: Option<(
         dreamvm_error::YieldingRootId,
@@ -968,5 +798,175 @@ impl ResidentYieldingSemanticPair {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::num::NonZeroU64;
+    use dreamvm_error::{YieldingResumeFailure, YieldingRootId};
+
+    fn root(wrapper: u64, slot: usize, generation: u64) -> YieldingRootId {
+        YieldingRootId::from_resident_parts(
+            NonZeroU64::new(wrapper).unwrap(),
+            slot,
+            NonZeroU64::new(generation).unwrap(),
+        )
+    }
+
+    #[test]
+    fn installed_roots_reject_foreign_released_and_stale_ids() {
+        let proof = dreamvm_term::execution_word_proof();
+        let value = proof.small(17).unwrap();
+        let wrapper = NonZeroU64::new(7).unwrap();
+        let mut slab = ResidentYieldingRootSlab::from_slots(
+            wrapper,
+            vec![
+                ResidentYieldingRootSlot {
+                    generation: NonZeroU64::MIN,
+                    value: Some(value),
+                    previous_free: None,
+                    next_free: None,
+                },
+                ResidentYieldingRootSlot {
+                    generation: NonZeroU64::MIN,
+                    value: None,
+                    previous_free: None,
+                    next_free: None,
+                },
+            ],
+        )
+        .unwrap();
+        let original = root(7, 0, 1);
+        let released = root(7, 1, 1);
+        let foreign = root(8, 0, 1);
+
+        assert_eq!(slab.word(original).unwrap(), value);
+        assert_eq!(slab.word(foreign), Err(YieldingResumeFailure::InvalidRoot));
+        assert_eq!(slab.word(released), Err(YieldingResumeFailure::InvalidRoot));
+
+        let retained = slab.retain(original).unwrap();
+        assert_eq!(retained, root(7, 1, 2));
+        assert_eq!(slab.root_count(), 2);
+        slab.release(retained).unwrap();
+        assert_eq!(slab.root_count(), 1);
+        assert_eq!(slab.word(retained), Err(YieldingResumeFailure::InvalidRoot));
+
+        let reused = slab.retain(original).unwrap();
+        assert_eq!(reused, root(7, 1, 3));
+        assert_eq!(slab.word(retained), Err(YieldingResumeFailure::InvalidRoot));
+        assert_eq!(slab.word(reused).unwrap(), value);
+    }
+
+    #[test]
+    fn portable_hash_source_transfer_is_one_shot_and_exactly_recoverable() {
+        let proof = dreamvm_term::execution_word_proof();
+        let value = proof.small(31).unwrap();
+        let source = root(12, 0, 1);
+        let mut slab = ResidentYieldingRootSlab::from_slots(
+            NonZeroU64::new(12).unwrap(),
+            vec![ResidentYieldingRootSlot {
+                generation: NonZeroU64::MIN,
+                value: Some(value),
+                previous_free: None,
+                next_free: None,
+            }],
+        )
+        .unwrap();
+
+        assert_eq!(slab.take(source), Ok(value));
+        assert_eq!(slab.root_count(), 0);
+        assert_eq!(slab.take(source), Err(YieldingResumeFailure::InvalidRoot));
+        slab.restore_taken(source, value).unwrap();
+        assert_eq!(slab.word(source), Ok(value));
+        assert_eq!(slab.root_count(), 1);
+    }
+
+    fn slot(value: Option<super::ProcessWord>, generation: u64) -> ResidentYieldingRootSlot {
+        ResidentYieldingRootSlot {
+            generation: NonZeroU64::new(generation).unwrap(),
+            value,
+            previous_free: None,
+            next_free: None,
+        }
+    }
+
+    #[test]
+    fn large_slab_ranks_match_complete_collector_order_after_reuse_and_restore() {
+        let proof = dreamvm_term::execution_word_proof();
+        let mut slab =
+            ResidentYieldingRootSlab::from_slots(NonZeroU64::new(21).unwrap(), Vec::new()).unwrap();
+        let mut live = Vec::new();
+        for value in 0..8193 {
+            live.push(Some(slab.insert(proof.small(value).unwrap()).unwrap()));
+        }
+        for index in (1..live.len()).step_by(3) {
+            slab.release(live[index].take().unwrap()).unwrap();
+        }
+        // Rollback removes a vacancy from the middle of the intrusive chain.
+        let restored = live[3000].unwrap();
+        let value = slab.take(restored).unwrap();
+        let other = live[6000].take().unwrap();
+        slab.release(other).unwrap();
+        slab.restore_taken(restored, value).unwrap();
+        let reused = slab.insert(proof.small(9999).unwrap()).unwrap();
+        assert_eq!(reused.resident_parts().1, other.resident_parts().1);
+        assert_eq!(slab.word(other), Err(YieldingResumeFailure::InvalidRoot));
+        live[6000] = Some(reused);
+
+        let mut observed = Vec::new();
+        slab.visit_roots_mut(|word| observed.push(*word));
+        let mut ordinal = 0;
+        for root in live.into_iter().flatten() {
+            assert_eq!(slab.category_ordinal(root).unwrap(), ordinal);
+            assert_eq!(slab.word(root).unwrap(), observed[ordinal]);
+            ordinal += 1;
+        }
+        assert_eq!(ordinal, slab.root_count());
+    }
+
+    #[test]
+    fn failed_new_slot_reservation_keeps_root_identity_and_occupancy() {
+        let proof = dreamvm_term::execution_word_proof();
+        let value = proof.small(41).unwrap();
+        let mut slab = ResidentYieldingRootSlab::from_slots(
+            NonZeroU64::new(22).unwrap(),
+            vec![slot(Some(value), 1)],
+        )
+        .unwrap();
+        let original = root(22, 0, 1);
+        slab.fail_next_index_reserve = true;
+        assert_eq!(slab.insert(value), Err(YieldingResumeFailure::Allocation));
+        assert_eq!(slab.root_count(), 1);
+        assert_eq!(slab.word(original), Ok(value));
+        assert_eq!(slab.category_ordinal(original), Ok(0));
+        assert_eq!(slab.slots.len(), slab.occupancy_index.len());
+        let inserted = slab.insert(value).unwrap();
+        assert_eq!(inserted, root(22, 1, 1));
+        assert_eq!(slab.category_ordinal(inserted), Ok(1));
+    }
+
+    #[test]
+    fn exhausted_slot_generation_never_reenters_vacancy_chain() {
+        let proof = dreamvm_term::execution_word_proof();
+        let value = proof.small(43).unwrap();
+        let mut slab = ResidentYieldingRootSlab::from_slots(
+            NonZeroU64::new(23).unwrap(),
+            vec![slot(Some(value), u64::MAX)],
+        )
+        .unwrap();
+        let exhausted = root(23, 0, u64::MAX);
+        let taken = slab.take(exhausted).unwrap();
+        slab.restore_taken(exhausted, taken).unwrap();
+        assert_eq!(slab.word(exhausted), Ok(value));
+        slab.release(exhausted).unwrap();
+        let fresh = slab.insert(value).unwrap();
+        assert_eq!(fresh, root(23, 1, 1));
+        assert_eq!(
+            slab.word(exhausted),
+            Err(YieldingResumeFailure::InvalidRoot)
+        );
+        assert_eq!(slab.category_ordinal(fresh), Ok(0));
     }
 }

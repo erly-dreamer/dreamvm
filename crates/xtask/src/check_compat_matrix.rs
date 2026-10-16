@@ -26,7 +26,7 @@
 //!
 //! ## BIF inventory sources
 //!
-//! Two sources contribute to the per-module implementation set:
+//! Three sources contribute to the per-module implementation set:
 //!
 //! 1. **BIF registry source scan** -- workspace `.rs` files are scanned for
 //!    `module = "…"` patterns in `#[bif(…)]` annotations and static
@@ -39,6 +39,11 @@
 //!    `dispatch_erts_internal_bif`, `try_intercept_*`).  Modules handled
 //!    exclusively via interp dispatch (e.g. `application`, `code`, `pg`) have
 //!    no BIF-registry entries but are still "natively implemented."
+//!
+//! 3. Built-in hosted child factories in `dreamvm-host-runtime` supply native
+//!    processes behind ordinary OTP wrappers. Their original factory name
+//!    guards identify the implemented modules; custom application factory
+//!    names are not public OTP module implementations.
 //!
 //! ## Internal-module exclusions
 //!
@@ -96,9 +101,11 @@ pub fn cmd_check_compat_matrix() -> Result<(), String> {
     // intercepts in dreamvm-interp (not in BIF registry).
     let interp_modules = collect_interp_modules(&workspace_root)?;
 
-    // Union of BIF registry and interp dispatch.
+    // Native hosted children also implement behavior behind OTP wrappers.
+    let hosted_modules = collect_hosted_modules(&workspace_root)?;
     let mut impl_modules: HashSet<String> = bif_modules.clone();
     impl_modules.extend(interp_modules);
+    impl_modules.extend(hosted_modules);
 
     // Run all three checks.
     let mut findings: Vec<String> = Vec::new();
@@ -114,7 +121,7 @@ pub fn cmd_check_compat_matrix() -> Result<(), String> {
 
     if findings.is_empty() {
         eprintln!(
-            "check-compat-matrix: ok ({} matrix modules, {} impl modules (bif+interp); no drift)",
+            "check-compat-matrix: ok ({} matrix modules, {} impl modules (bif+interp+hosted); no drift)",
             matrix_modules.len(),
             impl_modules.len(),
         );
@@ -142,7 +149,7 @@ pub fn cmd_check_compat_matrix() -> Result<(), String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MatrixStatus {
     /// `partial` or `faithful` -- implies at least some native implementation
-    /// present (BIFs or interp dispatch).
+    /// present (BIFs, interp dispatch, or hosted children).
     HasImpl,
     /// `stubbed` -- intercepted by the VM dispatch loop as no-ops or
     /// synthetics.  BIFs and interp intercepts can both be stubs; this is a
@@ -155,8 +162,8 @@ pub(crate) enum MatrixStatus {
 }
 
 impl MatrixStatus {
-    /// Return true if the status *claims* some native implementation (BIFs or
-    /// interp dispatch).
+    /// Return true if the status *claims* some native implementation (BIFs,
+    /// interp dispatch, or hosted children).
     pub(crate) fn claims_native_impl(self) -> bool {
         matches!(self, MatrixStatus::HasImpl | MatrixStatus::Stubbed)
     }
@@ -371,6 +378,48 @@ fn collect_interp_modules(workspace_root: &Path) -> Result<HashSet<String>, Stri
     modules.extend(extract_interp_module_guards(&source));
 
     Ok(modules)
+}
+
+/// Inventory only the built-in factory owners installed by CompiledFactories.
+/// The module name comes from each factory's actual admission guard, not the
+/// compatibility row or its private native factory type name.
+fn collect_hosted_modules(workspace_root: &Path) -> Result<HashSet<String>, String> {
+    let host = workspace_root.join("crates/dreamvm-host-runtime/src");
+    let wiring_path = host.join("compiled_native_child.rs");
+    if !wiring_path.exists() {
+        return Ok(HashSet::new());
+    }
+    let wiring = std::fs::read_to_string(&wiring_path)
+        .map_err(|error| format!("read {}: {error}", wiring_path.display()))?;
+    let mut modules = HashSet::new();
+    for (owner, factory) in [
+        ("auth_host", "AuthChildFactory"),
+        ("net_kernel_host", "NetKernelChildFactory"),
+    ] {
+        let field_type = format!(": crate::{owner}::{factory},");
+        if !wiring.lines().any(|line| {
+            let line = line.trim();
+            !line.starts_with("//") && line.ends_with(&field_type)
+        }) {
+            continue;
+        }
+        let path = host.join(format!("{owner}.rs"));
+        let source = std::fs::read_to_string(&path)
+            .map_err(|error| format!("read {}: {error}", path.display()))?;
+        modules.extend(extract_hosted_module_guards(&source));
+    }
+    Ok(modules)
+}
+
+fn extract_hosted_module_guards(source: &str) -> Vec<String> {
+    source
+        .lines()
+        .filter_map(|line| {
+            let guarded = line.trim().strip_prefix("if name.as_str() != \"")?;
+            let (name, _) = guarded.split_once('"')?;
+            is_erlang_module_name(name).then(|| name.to_owned())
+        })
+        .collect()
 }
 
 /// Scan the interp source for `module_name != "X"` and `module_name == "X"`
@@ -678,8 +727,8 @@ fn check_missing_matrix_rows(
 
     for module in missing {
         findings.push(format!(
-            "{matrix_rel_path}: MISSING -- {module} has registered BIFs or \
-             interp-dispatch intercepts in the workspace but has no entry in \
+            "{matrix_rel_path}: MISSING -- {module} has registered BIFs, \
+             interp-dispatch intercepts, or a hosted child in the workspace but has no entry in \
              the compat matrix"
         ));
     }
@@ -705,8 +754,8 @@ fn check_stale_matrix_rows(
     for row in stale {
         findings.push(format!(
             "{matrix_rel_path}:{}: STALE -- {} has status `{}` (implies native \
-             implementation) but neither the BIF inventory nor the interp dispatch \
-             has any entry for this module",
+             implementation) but the BIF, interp-dispatch, and hosted-child inventories \
+             have no entry for this module",
             row.line, row.module, row.raw_status
         ));
     }
@@ -733,8 +782,8 @@ fn check_status_mismatch(
     for row in mismatches {
         findings.push(format!(
             "{matrix_rel_path}:{}: STATUS-MISMATCH -- {} has status `{}` (implies \
-             no native implementation) but the BIF inventory or interp dispatch has \
-             entries for this module; update the status to `partial`, `faithful`, \
+             no native implementation) but the BIF, interp-dispatch, or hosted-child inventory has \
+             an entry for this module; update the status to `partial`, `faithful`, \
              or `stubbed`",
             row.line, row.module, row.raw_status
         ));
@@ -756,6 +805,30 @@ mod tests {
     // -----------------------------------------------------------------------
     // classify_status
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn native_host_guards_identify_modules_without_bif_entries() {
+        let source = r#"
+            // if name.as_str() != "comment_only" { return Err(arguments); }
+            if name.as_str() != "auth" { return Err(arguments); }
+            if type_name.as_str() == "dreamvm_auth" { return self.auth.prepare(arguments); }
+        "#;
+        assert_eq!(extract_hosted_module_guards(source), ["auth"]);
+        let modules = HashSet::from(["auth".to_owned()]);
+        let rows = parse_matrix_modules("| `auth` | partial | Supervised native child |\n");
+        let mut findings = Vec::new();
+        check_stale_matrix_rows(&rows, &modules, "matrix.md", &mut findings);
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn installed_builtin_host_factories_are_in_the_inventory() {
+        let root = crate::workspace::workspace_root().expect("workspace root");
+        assert_eq!(
+            collect_hosted_modules(&root).expect("hosted inventory"),
+            HashSet::from(["auth".to_owned(), "net_kernel".to_owned()])
+        );
+    }
 
     #[test]
     fn classify_faithful_is_has_impl() {

@@ -9368,7 +9368,10 @@ fn advance_selected_send_trace_filter(
             .ok_or((Failure::Semantic, 0))?;
         let (sources, plan) = match recipe.match_spec_arguments() {
             Ok(prepared) => prepared,
-            Err(()) => return Ok((false, 1, true)),
+            Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
+                return Ok((false, 1, true));
+            }
+            Err(_) => return Err((Failure::Semantic, 1)),
         };
         let arguments = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
             lease,
