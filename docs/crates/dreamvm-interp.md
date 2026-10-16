@@ -1841,7 +1841,9 @@ generations before joining the process term scope, while the complete root
 inventory visits only occupied slots. A scoped binary-window request delegates
 from the installed slab word through `RegionSetTermRef`; borrowed storage never
 leaves the callback, and a released, stale, or foreign ID fails before the
-callback runs. The paired request validates both IDs first, joins both words in
+callback runs. Unary-window normalization preserves allocation refusals as
+allocation errors so the original continuation can retain its retry state.
+The paired request validates both IDs first, joins both words in
 one process term scope, and nests their bounded projections so an unavailable
 side invokes no continuation callback. Return builds and late `length/1`
 exceptions settle through the same resident transaction authority.

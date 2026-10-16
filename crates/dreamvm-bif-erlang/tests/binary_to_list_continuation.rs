@@ -45,3 +45,66 @@ fn large_binary_to_list_preserves_every_byte_across_selected_slices() {
         assert_eq!(byte, &Term::SmallInteger(index as u8));
     }
 }
+
+#[test]
+fn bitstring_to_list_preserves_complete_bytes_and_partial_tail_across_slices() {
+    let mut harness = Harness::new();
+    harness
+        .load_fixture("fun_call_test")
+        .expect("load real apply wrapper");
+    for size in [0_usize, 1, 4095, 4096, 4097, 8193] {
+        for partial in [false, true] {
+            let mut bytes: Vec<u8> = (0..size).map(|index| index as u8).collect();
+            let input = if partial {
+                bytes.push(0xa0);
+                Term::BitBinary(erly_etf::BitBinary::new(bytes, 3).unwrap())
+            } else {
+                Term::Binary(bytes)
+            };
+            let result = harness
+                .call(
+                    "fun_call_test",
+                    "apply_local",
+                    &[
+                        Term::Export(erly_etf::Export {
+                            module: "erlang".parse().unwrap(),
+                            function: "bitstring_to_list".parse().unwrap(),
+                            arity: 1,
+                        }),
+                        Term::List {
+                            elements: vec![input],
+                            tail: Box::new(Term::Nil),
+                        },
+                    ],
+                )
+                .expect_ok();
+            let result = dreamvm_etf::owned_to_etf(result).expect("project complete byte list");
+            let mut current = &result;
+            let mut observed = 0;
+            loop {
+                match current {
+                    Term::Nil => break,
+                    Term::List { elements, tail } => {
+                        for value in elements {
+                            if observed < size {
+                                assert_eq!(value, &Term::SmallInteger(observed as u8));
+                            } else {
+                                assert!(partial && observed == size, "extra list element");
+                                assert_eq!(
+                                    value,
+                                    &Term::BitBinary(
+                                        erly_etf::BitBinary::new(vec![0xa0], 3).unwrap()
+                                    )
+                                );
+                            }
+                            observed += 1;
+                        }
+                        current = tail;
+                    }
+                    _ => panic!("expected proper byte list"),
+                }
+            }
+            assert_eq!(observed, size + usize::from(partial));
+        }
+    }
+}

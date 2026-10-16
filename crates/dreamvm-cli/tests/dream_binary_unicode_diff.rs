@@ -260,6 +260,16 @@ main(_) ->
     LongBitsList = erlang:bitstring_to_list(LongBits),
     Pr("bits_to_list_multi_slice",
        {length(LongBitsList), hd(LongBitsList), lists:last(LongBitsList)}),
+    %% Check every byte from an independent integer sequence, not the
+    %% conversion under test; include an unaligned view and a partial tail.
+    WindowExpected = [I band 255 || I <- lists:seq(0, 8192)],
+    WindowBinary = list_to_binary(WindowExpected),
+    <<_:1, WindowUnaligned:8193/binary, _:7>> = <<1:1, WindowBinary/binary, 0:7>>,
+    true = erlang:bitstring_to_list(WindowBinary) =:= WindowExpected,
+    true = erlang:bitstring_to_list(WindowUnaligned) =:= WindowExpected,
+    true = erlang:bitstring_to_list(<<WindowUnaligned/binary, 5:3>>) =:=
+           WindowExpected ++ [<<5:3>>],
+    Pr("bits_to_list_full_window_graphs", true),
 
     %% --- binary:copy/{1,2} ---
     Pr("copy1",   binary:copy(<<"abc">>)),

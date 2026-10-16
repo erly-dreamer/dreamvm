@@ -298,7 +298,7 @@ fn actual_bitstring_window_retries_normalization_and_destination_refusals() {
         assert!(!incident);
         // Only the actual committed receipt supplies the source word. The
         // immediate placeholder is overwritten before any lexical projection.
-        let mut source_root = dreamvm_term::ExecutionWord::small(0).unwrap();
+        let mut source_root = dreamvm_term::execution_word_proof().small(0).unwrap();
         built.publish_into(&mut source_root);
         scope
             .with_term_ref(source_root, |term| {

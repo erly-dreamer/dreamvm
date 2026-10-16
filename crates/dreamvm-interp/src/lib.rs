@@ -51370,7 +51370,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 term.with_binary_window(start, len, |bytes| visitor.visit(bytes))
             })
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+            .map_err(|failure| match failure {
+                dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
+                    dreamvm_error::YieldingResumeFailure::Allocation
+                }
+                _ => dreamvm_error::YieldingResumeFailure::Projection,
+            })
             .map(|window| window.is_some())
     }
 
