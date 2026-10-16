@@ -682,3 +682,108 @@ and FIFO/once/source/retirement semantics on idle multi-slice results while
 pricing small and finite-companion controls, or an explicitly different
 consumer contract accepts this quantified CPU/latency trade. The repeated
 sleeper cost remains genuine; unrelated native-result decisions are unchanged.
+
+## One-multiply finalizer for resident identity hashing
+
+**Idea:** Apply one odd wrapping multiply in `ResidentHasher::finish` so the
+packed local PID contributes high-bit entropy to the `HashMap` control-byte
+fingerprint. The private direct scheduler feature preserves the existing
+identity hasher when disabled. This changes bucket placement and can change
+which eligible entry an iteration-based migration scan encounters first.
+
+**Verdict:** inconclusive; do not adopt this candidate. The three matched CLI
+workloads do not establish a CPU or cycle benefit: small ping-pong and spawn
+rows have slight, mixed changes, while the populated scheduler row has paired
+median CPU and cycle costs in the candidate direction. Every reported paired
+range crosses zero, and the candidate's instruction results are near parity.
+The experiment does not falsify the finding that identity hashing supplies no
+fingerprint entropy for sequential PIDs. It leaves the application's resident
+lookup mix and the net value of a cheaper finalizer unresolved.
+
+**Evidence:** Measured on 2026-10-16 against the then-current source, before a
+later upstream integration rebase. The recorded source and frozen products are
+historical experiment inputs; the current tip has not been measured against
+this candidate. Both peers are ordinary `dreamvm` CLI release builds with the
+same default features and build environment. The ON build adds only the direct,
+default-off `dreamvm-sched/resident-hash-finalizer-bench` feature. It is not
+forwarded through the facade and adds no observer, fault, acceptance, or
+test-observability feature. Both builds succeeded. Their normalized Cargo
+artifact graphs each contain 835 rows (394 `opt-level=0`, 441 `opt-level=3`),
+including duplicates; exactly one target-profile scheduler feature row differs.
+The separate frozen executables and complete build bindings remain in the
+external F-0233 orchestration packet.
+
+The matched build commands were:
+
+```console
+cargo build -p dreamvm-cli --bin dreamvm --release --message-format=json-render-diagnostics
+cargo build -p dreamvm-cli --bin dreamvm --release \
+  --features dreamvm-sched/resident-hash-finalizer-bench \
+  --message-format=json-render-diagnostics
+```
+
+Pinned OTP 29.0.5 functional controls passed before timing. Ping-pong, spawn
+stress, and populated scheduler stress each returned status zero, and every
+candidate and baseline full output matched the fresh pinned-OTP output. The
+focused resident-store invariants and selected-send destination oracle also
+passed in both feature states. The measurements used the frozen CLI products,
+the same committed escript inputs on both sides, and
+`scripts/perf-fixed-compare.py --task-cpu wait4-total --peak-rss`. Each row
+collected two warm legs and seven interleaved A/A pairs followed by seven
+interleaved A/B pairs; the populated row was repeated once with unchanged
+inputs, giving fourteen A/A and fourteen A/B pairs. A/A runs compare the same
+OFF executable to itself. They are reported as noise controls and are **not
+subtracted** from A/B results. Positive paired deltas mean more work for ON.
+
+| Workload | Fixed work and schedulers | A/B pairs | Wait4 CPU median A → B (ms); paired delta (range) | Instructions median A → B; paired delta (range) | Cycles median A → B; paired delta (range) |
+| --- | --- | ---: | --- | --- | --- |
+| `pingpong.escript 20000` | 20,000 exchanges; `+S 1`, pinned CPU 2 | 7 | 1665.042 → 1657.095; **−0.365%** (−0.800 to +0.324; ON lower 5/7) | 19,983,299,752 → 19,984,001,931; **+0.011%** (−0.022 to +0.042; ON lower 3/7) | 8,645,501,202 → 8,622,502,915; **−0.272%** (−0.804 to +0.184; ON lower 6/7) |
+| `spawn_stress.escript` | 160,000 children, sum 800,000; `+S 4`, pinned CPUs 2–5 | 7 | 60,188.031 → 60,111.472; **−0.284%** (−2.271 to +0.393; ON lower 5/7) | 262,130,809,123 → 261,931,509,986; **−0.123%** (−0.257 to +0.079; ON lower 5/7) | 294,829,127,576 → 294,238,032,481; **−0.273%** (−2.186 to +0.405; ON lower 5/7) |
+| `mscheduler_stress.escript` | 64 workers, 1,278,144 messages retained before drain, result sum 56,238,336; `+S 4`, pinned CPUs 2–5 | 14 | 76,621.868 → 76,428.279; **+0.339%** (−2.222 to +1.997; ON lower 6/14) | 578,632,037,050 → 578,286,635,114; **−0.020%** (−0.264 to +0.209; ON lower 9/14) | 390,451,566,352 → 389,179,044,429; **+0.156%** (−2.161 to +1.987; ON lower 7/14) |
+
+The paired percentages above are medians of within-pair B-over-A deltas; the
+absolute medians are shown to make the scale visible. A/A paired medians
+(ranges) were: ping-pong CPU +0.151% (−0.451 to +0.919), instructions +0.021%
+(−0.072 to +0.044), cycles +0.087% (−0.275 to +0.177); spawn CPU +0.098%
+(−1.581 to +1.762), instructions +0.042% (−0.269 to +0.366), cycles +0.078%
+(−1.614 to +1.882); populated scheduler CPU −0.269% (−3.279 to +2.651),
+instructions +0.053% (−0.240 to +0.158), cycles −0.312% (−3.308 to +2.732).
+The candidate's paired wall-time deltas were −0.228%, −0.397%, and +0.416%
+for the three workloads, respectively; the decision metric is wait4 child CPU,
+not wall time. Peak-RSS ranges overlap and do not establish a memory change.
+
+The host was an Intel Core Ultra 9 285HX Linux system; CPU 2 and CPUs 2–5 were
+the pinned physical-core sets for the one- and four-scheduler rows. Host work
+was recorded throughout. The populated campaign proceeded under documented
+light background load after three prechecks exceeded the worker's 5% heuristic
+(5.9–6.9%); that heuristic was not a user requirement, and the run is not
+described as a quiet-host measurement. There were no concurrent builds or
+other DREAM workloads. All measured records were retained. This is evidence
+for these frozen CLI runs, not an application-wide speedup, a natural
+hit/miss ratio, a resident count, or a count of hash lookups. In particular,
+the populated message workload queues work before draining and scheduler wake
+claims can coalesce, so its message count cannot be read as a resident-index
+lookup count. RSS and source-level fingerprint reasoning do not establish a
+memory saving or general hash quality.
+
+**Source:** The experiment changed only the private feature and the final hash
+value; key identity and equality remain unchanged.
+
+```diff
+ fn finish(&self) -> u64 {
+-    self.0
++    self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+ }
+```
+
+With the feature disabled, the original `self.0` result remains. Restore the
+frozen source from the external F-0233 packet to replay; the candidate is not
+integrated. The feature can alter `HashMap` iteration order used by migration
+candidate selection, so passing identity and migration invariants does not
+claim identical nomination order or readiness.
+
+**Reopen when:** A maintained application workload shows that same-VM misses
+or displaced equality checks occur often enough to repay the multiply on
+successful lookups, or a different cheaper finalizer qualifies on the same
+consumer. Preserve separate successful-hit and same-VM miss/churn evidence;
+do not infer natural weights from message counts or a bare-`HashMap` probe.
