@@ -63,10 +63,6 @@ use erly_symbols::Atom;
 
 // Reuse the immutable fixed return identity instead of allocating its name
 // for every mutation. This contains no VM or counter resource state.
-fn ok_atom() -> Atom {
-    ok_atom_ref().clone()
-}
-
 fn ok_atom_ref() -> &'static Atom {
     static OK: OnceLock<Atom> = OnceLock::new();
     OK.get_or_init(|| Atom::known("ok"))
@@ -943,7 +939,7 @@ pub fn bif_counters_add_selected<'call>(
     match with_selected_counters(args, |backend, counters| {
         let index = cell_index_arg(index, counters.cells.len())?;
         let outcome = call
-            .return_prepared_atom(args, ok_atom())
+            .return_prepared_atom_ref(args, ok_atom_ref())
             .map_err(|_| ArgumentRejection::Invariant)?;
         apply_counter_add(counters, index, delta, backend);
         Ok(outcome)
@@ -984,7 +980,7 @@ pub fn bif_counters_sub_selected<'call>(
     match with_selected_counters(args, |backend, counters| {
         let index = cell_index_arg(index, counters.cells.len())?;
         let outcome = call
-            .return_prepared_atom(args, ok_atom())
+            .return_prepared_atom_ref(args, ok_atom_ref())
             .map_err(|_| ArgumentRejection::Invariant)?;
         apply_counter_add(counters, index, delta, backend);
         Ok(outcome)
@@ -1018,7 +1014,7 @@ pub fn bif_counters_put_selected<'call>(
     match with_selected_counters(args, |backend, counters| {
         let index = cell_index_arg(index, counters.cells.len())?;
         let outcome = call
-            .return_prepared_atom(args, ok_atom())
+            .return_prepared_atom_ref(args, ok_atom_ref())
             .map_err(|_| ArgumentRejection::Invariant)?;
         let base = value.wrapping_sub(counters.stripe_sum(index));
         counters.cells[index].store(base, backend.ordering());
