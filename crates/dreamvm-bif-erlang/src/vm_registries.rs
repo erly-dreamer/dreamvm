@@ -456,7 +456,7 @@ pub struct VmRegistries {
     pub spawn_defaults: Arc<SpawnDefaultsStore>,
     /// Cookie store consulted by `erlang:get_cookie/{0,1}` and written by
     /// `erlang:set_cookie/{1,2}`.
-    pub cookies: RwLock<CookieStore>,
+    pub cookies: Arc<RwLock<CookieStore>>,
     /// `true` once the host distribution owner has activated ingress. This
     /// gates disconnect and connection requests; OTP's BEAM `is_alive/0`
     /// derives its answer from `node/0` and the persistent-term dynamic key.
@@ -1446,7 +1446,7 @@ impl VmRegistries {
                     scheduler_bindings: dreamvm_process::SchedulerBindings::default(),
                     system_flags: Arc::new(SystemFlagState::new(identity_domain.clone())),
                     spawn_defaults,
-                    cookies: RwLock::new(CookieStore::default()),
+                    cookies: Arc::new(RwLock::new(CookieStore::default())),
                     is_alive: std::sync::atomic::AtomicBool::new(false),
                     debugger_enabled: AtomicBool::new(false),
                     virtual_clock: Arc::new(dreamvm_timer::VirtualClock::for_vm_clock(Arc::clone(

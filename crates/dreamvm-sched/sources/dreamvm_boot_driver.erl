@@ -56,7 +56,7 @@
 %% behaviour.
 -module(dreamvm_boot_driver).
 
--export([run/1, eval/1, ensure_application_started/1, start_net_kernel/4]).
+-export([run/1, eval/1, ensure_application_started/1, start_net_kernel/4, start_auth/4, seed_auth_cookie/0]).
 
 %% The public OTP wrapper and net_sup own validation and supervision. Only
 %% their concrete transport child uses the existing compiled-native admission.
@@ -68,6 +68,19 @@ start_net_kernel({local, net_kernel}, net_kernel,
     dreamvm:spawn_native(dreamvm_net_kernel,
                          {Name, Domain, Ticktime, Intensity, Listen, Hidden,
                           net_kernel:epmd_module()}, net_kernel).
+
+%% The original net_sup owns auth's PID/link/start reply. Its native child
+%% reads the same cookie capability as BIFs and the transport handshake.
+start_auth({local, auth}, auth, [], []) ->
+    dreamvm:spawn_native(dreamvm_auth, {}, auth).
+
+%% An unseeded native auth child runs OTP's actual initializer under its own
+%% PID. Its temporary private ETS table is withdrawn before readiness.
+seed_auth_cookie() ->
+    {ok, {state, Cookie, Table}} = auth:init([]),
+    try {Cookie, ets:tab2list(Table)}
+    after ets:delete(Table)
+    end.
 
 run(Script) ->
     process_flag(trap_exit, true),

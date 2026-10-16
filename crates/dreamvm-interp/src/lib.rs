@@ -49927,6 +49927,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             let Some(function) = module.function_at_ip(function_ip) else {
                 return;
             };
+            let location = module.location_at_ip(line_ip);
+            frames.push(ResidentStacktraceFrame {
+                module: module.atom(module.name).atom().clone(),
+                function: module.atom(function.name).atom().clone(),
+                arity: i64::from(function.arity),
+                file: location.as_ref().map(|location| location.file.to_string()),
+                line: location.map_or(0, |location| location.line),
+            });
+        };
         // Builtin catalog coordinates are not BEAM callers. The exact native
         // entry intercept also admits OTP's exported apply instruction wrappers;
         // those retain their genuine wrapper frame behind any BIF error prefix.
@@ -49942,7 +49951,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 )
             });
         if !omit_raise_site && (!current.is_native_process_entry() || instruction_wrapper) {
-            append(current, self.ip, self.ip);
+            append(&mut frames, current, self.ip, self.ip);
         }
         let mut active_module: Option<ExecutionModuleDispatchBorrow> = None;
         // Resolve return-frame owners only while the requested prefix has room.
@@ -61420,7 +61429,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// Keep OTP's distribution supervisor path, replacing only its concrete
-    /// native transport child. Other gen_server starts remain ordinary bytecode.
+    /// native transport and cookie children. Other starts remain ordinary bytecode.
     fn try_intercept_net_kernel_child(
         &mut self,
         module: &str,
@@ -61432,35 +61441,44 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
         let terms = self.proc_ctx.as_deref()?.term_context?;
-        let concrete = with_selected_resident_term(terms, self.process.x_regs[0], |name| {
+        let child = with_selected_resident_term(terms, self.process.x_regs[0], |name| {
             if name.tuple_arity().map_err(|_| ())? != Some(2) {
-                return Ok(false);
+                return Ok(None);
             }
-            for (index, expected) in [(0, "local"), (1, "net_kernel")] {
-                let atom = name
-                    .with_tuple_element(index, |field| field.as_atom().map_err(|_| ()))
-                    .map_err(|_| ())?
-                    .ok_or(())??;
-                if atom.as_ref().map(Atom::as_str) != Some(expected) {
-                    return Ok(false);
-                }
+            let local = name
+                .with_tuple_element(0, |field| field.as_atom().map_err(|_| ()))
+                .map_err(|_| ())?
+                .ok_or(())??;
+            if local.as_ref().map(Atom::as_str) != Some("local") {
+                return Ok(None);
             }
-            Ok(true)
-        })
-        .ok()?;
-        if !concrete
-            || !with_selected_resident_term(terms, self.process.x_regs[1], |module| {
-                module
-                    .as_atom()
-                    .map(|atom| atom.as_ref().map(Atom::as_str) == Some("net_kernel"))
-                    .map_err(|_| ())
+            let child = name
+                .with_tuple_element(1, |field| field.as_atom().map_err(|_| ()))
+                .map_err(|_| ())?
+                .ok_or(())??;
+            Ok(match child.as_ref().map(Atom::as_str) {
+                Some("net_kernel") => Some(("net_kernel", "start_net_kernel")),
+                Some("auth") => Some(("auth", "start_auth")),
+                _ => None,
             })
-            .ok()?
+        })
+        .ok()??;
+        if !with_selected_resident_term(terms, self.process.x_regs[1], |module| {
+            module
+                .as_atom()
+                .map(|atom| atom.as_ref().map(Atom::as_str) == Some(child.0))
+                .map_err(|_| ())
+        })
+        .ok()?
             || !with_selected_resident_term(terms, self.process.x_regs[2], |options| {
-                Ok::<_, ()>(matches!(
-                    options.class().map_err(|_| ())?,
-                    LexicalTermClass::Map { .. }
-                ))
+                if child.0 == "auth" {
+                    Ok::<_, ()>(options.is_nil())
+                } else {
+                    Ok(matches!(
+                        options.class().map_err(|_| ())?,
+                        LexicalTermClass::Map { .. }
+                    ))
+                }
             })
             .ok()?
             || !with_selected_resident_term(terms, self.process.x_regs[3], |options| {
@@ -61486,7 +61504,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some((|| {
             let (target, entry_ip) = self.resolve_runtime_user_mfa(
                 AtomIndex::pack(Atom::known("dreamvm_boot_driver"), 0, 0),
-                AtomIndex::pack(Atom::known("start_net_kernel"), 0, 0),
+                AtomIndex::pack(Atom::known(child.1), 0, 0),
                 4,
                 is_tail,
             )?;
@@ -70012,7 +70030,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let ctx = self.proc_ctx.as_deref()?;
         let path_arc = ctx.code_path.clone();
         let root = {
-            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
+            let path_guard = path_arc
+                .as_deref()
+                .map(|rw| rw.read().unwrap_or_else(std::sync::PoisonError::into_inner));
             resolve_dream_root(path_guard.as_deref(), ctx.init_args.as_deref())
         };
         let (service, caller) = self.proc_ctx.as_ref().and_then(|ctx| {

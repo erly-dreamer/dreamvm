@@ -139,6 +139,7 @@ mod hibernate;
 mod io_host;
 
 #[cfg(feature = "beam")]
+mod auth_host;
 mod compiled_native_child;
 #[cfg(feature = "beam")]
 mod native_validation;

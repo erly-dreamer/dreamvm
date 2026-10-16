@@ -130,6 +130,7 @@ const NET_KERNEL_TYPE: &str = "dreamvm_net_kernel";
 struct CompiledFactories {
     runtime: Handle,
     net_kernel: crate::net_kernel_host::NetKernelChildFactory,
+    auth: crate::auth_host::AuthChildFactory,
     registrations: HashMap<&'static str, &'static CompiledNativeChildRegistration>,
 }
 
@@ -153,7 +154,7 @@ fn index_registrations(
 ) -> Result<HashMap<&'static str, &'static CompiledNativeChildRegistration>, RegistrationConflict> {
     let mut index = HashMap::new();
     for registration in registrations {
-        let reserved = registration.name == NET_KERNEL_TYPE;
+        let reserved = registration.name == NET_KERNEL_TYPE || registration.name == "dreamvm_auth";
         if reserved || index.insert(registration.name, registration).is_some() {
             return Err(RegistrationConflict(registration.name));
         }
@@ -185,6 +186,12 @@ impl SelectedNativeChildFactories for CompiledFactories {
         name: Atom,
         arguments: OwnedTerm,
     ) -> Result<SelectedNativeChildPlan, SelectedNativeChildFactoryRefusal> {
+        if type_name.as_str() == "dreamvm_auth" {
+            return self
+                .auth
+                .prepare(arguments, name, &self.runtime)
+                .map(selected_native_child_plan);
+        }
         if type_name.as_str() == NET_KERNEL_TYPE {
             return self
                 .net_kernel
@@ -216,7 +223,7 @@ impl SelectedNativeChildFactories for CompiledFactories {
 /// # Panics
 ///
 /// Panics when two linked registrations, or a registration and the runtime's
-/// own `dreamvm_net_kernel`, claim one type name: which service BEAM code
+/// own `dreamvm_net_kernel` or `dreamvm_auth`, claim one type name: which service BEAM code
 /// would start under that atom would otherwise depend on link order.
 #[doc(hidden)]
 pub fn install_compiled_native_child_factories(
@@ -228,6 +235,7 @@ pub fn install_compiled_native_child_factories(
     let factories: Arc<dyn SelectedNativeChildFactories> = Arc::new(CompiledFactories {
         runtime: runtime.clone(),
         net_kernel: crate::net_kernel_host::NetKernelChildFactory::new(scheduler),
+        auth: crate::auth_host::AuthChildFactory::new(scheduler),
         registrations,
     });
     assert!(
