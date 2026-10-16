@@ -18381,9 +18381,7 @@ fn parse_resident_ets_page_header(
                             identity,
                             Some(payload),
                         )
-                        .map(|program| {
-                            (Arc::clone(program), identity.clone(), payload.clone())
-                        })
+                        .map(|program| (Arc::clone(program), identity.clone(), payload.clone()))
                     })
                     .map_err(|_| ())
             })
@@ -69827,14 +69825,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             ResidentStatelessBifSite::CallExt
         };
-        if self
-            .process
-            .selected_compatibility_build_replay_ready(
-                resident_site,
-                tail,
-                &self.cur_module.owner().record,
-            )
-        {
+        if self.process.selected_compatibility_build_replay_ready(
+            resident_site,
+            tail,
+            &self.cur_module.owner().record,
+        ) {
             return Some(
                 self.process
                     .replay_selected_compatibility_build(
@@ -72055,7 +72050,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             return Err(self.selected_module_info_badarg(arity));
         };
-        let owner = ExecutionModuleDispatchBorrow(ExecutionModuleOwner::activated(activated).record);
+        let owner =
+            ExecutionModuleDispatchBorrow(ExecutionModuleOwner::activated(activated).record);
         if !ready_replay {
             trace_call_ext_intercept(site.is_tail(), "erlang", "get_module_info", dest_arity);
         }
