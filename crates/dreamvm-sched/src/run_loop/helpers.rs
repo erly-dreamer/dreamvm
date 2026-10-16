@@ -217,6 +217,33 @@ pub(super) fn selected_profile_mfa_at_ip(
     })
 }
 
+/// Project the original suspended BIF export, or the ordinary current caller.
+/// OTP's BIF trap retains its export as `current` across scheduling edges;
+/// inline instructions have no BIF origin and retain the interpreter caller.
+pub(super) fn selected_schedule_mfa(
+    process: &dreamvm_interp::Process,
+    fallback: &ActivatedExecutionModule,
+) -> Option<dreamvm_bif_erlang::system_profile::SelectedProfileMfa> {
+    if let Some((bif, _)) = process.resident_yielding_bif_origin() {
+        let entry = process
+            .bif_table
+            .as_deref()
+            .and_then(|table| table.entry_view(bif))
+            .expect("a resident yielding BIF retains its original dispatch row");
+        return Some(dreamvm_bif_erlang::system_profile::SelectedProfileMfa {
+            module: erly_symbols::Atom::from_utf8(entry.module.as_bytes())
+                .expect("the registered BIF module is a canonical atom"),
+            function: erly_symbols::Atom::from_utf8(entry.function.as_bytes())
+                .expect("the registered BIF function is a canonical atom"),
+            arity: entry.arity,
+        });
+    }
+    let module = process
+        .current_dispatch_activated_module()
+        .unwrap_or(fallback);
+    selected_profile_mfa_at_ip(module, process.ip)
+}
+
 /// Queue one selected monitor event through the system publication lane.
 ///
 /// The retained publisher prepares the semantic source against the destination

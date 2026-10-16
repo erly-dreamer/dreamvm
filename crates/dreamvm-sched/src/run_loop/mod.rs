@@ -2041,11 +2041,7 @@ impl BeamSlotDriver<'_> {
         let mfa = if exiting {
             None
         } else {
-            let module = task
-                .interp
-                .current_dispatch_activated_module()
-                .unwrap_or(task.module.as_ref());
-            selected_profile_mfa_at_ip(module, task.interp.ip)
+            selected_schedule_mfa(&task.interp, task.module.as_ref())
                 .map(|mfa| (mfa.module, mfa.function, mfa.arity))
         };
         self.pending_profile_events.push_capture(
@@ -6486,15 +6482,11 @@ impl Scheduler {
                             & dreamvm_trace::registry::SelectedScheduleTraceOperation::In.flag()
                             != 0
                     {
-                        let module = task
-                            .interp
-                            .current_dispatch_activated_module()
-                            .unwrap_or(task.module.as_ref());
                         let request = crate::process_kernel::PendingSelectedScheduleCapture {
                             tracee: erl_pid.clone(),
                             resume_generation: Some(schedule_generation),
                             operation: dreamvm_trace::registry::SelectedScheduleTraceOperation::In,
-                            mfa: selected_profile_mfa_at_ip(module, task.interp.ip)
+                            mfa: selected_schedule_mfa(&task.interp, task.module.as_ref())
                                 .map(|mfa| (mfa.module, mfa.function, mfa.arity)),
                             scheduler_id: slot.id.get(),
                         };
