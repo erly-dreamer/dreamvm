@@ -680,6 +680,40 @@ must identify the actual build profile and workload.
   refusal from the EPP worker's propagated DOWN reason through existing
   diagnostics before changing runtime behavior, deadlines, or the oracle.
 
+- **Attribute unresolved lifecycle and distribution sweep observations.**
+  The terminal Rustler acceptance sweep reports the following failures. None
+  has a focused retry on the joined runtime fixes yet. These observations do
+  not establish a regression, host-load cause, or performance-only limitation;
+  reproduce the original tests before changing semantics, deadlines, or oracles.
+
+  `dream_mnesia_concurrency_diff::dream_mnesia_contended_txn_multi_scheduler_matches_otp`
+  reports four completed workers and counter value four, versus forty on OTP.
+  The [Mnesia transaction owner](../design/otp-surface/mnesia.md) retains its
+  historical qualification; the loopback-heal item is a different scenario.
+
+  `global_converge::global_locker_round_trip_completes_under_tight_rpc_budget`
+  times out in `global:sync/0`. The [acceptance owner](../crates/dreamvm-acceptance.md)
+  covers real node readiness and distribution RPC, not a synthetic locker.
+
+  `dream_process_edge_parity_diff::unlink_hides_the_callers_half_before_target_acknowledgement`
+  exits unsuccessfully on DREAM without the expected result rows. Attribute
+  the actual exit before inferring a caller-half visibility difference; the
+  [scheduler relationship owner](../crates/dreamvm-sched.md) and
+  [link BIF owner](../crates/dreamvm-bif-erlang.md) retain that contract.
+
+  `dream_remote_gc_diff::remote_gc_waits_for_the_parked_targets_collection_like_otp`
+  reports `remote_gc|{true,false}` versus OTP's `{true,true}`. The collection
+  succeeds but its cumulative reclaimed-word observation does not increase.
+  Trace the original [system-task owner](../crates/dreamvm-sched.md) and
+  [collection accounting](../crates/dreamvm-gc.md), without assuming a lost
+  collection or changing the numeric oracle.
+
+  `gss_composed_stress_probe::gss_composed_gen_server_sys_proc_lib_stress`
+  reaches its existing slot limit without a terminal result. Attribute its
+  actual retained callback, mailbox, or reply boundary under the
+  [scheduler owner](../crates/dreamvm-sched.md); no particular leg or cause is
+  established by that terminal observation.
+
 - **Attribute the unresolved Task shutdown reason difference.** A workspace
   sweep reports `task.shutdown_exit` as `{:exit, :noproc}` on DREAM versus
   `{:exit, :bye}` on pinned OTP in
