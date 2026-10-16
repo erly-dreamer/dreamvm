@@ -128,7 +128,7 @@ pub struct InetDriverFdopenRequest {
 /// Backing required by the admitted original external descriptor.
 #[doc(hidden)]
 pub enum InetDriverFdopenResult {
-    /// Unconnected stream or unbound datagram retains the OPEN control owner.
+    /// Unconnected stream remains at the original OPEN control owner.
     Open,
     /// Connected stream uses the canonical TCP owner.
     Connected,
@@ -889,7 +889,7 @@ impl InetDriverPort {
             return Err(Error::BadSequence);
         }
         Ok(InetDriverFdopenRequest {
-            fd: i32::from_be_bytes([data[2], data[3], data[4], data[5]]),
+            fd: i32::from_be_bytes(data[2..6].try_into().expect("checked fdopen length")),
             bound: data.len() == 6 || data[6..10] != [0, 0, 0, 0],
             family: data[0],
             kind: data[1],
@@ -918,7 +918,7 @@ impl InetDriverPort {
             return Err(Error::BadSequence);
         }
         let descriptor = crate::socket_descriptor::Nonowning(request.fd);
-        let local = if request.bound {
+        if request.bound {
             let address = descriptor.address(false).map_err(Error::Host)?;
             if !match request.family {
                 1 => address.is_ipv4(),
@@ -928,19 +928,8 @@ impl InetDriverPort {
             } {
                 return Err(Error::Invalid);
             }
-            Some(address)
-        } else {
-            descriptor.address(false).ok()
-        };
-        let has_peer = descriptor.address(true).is_ok();
-        let connected = request.kind == 1 && has_peer;
-        let datagram_ready = has_peer
-            || local
-                .and_then(crate::resource::socket2_endpoint)
-                .is_some_and(|address| match address {
-                    crate::resource::Endpoint::Inet(address) => address.port() != 0,
-                    crate::resource::Endpoint::Unix(path) => !path.is_empty(),
-                });
+        }
+        let connected = request.kind == 1 && descriptor.address(true).is_ok();
         let io = crate::socket_descriptor::ClassicExternalSocket::new(request.fd)
             .map_err(Error::Host)?;
         self.socket = Some(InetDriverSocket::External(io));
@@ -952,15 +941,13 @@ impl InetDriverPort {
         } else {
             InetDriverState::Open
         };
-        Ok(
-            if self.protocol == InetDriverProtocol::Udp && datagram_ready {
-                InetDriverFdopenResult::Datagram
-            } else if connected {
-                InetDriverFdopenResult::Connected
-            } else {
-                InetDriverFdopenResult::Open
-            },
-        )
+        Ok(if self.protocol == InetDriverProtocol::Udp {
+            InetDriverFdopenResult::Datagram
+        } else if connected {
+            InetDriverFdopenResult::Connected
+        } else {
+            InetDriverFdopenResult::Open
+        })
     }
 
     /// Prepare canonical connected backing from the same registered descriptor.
