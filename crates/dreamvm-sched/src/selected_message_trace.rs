@@ -191,9 +191,169 @@ pub(crate) fn build_message_trace_result(
     Ok((built, incident))
 }
 
+/// Rootless trace mutation requested by the original yielding action parser.
+/// The send owner advances it only after its lexical process borrow ends.
+pub(crate) enum MessageTraceChange {
+    Requested {
+        request: dreamvm_error::YieldingTrace4Request,
+        retry: Option<dreamvm_code_server::CodePermissionRetry>,
+    },
+    Waiting {
+        continuation: dreamvm_process::SelectedTraceChangeContinuation,
+        return_changed: bool,
+    },
+    Ready(Result<bool, ()>),
+}
+
+impl MessageTraceChange {
+    /// Prepare only the original target continuation, outside the heap loan.
+    pub(crate) fn prepare(
+        &mut self,
+        runtime: &crate::selected_tracer_event::SelectedTracerEventContext,
+        services: &dreamvm_process::ProcessServices,
+        atoms: &AtomTable,
+    ) -> Result<(), Failure> {
+        use crate::selected_tracer_callback::SelectedTracerAdmissionProgress as Admission;
+        use dreamvm_error::{YieldingTrace4Purpose, YieldingTraceTarget};
+        let Self::Requested { request, retry } = self else {
+            return Ok(());
+        };
+        if retry.as_ref().is_some_and(|retry| !retry.is_released()) {
+            return Ok(());
+        }
+        let admission = match runtime.admit_trace_transaction() {
+            Ok(Admission::Busy(blocked)) => {
+                *retry = Some(blocked);
+                return Ok(());
+            }
+            Ok(Admission::Rejected) => return Err(Failure::Resource),
+            Ok(Admission::Admitted(admission)) => admission,
+            Err(incident) => {
+                crate::host_attachment::retire_panic_contained(incident);
+                return Err(Failure::Resource);
+            }
+        };
+        let admission: Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort> = admission;
+        let target = match &request.target {
+            YieldingTraceTarget::Process(pid) => services.canonical_local_pid(pid),
+            YieldingTraceTarget::Registered(name) => atoms
+                .existing(name.as_str())
+                .and_then(|name| services.whereis_name(&name))
+                .and_then(|target| match target {
+                    dreamvm_process::RegName::Pid(pid) => services.canonical_local_pid(&pid),
+                    dreamvm_process::RegName::Port(_) => None,
+                }),
+            _ => None,
+        };
+        let session = {
+            let sessions = runtime
+                .registries()
+                .trace
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sessions.selected_session_handle(request.session_id)
+        };
+        if target.is_none()
+            || (session.is_none() && request.session_id != dreamvm_trace::registry::SESSION_DEFAULT)
+        {
+            if let Err(incident) = admission.retire() {
+                crate::host_attachment::retire_panic_contained(incident);
+                return Err(Failure::Resource);
+            }
+            *self = Self::Ready(Err(()));
+            return Ok(());
+        }
+        let admission =
+            if let Some(dreamvm_error::YieldingTraceDestination::Module { module, .. }) =
+                &request.destination
+            {
+                let qualified = admission.qualify_old_module(module);
+                if let Err(incident) = admission.retire() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    return Err(Failure::Resource);
+                }
+                match qualified {
+                    Ok(Some(qualified)) => qualified,
+                    Ok(None) => {
+                        *self = Self::Ready(Err(()));
+                        return Ok(());
+                    }
+                    Err(_) => return Err(Failure::Resource),
+                }
+            } else {
+                admission
+            };
+        let YieldingTrace4Purpose::MatchAction { return_changed, .. } = request.purpose else {
+            if let Err(incident) = admission.retire() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return Err(Failure::Semantic);
+        };
+        *self = Self::Waiting {
+            continuation: dreamvm_process::SelectedTraceChangeContinuation::new_with_admission(
+                target.expect("the original target was qualified"),
+                request.clone(),
+                session,
+                Some(admission),
+            ),
+            return_changed,
+        };
+        Ok(())
+    }
+
+    /// Consume the original target answer after its resident visit ends.
+    pub(crate) fn finish(
+        &mut self,
+        outcome: std::thread::Result<Option<dreamvm_error::SelectedTraceChangeOutcome>>,
+    ) -> Result<(), Failure> {
+        use dreamvm_error::SelectedTraceChangeOutcome as Outcome;
+        let outcome = match outcome {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => return Ok(()),
+            Err(incident) => {
+                crate::host_attachment::retire_panic_contained(incident);
+                return Err(Failure::Resource);
+            }
+        };
+        let Self::Waiting {
+            continuation,
+            return_changed,
+        } = self
+        else {
+            return Err(Failure::Semantic);
+        };
+        if let Some(source) = continuation.take_unsubmitted_source()
+            && let Err(incident) = source.finish(outcome)
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+            return Err(Failure::Resource);
+        }
+        let value = match outcome {
+            Outcome::Applied { changed } => Ok(!*return_changed || changed),
+            Outcome::TargetGone | Outcome::Badarg | Outcome::MissingSession => Err(()),
+            Outcome::StaleGeneration | Outcome::Retired => return Err(Failure::Resource),
+            Outcome::Allocation => return Ok(()),
+        };
+        *self = Self::Ready(value);
+        Ok(())
+    }
+}
+
+impl Drop for MessageTraceChange {
+    fn drop(&mut self) {
+        if let Self::Waiting { continuation, .. } = self
+            && let Some(source) = continuation.take_unsubmitted_source()
+            && let Err(incident) = source.retire()
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
 pub(crate) struct PendingMessageTraceEvaluation {
     workspace: SelectedTraceMatchEvaluationWorkspace,
     pub(crate) process_dump: Vec<u8>,
+    pub(crate) trace_change: Option<MessageTraceChange>,
     arguments: OwnedTerm,
     source: Option<SourceRequest>,
     cache: SourceCache,
@@ -242,6 +402,7 @@ impl PendingMessageTraceEvaluation {
         Self {
             workspace: SelectedTraceMatchEvaluationWorkspace::new(program),
             process_dump: Vec::new(),
+            trace_change: None,
             arguments,
             source: None,
             cache: SourceCache::default(),
@@ -417,7 +578,7 @@ impl PendingMessageTraceEvaluation {
             }
             if primitive.continuation.is_some() {
                 return primitive
-                    .resume_yielding(bank, scope, lease, atoms)
+                    .resume_yielding(bank, scope, lease, atoms, &mut self.trace_change)
                     .map(|work| Step::Pending {
                         work,
                         allocation_retry: primitive.allocation_retry,
@@ -959,6 +1120,7 @@ impl PendingMessageTracePrimitive {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &SchedulerTermLease,
         atoms: &AtomTable,
+        trace_change: &mut Option<MessageTraceChange>,
     ) -> Result<usize, (dreamvm_error::YieldingResumeFailure, usize)> {
         let mut observed_work = 0;
         let continuation = self
@@ -976,6 +1138,7 @@ impl PendingMessageTracePrimitive {
                 terminal: &mut self.ready,
                 observed_work: &mut observed_work,
                 allocation_retry: &mut self.allocation_retry,
+                trace_change,
             };
         let mut context = dreamvm_error::YieldingResumeContext::new(&mut destination);
         match continuation

@@ -18,6 +18,7 @@ pub(crate) struct MessageTracePrimitiveDestination<'a, 'heap> {
     pub(crate) terminal: &'a mut Option<Result<OwnedTerm, ()>>,
     pub(crate) observed_work: &'a mut usize,
     pub(crate) allocation_retry: &'a mut bool,
+    pub(crate) trace_change: &'a mut Option<super::selected_message_trace::MessageTraceChange>,
 }
 
 impl MessageTracePrimitiveDestination<'_, '_> {
@@ -37,6 +38,43 @@ impl MessageTracePrimitiveDestination<'_, '_> {
 }
 
 impl YieldingResumeDestination for MessageTracePrimitiveDestination<'_, '_> {
+    fn settle_trace4(
+        &mut self,
+        request: &dreamvm_error::YieldingTrace4Request,
+    ) -> Result<dreamvm_error::YieldingTrace4Settlement, Failure> {
+        use super::selected_message_trace::MessageTraceChange as Change;
+        use dreamvm_error::{YieldingTrace4Purpose, YieldingTrace4Settlement as Settlement};
+        if !matches!(request.purpose, YieldingTrace4Purpose::MatchAction { .. }) {
+            return Err(Failure::BackendInvariant);
+        }
+        match self.trace_change.as_ref() {
+            None => {
+                *self.trace_change = Some(Change::Requested {
+                    request: request.clone(),
+                    retry: None,
+                });
+                Ok(Settlement::Pending)
+            }
+            Some(Change::Ready(result)) => {
+                let result = *result;
+                *self.trace_change = None;
+                match result {
+                    Ok(value) => {
+                        self.complete(Ok(OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                            if value { "true" } else { "false" },
+                        ))))?;
+                        Ok(Settlement::Returned)
+                    }
+                    Err(()) => {
+                        self.complete(Err(()))?;
+                        Ok(Settlement::Raised)
+                    }
+                }
+            }
+            Some(Change::Requested { .. } | Change::Waiting { .. }) => Ok(Settlement::Pending),
+        }
+    }
+
     fn pop_list_root(&mut self, source: YieldingRootId) -> Result<YieldingListCell, Failure> {
         self.bank
             .yielding

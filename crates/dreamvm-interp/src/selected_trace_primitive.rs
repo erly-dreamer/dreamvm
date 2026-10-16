@@ -93,3 +93,29 @@ pub fn invoke_selected_trace_primitive<P: SchedulingPolicy>(
         },
     }))
 }
+
+/// Bind the original TRACE action parser to an already inventoried argument bank.
+/// The caller qualifies the exact program session and retains every argument
+/// until the returned start binds to that same bank's yielding root slab.
+///
+/// # Errors
+/// Returns the original action argument or program-generation rejection.
+#[doc(hidden)]
+pub fn start_selected_trace_action(
+    arguments: &[ProcessWord],
+    scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    vm: &dreamvm_bif_erlang::VmRegistries,
+    session: (u64, u64),
+    caller: &dreamvm_term::Pid,
+    action: dreamvm_bif_erlang::trace::SelectedMatchTraceAction,
+) -> Result<dreamvm_error::YieldingBifStart, dreamvm_bif_traits::ExceptionSpec> {
+    let backend = ResidentStatelessBifTermBackend {
+        arguments,
+        scope: std::cell::RefCell::new(scope),
+    };
+    let brand = NativeCallBrand::new();
+    let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
+    dreamvm_bif_erlang::trace::selected_match_trace_start(
+        vm, session.0, session.1, caller, action, args,
+    )
+}

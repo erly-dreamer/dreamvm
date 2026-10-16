@@ -250,7 +250,7 @@ pub mod selected_trace_expression {
 }
 mod selected_trace_primitive;
 #[doc(hidden)]
-pub use selected_trace_primitive::invoke_selected_trace_primitive;
+pub use selected_trace_primitive::{invoke_selected_trace_primitive, start_selected_trace_action};
 
 mod selected_match_spec_test;
 use selected_match_spec_test::{
@@ -42945,14 +42945,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_ref()
             .and_then(|holder| holder.primitive.as_ref())
             .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
-        let backend = ResidentStatelessBifTermBackend {
-            arguments: &primitive.arguments,
-            scope: std::cell::RefCell::new(scope),
-        };
-        let brand = NativeCallBrand::new();
-        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
-        Ok(dreamvm_bif_erlang::trace::selected_match_trace_start(
-            vm, session, generation, &self.pid, action, args,
+        Ok(start_selected_trace_action(
+            &primitive.arguments,
+            scope,
+            vm,
+            (session, generation),
+            &self.pid,
+            action,
         ))
     }
 

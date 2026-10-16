@@ -35,6 +35,17 @@ impl SelectedTracerEventContext {
         &self.registries
     }
 
+    pub(crate) fn admit_trace_transaction(
+        &self,
+    ) -> std::thread::Result<super::selected_tracer_callback::SelectedTracerAdmissionProgress> {
+        super::selected_tracer_callback::admit_selected_trace_transaction(
+            &self.code,
+            &self.bifs,
+            &self.process_bifs,
+            &self.vm,
+        )
+    }
+
     pub(crate) fn new(environment: &crate::Environment) -> Self {
         let vm = environment
             .code_server

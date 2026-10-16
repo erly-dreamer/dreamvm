@@ -9236,6 +9236,53 @@ fn service_selected_message_trace_evaluation(
                     Err(SilentFailure::Caller(failure)) => Err((failure, 0)),
                 };
             }
+            use dreamvm_bif_erlang::trace::SelectedMatchTraceAction as Action;
+            use dreamvm_ets::SelectedTraceCallOpcode as Opcode;
+            let action = match primitive.opcode {
+                Opcode::EnableTrace => Some(Action::Enable),
+                Opcode::EnableTraceFor => Some(Action::EnableFor),
+                Opcode::DisableTrace => Some(Action::Disable),
+                Opcode::DisableTraceFor => Some(Action::DisableFor),
+                Opcode::Trace => Some(Action::Trace),
+                Opcode::TraceFor => Some(Action::TraceFor),
+                _ => None,
+            };
+            if let Some(action) = action {
+                if primitive.invoked {
+                    return Err((Failure::Semantic, 0));
+                }
+                let (vm, session_id, generation) = session.ok_or((Failure::Semantic, 0))?;
+                let caller = process.pid.clone();
+                let bank = process
+                    .selected_message_trace_roots_mut(&primitive.roots)
+                    .map_err(|_| (Failure::Semantic, 0))?;
+                let start = dreamvm_interp::start_selected_trace_action(
+                    &bank.arguments,
+                    heap,
+                    vm,
+                    (session_id, generation),
+                    &caller,
+                    action,
+                );
+                match start {
+                    Ok(start) => {
+                        primitive.invoked = true;
+                        primitive.start = Some(start);
+                    }
+                    Err(
+                        dreamvm_bif_traits::ExceptionSpec::SystemLimit
+                        | dreamvm_bif_traits::ExceptionSpec::RustPanic,
+                    ) => return Err((Failure::Resource, 0)),
+                    Err(_) => {
+                        primitive.invoked = true;
+                        primitive.ready = Some(Err(()));
+                    }
+                }
+                return Ok(Step::Pending {
+                    work: 0,
+                    allocation_retry: false,
+                });
+            }
             let mut calls = 0;
             let outcome = {
                 let _caught = dreamvm_resources::CaughtDispatch::new();
@@ -18657,6 +18704,7 @@ impl LazyHostOpSender<'_> {
 pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
     native_executor: Option<&'scope dyn crate::SelectedNativeExecutor>,
     tracer_scheduler_id: Option<u32>,
+    tracer_runtime: Option<&'scope crate::selected_tracer_event::SelectedTracerEventContext>,
     dist_buf_busy_limit: Option<&'scope std::sync::atomic::AtomicU64>,
     query_router: Option<&'scope SubstrateQueryRouter>,
     beam_birth_routes: Option<&'scope Arc<[crate::spawn_child::SelectedBeamBirthRoute]>>,
@@ -27636,8 +27684,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 )
             },
         );
-        task.interp
-            .refresh_selected_current_trace_flags(resident.process().flags.trace_flags);
         let work = match &outcome {
             Ok((_, work, _)) | Err((_, work)) => *work,
         };
@@ -27646,6 +27692,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         vm.runtime_metrics.add_reductions(spent);
         task.interp
             .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+        if outcome.is_ok()
+            && let crate::task::PendingResidentOrdinarySendTrace::Filter {
+                evaluation: Some(evaluation),
+                ..
+            } = trace
+            && let Some(change) = &mut evaluation.trace_change
+        {
+            let runtime = self.tracer_runtime.ok_or((Failure::Resource, work))?;
+            change
+                .prepare(&runtime, self.services(), self.context.state.atom_table())
+                .map_err(|failure| (failure, work))?;
+            if let crate::selected_message_trace::MessageTraceChange::Waiting {
+                continuation, ..
+            } = change
+            {
+                let answer = self.with_resident_ops(heap, |ops| continuation.step(ops));
+                change.finish(answer).map_err(|failure| (failure, work))?;
+            }
+        }
+        task.interp
+            .refresh_selected_current_trace_flags(self.process().flags.trace_flags);
         outcome
     }
 
@@ -64375,6 +64442,9 @@ impl ProcessKernel {
                         arrival_retirement: Some(&mut arrival_retirement),
                         port_birth_trace_head: Some(pending_selected_host_relationship),
                         tracer_scheduler_id: selected_tracer_runtime.as_ref().map(|(_, id)| *id),
+                        tracer_runtime: selected_tracer_runtime
+                            .as_ref()
+                            .map(|(context, _)| context.as_ref()),
                         dist_buf_busy_limit: Some(dist_buf_busy_limit),
                         query_router: query_router.as_ref(),
                         beam_birth_routes: beam_birth_routes.as_ref(),
@@ -88036,6 +88106,24 @@ impl ProcessKernel {
             outcome
         });
         lease.finish();
+        if matches!(outcome, Ok(Ok(_)))
+            && let Trace::Filter {
+                evaluation: Some(evaluation),
+                ..
+            } = &mut ordinary[index]
+            && let Some(change) = &mut evaluation.trace_change
+        {
+            change
+                .prepare(&runtime, &self.services, self.state.atom_table())
+                .map_err(|_| Failure::Publication)?;
+            if let crate::selected_message_trace::MessageTraceChange::Waiting {
+                continuation, ..
+            } = change
+            {
+                let answer = self.with_resident_ops(|ops| continuation.step(ops));
+                change.finish(answer).map_err(|_| Failure::Publication)?;
+            }
+        }
         match outcome {
             Ok(Ok((complete, _, _))) => Ok(complete
                 && !ordinary
@@ -99425,6 +99513,7 @@ impl ProcessKernel {
                 arrival_retirement: None,
                 port_birth_trace_head: None,
                 tracer_scheduler_id: None,
+                tracer_runtime: None,
                 dist_buf_busy_limit: None,
                 query_router,
                 beam_birth_routes: None,
@@ -99496,6 +99585,7 @@ impl ProcessKernel {
                 arrival_retirement: None,
                 port_birth_trace_head: None,
                 tracer_scheduler_id: None,
+                tracer_runtime: None,
                 dist_buf_busy_limit: None,
                 query_router,
                 beam_birth_routes: None,
