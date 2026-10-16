@@ -174,46 +174,20 @@ pub(crate) struct ClassicExternalSocket {
 }
 
 impl ClassicExternalSocket {
-    pub(crate) fn new(fd: RawFd) -> io::Result<std::sync::Arc<Self>> {
+    pub(crate) fn new(fd: RawFd) -> io::Result<Self> {
         let descriptor = Nonowning(fd);
         let read = tokio::io::unix::AsyncFd::new(Readiness::new(descriptor, false)?)?;
         let write = tokio::io::unix::AsyncFd::new(Readiness::new(descriptor, true)?)?;
-        let socket = std::sync::Arc::new(Self {
+        descriptor.nonblocking()?;
+        Ok(Self {
             descriptor,
             read,
             write,
-        });
-        descriptor.nonblocking()?;
-        #[cfg(target_vendor = "apple")]
-        descriptor.write_integer_option(libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)?;
-        Ok(socket)
+        })
     }
 
     pub(crate) fn descriptor(&self) -> Nonowning {
         self.descriptor
-    }
-
-    pub(crate) async fn async_io<T>(
-        &self,
-        interest: tokio::io::Interest,
-        mut operation: impl FnMut() -> io::Result<T>,
-    ) -> io::Result<T> {
-        let queue = if interest.is_writable() {
-            &self.write
-        } else {
-            &self.read
-        };
-        loop {
-            match operation() {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                result => return result,
-            }
-            let mut ready = queue.readable().await?;
-            if !queue.get_ref().ready()? {
-                ready.clear_ready();
-            }
-        }
     }
 
     pub(crate) fn poll_read(
@@ -249,36 +223,12 @@ impl ClassicExternalSocket {
         cx: &mut std::task::Context<'_>,
         bytes: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
-        // Unlike the process-wide signal disposition, a per-send flag also
-        // protects embedded hosts. Apple uses SO_NOSIGPIPE at construction.
-        #[cfg(any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "freebsd",
-            target_os = "dragonfly",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "solaris",
-            target_os = "illumos",
-            target_os = "haiku",
-            target_os = "fuchsia"
-        ))]
-        let flags = nix::sys::socket::MsgFlags::MSG_NOSIGNAL;
-        #[cfg(not(any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "freebsd",
-            target_os = "dragonfly",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "solaris",
-            target_os = "illumos",
-            target_os = "haiku",
-            target_os = "fuchsia"
-        )))]
-        let flags = nix::sys::socket::MsgFlags::empty();
         loop {
-            match nix::sys::socket::send(self.descriptor.0, bytes, flags) {
+            match nix::sys::socket::send(
+                self.descriptor.0,
+                bytes,
+                nix::sys::socket::MsgFlags::empty(),
+            ) {
                 Ok(length) => return std::task::Poll::Ready(Ok(length)),
                 Err(nix::errno::Errno::EINTR) => continue,
                 Err(nix::errno::Errno::EAGAIN) => {}
