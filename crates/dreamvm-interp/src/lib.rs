@@ -74580,10 +74580,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             return Some(Err(InterpError::EtsSettlementFailed(failure)));
                         }
                     };
-                    let issuing_owner = self.cur_module.owner().dispatch_borrow();
                     let settled = if let Some(order) = navigation_order {
                         self.process
-                            .advance_ets_raw_neighbor(&request, &issuing_owner, order)
+                            .advance_ets_raw_neighbor(&request, &owner, order)
                     } else if selected
                         && candidate_live
                         && matches!(
@@ -74591,16 +74590,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             ResidentEtsOperation::NextLookup | ResidentEtsOperation::PreviousLookup
                         )
                     {
-                        self.process.select_ets_raw_lookup(&request, &issuing_owner)
+                        self.process.select_ets_raw_lookup(&request, &owner)
                     } else if selected && candidate_live {
                         self.process.finish_ets_result_in_dispatch(
                             &request,
-                            &issuing_owner,
+                            &owner,
                             candidate,
                         )
                     } else {
                         self.process
-                            .skip_ets_raw_candidate(&request, &issuing_owner, anchor_found)
+                            .skip_ets_raw_candidate(&request, &owner, anchor_found)
                     };
                     if let Err(failure) = settled {
                         if matches!(failure, ResidentEtsFailure::Allocation) {
@@ -74657,10 +74656,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             return Some(Err(InterpError::EtsSettlementFailed(failure)));
                         }
                     };
-                    let issuing_owner = self.cur_module.owner().dispatch_borrow();
                     if let Err(failure) =
                         self.process
-                            .finish_ets_result_in_dispatch(&request, &issuing_owner, end)
+                            .finish_ets_result_in_dispatch(&request, &owner, end)
                     {
                         return Some(Err(InterpError::EtsSettlementFailed(failure)));
                     }
@@ -74682,7 +74680,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             | ResidentEtsOperation::SelectCount
                             | ResidentEtsOperation::RunMatchSpec
                     ) {
-                        match self.advance_selected_ets_predicate() {
+                        match self.advance_selected_ets_predicate(&owner) {
                             Ok(()) => continue,
                             Err(error) => return Some(Err(error)),
                         }

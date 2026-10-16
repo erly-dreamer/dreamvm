@@ -959,7 +959,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             || ets.tail_call != tail
             || holder.tail_call != tail
             || !ets.owner.same_dispatch_owner(owner)
-            || !owner.same_dispatch_owner(&self.cur_module.owner().dispatch_borrow())
+            || !owner.same_owner(self.cur_module.owner())
         {
             return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
         }
@@ -969,7 +969,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     // Preserve move-only terminal owners in the existing error transport without
     // adding an allocation after predicate effects or during retry restoration.
     #[allow(clippy::result_large_err)]
-    pub(super) fn advance_selected_ets_predicate(&mut self) -> Result<(), InterpError> {
+    pub(super) fn advance_selected_ets_predicate(
+        &mut self,
+        issuing_owner: &ExecutionModuleDispatchBorrow,
+    ) -> Result<(), InterpError> {
         if self
             .process
             .prepare_ets_page_candidate()
@@ -1127,9 +1130,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process
                 .validate_ets_request_geometry(
                     &request,
-                    request
-                        .owner
-                        .same_dispatch_owner(&self.cur_module.owner().dispatch_borrow()),
+                    request.owner.same_owner(self.cur_module.owner()),
                 )
                 .map_err(InterpError::EtsSettlementFailed)?;
             let ets = self
@@ -1139,7 +1140,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .expect("validated ETS holder");
             if !ets
                 .owner
-                .same_dispatch_owner(&self.cur_module.owner().dispatch_borrow())
+                .same_owner(self.cur_module.owner())
                 || !matches!(
                     ets.stage,
                     ResidentEtsStage::FoldCallback { .. } | ResidentEtsStage::RunCallback
@@ -1190,7 +1191,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.process
             .finish_ets_match_candidate_in_dispatch(
                 &request,
-                &self.cur_module.owner().dispatch_borrow(),
+                issuing_owner,
                 matched,
             )
             .map_err(InterpError::EtsSettlementFailed)?;
