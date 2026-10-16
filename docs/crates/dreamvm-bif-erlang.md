@@ -2354,6 +2354,12 @@ destroying the program outside the registry lock. Selected `compile`, `import`, 
 apply resolution; there are no native replacement wrappers or reference-word
 lookup tables.
 
+Compiled patterns retain match-time `anchored`, offset, `notbol`, and `noteol`
+behavior. Runtime newline and BSR settings must agree with the compiled
+pattern; a conflicting convention or compile-only option raises `badarg`.
+The CLI regex differential compares these accepted and refused paths against
+pinned OTP, including anchored global continuations.
+
 Regex worker admission uses the VM-accounted native trap blocking authority,
 including its bounded worker fallback on plain scheduler threads. Saturation
 returns the exact prepared job to the original yielding continuation before

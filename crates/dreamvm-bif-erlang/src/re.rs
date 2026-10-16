@@ -11,6 +11,11 @@
 //!
 //! Behaviour vs OTP's PCRE2:
 //!
+//! - **Compiled patterns retain match-time options.** `anchored` starts at
+//!   the requested offset and applies again at each global continuation.
+//!   `notbol` and `noteol` apply to compiled patterns. Runtime newline and
+//!   BSR conventions must agree with their compile-time settings; conflicting
+//!   conventions and compile-only options raise `badarg`.
 //! - **Lookahead / lookbehind / backreferences / named groups work** --
 //!   the PCRE constructs OTP code in the wild exercises are supported.
 //! - **Subject is interpreted as UTF-8 when valid** (what OTP's `unicode`
@@ -106,15 +111,6 @@
 //!
 //! ## Bounded known divergences (probed OTP 29.0.5, fixed where tractable)
 //!
-//! - **`anchored` + `global` (bounded gap).** DREAM implements `anchored` by
-//!   prepending `\A` (absolute string start). For a single match this is
-//!   correct (anchor at the search start / `{offset, N}`). PCRE2's anchored,
-//!   however, re-anchors at each `global` continuation position, so OTP's
-//!   `re:run("aaa","a",[anchored,global])` yields three matches
-//!   (`[[{0,1}],[{1,1}],[{2,1}]]`) whereas DREAM yields one (`[[{0,1}]]`). A
-//!   faithful fix needs the anchored flag at match time, but the compiled-MP
-//!   resource deliberately stores no flags (the `\A` is baked into the regex),
-//!   so this stays a documented gap. `anchored` without `global` is correct.
 //! - **Named backref in a `re:replace` REPLACEMENT (`\g{name}`).** OTP's
 //!   replacement grammar (`re.erl::precomp_repl`) accepts ONLY numeric group
 //!   references; a named `\g{name}` drives `pick_int` into a `badmatch` and
