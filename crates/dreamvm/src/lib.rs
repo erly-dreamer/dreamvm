@@ -3027,6 +3027,7 @@ mod tests {
         );
 
         let mut vm = Vm::new();
+        load_otp_ets(&mut vm);
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("otp/lists"))
             .expect("sparse snapshot setup and order normalization use pinned lists");
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("ets_basic_test"))
@@ -3034,7 +3035,20 @@ mod tests {
 
         let result = vm
             .run_scheduled("ets_basic_test", "run", &[])
-            .expect("ets_basic_test:run/0 must complete without error");
+            .unwrap_or_else(|error| {
+                if let VmError::CallError(inner) = &error
+                    && let dreamvm_interp::InterpError::OwnedUncaughtException(exception) =
+                        inner.as_ref()
+                {
+                    panic!(
+                        "ets_basic_test:run/0 raised {:?}: {:?}, stack {:?}",
+                        exception.class(),
+                        dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                        dreamvm_etf::owned_to_etf(exception.stacktrace().clone())
+                    );
+                }
+                panic!("ets_basic_test:run/0 failed: {error}");
+            });
 
         assert_eq!(
             run_value_small(&result),
