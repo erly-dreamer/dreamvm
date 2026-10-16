@@ -78,6 +78,17 @@ impl PreparedClassicSetopts {
     }
     fn execute(&mut self) -> Result<(), erly_symbols::Atom> {
         let einval = erly_symbols::Atom::known("einval");
+        let callback = match &self.original_source {
+            crate::classic_port::ClassicResource::Connected(socket) => socket
+                .with_value(|state| Arc::clone(&state.inner().option_callback))
+                .ok(),
+            _ => None,
+        };
+        let _callback = callback.as_ref().map(|callback| {
+            callback
+                .lock()
+                .expect("socket option callback mutex poisoned")
+        });
         for (option, notice) in &mut self.entries {
             match option {
                 O::Action(A::Soft(S::HighMsgqWatermark(limit) | S::LowMsgqWatermark(limit)))

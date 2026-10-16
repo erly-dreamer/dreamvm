@@ -1147,6 +1147,10 @@ fn normalized_terminal(
 /// they are immutable for a connected socket's lifetime.
 #[derive(Clone)]
 pub(crate) struct SocketInner {
+    /// Serialize a complete synchronous SETOPTS callback with active framing.
+    /// The callback may arm the reader before later encoded options apply.
+    /// No guard crosses an await; framing takes this before its option/buffer locks.
+    pub(crate) option_callback: Arc<std::sync::Mutex<()>>,
     allocation_context: Option<dreamvm_alloc::AccountingContext>,
     port_activity: Option<dreamvm_resources::port_profile::PortActivitySource>,
     pub(crate) read_half: Arc<TokioMutex<Option<OwnedReadHalf>>>,
@@ -2178,6 +2182,7 @@ impl SocketState {
         };
         Self {
             inner: SocketInner {
+                option_callback: Arc::new(std::sync::Mutex::new(())),
                 allocation_context: dreamvm_alloc::capture_context()
                     .map(|context| context.with_category(dreamvm_alloc::AllocationCategory::Other)),
                 port_activity: None,
@@ -3185,6 +3190,10 @@ fn drain_active_frames(
     use dreamvm_resources::socket_delivery::SocketMessage;
     use std::sync::atomic::Ordering;
 
+    let _callback = inner
+        .option_callback
+        .lock()
+        .expect("socket option callback mutex poisoned");
     let packet = inner
         .packet_mode
         .lock()

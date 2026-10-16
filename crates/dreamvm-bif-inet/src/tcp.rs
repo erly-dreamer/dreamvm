@@ -4638,6 +4638,16 @@ pub fn bif_setopts_2_selected<'call>(
         Ok(Err(error)) => return selected_tcp_raise(call, error),
         Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
     };
+    let callback = lookup_socket(&resource).and_then(|socket| {
+        socket
+            .with_value(|state| Arc::clone(&state.inner().option_callback))
+            .ok()
+    });
+    let _callback = callback.as_ref().map(|callback| {
+        callback
+            .lock()
+            .expect("socket option callback mutex poisoned")
+    });
     // prim_inet encodes the complete list before touching the driver. Its
     // reversed buffer makes the first source entry the final applied value.
     for option in options.iter().rev() {

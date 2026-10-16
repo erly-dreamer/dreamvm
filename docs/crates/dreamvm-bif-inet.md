@@ -338,7 +338,14 @@ Selected `inet:close/1` installs `ok` before retiring a TCP listener, TCP
 stream, or UDP resource; a repeated close remains successful.
 Selected `inet:setopts/2` detaches the full option list before host effects
 and applies entries in the order produced by OTP's `prim_inet` option encoder.
-For repeated settings, the first source-list entry wins. The TCP and UDP
+For repeated settings, the first source-list entry wins. A connected TCP
+socket serializes this complete synchronous callback with its existing active
+reader's framing pass. A newly armed or already active reader observes the
+applied option prefix only after callback completion, including rejection;
+it cannot frame between an active arm and a later mode or packet setting.
+The same original socket gate precedes framing option and buffer locks and
+never crosses an await. OTP's `inet_ctl` SETOPTS calls `inet_set_opts` before
+its resulting `tcp_deliver` or `tcp_recv` work. The TCP and UDP
 paths share typed kernel, soft, active, and timeout setters; SCTP option
 values use the selected SCTP socket helper. Some descriptor-specific options
 still need typed effects before this route is complete. The selected UDP path
