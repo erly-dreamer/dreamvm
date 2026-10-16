@@ -850,7 +850,7 @@ running_bif_origins() ->
         receive {Worker, ready} -> ok end,
         running_termination_waiting(Worker),
         1 = erlang:trace(Worker, true, [running, {tracer, Tracer}]),
-        Worker ! go,
+        Worker ! {go, length},
         receive {Worker, done} -> ok end,
         running_termination_waiting(Worker),
         1 = erlang:trace(Worker, false, [running]),
@@ -861,6 +861,7 @@ running_bif_origins() ->
         Bif = case Mode of
             member -> {lists, member, 2};
             reverse -> {lists, reverse, 2};
+            dynamic_length -> {erlang, length, 3};
             length -> Caller
         end,
         Valid = lists:all(fun({trace, P, Edge, MFA}) ->
@@ -877,17 +878,18 @@ running_bif_origins() ->
                             (_) -> false end, Messages),
         Worker ! stop,
         Tracer ! stop
-    end, [member, reverse, length]),
+    end, [member, reverse, length, dynamic_length]),
     selected_running_bif_origins.
 
 running_bif_worker(Parent, Mode) ->
     List = lists:seq(1, 3000000),
     Parent ! {self(), ready},
-    receive go -> ok end,
+    DynamicFunction = receive {go, Function} -> Function end,
     case Mode of
         member -> false = lists:member(absent, List);
         reverse -> [3000000 | _] = lists:reverse(List, []);
-        length -> 3000000 = length(List)
+        length -> 3000000 = length(List);
+        dynamic_length -> 3000000 = erlang:apply(erlang, DynamicFunction, [List])
     end,
     Parent ! {self(), done},
     receive stop -> ok end.
