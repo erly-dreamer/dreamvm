@@ -18381,7 +18381,9 @@ fn parse_resident_ets_page_header(
                             identity,
                             Some(payload),
                         )
-                        .map(|program| (program, identity.clone(), payload.clone()))
+                        .map(|program| {
+                            (Arc::clone(program), identity.clone(), payload.clone())
+                        })
                     })
                     .map_err(|_| ())
             })
@@ -73457,6 +73459,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         identity,
                                         Some(payload),
                                     )
+                                    .cloned()
                                 })
                                 .map(|program| program.flatten())
                                 .map_err(|_| ())

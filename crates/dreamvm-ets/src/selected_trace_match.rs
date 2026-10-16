@@ -409,15 +409,18 @@ impl SelectedEtsCompiledMatchSpec {
 
     /// Recover only the exact local payload in its original VM domain.
     #[must_use]
-    pub fn from_reference(
+    pub fn from_reference<'payload>(
         vm: &dreamvm_term::VmIdentityDomain,
         identity: &dreamvm_term::Ref,
-        payload: Option<&dreamvm_term::MagicPayload>,
-    ) -> Option<Arc<SelectedTraceMatchProgram>> {
+        payload: Option<&'payload dreamvm_term::MagicPayload>,
+    ) -> Option<&'payload Arc<SelectedTraceMatchProgram>> {
         identity.local_parts(vm)?;
         let compiled = payload?.downcast_ref::<Self>()?;
-        (compiled.vm.same_vm(vm) && compiled.identity == *identity)
-            .then(|| Arc::clone(&compiled.program))
+        if compiled.vm.same_vm(vm) && compiled.identity == *identity {
+            Some(&compiled.program)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn identity(&self) -> &dreamvm_term::Ref {
