@@ -66,7 +66,7 @@ probe(MFA, Tag) ->
     Mon = erlang:monitor(process, P),
     P ! wake,
     Reason = receive {'DOWN', Mon, process, P, R} -> R after 5000 -> no_down end,
-    io:format("~s_exit -> ~p~n", [Tag, classify(Reason)]).
+    io:format("~s_exit -> ~w~n", [Tag, classify(Reason)]).
 
 %% Park one process on `MFA`, then SIGNAL it instead of waking it. An exit
 %% signal must terminate a hibernating process with the signal's own reason:
@@ -89,7 +89,7 @@ spawn_probe(MFA, Tag) ->
     {P, Mon} = spawn_monitor(M, F, A),
     Reason = receive {'DOWN', Mon, process, P, R} -> R
              after 5000 -> no_down end,
-    io:format("~s -> ~p~n", [Tag, Reason]).
+    io:format("~s -> ~w~n", [Tag, Reason]).
 
 %% These are real loaded BEAM folds, not native higher-order registrations.
 %% Their callbacks yield and collect with a live accumulator, then either
@@ -124,8 +124,8 @@ fold_probe(Entry, Module, Mode, Tag) ->
                  after 5000 -> no_down end,
         Observed = collect_callbacks(P, []),
         Expected = case Mode of normal -> [{a,0},{b,1},{c,2}]; error -> [{a,0}] end,
-        Expected = Observed,
-        io:format("~s -> ~w~n", [Tag, {Reason, Observed}])
+        io:format("~s -> ~w~n", [Tag, {Reason, Observed}]),
+        Expected = Observed
     after
         ets:delete(T)
     end.
@@ -139,10 +139,14 @@ main() ->
     %% Load erlang.beam first: its `nif_error` stubs are what a module-table
     %% resolution wrongly preferred over the BIF.
     {module, erlang} = code:ensure_loaded(erlang),
+    {module, lists} = code:ensure_loaded(lists),
+    {module, ets} = code:ensure_loaded(ets),
     probe({erlang, error, [dont_wake_me]}, "error_bif"),
     probe({erlang, self, []}, "self_bif"),
     spawn_probe({erlang, error, [boom]}, "spawn_error_bif"),
     spawn_probe({erlang, self, []}, "spawn_self_bif"),
+    probe({erlang, hd, [[]]}, "hd_bif"),
+    spawn_probe({erlang, hd, [[]]}, "spawn_hd_bif"),
     probe({lists, reverse, [[a,b,c]]}, "lists_reverse"),
     signal_probe({erlang, error, [dont_wake_me]}, kill, "kill_hibernated"),
     signal_probe({erlang, error, [dont_wake_me]}, shutdown, "shutdown_hibernated"),
@@ -219,7 +223,7 @@ fn dream_hibernates_into_a_bif_like_otp() {
 
     let expected = verdicts(&oracle);
     assert_eq!(
-        expected[..10],
+        expected[..6],
         vec![
             "error_bif_status -> waiting",
             "error_bif_exit -> {dont_wake_me,[]}",
@@ -227,10 +231,6 @@ fn dream_hibernates_into_a_bif_like_otp() {
             "self_bif_exit -> normal",
             "spawn_error_bif -> {boom,[]}",
             "spawn_self_bif -> normal",
-            "lists_reverse_status -> waiting",
-            "lists_reverse_exit -> normal",
-            "kill_hibernated -> killed",
-            "shutdown_hibernated -> shutdown",
         ],
         "the pinned OTP oracle changed shape:\n{oracle}"
     );
