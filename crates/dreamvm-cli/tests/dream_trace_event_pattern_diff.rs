@@ -622,3 +622,29 @@ TRACE_ACTION={named,trace_for,true,[{send,hit,{trace_for,false,true}}]}
 "#,
     );
 }
+
+#[test]
+fn send_message_tracer_actions_match_pinned_otp() {
+    committed_trace_control(
+        "message_trace_tracers",
+        "TRACE_TRACER={default,pid,true,[],[{send,hit}]}\n\
+TRACE_TRACER={default,module,true,[],[{send,hit}]}\n\
+TRACE_TRACER={default,invalid,false,[{send,hit,'EXIT'}],[]}\n\
+TRACE_TRACER={named,pid,false,[{send,hit,'EXIT'}],[]}\n\
+TRACE_TRACER={named,module,false,[{send,hit,'EXIT'}],[]}\n\
+TRACE_TRACER={named,invalid,false,[{send,hit,'EXIT'}],[]}\n",
+    );
+}
+
+#[test]
+fn receive_message_tracer_actions_are_rejected_like_pinned_otp() {
+    committed_trace_control(
+        "receive_trace_tracers",
+        "RECEIVE_TRACER={default,pid,badarg}\n\
+RECEIVE_TRACER={default,module,badarg}\n\
+RECEIVE_TRACER={default,invalid,badarg}\n\
+RECEIVE_TRACER={named,pid,badarg}\n\
+RECEIVE_TRACER={named,module,badarg}\n\
+RECEIVE_TRACER={named,invalid,badarg}\n",
+    );
+}

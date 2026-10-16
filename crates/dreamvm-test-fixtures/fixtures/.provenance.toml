@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-16T21:50:16Z"
-git_commit       = "accd1aba9b9d0b08162b4e2467010bf24eb1b20a"
+generated_at     = "2026-10-17T03:53:09Z"
+git_commit       = "040a08f89cb2262e16e55613fa626977081529d5"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -468,7 +468,7 @@ tpl_whitelist = "1cae2606ac2a32d6df455f7f11903a1b8b3be7aa191bfe717c1bcbae4d6abb2
 tpl_xmod_callee = "9bab2d6bf47951ef781bfd64db0da7fbf5a862f59c91609d7480b23435dc9269"
 tpl_xmod_driver = "70e64fa475d30cea950407207feb352231c67b3775399334016ea6ed04c52f9b"
 tprof_driver = "ff161f89432982de983f2a7ba0d4098c68b4ec1e7a1850f97ca0300d8e41f73c"
-trace_events = "8634af7f52ff3a4b4ba1e817249273feaac436585075acbab1aa5470959b8616"
+trace_events = "b07b2c896989c85f5d131693e4b50928cd8a200db284850d6d88fd5b6b6d555a"
 trace_info_readback = "3c823f058eb839fb90cca5694083a7b72b7d9a5afec9b1d7d723931537c810cb"
 trace_matchspec = "098fabdc15cf13fb2b134ca20c7919868fe061a32e91cfe86eb679b159d5d98c"
 trace_o2_events = "2361319b104cb1c8a747118b29b41a7886e262e811739cca98b6dd0b7fee6364"

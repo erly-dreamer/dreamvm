@@ -3751,8 +3751,25 @@ An original receive holder also defers BEAM owner transfer while this kernel
 owns its prepared batch. General Service remains local and clears the holder
 only after settlement; binding nominations retry and offline evacuation cannot
 acknowledge the retained transaction as absent.
-Nonempty receive match specs remain pending. Registered custom module tracers
-use the same admitted batch and target-owner publication contract.
+Receive match specs run through the existing TRACE evaluator with a dedicated
+process-owned primitive bank before batch publication. The compiler rejects
+process-dependent receive actions, including trace changes, as OTP does.
+Registered custom module tracers use the same admitted batch and target-owner
+publication contract.
+
+Send match-spec trace actions reuse the original yielding trace parser and
+target-owner trace-change continuation. Their primitive destination projects
+canonical PID and Port identities from that same bank and detaches module
+State through the original heap scope before releasing the slab seat. Once the
+program completes, the send owner reads the original session's live flags and
+tracer association once, then retains those values through event publication
+retries. Session and program membership remain frozen from initial admission.
+The accepted default-session process and built-in `erl_tracer` tuple forms
+therefore route the triggering event to the new tracer. Invalid tracer targets
+and named-session tracer replacements preserve the evaluator's `'EXIT'` result.
+Actions that remove the originating association during evaluation remain
+unqualified: absence is an explicit semantic refusal, never a fallback to the
+stale destination. Broader removal semantics need source-backed qualification.
 
 Selected BEAM sends use one destination transaction for the `Send` opcode and
 `erlang:send/2,3`. It retains the authored target for ordinary tracing while

@@ -9416,17 +9416,27 @@ fn advance_selected_send_trace_filter(
             {
                 return Err((Failure::Semantic, work));
             }
-            let silent = vm
-                .trace
-                .read()
-                .unwrap()
-                .get(route.session_id)
-                .and_then(|session| session.selected_tracees.get(&process.pid))
-                .map_or(route.flags, |(flags, _, _)| *flags)
-                & dreamvm_trace::flags::TRACE_SILENT
-                != 0;
+            // OTP's trace_send_session uses the same session reference after
+            // running the program, including its changed tracer and flags.
+            let association = if outcome.emit {
+                Some(
+                    vm.trace
+                        .read()
+                        .unwrap()
+                        .get(route.session_id)
+                        .and_then(|session| session.selected_tracees.get(&process.pid))
+                        .and_then(|(flags, association, _)| {
+                            association
+                                .destination()
+                                .map(|destination| (*flags, destination))
+                        })
+                        .ok_or((Failure::Semantic, work))?,
+                )
+            } else {
+                None
+            };
             let Trace::Filter {
-                route,
+                route: _,
                 mut recipe,
                 evaluation,
             } = std::mem::replace(trace, Trace::Dropped)
@@ -9440,14 +9450,16 @@ fn advance_selected_send_trace_filter(
                 crate::host_attachment::retire_panic_contained(payload);
                 return Err((Failure::Resource, work));
             }
-            if outcome.emit && !silent {
+            if let Some((flags, destination)) = association
+                && flags & dreamvm_trace::flags::TRACE_SILENT == 0
+            {
                 recipe.set_timestamp(dreamvm_trace::message::snapshot_timestamp(
-                    dreamvm_trace::flags::ts_type(route.flags),
+                    dreamvm_trace::flags::ts_type(flags),
                 ));
                 *trace = Trace::Recipe {
-                    tracer: route.destination,
+                    tracer: destination,
                     recipe: recipe.with_match_spec_result(result),
-                    flags: route.flags,
+                    flags,
                 };
             }
             Ok((true, work, false))

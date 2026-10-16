@@ -236,11 +236,12 @@ backlog](../../process/backlog.md). The limits that affect this design are:
 
 - `trace_file_drv` is absent. File-backed `dbg`, `fprof:apply/3`, and
   `mix profile.fprof` entry points cannot attach yet.
-- A `send` or `'receive'` pattern is honored as an on/off switch and read back
-  verbatim, but a match-spec list on it does not yet filter the events: every
-  message the process flag admits is reported. `trace:send(S, false, [])` and
-  `trace:send(S, true, [])` behave as on the pinned OTP; a narrowing match spec
-  currently behaves as `true`.
+- Send and receive match specs filter admitted events through the shared TRACE
+  evaluator. Send trace-changing actions retain the originating session and
+  program selection, then use its post-program flags and tracer. The accepted
+  process and built-in `erl_tracer` tuple replacements target the triggering
+  event too. Removal of the originating association during evaluation remains
+  unqualified and is an explicit refusal instead of stale-destination delivery.
 - A concrete port trace target is accepted but does not install live port
   tracing. The `ports`, `running_procs`, `running_ports`, and `scheduler_id`
   flags are stored and read back without their corresponding event behavior.

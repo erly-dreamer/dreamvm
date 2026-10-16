@@ -13,7 +13,7 @@
 -export([enable_receive_trace/2, enable_send_trace/2, builtin_module_trace/2]).
 -export([open_ip_tracer/1, ip_tracer_owner/0, send_via_ip_tracer/3]).
 -export([run_chain/1, chain_f/1, chain_g/1, chain_h/1]).
--export([message_process_dump/0, message_dump_worker/1, trace_wrapper_calls/0, message_trace_actions/0]).
+-export([message_process_dump/0, message_dump_worker/1, trace_wrapper_calls/0, message_trace_actions/0, message_trace_tracers/0, receive_trace_tracers/0]).
 
 -export([reject_bytecode_tracer/0, enabled/3, trace/5]).
 
@@ -292,3 +292,94 @@ message_trace_action(Session, Named, Mode) ->
     P ! stop,
     receive {'DOWN',Watch,process,P,normal} -> ok after 5000 -> error(exit_timeout) end,
     io:format("TRACE_ACTION=~w~n", [{Named,Mode,lists:member(procs,After),Events}]).
+
+%% Tracer tuple actions can reroute the triggering send. Invalid tuples and
+%% named-session tracer replacements instead yield the original EXIT result.
+message_trace_tracers() ->
+    lists:foreach(fun(Named) ->
+        lists:foreach(fun(Kind) -> message_trace_tracer(Named, Kind) end,
+                      [pid, module, invalid])
+    end, [default, named]),
+    ok.
+
+message_trace_tracer(Named, Kind) ->
+    Parent = self(),
+    Other = spawn(fun() -> wrapper_collect([]) end),
+    {P, Watch} = spawn_monitor(?MODULE, message_dump_worker, [Parent]),
+    Session = case Named of
+        default -> default;
+        named -> trace:session_create(message_tracers, Parent, [])
+    end,
+    Tracer = case Kind of
+        pid -> {tracer, Other};
+        module -> {tracer, erl_tracer, Other};
+        invalid -> {tracer, 42}
+    end,
+    Spec = [{['_',hit],[],[{message,{trace,[],{const,[Tracer]}}}]}],
+    case Session of
+        default ->
+            1 = erlang:trace_pattern(send, Spec, []),
+            1 = erlang:trace(P, true, [send]);
+        _ ->
+            1 = trace:send(Session, Spec, []),
+            1 = trace:process(Session, P, true, [send])
+    end,
+    P ! send,
+    receive {done,P} -> ok after 10000 -> error(worker_timeout) end,
+    receive hit -> ok after 10000 -> error(payload_timeout) end,
+    Ref = erlang:trace_delivered(P),
+    receive {trace_delivered,P,Ref} -> ok after 10000 -> error(trace_timeout) end,
+    OldEvents = message_dump_events(P, Parent),
+    Info = case Session of
+        default -> erlang:trace_info(P, tracer);
+        _ -> trace:info(Session, P, tracer)
+    end,
+    Other ! {finish, Parent},
+    Raw = receive {events, Messages} -> Messages
+          after 5000 -> error(collector_timeout)
+          end,
+    NewEvents = lists:map(fun
+        ({trace, Tracee, send, Message, Target})
+          when Tracee =:= P, Target =:= Parent -> {send,Message};
+        ({trace, Tracee, send, Message, Target, Result})
+          when Tracee =:= P, Target =:= Parent -> {send,Message,Result}
+    end, Raw),
+    case Session of
+        default ->
+            1 = erlang:trace(P, false, [all]),
+            1 = erlang:trace_pattern(send, true, []);
+        _ -> true = trace:session_destroy(Session)
+    end,
+    P ! stop,
+    receive {'DOWN',Watch,process,P,normal} -> ok after 5000 -> error(exit_timeout) end,
+    io:format("TRACE_TRACER=~w~n",
+              [{Named,Kind,Info =:= {tracer,Other},OldEvents,NewEvents}]).
+
+%% Receive TRACE programs have no current process for trace-changing actions.
+receive_trace_tracers() ->
+    lists:foreach(fun(Named) ->
+        Session = case Named of
+            default -> default;
+            named -> trace:session_create(receive_tracers, self(), [])
+        end,
+        lists:foreach(fun(Kind) ->
+            Tracer = case Kind of
+                pid -> {tracer, self()};
+                module -> {tracer, erl_tracer, self()};
+                invalid -> {tracer, 42}
+            end,
+            Spec = [{['_','_','_'],[],[{message,{trace,[],{const,[Tracer]}}}]}],
+            Result = try
+                case Session of
+                    default -> erlang:trace_pattern('receive', Spec, []);
+                    _ -> trace:recv(Session, Spec, [])
+                end
+            catch error:Reason -> Reason end,
+            io:format("RECEIVE_TRACER=~w~n", [{Named,Kind,Result}])
+        end, [pid,module,invalid]),
+        case Session of
+            default -> ok;
+            _ -> true = trace:session_destroy(Session)
+        end
+    end, [default,named]),
+    ok.

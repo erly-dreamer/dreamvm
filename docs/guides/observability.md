@@ -65,6 +65,26 @@ including tracer-module checks. Tracing `lists:keyfind/3` can therefore report
 calls made by tracing setup itself. Use `{message, {caller}}` to distinguish
 those calls from the work you want to observe.
 
+Message tracing accepts per-session patterns through `trace:send/3` and
+`trace:recv/3`. The default-session equivalent uses
+`erlang:trace_pattern(send | 'receive', Spec, [])`. A send pattern matches
+`[Destination, Message]`; a receive pattern matches `[Node, Sender, Message]`.
+For example, report only sends of `hit`, with an extra result field:
+
+```erlang
+erlang:trace_pattern(send,
+    [{['_', hit], [], [{message, tagged}]}], []).
+```
+
+Send bodies also support `silent`, `process_dump`, and trace-flag actions.
+A default-session `{trace, [], {const, [{tracer, OtherPid}]}}` action changes
+the tracer for the triggering event as well as later events. The built-in
+`{tracer, erl_tracer, OtherPid}` form behaves the same way. Named sessions
+reject these tracer replacements through the match-spec action's `'EXIT'`
+result. Receive patterns reject trace-changing actions at installation.
+These supported forms do not qualify actions that remove the originating
+trace association during its own event evaluation.
+
 A clause head describes argument positions with a list or tuple, or uses
 `'_'` or a sole variable such as `'$1'` to match the whole argument set.
 Argument lists must end in `[]` or the wildcard tail `'_'`. Other root heads

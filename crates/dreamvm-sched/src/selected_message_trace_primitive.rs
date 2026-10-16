@@ -289,6 +289,48 @@ impl YieldingResumeDestination for MessageTracePrimitiveDestination<'_, '_> {
         Err(Failure::BackendInvariant)
     }
 
+    fn etf_identity(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<dreamvm_error::YieldingEtfIdentity>, Failure> {
+        let word = self.roots()?.word(root)?;
+        self.scope
+            .with_term_ref(word, |term| {
+                if let Some(port) = term.as_port()? {
+                    return Ok(Some(dreamvm_error::YieldingEtfIdentity::Port(port)));
+                }
+                Ok(term
+                    .with_pid(Clone::clone)?
+                    .map(dreamvm_error::YieldingEtfIdentity::Pid))
+            })
+            .map_err(|_| Failure::Projection)?
+            .map_err(|_: dreamvm_term::RegionSetTermProjectionRejection| Failure::Projection)
+    }
+
+    fn take_owned_roots(&mut self, roots: &[YieldingRootId]) -> Result<Vec<OwnedTerm>, Failure> {
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(roots.len())
+            .map_err(|_| Failure::Allocation)?;
+        for root in roots {
+            words.push(self.roots()?.word(*root)?);
+        }
+        // Detach under the original bank and scope, releasing its slab seats
+        // only after the complete immutable cohort exists.
+        let owned = self
+            .scope
+            .detach_owned_term_cohort(self.lease, &words)
+            .map_err(|_| Failure::Build)?
+            .into_exact_terms();
+        if owned.len() != roots.len() {
+            return Err(Failure::BackendInvariant);
+        }
+        for root in roots {
+            self.roots()?.release(*root)?;
+        }
+        Ok(owned)
+    }
+
     fn atom_identity(
         &mut self,
         root: YieldingRootId,
