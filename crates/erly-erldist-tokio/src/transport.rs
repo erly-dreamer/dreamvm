@@ -924,7 +924,10 @@ mod tests {
             .expect("live connection")
             .prepare_preencoded_send(PreparedDistSend::new(
                 from,
-                PreparedDistSendTarget::RegName(Atom::known("registered_server")),
+                PreparedDistSendTarget::RegName {
+                    name: Atom::known("registered_server"),
+                    priority: false,
+                },
                 None,
                 message,
             ))
