@@ -428,6 +428,14 @@ division still projects both operands left-to-right before conversion and
 terminal selection. Float and boxed controls include this DTO/setup cost.
 Mixed arithmetic is unchanged; this peer is not the ordinary policy.
 
+The maintained fixed-work consumer at
+`scripts/perf-rigs/small_integer_float_providers.escript` dynamically
+applies `math:sqrt/1`, `erlang:float/1`, and `erlang:'/'/2` once per
+cycle in `small`, `float`, and `boxed` modes. It checks every result
+against independent IEEE-754 bits; the Float and boxed modes retain
+the full non-Small fallback paths. This is private measurement
+tooling, not a public API or behavior change.
+
 The selected `math` NIF family projects numeric arguments from execution
 words, performs the operation on detached `f64` values, and builds the float
 result in the destination transaction. Big integers outside the finite double
