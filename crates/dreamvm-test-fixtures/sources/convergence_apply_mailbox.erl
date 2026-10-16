@@ -19,7 +19,10 @@
 %%     move the save pointer; an apply does not touch it.
 %%   erts/emulator/beam/erl_bif_info.c  process_info_aux (am_message_queue_len)
 -module(convergence_apply_mailbox).
--export([run/0, take/1, take_wait/1, take_wait_started/1, post_send/0, queue_len/0, send_three/0]).
+-export([run/0, take/1, take_wait/1, take_wait_started/1, post_send/0, queue_len/0, send_three/0,
+         priority_trace_wait/1, priority_trace_readback/0,
+         start_priority_trace_control/1, priority_trace_control_result/0,
+         run_priority_trace_handoff/0]).
 
 run() ->
     Self = self(),
@@ -129,3 +132,79 @@ take_wait(Tag) -> receive {Tag, Value} -> Value end.
 take_wait_started(Tag) ->
     self() ! {started, Tag},
     take_wait(Tag).
+
+
+%% The same controller drives the ordinary OTP worker and the native same-pid
+%% apply consumer. Its ready message is issued by the applied target while the
+%% original parent is parked. Receive tracing observes arrival, independently
+%% of the later selective receive and native mailbox consumption.
+priority_trace_wait(Controller) ->
+    Alias = alias([priority]),
+    Controller ! {handoff_ready, self(), Alias},
+    receive handoff_release -> priority_trace_readback() end.
+
+priority_trace_readback() ->
+    {priority_messages, true} = process_info(self(), priority_messages),
+    {self(), get(handoff_dictionary), true}.
+
+start_priority_trace_control(Target) ->
+    spawn(fun() -> priority_trace_control(Target) end).
+
+priority_trace_control(Target) ->
+    receive {handoff_ready, Target, Alias} ->
+        First = spawn(fun() -> handoff_trace_sink([]) end),
+        Second = spawn(fun() -> handoff_trace_sink([]) end),
+        1 = erlang:trace(Target, true, ['receive', {tracer, First}]),
+        Target ! handoff_before,
+        handoff_trace_barrier(Target),
+        1 = erlang:trace(Target, false, [all]),
+        1 = erlang:trace(Target, true, ['receive', {tracer, Second}]),
+        ok = erlang:send(Alias, handoff_priority, [priority]),
+        Target ! handoff_after,
+        Target ! handoff_release,
+        handoff_trace_barrier(Target),
+        1 = erlang:trace(Target, false, [all]),
+        [{trace, Target, 'receive', handoff_before}] = handoff_trace_events(First),
+        [{trace, Target, 'receive', handoff_priority},
+         {trace, Target, 'receive', handoff_after},
+         {trace, Target, 'receive', handoff_release}] = handoff_trace_events(Second),
+        Target ! {handoff_control, ok}
+    end.
+
+handoff_trace_barrier(Target) ->
+    Ref = erlang:trace_delivered(Target),
+    receive {trace_delivered, Target, Ref} -> ok end.
+
+handoff_trace_sink(Events) ->
+    receive
+        {handoff_events, From} -> From ! {handoff_events, lists:reverse(Events)};
+        Event -> handoff_trace_sink([Event | Events])
+    end.
+
+handoff_trace_events(Tracer) ->
+    Tracer ! {handoff_events, self()},
+    receive {handoff_events, Events} -> Events end.
+
+priority_trace_control_result() ->
+    receive {handoff_control, Result} -> Result end.
+
+%% This is the pinned OTP counterpart. The Rust consumer replaces only this
+%% worker's outer body, including its receives after the applied child returns.
+run_priority_trace_handoff() ->
+    Parent = self(),
+    Worker = spawn(fun() ->
+        put(handoff_dictionary, retained),
+        self() ! handoff_unread,
+        receive {handoff_controller, Controller} ->
+            {Self, retained, true} = priority_trace_wait(Controller),
+            true = Self =:= self(),
+            {Self, retained, true} = priority_trace_readback(),
+            [handoff_priority, handoff_unread, handoff_before, handoff_after] =
+                [receive Message -> Message end || _ <- lists:seq(1, 4)],
+            ok = priority_trace_control_result(),
+            Parent ! handoff_complete
+        end
+    end),
+    Controller = start_priority_trace_control(Worker),
+    Worker ! {handoff_controller, Controller},
+    receive handoff_complete -> ok end.

@@ -153,6 +153,117 @@ fn async_apply_preserves_dictionary_group_leader_mailbox_and_parent_roots() {
 }
 
 #[test]
+fn same_pid_apply_preserves_priority_mail_and_trace_takeover() {
+    use dreamvm_nif::SelectedEncodeSource;
+    use erly_etf::Term;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // The same controller and child execute under pinned OTP. Only the outer
+    // worker body is replaced by the real Rust process below.
+    let fixture = dreamvm_test_fixtures::fixture_path("convergence_apply_mailbox");
+    let oracle = std::process::Command::new("timeout")
+        .args(["15", "mise", "exec", "--", "erl", "+S", "2:2", "-noshell", "-pa"])
+        .arg(fixture.parent().unwrap())
+        .args([
+            "-eval",
+            r#"ok = convergence_apply_mailbox:run_priority_trace_handoff(), io:format("HANDOFF=ok~n"), halt()."#,
+        ])
+        .output()
+        .expect("run the pinned OTP trace takeover consumer");
+    assert!(oracle.status.success(), "OTP handoff failed: {oracle:?}");
+    assert_eq!(oracle.stdout, b"HANDOFF=ok\n");
+
+    let runtime = runtime_with_loaded_modules(
+        &["convergence_apply_mailbox", "convergence_apply_pdict"],
+        &["lists", "erlang", "erts_internal"],
+        None,
+    );
+    let node = runtime.node();
+    let (start, controller) = tokio::sync::oneshot::channel();
+    let (done, received) = std::sync::mpsc::channel();
+    let resumed = Arc::new(AtomicUsize::new(0));
+    let body_resumed = Arc::clone(&resumed);
+    let target = node
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            let controller = controller.await.expect("original controller admitted");
+            context
+                .apply(
+                    atom("convergence_apply_pdict"),
+                    atom("write"),
+                    vec![name("handoff_dictionary"), name("retained")],
+                )
+                .await
+                .unwrap();
+            context
+                .send(context.self_pid(), atom("handoff_unread"))
+                .unwrap();
+            let result = context
+                .apply(
+                    atom("convergence_apply_mailbox"),
+                    atom("priority_trace_wait"),
+                    vec![controller],
+                )
+                .await
+                .unwrap();
+            assert_eq!(body_resumed.fetch_add(1, Ordering::SeqCst), 0);
+            let expected = Term::Tuple(vec![
+                Term::Pid(context.self_pid().to_erly()),
+                Term::Atom(atom("retained")),
+                Term::Atom(atom("true")),
+            ]);
+            assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), expected);
+            let readback = context
+                .apply(
+                    atom("convergence_apply_mailbox"),
+                    atom("priority_trace_readback"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            assert_eq!(dreamvm_etf::owned_to_etf(readback).unwrap(), expected);
+            for message in [
+                "handoff_priority",
+                "handoff_unread",
+                "handoff_before",
+                "handoff_after",
+            ] {
+                assert!(matches!(context.recv::<Atom>().await,
+                    Some(dreamvm_messaging::Delivery::Info(actual)) if actual == atom(message)));
+            }
+            let control = context
+                .apply(
+                    atom("convergence_apply_mailbox"),
+                    atom("priority_trace_control_result"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(control).unwrap(),
+                Term::Atom(atom("ok"))
+            );
+            done.send(()).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    let admitted = node
+        .eval_selected_sources_blocking(
+            "convergence_apply_mailbox",
+            "start_priority_trace_control",
+            vec![SelectedEncodeSource::from_owned(target.pid().clone())],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    start
+        .send(admitted)
+        .expect("original body awaits controller");
+    received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("original native process completes trace takeover and priority receive");
+    assert_eq!(resumed.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn async_caught_apply_preserves_exception_class_reason_stack_and_live_parent() {
     let runtime = runtime();
     let (done, received) = std::sync::mpsc::channel();
