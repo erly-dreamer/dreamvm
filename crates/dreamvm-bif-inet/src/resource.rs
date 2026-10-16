@@ -125,6 +125,30 @@ impl std::os::fd::AsRawFd for SocketDescriptor {
     }
 }
 
+/// Re-poll a read or write that failed with a transient errno.
+///
+/// `inet_drv.c` never reports `EAGAIN`/`EWOULDBLOCK` to the socket owner: the
+/// input callback answers 0 and stays armed, send and accept do the same, and
+/// send also loops on `EINTR` (`tcp_inet_input`, `tcp_sendv`, `tcp_inet_ctl`
+/// accept). A read or write here that surfaces either must therefore retry
+/// (`Interrupted`) or re-arm (`WouldBlock`) rather than become a
+/// `{tcp_error, S, Reason}` or `{error, Reason}`.
+fn poll_retrying_transient<T>(
+    cx: &mut Context<'_>,
+    mut attempt: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<T>>,
+) -> Poll<std::io::Result<T>> {
+    loop {
+        match attempt(cx) {
+            Poll::Ready(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Poll::Ready(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// A connected classic-socket read half. Delegates `AsyncRead` to the concrete
 /// TCP or Unix half so the framing and active-mode reader code is unaware of the
 /// address family.
@@ -141,9 +165,10 @@ impl AsyncRead for OwnedReadHalf {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            OwnedReadHalf::Tcp(s) => Pin::new(s).poll_read(cx, buf),
-            OwnedReadHalf::Unix(s) => Pin::new(s).poll_read(cx, buf),
+        let this = self.get_mut();
+        poll_retrying_transient(cx, |cx| match this {
+            OwnedReadHalf::Tcp(s) => Pin::new(&mut *s).poll_read(cx, buf),
+            OwnedReadHalf::Unix(s) => Pin::new(&mut *s).poll_read(cx, buf),
             OwnedReadHalf::External(socket) => {
                 let length = std::task::ready!(socket.poll_read(cx, buf.initialize_unfilled()))?;
                 buf.advance(length);
@@ -247,10 +272,11 @@ impl AsyncWrite for OwnedWriteHalf {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut().0.as_mut() {
+        let this = self.get_mut();
+        poll_retrying_transient(cx, |cx| match this.0.as_mut() {
+            Some(WriteHalfKind::Tcp(s)) => Pin::new(&mut *s).poll_write(cx, buf),
+            Some(WriteHalfKind::Unix(s)) => Pin::new(&mut *s).poll_write(cx, buf),
             Some(WriteHalfKind::External(s)) => s.poll_write(cx, buf),
-            Some(WriteHalfKind::Tcp(s)) => Pin::new(s).poll_write(cx, buf),
-            Some(WriteHalfKind::Unix(s)) => Pin::new(s).poll_write(cx, buf),
             Some(WriteHalfKind::Registered(socket, _)) => loop {
                 let mut ready = std::task::ready!(socket.poll_write_ready(cx))?;
                 match ready.try_io(|socket| std::io::Write::write(&mut socket.get_ref(), buf)) {
@@ -821,7 +847,13 @@ impl DatagramSocket {
     /// source address.
     pub(crate) async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            DatagramSocket::External(s) => std::future::poll_fn(|cx| s.poll_read(cx, buf)).await,
+            DatagramSocket::External(s) => {
+                s.async_io(tokio::io::Interest::READABLE, || {
+                    nix::sys::socket::recv(s.as_raw_fd(), buf, nix::sys::socket::MsgFlags::empty())
+                        .map_err(std::io::Error::from)
+                })
+                .await
+            }
             DatagramSocket::Inet(s) => s.recv(buf).await,
             DatagramSocket::Registered(s) => {
                 s.async_io(tokio::io::Interest::READABLE, |socket| {
