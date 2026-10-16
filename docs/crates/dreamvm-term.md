@@ -7,6 +7,10 @@ buffer. Map keys remain fixed borrowed inputs, with the complete strict-order
 check before any mutation or value projection. Exact child storage and each
 foreign-handle check precede the original node publication.
 
+The B5 storage tests live in the private `storage/tests.rs` child module.
+Their module paths and access to the original checked storage kernel stay
+unchanged; the extraction does not add an owner or alter term behavior.
+
 Resident HAMT origin descriptors retain their key/value words in one fixed
 array inside the existing private record. Record extent, child offsets and
 slot-generation qualification stay unchanged. Point updates and promotion
