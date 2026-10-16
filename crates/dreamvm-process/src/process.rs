@@ -3969,6 +3969,7 @@ pub struct ProcessRareState {
     timer_cancellations: Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>>,
     /// Exact active refs or sole paused payloads owned by this recipient.
     pub recipient_bif_timers: Option<Arc<RecipientBifTimerCohort>>,
+    paused_receive_timer: Option<dreamvm_timer::PausedTimer>,
     parked_process_dictionary: Option<NativeDictionaryStorage>,
     /// Process-local sequential-trace Lamport counter.
     ///
@@ -4261,6 +4262,7 @@ impl ProcessRareState {
         let Self {
             timer_cancellations,
             recipient_bif_timers,
+            paused_receive_timer,
             parked_process_dictionary,
             seq_trace_clock,
             seq_trace_lastcnt,
@@ -4330,6 +4332,9 @@ impl ProcessRareState {
         let _: &Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>> =
             timer_cancellations;
         let _: &Option<Arc<RecipientBifTimerCohort>> = recipient_bif_timers;
+        let _: &Option<dreamvm_timer::PausedTimer> = paused_receive_timer;
+        let _: fn(&dreamvm_timer::PausedTimer) =
+            dreamvm_timer::PausedTimer::assert_detached_root_contract;
         let _: fn(&RecipientBifTimerCohort) =
             RecipientBifTimerCohort::assert_detached_root_contract;
         let _: fn(&ResidentBifTimer) = ResidentBifTimer::assert_detached_root_contract;
@@ -4453,6 +4458,7 @@ impl ProcessRareState {
         Self {
             timer_cancellations: None,
             recipient_bif_timers: None,
+            paused_receive_timer: None,
             parked_process_dictionary: None,
             seq_trace_clock: 0,
             seq_trace_lastcnt: 0,
@@ -9824,6 +9830,28 @@ impl Process {
         Arc::downgrade(&owner)
     }
 
+    /// Observe an unfired original receive deadline and its moved-home receipt.
+    #[doc(hidden)]
+    pub fn receive_timer_pause_snapshot(
+        &self,
+    ) -> Option<(DreamRef, Option<dreamvm_timer::TimerWheelRetirementReceipt>)> {
+        if self.receive_timed_out.is_some() {
+            return None;
+        }
+        let reference = self.receive_timer.as_ref()?;
+        let receipt = self
+            .rare_opt()
+            .and_then(|rare| rare.timer_cancellations.as_ref())
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .flatten()
+                    .find(|entry| entry.timer_ref == *reference)
+            })
+            .map(|entry| entry.retirement.clone());
+        Some((reference.clone(), receipt))
+    }
+
     /// Snapshot only active timer identities before admitting a complete pause.
     #[doc(hidden)]
     #[allow(clippy::result_unit_err)]
@@ -9854,6 +9882,25 @@ impl Process {
         reference: &DreamRef,
         timer: Option<dreamvm_timer::PausedTimer>,
     ) {
+        if self.receive_timer.as_ref() == Some(reference) {
+            if let Some(timer) = timer {
+                assert_eq!(timer.original_ref(), reference);
+                assert_eq!(timer.kind(), dreamvm_timer::DeliveryKind::ReceiveTimeout);
+                assert!(
+                    self.receive_timed_out.is_none(),
+                    "a committed expiry cannot pause"
+                );
+                self.receive_timer = None;
+                assert!(
+                    self.rare_mut()
+                        .paused_receive_timer
+                        .replace(timer)
+                        .is_none(),
+                    "one original receive timer"
+                );
+            }
+            return;
+        }
         let Some(cohort) = self
             .rare_opt()
             .and_then(|rare| rare.recipient_bif_timers.as_ref())
@@ -9919,7 +9966,11 @@ impl Process {
     /// Number of sole paused payloads to admit before final release.
     #[doc(hidden)]
     pub fn recipient_paused_timer_count(&self) -> usize {
-        self.rare_opt()
+        usize::from(
+            self.rare_opt()
+                .is_some_and(|rare| rare.paused_receive_timer.is_some()),
+        ) + self
+            .rare_opt()
             .and_then(|rare| rare.recipient_bif_timers.as_ref())
             .map_or(0, |cohort| {
                 cohort
@@ -9935,6 +9986,16 @@ impl Process {
     /// Move the original paused cohort only after complete rearm admission.
     #[doc(hidden)]
     pub fn take_recipient_paused_timers(&mut self, timers: &mut Vec<dreamvm_timer::PausedTimer>) {
+        if let Some(timer) = self
+            .rare_opt_mut()
+            .and_then(|rare| rare.paused_receive_timer.take())
+        {
+            assert!(
+                timers.len() < timers.capacity(),
+                "complete paused receive capacity"
+            );
+            timers.push(timer);
+        }
         let Some(cohort) = self
             .rare_opt()
             .and_then(|rare| rare.recipient_bif_timers.as_ref())
@@ -10528,6 +10589,7 @@ impl SelectedMailboxAwaitAdmissionTransfer {
 struct ProcessRareOwnerFlight {
     timer_cancellations: Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>>,
     recipient_bif_timers: Option<Arc<RecipientBifTimerCohort>>,
+    paused_receive_timer: Option<dreamvm_timer::PausedTimer>,
     parked_process_dictionary: Option<NativeDictionaryStorage>,
     seq_trace_clock: u64,
     seq_trace_lastcnt: u64,
@@ -10650,6 +10712,7 @@ impl ProcessRareStateBox {
         let ProcessRareState {
             timer_cancellations,
             recipient_bif_timers,
+            paused_receive_timer,
             parked_process_dictionary,
             seq_trace_clock,
             seq_trace_lastcnt,
@@ -10718,6 +10781,7 @@ impl ProcessRareStateBox {
         ProcessRareOwnerFlight {
             timer_cancellations,
             recipient_bif_timers,
+            paused_receive_timer,
             parked_process_dictionary,
             seq_trace_clock,
             seq_trace_lastcnt,
@@ -10817,6 +10881,7 @@ impl ProcessRareOwnerFlight {
         let Self {
             timer_cancellations,
             recipient_bif_timers,
+            paused_receive_timer,
             parked_process_dictionary,
             seq_trace_clock,
             seq_trace_lastcnt,
@@ -10889,6 +10954,7 @@ impl ProcessRareOwnerFlight {
         original.push(ProcessRareState {
             timer_cancellations,
             recipient_bif_timers,
+            paused_receive_timer,
             parked_process_dictionary,
             seq_trace_clock,
             seq_trace_lastcnt,

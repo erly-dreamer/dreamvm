@@ -90651,7 +90651,7 @@ impl ProcessKernel {
         SelectedSignalFoldService::Progressed
     }
 
-    fn rearm_recipient_bif_timers(&mut self, pid: &DreamPid) -> Result<(), ()> {
+    fn rearm_recipient_timers(&mut self, pid: &DreamPid) -> Result<(), ()> {
         let count = self
             .with_resident(pid, dreamvm_process::Process::recipient_paused_timer_count)
             .ok_or(())?;
@@ -90665,11 +90665,22 @@ impl ProcessKernel {
         timers.sort_unstable_by_key(|timer| (timer.remaining_ms(), timer.sequence()));
         let now = dreamvm_timer::now_ms();
         for timer in timers {
+            let kind = timer.kind();
             let reference = self
                 .state
                 .timers_mut()
                 .commit_selected_rearm(timer, now)
                 .expect("complete recipient rearm capacity is preadmitted");
+            if kind == dreamvm_timer::DeliveryKind::ReceiveTimeout {
+                self.with_resident_mut(pid, |process| {
+                    assert!(
+                        process.receive_timer.replace(reference).is_none(),
+                        "one original paused receive"
+                    );
+                    assert!(process.receive_timed_out.is_none());
+                });
+                continue;
+            }
             let wheel = self.state.timers_mut().retirement_receipt();
             let retirement = self
                 .with_resident_mut(pid, |process| {
@@ -90731,7 +90742,7 @@ impl ProcessKernel {
             let suspended = self
                 .with_resident(pid, |process| process.is_suspended())
                 .unwrap_or(false);
-            if !suspended && self.rearm_recipient_bif_timers(pid).is_err() {
+            if !suspended && self.rearm_recipient_timers(pid).is_err() {
                 self.with_resident_mut(pid, |process| {
                     process.install_resident_timer_pauses(request, pauses)
                 });
@@ -90781,13 +90792,35 @@ impl ProcessKernel {
                     };
                     Ok::<_, ()>((hold, timers))
                 });
-                let Some(Ok((hold, timers))) = prepared else {
+                let Some(Ok((hold, mut timers))) = prepared else {
                     return self.finish_selected_suspension_fold(
                         pid,
                         request,
                         Some((Result::SystemLimit, false)),
                     );
                 };
+                if first {
+                    if let Some((reference, moved_wheel)) = self
+                        .with_resident(pid, dreamvm_process::Process::receive_timer_pause_snapshot)
+                        .flatten()
+                    {
+                        if timers.try_reserve(1).is_err() {
+                            return self.finish_selected_suspension_fold(
+                                pid,
+                                request,
+                                Some((Result::SystemLimit, false)),
+                            );
+                        }
+                        let wheel = if dreamvm_timer::arming_home_of_ref(&reference)
+                            == self.state.cross_sched_home()
+                        {
+                            self.state.timers_mut().retirement_receipt()
+                        } else {
+                            moved_wheel.expect("moving an armed receive preserves its original cancellation custody")
+                        };
+                        timers.push((reference, wheel));
+                    }
+                }
                 let mut local = Vec::new();
                 let mut remote = Vec::new();
                 if local.try_reserve_exact(timers.len()).is_err()
@@ -90861,7 +90894,7 @@ impl ProcessKernel {
                                 .is_some_and(|rare| rare.suspenders.get(&requester) == Some(&1))
                     })
                     .unwrap_or(false);
-                if final_release && self.rearm_recipient_bif_timers(pid).is_err() {
+                if final_release && self.rearm_recipient_timers(pid).is_err() {
                     return SelectedSignalFoldService::Retry;
                 }
                 let outcome = self.with_rescheduled_resident_mut(pid, |process| {

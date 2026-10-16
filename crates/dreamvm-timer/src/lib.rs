@@ -418,6 +418,11 @@ impl PausedTimer {
         self.remaining_ms
     }
 
+    /// Original deadline purpose, unchanged through pause and rearm.
+    pub fn kind(&self) -> DeliveryKind {
+        self.kind
+    }
+
     /// Original wheel insertion sequence for equal-deadline cohort rearm.
     pub fn sequence(&self) -> u64 {
         self.sequence
