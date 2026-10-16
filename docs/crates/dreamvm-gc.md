@@ -446,7 +446,7 @@ The size policy follows the pinned 64-bit OTP reference:
 - `heap_sizes_slice()` returns OTP's 137-entry growth table;
 - `DEFAULT_MAX_MINOR_GCS` is `u16::MAX`;
 - `BIN_VH_MIN_SIZE` is 46,422 words;
-- `next_bin_vheap_size` applies the OTP floor and table rounding;
+- `next_bin_vheap_size_with_floor` applies the OTP floor and table rounding;
 - a new or fully swept heap has no old-generation allocation.
 
 A second budget covers off-heap binary payload. A refcounted binary occupies a

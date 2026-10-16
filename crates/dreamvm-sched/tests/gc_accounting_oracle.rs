@@ -350,8 +350,8 @@ fn gc_cost_formula_constants_are_stable() {
 /// correct, uncorrupted result under the K3 allocation-pressure GC trigger.
 ///
 /// K3 changed the slot-boundary GC trigger from "fire whenever `young_len > 0`"
-/// (every slot for any allocating process) to "fire when `young_full()`" (the
-/// young heap reaches its occupancy limit, matching C BEAM's heap-full model).
+/// (every slot for any allocating process) to "fire when the young heap is full"
+/// (it reaches its occupancy limit, matching C BEAM's heap-full model).
 /// The risk this test guards: a process that accumulates young-generation
 /// content across slots must still get collected -- the trigger must engage on
 /// heap pressure, and the collection must not corrupt the live list spine.
