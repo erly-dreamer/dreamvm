@@ -311,20 +311,11 @@ pub fn encode_relocatable_module(
 
 fn validate_local_fun_module(module: &DreamModule) -> Result<(), RelocatableCodecError> {
     let rows = module.metadata.local_funs.rows();
-    let mut local_fun_shapes = Vec::new();
-    local_fun_shapes
+    let mut shapes = Vec::new();
+    shapes
         .try_reserve_exact(rows.len())
         .map_err(|_| RelocatableCodecError::Storage("local-fun validation shapes"))?;
-    local_fun_shapes.extend(rows.iter().map(|row| (row.fun_label, 0, 0)));
-    local_fun_shapes.sort_unstable();
-    if local_fun_shapes
-        .windows(2)
-        .any(|rows| rows[0].0 == rows[1].0)
-    {
-        return Err(RelocatableCodecError::InvalidModule(
-            "multiple local-fun declarations name one target label".to_owned(),
-        ));
-    }
+    reject_duplicate_local_fun_targets(rows, &mut shapes)?;
     if !rows.is_empty() {
         let mut owner_starts = Vec::new();
         owner_starts
@@ -338,27 +329,19 @@ fn validate_local_fun_module(module: &DreamModule) -> Result<(), RelocatableCode
             &mut owner_starts,
         )?;
         for (ordinal, row) in rows.iter().enumerate() {
-            if row.old_index
-                != i32::try_from(ordinal)
-                    .map_err(|_| RelocatableCodecError::HostSize("local-fun declaration ordinal"))?
-                || row.total_arity.checked_sub(row.num_free) != Some(row.callable_arity)
-                || u8::try_from(row.callable_arity).is_err()
-            {
-                return Err(RelocatableCodecError::InvalidModule(
-                    "local-fun declaration is not canonical".to_owned(),
-                ));
-            }
-            let owner = function_owner_for_label(
+            check_local_fun_row_canonical(
+                ordinal,
+                row.old_index,
+                row.total_arity,
+                row.num_free,
+                row.callable_arity,
+            )?;
+            let owner = local_fun_owner(
                 &owner_starts,
                 module.instructions.len(),
                 &module.label_offsets,
                 row.fun_label,
-            )
-            .ok_or_else(|| {
-                RelocatableCodecError::InvalidModule(
-                    "local-fun target label has no function owner".to_owned(),
-                )
-            })?;
+            )?;
             if module.functions[owner].name != row.function {
                 return Err(RelocatableCodecError::InvalidModule(
                     "local-fun target function does not own its label".to_owned(),
@@ -366,33 +349,109 @@ fn validate_local_fun_module(module: &DreamModule) -> Result<(), RelocatableCode
             }
         }
     }
-    local_fun_shapes.clear();
-    local_fun_shapes.extend(
-        rows.iter()
+    validate_make_fun3_declarations(
+        module.name,
+        &module.instructions,
+        &module.metadata.local_funs,
+        &mut shapes,
+    )
+}
+
+/// Reject two `FunT` rows that name one entry label. `scratch` is left empty.
+fn reject_duplicate_local_fun_targets(
+    rows: &[LocalFunDeclaration],
+    scratch: &mut Vec<(u32, u32, u32)>,
+) -> Result<(), RelocatableCodecError> {
+    scratch.clear();
+    scratch.extend(rows.iter().map(|row| (row.fun_label, 0, 0)));
+    scratch.sort_unstable();
+    let duplicate = scratch.windows(2).any(|rows| rows[0].0 == rows[1].0);
+    scratch.clear();
+    if duplicate {
+        return Err(RelocatableCodecError::InvalidModule(
+            "multiple local-fun declarations name one target label".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// A `FunT` row's legacy index is its source ordinal and its arities split
+/// total = callable + free with a callable arity that fits one byte.
+fn check_local_fun_row_canonical(
+    ordinal: usize,
+    old_index: i32,
+    total_arity: u32,
+    num_free: u32,
+    callable_arity: u32,
+) -> Result<(), RelocatableCodecError> {
+    if old_index
+        != i32::try_from(ordinal)
+            .map_err(|_| RelocatableCodecError::HostSize("local-fun declaration ordinal"))?
+    {
+        return Err(RelocatableCodecError::InvalidModule(
+            "local-fun old_index does not equal source order".to_owned(),
+        ));
+    }
+    if total_arity.checked_sub(num_free) != Some(callable_arity)
+        || u8::try_from(callable_arity).is_err()
+    {
+        return Err(RelocatableCodecError::InvalidModule(
+            "local-fun callable arity is not canonical".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn local_fun_owner(
+    owner_starts: &[usize],
+    instruction_count: usize,
+    label_offsets: &LabelOffsets,
+    fun_label: u32,
+) -> Result<usize, RelocatableCodecError> {
+    function_owner_for_label(owner_starts, instruction_count, label_offsets, fun_label).ok_or_else(
+        || {
+            RelocatableCodecError::InvalidModule(
+                "local-fun target label has no function owner".to_owned(),
+            )
+        },
+    )
+}
+
+/// Every `make_fun3` must name a declared local fun and agree with its
+/// canonical rows. `scratch` is overwritten with the declared capture shapes.
+fn validate_make_fun3_declarations(
+    module_name: ModuleAtomIndex,
+    instructions: &[Instruction],
+    local_funs: &LocalFunDeclarations,
+    scratch: &mut Vec<(u32, u32, u32)>,
+) -> Result<(), RelocatableCodecError> {
+    scratch.clear();
+    scratch.extend(
+        local_funs
+            .rows()
+            .iter()
             .map(|row| (row.index, row.callable_arity, row.num_free)),
     );
-    local_fun_shapes.sort_unstable();
-    local_fun_shapes.dedup();
-    for instruction in &module.instructions {
+    scratch.sort_unstable();
+    scratch.dedup();
+    for instruction in instructions {
         let Instruction::MakeFun3(args) = instruction else {
             continue;
         };
-        let (first, last) = module
-            .metadata
-            .local_funs
+        let (first, last) = local_funs
             .canonical_projection(args.index, args.arity)
             .ok_or_else(|| {
                 RelocatableCodecError::InvalidModule(
                     "make_fun3 key is absent from local-fun declarations".to_owned(),
                 )
             })?;
-        if args.module != module.name
+        if args.module != module_name
             || args.function != last.function
             || args.fun_label != last.fun_label
             || args.old_index != first.old_index
             || args.old_uniq != first.old_uniq
             || args.env.len() != args.num_free as usize
-            || local_fun_shapes
+            || scratch
                 .binary_search(&(args.index, args.arity, args.num_free))
                 .is_err()
         {
@@ -620,7 +679,7 @@ pub fn prepare_relocatable_module<'a>(
     if validation.remaining() != 0 {
         return Err(RelocatableCodecError::TrailingBytes(validation.remaining()));
     }
-    let loaded = symbolic_loaded_info(&symbolic_module);
+    let loaded = symbolic_module.loaded_info();
     let (mut local_fun_rows, mut local_fun_canonical) =
         symbolic_module.metadata.local_funs.into_storage();
     let mut local_fun_capture_shapes = std::mem::take(&mut validation.local_fun_capture_shapes);
@@ -670,10 +729,6 @@ pub fn decode_relocatable_module(
     limits: RelocatableDecodeLimits,
 ) -> Result<DreamModule, RelocatableCodecError> {
     prepare_relocatable_module(bytes, bifs, source_identity, keep_type_facts, limits)?.bind(bifs)
-}
-
-fn symbolic_loaded_info(module: &DreamModule) -> LoadedModuleInfo {
-    module.loaded_info()
 }
 
 fn function_entry_offsets(
@@ -2838,21 +2893,13 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
             let old_index = self.i32()?;
             let num_free = self.u32()?;
             let old_uniq = self.u32()?;
-            if old_index
-                != i32::try_from(ordinal)
-                    .map_err(|_| RelocatableCodecError::HostSize("local-fun declaration ordinal"))?
-            {
-                return Err(RelocatableCodecError::InvalidModule(
-                    "local-fun old_index does not equal source order".to_owned(),
-                ));
-            }
-            if total_arity.checked_sub(num_free) != Some(callable_arity)
-                || u8::try_from(callable_arity).is_err()
-            {
-                return Err(RelocatableCodecError::InvalidModule(
-                    "local-fun callable arity is not canonical".to_owned(),
-                ));
-            }
+            check_local_fun_row_canonical(
+                ordinal,
+                old_index,
+                total_arity,
+                num_free,
+                callable_arity,
+            )?;
             local_fun_rows.push(LocalFunDeclaration {
                 declared_function,
                 function: declared_function,
@@ -2865,20 +2912,7 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
                 old_uniq,
             });
         }
-        self.local_fun_capture_shapes.clear();
-        self.local_fun_capture_shapes
-            .extend(local_fun_rows.iter().map(|row| (row.fun_label, 0, 0)));
-        self.local_fun_capture_shapes.sort_unstable();
-        if self
-            .local_fun_capture_shapes
-            .windows(2)
-            .any(|rows| rows[0].0 == rows[1].0)
-        {
-            return Err(RelocatableCodecError::InvalidModule(
-                "multiple local-fun declarations name one target label".to_owned(),
-            ));
-        }
-        self.local_fun_capture_shapes.clear();
+        reject_duplicate_local_fun_targets(&local_fun_rows, &mut self.local_fun_capture_shapes)?;
 
         let file_count =
             self.bounded_count("line file count", self.limits.max_collection_entries)?;
@@ -3066,17 +3100,12 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
                         row.fun_label
                     )));
                 }
-                let owner = function_owner_for_label(
+                let owner = local_fun_owner(
                     &self.local_fun_owner_starts,
                     instructions.len(),
                     &label_offsets,
                     row.fun_label,
-                )
-                .ok_or_else(|| {
-                    RelocatableCodecError::InvalidModule(
-                        "local-fun target label has no function owner".to_owned(),
-                    )
-                })?;
+                )?;
                 row.function = functions[owner].name;
             }
         }
@@ -3085,42 +3114,12 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
             local_fun_rows,
             canonical_storage,
         );
-        let mut local_fun_capture_shapes = std::mem::take(&mut self.local_fun_capture_shapes);
-        local_fun_capture_shapes.extend(
-            local_funs
-                .rows()
-                .iter()
-                .map(|row| (row.index, row.callable_arity, row.num_free)),
-        );
-        local_fun_capture_shapes.sort_unstable();
-        local_fun_capture_shapes.dedup();
-        for instruction in &instructions {
-            let Instruction::MakeFun3(args) = instruction else {
-                continue;
-            };
-            let (first, last) = local_funs
-                .canonical_projection(args.index, args.arity)
-                .ok_or_else(|| {
-                    RelocatableCodecError::InvalidModule(
-                        "make_fun3 key is absent from local-fun declarations".to_owned(),
-                    )
-                })?;
-            if args.module != name
-                || args.function != last.function
-                || args.fun_label != last.fun_label
-                || args.old_index != first.old_index
-                || args.old_uniq != first.old_uniq
-                || args.env.len() != args.num_free as usize
-                || local_fun_capture_shapes
-                    .binary_search(&(args.index, args.arity, args.num_free))
-                    .is_err()
-            {
-                return Err(RelocatableCodecError::InvalidModule(
-                    "make_fun3 does not match its canonical local-fun declaration".to_owned(),
-                ));
-            }
-        }
-        self.local_fun_capture_shapes = local_fun_capture_shapes;
+        validate_make_fun3_declarations(
+            name,
+            &instructions,
+            &local_funs,
+            &mut self.local_fun_capture_shapes,
+        )?;
         let function_entries = function_entry_offsets(&functions, &label_offsets)?;
         for (index, function) in functions.iter().enumerate() {
             let start = function_entries[index];
@@ -4348,6 +4347,25 @@ mod tests {
             ),
             Err(RelocatableCodecError::InvalidModule(message))
                 if message == "multiple local-fun declarations name one target label"
+        ));
+    }
+
+    #[test]
+    fn non_canonical_local_fun_rows_name_the_violated_rule_on_encode() {
+        let mut misordered = two_local_fun_module();
+        misordered.metadata.local_funs.rows[1].old_index = 7;
+        assert!(matches!(
+            encode_relocatable_module(&misordered, &NoBifs),
+            Err(RelocatableCodecError::InvalidModule(message))
+                if message == "local-fun old_index does not equal source order"
+        ));
+
+        let mut mis_arity = two_local_fun_module();
+        mis_arity.metadata.local_funs.rows[1].callable_arity += 1;
+        assert!(matches!(
+            encode_relocatable_module(&mis_arity, &NoBifs),
+            Err(RelocatableCodecError::InvalidModule(message))
+                if message == "local-fun callable arity is not canonical"
         ));
     }
 
