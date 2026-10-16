@@ -1090,6 +1090,51 @@ impl InetDriverPort {
         })
     }
 
+    /// Parse synchronous UDP CONNECT against the original opened descriptor.
+    ///
+    /// # Errors
+    /// Rejects a closed descriptor or malformed address before any host effect.
+    #[doc(hidden)]
+    pub fn prepare_datagram_connect_request(
+        &self,
+        data: &[u8],
+    ) -> Result<InetDriverBindRequest, InetDriverBindError> {
+        if self.protocol != InetDriverProtocol::Udp || self.state == InetDriverState::Unopened {
+            return Err(InetDriverBindError::BadPort);
+        }
+        if data.len() < 6 {
+            return Err(InetDriverBindError::Invalid);
+        }
+        // packet_inet_ctl ignores the UDP CONNECT timeout prefix.
+        self.prepare_bind_request(&data[4..])
+    }
+
+    /// Connect the same UDP socket after original Home admission.
+    ///
+    /// # Errors
+    /// Returns the host error without replacing the original opened socket.
+    #[doc(hidden)]
+    pub fn datagram_connect_after_admission(
+        &mut self,
+        request: &InetDriverBindRequest,
+    ) -> InetDriverBindEffectResult {
+        let Some(socket) = self.socket.as_ref() else {
+            return InetDriverBindEffectResult::Stale;
+        };
+        if self.protocol != InetDriverProtocol::Udp
+            || request.state != self.state
+            || request.socket_generation != self.socket_generation
+        {
+            return InetDriverBindEffectResult::Stale;
+        }
+        InetDriverBindEffectResult::Finished(
+            socket
+                .connect(request.address())
+                .map(|()| 0)
+                .map_err(InetDriverBindError::Host),
+        )
+    }
+
     /// Bind the sole PortTable-owned socket after scheduler trap admission.
     ///
     /// The request's generation must still name this exact opened socket.

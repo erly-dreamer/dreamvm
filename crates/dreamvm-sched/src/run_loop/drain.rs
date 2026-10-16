@@ -5456,10 +5456,13 @@ impl Scheduler {
             let directory = self.kernel.state().pid_directory_handle();
             let prepared = match operation {
                 0x03f1_a307 => self.io.port_table.prepare_linked_setopts(port, &data),
-                0x03f1_a303 => self.io.port_table.prepare_linked_tcp_connect(port, caller, &data, directory, handle),
+                0x03f1_a303 => match self.io.port_table.prepare_linked_tcp_connect(port, caller, &data, Arc::clone(&directory), handle.clone()) {
+                    Ok(None) => self.io.port_table.prepare_linked_udp_setup(port, caller, &data, true, directory, handle),
+                    result => result,
+                },
                 0x03f1_a32a | 0x03f1_a33c => self.io.port_table.prepare_linked_receive(port, caller, &data, directory, handle,
                     if operation == 0x03f1_a32a { dreamvm_bif_inet::InetDriverProtocol::Tcp } else { dreamvm_bif_inet::InetDriverProtocol::Udp }),
-                0x03f1_a306 => self.io.port_table.prepare_linked_udp_bind(port, caller, &data, directory, handle),
+                0x03f1_a306 => self.io.port_table.prepare_linked_udp_setup(port, caller, &data, false, directory, handle),
                 _ => self.io.port_table.prepare_linked_tcp_listen(port, caller, &data, directory, handle),
             };
             match prepared {

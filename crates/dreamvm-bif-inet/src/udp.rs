@@ -660,6 +660,7 @@ impl UdpSocketState {
             .as_ref()
             .map(dreamvm_alloc::AccountingContext::enter);
         let local_addr = socket.local_endpoint();
+        let peer = socket.peer_endpoint();
         let soft_opts = crate::resource::SoftOpts {
             binary_mode: i32::from(binary_mode),
             ..Default::default()
@@ -672,7 +673,7 @@ impl UdpSocketState {
             state: Mutex::new(UdpConnectionState {
                 transitioning: false,
                 reader_receiving: false,
-                peer: None,
+                peer,
                 local: local_addr.clone(),
             }),
             serial: TokioMutex::new(()),

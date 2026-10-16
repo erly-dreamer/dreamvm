@@ -368,3 +368,20 @@ fn linked_prim_inet_datagram_connect_preserves_accepted_receive() {
     assert_eq!(stock, "UDP_CONNECT=ok\nUDP_CONNECTED={true,true,exact}");
     assert_eq!(verdict(&run_probe(DATAGRAM_CONNECT_PROBE, true)), stock);
 }
+
+#[test]
+fn linked_prim_inet_unbound_datagram_connect_preserves_descriptor() {
+    let source = DATAGRAM_CONNECT_PROBE.replace(
+        "    {ok,SP} = prim_inet:bind(S,{127,0,0,1},0),",
+        "",
+    ).replace(
+        "    [1,R1,R0] = erlang:port_control(S,16#03f1a33c,<<16#ffffffff:32,0:32>>),\n    Ref = R1*256+R0,",
+        "",
+    ).replace(
+        "        ok ->",
+        "        ok ->\n            {ok,{_,SP}} = prim_inet:sockname(S),\n            [1,R1,R0] = erlang:port_control(S,16#03f1a33c,<<16#ffffffff:32,0:32>>),\n            Ref = R1*256+R0,",
+    );
+    let stock = verdict(&run_probe(&source, false));
+    assert_eq!(stock, "UDP_CONNECT=ok\nUDP_CONNECTED={true,true,exact}");
+    assert_eq!(verdict(&run_probe(&source, true)), stock);
+}

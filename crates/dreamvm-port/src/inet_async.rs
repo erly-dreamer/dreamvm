@@ -219,6 +219,7 @@ enum LinkedInetControlAction {
         Vec<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
     ),
     Bind(InetDriverBindRequest),
+    DatagramConnect(InetDriverBindRequest),
     Listen(InetDriverListenRequest),
 }
 
@@ -363,22 +364,42 @@ impl PreparedLinkedInetControl {
                 }
                 Ok(())
             }
-            LinkedInetControlAction::Bind(request) => {
+            action @ (LinkedInetControlAction::Bind(_)
+            | LinkedInetControlAction::DatagramConnect(_)) => {
+                let (request, connecting) = match action {
+                    LinkedInetControlAction::Bind(request) => (request, false),
+                    LinkedInetControlAction::DatagramConnect(request) => (request, true),
+                    _ => unreachable!("checked datagram setup action"),
+                };
                 let operation = self.operation.as_ref().ok_or(Error::Badarg)?;
                 let (driver, port, _, pending) =
                     table.inet_drivers.get_mut(&self.key).ok_or(Error::Badarg)?;
                 if port != &operation.port || pending.is_some() {
                     return Err(Error::Badarg);
                 }
-                let result = match driver.bind_after_admission(&request) {
+                let effect = if connecting {
+                    driver.datagram_connect_after_admission(&request)
+                } else {
+                    driver.bind_after_admission(&request)
+                };
+                let result = match effect {
                     dreamvm_bif_inet::InetDriverBindEffectResult::Finished(result) => result,
                     dreamvm_bif_inet::InetDriverBindEffectResult::Stale => {
                         return Err(Error::Badarg);
                     }
                 };
                 let succeeded = result.is_ok();
-                self.reply
-                    .extend_from_slice(SelectedInetBindReply::from_result(result).as_bytes());
+                if connecting {
+                    match result {
+                        Ok(_) => self.reply.push(1),
+                        Err(error) => self.reply.extend_from_slice(
+                            SelectedInetBindReply::from_result(Err(error)).as_bytes(),
+                        ),
+                    }
+                } else {
+                    self.reply
+                        .extend_from_slice(SelectedInetBindReply::from_result(result).as_bytes());
+                }
                 if succeeded {
                     let mut operation = self.operation.take().expect("same prepared setup");
                     operation.outcome = Some(ClassicIoOutcome::DatagramBound);
@@ -771,13 +792,14 @@ impl PortTable {
         }))
     }
 
-    /// Admit the original raw UDP BIND and retain its same-Port promotion.
+    /// Admit raw UDP BIND or CONNECT and retain its same-Port promotion.
     #[doc(hidden)]
-    pub fn prepare_linked_udp_bind(
+    pub fn prepare_linked_udp_setup(
         &mut self,
         port: &DreamPort,
         caller: &DreamPid,
         data: &[u8],
+        connecting: bool,
         directory: Arc<dreamvm_process::PidDirectory>,
         runtime: tokio::runtime::Handle,
     ) -> Result<Option<PreparedLinkedInetControl>, crate::ResidentPortControlError> {
@@ -805,7 +827,11 @@ impl PortTable {
         if pending.is_some() {
             return Err(Error::SystemLimit);
         }
-        let request = match driver.prepare_bind_request(data) {
+        let request = match if connecting {
+            driver.prepare_datagram_connect_request(data)
+        } else {
+            driver.prepare_bind_request(data)
+        } {
             Ok(request) => request,
             Err(error) => {
                 return selected_inet_bind_reply(Err(error))
@@ -871,7 +897,11 @@ impl PortTable {
             key,
             reply,
             operation: Some(operation),
-            action: LinkedInetControlAction::Bind(request),
+            action: if connecting {
+                LinkedInetControlAction::DatagramConnect(request)
+            } else {
+                LinkedInetControlAction::Bind(request)
+            },
             activity,
             resource: None,
         }))
@@ -993,7 +1023,7 @@ impl PortTable {
             if actual == port && &pending.port == port && pending.reference.is_none()
                 && matches!((operation, &pending.outcome),
                     (0x03f1_a303, Some(ClassicIoOutcome::Connect(InetDriverConnectOutcome::Connected)))
-                    | (0x03f1_a306, Some(ClassicIoOutcome::DatagramBound))
+                    | (0x03f1_a306 | 0x03f1_a303, Some(ClassicIoOutcome::DatagramBound))
                     | (0x03f1_a31b, Some(ClassicIoOutcome::ListenerBound))))
     }
 
