@@ -1134,6 +1134,8 @@ impl Default for NetKernelStartOpts {
 /// startup reply. This queue joins their native child's readiness to the CLI's
 /// original listener/worker owner without creating a second process.
 pub struct NetKernelStartReq {
+    /// Registrar selected by the original loaded distribution supervisor.
+    pub registrar: erly_symbols::Atom,
     /// The requested node name (bare, e.g. `n1`, or already `name@host`). The
     /// drive loop qualifies a bare name with the local hostname.
     pub name: String,
@@ -1259,12 +1261,14 @@ pub fn request_net_kernel_child_start(
     queue: &NetKernelStartQueue,
     name: &str,
     opts: NetKernelStartOpts,
+    registrar: erly_symbols::Atom,
     child: Pid,
     generation: dreamvm_process::DirectoryGeneration,
     lifecycle: dreamvm_resources::net_kernel_lifecycle::NetKernelHostLifecycle,
 ) -> Option<tokio::sync::oneshot::Receiver<Result<Pid, NetKernelStartError>>> {
     let (reply, receiver) = tokio::sync::oneshot::channel();
     let request = NetKernelStartReq {
+        registrar,
         name: name.to_owned(),
         opts,
         child,

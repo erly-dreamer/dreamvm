@@ -12048,7 +12048,7 @@ async fn bring_up_on_demand_dist(
     // `net_kernel:start` must not quietly activate DREAM's EPMD-backed native
     // transport. An alternative carrier can replace this refusal when DREAM
     // has one; until then `nodistribution` is the public failure atom.
-    if scheduler.init_args().get("no_epmd").is_some() {
+    if scheduler.init_args().get("no_epmd").is_some() || req.registrar.as_str() != "erl_epmd" {
         return Err("nodistribution".to_owned());
     }
 
@@ -15687,6 +15687,7 @@ mod tests {
         .expect("retain the exact admitted generation");
         let (reply, _reply_rx) = tokio::sync::oneshot::channel();
         let request = dreamvm_bif_erlang::NetKernelStartReq {
+            registrar: erly_symbols::Atom::known("erl_epmd"),
             name: "rejected".to_owned(),
             opts: dreamvm_bif_erlang::NetKernelStartOpts {
                 longnames: false,

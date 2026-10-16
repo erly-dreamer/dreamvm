@@ -350,14 +350,14 @@ impl NetKernelChildFactory {
         // Count only the producer segment. It relinquishes this credit before
         // joining auxiliary tasks or awaiting transport-stop completion.
         let producer = lifecycle.begin_task();
-        // net_sup already owns registrar start_link. Custom register/listen
-        // callbacks still need an original-child apply consumer; never replace
-        // the selected module with the default EPMD carrier.
-        let request = if registrar.as_str() == "erl_epmd" && !lifecycle.is_stopping() {
+        // net_sup owns registrar start_link. Retain its exact selection so
+        // transport admission cannot replace it with the default carrier.
+        let request = if !lifecycle.is_stopping() {
             dreamvm_bif_erlang::lifecycle::request_net_kernel_child_start(
                 &self.start,
                 name.as_str(),
                 options,
+                registrar,
                 effects.pid().clone(),
                 effects.generation(),
                 lifecycle.clone(),
