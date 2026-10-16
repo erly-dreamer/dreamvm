@@ -1376,8 +1376,7 @@ in a multi-scheduler VM, the current scheduler home plus an ingress installed
 once and retained until final cell reclamation. `LiveSet` and the read-only
 `InboxDirectory` are projections of that one record. Node and creation are
 excluded because the root is already VM-local, which lets a wire-round-tripped
-pid address the same cell after provenance classification. The default profile
-retains the legacy `InboxProducer` behind its feature boundary.
+pid address the same cell after provenance classification.
 
 Fresh reservation locks the pid's shard, rejects an occupied key, reserves map
 capacity, assigns a nonwrapping directory generation, and inserts a private
@@ -2394,9 +2393,8 @@ features:
   allocation and retain the same FIFO front and restoration authority.
   Exact routed lookup
   clones the cell once, and a prepared selected publication lazily opens and
-  clones the cell-owned ingress into its notice or resident claim. The default
-  runtime retains its cfg-isolated `InboxProducer`. The separate sixteen-shard
-  `MigrationOverride` remains a static non-base-placement compatibility bridge
+  clones the cell-owned ingress into its notice or resident claim. The separate
+  sixteen-shard `MigrationOverride` remains a static non-base-placement compatibility bridge
   and is not touched by same-owner delivery.
 - Resident lookup packs a local pid's id and serial into the private
   `PackedLocalPidKey` u64 and uses an identity hasher; the node component has

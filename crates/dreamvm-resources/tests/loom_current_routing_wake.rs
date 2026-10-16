@@ -1,10 +1,10 @@
 //! Bounded Loom proof for DREAM's fixed-residency routing and wake records.
 //!
-//! The production `InboxProducer`, `InboxDirectory`, process status, and task
-//! pool live above this crate and pull Tokio into their dependency graph. That
-//! graph cannot compile with loom's synchronization substitutions. This harness
-//! therefore mirrors only their concurrency-sensitive records beside the real
-//! loom-backed [`Channel`]: the stable producer queue and close bit, the exact
+//! The production `ArrivalIngress`, `InboxDirectory`, process status, and task
+//! pool live above this crate and pull Tokio into their dependency graph. This
+//! harness mirrors a reduced form of their concurrency-sensitive records beside
+//! the real loom-backed [`Channel`]: the stable producer queue and close bit (a
+//! pre-`ArrivalIngress` shape, not its accepted/observed frontier), the exact
 //! `(id, serial)` directory key, fresh static non-base placement, and the
 //! scheduler owner's status and queue-membership decisions.
 //!
@@ -42,12 +42,11 @@ impl LocalPidKey {
     }
 }
 
-/// Mirror of the ordering-relevant `InboxProducer` fields.
+/// Mirror of the ordering-relevant fields of the retired `InboxProducer`.
 ///
-/// Production keeps `closed` atomic but reads and writes it while holding
-/// `staged`, just as this mirror does. `staged_len` retains the production
-/// acquire/release empty-drain fast path, so the model checks that optimization
-/// rather than replacing it with an always-locked queue.
+/// It keeps `closed` atomic but reads and writes it while holding `staged`.
+/// `staged_len` models an acquire/release empty-drain fast path rather than an
+/// always-locked queue.
 struct StableProducer {
     staged: Mutex<Vec<u8>>,
     staged_len: AtomicUsize,

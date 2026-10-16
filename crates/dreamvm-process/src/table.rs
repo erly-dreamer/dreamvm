@@ -11531,9 +11531,6 @@ impl ProcessState {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(alias);
-        if dreamvm_resources::alias_trace::enabled() {
-            dreamvm_resources::alias_trace::record_deactivate(alias, removed.is_some());
-        }
         #[cfg(feature = "test-observability")]
         if removed.is_some() {
             self.message_observation.record_alias_removal();

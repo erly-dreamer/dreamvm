@@ -1164,8 +1164,7 @@ per-PID authority; the non-PID owner remains separate.
   per process and not host-global.
 - **Evidence:** the named sources;
   `crates/dreamvm-resources/tests/loom_current_routing_wake.rs`;
-  `crates/dreamvm-process/tests/loom_pid_route_epoch.rs` and
-  `loom_decoupled_inbox.rs`;
+  `crates/dreamvm-process/tests/loom_pid_route_epoch.rs`;
   `crates/dreamvm-sched/tests/pinned_residency_delivery.rs` exact-route wake
   regressions; scheduler authority conservation counters; scheduler
   bare-receive wake tests; the process-priority

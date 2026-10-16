@@ -1770,9 +1770,6 @@ fn initialize_runtime_support() {
             tracing::debug!("leaving the existing process-global Rust logger installed");
         }
     });
-
-    // Arm the optional per-ref alias-reply timeline capture.
-    dreamvm_resources::alias_trace::init_from_env();
 }
 
 /// Run the command-line application with an immutable runtime payload.

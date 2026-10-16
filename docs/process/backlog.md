@@ -257,29 +257,12 @@ authority (`retain_beam_terminal_detached_roots`) must stay unchanged.
 Verified leftovers from the `dreamvm-resources` structure audit; each is a
 bounded change that was not worth bundling with the dead-code deletions.
 
-- **`alias_trace` is inert end to end.** Only `record_deactivate`
-  (`dreamvm-process/src/table.rs`, two sites) and `init_from_env`
-  (`dreamvm-cli`) are called; the eight timeline hooks, `annotate`,
-  `THRESHOLD_US`, and `ORPHANS_CAPTURED` have no call site, so no timeline is
-  ever created and `record_deactivate` appends to nothing. Either delete the
-  whole `alias-trace` feature (module, the `table.rs` sites, the daemon
-  `init_from_env`, the Cargo feature) or rewire receiver hooks against
-  `ArrivalIngress`. Cross-crate; take it with the process and CLI owners.
-- **Loom models that mirror deleted structures.**
-  `tests/loom_current_routing_wake.rs` models `InboxProducer` and
-  `src/decoupled_inbox.rs` with `tests/loom_decoupled_inbox.rs` claims
-  one-for-one fidelity with a pre-`ArrivalIngress` inbox. Re-anchor both to
-  `ArrivalIngress` (admission, seal, accepted-observed transitions) or retire
-  them, and correct the `InboxProducer` sentences in
-  `docs/crates/dreamvm-process.md` and the process inventories in the same
-  change.
-- **`DemandCell` margin.** `source_hint` and its three methods,
-  `begin_closing_flight`, `complete_closing_reusable`, `fail_after_recovery`,
-  and `DemandTable::{cell, is_empty}` have no consumer outside the precursor's
-  own tests and `tests/loom_demand_cell.rs`. Cut them with their loom leg when
-  the scan and cleanup authority is wired, or sooner. Rebase
-  `tests/loom_owner_grant.rs` onto the real `owner_grant::DemandCell` in the
-  same pass, since its local cell mirror predates the real one.
+- **Re-anchor `tests/loom_current_routing_wake.rs` to `ArrivalIngress`.** The
+  model still mirrors the retired `InboxProducer` queue-and-close-bit shape, not
+  the accepted/observed frontier, seal, and wake states that
+  `dreamvm-process::inbox::ArrivalIngress` owns. `dreamvm-process` already
+  builds a loom target (`tests/loom_pid_route_epoch.rs`), so the real type may
+  be modelable in place; decide that before extending the mirror.
 - **One sequence-trace token.** `OwnedSeqTraceToken` and
   `SelectedEtfSeqTraceToken` share eight scalar fields and a ten-argument
   constructor and destructor. A single token generic over its label removes one
@@ -290,10 +273,6 @@ bounded change that was not worth bundling with the dead-code deletions.
   boilerplate and complete/yielded disposition that the SCTP builder already
   extracted (`local_roots`, `yielded`, `complete`); their root counts differ,
   so the helpers need a root-count parameter.
-- **`*_perf` modules hold behaviour tests.** The `PortProfileJournal`,
-  `TraceLifecycleControl` and `SelectedDeferredHttpMessageBuilder` regression
-  tests live in `*_perf.rs` children that are Linux-gated, so they do not run
-  elsewhere. Split the ordinary tests into a plainly named child.
 - **`BlockingAdmission::owner()`.** `admit_tokio_with_owner` has one caller
   that usually already holds the accounting `Arc`; an accessor on
   `BlockingAdmission` replaces it.
@@ -760,15 +739,26 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
 
 - **`dreamvm-cli` flag-source and AOT-leg consolidation.**
   (a) The effective flag source (`vm.args` plus inline `erl_flags`) is re-read
-  and re-parsed at about thirteen `daemon_cmd.rs` sites
-  (`read_vm_args` then `erl_flags_to_vm_args`). Compute one
+  and re-parsed at eleven `daemon_cmd.rs` sites (`read_vm_args` then
+  `erl_flags_to_vm_args`). They are not interchangeable: eight propagate a read
+  failure (`resolve_config` epmd args, `effective_otp_logger_level`,
+  `projected_vm_args`, `collect_daemon_env_tuples`, `configure_code_path`,
+  `has_erl_remsh_arg`, `configure_init_args`, `collect_shim_entries`) while three
+  swallow it with `if let Ok` (`collect_vm_args_flags`,
+  `daemon_sys_config_sources`, `apply_cgroup_advisory_defaults`), and
+  `projected_vm_args` also validates `-mode` per source. Compute one
   `EffectiveFlags { vm_args, inline }` in `run_inner`/`run_node`, thread it where
-  `args` and `effective_vm_args` travel today, and drop `inline_runtime_vm_flags`.
+  `args` and `effective_vm_args` travel today, and drop `inline_runtime_vm_flags`,
+  but first decide whether the three tolerant sites keep ignoring an unreadable
+  file (the strict sites normally fail first, so the tolerance may be dead) and
+  pin that with a test; otherwise the unification changes error behaviour.
   (b) Two `-args_file` readers (`expand_erlexec_args_file`, token level with a
-  128-file depth cap and erlexec quoting, and `read_vm_args_recursive`, parsed
-  `VmArgs`) carry independent cycle and splice rules. Make one reader own cycle
-  and depth policy and convert through `erl_flags_to_vm_args`; the two tokenizers
-  differ today, so pin the shared behaviour with a differential first.
+  128-file depth cap, erlexec quoting, and `-extra` / `--` partitioning, and
+  `read_vm_args_recursive`, parsed `VmArgs` with no depth cap) carry independent
+  cycle and splice rules. They answer different questions (the launcher argv
+  rewrite versus the flag model), so a shared reader has to own tokenizing, cycle
+  and depth policy and let each caller convert; the two tokenizers differ today,
+  so pin the shared behaviour with a differential against `erlexec.c` first.
   (c) `build_cmd.rs` still carries the static-artifact provenance and link-plan
   encoders (`encode_static_artifact_provenance`, `linked_static_artifacts`,
   `encode_static_artifact_link_plan`, `read_static_beam_entry`, their types and

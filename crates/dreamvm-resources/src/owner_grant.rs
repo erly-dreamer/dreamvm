@@ -13,9 +13,9 @@
 compile_error!("owner-granted balancing requires 64-bit atomic support");
 
 #[cfg(loom)]
-use loom::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use loom::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(loom))]
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use core::fmt;
 
@@ -82,18 +82,6 @@ impl DemandPhase {
         matches!(
             self,
             Self::Offered | Self::Accepted | Self::InFlight | Self::ClosingInFlight
-        )
-    }
-
-    const fn is_open(self) -> bool {
-        matches!(
-            self,
-            Self::Idle
-                | Self::Demand
-                | Self::Offered
-                | Self::Accepted
-                | Self::InFlight
-                | Self::ClosingInFlight
         )
     }
 }
@@ -204,7 +192,7 @@ pub enum DemandPermanentClose {
     },
 }
 
-/// Invalid scheduler topology or destination home supplied to a demand table.
+/// Invalid scheduler topology supplied to a demand table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DemandTopologyError {
     /// A VM cannot have an empty scheduler topology.
@@ -212,13 +200,6 @@ pub enum DemandTopologyError {
     /// The topology exceeds the source field's representable range.
     TooMany {
         /// The rejected scheduler count.
-        scheduler_count: usize,
-    },
-    /// A destination home is outside this table.
-    DestinationOutOfRange {
-        /// The rejected destination home.
-        home: usize,
-        /// The table's scheduler count.
         scheduler_count: usize,
     },
 }
@@ -231,13 +212,6 @@ impl fmt::Display for DemandTopologyError {
                 f,
                 "owner-grant topology has {scheduler_count} schedulers, maximum is {DEMAND_MAX_SCHEDULERS}"
             ),
-            Self::DestinationOutOfRange {
-                home,
-                scheduler_count,
-            } => write!(
-                f,
-                "owner-grant destination home {home} is outside scheduler count {scheduler_count}"
-            ),
         }
     }
 }
@@ -247,7 +221,7 @@ impl std::error::Error for DemandTopologyError {}
 /// A transient builder for one cell per scheduler home.
 ///
 /// [`DemandTable::new`] returns `None` for a one-scheduler VM, ensuring that
-/// topology installs no table or source hint when balancing has no sibling.
+/// topology installs no table when balancing has no sibling.
 /// Scheduler integration may consume the boxed slice into its eventual shared
 /// table without retaining this wrapper.
 pub struct DemandTable {
@@ -305,36 +279,6 @@ impl DemandTable {
         }))
     }
 
-    /// Return the number of represented scheduler homes.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.cells.len()
-    }
-
-    /// Return whether the installed table contains no cells.
-    ///
-    /// A successfully constructed table is never empty. This method exists so
-    /// callers can use the ordinary collection contract without special cases.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.cells.is_empty()
-    }
-
-    /// Resolve a destination cell within this topology.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DemandTopologyError::DestinationOutOfRange`] when `home` is
-    /// not represented by this table.
-    pub fn cell(&self, home: usize) -> Result<&DemandCell, DemandTopologyError> {
-        self.cells
-            .get(home)
-            .ok_or(DemandTopologyError::DestinationOutOfRange {
-                home,
-                scheduler_count: self.cells.len(),
-            })
-    }
-
     /// Consume the builder into its exactly sized cell slice.
     #[must_use]
     pub fn into_cells(self) -> Box<[DemandCell]> {
@@ -342,27 +286,24 @@ impl DemandTable {
     }
 }
 
-/// One destination demand authority plus its coalescing source hint.
+/// One destination demand authority.
 ///
-/// The 128-byte alignment isolates independently polled scheduler cells. The
-/// Boolean occupies existing padding, so the hint does not add a second cache
-/// line. It is only a scan prompt and never authorizes a transition. Each cell
-/// retains its immutable scheduler count in existing padding, so every encoded
-/// source is validated without consulting a table or adding a hot lookup.
+/// The 128-byte alignment isolates independently polled scheduler cells. Each
+/// cell retains its immutable scheduler count in existing padding, so every
+/// encoded source is validated without consulting a table or adding a hot
+/// lookup.
 #[repr(align(128))]
 pub struct DemandCell {
     state: AtomicU64,
-    source_hint: AtomicBool,
     scheduler_count: u16,
 }
 
 impl DemandCell {
-    /// Construct an idle cell at generation zero with no source hint.
+    /// Construct an idle cell at generation zero.
     fn new(scheduler_count: usize) -> Self {
         debug_assert!((2..=DEMAND_MAX_SCHEDULERS).contains(&scheduler_count));
         Self {
             state: AtomicU64::new(encode(0, DemandPhase::Idle, 0)),
-            source_hint: AtomicBool::new(false),
             scheduler_count: scheduler_count as u16,
         }
     }
@@ -385,7 +326,6 @@ impl DemandCell {
         assert!(generation <= DEMAND_MAX_GENERATION);
         Self {
             state: AtomicU64::new(encode(generation, DemandPhase::Idle, 0)),
-            source_hint: AtomicBool::new(false),
             scheduler_count: scheduler_count as u16,
         }
     }
@@ -488,29 +428,7 @@ impl DemandCell {
         self.advance_source_exact(DemandPhase::InFlight, source, ticket)
     }
 
-    /// Start cleanup for one exact published owner.
-    #[must_use]
-    pub fn begin_closing_flight(&self, source: usize, ticket: DemandTicket) -> bool {
-        self.transition_source_exact(
-            DemandPhase::InFlight,
-            DemandPhase::ClosingInFlight,
-            source,
-            ticket,
-        )
-    }
-
-    /// Finish ordinary process-close cleanup and keep the scheduler cell usable.
-    ///
-    /// The later move-only cleanup authority, not the packed cell, selects this
-    /// transition instead of [`DemandCell::complete_closing_terminal`].
-    pub fn complete_closing_reusable(&self, source: usize, ticket: DemandTicket) -> DemandAdvance {
-        self.advance_source_exact(DemandPhase::ClosingInFlight, source, ticket)
-    }
-
     /// Finish permanent VM or table cleanup and close the scheduler cell.
-    ///
-    /// The later move-only cleanup authority, not the packed cell, selects this
-    /// transition instead of [`DemandCell::complete_closing_reusable`].
     #[must_use]
     pub fn complete_closing_terminal(&self, source: usize, ticket: DemandTicket) -> bool {
         let Some(source) = self.source(source) else {
@@ -519,22 +437,6 @@ impl DemandCell {
         self.cas(
             encode(ticket.generation, DemandPhase::ClosingInFlight, source),
             encode(ticket.generation, DemandPhase::Closed, 0),
-        )
-    }
-
-    /// Disable balancing after any extracted resident has been recovered.
-    ///
-    /// The caller supplies the exact snapshot observed after recovery. This
-    /// cell cannot establish record recovery itself; it only prevents a stale
-    /// caller from failing a later generation or different owner.
-    #[must_use]
-    pub fn fail_after_recovery(&self, observed: DemandState) -> bool {
-        if !observed.canonical || !observed.phase.is_open() {
-            return false;
-        }
-        self.cas(
-            observed.raw,
-            encode(observed.generation, DemandPhase::Failed, 0),
         )
     }
 
@@ -593,27 +495,6 @@ impl DemandCell {
                 }
             }
         }
-    }
-
-    /// Set this source's coalescing scan hint.
-    ///
-    /// Returns `true` only for `false -> true`, which is when the caller should
-    /// issue a notification permit. The hint is not grant authority.
-    #[must_use]
-    pub fn set_source_hint(&self) -> bool {
-        !self.source_hint.swap(true, CELL_ORDER)
-    }
-
-    /// Claim and clear this source's coalescing scan hint.
-    #[must_use]
-    pub fn take_source_hint(&self) -> bool {
-        self.source_hint.swap(false, CELL_ORDER)
-    }
-
-    /// Observe the advisory source hint without claiming it.
-    #[must_use]
-    pub fn source_hint_is_set(&self) -> bool {
-        self.source_hint.load(CELL_ORDER)
     }
 
     fn transition_source_exact(
@@ -765,7 +646,6 @@ mod tests {
         assert_eq!(size_of::<DemandCell>(), 128);
         assert_eq!(align_of::<DemandCell>(), 128);
         assert_eq!(offset_of!(DemandCell, state), 0);
-        assert!(offset_of!(DemandCell, source_hint) < 128);
         assert_eq!(DEMAND_PHASE_BITS, 4);
         assert_eq!(DEMAND_SOURCE_BITS, 10);
         assert_eq!(DEMAND_GENERATION_BITS, 50);
@@ -784,13 +664,7 @@ mod tests {
         let table = DemandTable::new(DEMAND_MAX_SCHEDULERS)
             .expect("maximum topology is valid")
             .expect("multi-scheduler topology installs cells");
-        assert_eq!(table.len(), DEMAND_MAX_SCHEDULERS);
-        assert!(!table.is_empty());
-        assert!(table.cell(DEMAND_MAX_SCHEDULERS - 1).is_ok());
-        assert!(matches!(
-            table.cell(DEMAND_MAX_SCHEDULERS),
-            Err(DemandTopologyError::DestinationOutOfRange { .. })
-        ));
+        assert_eq!(table.into_cells().len(), DEMAND_MAX_SCHEDULERS);
         assert!(matches!(
             DemandTable::new(DEMAND_MAX_SCHEDULERS + 1),
             Err(DemandTopologyError::TooMany { .. })
@@ -799,7 +673,8 @@ mod tests {
         let two = DemandTable::new(2)
             .expect("two schedulers are valid")
             .expect("two schedulers install cells");
-        let cell = two.cell(0).expect("first home is installed");
+        let cells = two.into_cells();
+        let cell = &cells[0];
         let ticket = ticket(cell);
         assert!(cell.offer(1, ticket));
         assert!(!cell.offer(2, ticket));
@@ -845,52 +720,34 @@ mod tests {
     }
 
     #[test]
-    fn closing_in_flight_has_distinct_exact_reusable_and_terminal_completions() {
-        let reusable = cell();
-        let reusable_ticket = accepted(&reusable);
-        assert!(reusable.begin_flight(SOURCE, reusable_ticket));
-        assert!(reusable.begin_closing_flight(SOURCE, reusable_ticket));
-        assert!(!reusable.complete_closing_terminal(SOURCE + 1, reusable_ticket));
+    fn closing_in_flight_completes_only_through_the_exact_terminal_transition() {
+        let cell = cell();
+        let ticket = accepted(&cell);
+        assert!(cell.begin_flight(SOURCE, ticket));
         assert_eq!(
-            reusable.complete_closing_reusable(SOURCE, reusable_ticket),
-            DemandAdvance::Idle(DemandTicket { generation: 1 })
-        );
-        assert_eq!(reusable.snapshot().phase(), DemandPhase::Idle);
-        assert!(!reusable.complete_closing_terminal(SOURCE, reusable_ticket));
-
-        let terminal = cell();
-        let terminal_ticket = accepted(&terminal);
-        assert!(terminal.begin_flight(SOURCE, terminal_ticket));
-        assert_eq!(
-            terminal.close_permanently(),
+            cell.close_permanently(),
             DemandPermanentClose::ClosingFlight {
-                ticket: terminal_ticket,
+                ticket,
                 source: SOURCE,
                 newly_started: true,
             }
         );
         assert_eq!(
-            terminal.close_permanently(),
+            cell.close_permanently(),
             DemandPermanentClose::ClosingFlight {
-                ticket: terminal_ticket,
+                ticket,
                 source: SOURCE,
                 newly_started: false,
             }
         );
-        assert_eq!(
-            terminal.complete_closing_reusable(SOURCE + 1, terminal_ticket),
-            DemandAdvance::Lost
-        );
-        assert!(terminal.complete_closing_terminal(SOURCE, terminal_ticket));
-        assert_eq!(terminal.snapshot().phase(), DemandPhase::Closed);
-        assert_eq!(
-            terminal.complete_closing_reusable(SOURCE, terminal_ticket),
-            DemandAdvance::Lost
-        );
+        assert!(!cell.complete_closing_terminal(SOURCE + 1, ticket));
+        assert!(cell.complete_closing_terminal(SOURCE, ticket));
+        assert_eq!(cell.snapshot().phase(), DemandPhase::Closed);
+        assert!(!cell.complete_closing_terminal(SOURCE, ticket));
     }
 
     #[test]
-    fn closing_completions_reject_every_other_phase() {
+    fn terminal_closing_completion_rejects_every_other_phase() {
         for phase in [
             DemandPhase::Idle,
             DemandPhase::Demand,
@@ -904,11 +761,6 @@ mod tests {
             let cell = cell();
             set(&cell, 7, phase, SOURCE);
             let ticket = DemandTicket { generation: 7 };
-            assert_eq!(
-                cell.complete_closing_reusable(SOURCE, ticket),
-                DemandAdvance::Lost,
-                "reusable completion accepted {phase:?}"
-            );
             assert!(
                 !cell.complete_closing_terminal(SOURCE, ticket),
                 "terminal completion accepted {phase:?}"
@@ -970,21 +822,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_state_requires_an_exact_open_snapshot_after_recovery() {
-        let cell = cell();
-        let ticket = accepted(&cell);
-        assert!(cell.begin_flight(SOURCE, ticket));
-        let flight = cell.snapshot();
-        assert!(cell.fail_after_recovery(flight));
-        assert_eq!(cell.snapshot().phase(), DemandPhase::Failed);
-        assert!(!cell.fail_after_recovery(flight));
-        assert_eq!(cell.publish(), DemandPublish::Failed);
-
-        let terminal = cell.snapshot();
-        assert!(!cell.fail_after_recovery(terminal));
-    }
-
-    #[test]
     fn invalid_words_fail_closed_and_can_only_be_permanently_closed() {
         let cell = cell();
         cell.state.store(9, CELL_ORDER);
@@ -992,7 +829,6 @@ mod tests {
         assert!(!state.is_canonical());
         assert_eq!(state.phase(), DemandPhase::Failed);
         assert_eq!(cell.publish(), DemandPublish::Failed);
-        assert!(!cell.fail_after_recovery(state));
         assert_eq!(cell.close_permanently(), DemandPermanentClose::Closed);
         assert!(cell.snapshot().is_canonical());
         assert_eq!(cell.snapshot().phase(), DemandPhase::Closed);
@@ -1010,19 +846,6 @@ mod tests {
         assert!(!state.is_canonical());
         assert_eq!(state.phase(), DemandPhase::Failed);
         assert_eq!(cell.publish(), DemandPublish::Failed);
-    }
-
-    #[test]
-    fn source_hint_coalesces_and_carries_no_transition_authority() {
-        let cell = cell();
-        assert!(!cell.source_hint_is_set());
-        assert!(cell.set_source_hint());
-        assert!(!cell.set_source_hint());
-        assert!(cell.source_hint_is_set());
-        assert_eq!(cell.snapshot().phase(), DemandPhase::Idle);
-        assert!(cell.take_source_hint());
-        assert!(!cell.take_source_hint());
-        assert_eq!(cell.snapshot().phase(), DemandPhase::Idle);
     }
 
     #[test]

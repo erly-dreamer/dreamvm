@@ -15233,7 +15233,7 @@ impl Inbox {
     }
 
     /// Total number of entries (messages AND signals) currently in the unified
-    /// arrival-ordered deque. Diagnostics only (alias_trace timeline capture).
+    /// arrival-ordered deque.
     pub fn entry_count(&self) -> usize {
         self.entries.len() + self.priority_messages.len()
     }

@@ -81992,9 +81992,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Err(InterpError::ResidentReceiveRemovalRequested { request })
     }
 
-    #[inline]
-    fn alias_trace_receive_event(&self, _tag: &str, _ip: usize) {}
-
     fn op_wait(
         &mut self,
         start: &Label,
@@ -82011,7 +82008,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Save self.cur_module so the self.process resumes in the correct module
         // if it was parked inside a cross-module callee.
         self.save_dispatch_module();
-        self.alias_trace_receive_event("rcv-park", resume_ip);
         Ok(DispatchStep::Wait { resume_ip })
     }
 
@@ -82599,7 +82595,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             match timeout_ms {
                 // infinity: park forever, no timer (identical to `wait`).
                 None => {
-                    self.alias_trace_receive_event("rcv-park", resume_ip);
                     // Preserve the exact active owner for cross-module resume.
                     self.save_dispatch_module();
                     return Ok(DispatchStep::Wait { resume_ip });
@@ -82622,11 +82617,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         ctx.resident_ops.receive_timer_armed(caller)
                     });
                     if already_armed {
-                        self.alias_trace_receive_event("rcv-park", resume_ip);
                         self.save_dispatch_module();
                         return Ok(DispatchStep::Wait { resume_ip });
                     }
-                    self.alias_trace_receive_event("rcv-parkT", resume_ip);
                     self.save_dispatch_module();
                     return Ok(DispatchStep::WaitTimeout {
                         resume_ip,
@@ -82653,7 +82646,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Opcode helper for [`Instruction::Timeout`].
     fn op_timeout(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        self.alias_trace_receive_event("rcv-timeout", self.process.ip);
         if let Some(ctx) = self.proc_ctx.as_mut() {
             let caller_erl_pid = &self.process.pid;
             ctx.resident_ops.reset_receive_save(caller_erl_pid);

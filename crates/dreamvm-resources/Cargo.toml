@@ -19,10 +19,6 @@ fault-inject = []
 # Maintainer-only counters for the shared migration-override authority. Runtime
 # owners read or take them only after every scheduler using the directory stops.
 test-observability = []
-# Per-reference alias-reply timeline capture. Off by default; `enabled()` is a
-# compile-time false and optimized builds remove the hooks. Enable with
-# `dreamvm-resources/alias-trace` and select a sink through `DREAM_ALIAS_TRACE`.
-alias-trace = []
 
 [dependencies]
 dreamvm-alloc = { path = "../dreamvm-alloc" }

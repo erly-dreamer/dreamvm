@@ -86,10 +86,11 @@ impl<T> OwnerGrantSet<T> {
         let Some(table) = table else {
             return Ok(None);
         };
-        let scheduler_count = table.len();
+        let cells = table.into_cells();
+        let scheduler_count = cells.len();
         let shared = Arc::new(Shared {
             domain,
-            cells: table.into_cells(),
+            cells,
             recovery: (0..scheduler_count)
                 .map(|_| RecoverySlot::new())
                 .collect::<Vec<_>>()

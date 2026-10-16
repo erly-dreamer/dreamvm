@@ -730,8 +730,6 @@ lower layer:
   deduplication;
 - `cross_sched` carries detached messages, signals, introspection requests, and
   reply cells between scheduler owners;
-- `decoupled_inbox` is the loom-modelled stable producer/owner handoff used by
-  the process inbox design;
 - `socket_delivery`, `native_message_inbox`, and `http_delivery` carry native
   messages into scheduler-owned delivery. Classic inet data can retain its
   ordinary tagged TCP/UDP shape or use OTP's `{Socket,{data,Payload}}` port
@@ -743,8 +741,8 @@ lower layer:
   scheduler drains it;
 - `os_signal_inbox` owns one VM's subscriptions and pending OS-signal events;
   and
-- `alias_trace` and `fault_inject` provide explicitly gated diagnostics for
-  narrow concurrency investigations.
+- `fault_inject` provides explicitly gated race-window hooks for narrow
+  concurrency investigations.
 
 Primitive Port connect returns the actual new-link verdict captured under the
 original graph lock. Reconnecting an existing endpoint and bang-connected
@@ -949,7 +947,6 @@ receive a purpose-named store.
 ## Feature flags
 
 - `fault-inject` enables test-only race-window hooks and is off by default.
-- `alias-trace` enables a targeted alias-reply timeline and is off by default.
 - `test-observability` enables stopped-VM migration-override and source-activity
   operation counters and is off by default.
 
@@ -992,7 +989,6 @@ The `cfg(loom)` test binaries model the shared concurrency seams:
 
 - `loom_socket_delivery`
 - `loom_cross_sched_inbox`
-- `loom_decoupled_inbox`
 - `loom_current_routing_wake`
 - `loom_owner_grant`
 - `loom_demand_cell`
@@ -1006,7 +1002,6 @@ Run them separately because loom substitutes synchronization primitives:
 cargo test -p dreamvm-resources
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_socket_delivery
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_cross_sched_inbox
-RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_decoupled_inbox
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_current_routing_wake
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_owner_grant
 RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_owner_grant_runtime

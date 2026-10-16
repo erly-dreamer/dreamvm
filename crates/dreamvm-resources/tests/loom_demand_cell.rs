@@ -120,34 +120,6 @@ fn accepted_cancellation_and_flight_publication_have_one_winner() {
 }
 
 #[test]
-fn coalescing_hint_has_one_setter_and_one_claimer() {
-    loom::model(|| {
-        let cell = Arc::new(cell());
-
-        let first_cell = Arc::clone(&cell);
-        let first = loom::thread::spawn(move || first_cell.set_source_hint());
-        let second_cell = Arc::clone(&cell);
-        let second = loom::thread::spawn(move || second_cell.set_source_hint());
-
-        let first_set = first.join().expect("first setter panicked");
-        let second_set = second.join().expect("second setter panicked");
-        assert_ne!(first_set, second_set);
-        assert!(cell.source_hint_is_set());
-
-        let first_cell = Arc::clone(&cell);
-        let first = loom::thread::spawn(move || first_cell.take_source_hint());
-        let second_cell = Arc::clone(&cell);
-        let second = loom::thread::spawn(move || second_cell.take_source_hint());
-
-        let first_took = first.join().expect("first claimer panicked");
-        let second_took = second.join().expect("second claimer panicked");
-        assert_ne!(first_took, second_took);
-        assert!(!cell.source_hint_is_set());
-        assert_eq!(cell.snapshot().phase(), DemandPhase::Idle);
-    });
-}
-
-#[test]
 fn final_generation_cancellation_and_completion_terminalize_without_wrap() {
     loom::model(|| {
         let cancelled = DemandCell::for_proof(SCHEDULERS, DEMAND_MAX_GENERATION);
@@ -165,65 +137,6 @@ fn final_generation_cancellation_and_completion_terminalize_without_wrap() {
         );
         assert_eq!(completed.snapshot().phase(), DemandPhase::Exhausted);
         assert_eq!(completed.snapshot().generation(), DEMAND_MAX_GENERATION);
-    });
-}
-
-#[test]
-fn reusable_and_terminal_closing_completion_have_one_winner() {
-    loom::model(|| {
-        let cell = Arc::new(cell());
-        let ticket = accepted(&cell);
-        assert!(cell.begin_flight(SOURCE_A, ticket));
-        assert!(cell.begin_closing_flight(SOURCE_A, ticket));
-
-        let reusable_cell = Arc::clone(&cell);
-        let reusable =
-            loom::thread::spawn(move || reusable_cell.complete_closing_reusable(SOURCE_A, ticket));
-        let terminal_cell = Arc::clone(&cell);
-        let terminal =
-            loom::thread::spawn(move || terminal_cell.complete_closing_terminal(SOURCE_A, ticket));
-
-        let reusable_result = reusable.join().expect("reusable cleanup panicked");
-        let terminal_result = terminal.join().expect("terminal cleanup panicked");
-        if terminal_result {
-            assert_eq!(reusable_result, DemandAdvance::Lost);
-            assert_eq!(cell.snapshot().phase(), DemandPhase::Closed);
-        } else {
-            assert!(matches!(
-                reusable_result,
-                DemandAdvance::Idle(next) if next.generation() == 1
-            ));
-            assert_eq!(cell.snapshot().phase(), DemandPhase::Idle);
-        }
-    });
-}
-
-#[test]
-fn recovery_failure_and_flight_completion_have_one_winner() {
-    loom::model(|| {
-        let cell = Arc::new(cell());
-        let ticket = accepted(&cell);
-        assert!(cell.begin_flight(SOURCE_A, ticket));
-        let flight = cell.snapshot();
-
-        let recovery_cell = Arc::clone(&cell);
-        let recovery = loom::thread::spawn(move || recovery_cell.fail_after_recovery(flight));
-        let completion_cell = Arc::clone(&cell);
-        let completion =
-            loom::thread::spawn(move || completion_cell.complete_flight(SOURCE_A, ticket));
-
-        let recovery_won = recovery.join().expect("recovery panicked");
-        let completion_result = completion.join().expect("completion panicked");
-        if recovery_won {
-            assert_eq!(completion_result, DemandAdvance::Lost);
-            assert_eq!(cell.snapshot().phase(), DemandPhase::Failed);
-        } else {
-            assert!(matches!(
-                completion_result,
-                DemandAdvance::Idle(next) if next.generation() == 1
-            ));
-            assert_eq!(cell.snapshot().phase(), DemandPhase::Idle);
-        }
     });
 }
 

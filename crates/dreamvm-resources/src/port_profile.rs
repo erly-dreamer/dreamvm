@@ -453,6 +453,10 @@ mod tests {
     }
 }
 
+#[cfg(all(test, not(loom)))]
+#[path = "port_profile_behaviour.rs"]
+mod behaviour;
+
 #[cfg(all(test, target_os = "linux", not(loom)))]
 #[path = "port_profile_perf.rs"]
 mod perf;

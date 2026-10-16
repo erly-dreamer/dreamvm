@@ -99,20 +99,17 @@
 //! Feature flags:
 //!
 //! - `fault-inject`: test-only race-window hooks, off by default.
-//! - `alias-trace`: targeted alias-reply timeline capture, off by default.
 //! - `test-observability`: stopped-VM migration-override and source-activity
 //!   operation counters, off by default.
 //!
-//! All three compile away from production hot paths when disabled.
+//! Both compile away from production hot paths when disabled.
 
-pub mod alias_trace;
 pub mod async_bif;
 pub mod blocking_pool;
 pub mod build_info;
 pub mod cancel;
 pub mod connect_queue;
 pub mod cross_sched;
-pub mod decoupled_inbox;
 pub mod dist_inbox;
 pub mod env_store;
 mod error;
