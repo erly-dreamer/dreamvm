@@ -6827,7 +6827,7 @@ impl ResidentStore {
 
     /// Observe the FIFO front of the owner-exit retry index without claiming
     /// either resident half.
-    pub(crate) fn pending_owner_exit_front(&self) -> Option<(Pid, u64)> {
+    pub(crate) fn pending_owner_exit_front(&self) -> Option<(&Pid, u64)> {
         let address = self.first_local_pending(&self.pending_owner_exit)?;
         self.prevalidate_pending_owner_exit_address(address)
             .expect("an indexed owner-exit retry retains its exact authority");
@@ -6836,7 +6836,7 @@ impl ResidentStore {
             .pending_owner_exit
             .as_ref()
             .expect("an indexed owner-exit retry retains its attachment");
-        Some((body.process.pid.clone(), pending.retry_not_before_ms()))
+        Some((&body.process.pid, pending.retry_not_before_ms()))
     }
 
     #[cfg(feature = "beam")]

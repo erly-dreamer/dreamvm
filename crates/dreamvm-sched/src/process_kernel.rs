@@ -12067,9 +12067,10 @@ fn claim_due_pending_owner_exit_from_store(
         .expect("owner-exit retries are claimed on their Store home");
     let candidates = residents.pending_len(PendingResidentKind::OwnerExit);
     for _ in 0..candidates {
-        let (_, deadline) = residents
+        let deadline = residents
             .pending_owner_exit_front()
-            .expect("a counted owner-exit retry retains its indexed front");
+            .expect("a counted owner-exit retry retains its indexed front")
+            .1;
         if deadline > now_ms {
             residents.rotate_pending_owner_exit_front();
             continue;
@@ -12256,10 +12257,13 @@ fn claim_selected_pending_owner_exit_from_store<'store>(
 fn due_pending_owner_exit_pid(residents: &mut ResidentStore, now_ms: u64) -> Option<DreamPid> {
     let candidates = residents.pending_len(PendingResidentKind::OwnerExit);
     for _ in 0..candidates {
-        let (pid, deadline) = residents
-            .pending_owner_exit_front()
-            .expect("a counted owner-exit retry retains its indexed front");
-        if deadline <= now_ms {
+        let due_pid = {
+            let (pid, deadline) = residents
+                .pending_owner_exit_front()
+                .expect("a counted owner-exit retry retains its indexed front");
+            (deadline <= now_ms).then(|| pid.clone())
+        };
+        if let Some(pid) = due_pid {
             return Some(pid);
         }
         residents.rotate_pending_owner_exit_front();
