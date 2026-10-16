@@ -83037,7 +83037,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let answer = ResidentMakeFun3Answer {
                 module: module.atom(*mod_idx).atom().clone(),
                 function: module.atom(*fun_idx).atom().clone(),
-                creator: self.process.pid.init_process(),
+                creator: self.process.pid.fun_creator_anchor(),
                 arity: *arity,
                 fun_label: *fun_label,
                 index: *index,

@@ -123,6 +123,10 @@ pub enum BootExecError {
         reason: OwnedTerm,
     },
 
+    /// Explicit OTP bring-up did not publish a live local init process.
+    #[error("boot script: no live local init identity after relay bring-up")]
+    InitIdentityUnavailable,
+
     /// `apply` raised an uncaught exception.
     ///
     /// Display renders its immutable caught reason with bounded BEAM term
@@ -586,6 +590,34 @@ fn start_boot_driver_with_init_status(
     }
 
     Ok(driver_pid)
+}
+
+/// Capture the original init identity after explicit relay bring-up.
+///
+/// Ordinary name registration never assigns this VM identity. Once admitted,
+/// later name changes and process exit cannot replace it.
+///
+/// # Errors
+///
+/// Returns an error if the boot relay has not published a live local PID.
+#[doc(hidden)]
+pub fn admit_boot_init_identity(scheduler: &mut Scheduler) -> Result<(), BootExecError> {
+    let name = scheduler
+        .atom_table()
+        .intern("init")
+        .map_err(|_| BootExecError::InitIdentityUnavailable)?;
+    let Some(dreamvm_process::RegName::Pid(pid)) = scheduler
+        .kernel
+        .with_resident_ops(|residents| residents.whereis_name(&name))
+    else {
+        return Err(BootExecError::InitIdentityUnavailable);
+    };
+    if !scheduler.kernel.state().live_set_handle().contains(&pid)
+        || !scheduler.vm_identity_domain().admit_boot_init_process(&pid)
+    {
+        return Err(BootExecError::InitIdentityUnavailable);
+    }
+    Ok(())
 }
 
 #[doc(hidden)]

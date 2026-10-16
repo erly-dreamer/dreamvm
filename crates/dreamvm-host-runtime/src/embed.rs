@@ -1164,6 +1164,8 @@ fn boot_applications(
             ],
         })
         .map_err(|source| BootError::from(BeamBootError::from_application_boot(source)))?;
+    dreamvm_sched::controllers::boot_executor::admit_boot_init_identity(scheduler)
+        .map_err(|source| BootError::from(BeamBootError::from_application_boot(source)))?;
 
     let mut instructions = vec![BootInstruction::KernelProcess(KernelProcessEntry {
         name: atom("application_controller")?,

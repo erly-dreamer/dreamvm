@@ -1190,9 +1190,12 @@ impl SelectedEtfChunkVisitor {
                 let uniq = header.new_uniq.ok_or(EtfError::UnsupportedTermShape {
                     reason: "local fun has no 16-byte ETF uniq",
                 })?;
-                let creator = header.creator.ok_or(EtfError::UnsupportedTermShape {
-                    reason: "local fun has no creator pid",
-                })?;
+                let creator = header
+                    .creator
+                    .ok_or(EtfError::UnsupportedTermShape {
+                        reason: "local fun has no creator pid",
+                    })?
+                    .init_process();
                 let creator_capacity = if self
                     .local_domain
                     .as_ref()

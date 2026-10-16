@@ -145,15 +145,27 @@ impl Pid {
         })
     }
 
-    /// Return this identity space's init-process pid.
+    /// Project this VM's stable init identity for observable fun metadata.
     ///
-    /// OTP uses the VM-local init pid, not the process that formed a closure,
-    /// in `NEW_FUN_EXT` and `fun_info(Fun, pid)`. This projection preserves the
-    /// internal VM domain or external node-incarnation lease while replacing
-    /// the numeric fields with the reserved init pair `(0, 0)`.
+    /// The original local anchor retains its domain, so closures created before
+    /// explicit boot observe the admitted init identity without changing their
+    /// stored representation. External identities preserve their incarnation.
     #[doc(hidden)]
     #[must_use]
     pub fn init_process(&self) -> Self {
+        match &self.origin {
+            IdentityOrigin::Internal(domain) => domain.init_process_pid(),
+            IdentityOrigin::External(_) => self.fun_creator_anchor(),
+        }
+    }
+
+    /// Retain the original rootless domain anchor stored in local fun metadata.
+    ///
+    /// This reserved pair is not the observable init PID. Fun equality and
+    /// descriptor validation continue to use the unchanged stored anchor.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn fun_creator_anchor(&self) -> Self {
         Self {
             origin: self.origin.clone(),
             id: 0,

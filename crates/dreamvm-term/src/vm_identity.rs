@@ -3,7 +3,7 @@ use std::collections::{HashMap, hash_map::RandomState};
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -1569,6 +1569,7 @@ fn next_local_ext_seed() -> u32 {
 }
 
 struct VmIdentityState {
+    boot_init_pid: OnceLock<(u32, u32)>,
     lifecycle: ArcSwap<VmIdentityLifecycle>,
     transition: Mutex<()>,
     runtime_owner: Arc<VmIdentityRuntimeOwnerGroup>,
@@ -1673,6 +1674,7 @@ impl VmIdentityDomain {
             non_distributed_wire_identity().atom().clone(),
         );
         Self(Arc::new(VmIdentityState {
+            boot_init_pid: OnceLock::new(),
             lifecycle: ArcSwap::from_pointee(VmIdentityLifecycle::NonDistributed { membership }),
             transition: Mutex::new(()),
             runtime_owner: Arc::new(VmIdentityRuntimeOwnerGroup {
@@ -1859,6 +1861,32 @@ impl VmIdentityDomain {
             VmIdentityLifecycle::Distributed { wire, .. }
             | VmIdentityLifecycle::Terminal { wire, .. } => f(wire),
         }
+    }
+
+    /// Retain the first init process admitted by an explicit runtime boot.
+    ///
+    /// The caller qualifies the actual live boot process. A later admission
+    /// never replaces that identity, including after unregistration or exit.
+    /// No process or runtime owner is retained by these numeric fields.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn admit_boot_init_process(&self, pid: &Pid) -> bool {
+        let Some(parts) = pid.local_parts(self) else {
+            return false;
+        };
+        self.0.boot_init_pid.get_or_init(|| parts);
+        true
+    }
+
+    /// Project the stable init identity without retaining runtime membership.
+    ///
+    /// Minimal embeddings without explicit OTP bring-up retain the reserved
+    /// numeric pair. Stored fun anchors observe a later boot admission too.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn init_process_pid(&self) -> Pid {
+        let (id, serial) = self.0.boot_init_pid.get().copied().unwrap_or((0, 0));
+        Pid::from_internal(self.clone(), id, serial)
     }
 
     /// Mint a pid owned by this VM.

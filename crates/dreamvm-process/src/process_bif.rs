@@ -2047,17 +2047,10 @@ impl<'resident> ProcessBifContext<'resident> {
             .and_then(|lookup| lookup(metadata))
     }
 
-    /// Canonical local init identity reported by OTP's fun metadata BIF.
+    /// Stable local boot init identity reported by OTP's fun metadata BIF.
     #[must_use]
-    ///
-    /// # Panics
-    ///
-    /// Panics if the canonical identity domain rejects the fixed init PID fields.
     pub fn fun_info_init_pid(&self) -> Pid {
-        self.residents
-            .identity_domain()
-            .mint_pid(0, 0)
-            .expect("the init pid fields are valid")
+        self.residents.identity_domain().init_process_pid()
     }
 
     /// Whether one PID belongs to this VM's canonical identity domain.

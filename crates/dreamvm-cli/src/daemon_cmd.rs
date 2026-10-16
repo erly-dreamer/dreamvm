@@ -9695,7 +9695,9 @@ fn register_init_relay(
     };
 
     run_boot_executor_with_distribution(scheduler, &script, boot_distribution, false)
-        .map_err(|e| DaemonError::load(format!("init relay bring-up: {e}")))
+        .map_err(|e| DaemonError::load(format!("init relay bring-up: {e}")))?;
+    dreamvm_sched::controllers::boot_executor::admit_boot_init_identity(scheduler)
+        .map_err(|e| DaemonError::load(format!("init identity admission: {e}")))
 }
 
 /// Register the kernel I/O processes used before user startup.
@@ -9765,6 +9767,8 @@ fn register_kernel_io_processes(
 
     run_boot_executor_with_distribution(scheduler, &script, boot_distribution, false)
         .map_err(|e| DaemonError::load(format!("kernel IO bring-up: {e}")))?;
+    dreamvm_sched::controllers::boot_executor::admit_boot_init_identity(scheduler)
+        .map_err(|e| DaemonError::load(format!("init identity admission: {e}")))?;
 
     match user_mod.as_deref() {
         Some(module) => daemon_note!(
