@@ -2183,6 +2183,41 @@ impl Scheduler {
         Some(PreparedOnLoadHook { function, entry_ip })
     }
 
+    // finish_loading clears the previous generation's breakpoints before
+    // entering an on-load hook, including when that hook later refuses.
+    // Empty callable snapshots retire the original surfaces without applying
+    // deferred on_load patterns, which belong to successful publication.
+    fn prepare_on_load_trace_admission<'a>(
+        vm: &'a dreamvm_bif_erlang::VmRegistries,
+        metadata: &[(Atom, Option<PreparedOnLoadHook>)],
+    ) -> Result<
+        Option<dreamvm_bif_erlang::trace::PreparedSelectedModuleTracePublication<'a>>,
+        std::collections::TryReserveError,
+    > {
+        if !metadata.iter().any(|(_, hook)| hook.is_some()) {
+            return Ok(None);
+        }
+        let mut modules = Vec::new();
+        modules.try_reserve_exact(metadata.len())?;
+        for (module, hook) in metadata {
+            if hook.is_some() {
+                modules.push((module.clone(), Vec::new(), Vec::new()));
+            }
+        }
+        dreamvm_bif_erlang::trace::prepare_selected_module_trace_publication(vm, &modules)
+            .map(Some)
+    }
+
+    fn retire_on_load_trace_admission(
+        retirement: Option<dreamvm_bif_erlang::trace::SelectedModuleTraceRetirement>,
+    ) {
+        if let Some(retirement) = retirement {
+            retirement
+                .retire()
+                .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+        }
+    }
+
     fn activate_on_load_hook(
         activated: &ActivatedExecutionModule,
         hook: PreparedOnLoadHook,
@@ -2261,6 +2296,13 @@ impl Scheduler {
                     self.env.code_service_observation,
                     self.active_code_service_observation_kind()
                 );
+                let trace = match Self::prepare_on_load_trace_admission(
+                    &self.env.vm_registries,
+                    &[(module.clone(), on_load)],
+                ) {
+                    Ok(trace) => trace,
+                    Err(_) => return ModuleActivationAttempt::Rejected(vec![StageModuleError::ActivationStorage]),
+                };
                 let token = match server.stage_module(
                     Arc::clone(&candidate.candidate),
                     candidate.info.clone(),
@@ -2289,6 +2331,9 @@ impl Scheduler {
                     .acquire_pending_for_on_load(&token)
                     .expect("the exact default stage token retains its activated pending owner");
                 let on_load = on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
+                let retirement = trace.map(|trace| trace.commit(|| {}));
+                drop(server);
+                Self::retire_on_load_trace_admission(retirement);
                 ModuleActivationAttempt::Staged(StagedCodeCandidate {
                     module,
                     token,
@@ -2363,6 +2408,17 @@ impl Scheduler {
                     self.env.code_service_observation,
                     self.active_code_service_observation_kind()
                 );
+                let trace = match Self::prepare_on_load_trace_admission(
+                    &self.env.vm_registries,
+                    &[(module.clone(), on_load)],
+                ) {
+                    Ok(trace) => trace,
+                    Err(_) => {
+                        drop(server);
+                        drop(prepared);
+                        return ModuleActivationAttempt::Rejected(vec![StageModuleError::ActivationStorage]);
+                    }
+                };
                 match server.stage_activated(prepared) {
                     Ok(token) => {
                         let activated = server
@@ -2370,6 +2426,9 @@ impl Scheduler {
                             .expect("the exact staged token retains its activated pending owner");
                         let on_load =
                             on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
+                        let retirement = trace.map(|trace| trace.commit(|| {}));
+                        drop(server);
+                        Self::retire_on_load_trace_admission(retirement);
                         Ok(StagedCodeCandidate {
                             module,
                             token,
@@ -2469,6 +2528,12 @@ impl Scheduler {
                     self.env.code_service_observation,
                     self.active_code_service_observation_kind()
                 );
+                let trace = match Self::prepare_on_load_trace_admission(
+                    &self.env.vm_registries, &metadata,
+                ) {
+                    Ok(trace) => trace,
+                    Err(_) => return ModuleActivationAttempt::Rejected(vec![StageModuleError::ActivationStorage]),
+                };
                 let tokens = match server.stage_modules_atomically(activation_inputs) {
                     Ok(tokens) => tokens,
                     Err(StageModuleError::ActivationReserved { module }) => {
@@ -2507,6 +2572,9 @@ impl Scheduler {
                         }
                     })
                     .collect();
+                let retirement = trace.map(|trace| trace.commit(|| {}));
+                drop(server);
+                Self::retire_on_load_trace_admission(retirement);
                 ModuleActivationAttempt::Staged(staged)
             })
     }
@@ -2631,6 +2699,16 @@ impl Scheduler {
                     self.env.code_service_observation,
                     self.active_code_service_observation_kind()
                 );
+                let trace = match Self::prepare_on_load_trace_admission(
+                    &self.env.vm_registries, &metadata,
+                ) {
+                    Ok(trace) => trace,
+                    Err(_) => {
+                        drop(server);
+                        drop(prepared);
+                        return ModuleActivationAttempt::Rejected(vec![StageModuleError::ActivationStorage]);
+                    }
+                };
                 match server.stage_activated_batch(prepared) {
                     Ok(tokens) => {
                         debug_assert_eq!(tokens.len(), metadata.len());
@@ -2647,6 +2725,9 @@ impl Scheduler {
                                 on_load,
                             });
                         }
+                        let retirement = trace.map(|trace| trace.commit(|| {}));
+                        drop(server);
+                        Self::retire_on_load_trace_admission(retirement);
                         Ok(())
                     }
                     Err(rejection) => Err(rejection),

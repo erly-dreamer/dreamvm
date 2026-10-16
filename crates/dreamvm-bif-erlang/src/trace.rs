@@ -1259,7 +1259,10 @@ struct SelectedModuleReplay {
     memory: Vec<(MfaKey, ProfilePatternState)>,
 }
 
-/// Allocation-complete deferred replay for one successful code publication.
+/// Allocation-complete breakpoint retirement and deferred code-publication replay.
+///
+/// An on-load admission supplies empty callable snapshots to retire the prior
+/// generation without replaying deferred patterns before the hook succeeds.
 #[doc(hidden)]
 pub struct PreparedSelectedModuleTracePublication<'a> {
     vm: &'a crate::vm_registries::VmRegistries,

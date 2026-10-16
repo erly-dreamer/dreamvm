@@ -812,6 +812,15 @@ code snapshot owner. Initial support-module activation and later off-slot
 loads retire trace breakpoints through that explicit owner, without requiring
 an installed dispatch slot or constructing process-wide fallback state.
 
+Exact on-load staging preadmits the same trace transaction with empty callable
+snapshots. A successful stage clears the previous generation's ordinary,
+local, meta and profile breakpoints before entering the hook; preparation or
+stage refusal leaves them intact. Deferred on-load patterns still replay only
+at successful callable publication. Refusing a hook keeps the previous code
+callable and does not erase a pattern armed while that hook was running.
+Displaced sources retire through the original contained retirement after the
+code and trace guards are released.
+
 The selected scheduler constructor does not create the retired `EtsRegistry`
 or expose its direct accessor. `ResidentEtsRegistry` is the selected table
 directory. Application status and kernel shutdown environment point reads use

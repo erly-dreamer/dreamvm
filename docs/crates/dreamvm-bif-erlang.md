@@ -2036,6 +2036,12 @@ wildcard with a module-scope tombstone. Loading a new module and reloading an
 existing one are the same event here, and both leave the module uncovered until
 a NEW pattern operation names it.
 
+An admitted module with an on-load hook clears the previous generation's
+breakpoints before that hook starts, even if the hook later refuses. Staging
+uses the same prepared trace transaction with empty callable snapshots, so it
+does not replay deferred on-load patterns. A new pattern armed against the
+still-callable previous code during a refusing hook survives that refusal.
+
 Covering future loads is a separate subject, `trace_pattern(on_load, How,
 FlagList)`. It names no function, so it matches none and always answers `0`;
 what it does instead is record the request on the session, and the same
