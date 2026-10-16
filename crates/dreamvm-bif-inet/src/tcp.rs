@@ -2181,7 +2181,12 @@ pub(crate) fn prepare_linked_connected(
     soft: crate::resource::SoftOpts,
     active: ActiveMode,
 ) -> Result<ClassicTcpBirthReady, crate::ClassicBirthFailure> {
-    let state = SocketState::new(io, context.owner.clone(), context.accounting);
+    let state = match io {
+        AcceptedStream::Registered(io) => {
+            SocketState::from_registered(io, context.owner.clone(), context.accounting)
+        }
+        io => SocketState::new(io, context.owner.clone(), context.accounting),
+    };
     let state = match context.activity {
         Some(source) => state.with_classic_activity(source),
         None => state,

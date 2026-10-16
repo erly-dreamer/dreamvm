@@ -2580,9 +2580,6 @@ impl SocketState {
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
         let stream = match stream {
-            AcceptedStream::Registered(io) => {
-                return Self::from_registered(io, owner, io_accounting);
-            }
             AcceptedStream::External(io) => return Self::from_external(io, owner, io_accounting),
             stream => stream,
         };
