@@ -17680,7 +17680,6 @@ impl dreamvm_resources::NativeLoadTimeslice for ResidentNifInitTimeslice<'_> {
 
 #[cfg(feature = "beam")]
 struct ResidentNifInitProcessEnv<'borrow, 'scope> {
-    caller: dreamvm_term::Pid,
     resident: &'borrow mut ActiveBeamKernelResidentScope<'scope>,
     effects: Vec<dreamvm_interp::ResidentNifInitEffect>,
 }
@@ -17720,7 +17719,7 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for ResidentNifInitProcessEnv<'_, '_>
     }
 
     fn self_pid(&self) -> Option<dreamvm_term::Pid> {
-        Some(self.caller.clone())
+        Some(self.resident.process().pid.clone())
     }
 
     fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
@@ -23511,12 +23510,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     match callback {
                         None => true,
                         Some(callback) => {
-                            let caller = self.process().pid.clone();
                             let mut timeslice = ResidentNifInitTimeslice {
                                 interp: &mut task.interp,
                             };
                             let mut env = ResidentNifInitProcessEnv {
-                                caller,
                                 resident: self,
                                 effects: Vec::new(),
                             };
@@ -55012,12 +55009,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     publication: None,
                 });
             }
-            let caller = self.process().pid.clone();
             let task_loan = std::cell::RefCell::new(&mut *task);
             let mut timeslice = RustlerNormalTimeslice { task: &task_loan };
             let mut env = RustlerNormalProcessEnv {
                 base: ResidentNifInitProcessEnv {
-                    caller,
                     resident: self,
                     effects: Vec::new(),
                 },
