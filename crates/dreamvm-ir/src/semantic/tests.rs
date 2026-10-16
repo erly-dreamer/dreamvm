@@ -10,6 +10,7 @@ use super::collector_safety::{
     collector_safety_entry_state, collector_safety_is_needed, consume_collector_safety_work,
     merge_collector_safety_state, set_collector_register_safe, transfer_collector_safety,
 };
+use super::visitors::{TimeoutOutcomes, timeout_can_raise, timeout_outcomes};
 
 fn literal_int(value: i64) -> Operand {
     Operand::Literal(Box::new(crate::ModuleValue::Small(value)))
