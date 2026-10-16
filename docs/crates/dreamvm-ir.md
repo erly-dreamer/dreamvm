@@ -800,7 +800,12 @@ archive pairing, code-path admission, or raw fallback policy.
 ## Verification
 
 The crate's tests combine constructed operand-shape cases with real `.beam`
-fixtures. The loader-to-IR test pins raw source-identity propagation and the
+fixtures. Integration binaries are named for their seam: `lower_constructed`
+(per-operand and per-opcode lowering), `lower_fixtures` (real fixtures and the
+factorial snapshot), `analysis_facts` and `analysis_contracts` (semantic facts
+and their rejection contracts), `literals`, `native_records`, `debug_lines`,
+`move_elimination_assessment`, `relocatable`, and the smaller boot-scan and
+cache-reload binaries. Builders shared between them live in `tests/support/`. The loader-to-IR test pins raw source-identity propagation and the
 synthetic default for hand-built modules. The factorial snapshot pins a stable
 internal instruction rendering; it is a regression check for DREAM's
 representation, not an OTP oracle.

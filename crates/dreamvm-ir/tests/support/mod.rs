@@ -3,6 +3,8 @@
 //! Each test binary compiles this module separately and uses a subset.
 #![allow(dead_code)]
 
+pub mod lowering;
+
 use dreamvm_loader::{BeamSourceIdentity, ModuleRepr, Opcode, Operand, PortableModuleLiteralImage};
 use erly_beam_disasm::Instruction;
 use erly_symbols::Atom;
