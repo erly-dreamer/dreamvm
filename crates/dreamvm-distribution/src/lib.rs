@@ -21,13 +21,10 @@
 //!
 //! ```no_run
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-//! use std::sync::Arc;
-//! use dreamvm_atom_table::AtomTable;
 //! use dreamvm_distribution::DistClient;
 //! use erly_symbols::NodeName;
 //!
-//! let atoms = Arc::new(AtomTable::default());
-//! let mut client = DistClient::new("dream@localhost", "secret", atoms)?;
+//! let client = DistClient::new("dream@localhost", "secret")?;
 //! let peer = NodeName::parse("peer@localhost").expect("valid node name");
 //! let _peer = client.connect_peer(&peer).await?;
 //! # Ok(())

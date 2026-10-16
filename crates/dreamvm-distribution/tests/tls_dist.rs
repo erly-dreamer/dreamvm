@@ -107,13 +107,14 @@ async fn tls_dynamic_name_collision_rejects_before_challenge_reply() {
     .await
     .unwrap();
     let address = listener.local_addr();
-    let client = DistClient::dynamic("127.0.0.1", COOKIE, Arc::new(AtomTable::default()))
-        .unwrap()
-        .with_tls(DistTlsConfig::server_auth(
-            &certs.cert_pem,
-            &certs.key_pem,
-            &certs.ca_pem,
-        ));
+    let client =
+        DistClient::dynamic("127.0.0.1", COOKIE)
+            .unwrap()
+            .with_tls(DistTlsConfig::server_auth(
+                &certs.cert_pem,
+                &certs.key_pem,
+                &certs.ca_pem,
+            ));
     let identity_domain = VmIdentityDomain::new();
     let owner = identity_domain.begin_distribution_incarnation().unwrap();
 
@@ -162,26 +163,15 @@ fn start_epmd() -> (EpmdGuard, SocketAddr) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plaintext_live_ticktime_setter_mutates_both_established_peers() {
     let (_daemon, epmd_addr) = start_epmd();
-    let atom_table = Arc::new(AtomTable::default());
-    let mut server = DistServer::with_epmd(
-        "dream_tick_plain_acc@127.0.0.1",
-        COOKIE,
-        Arc::clone(&atom_table),
-        false,
-        epmd_addr,
-    )
-    .expect("valid acceptor node name");
+    let mut server =
+        DistServer::with_epmd("dream_tick_plain_acc@127.0.0.1", COOKIE, false, epmd_addr)
+            .expect("valid acceptor node name");
     let mut listener = server
         .bind("127.0.0.1:0".parse().unwrap())
         .await
         .expect("plaintext bind");
-    let client = DistClient::with_epmd(
-        "dream_tick_plain_init@127.0.0.1",
-        COOKIE,
-        atom_table,
-        epmd_addr,
-    )
-    .expect("valid initiator node name");
+    let client = DistClient::with_epmd("dream_tick_plain_init@127.0.0.1", COOKIE, epmd_addr)
+        .expect("valid initiator node name");
     let dialer = tokio::spawn(async move {
         client
             .connect_peer(&erly_symbols::NodeName::parse("dream_tick_plain_acc@127.0.0.1").unwrap())
@@ -245,15 +235,9 @@ async fn tls_mutual_auth_roundtrip() {
     let atom_table = Arc::new(AtomTable::default());
     let local_node = "dream_tls_acc@127.0.0.1";
 
-    let mut server = DistServer::with_epmd(
-        local_node,
-        COOKIE,
-        Arc::clone(&atom_table),
-        false,
-        epmd_addr,
-    )
-    .expect("valid acceptor node name")
-    .with_tls(tls.clone());
+    let mut server = DistServer::with_epmd(local_node, COOKIE, false, epmd_addr)
+        .expect("valid acceptor node name")
+        .with_tls(tls.clone());
     let mut listener = server
         .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
@@ -276,14 +260,9 @@ async fn tls_mutual_auth_roundtrip() {
         .mint_pid(7, 0)
         .expect("mint selected TLS destination");
 
-    let client = DistClient::with_epmd(
-        "dream_tls_init@127.0.0.1",
-        COOKIE,
-        Arc::clone(&atom_table),
-        epmd_addr,
-    )
-    .expect("valid initiator node name")
-    .with_tls(tls);
+    let client = DistClient::with_epmd("dream_tls_init@127.0.0.1", COOKIE, epmd_addr)
+        .expect("valid initiator node name")
+        .with_tls(tls);
     let dialer = tokio::spawn(async move {
         client
             .connect_peer(&NodeName::parse(local_node).unwrap())
@@ -364,39 +343,26 @@ async fn tls_wrong_ca_peer_is_rejected() {
     let good = TlsCertFiles::generate("reject-good");
     let bad = TlsCertFiles::generate("reject-bad");
 
-    let atom_table = Arc::new(AtomTable::default());
-
-    let mut server = DistServer::with_epmd(
-        "dream_tls_acc2@127.0.0.1",
-        COOKIE,
-        Arc::clone(&atom_table),
-        false,
-        epmd_addr,
-    )
-    .expect("valid acceptor node name")
-    .with_tls(DistTlsConfig::mutual_auth(
-        &good.cert_pem,
-        &good.key_pem,
-        &good.ca_pem,
-    ));
+    let mut server = DistServer::with_epmd("dream_tls_acc2@127.0.0.1", COOKIE, false, epmd_addr)
+        .expect("valid acceptor node name")
+        .with_tls(DistTlsConfig::mutual_auth(
+            &good.cert_pem,
+            &good.key_pem,
+            &good.ca_pem,
+        ));
     let mut listener = server
         .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
         .expect("TLS bind must succeed");
 
     // Initiator: cert + trust from the *bad* CA.
-    let client = DistClient::with_epmd(
-        "dream_tls_init2@127.0.0.1",
-        COOKIE,
-        Arc::clone(&atom_table),
-        epmd_addr,
-    )
-    .expect("valid initiator node name")
-    .with_tls(DistTlsConfig::mutual_auth(
-        &bad.cert_pem,
-        &bad.key_pem,
-        &bad.ca_pem,
-    ));
+    let client = DistClient::with_epmd("dream_tls_init2@127.0.0.1", COOKIE, epmd_addr)
+        .expect("valid initiator node name")
+        .with_tls(DistTlsConfig::mutual_auth(
+            &bad.cert_pem,
+            &bad.key_pem,
+            &bad.ca_pem,
+        ));
 
     let dialer = tokio::spawn(async move {
         client
@@ -440,17 +406,10 @@ async fn tls_acceptor_rejects_ca_valid_cert_for_wrong_claimed_node() {
     let (_daemon, epmd_addr) = start_epmd();
     let certs = TlsCertFiles::generate("acceptor-node-pin");
     let tls = DistTlsConfig::mutual_auth(&certs.cert_pem, &certs.key_pem, &certs.ca_pem);
-    let atom_table = Arc::new(AtomTable::default());
 
-    let mut server = DistServer::with_epmd(
-        "dream_tls_pin_acc@127.0.0.1",
-        COOKIE,
-        Arc::clone(&atom_table),
-        false,
-        epmd_addr,
-    )
-    .expect("valid acceptor node name")
-    .with_tls(tls.clone());
+    let mut server = DistServer::with_epmd("dream_tls_pin_acc@127.0.0.1", COOKIE, false, epmd_addr)
+        .expect("valid acceptor node name")
+        .with_tls(tls.clone());
     let mut listener = server
         .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
@@ -459,14 +418,9 @@ async fn tls_acceptor_rejects_ca_valid_cert_for_wrong_claimed_node() {
     // The certificate covers 127.0.0.1, so the initiator can authenticate the
     // acceptor. The same cert is presented as the client cert, but this local
     // distribution identity claims another host.
-    let client = DistClient::with_epmd(
-        "impostor@other.example.com",
-        COOKIE,
-        Arc::clone(&atom_table),
-        epmd_addr,
-    )
-    .expect("valid initiator node name")
-    .with_tls(tls);
+    let client = DistClient::with_epmd("impostor@other.example.com", COOKIE, epmd_addr)
+        .expect("valid initiator node name")
+        .with_tls(tls);
     let dialer = tokio::spawn(async move {
         client
             .connect_peer(&NodeName::parse("dream_tls_pin_acc@127.0.0.1").unwrap())
@@ -498,29 +452,18 @@ async fn tls_busy_dist_port_parks_then_resumes() {
     let (_daemon, epmd_addr) = start_epmd();
     let certs = TlsCertFiles::generate("busydist");
     let tls = DistTlsConfig::mutual_auth(&certs.cert_pem, &certs.key_pem, &certs.ca_pem);
-    let atom_table = Arc::new(AtomTable::default());
 
-    let mut server = DistServer::with_epmd(
-        "dream_tls_busy_acc@127.0.0.1",
-        COOKIE,
-        Arc::clone(&atom_table),
-        false,
-        epmd_addr,
-    )
-    .expect("valid acceptor node name")
-    .with_tls(tls.clone());
+    let mut server =
+        DistServer::with_epmd("dream_tls_busy_acc@127.0.0.1", COOKIE, false, epmd_addr)
+            .expect("valid acceptor node name")
+            .with_tls(tls.clone());
     let mut listener = server
         .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
         .expect("TLS bind + EPMD registration must succeed");
-    let client = DistClient::with_epmd(
-        "dream_tls_busy_init@127.0.0.1",
-        COOKIE,
-        atom_table,
-        epmd_addr,
-    )
-    .expect("valid initiator node name")
-    .with_tls(tls);
+    let client = DistClient::with_epmd("dream_tls_busy_init@127.0.0.1", COOKIE, epmd_addr)
+        .expect("valid initiator node name")
+        .with_tls(tls);
     // This standalone transport test has no Node or PortTable. Admit its
     // controller with the canonical allocator and exact local VM identity.
     let domain = VmIdentityDomain::new();
@@ -617,29 +560,18 @@ async fn tls_full_output_rejects_noproc_and_teardown_controls_atomically() {
     let (_daemon, epmd_addr) = start_epmd();
     let certs = TlsCertFiles::generate("noproc-full-output");
     let tls = DistTlsConfig::mutual_auth(&certs.cert_pem, &certs.key_pem, &certs.ca_pem);
-    let atom_table = Arc::new(AtomTable::default());
 
-    let mut server = DistServer::with_epmd(
-        "dream_tls_noproc_acc@127.0.0.1",
-        COOKIE,
-        Arc::clone(&atom_table),
-        false,
-        epmd_addr,
-    )
-    .expect("valid acceptor node name")
-    .with_tls(tls.clone());
+    let mut server =
+        DistServer::with_epmd("dream_tls_noproc_acc@127.0.0.1", COOKIE, false, epmd_addr)
+            .expect("valid acceptor node name")
+            .with_tls(tls.clone());
     let mut listener = server
         .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
         .expect("TLS bind + EPMD registration must succeed");
-    let client = DistClient::with_epmd(
-        "dream_tls_noproc_init@127.0.0.1",
-        COOKIE,
-        atom_table,
-        epmd_addr,
-    )
-    .expect("valid initiator node name")
-    .with_tls(tls);
+    let client = DistClient::with_epmd("dream_tls_noproc_init@127.0.0.1", COOKIE, epmd_addr)
+        .expect("valid initiator node name")
+        .with_tls(tls);
     let dialer = tokio::spawn(async move {
         client
             .connect_peer(&NodeName::parse("dream_tls_noproc_acc@127.0.0.1").unwrap())

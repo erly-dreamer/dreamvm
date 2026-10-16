@@ -29,7 +29,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::{DistClient, DistTlsConfig};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
@@ -58,7 +57,6 @@ pub async fn dist_tls_handshake_ok(
     let client = match DistClient::with_epmd(
         "dream_tls_probe@127.0.0.1",
         super::COOKIE,
-        Arc::new(AtomTable::default()),
         epmd,
     ) {
         Ok(c) => c.with_tls(tls),

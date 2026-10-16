@@ -1105,17 +1105,12 @@ impl DreamNode {
         // it also validates the cookie/name (a syntactically bad name is caught
         // here, not at first connect).
         let io_accounting = Arc::new(dreamvm_resources::io_accounting::IoAccounting::new());
-        let dialer = DistClient::with_epmd(
-            local_name.as_str(),
-            cookie,
-            Arc::clone(&atom_table),
-            epmd_addr,
-        )
-        .map_err(|e| NodeCoordError::InvalidNodeName {
-            name: local_name.as_str().to_owned(),
-            reason: e.to_string(),
-        })?
-        .with_io_accounting(Arc::clone(&io_accounting));
+        let dialer = DistClient::with_epmd(local_name.as_str(), cookie, epmd_addr)
+            .map_err(|e| NodeCoordError::InvalidNodeName {
+                name: local_name.as_str().to_owned(),
+                reason: e.to_string(),
+            })?
+            .with_io_accounting(Arc::clone(&io_accounting));
 
         Ok(Self {
             local_name,
@@ -1210,7 +1205,7 @@ impl DreamNode {
         let local_name = format!("undefined@{host}");
         let canonical_name = parse_node_name(&local_name)?;
         let mut node = Self::with_epmd(canonical_name, cookie, Arc::clone(&atom_table), epmd_addr)?;
-        node.dialer = DistClient::dynamic_with_epmd(host, cookie, atom_table, epmd_addr)
+        node.dialer = DistClient::dynamic_with_epmd(host, cookie, epmd_addr)
             .map_err(|e| NodeCoordError::InvalidNodeName {
                 name: local_name,
                 reason: e.to_string(),
@@ -1242,7 +1237,7 @@ impl DreamNode {
             identity_domain,
             controller_port_ids,
         )?;
-        node.dialer = DistClient::dynamic_with_epmd(host, cookie, atom_table, epmd_addr)
+        node.dialer = DistClient::dynamic_with_epmd(host, cookie, epmd_addr)
             .map_err(|e| NodeCoordError::InvalidNodeName {
                 name: local_name,
                 reason: e.to_string(),
@@ -1797,7 +1792,6 @@ impl DreamNode {
         let mut server = DistServer::with_epmd(
             self.local_name.as_str(),
             &self.cookie,
-            Arc::clone(&self.atom_table),
             self.published,
             self.epmd_addr,
         )?
@@ -1984,7 +1978,6 @@ impl DreamNode {
         let mut server = DistServer::with_epmd(
             self.local_name.as_str(),
             &self.cookie,
-            Arc::clone(&self.atom_table),
             self.published,
             self.epmd_addr,
         )?

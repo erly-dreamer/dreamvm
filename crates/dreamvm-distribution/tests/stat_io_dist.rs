@@ -60,15 +60,9 @@ async fn inbound_dist_send_feeds_statistics_io() {
     let io_accounting = Arc::new(dreamvm_resources::io_accounting::IoAccounting::new());
     let local_node = "dream_statio@localhost";
 
-    let mut server = DistServer::with_epmd(
-        local_node,
-        COOKIE,
-        Arc::clone(&atom_table),
-        false,
-        daemon.addr(),
-    )
-    .expect("valid local node name")
-    .with_io_accounting(Arc::clone(&io_accounting));
+    let mut server = DistServer::with_epmd(local_node, COOKIE, false, daemon.addr())
+        .expect("valid local node name")
+        .with_io_accounting(Arc::clone(&io_accounting));
     let mut listener = server
         .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await

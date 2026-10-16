@@ -38,10 +38,6 @@
 //! - `TEST_ERL_COOKIE` (default `dreamcookie`) -- the shared cookie.
 //! - `TEST_ERL_REGNAME` (optional) -- a registered name on the peer to send to.
 
-use std::sync::Arc;
-
-use dreamvm_atom_table::AtomTable;
-
 /// Connect DREAM to a live OTP node and assert the handshake completes.
 ///
 /// Self-skips when `TEST_ERL_SNAME` is unset.
@@ -63,11 +59,9 @@ async fn dream_connects_to_live_otp_node() {
     let peer_node = format!("{sname}@{host}");
     let peer_name = erly_symbols::NodeName::parse(&peer_node).expect("valid peer node name");
 
-    let atom_table = Arc::new(AtomTable::default());
-
     // The local node name is arbitrary in initiator-only mode.
     let local_node = format!("dream_test@{host}");
-    let client = dreamvm_distribution::DistClient::new(&local_node, &cookie, atom_table)
+    let client = dreamvm_distribution::DistClient::new(&local_node, &cookie)
         .expect("local node name must parse");
 
     // Connecting drives the full EPMD port_please + dist handshake.  With the

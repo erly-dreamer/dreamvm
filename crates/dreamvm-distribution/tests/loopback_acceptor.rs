@@ -67,16 +67,8 @@ const COOKIE: &str = "loopbackcookie";
 async fn dream_rejects_bad_cookie_peer() {
     let daemon = EpmdGuard::start();
 
-    let atom_table = Arc::new(AtomTable::default());
-
-    let mut server = DistServer::with_epmd(
-        "dream_acc2@localhost",
-        COOKIE,
-        Arc::clone(&atom_table),
-        false,
-        daemon.addr(),
-    )
-    .expect("valid local node name");
+    let mut server = DistServer::with_epmd("dream_acc2@localhost", COOKIE, false, daemon.addr())
+        .expect("valid local node name");
     let mut listener = server
         .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
@@ -213,14 +205,8 @@ async fn selected_acceptor_routes_typed_fifo_and_replies_to_spawn() {
     let atom_table = Arc::new(AtomTable::default());
     let local_node = "dream_selected_in@localhost";
     let remote_node = "peer_selected_in@localhost";
-    let mut server = DistServer::with_epmd(
-        local_node,
-        COOKIE,
-        Arc::clone(&atom_table),
-        false,
-        daemon.addr(),
-    )
-    .expect("valid selected acceptor node name");
+    let mut server = DistServer::with_epmd(local_node, COOKIE, false, daemon.addr())
+        .expect("valid selected acceptor node name");
     let mut listener = server
         .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
@@ -487,17 +473,10 @@ fn assert_wire_token(token: EtfTerm, expected_sender: &ErlPid) {
 #[tokio::test]
 async fn selected_acceptor_emits_prepared_pid_and_alias_trace_sends() {
     let daemon = EpmdGuard::start();
-    let atom_table = Arc::new(AtomTable::default());
     let local_node = "dream_selected_out@localhost";
     let remote_node = "peer_selected_out@localhost";
-    let mut server = DistServer::with_epmd(
-        local_node,
-        COOKIE,
-        Arc::clone(&atom_table),
-        false,
-        daemon.addr(),
-    )
-    .expect("valid selected outbound node name");
+    let mut server = DistServer::with_epmd(local_node, COOKIE, false, daemon.addr())
+        .expect("valid selected outbound node name");
     let mut listener = server
         .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await

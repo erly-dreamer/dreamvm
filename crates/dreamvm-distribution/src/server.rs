@@ -52,7 +52,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dreamvm_atom_table::AtomTable;
 use erly_erldist_tls_tokio::{
     TlsAcceptOptions, bind as tls_bind, bind_without_epmd as tls_bind_without_epmd,
 };
@@ -86,18 +85,14 @@ use crate::transport::{DistListenerHandle, DistTransport};
 /// # Usage
 ///
 /// ```rust,no_run
-/// use std::sync::Arc;
 /// use std::net::SocketAddr;
-/// use dreamvm_atom_table::AtomTable;
 /// use dreamvm_distribution::server::DistServer;
 ///
 /// # async fn example() {
-/// let atom_table = Arc::new(AtomTable::default());
-///
 /// // Visible node, ephemeral port (0 -> OS-assigned), registered with the
 /// // local EPMD daemon for the listener's lifetime.
 /// let mut server =
-///     DistServer::with_visibility("dream@localhost", "secretcookie", Arc::clone(&atom_table), true)
+///     DistServer::with_visibility("dream@localhost", "secretcookie", true)
 ///         .expect("valid node name");
 /// let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
 /// // `listener` holds the EPMD registration; keep it alive for node lifetime.
@@ -153,12 +148,8 @@ impl DistServer {
     /// if `local_node` is not a syntactically valid `name@host` node name.
     /// This reuses the peer-not-registered wire variant to report a
     /// pre-bind syntax failure; no listener was created.
-    pub fn new(
-        local_node: &str,
-        cookie: &str,
-        atom_table: Arc<AtomTable>,
-    ) -> Result<Self, DistError> {
-        Self::with_visibility(local_node, cookie, atom_table, false)
+    pub fn new(local_node: &str, cookie: &str) -> Result<Self, DistError> {
+        Self::with_visibility(local_node, cookie, false)
     }
 
     /// Construct a `DistServer`, choosing visible (`published = true`) or
@@ -179,13 +170,11 @@ impl DistServer {
     pub fn with_visibility(
         local_node: &str,
         cookie: &str,
-        atom_table: Arc<AtomTable>,
         published: bool,
     ) -> Result<Self, DistError> {
         Self::with_epmd(
             local_node,
             cookie,
-            atom_table,
             published,
             SocketAddr::from(([127, 0, 0, 1], 4369)),
         )
@@ -207,7 +196,6 @@ impl DistServer {
     pub fn with_epmd(
         local_node: &str,
         cookie: &str,
-        _atom_table: Arc<AtomTable>,
         published: bool,
         epmd_addr: SocketAddr,
     ) -> Result<Self, DistError> {
@@ -501,9 +489,7 @@ mod tests {
 
     #[test]
     fn new_defaults_to_hidden() {
-        let atom_table = Arc::new(AtomTable::default());
-        let server =
-            DistServer::new("dream@localhost", "cookie", atom_table).expect("valid node name");
+        let server = DistServer::new("dream@localhost", "cookie").expect("valid node name");
         assert!(
             !server.is_published(),
             "DistServer::new must default to a hidden node (no DFLAG_PUBLISHED); \
@@ -513,8 +499,7 @@ mod tests {
 
     #[test]
     fn with_visibility_published_advertises_published_flag() {
-        let atom_table = Arc::new(AtomTable::default());
-        let server = DistServer::with_visibility("dream@localhost", "cookie", atom_table, true)
+        let server = DistServer::with_visibility("dream@localhost", "cookie", true)
             .expect("valid node name");
         assert!(
             server.is_published(),
@@ -527,25 +512,20 @@ mod tests {
 
     #[test]
     fn acceptor_uses_acceptor_role() {
-        let atom_table = Arc::new(AtomTable::default());
-        let server =
-            DistServer::new("dream@localhost", "cookie", atom_table).expect("valid node name");
+        let server = DistServer::new("dream@localhost", "cookie").expect("valid node name");
         assert_eq!(server.identity.role, HandshakeRole::Acceptor);
     }
 
     #[test]
     fn rejects_invalid_node_name() {
-        let atom_table = Arc::new(AtomTable::default());
-        let err = DistServer::new("not a node name", "cookie", atom_table);
+        let err = DistServer::new("not a node name", "cookie");
         assert!(err.is_err(), "a malformed node name must be rejected");
     }
 
     #[test]
     fn with_epmd_threads_address_and_visibility() {
-        let atom_table = Arc::new(AtomTable::default());
         let epmd: SocketAddr = "127.0.0.1:14369".parse().unwrap();
-        let server =
-            DistServer::with_epmd("dream@localhost", "cookie", atom_table, true, epmd).unwrap();
+        let server = DistServer::with_epmd("dream@localhost", "cookie", true, epmd).unwrap();
         assert_eq!(
             server.epmd_addr, epmd,
             "with_epmd must record the supplied EPMD daemon address for bind"
@@ -558,8 +538,7 @@ mod tests {
 
     #[test]
     fn net_ticktime_builder_changes_future_connection_configuration() {
-        let server = DistServer::new("dream@localhost", "cookie", Arc::new(AtomTable::default()))
-            .expect("valid server identity");
+        let server = DistServer::new("dream@localhost", "cookie").expect("valid server identity");
         assert_eq!(server.net_ticktime, std::time::Duration::from_secs(60));
 
         let server = server.with_net_ticktime(std::time::Duration::from_secs(7));
@@ -574,8 +553,7 @@ mod tests {
         const COOKIE: &str = "server-peer-lease";
         let server_name = NodeName::parse("lease-acceptor@127.0.0.1").unwrap();
         let client_name = NodeName::parse("lease-initiator@127.0.0.1").unwrap();
-        let mut server =
-            DistServer::new(server_name.as_str(), COOKIE, Arc::new(AtomTable::default())).unwrap();
+        let mut server = DistServer::new(server_name.as_str(), COOKIE).unwrap();
         let mut listener = server
             .bind_without_epmd("127.0.0.1:0".parse().unwrap())
             .await

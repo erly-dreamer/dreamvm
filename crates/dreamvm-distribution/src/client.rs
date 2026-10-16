@@ -2097,17 +2097,13 @@ pub trait DistCookieResolver: Send + Sync {
 /// # Usage
 ///
 /// ```rust,no_run
-/// use std::sync::Arc;
-/// use dreamvm_atom_table::AtomTable;
 /// use dreamvm_distribution::client::DistClient;
 /// use erly_symbols::NodeName;
 ///
 /// # async fn example() {
-/// let atom_table = Arc::new(AtomTable::default());
-/// let mut client = DistClient::new(
+/// let client = DistClient::new(
 ///     "dream@localhost",
 ///     "secretcookie",
-///     Arc::clone(&atom_table),
 /// ).expect("valid node name");
 ///
 /// // Connect to a peer BEAM node.
@@ -2147,8 +2143,7 @@ impl DistClient {
     /// Construct a new `DistClient`.
     ///
     /// `local_node` is the full node name (`name@host`); `cookie` is the shared
-    /// secret for dist authentication. The atom table parameter is retained
-    /// for callers that also drive selected inbound routing.
+    /// secret for dist authentication.
     ///
     /// # Errors
     ///
@@ -2157,17 +2152,8 @@ impl DistClient {
     /// if `local_node` is not a syntactically valid `name@host` node name.
     /// This reuses the peer-not-registered wire variant to report a
     /// pre-dial syntax failure; no connection was attempted.
-    pub fn new(
-        local_node: &str,
-        cookie: &str,
-        _atom_table: Arc<AtomTable>,
-    ) -> Result<Self, DistError> {
-        Self::with_epmd(
-            local_node,
-            cookie,
-            _atom_table,
-            SocketAddr::from(([127, 0, 0, 1], 4369)),
-        )
+    pub fn new(local_node: &str, cookie: &str) -> Result<Self, DistError> {
+        Self::with_epmd(local_node, cookie, SocketAddr::from(([127, 0, 0, 1], 4369)))
     }
 
     /// Construct a `DistClient` with a custom EPMD address.
@@ -2184,7 +2170,6 @@ impl DistClient {
     pub fn with_epmd(
         local_node: &str,
         cookie: &str,
-        _atom_table: Arc<AtomTable>,
         epmd_addr: SocketAddr,
     ) -> Result<Self, DistError> {
         let node_name = NodeName::parse(local_node).map_err(|_| {
@@ -2232,17 +2217,8 @@ impl DistClient {
     /// `undefined@host` local node name is not syntactically valid (only
     /// possible if `host` itself contains characters `NodeName::parse`
     /// rejects, e.g. an embedded `@`).
-    pub fn dynamic(
-        host: &str,
-        cookie: &str,
-        atom_table: Arc<AtomTable>,
-    ) -> Result<Self, DistError> {
-        Self::dynamic_with_epmd(
-            host,
-            cookie,
-            atom_table,
-            SocketAddr::from(([127, 0, 0, 1], 4369)),
-        )
+    pub fn dynamic(host: &str, cookie: &str) -> Result<Self, DistError> {
+        Self::dynamic_with_epmd(host, cookie, SocketAddr::from(([127, 0, 0, 1], 4369)))
     }
 
     /// Construct a dynamic-name client with a custom EPMD address.
@@ -2267,11 +2243,10 @@ impl DistClient {
     pub fn dynamic_with_epmd(
         host: &str,
         cookie: &str,
-        atom_table: Arc<AtomTable>,
         epmd_addr: SocketAddr,
     ) -> Result<Self, DistError> {
         let local_node = format!("undefined@{host}");
-        let mut client = Self::with_epmd(&local_node, cookie, atom_table, epmd_addr)?;
+        let mut client = Self::with_epmd(&local_node, cookie, epmd_addr)?;
         client.identity = HandshakeIdentity::new(
             NodeName::parse(&local_node).expect("with_epmd already validated the dynamic name"),
             0,
@@ -2721,8 +2696,7 @@ mod tests {
 
     #[test]
     fn net_ticktime_builder_changes_future_connection_configuration() {
-        let client = DistClient::new("client@localhost", "cookie", Arc::new(AtomTable::default()))
-            .expect("valid client identity");
+        let client = DistClient::new("client@localhost", "cookie").expect("valid client identity");
         assert_eq!(client.net_ticktime, std::time::Duration::from_secs(60));
 
         let client = client.with_net_ticktime(std::time::Duration::from_secs(7));
@@ -3111,12 +3085,7 @@ mod tests {
 
     #[tokio::test]
     async fn standalone_dynamic_client_rejects_before_opening_a_transport() {
-        let client = DistClient::dynamic(
-            "127.0.0.1",
-            "standalone-dynamic",
-            Arc::new(AtomTable::default()),
-        )
-        .unwrap();
+        let client = DistClient::dynamic("127.0.0.1", "standalone-dynamic").unwrap();
         let peer = NodeName::parse("unreachable@127.0.0.1").unwrap();
         let unused_address = "127.0.0.1:1".parse().unwrap();
 
@@ -3155,7 +3124,7 @@ mod tests {
         .unwrap();
         let address = listener.local_addr();
         let atom_table = Arc::new(AtomTable::default());
-        let client = DistClient::dynamic("127.0.0.1", COOKIE, Arc::clone(&atom_table)).unwrap();
+        let client = DistClient::dynamic("127.0.0.1", COOKIE).unwrap();
         let (domain, owner) = dynamic_identity_owner();
 
         let (accepted, connected) = tokio::join!(
@@ -3253,8 +3222,7 @@ mod tests {
         .await
         .unwrap();
         let address = listener.local_addr();
-        let client =
-            DistClient::dynamic("127.0.0.1", COOKIE, Arc::new(AtomTable::default())).unwrap();
+        let client = DistClient::dynamic("127.0.0.1", COOKIE).unwrap();
         let (_domain, owner) = dynamic_identity_owner();
 
         let (accepted, connected) = tokio::join!(
@@ -3321,12 +3289,7 @@ mod tests {
         .await
         .unwrap();
         let address = listener.local_addr();
-        let client = DistClient::dynamic(
-            "127.0.0.1",
-            "wrong-client-cookie",
-            Arc::new(AtomTable::default()),
-        )
-        .unwrap();
+        let client = DistClient::dynamic("127.0.0.1", "wrong-client-cookie").unwrap();
         let (_domain, owner) = dynamic_identity_owner();
 
         let (accepted, connected) = tokio::join!(
@@ -3344,12 +3307,7 @@ mod tests {
     #[test]
     fn dropping_a_dynamic_attempt_rolls_back_callback_admission() {
         let assigned = NodeName::parse("cancel-rollback-assigned@127.0.0.1").unwrap();
-        let client = DistClient::dynamic(
-            "127.0.0.1",
-            "cancel-rollback",
-            Arc::new(AtomTable::default()),
-        )
-        .unwrap();
+        let client = DistClient::dynamic("127.0.0.1", "cancel-rollback").unwrap();
         let (admission, pending) = client.dynamic_name_admission();
         let admission = admission.expect("dynamic clients install admission");
         admission(&assigned, 92).expect("the exact pair starts free");
@@ -3416,12 +3374,7 @@ mod tests {
                 let _ = release_rx.await;
             }
         });
-        let client = DistClient::dynamic(
-            "127.0.0.1",
-            "timeout-cancellation",
-            Arc::new(AtomTable::default()),
-        )
-        .unwrap();
+        let client = DistClient::dynamic("127.0.0.1", "timeout-cancellation").unwrap();
         let (_domain, owner) = dynamic_identity_owner();
         let mut connect =
             Box::pin(client.connect_peer_at_for_adoption(&peer_node, address, &owner));
@@ -3992,8 +3945,8 @@ mod tests {
 
     #[test]
     fn dynamic_client_requests_a_hidden_peer_assigned_name() {
-        let client = DistClient::dynamic("local.test", "cookie", Arc::new(AtomTable::default()))
-            .expect("dynamic host identity parses");
+        let client =
+            DistClient::dynamic("local.test", "cookie").expect("dynamic host identity parses");
 
         assert_eq!(client.local_node_name().as_str(), "undefined@local.test");
         assert_eq!(client.local_creation(), 0);

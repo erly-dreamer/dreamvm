@@ -239,12 +239,10 @@ async fn dream_connects_to_real_cbeam_and_round_trips() {
     )
     .expect("the reference OTP echo node must reach its readiness marker");
 
-    let atom_table = Arc::new(AtomTable::default());
     let local_node = "dream_cbeam_local@127.0.0.1";
     let client = DistClient::with_epmd(
         local_node,
         COOKIE,
-        atom_table,
         SocketAddr::from(([127, 0, 0, 1], epmd_port)),
     )
     .expect("local node name parses");
@@ -341,7 +339,6 @@ async fn real_cbeam_initiates_to_dream_acceptor() {
     let mut server = dreamvm_distribution::DistServer::with_epmd(
         dream_node,
         COOKIE,
-        Arc::clone(&atom_table),
         true,
         SocketAddr::from(([127, 0, 0, 1], epmd_port)),
     )

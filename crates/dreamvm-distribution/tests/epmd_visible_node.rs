@@ -32,10 +32,8 @@
 //!   (`handshake_other_started/1`).
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::DistServer;
 use erly_epmd_tokio::PortResponse;
 use erly_erldist_tokio::{ConnectOptions, connect};
@@ -56,13 +54,12 @@ const COOKIE: &str = "epmdc2cookie";
 async fn visible_node_is_discoverable_via_port_please() {
     let daemon = EpmdGuard::start();
 
-    let atom_table = Arc::new(AtomTable::default());
     // The short name EPMD registers is the part before '@'.
     let node_name = "dream_c2_disc@localhost";
     let short_name = "dream_c2_disc";
 
-    let server = DistServer::with_epmd(node_name, COOKIE, atom_table, true, daemon.addr())
-        .expect("valid node name");
+    let server =
+        DistServer::with_epmd(node_name, COOKIE, true, daemon.addr()).expect("valid node name");
 
     let listener = server
         .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
@@ -117,7 +114,6 @@ async fn peer_discovers_via_epmd_then_connects() {
 
     let daemon = EpmdGuard::start();
 
-    let atom_table = Arc::new(AtomTable::default());
     // Use a literal IPv4 host so the initiator's hostname resolution of the
     // `@host` part matches the acceptor's `127.0.0.1` bind. With `@localhost`
     // the initiator resolves to `::1` (IPv6) while the acceptor binds IPv4 ->
@@ -125,14 +121,8 @@ async fn peer_discovers_via_epmd_then_connects() {
     // node name.
     let node_name = "dream_c2_conn@127.0.0.1";
 
-    let mut server = DistServer::with_epmd(
-        node_name,
-        COOKIE,
-        Arc::clone(&atom_table),
-        true,
-        daemon.addr(),
-    )
-    .expect("valid node name");
+    let mut server =
+        DistServer::with_epmd(node_name, COOKIE, true, daemon.addr()).expect("valid node name");
     let mut listener = server
         .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
