@@ -381,6 +381,8 @@ main(_) ->
         setelement(5,setelement(2,E,
             <<Title/binary,Crc:32,V,Unicode,Rest/binary>>),ignored)
     end,
+    LongEncoded = <<0:40000>>,
+    LongBadCrc = erlang:crc32(LongEncoded) bxor 1,
     Cases = [{original,E},
              {unknown_zero,Unknown(0)},
              {unknown_future,Unknown(255)},
@@ -393,7 +395,9 @@ main(_) ->
              {bad_encoded_type,setelement(5,setelement(2,E,
                 <<Title/binary,Crc:32,1,Unicode>>),ignored)},
              {bad_crc,setelement(2,E,
-                <<Title/binary,(Crc bxor 1):32,1,Unicode>>)}],
+                <<Title/binary,(Crc bxor 1):32,1,Unicode>>)},
+             {bad_long_crc,setelement(5,setelement(2,E,
+                <<Title/binary,LongBadCrc:32,1,Unicode>>),LongEncoded)}],
     lists:foreach(fun({Name,P}) -> io:format("~w=~w~n",[Name,Try(P)]) end,Cases).
 "#;
 
@@ -417,6 +421,7 @@ fn regex_import_validates_headers_before_fallback_compilation() {
         "bad_title=badarg",
         "bad_encoded_type=badarg",
         "bad_crc=badarg",
+        "bad_long_crc=badarg",
     ] {
         assert!(otp.contains(expected), "OTP omitted {expected:?}: {otp}");
     }
