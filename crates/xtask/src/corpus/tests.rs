@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 use super::{Abort, AbortReason, SuiteId, Verdict, toml_multiline};
 
-// @generated-imports
 use super::baseline::{
     BaselineProvenance, RecordedDream, diff_against_baseline, divergent_cases, incomplete_record,
     parse_baseline, render_baseline,

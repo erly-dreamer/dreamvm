@@ -7,7 +7,6 @@ use std::process::Command;
 use crate::otp_matrix::OtpMatrix;
 use crate::workspace::workspace_root;
 
-// @generated-imports
 use super::baseline::partial_record_summary;
 use super::inventory::candidate_suites;
 use super::{SuiteId, baselined_suites, corpus_run_dir};

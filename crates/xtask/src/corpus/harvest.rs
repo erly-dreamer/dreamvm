@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-// @generated-imports
 use super::Verdict;
 
 /// What one Common Test run's own `suite.log` said.

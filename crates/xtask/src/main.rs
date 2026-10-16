@@ -285,7 +285,6 @@ mod upstream_corpus;
 mod version_stamps;
 mod workspace;
 
-// @generated-imports
 use bounded::{BoundedCommandError, run_command_bounded};
 use check_layers::cmd_check_layers;
 use check_rustler_oracle::cmd_check_rustler_oracle;

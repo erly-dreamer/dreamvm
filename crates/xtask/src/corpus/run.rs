@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use crate::otp_matrix::OtpMatrix;
 
-// @generated-imports
 use super::harvest::{CtRunLog, SuiteLog, parse_suite_log};
 use super::{Abort, AbortReason, SuiteId, Verdict};
 

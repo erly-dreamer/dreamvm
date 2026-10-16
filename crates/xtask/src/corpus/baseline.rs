@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use crate::otp_matrix::OtpMatrix;
 
-// @generated-imports
 use super::harvest::{SuiteLog, comparable_reasons, reason_excerpt};
 use super::inventory::suite_classification;
 use super::run::{Engine, engine_label};

@@ -56,7 +56,6 @@ use std::time::Duration;
 
 use crate::workspace::workspace_root;
 
-// @generated-imports
 pub(crate) use baseline::write_baseline;
 use baseline::{compare_to_baseline, partial_record_summary};
 pub(crate) use harvest::SuiteLog;

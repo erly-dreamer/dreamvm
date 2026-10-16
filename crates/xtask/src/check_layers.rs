@@ -4,8 +4,6 @@ use std::collections::{HashMap, HashSet};
 
 use cargo_metadata::{DependencyKind, MetadataCommand};
 
-// @generated-imports
-
 /// The DREAM layer map.
 ///
 /// Layer numbers follow `docs/design/architecture.md`. A crate at layer N

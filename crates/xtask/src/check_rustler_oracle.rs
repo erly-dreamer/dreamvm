@@ -2,7 +2,6 @@
 
 use std::process::Command;
 
-// @generated-imports
 use crate::bounded::run_command_bounded;
 use crate::workspace_metadata;
 

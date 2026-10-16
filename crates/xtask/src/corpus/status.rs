@@ -5,7 +5,6 @@ use std::path::Path;
 
 use crate::workspace::workspace_root;
 
-// @generated-imports
 use super::baseline::{IncompleteRecord, incomplete_record, suite_entry};
 use super::inventory::candidate_suites;
 use super::{SuiteId, baselined_suites};
