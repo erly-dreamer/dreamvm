@@ -6,7 +6,9 @@
          monitor_holder/2, held_owner/2, new_held_body/2, held_dirty_body/1,
          release_held_body/1, held_body_state/1, held_body_binary/1]).
 
-init() -> erlang:load_nif("./linked_rustler_probe", 0).
+init() ->
+    Info = persistent_term:get({?MODULE, load_info}, 0),
+    erlang:load_nif("./linked_rustler_probe", Info).
 increment(_) -> erlang:nif_error(nif_not_loaded).
 fail() -> erlang:nif_error(nif_not_loaded).
 contained_panic() -> erlang:nif_error(nif_not_loaded).

@@ -40,6 +40,7 @@ rustler::atoms! {
     linked_resource_closed,
     linked_held_entered,
     linked_held_closed,
+    linked_load_entered,
 }
 
 struct Watcher {
@@ -233,7 +234,21 @@ fn held_body_binary<'a>(
     resource.make_binary(env, |resource| &resource.bytes)
 }
 
-rustler::init!("linked_rustler_probe");
+fn load(env: rustler::Env<'_>, info: rustler::Term<'_>) -> bool {
+    let mode = if let Ok((mode, receiver)) = info.decode::<(i64, rustler::LocalPid)>() {
+        let _ = env.send(&receiver, (linked_load_entered(), mode));
+        mode
+    } else {
+        info.decode::<i64>().unwrap_or(-1)
+    };
+    match mode {
+        0 => true,
+        2 => panic!("application load callback panic"),
+        _ => false,
+    }
+}
+
+rustler::init!("linked_rustler_probe", load = load);
 
 #[cfg(test)]
 mod tests {
@@ -355,6 +370,24 @@ mod tests {
             &[include_bytes!("../../../../crates/dreamvm-test-fixtures/fixtures/linked_rustler_probe_unloaded.beam").to_vec()],
             Duration::from_secs(15),
         ).expect("killed original dirty caller retains its admitted body and final binary owner");
+        assert!(result);
+    }
+    #[test]
+    fn failed_wrapper_load_callbacks_preserve_fallback_and_allow_retry() {
+        let mut configured = dreamvm_test::Vm::with_otp().expect("pinned OTP dependencies");
+        configured
+            .load_beam(include_bytes!(
+                "../../../../crates/dreamvm-test-fixtures/fixtures/linked_rustler_loader.beam"
+            ))
+            .expect("load independent wrapper loader");
+        let vm = dreamvm_test::LiveVm::start(configured).expect("start ordinary runtime");
+        let result: bool = vm.node().eval_blocking(
+            "linked_rustler_loader", "load_rollback",
+            &[WRAPPER.to_vec(), include_bytes!(
+                "../../../../crates/dreamvm-test-fixtures/fixtures/linked_rustler_probe_unloaded.beam"
+            ).to_vec()],
+            Duration::from_secs(10),
+        ).expect("actual load callback veto preserves original fallback and allows retry");
         assert!(result);
     }
 }

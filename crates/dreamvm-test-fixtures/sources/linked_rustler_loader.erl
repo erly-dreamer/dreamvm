@@ -1,5 +1,5 @@
 -module(linked_rustler_loader).
--export([load/1, generation/1, resource_generation/1, resource_release/0, caller_death/1]).
+-export([load/1, generation/1, resource_generation/1, resource_release/0, caller_death/1, load_rollback/2]).
 
 load(Bytes) ->
     Loaded = code:load_binary(
@@ -142,4 +142,44 @@ await_dirty_caller_closing(Caller, Deadline) ->
         _ ->
             true = erlang:monotonic_time(millisecond) < Deadline,
             receive after 1 -> await_dirty_caller_closing(Caller, Deadline) end
+    end.
+
+
+load_rollback(Bytes, FallbackBytes) ->
+    Key = {linked_rustler_probe, load_info},
+    Me = self(),
+    Marker = make_ref(),
+    put(linked_load_marker, Marker),
+    Me ! {linked_load_unread, Marker},
+    true = load(FallbackBytes),
+    try
+        lists:foreach(fun(Mode) ->
+            persistent_term:put(Key, {Mode, Me}),
+            {error, on_load_failure} = code:load_binary(
+                linked_rustler_probe, "linked_rustler_probe.beam", list_to_binary(Bytes)),
+            receive {linked_load_entered, Mode} -> ok
+            after 5000 -> error(load_callback_not_entered) end,
+            %% A failed candidate must not replace the committed BEAM fallback.
+            true = try linked_rustler_probe:increment(not_an_integer) of _ -> false
+                   catch error:nif_not_loaded -> true end,
+            true = try linked_rustler_probe:held_body_state(not_a_resource) of _ -> false
+                   catch error:nif_not_loaded -> true end
+        end, [1, 2]),
+        persistent_term:put(Key, {0, Me}),
+        true = load(Bytes),
+        receive {linked_load_entered, 0} -> ok
+        after 5000 -> error(valid_load_callback_not_entered) end,
+        42 = linked_rustler_probe:increment(41),
+        Resource = linked_rustler_probe:new_counter(73),
+        73 = linked_rustler_probe:read_counter(Resource),
+        Resource = linked_rustler_probe:echo_counter(Resource),
+        Me = self(),
+        Marker = get(linked_load_marker),
+        receive {linked_load_unread, Marker} -> ok
+        after 0 -> error(load_callback_consumed_original_mail) end,
+        receive {linked_load_entered, _} -> error(duplicate_load_callback)
+        after 0 -> true end
+    after
+        persistent_term:erase(Key),
+        erase(linked_load_marker)
     end.
