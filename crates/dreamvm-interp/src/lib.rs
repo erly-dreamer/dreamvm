@@ -81618,7 +81618,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             policy,
         }));
         match site {
-            SelectedSendSite::Opcode => self.trace_selected_send_roles("Send"),
+            SelectedSendSite::Opcode => {
+                // Route snapshot refusal may yield before this holder exists.
+                // The admitted original holder now owns every retry.
+                if self.process.save_calls_depth.is_some()
+                    && let Some(ctx) = self.proc_ctx.as_deref_mut()
+                {
+                    ctx.resident_ops.record_saved_call(
+                        &self.process.pid,
+                        dreamvm_process::SavedCallEvent::Mfa(
+                            erly_symbols::Atom::known("erlang"),
+                            erly_symbols::Atom::known("send"),
+                            2,
+                        ),
+                    );
+                }
+                self.trace_selected_send_roles("Send");
+            }
             SelectedSendSite::External {
                 function: "send",
                 arity: 2,
@@ -81645,20 +81661,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
         if self.process.selected_send.is_some() {
             return self.selected_process_send_opcode(None, SelectedSendSite::Opcode, None);
-        }
-        // OTP's JIT send opcode enters the erlang:send/2 light-BIF path.
-        // Record that original call once, before the selected holder owns replay.
-        if self.process.save_calls_depth.is_some()
-            && let Some(ctx) = self.proc_ctx.as_deref_mut()
-        {
-            ctx.resident_ops.record_saved_call(
-                &self.process.pid,
-                dreamvm_process::SavedCallEvent::Mfa(
-                    erly_symbols::Atom::known("erlang"),
-                    erly_symbols::Atom::known("send"),
-                    2,
-                ),
-            );
         }
         let designator = {
             let ctx = self
@@ -81711,6 +81713,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 )
             }
             SelectedSendDesignator::MalformedTuple => {
+                // This terminal transfers directly into the existing exception
+                // materialization owner; it never replays the send opcode.
+                if self.process.save_calls_depth.is_some()
+                    && let Some(ctx) = self.proc_ctx.as_deref_mut()
+                {
+                    ctx.resident_ops.record_saved_call(
+                        &self.process.pid,
+                        dreamvm_process::SavedCallEvent::Mfa(
+                            erly_symbols::Atom::known("erlang"),
+                            erly_symbols::Atom::known("send"),
+                            2,
+                        ),
+                    );
+                }
                 self.trace_selected_send_roles("Send");
                 Err(self
                     .process
