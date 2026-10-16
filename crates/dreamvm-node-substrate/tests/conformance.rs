@@ -162,29 +162,28 @@ impl DreamConformance {
         (pid, MailboxHandle { sink })
     }
 
+    /// Whether a scheduler deadline (process timer or owner-exit retry) is due
+    /// now. Owner-exit retries are resident-store state that `has_runnable_work`
+    /// deliberately does not report; idle loops learn of them through
+    /// `time_until_next_timer`, which is therefore part of quiescence.
+    fn timer_due(&mut self) -> bool {
+        self.sched
+            .time_until_next_timer()
+            .is_some_and(|until| until.is_zero())
+    }
+
     /// Drive the actual taskless signal and lifecycle service to quiescence.
-    ///
-    /// A `Drained` turn is a snapshot, not a barrier: the turn that retires the
-    /// last work can itself retain a resident Action that only the next turn
-    /// reports (`ResidentActionWait`), and `has_runnable_work` does not see it.
-    /// Quiescence is therefore two consecutive `Drained` turns after the fence
-    /// is acknowledged with nothing runnable.
     fn pump(&mut self) {
         let fence = dreamvm_node_substrate::QuiescenceAck::new();
         self.sched
             .host_op_sender()
             .send(dreamvm_node_substrate::HostOp::QuiescenceFence { ack: fence.clone() })
             .expect("the conformance scheduler accepts its effect fence");
-        let mut drained_turns = 0;
         for _ in 0..10_000 {
-            let result = self.sched.run_one();
+            let _ = self.sched.run_one();
             self.collect_mailbox_messages();
             self.collect_deaths();
-            let drained = matches!(result, RunResult::Drained)
-                && fence.is_acknowledged()
-                && !self.sched.has_runnable_work();
-            drained_turns = if drained { drained_turns + 1 } else { 0 };
-            if drained_turns == 2 {
+            if fence.is_acknowledged() && !self.sched.has_runnable_work() && !self.timer_due() {
                 return;
             }
         }
@@ -670,6 +669,45 @@ fn classify_message(message: EtfTerm) -> Observed {
 // ===========================================================================
 // The battery runs.
 // ===========================================================================
+
+/// `has_runnable_work` deliberately does not report an owner-exit retry held in
+/// the resident store: idle loops (`daemon_cmd`, the node driver, `pump`) learn
+/// of it through the scheduler's deadline authority, `time_until_next_timer`,
+/// and re-poll within their bounded park. This pins that contract: a
+/// `Drained` turn with nothing runnable may leave a terminated resident alive
+/// only while a due deadline is visible there, so the work cannot be stranded.
+#[test]
+fn drained_turn_hiding_exit_work_exposes_a_due_deadline() {
+    let mut subject = DreamConformance::new();
+    let (pid, _mailbox) = subject
+        .substrate()
+        .spawn_local(SpawnOptions::default())
+        .expect("spawn");
+    let retained = subject
+        .retained_local_pid(&pid)
+        .expect("the harness retains the spawned resident");
+    subject.tx.terminate_local(&pid);
+    let fence = dreamvm_node_substrate::QuiescenceAck::new();
+    subject
+        .sched
+        .host_op_sender()
+        .send(dreamvm_node_substrate::HostOp::QuiescenceFence { ack: fence.clone() })
+        .expect("the conformance scheduler accepts its effect fence");
+    for _ in 0..10_000 {
+        let result = subject.sched.run_one();
+        if fence.is_acknowledged()
+            && matches!(result, RunResult::Drained)
+            && !subject.sched.has_runnable_work()
+        {
+            assert!(
+                !subject.sched.is_alive(&retained) || subject.timer_due(),
+                "an idle Drained turn left the terminated resident alive with no due deadline"
+            );
+            return;
+        }
+    }
+    panic!("the scheduler never reported an idle Drained turn");
+}
 
 /// The identity / liveness / registry tier, end to end against the real
 /// scheduler round-trip. Every op queues a `HostOp`, the scheduler applies it,
