@@ -2179,7 +2179,7 @@ fn static_artifact_runtime_identity(
         features.insert("test-observability".to_owned());
     }
     Ok(dreamvm_native_code::RuntimeIdentity {
-        otp_release: env!("DREAM_SUPPORTED_OTP_RELEASE").to_owned(),
+        otp_release: dreamvm_interp::pinned_otp_version().to_owned(),
         runtime_profile: profile.runtime_profile().as_str().to_owned(),
         runtime_archives,
         features,
@@ -3061,6 +3061,15 @@ fn is_generated_binary_artifact(message: &serde_json::Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn interpreter_otp_pin_matches_the_mise_pin() {
+        assert_eq!(
+            dreamvm_interp::pinned_otp_version(),
+            env!("DREAM_SUPPORTED_OTP_RELEASE"),
+            "bump dreamvm-interp's PINNED_OTP_VERSION together with mise.toml"
+        );
+    }
+
     use super::*;
 
     fn test_target_root() -> PathBuf {
