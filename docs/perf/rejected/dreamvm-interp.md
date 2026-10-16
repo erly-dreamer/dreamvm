@@ -40,11 +40,18 @@
   accumulated value. The `small-positive` row starts at zero and adds one,
   `small-negative` starts at zero and subtracts one, and `large-fallback`
   starts at `2^130` and adds one, exercising a three-limb magnitude. The
-  initial fixed-work campaign ran 8,192 calls per row. A second positive
-  campaign used 65,536 calls, with the loop-count constant as the consumer
-  change. Every measured CLI invocation includes VM startup, escript loading,
-  table setup, the checked update loop, result lookup, and shutdown; these are
-  whole-command timings, not isolated BIF timings.
+  initial fixed-work campaign ran 8,192 calls per row. A separate sustained
+  campaign ran the positive and large-fallback rows for 65,536 calls, changing
+  only the loop-count constant in the consumer. Each peer ran the command
+  below, with `MODE` set to `small-positive`, `small-negative`, or
+  `large-fallback`:
+
+  ```sh
+  dreamvm escript scripts/perf-rigs/ets_update_counter_fixed_work.escript MODE
+  ```
+
+  Every measured CLI invocation includes VM startup, escript loading, table
+  setup, the checked update loop, result lookup, and shutdown.
 
   All six timed batches had one warmup per peer, seven A/A pairs, and seven
   interleaved A/B pairs. The four 8,192-call batches (positive, negative,
@@ -55,17 +62,23 @@
   14-pair result below is reported alongside, not instead of, the two rows.
 
   The host was Linux 7.2.2 x86_64 on an Intel Core Ultra 9 285HX, with Rust
-  1.95.0 and pinned OTP 29.0.5. The runner used `perf stat` with CPU 2 pinned,
-  perf 7.2.2, the `powersave` governor, `--task-cpu wait4-total`, and seven
-  repetitions.
-  The seven child environment entries were held fixed, soft/hard `nofile`
-  limits were 8192/524288, and instructions and cycles were reported at 100%
-  coverage. Other host work remained active: `opencode` used roughly 45% CPU,
-  Android QEMU roughly 6.8%, and an image-processing job appeared during the
-  initial positive campaign. CPU 2 was in `powersave`; its observed frequency
-  changed between roughly 0.8 and 4.1 GHz across these rows, and load averages
-  changed during runs. No samples were excluded. Treat the small deltas as
-  mixed host-loaded comparisons, not precise estimates of application impact.
+  1.95.0 and pinned OTP 29.0.5. The runner used `perf stat` 7.2.2 with CPU 2
+  pinned, the `powersave` governor, `--task-cpu wait4-total`, and seven
+  repetitions. It collected `instructions:u` and `cycles:u`; the runner's
+  wait4 child CPU metric is reported separately. All timed children received
+  the same seven environment values: `HOME=/home/dhedlund`,
+  `PATH=/home/dhedlund/.local/share/mise/installs/erlang/29.0.5/bin:/usr/bin:/bin`,
+  `LANG=C`, `LC_ALL=C`,
+  `TMPDIR=/home/dhedlund/dream-slot-3-disk/tmp`, `PYTHONHASHSEED=0`, and
+  `DREAM_OTP_ROOT=/home/dhedlund/.local/share/mise/installs/erlang/29.0.5`.
+  Soft/hard `nofile` limits were 8192/524288, and instructions and cycles were
+  reported at 100% coverage. Other host work remained active: `opencode` used
+  roughly 45% CPU, Android QEMU roughly 6.8%, and an image-processing job
+  appeared during the initial positive campaign. CPU 2 was in `powersave`; its
+  observed frequency changed between roughly 0.8 and 5.1 GHz across these rows,
+  and load averages changed during runs. No samples were excluded. Treat the
+  small deltas as mixed host-loaded comparisons, not precise estimates of
+  application impact.
 
   Each cell gives the paired median percentage change, `(B / A - 1) × 100`;
   parentheses count pairs where B was higher than A. In `A/B`, B is the
@@ -73,7 +86,7 @@
   Higher task CPU, cycles, and wall time cost more; higher instructions means
   more instructions. No ties occurred.
 
-  | Calls / workload | Pairing | Task CPU % | Cycles % | Instructions % | Workload wall % | Whole CLI wall % |
+  | Calls / workload | Pairing | Task CPU % | Cycles % | Instructions % | Workload wall % | Outer-command wall % |
   | --- | --- | ---: | ---: | ---: | ---: | ---: |
   | 8,192 positive, initial | A/A (7) | +0.241613 (4/7) | -0.017521 (3/7) | +0.003298 (5/7) | +0.457817 (5/7) | +0.429152 (5/7) |
   | 8,192 positive, initial | A/B (7) | +0.617065 (6/7) | +0.465465 (6/7) | -0.027810 (1/7) | +0.595027 (6/7) | +0.590694 (6/7) |
@@ -89,6 +102,13 @@
   | 65,536 positive | A/B (7) | +0.263706 (4/7) | +0.192541 (5/7) | -0.117028 (0/7) | +0.327501 (5/7) | +0.336629 (5/7) |
   | 65,536 large fallback | A/A (7) | +0.001717 (4/7) | +0.049064 (4/7) | +0.029154 (4/7) | +0.000618 (4/7) | +0.000742 (4/7) |
   | 65,536 large fallback | A/B (7) | +0.197040 (5/7) | +0.187656 (6/7) | +0.000564 (4/7) | +0.221740 (5/7) | +0.225034 (5/7) |
+
+  `Workload wall` is measured around the child ELF and includes the whole CLI
+  invocation. `Outer-command wall` includes the runner, `perf`, and peak-RSS
+  helper as well. A separate untimed functional check had one ON
+  `small-positive` launch use the slot root for `TMPDIR` instead of its `tmp`
+  child; its status and full stdout still matched OTP. The timed children all
+  used the environment listed above.
 
   The source change was a seven-line `count == 1` branch that read the first
   digit directly and appended it to the existing vector:
