@@ -314,7 +314,10 @@ fn main() {
             let remaining = args.collect::<Vec<_>>();
             exit_on_err(inspect_native_code::cmd_inspect_native_code(&remaining))
         }
-        Some("check-rustler-oracle") => exit_on_err(cmd_check_rustler_oracle()),
+        Some("check-rustler-oracle") => {
+            let remaining = args.collect::<Vec<_>>();
+            exit_on_err(cmd_check_rustler_oracle(&remaining))
+        }
         Some("check-layers") => exit_on_err(cmd_check_layers()),
         Some("gen-fixtures") => {
             let force = args.any(|a| a == "--force");
@@ -2293,7 +2296,17 @@ pub(crate) fn run_command_bounded(
     })
 }
 
-fn cmd_check_rustler_oracle() -> Result<(), String> {
+fn cmd_check_rustler_oracle(args: &[String]) -> Result<(), String> {
+    let dream_executable = match args {
+        [] => None,
+        [flag, path] if flag == "--dream-executable" => Some(
+            std::fs::canonicalize(path)
+                .map_err(|error| format!("cannot resolve DREAM executable {path}: {error}"))?,
+        ),
+        _ => {
+            return Err("usage: cargo xtask check-rustler-oracle [--dream-executable PATH]".into());
+        }
+    };
     let metadata = workspace_metadata()?;
     let root = std::path::PathBuf::from(metadata.workspace_root.as_str());
     let example = root.join("examples/ported-nif");
@@ -2511,7 +2524,40 @@ fn cmd_check_rustler_oracle() -> Result<(), String> {
         ));
     }
 
-    eprintln!("check-rustler-oracle: stock BEAM oracle ok");
+    if let Some(executable) = dream_executable {
+        for (name, expression, expected) in [
+            ("value corpus", oracle_expr, oracle_stdout.as_bytes()),
+            (
+                "resource lifecycle",
+                resource_lifecycle_oracle_expr,
+                stock_resource_lifecycle.as_bytes(),
+            ),
+            (
+                "custom tracer",
+                tracer_expression.as_str(),
+                tracer_oracle.stdout.as_slice(),
+            ),
+        ] {
+            let mut command = Command::new(&executable);
+            command
+                .current_dir(&example)
+                .args(["elixir", "-e", expression]);
+            let actual = run_command_bounded(&mut command, std::time::Duration::from_secs(120))
+                .map_err(|error| format!("DREAM Rustler {name}: {error}"))?;
+            if !actual.status.success() || actual.stdout != expected {
+                return Err(format!(
+                    "DREAM Rustler {name} differs from stock OTP (exit {}):\nexpected:\n{}\nstdout:\n{}\nstderr:\n{}",
+                    actual.status.code().unwrap_or(-1),
+                    String::from_utf8_lossy(expected),
+                    String::from_utf8_lossy(&actual.stdout),
+                    String::from_utf8_lossy(&actual.stderr),
+                ));
+            }
+        }
+        eprintln!("check-rustler-oracle: assembled DREAM agrees with stock BEAM");
+    } else {
+        eprintln!("check-rustler-oracle: stock BEAM oracle ok");
+    }
     Ok(())
 }
 

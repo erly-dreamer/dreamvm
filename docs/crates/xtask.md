@@ -169,7 +169,10 @@ External consumer and oracle gates:
   and wire command in the example README. SDK checks do not fetch or compile
   a Phoenix application implicitly.
 - `check-rustler-oracle`: validate the retained Rustler NIF oracle under stock
-  BEAM. This is a preflight stage.
+  BEAM. `--dream-executable PATH` also runs the same value, resource-lifecycle
+  and custom-tracer probes against an already assembled DREAM application and
+  compares exact output. Assembly remains the ordinary `dreamvm build` operation.
+  The stock oracle is a preflight stage.
 
 Oracle generation + verification (ADR 0008):
 
