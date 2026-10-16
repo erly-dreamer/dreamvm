@@ -9101,6 +9101,8 @@ enum SelectedReceiveTraceService {
 }
 
 #[cfg(feature = "beam")]
+// Move the prepared batch directly into its original publication owner.
+#[allow(clippy::large_enum_variant)]
 enum SelectedReceiveTracePreparation {
     Pending,
     Ready(PendingSelectedReceiveTraceBatch),
@@ -27808,7 +27810,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ));
             return RunningResidentSendSettlement::Fatal(failure);
         }
-        for index in 0..ordinary.len() {
+        for index in first_ordinary..ordinary.len() {
             if matches!(
                 &ordinary[index],
                 PendingResidentOrdinarySendTrace::Filter { .. }
