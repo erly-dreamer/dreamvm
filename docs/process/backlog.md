@@ -681,7 +681,7 @@ must identify the actual build profile and workload.
   diagnostics before changing runtime behavior, deadlines, or the oracle.
 
 - **Attribute unresolved lifecycle and distribution sweep observations.**
-  The terminal Rustler acceptance sweep reports the following failures. None
+  The terminal full preflight sweep reports the following failures. None
   has a focused retry on the joined runtime fixes yet. These observations do
   not establish a regression, host-load cause, or performance-only limitation;
   reproduce the original tests before changing semantics, deadlines, or oracles.
