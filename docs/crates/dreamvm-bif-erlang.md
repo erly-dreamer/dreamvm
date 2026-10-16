@@ -2425,9 +2425,14 @@ OTP instead executes the serialized program when decoding succeeds, ignoring
 edits to those fallback fields. A control using the same OTP-exported bytes
 for a caseless pattern demonstrates this difference for both edited source and
 edited options. Portable unknown-version export headers do not close that
-import obligation. The current safe PCRE2 wrapper exposes no serialization
-API; exact imported-program execution requires a separate safety and ownership
-decision rather than treating checksum validation as program recovery.
+import obligation. The optional `c-pcre2` backend owns a safe
+`pcre2::bytes::Regex`. Its current wrapper exposes neither deserialization nor
+adoption of decoded code; the internal code owner and its constructor are
+private. Raw `pcre2-sys` decoding returns a code pointer without a byte-length
+argument and cannot populate that safe owner. Exact imported-program execution
+therefore needs a safe owned-code API and its format, metadata and destruction
+contract, rather than treating checksum validation as program recovery. The
+optional backend alone does not remove this limitation.
 
 The default backend uses safe Rust. The `c-pcre2` feature selects PCRE2 for
 constructs the default backend cannot represent faithfully, including
