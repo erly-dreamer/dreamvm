@@ -102,6 +102,13 @@ Status key:
 | `net_adm` | auto-loaded | Real OTP `net_adm.beam` (no native `net_adm:*` BIFs). `net_adm:ping/1` returns `pong`/`pang` from inside the VM: the `gen:call({net_kernel, Node}, ...)` it issues auto-connects: monitoring the remote registered name enqueues the dial (the monitor BIF's auto-connect hook) and the `[noconnect]` send buffers onto the pending connection, and the peer's `net_kernel` surrogate answers `is_auth`. An unreachable node is `pang` (no hang). `dreamvm cluster ping` remains for out-of-VM probing. |
 | `dreamvm_internal` | DREAM-internal | Not an OTP module (also carries `emit_log_event/1`). `dreamvm_internal:connect_node/1` is the BEAM-triggered outbound-connect primitive the `net_kernel` surrogate routes `net_kernel:connect_node/1` through (enqueue dial + trap until resolved). |
 
+Classic passive receives allow one outstanding operation per descriptor. A
+concurrent caller receives `{error, ealready}`. If the waiting caller exits,
+the accepted receive still completes and its reply is discarded. Data,
+timeout, or socket close releases the slot; controlling-owner exit closes
+the descriptor. Multiple `gen_tcp:accept` waiters use the listener's separate
+accept queue.
+
 ### Security and crypto
 
 | Module | Status | Notes |

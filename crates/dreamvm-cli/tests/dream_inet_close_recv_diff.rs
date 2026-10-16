@@ -410,6 +410,7 @@ main(_) ->
     end, fun(B) -> gen_udp:send(UC, {127,0,0,1}, UP, B) end),
     gen_udp:close(U), gen_udp:close(UC),
     sctp_slot(),
+    concurrent_accepts(),
     halt(0).
 udp() ->
     {ok,S} = gen_udp:open(0, [binary,{active,false}]), S.
@@ -449,6 +450,28 @@ exercise(Tag, _S, Transfer, Recv, Send) ->
     receive {'DOWN',OwnerRef,process,Owner,killed} -> ok after 3000 -> error(no_owner_down) end,
     Closed = receive {last,V2} -> V2 after 3000 -> no_close end,
     io:format("~p_owner_close -> ~0p~n", [Tag,Closed]).
+concurrent_accepts() ->
+    {ok,L} = gen_tcp:listen(0, [binary,{active,false},{reuseaddr,true}]),
+    {ok,P} = inet:port(L),
+    Parent = self(),
+    Accept = fun(Tag) ->
+        Result = case gen_tcp:accept(L, 3000) of
+            {ok,S} -> gen_tcp:close(S), ok;
+            E -> E
+        end,
+        Parent ! {Tag,Result}
+    end,
+    First = spawn(fun() -> Accept(accept_first) end),
+    parked(First, 1000),
+    Second = spawn(fun() -> Accept(accept_second) end),
+    parked(Second, 1000),
+    {ok,C1} = gen_tcp:connect({127,0,0,1}, P, [binary,{active,false}], 3000),
+    {ok,C2} = gen_tcp:connect({127,0,0,1}, P, [binary,{active,false}], 3000),
+    A = receive {accept_first,R1} -> R1 after 3000 -> no_first end,
+    B = receive {accept_second,R2} -> R2 after 3000 -> no_second end,
+    gen_tcp:close(C1), gen_tcp:close(C2), gen_tcp:close(L),
+    io:format("accept_queue -> ~0p~n", [{A,B}]).
+
 sctp_slot() ->
     case gen_sctp:open(0, [binary,{active,false}]) of
         {ok,S} ->
@@ -499,6 +522,12 @@ fn passive_receive_slot_preserves_original_completion_and_reuse() {
             oracle.text
         );
     }
+    assert_eq!(
+        verdict(&oracle.text, "accept_queue"),
+        "{ok,ok}",
+        "{}",
+        oracle.text
+    );
     let sctp = verdict(&oracle.text, "sctp_slot");
     assert!(
         sctp == "unsupported" || sctp == "{{error,ealready},{error,closed}}",
@@ -528,6 +557,7 @@ fn passive_receive_slot_preserves_original_completion_and_reuse() {
         "udp_orphan",
         "tcp_owner_close",
         "udp_owner_close",
+        "accept_queue",
     ] {
         assert_eq!(
             verdict(&dream.text, tag),

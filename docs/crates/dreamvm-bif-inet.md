@@ -238,8 +238,22 @@ discarded without permitting handle-key reuse after `2^32` allocations.
   the trap. The caller builds IP, port, ancillary values, and list or binary
   payload after resume. `recv/3` adds the driver's finite timeout validation
   and bounds only the host receive, leaving destination construction outside
-  the deadline. Dropping either receive trap cancels the pending read; close
-  wakes it with `{error, closed}`.
+  the deadline. The original descriptor admits one passive operation shared
+  across its cloned handles. A second receive returns `ealready`. Caller death
+  drops only its result waiter; the accepted operation still consumes its
+  result, discards an unclaimed reply and releases its slot. Timeout or explicit
+  descriptor close ends the operation; controlling-owner and VM teardown use
+  the existing canonical close authority. The same slot lives on TCP backing
+  and shared UDP/SCTP backing, while the listener's multiaccept queue is separate.
+  The producer owns only host data, the original allocation account and existing
+  scheduler wake. The slot retains no descriptor or task. Normal completion and
+  unwind release the original operation before publishing or closing its result
+  channel and waking the scheduler. Generic native traps retain their existing
+  abort-on-caller-drop behavior.
+  The paired close and receive-slot controls cover TCP and UDP. SCTP uses the
+  same backing slot and close signal; its paired control runs only when the
+  pinned OTP build includes the classic SCTP driver. No address layout or
+  libsctp capability is inferred from a DREAM-only result.
 - Active-mode TCP and UDP messages go only to the current controlling process.
   In the default composition, one scheduler transaction quiesces the reader,
   stages its completion, drains any retained suffix, performs a fresh registry drain,
@@ -1299,33 +1313,6 @@ claims that the behavior is permanently out of scope.
 
 ### Classic inet behavior
 
-- **Closing a connected TCP socket does not end a `gen_tcp:recv/2,3` already
-  parked on it.** `resource::socket_recv` holds the read-half guard across its
-  read and never races the socket's `shutdown` signal, so a
-  `gen_tcp:close/1` issued from another process leaves that receive on a
-  descriptor no BEAM process can reach: measured `parked_forever` against
-  `{error, closed}` on the pinned OTP 29.0.5, both engines, same probe. It is
-  the connected-socket sibling of the listener-accept and datagram-receive
-  defects, and the last member of that family still open in this crate.
-  `gen_tcp:shutdown(S, read)` already matches, but only incidentally: the
-  `shutdown(2)` syscall makes the read return EOF at the kernel, so the wakeup
-  never has to work. Closing it means giving `socket_recv` the arm-before-read
-  race described under Invariants, and `SocketInner::shutdown` is still
-  `notify_one`, which will need the same broadcast decision the datagram path
-  made.
-- **Only one passive receive per descriptor is refused, and DREAM refuses
-  none.** OTP's inet driver holds a single outstanding asynchronous operation
-  per descriptor (`INET_MAX_ASYNC 1` in
-  `erts/emulator/drivers/common/inet_drv.c`), so a *second* concurrent
-  `gen_tcp:recv` or `gen_udp:recv` on one socket is refused immediately:
-  `enq_async` fails and the driver answers `{error, ealready}`. DREAM instead
-  serializes concurrent passive receivers on the socket's async mutex, so the
-  second one parks until the first completes. Measured on both engines:
-  `{error, ealready}` against `{error, timeout}` for TCP and UDP alike. The gap
-  belongs to the shared descriptor rather than to any one receive path, which
-  is why it is recorded here rather than closed alongside a single BIF; the
-  `gen_tcp:accept` queue is exempt, because OTP tracks multiple acceptors
-  separately and both engines agree there.
 - OTP classic sockets are ports; DREAM classic sockets are resources. Wrapper
   entry points are intercepted so ordinary `gen_tcp`, `gen_udp`, and `inet`
   use works, but user code that directly tests `is_port(Socket)` observes a

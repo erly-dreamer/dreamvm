@@ -3118,8 +3118,9 @@ fn selected_udp_recv_length(
 }
 
 /// Selected passive receive leaves datagram bytes off the process heap until
-/// the destination resumes. The host operation preserves the existing close,
-/// reconnect, active-reader handoff, and cancellation behavior.
+/// the destination resumes. One accepted descriptor operation survives caller
+/// death and discards its unclaimed result; another receive gets `ealready`.
+/// Close, timeout, reconnect and active-reader handoff use the original socket.
 
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "recv", arity = 2, cost = 20)]
 pub fn bif_udp_recv_2_selected<'call>(
@@ -3448,7 +3449,7 @@ fn selected_udp_recv_timeout(
     )
 }
 
-/// Selected timed receive shares the passive owner and cancellation path with
+/// Selected timed receive shares the descriptor-owned passive operation with
 /// `recv/2`. Only its lexical length and deadline rules differ.
 
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "recv", arity = 3, cost = 20)]
@@ -3498,9 +3499,8 @@ pub fn bif_udp_recv_3_selected<'call>(
 /// closed under the caller.
 ///
 /// The close race covers the whole body, not just the receive: a passive caller
-/// that is still queued on [`UdpInner::socket`] behind another receive is just
-/// as parked as one already sitting on the descriptor, and `gen_udp:close/1`
-/// owes both of them `{error, closed}`.
+/// waiting for an active-reader handoff or descriptor reconnect is also parked;
+/// the accepted operation must observe `gen_udp:close/1` at those boundaries.
 async fn udp_recv(
     inner: &UdpInner,
     _max_len: Option<usize>,
