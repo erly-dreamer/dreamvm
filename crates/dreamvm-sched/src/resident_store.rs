@@ -8932,18 +8932,30 @@ impl<'store> RunLease<'store> {
             unreachable!()
         };
         let (mut task, _storage) = task.into_original_storage();
-        let result = task
-            .process_apply_parent
-            .as_mut()
-            .expect("one applied child")[0]
-            .result
-            .take();
+        // A diagnostic child parks a terminal already selected by the original
+        // Rust caller. Closing that child must not overwrite the caller's
+        // completion or extract the inner result under this resident lease.
+        // Any inner result remains in the retiring Task ancestry.
+        let original_terminal = task.original_rust_apply_parent().is_some_and(|parent| {
+            matches!(parent.result.as_ref(), Some(crate::task::ProcessApplySettlement::Terminal { completion, .. }) if completion.native_crash_report.is_some())
+        });
+        let result = if original_terminal {
+            None
+        } else {
+            task.process_apply_parent
+                .as_mut()
+                .expect("one applied child")[0]
+                .result
+                .take()
+        };
         let mut parent = task.take_original_rust_apply_parent();
-        assert!(
-            parent.result.is_none(),
-            "only the innermost child selects a terminal"
-        );
-        parent.result = result;
+        if !original_terminal {
+            assert!(
+                parent.result.is_none(),
+                "only the innermost child selects a terminal"
+            );
+            parent.result = result;
+        }
         self.process_mut().status = ProcessStatus::Runnable;
         (task, parent)
     }
