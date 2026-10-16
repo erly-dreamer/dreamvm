@@ -2283,6 +2283,12 @@ publishes map steps, builds, returns, guard branches, or exceptions through the
 existing resident partitions. One continuation slice runs per entry. Its
 reported reductions are charged once, a yielded continuation is restored and
 requeued, and a completed continuation is retired before dispatcher replay.
+Both running-trace scheduling edges project the same retained BIF origin.
+Ordinary suspended calls report their original export; inline opcode work
+keeps the interpreter caller. Private trap arity comes from scalar recipe
+metadata activated by the original yielded-slice restore, without calling
+producer code at either trace edge. Exiting edges retain their original
+source-free shape.
 The generic `raise_error` destination publishes the selected raw reason graph
 as one exception value role. It does not unpack a compound reason as an
 exception-role envelope; purpose-specific multi-role transactions retain their

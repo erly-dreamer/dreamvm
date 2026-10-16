@@ -2783,6 +2783,11 @@ The selected continuation retains the original and cursor roots while keeping
 the running count as a host scalar. It probes an exact slice boundary through a
 temporary retained root, so classifying the next cons neither advances the
 cursor nor charges an extra cell.
+Dynamic and native calls retain OTP's private `erlang:length/3` trap identity
+after a yielded slice. The original public `length/1` identity and argument
+remain authoritative for exceptions. Inline opcode admissions retain their
+caller in running traces, and a call that completes before trapping does not
+publish a private trap identity.
 
 Compiled `length/1` is a `gc_bif`, not a call, so this depends on the
 interpreter carrying an opcode's destination register and failure label through

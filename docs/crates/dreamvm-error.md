@@ -117,6 +117,10 @@ The continuation operates through one nonescaping
 returns, and raises are purpose-bound operations on that context. A CPU-only
 yield stays runnable; a completed projection may transfer host-owned work to
 one cancellable asynchronous trap.
+The original start recipe may author a scalar private-trap arity. Its inert
+transfer preserves that datum with the same seed. The interpreter exposes it
+to scheduling observations only after a successful active yielded slice;
+neither admission nor observation invokes another producer callback.
 An opened map snapshot retains its consumer's order contract in the existing
 resident snapshot holder. Small-map enumeration requests exact-key order;
 large unordered enumeration requests representation order before its final

@@ -530,6 +530,14 @@ dispatcher, and handles its terminal outcome:
   waits for a message;
 - debugger and introspection requests park at explicit safe points.
 
+The yielding origin retains its actual stateless admission site beside the
+original `BifRef` and exception argument roots. Running-trace projection uses
+the original table row for call admissions; inline BIF opcodes keep the caller.
+A recipe-authored private-trap arity becomes observable only after the exact
+active yielded continuation restores successfully. This is scalar state in
+the same origin, not a second frame or root owner. Exception reconstruction
+continues to use the unchanged public source identity and argument cohort.
+
 A parked display-string or regex worker retains the same yielding argument
 and root holder. Its mutually exclusive parked purpose contains scalar
 publication coordinates only. Regex completion restores a bounded result
