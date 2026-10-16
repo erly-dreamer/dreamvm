@@ -507,7 +507,7 @@ impl Neighbours {
                         };
                         let mut roles = source
                             .select_same_backing_roles(paths)
-                            .map_err(|failure| retire(failure))?
+                            .map_err(retire)?
                             .into_roles();
                         let arity = roles.pop().expect("tuple arity role");
                         let function = roles.pop().expect("tuple function role");
@@ -563,6 +563,9 @@ impl Neighbours {
     }
 }
 
+// This short-lived result transfers the existing session back to its original
+// awaiting seat. Boxing it would add a fallible allocation to every retry.
+#[allow(clippy::large_enum_variant)]
 enum Read<T: Decode> {
     Pending(OwnedDecodeSession<T>),
     Done(Option<T>),
