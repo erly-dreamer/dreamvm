@@ -89872,6 +89872,130 @@ mod tests {
         }
     }
 
+    /// Constructed replay law for a real process-resolver alias. The scheduler
+    /// has already installed the result; opcode replay must consume that exact
+    /// terminal without preparing or invoking another process-BIF body.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn selected_process_alias_consumes_ready_terminal_once() {
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let providers = ProcessBifTable::new();
+        let atoms = Arc::new(make_atom_table());
+        let module = activated_portable_test_module(
+            [
+                erly_symbols::Atom::known("ready_process_alias"),
+                erly_symbols::Atom::known("erlang"),
+                erly_symbols::Atom::known("self"),
+            ],
+            0,
+            &[],
+            |_| vec![Instruction::Return],
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        let bif = dreamvm_term::BifResolver::resolve_bif(
+            &bifs,
+            &erly_symbols::Atom::known("erlang"),
+            &erly_symbols::Atom::known("self"),
+            0,
+        )
+        .expect("the canonical resolver supplies the process alias");
+        for destination in [Register::X(7), Register::Y(0)] {
+            let mut process = make_process();
+            process.y_stack.push(process.nil_word);
+            process.y_top = 1;
+            process.stack_words = 2;
+            let mut table = ProcessTable::new(Arc::clone(&atoms));
+            let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+            let request = {
+                let mut dispatcher = test_dispatcher::<LatencyPolicy>(
+                    &mut process,
+                    &module,
+                    &bifs,
+                    Some(&mut context),
+                );
+                let result = dispatcher
+                    .dispatch_resident_stateless_opcode(
+                        bif,
+                        &[],
+                        destination,
+                        Label::NO_FAIL,
+                        false,
+                        0,
+                    )
+                    .expect_err("the process alias requests original operand admission");
+                dispatcher.save_dispatch_module();
+                match result {
+                    InterpError::StatelessBifDispatchRequested { request } => request,
+                    error => panic!("original process alias admission: {error:?}"),
+                }
+            };
+            assert!(matches!(
+                request.target,
+                ResidentBifTarget::InlineProcessBif(_)
+            ));
+            process.prepare_resident_stateless_bif(&request).unwrap();
+            let answer = dreamvm_term::execution_word_proof().small(41).unwrap();
+            arm_test_pdict_return(&mut process, answer);
+            let original_ip = process.ip;
+            let original_generation = process.next_resident_stateless_bif_generation;
+            // A ready result does not weaken destination/request qualification.
+            for (mismatched_destination, gc_aware) in [(Register::X(6), false), (destination, true)]
+            {
+                let mut dispatcher = test_dispatcher::<LatencyPolicy>(
+                    &mut process,
+                    &module,
+                    &bifs,
+                    Some(&mut context),
+                );
+                assert!(matches!(
+                    dispatcher.dispatch_resident_stateless_opcode(
+                        bif,
+                        &[],
+                        mismatched_destination,
+                        Label::NO_FAIL,
+                        gc_aware,
+                        0,
+                    ),
+                    Err(InterpError::StatelessBifDispatchFailed(
+                        ResidentStatelessBifFailure::StaleRequest
+                    ))
+                ));
+                dispatcher.save_dispatch_module();
+            }
+            let step = {
+                let mut dispatcher = test_dispatcher::<LatencyPolicy>(
+                    &mut process,
+                    &module,
+                    &bifs,
+                    Some(&mut context),
+                );
+                dispatcher
+                    .dispatch_resident_stateless_opcode(
+                        bif,
+                        &[],
+                        destination,
+                        Label::NO_FAIL,
+                        false,
+                        0,
+                    )
+                    .expect("ready process result replays without reinvoking its body")
+            };
+            assert!(matches!(step, DispatchStep::Continue));
+            assert_eq!(process.ip, original_ip + 1);
+            assert_eq!(
+                process.next_resident_stateless_bif_generation,
+                original_generation
+            );
+            assert!(process.resident_stateless_bif.is_none());
+            let actual = match destination {
+                Register::X(index) => process.x_regs[usize::from(index)],
+                Register::Y(_) => process.y_stack[0],
+            };
+            assert_eq!(actual, answer);
+        }
+    }
+
     #[cfg(target_pointer_width = "64")]
     fn arm_test_pdict_return(process: &mut Process, result: ProcessWord) {
         let holder = process
