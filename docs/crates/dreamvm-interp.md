@@ -1155,11 +1155,15 @@ only the initialized tail above that ceiling. The Y vector retains its capacity
 for later frames. Catch-restorable values remain in the complete root inventory;
 already dead slots are not cleared repeatedly during a deep unwind.
 
-The private `catch-y-ceiling-cursor` Cargo feature is a direct, default-off
-candidate. When enabled, each live catch entry retains one `usize` prefix
-maximum of its Y ceiling; the default build keeps the original catch-depth
-scan and owner-entry layout. The candidate has no runtime adoption or
-performance claim until it is separately qualified.
+Each exact module continuation paired with a live catch entry stores the
+prefix-maximum Y ceiling through that entry. Push folds the new catch depth into
+the prior maximum, so pop exposes the surviving prefix without scanning the
+catch stack. Y-tail cleanup combines that saved catch ceiling with the active
+Y watermark and return-frame ceiling. The continuation remains in the original
+paired whole-owner vector. Its extra `usize` grows the existing backing
+allocation per catch-vector capacity slot, with no separate vector or header;
+cleanup no longer scans the catch depth. Nonmonotonic-depth and caught-unwind
+tests cover pop, clear, and restoration behavior.
 
 ### BIF and runtime-call precedence
 

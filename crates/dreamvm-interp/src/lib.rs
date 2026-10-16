@@ -3263,21 +3263,12 @@ impl ExecutionModuleCatchOwner {
     }
 }
 
-/// Catch-stack entry selected by the private catch-ceiling cursor experiment.
-///
-/// The default build keeps the original owner entry and vector layout exactly.
-/// The enabled build retains one prefix maximum beside each exact owner so a
-/// return can read the current ceiling without rescanning CatchFrames.
-#[cfg(not(feature = "catch-y-ceiling-cursor"))]
-type ExecutionModuleCatchContinuation = ExecutionModuleCatchOwner;
-
-#[cfg(feature = "catch-y-ceiling-cursor")]
+/// Exact module owner paired with one catch frame and its prefix Y ceiling.
 struct ExecutionModuleCatchContinuation {
     owner: ExecutionModuleCatchOwner,
     retained_y_ceiling: usize,
 }
 
-#[cfg(feature = "catch-y-ceiling-cursor")]
 impl ExecutionModuleCatchContinuation {
     fn same_owner(&self, owner: &ExecutionModuleOwner) -> bool {
         self.owner.same_owner(owner)
@@ -15472,8 +15463,8 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// produces spurious `function_clause` errors when Label N maps to a different
     /// function in the foreign module.
     ///
-    /// The private `catch-y-ceiling-cursor` feature adds one prefix-maximum Y
-    /// ceiling to each entry; the same vector remains the whole-owner carrier.
+    /// Each continuation stores the prefix-maximum Y ceiling for its catch
+    /// entry while remaining in the same whole-owner carrier.
     ///
     /// OTP: the C BEAM carries the handler IP as an absolute pointer so
     /// module-switching is transparent. DREAM uses module-relative label offsets,
@@ -20222,34 +20213,26 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Push one catch frame and its exact paired module owner together.
     ///
-    /// With the private cursor enabled, the continuation stores the prefix
-    /// maximum of every catch Y depth through this entry. Keeping both stack
-    /// mutations here prevents the derived ceiling from drifting from the
-    /// CatchFrame stack. The default representation remains the original owner
-    /// vector.
+    /// The continuation stores the maximum catch Y depth through this entry.
+    /// Keeping both stack mutations here prevents the derived ceiling from
+    /// drifting from the CatchFrame stack.
     fn push_catch_frame(
         &mut self,
         frame: dreamvm_error::CatchFrame,
         owner: ExecutionModuleCatchOwner,
     ) {
-        #[cfg(feature = "catch-y-ceiling-cursor")]
-        let continuation = {
-            let y_depth = frame.y_stack_depth as usize;
-            let retained_y_ceiling = self
-                .module_catch_stack
-                .last()
-                .map_or(y_depth, |previous| previous.retained_y_ceiling.max(y_depth));
-            ExecutionModuleCatchContinuation {
-                owner,
-                retained_y_ceiling,
-            }
+        let y_depth = frame.y_stack_depth as usize;
+        let retained_y_ceiling = self
+            .module_catch_stack
+            .last()
+            .map_or(y_depth, |previous| previous.retained_y_ceiling.max(y_depth));
+        let continuation = ExecutionModuleCatchContinuation {
+            owner,
+            retained_y_ceiling,
         };
 
         self.catch_stack.push(frame);
-        #[cfg(feature = "catch-y-ceiling-cursor")]
         self.module_catch_stack.push(continuation);
-        #[cfg(not(feature = "catch-y-ceiling-cursor"))]
-        self.module_catch_stack.push(owner);
     }
 
     /// Pop both sides of one catch continuation.
@@ -20279,13 +20262,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }))
             })
         );
-        #[cfg(not(feature = "catch-y-ceiling-cursor"))]
-        let retained_y_ceiling = self
-            .catch_stack
-            .iter()
-            .map(|frame| frame.y_stack_depth as usize)
-            .fold(self.y_top.max(call_ceiling), usize::max);
-        #[cfg(feature = "catch-y-ceiling-cursor")]
         let retained_y_ceiling = self.y_top.max(call_ceiling).max(
             self.module_catch_stack
                 .last()
@@ -86700,13 +86676,22 @@ mod tests {
         let dead = proof.small(99).unwrap();
         process.y_stack = vec![proof.nil(), proof.nil(), preserved, dead];
         process.y_top = 1;
-        process.catch_stack.push(dreamvm_error::CatchFrame {
-            label: 0,
-            stack_depth: 0,
-            y_stack_depth: 3,
-            stack_words: 3,
-            heap_top: 0,
-        });
+        let module = activated_empty_test_module(
+            "caught_unwind_restore_ceiling_test",
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        let owner = ExecutionModuleOwner::activated(module);
+        process.push_catch_frame(
+            dreamvm_error::CatchFrame {
+                label: 0,
+                stack_depth: 0,
+                y_stack_depth: 3,
+                stack_words: 3,
+                heap_top: 0,
+            },
+            owner.catch_owner(),
+        );
         process
             .prepare_resident_lexical_pair(
                 process.ip,
@@ -86742,13 +86727,22 @@ mod tests {
         let retained = proof.small(7).unwrap();
         process.y_stack = vec![retained, proof.small(8).unwrap(), proof.small(9).unwrap()];
         process.y_top = 3;
-        process.catch_stack.push(dreamvm_error::CatchFrame {
-            label: 0,
-            stack_depth: 0,
-            y_stack_depth: 1,
-            stack_words: 1,
-            heap_top: 0,
-        });
+        let module = activated_empty_test_module(
+            "caught_unwind_physical_tail_test",
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        let owner = ExecutionModuleOwner::activated(module);
+        process.push_catch_frame(
+            dreamvm_error::CatchFrame {
+                label: 0,
+                stack_depth: 0,
+                y_stack_depth: 1,
+                stack_words: 1,
+                heap_top: 0,
+            },
+            owner.catch_owner(),
+        );
 
         finish_test_caught_unwind(&mut process, 1);
 
@@ -88381,9 +88375,8 @@ mod tests {
         test_process(test_pid())
     }
 
-    #[cfg(feature = "catch-y-ceiling-cursor")]
     #[test]
-    fn catch_y_ceiling_cursor_tracks_nonmonotonic_push_pop_and_clear() {
+    fn catch_y_ceiling_tracks_nonmonotonic_push_pop_and_clear() {
         eprintln!(
             "catch_y_ceiling_layout owner_entry_bytes={} continuation_entry_bytes={} continuation_vec_header_bytes={}",
             std::mem::size_of::<ExecutionModuleCatchOwner>(),
