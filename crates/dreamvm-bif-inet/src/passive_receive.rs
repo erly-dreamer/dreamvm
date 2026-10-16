@@ -133,14 +133,14 @@ where
     // The original descriptor operation survives its result waiter's death.
     // The producer retains only host state, and close ends its original I/O.
     drop(handle.spawn(async move {
-        let completion = completion;
-        let permit = permit;
+        let completion_guard = completion;
+        let receive_permit = permit;
         let result = io.await;
-        drop(permit);
+        drop(receive_permit);
         let _scope = context
             .as_ref()
             .map(dreamvm_alloc::AccountingContext::enter);
-        completion.finish(result);
+        completion_guard.finish(result);
     }));
     Ok(InetTrapAdmission::Trap(Box::pin(async move {
         let recipe = match receiver.await {
@@ -149,4 +149,100 @@ where
         };
         TrapCompletion::Resume(recipe)
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource::{AcceptedStream, SocketInner, SocketState};
+    use std::time::Duration;
+
+    async fn orphaned_receive() -> (SocketInner, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connect = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+        let (client, accepted) = tokio::join!(connect, listener.accept());
+        let (server, _) = accepted.unwrap();
+        let inner = SocketState::new(
+            AcceptedStream::Tcp(server),
+            None,
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        )
+        .clone_inner();
+        let permit = inner.passive_receive.acquire().unwrap();
+        let receive = inner.clone();
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let node = erly_symbols::Atom::known("nonode@nohost");
+        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid::external(
+            erly_symbols::Pid::new(node, 1, 0, 0),
+        ));
+        let admitted = trap_receive(
+            permit,
+            async move {
+                started.send(()).unwrap();
+                tokio::select! {
+                    result = crate::resource::socket_recv(&receive, 0) => {
+                        assert!(result.is_err(), "the idle original stream closes without data");
+                    }
+                    () = crate::resource::socket_closed_signal(&receive) => {}
+                }
+            },
+            || (),
+            |_| panic!("a retired waiter cannot construct a reply"),
+            || panic!("a retired waiter cannot construct a failure"),
+        )
+        .unwrap();
+        dreamvm_resources::async_bif::clear_current_pid();
+        let InetTrapAdmission::Trap(waiter) = admitted else {
+            panic!("the original caller must own only a result waiter");
+        };
+        entered.await.unwrap();
+        drop(waiter);
+        assert!(
+            inner.passive_receive.acquire().is_none(),
+            "caller retirement cannot release the accepted descriptor operation"
+        );
+        (inner, client.unwrap())
+    }
+
+    #[tokio::test]
+    async fn orphan_receive_retires_original_descriptor_after_close() {
+        let (inner, client) = orphaned_receive().await;
+        let descriptor = Arc::downgrade(&inner.socket_fd);
+        crate::resource::socket_close(&inner);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(permit) = inner.passive_receive.acquire() {
+                    drop(permit);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("close retires the actual receive source");
+        drop(inner);
+        drop(client);
+        assert!(
+            descriptor.upgrade().is_none(),
+            "no detached source retains the closed descriptor"
+        );
+    }
+
+    #[test]
+    fn runtime_retirement_drops_orphan_receive_and_its_slot() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (inner, client) = runtime.block_on(orphaned_receive());
+        let descriptor = Arc::downgrade(&inner.socket_fd);
+        runtime.shutdown_timeout(Duration::from_secs(2));
+        assert!(
+            inner.passive_receive.acquire().is_some(),
+            "runtime retirement drops the original producer's permit"
+        );
+        drop(inner);
+        drop(client);
+        assert!(
+            descriptor.upgrade().is_none(),
+            "runtime teardown retains no orphan descriptor"
+        );
+    }
 }

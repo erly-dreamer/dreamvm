@@ -85,7 +85,6 @@ use crate::atoms::{
 };
 use crate::resource::{DatagramSocket, Endpoint};
 use crate::trap::trap_io;
-use crate::trap::trap_io_build;
 
 use crate::trap::{InetTrapAdmission, InetTrapAdmissionError};
 
