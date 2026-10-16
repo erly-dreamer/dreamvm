@@ -29,9 +29,8 @@ use std::time::Duration;
 
 use crate::{BeamException, ConvError, ExceptionClass, OwnedTerm};
 use crate::{
-    Decode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
-    SelectedDecodeProgress, SelectedEncodeRecipe, SelectedEncodeSource, SelectedNodeId,
-    SelectedNodeKind, SelectedTermDocument,
+    Decode, OwnedDecodeSession, SelectedDecodeProgress, SelectedEncodeRecipe, SelectedEncodeSource,
+    SelectedNodeId, SelectedNodeKind, SelectedTermDocument,
 };
 
 /// Why a typed import did not produce its value.
@@ -448,46 +447,17 @@ pub fn invoke_and_decode_fiber<T: Decode, H: FiberImportHost>(
 }
 
 fn decode_owned<T: Decode>(source: OwnedTerm) -> Result<T, ImportError> {
-    let mut session = OwnedDecodeSession::<T>::new(source);
-    loop {
-        match session.resume(256) {
-            OwnedDecodeProgress::Pending {
-                session: pending, ..
-            } => session = pending,
-            OwnedDecodeProgress::NeedCapacity {
-                session: pending,
-                request: OwnedDecodeCapacityRequest::CursorWork(required),
-                ..
-            } => {
-                session = pending
-                    .reserve_cursor_capacity(required)
-                    .map_err(|failure| {
-                        drop(failure.session.into_source());
-                        ImportError::EncodingUnavailable
-                    })?;
-            }
-            OwnedDecodeProgress::NeedCapacity {
-                session: pending, ..
-            } => {
-                drop(pending.into_source());
-                return Err(ImportError::EncodingUnavailable);
-            }
-            OwnedDecodeProgress::Ready { source, value, .. } => {
-                drop(source);
-                return Ok(value);
-            }
-            OwnedDecodeProgress::Failed {
-                source,
-                rejection: crate::OwnedDecodeRejection::Typed(error),
-                ..
-            } => {
-                drop(source);
-                return Err(ImportError::Decode(error));
-            }
-            OwnedDecodeProgress::Failed { source, .. } => {
-                drop(source);
-                return Err(ImportError::EncodingUnavailable);
-            }
+    match OwnedDecodeSession::<T>::drive(source, 256) {
+        Ok((source, value)) => {
+            drop(source);
+            Ok(value)
+        }
+        Err((source, rejection)) => {
+            drop(source);
+            Err(match rejection {
+                crate::OwnedDecodeRejection::Typed(error) => ImportError::Decode(error),
+                _ => ImportError::EncodingUnavailable,
+            })
         }
     }
 }
@@ -606,26 +576,9 @@ fn selected_frame_arity(document: &SelectedTermDocument, root: SelectedNodeId) -
 }
 
 fn decode_selected_shape<T: Decode>(source: OwnedTerm) -> (OwnedTerm, Option<T>) {
-    let mut session = OwnedDecodeSession::<T>::new(source);
-    loop {
-        match session.resume(256) {
-            OwnedDecodeProgress::Pending {
-                session: pending, ..
-            } => session = pending,
-            OwnedDecodeProgress::NeedCapacity {
-                session: pending,
-                request: OwnedDecodeCapacityRequest::CursorWork(required),
-                ..
-            } => match pending.reserve_cursor_capacity(required) {
-                Ok(reserved) => session = reserved,
-                Err(failure) => return (failure.session.into_source(), None),
-            },
-            OwnedDecodeProgress::NeedCapacity {
-                session: pending, ..
-            } => return (pending.into_source(), None),
-            OwnedDecodeProgress::Ready { source, value, .. } => return (source, Some(value)),
-            OwnedDecodeProgress::Failed { source, .. } => return (source, None),
-        }
+    match OwnedDecodeSession::<T>::drive(source, 256) {
+        Ok((source, value)) => (source, Some(value)),
+        Err((source, _)) => (source, None),
     }
 }
 
@@ -759,9 +712,17 @@ impl NativeImportState {
         &self,
         oracle: impl Fn(&str, &str, u32) -> ImportTargetStatus,
     ) -> ImportBootReport {
+        self.validate_imports(registered_imports(), oracle)
+    }
+
+    fn validate_imports(
+        &self,
+        registrations: impl IntoIterator<Item = &'static BeamImportRegistration>,
+        oracle: impl Fn(&str, &str, u32) -> ImportTargetStatus,
+    ) -> ImportBootReport {
         let mut report = ImportBootReport::default();
         let mut dangling = Vec::new();
-        for reg in registered_imports() {
+        for reg in registrations {
             match oracle(reg.module, reg.function, reg.arity) {
                 ImportTargetStatus::Ok => {}
                 ImportTargetStatus::MissingExport => {
@@ -967,26 +928,16 @@ mod tests {
         vec![&RULES_POLICY, &RULES_SPEED, &ARITH_ADD]
     }
 
-    // Re-implement the validator loop over an explicit set (the real one walks
-    // `inventory`, which cannot be populated deterministically in a unit test).
     fn validate(
-        regs: &[&'static BeamImportRegistration],
+        regs: Vec<&'static BeamImportRegistration>,
         oracle: impl Fn(&str, &str, u32) -> ImportTargetStatus,
     ) -> ImportBootReport {
-        let mut report = ImportBootReport::default();
-        for reg in regs {
-            match oracle(reg.module, reg.function, reg.arity) {
-                ImportTargetStatus::Ok => {}
-                ImportTargetStatus::MissingExport => report.missing.push(reg),
-                ImportTargetStatus::ModuleNotLoaded => report.deferred.push(reg),
-            }
-        }
-        report
+        NativeImportState::new(false).validate_imports(regs, oracle)
     }
 
     #[test]
     fn boot_passes_when_every_target_is_exported() {
-        let report = validate(&set(), |_, _, _| ImportTargetStatus::Ok);
+        let report = validate(set(), |_, _, _| ImportTargetStatus::Ok);
         assert!(!report.should_fail_boot());
         assert!(report.missing.is_empty());
         assert!(report.deferred.is_empty());
@@ -995,7 +946,7 @@ mod tests {
     #[test]
     fn boot_fails_on_a_loaded_but_missing_target() {
         // `Elixir.Skutter.Rules` is loaded but dropped `corridor_policy/1`.
-        let report = validate(&set(), |m, f, a| match (m, f, a) {
+        let report = validate(set(), |m, f, a| match (m, f, a) {
             ("Elixir.Skutter.Rules", "corridor_policy", 1) => ImportTargetStatus::MissingExport,
             _ => ImportTargetStatus::Ok,
         });
@@ -1008,9 +959,19 @@ mod tests {
     }
 
     #[test]
+    fn boot_validation_replaces_the_dangling_table() {
+        let state = NativeImportState::new(false);
+        let missing = |_: &str, _: &str, _: u32| ImportTargetStatus::MissingExport;
+        state.validate_imports(set(), missing);
+        assert_eq!(state.dangling_imports().len(), 3);
+        state.validate_imports(set(), |_, _, _| ImportTargetStatus::Ok);
+        assert!(state.dangling_imports().is_empty());
+    }
+
+    #[test]
     fn boot_defers_a_not_yet_loaded_module() {
         // `arith` is not loaded yet, so validation is deferred rather than failed.
-        let report = validate(&set(), |m, _, _| {
+        let report = validate(set(), |m, _, _| {
             if m == "arith" {
                 ImportTargetStatus::ModuleNotLoaded
             } else {
@@ -1025,7 +986,7 @@ mod tests {
     #[test]
     fn wrong_arity_is_a_missing_export() {
         // The oracle keys on arity, so a wrong-arity target is MissingExport.
-        let report = validate(&[&ARITH_ADD], |_, _, a| {
+        let report = validate(vec![&ARITH_ADD], |_, _, a| {
             if a == 2 {
                 ImportTargetStatus::MissingExport
             } else {

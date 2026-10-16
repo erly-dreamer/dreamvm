@@ -359,6 +359,20 @@ the scheduler's tracer-event documents, BIF-side ETF encoding, and the
 interpreter. Rename to the domain name (selected NIF call semantic document)
 across those crates in one mechanical change.
 
+### Drop the "Selected" prefix from the `dreamvm-nif` public API
+
+`dreamvm-nif/src/selected.rs` names its ordinary public API after the authority
+selection that produced it (`SelectedEncodeRecipe`, `SelectedEncodeSource`,
+`SelectedDecodeProgress`, the `Selected*DecodeState` family, the
+`SelectedSemanticTermDocument*` session types, and the `SelectedTermDocument`
+and `SelectedNode*` re-exports), and the file is named the same way. Rename to
+the plain domain names, re-export the `dreamvm-bif-traits` document types under
+their own names, and split the file by content (encode, decode, semantic
+document). The names cross into `dreamvm-host-runtime`, `dreamvm-messaging`,
+`dreamvm-fiber`, `dreamvm-native`, and the derive crate's generated code, so land
+it as one workspace-wide mechanical change together with the NIF call-document
+vocabulary rename above.
+
 ### Re-record the two corpus throughput benchmarks on an idle host
 
 socket_ttest_SUITE and socket_traffic_SUITE still lack recorded DREAM failure

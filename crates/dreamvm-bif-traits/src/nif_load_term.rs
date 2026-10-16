@@ -2245,6 +2245,11 @@ impl NifLoadTermDocumentSession {
         }
     }
 
+    /// Borrow the exact source retained by this session.
+    pub fn source(&self) -> &OwnedTerm {
+        self.cursor.source()
+    }
+
     /// Recover the exact source retained by this session.
     pub fn into_source(self) -> OwnedTerm {
         self.cursor.into_source()

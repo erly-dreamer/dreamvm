@@ -25,7 +25,7 @@ use dreamvm_ir::{DreamModule, lower};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{
     Decode, Encode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession, OwnedTerm,
-    SelectedEncodeContext, SelectedEncodeSource, SelectedSemanticTermDocumentCapacityRequest,
+    OwnedTermDocumentCapacityRequest, SelectedEncodeContext, SelectedEncodeSource,
     SelectedSemanticTermDocumentProgress, SelectedSemanticTermDocumentSession,
 };
 use dreamvm_sched::Scheduler;
@@ -79,7 +79,7 @@ fn via_dest(node: &Node, module: &str, target: &dreamvm_term::Pid) -> NodeDest {
             SelectedSemanticTermDocumentProgress::Pending { session, .. } => session,
             SelectedSemanticTermDocumentProgress::NeedCapacity {
                 session,
-                request: SelectedSemanticTermDocumentCapacityRequest::CursorWork(required),
+                request: OwnedTermDocumentCapacityRequest::CursorWork(required),
                 ..
             } => session
                 .reserve_cursor_capacity(required)

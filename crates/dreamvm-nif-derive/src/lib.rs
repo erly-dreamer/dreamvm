@@ -1123,47 +1123,26 @@ fn selected_decode_enum_impl(
                 });
                 resume_arms.push(quote! {
                     #state_ident::#variant_ident(__child) => {
-                        match <#tuple_type as dreamvm_nif::Decode>::resume_decode(
+                        <#tuple_type as dreamvm_nif::Decode>::resume_decode(
                             __child,
                             __document,
                             __work_budget,
-                        ) {
-                            dreamvm_nif::SelectedDecodeProgress::Pending { work_charged } =>
-                                dreamvm_nif::SelectedDecodeProgress::Pending { work_charged },
-                            dreamvm_nif::SelectedDecodeProgress::NeedCapacity {
-                                work_charged,
-                                additional,
-                            } => dreamvm_nif::SelectedDecodeProgress::NeedCapacity {
-                                work_charged,
-                                additional,
-                            },
-                            dreamvm_nif::SelectedDecodeProgress::Failed {
-                                error,
-                                work_charged,
-                            } => dreamvm_nif::SelectedDecodeProgress::Failed {
-                                error,
-                                work_charged,
-                            },
-                            dreamvm_nif::SelectedDecodeProgress::Ready {
-                                value: (__tag, #(#bindings,)*),
-                                work_charged,
-                            } => {
-                                if __tag.as_str() != #tag {
-                                    dreamvm_nif::SelectedDecodeProgress::Failed {
-                                        error: dreamvm_nif::ConvError::wrong_type(
-                                            concat!("tuple tagged ", #tag),
-                                            "different tuple tag",
-                                        ),
-                                        work_charged,
-                                    }
-                                } else {
-                                    dreamvm_nif::SelectedDecodeProgress::Ready {
-                                        value: Self::#variant_ident(#(#bindings),*),
-                                        work_charged,
-                                    }
+                        ).and_then_ready(|(__tag, #(#bindings,)*), work_charged| {
+                            if __tag.as_str() != #tag {
+                                dreamvm_nif::SelectedDecodeProgress::Failed {
+                                    error: dreamvm_nif::ConvError::wrong_type(
+                                        concat!("tuple tagged ", #tag),
+                                        "different tuple tag",
+                                    ),
+                                    work_charged,
+                                }
+                            } else {
+                                dreamvm_nif::SelectedDecodeProgress::Ready {
+                                    value: Self::#variant_ident(#(#bindings),*),
+                                    work_charged,
                                 }
                             }
-                        }
+                        })
                     }
                 });
             }
@@ -1193,49 +1172,28 @@ fn selected_decode_enum_impl(
                 });
                 resume_arms.push(quote! {
                     #state_ident::#variant_ident(__child) => {
-                        match <#tuple_type as dreamvm_nif::Decode>::resume_decode(
+                        <#tuple_type as dreamvm_nif::Decode>::resume_decode(
                             __child,
                             __document,
                             __work_budget,
-                        ) {
-                            dreamvm_nif::SelectedDecodeProgress::Pending { work_charged } =>
-                                dreamvm_nif::SelectedDecodeProgress::Pending { work_charged },
-                            dreamvm_nif::SelectedDecodeProgress::NeedCapacity {
-                                work_charged,
-                                additional,
-                            } => dreamvm_nif::SelectedDecodeProgress::NeedCapacity {
-                                work_charged,
-                                additional,
-                            },
-                            dreamvm_nif::SelectedDecodeProgress::Failed {
-                                error,
-                                work_charged,
-                            } => dreamvm_nif::SelectedDecodeProgress::Failed {
-                                error,
-                                work_charged,
-                            },
-                            dreamvm_nif::SelectedDecodeProgress::Ready {
-                                value: (__tag, #(#bindings,)*),
-                                work_charged,
-                            } => {
-                                if __tag.as_str() != #tag {
-                                    dreamvm_nif::SelectedDecodeProgress::Failed {
-                                        error: dreamvm_nif::ConvError::wrong_type(
-                                            concat!("tuple tagged ", #tag),
-                                            "different tuple tag",
-                                        ),
-                                        work_charged,
-                                    }
-                                } else {
-                                    dreamvm_nif::SelectedDecodeProgress::Ready {
-                                        value: Self::#variant_ident {
-                                            #(#field_names: #bindings),*
-                                        },
-                                        work_charged,
-                                    }
+                        ).and_then_ready(|(__tag, #(#bindings,)*), work_charged| {
+                            if __tag.as_str() != #tag {
+                                dreamvm_nif::SelectedDecodeProgress::Failed {
+                                    error: dreamvm_nif::ConvError::wrong_type(
+                                        concat!("tuple tagged ", #tag),
+                                        "different tuple tag",
+                                    ),
+                                    work_charged,
+                                }
+                            } else {
+                                dreamvm_nif::SelectedDecodeProgress::Ready {
+                                    value: Self::#variant_ident {
+                                        #(#field_names: #bindings),*
+                                    },
+                                    work_charged,
                                 }
                             }
-                        }
+                        })
                     }
                 });
             }
@@ -1287,35 +1245,25 @@ fn selected_decode_enum_impl(
                 });
                 resume_arms.push(quote! {
                     #state_ident::#variant_ident(__child) => {
-                        match <#tuple_type as dreamvm_nif::Decode>::resume_decode(
+                        <#tuple_type as dreamvm_nif::Decode>::resume_decode(
                             __child, __document, __work_budget,
-                        ) {
-                            dreamvm_nif::SelectedDecodeProgress::Pending { work_charged } =>
-                                dreamvm_nif::SelectedDecodeProgress::Pending { work_charged },
-                            dreamvm_nif::SelectedDecodeProgress::NeedCapacity { work_charged, additional } =>
-                                dreamvm_nif::SelectedDecodeProgress::NeedCapacity { work_charged, additional },
-                            dreamvm_nif::SelectedDecodeProgress::Failed { error, work_charged } =>
-                                dreamvm_nif::SelectedDecodeProgress::Failed { error, work_charged },
-                            dreamvm_nif::SelectedDecodeProgress::Ready {
-                                value: (__tag, __payload), work_charged,
-                            } => {
-                                if __tag.as_str() != #tag {
-                                    dreamvm_nif::SelectedDecodeProgress::Failed {
-                                        error: dreamvm_nif::ConvError::wrong_type(
-                                            concat!("tuple tagged ", #tag), "different tuple tag",
-                                        ),
-                                        work_charged,
-                                    }
-                                } else {
-                                    dreamvm_nif::SelectedDecodeProgress::Ready {
-                                        value: Self::#variant_ident {
-                                            #(#field_names: __payload.#field_names),*
-                                        },
-                                        work_charged,
-                                    }
+                        ).and_then_ready(|(__tag, __payload), work_charged| {
+                            if __tag.as_str() != #tag {
+                                dreamvm_nif::SelectedDecodeProgress::Failed {
+                                    error: dreamvm_nif::ConvError::wrong_type(
+                                        concat!("tuple tagged ", #tag), "different tuple tag",
+                                    ),
+                                    work_charged,
+                                }
+                            } else {
+                                dreamvm_nif::SelectedDecodeProgress::Ready {
+                                    value: Self::#variant_ident {
+                                        #(#field_names: __payload.#field_names),*
+                                    },
+                                    work_charged,
                                 }
                             }
-                        }
+                        })
                     }
                 });
             }
@@ -1433,46 +1381,25 @@ fn selected_decode_tuple_struct_impl(
                 __document: &dreamvm_nif::SelectedTermDocument,
                 __work_budget: usize,
             ) -> dreamvm_nif::SelectedDecodeProgress<Self> {
-                match <#tuple_type as dreamvm_nif::Decode>::resume_decode(
+                <#tuple_type as dreamvm_nif::Decode>::resume_decode(
                     __state,
                     __document,
                     __work_budget,
-                ) {
-                    dreamvm_nif::SelectedDecodeProgress::Pending { work_charged } =>
-                        dreamvm_nif::SelectedDecodeProgress::Pending { work_charged },
-                    dreamvm_nif::SelectedDecodeProgress::NeedCapacity {
-                        work_charged,
-                        additional,
-                    } => dreamvm_nif::SelectedDecodeProgress::NeedCapacity {
-                        work_charged,
-                        additional,
-                    },
-                    dreamvm_nif::SelectedDecodeProgress::Failed {
-                        error,
-                        work_charged,
-                    } => dreamvm_nif::SelectedDecodeProgress::Failed {
-                        error,
-                        work_charged,
-                    },
-                    dreamvm_nif::SelectedDecodeProgress::Ready {
-                        value: (__tag, #(#value_bindings,)*),
-                        work_charged,
-                    } => {
-                        if __tag.as_str() != #tag {
-                            return dreamvm_nif::SelectedDecodeProgress::Failed {
-                                error: dreamvm_nif::ConvError::wrong_type(
-                                    concat!("tuple tagged ", #tag),
-                                    "different tuple tag",
-                                ),
-                                work_charged,
-                            };
-                        }
-                        dreamvm_nif::SelectedDecodeProgress::Ready {
-                            value: #constructor,
+                ).and_then_ready(|(__tag, #(#value_bindings,)*), work_charged| {
+                    if __tag.as_str() != #tag {
+                        return dreamvm_nif::SelectedDecodeProgress::Failed {
+                            error: dreamvm_nif::ConvError::wrong_type(
+                                concat!("tuple tagged ", #tag),
+                                "different tuple tag",
+                            ),
                             work_charged,
-                        }
+                        };
                     }
-                }
+                    dreamvm_nif::SelectedDecodeProgress::Ready {
+                        value: #constructor,
+                        work_charged,
+                    }
+                })
             }
         }
     })
@@ -2026,32 +1953,22 @@ fn is_valid_module(s: &str) -> bool {
         && cs.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@')
 }
 
-/// Parse isolated or process-owned imports and reject conflicting options.
+/// Parse isolated or process-owned imports.
 fn parse_import_attr(attr: &syn::Attribute) -> syn::Result<bool> {
-    let mut eval = false;
     let mut process = false;
     if matches!(attr.meta, syn::Meta::Path(_)) {
         return Ok(false);
     }
     attr.parse_nested_meta(|meta| {
-        if meta.path.is_ident("eval") {
-            eval = true;
-            Ok(())
-        } else if meta.path.is_ident("process") {
+        if meta.path.is_ident("process") {
             process = true;
             Ok(())
         } else if meta.path.is_ident("inline") {
             Err(meta.error("inline imports are unavailable; use #[import(process)] with an exclusive process context, or #[import] for isolated evaluation"))
         } else {
-            Err(meta.error("unknown `#[import]` option; expected `process`, `eval`, or no option"))
+            Err(meta.error("unknown `#[import]` option; expected `process` or no option"))
         }
     })?;
-    if process && eval {
-        return Err(syn::Error::new_spanned(
-            attr,
-            "`process` and `eval` are exclusive call modes",
-        ));
-    }
     Ok(process)
 }
 

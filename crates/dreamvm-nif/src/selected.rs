@@ -5,10 +5,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use dreamvm_term::{
-    BuiltTerm, MagicPayload, OwnedBinaryBytes, OwnedBitstringBytes, OwnedTermBoundedVisitEvent,
-    OwnedTermBoundedVisitor, OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection,
-    OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection, PreparedTermBuildPlan,
-    RegionSetTermBuildRejection, TermBuildRootCohort, TermBuilder, VmIdentityDomain,
+    BuiltTerm, MagicPayload, OwnedBinaryBytes, OwnedBitstringBytes,
+    OwnedTermVisitCursorCapacityRejection, PreparedTermBuildPlan, RegionSetTermBuildRejection,
+    TermBuildRootCohort, TermBuilder, VmIdentityDomain,
 };
 use erly_symbols::Atom;
 
@@ -208,22 +207,17 @@ impl<'build> SelectedEncodeContext<'build, '_> {
     /// Returns the builder rejection if identity storage cannot be admitted.
     pub fn pid(&mut self, value: Pid) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let value = match self.identity_domain {
-            Some(domain) if value.is_internal() && value.local_parts(domain).is_none() => {
-                Pid::external(value.to_erly())
-                    .retained_in(domain)
-                    .map_err(|error| match error {
-                        dreamvm_term::IdentityClassificationError::NodeEntryCapacity => {
-                            RegionSetTermBuildRejection::Capacity
-                        }
-                        _ => RegionSetTermBuildRejection::PidIdentity,
-                    })?
+            Some(domain) => {
+                let foreign = value.is_internal() && value.local_parts(domain).is_none();
+                let value = if foreign {
+                    Pid::external(value.to_erly())
+                } else {
+                    value
+                };
+                value.retained_in(domain).map_err(|error| {
+                    identity_rejection(error, RegionSetTermBuildRejection::PidIdentity)
+                })?
             }
-            Some(domain) => value.retained_in(domain).map_err(|error| match error {
-                dreamvm_term::IdentityClassificationError::NodeEntryCapacity => {
-                    RegionSetTermBuildRejection::Capacity
-                }
-                _ => RegionSetTermBuildRejection::PidIdentity,
-            })?,
             None => value,
         };
         self.builder.pid(value)
@@ -239,22 +233,17 @@ impl<'build> SelectedEncodeContext<'build, '_> {
         value: Ref,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let value = match self.identity_domain {
-            Some(domain) if value.is_internal() && value.local_parts(domain).is_none() => {
-                Ref::external(value.to_erly())
-                    .retained_in(domain)
-                    .map_err(|error| match error {
-                        dreamvm_term::IdentityClassificationError::NodeEntryCapacity => {
-                            RegionSetTermBuildRejection::Capacity
-                        }
-                        _ => RegionSetTermBuildRejection::RefIdentity,
-                    })?
+            Some(domain) => {
+                let foreign = value.is_internal() && value.local_parts(domain).is_none();
+                let value = if foreign {
+                    Ref::external(value.to_erly())
+                } else {
+                    value
+                };
+                value.retained_in(domain).map_err(|error| {
+                    identity_rejection(error, RegionSetTermBuildRejection::RefIdentity)
+                })?
             }
-            Some(domain) => value.retained_in(domain).map_err(|error| match error {
-                dreamvm_term::IdentityClassificationError::NodeEntryCapacity => {
-                    RegionSetTermBuildRejection::Capacity
-                }
-                _ => RegionSetTermBuildRejection::RefIdentity,
-            })?,
             None => value,
         };
         self.builder.reference(value)
@@ -282,22 +271,17 @@ impl<'build> SelectedEncodeContext<'build, '_> {
     /// Returns the builder rejection if identity storage cannot be admitted.
     pub fn port(&mut self, value: Port) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let value = match self.identity_domain {
-            Some(domain) if value.is_internal() && value.local_parts(domain).is_none() => {
-                Port::external(value.to_erly())
-                    .retained_in(domain)
-                    .map_err(|error| match error {
-                        dreamvm_term::IdentityClassificationError::NodeEntryCapacity => {
-                            RegionSetTermBuildRejection::Capacity
-                        }
-                        _ => RegionSetTermBuildRejection::PortIdentity,
-                    })?
+            Some(domain) => {
+                let foreign = value.is_internal() && value.local_parts(domain).is_none();
+                let value = if foreign {
+                    Port::external(value.to_erly())
+                } else {
+                    value
+                };
+                value.retained_in(domain).map_err(|error| {
+                    identity_rejection(error, RegionSetTermBuildRejection::PortIdentity)
+                })?
             }
-            Some(domain) => value.retained_in(domain).map_err(|error| match error {
-                dreamvm_term::IdentityClassificationError::NodeEntryCapacity => {
-                    RegionSetTermBuildRejection::Capacity
-                }
-                _ => RegionSetTermBuildRejection::PortIdentity,
-            })?,
             None => value,
         };
         self.builder.port(value)
@@ -1012,66 +996,14 @@ impl Drop for SelectedSemanticTermDocumentSource {
 #[doc(hidden)]
 pub struct SelectedSemanticTermDocumentRetirementIncident;
 
-/// Structural failure while constructing a source-free semantic document.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum SelectedSemanticTermDocumentStructureRejection {
-    /// More than one root was observed.
-    MultipleRoots,
-    /// Container boundaries were unbalanced.
-    Unbalanced,
-    /// A container emitted the wrong number of children.
-    ChildArity,
-    /// Binary chunks exceeded the declared significant-bit length.
-    BinaryLength,
-    /// Semantic output storage was unavailable.
-    Storage,
-}
-
 /// Why a bounded selected semantic-document session terminated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum SelectedSemanticTermDocumentRejection {
     /// The fixed total semantic-work bound was exhausted.
     WorkLimit,
-    /// The lower cursor rejected an empty work slice.
-    EmptyWorkBudget,
-    /// The semantic event stream was structurally invalid.
-    Document(SelectedSemanticTermDocumentStructureRejection),
-    /// Host-only traversal storage was unavailable.
-    Storage,
-    /// The immutable source failed its sealed projection contract.
-    Projection,
-    /// A resource cannot enter this source-free document.
-    Resource,
-    /// An internal-only term family reached this boundary.
-    PrivateTerm,
-    /// A magic-reference recovery association could not be preserved.
-    MagicReference,
-    /// A completed or rejected lower session was resumed.
-    Terminal,
-}
-
-/// Capacity required before a semantic-document session can continue.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum SelectedSemanticTermDocumentCapacityRequest {
-    /// The source cursor needs this total traversal-stack capacity.
-    CursorWork(usize),
-    /// Host-only semantic storage must reserve for the next fixed slice.
-    DocumentWork(usize),
-}
-
-/// Why explicit cursor-capacity growth was refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum SelectedSemanticTermDocumentCapacityRejection {
-    /// Requested capacity was below the live traversal stack length.
-    CapacityShrink,
-    /// Host allocation failed.
-    Storage,
-    /// The lower cursor was already terminal.
-    Terminal,
+    /// The canonical document session rejected the source.
+    Session(dreamvm_bif_traits::NifLoadTermDocumentSessionRejection),
 }
 
 /// Failed cursor-capacity preparation retaining the exact session.
@@ -1081,7 +1013,7 @@ pub struct SelectedSemanticTermDocumentCapacityFailure {
     /// Exact move-only continuation.
     pub session: SelectedSemanticTermDocumentSession,
     /// Typed capacity rejection.
-    pub rejection: SelectedSemanticTermDocumentCapacityRejection,
+    pub rejection: OwnedTermVisitCursorCapacityRejection,
 }
 
 /// Move-only bounded projection of one owned term into a source-free document.
@@ -1151,7 +1083,7 @@ impl SelectedSemanticTermDocumentSession {
             }
             Err(failure) => Err(SelectedSemanticTermDocumentCapacityFailure {
                 session: Self::from_session(failure.session, self.work_remaining),
-                rejection: map_semantic_document_capacity_rejection(failure.rejection),
+                rejection: failure.rejection,
             }),
         }
     }
@@ -1192,7 +1124,7 @@ impl SelectedSemanticTermDocumentSession {
                     session,
                     self.work_remaining.saturating_sub(work_charged),
                 ),
-                request: map_semantic_document_capacity_request(request),
+                request,
                 work_charged,
             },
             dreamvm_bif_traits::NifLoadTermDocumentProgress::Ready {
@@ -1210,7 +1142,7 @@ impl SelectedSemanticTermDocumentSession {
                 work_charged,
             } => SelectedSemanticTermDocumentProgress::Failed {
                 source: SelectedSemanticTermDocumentSource::from_owned(source),
-                rejection: map_semantic_document_rejection(rejection),
+                rejection: SelectedSemanticTermDocumentRejection::Session(rejection),
                 work_charged,
             },
         }
@@ -1243,7 +1175,7 @@ pub enum SelectedSemanticTermDocumentProgress {
         /// Exact move-only continuation.
         session: SelectedSemanticTermDocumentSession,
         /// Exact capacity request.
-        request: SelectedSemanticTermDocumentCapacityRequest,
+        request: OwnedTermDocumentCapacityRequest,
         /// Work charged before the request.
         work_charged: usize,
     },
@@ -1265,72 +1197,6 @@ pub enum SelectedSemanticTermDocumentProgress {
         /// Work charged before rejection.
         work_charged: usize,
     },
-}
-
-fn map_semantic_document_capacity_request(
-    request: dreamvm_bif_traits::NifLoadTermDocumentCapacityRequest,
-) -> SelectedSemanticTermDocumentCapacityRequest {
-    match request {
-        dreamvm_bif_traits::NifLoadTermDocumentCapacityRequest::CursorWork(required) => {
-            SelectedSemanticTermDocumentCapacityRequest::CursorWork(required)
-        }
-        dreamvm_bif_traits::NifLoadTermDocumentCapacityRequest::DocumentWork(required) => {
-            SelectedSemanticTermDocumentCapacityRequest::DocumentWork(required)
-        }
-    }
-}
-
-fn map_semantic_document_capacity_rejection(
-    rejection: OwnedTermVisitCursorCapacityRejection,
-) -> SelectedSemanticTermDocumentCapacityRejection {
-    match rejection {
-        OwnedTermVisitCursorCapacityRejection::CapacityShrink => {
-            SelectedSemanticTermDocumentCapacityRejection::CapacityShrink
-        }
-        OwnedTermVisitCursorCapacityRejection::Storage => {
-            SelectedSemanticTermDocumentCapacityRejection::Storage
-        }
-        OwnedTermVisitCursorCapacityRejection::Terminal => {
-            SelectedSemanticTermDocumentCapacityRejection::Terminal
-        }
-    }
-}
-
-fn map_semantic_document_rejection(
-    rejection: dreamvm_bif_traits::NifLoadTermDocumentSessionRejection,
-) -> SelectedSemanticTermDocumentRejection {
-    use dreamvm_bif_traits::NifLoadTermDocumentSessionRejection as Lower;
-    match rejection {
-        Lower::EmptyWorkBudget => SelectedSemanticTermDocumentRejection::EmptyWorkBudget,
-        Lower::Document(rejection) => {
-            SelectedSemanticTermDocumentRejection::Document(match rejection {
-                dreamvm_bif_traits::NifLoadTermDocumentRejection::Resource => {
-                    return SelectedSemanticTermDocumentRejection::Resource;
-                }
-                dreamvm_bif_traits::NifLoadTermDocumentRejection::MultipleRoots => {
-                    SelectedSemanticTermDocumentStructureRejection::MultipleRoots
-                }
-                dreamvm_bif_traits::NifLoadTermDocumentRejection::Unbalanced => {
-                    SelectedSemanticTermDocumentStructureRejection::Unbalanced
-                }
-                dreamvm_bif_traits::NifLoadTermDocumentRejection::ChildArity => {
-                    SelectedSemanticTermDocumentStructureRejection::ChildArity
-                }
-                dreamvm_bif_traits::NifLoadTermDocumentRejection::BinaryLength => {
-                    SelectedSemanticTermDocumentStructureRejection::BinaryLength
-                }
-                dreamvm_bif_traits::NifLoadTermDocumentRejection::Storage => {
-                    SelectedSemanticTermDocumentStructureRejection::Storage
-                }
-            })
-        }
-        Lower::Storage => SelectedSemanticTermDocumentRejection::Storage,
-        Lower::Projection => SelectedSemanticTermDocumentRejection::Projection,
-        Lower::Resource => SelectedSemanticTermDocumentRejection::Resource,
-        Lower::PrivateTerm => SelectedSemanticTermDocumentRejection::PrivateTerm,
-        Lower::MagicReference => SelectedSemanticTermDocumentRejection::MagicReference,
-        Lower::Terminal => SelectedSemanticTermDocumentRejection::Terminal,
-    }
 }
 
 /// One move-only destination-owned selected encoding.
@@ -2127,7 +1993,6 @@ pub use dreamvm_bif_traits::NifLoadTermNodeId as SelectedNodeId;
 /// Scalar or compound family in the canonical source-free carrier.
 #[doc(hidden)]
 pub use dreamvm_bif_traits::NifLoadTermNodeKind as SelectedNodeKind;
-type SelectedNode = dreamvm_bif_traits::NifLoadTermNode;
 
 /// Progress from one bounded typed decode workspace.
 #[must_use = "typed decode progress must be resumed or settled"]
@@ -2158,6 +2023,50 @@ pub enum SelectedDecodeProgress<T> {
         /// Work charged before rejection.
         work_charged: usize,
     },
+}
+
+/// Map an identity-qualification failure to the build rejection for `kind`.
+fn identity_rejection(
+    error: dreamvm_term::IdentityClassificationError,
+    kind: RegionSetTermBuildRejection,
+) -> RegionSetTermBuildRejection {
+    match error {
+        dreamvm_term::IdentityClassificationError::NodeEntryCapacity => {
+            RegionSetTermBuildRejection::Capacity
+        }
+        _ => kind,
+    }
+}
+
+impl<T> SelectedDecodeProgress<T> {
+    /// Forward every non-final outcome unchanged and settle a `Ready` value
+    /// through `ready`, which also receives the work charged by this slice.
+    pub fn and_then_ready<U>(
+        self,
+        ready: impl FnOnce(T, usize) -> SelectedDecodeProgress<U>,
+    ) -> SelectedDecodeProgress<U> {
+        match self {
+            Self::Pending { work_charged } => SelectedDecodeProgress::Pending { work_charged },
+            Self::NeedCapacity {
+                work_charged,
+                additional,
+            } => SelectedDecodeProgress::NeedCapacity {
+                work_charged,
+                additional,
+            },
+            Self::Ready {
+                value,
+                work_charged,
+            } => ready(value, work_charged),
+            Self::Failed {
+                error,
+                work_charged,
+            } => SelectedDecodeProgress::Failed {
+                error,
+                work_charged,
+            },
+        }
+    }
 }
 
 /// Bounded selected decoder for one owned Rust output type.
@@ -3081,424 +2990,13 @@ impl_tuple_decode!(SelectedTupleDecodeState5; (A, 0), (B, 1), (C, 2), (D, 3), (E
 impl_tuple_decode!(SelectedTupleDecodeState6; (A, 0), (B, 1), (C, 2), (D, 3), (E, 4), (F, 5));
 impl_tuple_decode!(SelectedTupleDecodeState7; (A, 0), (B, 1), (C, 2), (D, 3), (E, 4), (F, 5), (G, 6));
 
-#[derive(Debug)]
-enum OpenFrameKind {
-    Compound {
-        expected_children: usize,
-    },
-    BigInt {
-        expected_limbs: usize,
-    },
-    Binary {
-        bit_len: u64,
-    },
-    NativeRecord {
-        expected_field_names: usize,
-        expected_children: usize,
-    },
-}
-
-#[derive(Debug)]
-struct OpenFrame {
-    node: SelectedNodeId,
-    kind: OpenFrameKind,
-    observed_children: usize,
-    scalar_start: usize,
-}
-
-#[derive(Debug, Default)]
-struct SelectedDocumentBuilder {
-    nodes: Vec<SelectedNode>,
-    frames: Vec<OpenFrame>,
-    root: Option<SelectedNodeId>,
-    limbs: Vec<u64>,
-    bytes: Vec<u8>,
-    native_field_names: Vec<Atom>,
-    native_record_atom_indices: Vec<(SelectedNodeId, Vec<u32>)>,
-}
-
-/// Structural failure while consuming one bounded semantic event stream.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum SelectedDocumentRejection {
-    /// An opaque native resource has no portable document representation.
-    Resource,
-    /// More than one top-level value was emitted.
-    MultipleRoots,
-    /// A closing event did not match the current open scalar or container.
-    Unbalanced,
-    /// A container emitted a different number of direct children than declared.
-    ChildArity,
-    /// A binary chunk exceeded the declared significant-bit length.
-    BinaryLength,
-    /// Exact output storage could not be reserved.
-    Storage,
-}
-
-impl SelectedDocumentBuilder {
-    fn reserve_for_budget(&mut self, work_budget: usize) -> Result<(), SelectedDocumentRejection> {
-        let byte_budget = work_budget
-            .checked_mul(8)
-            .ok_or(SelectedDocumentRejection::Storage)?;
-        self.nodes
-            .try_reserve(work_budget)
-            .map_err(|_| SelectedDocumentRejection::Storage)?;
-        self.frames
-            .try_reserve(work_budget)
-            .map_err(|_| SelectedDocumentRejection::Storage)?;
-        self.limbs
-            .try_reserve(work_budget)
-            .map_err(|_| SelectedDocumentRejection::Storage)?;
-        self.bytes
-            .try_reserve(byte_budget)
-            .map_err(|_| SelectedDocumentRejection::Storage)?;
-        self.native_field_names
-            .try_reserve(work_budget)
-            .map_err(|_| SelectedDocumentRejection::Storage)?;
-        self.native_record_atom_indices
-            .try_reserve(work_budget)
-            .map_err(|_| SelectedDocumentRejection::Storage)
-    }
-
-    fn push_node(
-        &mut self,
-        kind: SelectedNodeKind,
-    ) -> Result<SelectedNodeId, SelectedDocumentRejection> {
-        let parent = self.frames.last().map(|frame| frame.node);
-        let node = SelectedNodeId(self.nodes.len());
-        self.nodes.push(SelectedNode {
-            kind,
-            parent,
-            first_child: None,
-            last_child: None,
-            next_sibling: None,
-        });
-        if let Some(parent) = parent {
-            let last = self.nodes[parent.0].last_child;
-            if let Some(last) = last {
-                self.nodes[last.0].next_sibling = Some(node);
-            } else {
-                self.nodes[parent.0].first_child = Some(node);
-            }
-            self.nodes[parent.0].last_child = Some(node);
-            self.frames
-                .last_mut()
-                .expect("a parent node has one open frame")
-                .observed_children += 1;
-        } else if self.root.replace(node).is_some() {
-            return Err(SelectedDocumentRejection::MultipleRoots);
-        }
-        Ok(node)
-    }
-
-    fn begin(
-        &mut self,
-        kind: SelectedNodeKind,
-        frame: OpenFrameKind,
-    ) -> Result<(), SelectedDocumentRejection> {
-        let node = self.push_node(kind)?;
-        let scalar_start = match frame {
-            OpenFrameKind::BigInt { .. } => self.limbs.len(),
-            OpenFrameKind::Binary { .. } => self.bytes.len(),
-            OpenFrameKind::NativeRecord { .. } => self.native_field_names.len(),
-            OpenFrameKind::Compound { .. } => 0,
-        };
-        self.frames.push(OpenFrame {
-            node,
-            kind: frame,
-            observed_children: 0,
-            scalar_start,
-        });
-        Ok(())
-    }
-
-    fn finish(mut self) -> Result<SelectedTermDocument, SelectedDocumentRejection> {
-        if !self.frames.is_empty() {
-            return Err(SelectedDocumentRejection::Unbalanced);
-        }
-        let root = self.root.ok_or(SelectedDocumentRejection::Unbalanced)?;
-        if self.nodes.iter().any(|node| {
-            node.parent
-                .is_some_and(|parent| parent.0 >= self.nodes.len())
-        }) {
-            return Err(SelectedDocumentRejection::Unbalanced);
-        }
-        self.nodes.shrink_to_fit();
-        self.limbs.shrink_to_fit();
-        self.bytes.shrink_to_fit();
-        self.native_field_names.shrink_to_fit();
-        let mut document = SelectedTermDocument::from_bounded_visit(
-            dreamvm_bif_traits::NifLoadTermDocumentParts {
-                nodes: self.nodes,
-                root,
-                limbs: self.limbs,
-                bytes: self.bytes,
-                native_field_names: self.native_field_names,
-            },
-        );
-        for (node, indices) in self.native_record_atom_indices {
-            document
-                .attach_native_record_atom_indices(node, indices)
-                .map_err(|rejection| match rejection {
-                    dreamvm_bif_traits::NifLoadTermDocumentRejection::Storage => {
-                        SelectedDocumentRejection::Storage
-                    }
-                    _ => SelectedDocumentRejection::Unbalanced,
-                })?;
-        }
-        Ok(document)
-    }
-}
-
-impl OwnedTermBoundedVisitor for SelectedDocumentBuilder {
-    type Error = SelectedDocumentRejection;
-
-    fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
-        match event {
-            OwnedTermBoundedVisitEvent::Resource => {
-                return Err(SelectedDocumentRejection::Resource);
-            }
-            OwnedTermBoundedVisitEvent::Small(value) => {
-                self.push_node(SelectedNodeKind::Small(value))?;
-            }
-            OwnedTermBoundedVisitEvent::Atom(atom) => {
-                self.push_node(SelectedNodeKind::Atom(atom))?;
-            }
-            OwnedTermBoundedVisitEvent::Nil => {
-                self.push_node(SelectedNodeKind::Nil)?;
-            }
-            OwnedTermBoundedVisitEvent::Float(value) => {
-                self.push_node(SelectedNodeKind::Float(value.to_bits()))?;
-            }
-            OwnedTermBoundedVisitEvent::BeginBigInt { sign, limb_count } => {
-                let start = self.limbs.len();
-                self.begin(
-                    SelectedNodeKind::BigInt {
-                        sign,
-                        limbs: dreamvm_bif_traits::NifLoadTermRange::new(start, start),
-                    },
-                    OpenFrameKind::BigInt {
-                        expected_limbs: limb_count,
-                    },
-                )?;
-            }
-            OwnedTermBoundedVisitEvent::BigIntLimb(limb) => {
-                let Some(frame) = self.frames.last() else {
-                    return Err(SelectedDocumentRejection::Unbalanced);
-                };
-                if !matches!(frame.kind, OpenFrameKind::BigInt { .. }) {
-                    return Err(SelectedDocumentRejection::Unbalanced);
-                }
-                self.limbs.push(limb);
-            }
-            OwnedTermBoundedVisitEvent::EndBigInt => {
-                let frame = self
-                    .frames
-                    .pop()
-                    .ok_or(SelectedDocumentRejection::Unbalanced)?;
-                let OpenFrameKind::BigInt { expected_limbs } = frame.kind else {
-                    return Err(SelectedDocumentRejection::Unbalanced);
-                };
-                let end = self.limbs.len();
-                if end.saturating_sub(frame.scalar_start) != expected_limbs {
-                    return Err(SelectedDocumentRejection::ChildArity);
-                }
-                let SelectedNodeKind::BigInt { limbs, .. } = &mut self.nodes[frame.node.0].kind
-                else {
-                    return Err(SelectedDocumentRejection::Unbalanced);
-                };
-                *limbs = dreamvm_bif_traits::NifLoadTermRange::new(frame.scalar_start, end);
-            }
-            OwnedTermBoundedVisitEvent::Reference(value) => {
-                self.push_node(SelectedNodeKind::Reference(value))?;
-            }
-            OwnedTermBoundedVisitEvent::Port(value) => {
-                self.push_node(SelectedNodeKind::Port(value))?;
-            }
-            OwnedTermBoundedVisitEvent::Pid(value) => {
-                self.push_node(SelectedNodeKind::Pid(value))?;
-            }
-            OwnedTermBoundedVisitEvent::BeginBinary { bit_len, .. } => {
-                let start = self.bytes.len();
-                self.begin(
-                    SelectedNodeKind::Binary {
-                        bytes: dreamvm_bif_traits::NifLoadTermRange::new(start, start),
-                        bit_len,
-                    },
-                    OpenFrameKind::Binary { bit_len },
-                )?;
-            }
-            OwnedTermBoundedVisitEvent::BinaryChunk { bits, width } => {
-                let Some(frame) = self.frames.last() else {
-                    return Err(SelectedDocumentRejection::Unbalanced);
-                };
-                if !matches!(frame.kind, OpenFrameKind::Binary { .. }) || width == 0 || width > 64 {
-                    return Err(SelectedDocumentRejection::Unbalanced);
-                }
-                let byte_count = usize::from(width).div_ceil(8);
-                self.bytes
-                    .extend_from_slice(&bits.to_be_bytes()[..byte_count]);
-            }
-            OwnedTermBoundedVisitEvent::EndBinary => {
-                let frame = self
-                    .frames
-                    .pop()
-                    .ok_or(SelectedDocumentRejection::Unbalanced)?;
-                let OpenFrameKind::Binary { bit_len } = frame.kind else {
-                    return Err(SelectedDocumentRejection::Unbalanced);
-                };
-                let byte_count = usize::try_from(bit_len.div_ceil(8))
-                    .map_err(|_| SelectedDocumentRejection::BinaryLength)?;
-                let end = self.bytes.len();
-                if end.saturating_sub(frame.scalar_start) != byte_count {
-                    return Err(SelectedDocumentRejection::BinaryLength);
-                }
-                let SelectedNodeKind::Binary { bytes, .. } = &mut self.nodes[frame.node.0].kind
-                else {
-                    return Err(SelectedDocumentRejection::Unbalanced);
-                };
-                *bytes = dreamvm_bif_traits::NifLoadTermRange::new(frame.scalar_start, end);
-            }
-            OwnedTermBoundedVisitEvent::BeginTuple { arity } => self.begin(
-                SelectedNodeKind::Tuple { arity },
-                OpenFrameKind::Compound {
-                    expected_children: arity,
-                },
-            )?,
-            OwnedTermBoundedVisitEvent::BeginCons => self.begin(
-                SelectedNodeKind::Cons,
-                OpenFrameKind::Compound {
-                    expected_children: 2,
-                },
-            )?,
-            OwnedTermBoundedVisitEvent::BeginMap { pair_count } => self.begin(
-                SelectedNodeKind::Map { pair_count },
-                OpenFrameKind::Compound {
-                    expected_children: pair_count
-                        .checked_mul(2)
-                        .ok_or(SelectedDocumentRejection::ChildArity)?,
-                },
-            )?,
-            OwnedTermBoundedVisitEvent::BeginFun(header) => {
-                let expected_children = header.env_len;
-                self.begin(
-                    SelectedNodeKind::Fun(SelectedFunHeader {
-                        kind: header.kind,
-                        module: header.module,
-                        function: header.function,
-                        arity: header.arity,
-                        fun_label: header.fun_label,
-                        index: header.index,
-                        old_index: header.old_index,
-                        old_uniq: header.old_uniq,
-                        new_uniq: header.new_uniq,
-                        creator: header.creator,
-                        env_len: header.env_len,
-                    }),
-                    OpenFrameKind::Compound { expected_children },
-                )?;
-            }
-            OwnedTermBoundedVisitEvent::BeginNativeRecord {
-                module,
-                name,
-                is_exported,
-                field_count,
-            } => {
-                let start = self.native_field_names.len();
-                let mut indices = Vec::new();
-                indices
-                    .try_reserve_exact(field_count)
-                    .map_err(|_| SelectedDocumentRejection::Storage)?;
-                self.begin(
-                    SelectedNodeKind::NativeRecord {
-                        module,
-                        name,
-                        is_exported,
-                        field_names: dreamvm_bif_traits::NifLoadTermRange::new(start, start),
-                    },
-                    OpenFrameKind::NativeRecord {
-                        expected_field_names: field_count,
-                        expected_children: field_count,
-                    },
-                )?;
-                self.native_record_atom_indices.push((
-                    self.frames
-                        .last()
-                        .ok_or(SelectedDocumentRejection::Unbalanced)?
-                        .node,
-                    indices,
-                ));
-            }
-            OwnedTermBoundedVisitEvent::NativeRecordField {
-                atom,
-                atom_table_index,
-            } => {
-                let Some(frame) = self.frames.last() else {
-                    return Err(SelectedDocumentRejection::Unbalanced);
-                };
-                if !matches!(frame.kind, OpenFrameKind::NativeRecord { .. }) {
-                    return Err(SelectedDocumentRejection::Unbalanced);
-                }
-                self.native_field_names.push(atom);
-                let (_, indices) = self
-                    .native_record_atom_indices
-                    .iter_mut()
-                    .rev()
-                    .find(|(node, _)| *node == frame.node)
-                    .ok_or(SelectedDocumentRejection::Unbalanced)?;
-                if indices.len() == indices.capacity() {
-                    return Err(SelectedDocumentRejection::ChildArity);
-                }
-                indices.push(atom_table_index);
-            }
-            OwnedTermBoundedVisitEvent::NativeRecordValue { .. } => {}
-            OwnedTermBoundedVisitEvent::End => {
-                let frame = self
-                    .frames
-                    .pop()
-                    .ok_or(SelectedDocumentRejection::Unbalanced)?;
-                let expected_children = match frame.kind {
-                    OpenFrameKind::Compound { expected_children } => expected_children,
-                    OpenFrameKind::NativeRecord {
-                        expected_field_names,
-                        expected_children,
-                    } => {
-                        let end = frame
-                            .scalar_start
-                            .checked_add(expected_field_names)
-                            .ok_or(SelectedDocumentRejection::Storage)?;
-                        if end > self.native_field_names.len() {
-                            return Err(SelectedDocumentRejection::ChildArity);
-                        }
-                        let SelectedNodeKind::NativeRecord { field_names, .. } =
-                            &mut self.nodes[frame.node.0].kind
-                        else {
-                            return Err(SelectedDocumentRejection::Unbalanced);
-                        };
-                        *field_names =
-                            dreamvm_bif_traits::NifLoadTermRange::new(frame.scalar_start, end);
-                        expected_children
-                    }
-                    OpenFrameKind::BigInt { .. } | OpenFrameKind::Binary { .. } => {
-                        return Err(SelectedDocumentRejection::Unbalanced);
-                    }
-                };
-                if frame.observed_children != expected_children {
-                    return Err(SelectedDocumentRejection::ChildArity);
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 /// Why one bounded owned decode could not finish.
 #[derive(Debug)]
 pub enum OwnedDecodeRejection {
     /// The caller supplied no work budget.
     EmptyWorkBudget,
     /// The destination semantic document rejected the event stream.
-    Document(SelectedDocumentRejection),
+    Document(dreamvm_bif_traits::NifLoadTermDocumentRejection),
     /// Host-only traversal or semantic output storage was unavailable.
     Storage,
     /// The immutable source failed its sealed projection contract.
@@ -3514,6 +3012,22 @@ pub enum OwnedDecodeRejection {
     Terminal,
     /// The typed decoder rejected the semantic document.
     Typed(ConvError),
+}
+
+impl From<dreamvm_bif_traits::NifLoadTermDocumentSessionRejection> for OwnedDecodeRejection {
+    fn from(rejection: dreamvm_bif_traits::NifLoadTermDocumentSessionRejection) -> Self {
+        use dreamvm_bif_traits::NifLoadTermDocumentSessionRejection as Lower;
+        match rejection {
+            Lower::EmptyWorkBudget => Self::EmptyWorkBudget,
+            Lower::Document(rejection) => Self::Document(rejection),
+            Lower::Storage => Self::Storage,
+            Lower::Projection => Self::Projection,
+            Lower::Resource => Self::Resource,
+            Lower::PrivateTerm => Self::PrivateTerm,
+            Lower::MagicReference => Self::MagicReference,
+            Lower::Terminal => Self::Terminal,
+        }
+    }
 }
 
 /// Capacity requested by one resumable decode session.
@@ -3538,10 +3052,7 @@ pub use dreamvm_bif_traits::NifLoadTermDocumentProgress as OwnedTermDocumentProg
 pub use dreamvm_bif_traits::NifLoadTermDocumentSession as OwnedTermDocumentSession;
 
 enum OwnedDecodePhase<T: Decode> {
-    Visiting {
-        cursor: OwnedTermVisitCursor,
-        document: SelectedDocumentBuilder,
-    },
+    Visiting(OwnedTermDocumentSession),
     Decoding {
         source: OwnedTerm,
         document: SelectedTermDocument,
@@ -3559,17 +3070,53 @@ impl<T: Decode> OwnedDecodeSession<T> {
     /// Retain `source` without reading it or allocating traversal storage.
     pub fn new(source: OwnedTerm) -> Self {
         Self {
-            phase: OwnedDecodePhase::Visiting {
-                cursor: OwnedTermVisitCursor::new(source),
-                document: SelectedDocumentBuilder::default(),
-            },
+            phase: OwnedDecodePhase::Visiting(OwnedTermDocumentSession::new(source)),
+        }
+    }
+
+    /// Run `source` to completion in slices of `work_budget`, growing the
+    /// source cursor on request.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source with the decode rejection. A request to grow
+    /// typed output storage, or a refused cursor growth, is reported as
+    /// [`OwnedDecodeRejection::Storage`].
+    pub fn drive(
+        source: OwnedTerm,
+        work_budget: usize,
+    ) -> Result<(OwnedTerm, T), (OwnedTerm, OwnedDecodeRejection)> {
+        let mut session = Self::new(source);
+        loop {
+            match session.resume(work_budget) {
+                OwnedDecodeProgress::Pending {
+                    session: pending, ..
+                } => session = pending,
+                OwnedDecodeProgress::NeedCapacity {
+                    session: pending,
+                    request: OwnedDecodeCapacityRequest::CursorWork(required),
+                    ..
+                } => match pending.reserve_cursor_capacity(required) {
+                    Ok(reserved) => session = reserved,
+                    Err(failure) => {
+                        return Err((failure.session.into_source(), OwnedDecodeRejection::Storage));
+                    }
+                },
+                OwnedDecodeProgress::NeedCapacity {
+                    session: pending, ..
+                } => return Err((pending.into_source(), OwnedDecodeRejection::Storage)),
+                OwnedDecodeProgress::Ready { source, value, .. } => return Ok((source, value)),
+                OwnedDecodeProgress::Failed {
+                    source, rejection, ..
+                } => return Err((source, rejection)),
+            }
         }
     }
 
     /// Recover the exact source retained by this session.
     pub fn into_source(self) -> OwnedTerm {
         match self.phase {
-            OwnedDecodePhase::Visiting { cursor, .. } => cursor.into_source(),
+            OwnedDecodePhase::Visiting(session) => session.into_source(),
             OwnedDecodePhase::Decoding { source, .. } => source,
         }
     }
@@ -3589,20 +3136,19 @@ impl<T: Decode> OwnedDecodeSession<T> {
         required: usize,
     ) -> Result<Self, OwnedDecodeCapacityFailure<T>> {
         match self.phase {
-            OwnedDecodePhase::Visiting {
-                mut cursor,
-                document,
-            } => match cursor.reserve_work_capacity(required) {
-                Ok(()) => Ok(Self {
-                    phase: OwnedDecodePhase::Visiting { cursor, document },
-                }),
-                Err(rejection) => Err(OwnedDecodeCapacityFailure {
-                    session: Self {
-                        phase: OwnedDecodePhase::Visiting { cursor, document },
-                    },
-                    rejection,
-                }),
-            },
+            OwnedDecodePhase::Visiting(session) => {
+                match session.reserve_cursor_capacity(required) {
+                    Ok(session) => Ok(Self {
+                        phase: OwnedDecodePhase::Visiting(session),
+                    }),
+                    Err(failure) => Err(OwnedDecodeCapacityFailure {
+                        session: Self {
+                            phase: OwnedDecodePhase::Visiting(failure.session),
+                        },
+                        rejection: failure.rejection,
+                    }),
+                }
+            }
             phase @ OwnedDecodePhase::Decoding { .. } => Err(OwnedDecodeCapacityFailure {
                 session: Self { phase },
                 rejection: OwnedTermVisitCursorCapacityRejection::Terminal,
@@ -3620,12 +3166,9 @@ impl<T: Decode> OwnedDecodeSession<T> {
             };
         }
         match self.phase {
-            OwnedDecodePhase::Visiting {
-                mut cursor,
-                mut document,
-            } => {
-                if let Some(decoded) = T::decode_owned_root(cursor.source()) {
-                    let source = cursor.into_source();
+            OwnedDecodePhase::Visiting(session) => {
+                if let Some(decoded) = T::decode_owned_root(session.source()) {
+                    let source = session.into_source();
                     return match decoded {
                         Ok(value) => OwnedDecodeProgress::Ready {
                             source,
@@ -3639,95 +3182,64 @@ impl<T: Decode> OwnedDecodeSession<T> {
                         },
                     };
                 }
-                if document.reserve_for_budget(work_budget).is_err() {
-                    return OwnedDecodeProgress::NeedCapacity {
-                        session: Self {
-                            phase: OwnedDecodePhase::Visiting { cursor, document },
-                        },
-                        request: OwnedDecodeCapacityRequest::DocumentWork(work_budget),
-                        work_charged: 0,
-                    };
-                }
-                match cursor.resume(&mut document, work_budget) {
-                    Ok(OwnedTermVisitCursorProgress::Pending { work_charged }) => {
-                        OwnedDecodeProgress::Pending {
-                            session: Self {
-                                phase: OwnedDecodePhase::Visiting { cursor, document },
-                            },
-                            work_charged,
-                        }
-                    }
-                    Ok(OwnedTermVisitCursorProgress::NeedCapacity {
+                match session.resume(work_budget) {
+                    OwnedTermDocumentProgress::Pending {
+                        session,
                         work_charged,
-                        required,
-                    }) => OwnedDecodeProgress::NeedCapacity {
+                    } => OwnedDecodeProgress::Pending {
                         session: Self {
-                            phase: OwnedDecodePhase::Visiting { cursor, document },
+                            phase: OwnedDecodePhase::Visiting(session),
                         },
-                        request: OwnedDecodeCapacityRequest::CursorWork(required),
                         work_charged,
                     },
-                    Ok(OwnedTermVisitCursorProgress::Ready { work_charged }) => {
-                        let source = cursor.into_source();
-                        let document = match document.finish() {
-                            Ok(document) => document,
-                            Err(rejection) => {
-                                return OwnedDecodeProgress::Failed {
+                    OwnedTermDocumentProgress::NeedCapacity {
+                        session,
+                        request,
+                        work_charged,
+                    } => OwnedDecodeProgress::NeedCapacity {
+                        session: Self {
+                            phase: OwnedDecodePhase::Visiting(session),
+                        },
+                        request: match request {
+                            OwnedTermDocumentCapacityRequest::CursorWork(required) => {
+                                OwnedDecodeCapacityRequest::CursorWork(required)
+                            }
+                            OwnedTermDocumentCapacityRequest::DocumentWork(required) => {
+                                OwnedDecodeCapacityRequest::DocumentWork(required)
+                            }
+                        },
+                        work_charged,
+                    },
+                    OwnedTermDocumentProgress::Ready {
+                        source,
+                        document,
+                        work_charged,
+                    } => match T::begin_decode(&document, document.root()) {
+                        Ok(state) => OwnedDecodeProgress::Pending {
+                            session: Self {
+                                phase: OwnedDecodePhase::Decoding {
                                     source,
-                                    rejection: OwnedDecodeRejection::Document(rejection),
-                                    work_charged,
-                                };
-                            }
-                        };
-                        match T::begin_decode(&document, document.root()) {
-                            Ok(state) => OwnedDecodeProgress::Pending {
-                                session: Self {
-                                    phase: OwnedDecodePhase::Decoding {
-                                        source,
-                                        document,
-                                        state,
-                                    },
+                                    document,
+                                    state,
                                 },
-                                work_charged,
                             },
-                            Err(error) => OwnedDecodeProgress::Failed {
-                                source,
-                                rejection: OwnedDecodeRejection::Typed(error),
-                                work_charged,
-                            },
-                        }
-                    }
-                    Err(failure) => {
-                        let rejection = match failure.rejection {
-                            OwnedTermVisitCursorRejection::EmptyWorkBudget => {
-                                OwnedDecodeRejection::EmptyWorkBudget
-                            }
-                            OwnedTermVisitCursorRejection::Visitor(rejection) => {
-                                OwnedDecodeRejection::Document(rejection)
-                            }
-                            OwnedTermVisitCursorRejection::Storage => OwnedDecodeRejection::Storage,
-                            OwnedTermVisitCursorRejection::Projection => {
-                                OwnedDecodeRejection::Projection
-                            }
-                            OwnedTermVisitCursorRejection::Resource => {
-                                OwnedDecodeRejection::Resource
-                            }
-                            OwnedTermVisitCursorRejection::PrivateTerm => {
-                                OwnedDecodeRejection::PrivateTerm
-                            }
-                            OwnedTermVisitCursorRejection::MagicReferenceSave(_) => {
-                                OwnedDecodeRejection::MagicReference
-                            }
-                            OwnedTermVisitCursorRejection::Terminal => {
-                                OwnedDecodeRejection::Terminal
-                            }
-                        };
-                        OwnedDecodeProgress::Failed {
-                            source: cursor.into_source(),
-                            rejection,
-                            work_charged: failure.work_charged,
-                        }
-                    }
+                            work_charged,
+                        },
+                        Err(error) => OwnedDecodeProgress::Failed {
+                            source,
+                            rejection: OwnedDecodeRejection::Typed(error),
+                            work_charged,
+                        },
+                    },
+                    OwnedTermDocumentProgress::Failed {
+                        source,
+                        rejection,
+                        work_charged,
+                    } => OwnedDecodeProgress::Failed {
+                        source,
+                        rejection: OwnedDecodeRejection::from(rejection),
+                        work_charged,
+                    },
                 }
             }
             OwnedDecodePhase::Decoding {
@@ -4272,30 +3784,9 @@ mod tests {
         assert_eq!(projected.kind(value), Some(&SelectedNodeKind::Small(7)));
     }
 
-    fn drive<T: Decode>(mut session: OwnedDecodeSession<T>) -> (OwnedTerm, T) {
-        loop {
-            match session.resume(2) {
-                OwnedDecodeProgress::Pending {
-                    session: pending, ..
-                } => session = pending,
-                OwnedDecodeProgress::NeedCapacity {
-                    session: pending,
-                    request: OwnedDecodeCapacityRequest::CursorWork(required),
-                    ..
-                } => {
-                    session = pending
-                        .reserve_cursor_capacity(required)
-                        .unwrap_or_else(|failure| failure.session);
-                }
-                OwnedDecodeProgress::NeedCapacity {
-                    session: pending, ..
-                } => session = pending,
-                OwnedDecodeProgress::Ready { source, value, .. } => return (source, value),
-                OwnedDecodeProgress::Failed { rejection, .. } => {
-                    panic!("selected decode rejected: {rejection:?}")
-                }
-            }
-        }
+    fn drive<T: Decode>(session: OwnedDecodeSession<T>) -> (OwnedTerm, T) {
+        OwnedDecodeSession::<T>::drive(session.into_source(), 2)
+            .unwrap_or_else(|(_, rejection)| panic!("selected decode rejected: {rejection:?}"))
     }
 
     fn project_document(
@@ -4346,7 +3837,7 @@ mod tests {
                 } => session = pending,
                 SelectedSemanticTermDocumentProgress::NeedCapacity {
                     session: pending,
-                    request: SelectedSemanticTermDocumentCapacityRequest::CursorWork(required),
+                    request: OwnedTermDocumentCapacityRequest::CursorWork(required),
                     ..
                 } => {
                     cursor_reservations = cursor_reservations.saturating_add(1);
@@ -4676,7 +4167,7 @@ mod tests {
         };
         assert_eq!(
             failure.rejection,
-            SelectedSemanticTermDocumentCapacityRejection::Storage
+            OwnedTermVisitCursorCapacityRejection::Storage
         );
 
         let source = failure.session.into_source().into_owned();
