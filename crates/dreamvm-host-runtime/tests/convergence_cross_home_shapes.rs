@@ -1,35 +1,13 @@
-//! The cross-home public compile shapes for "call BEAM from a live native
-//! process", recorded as UNRESOLVED.
+//! Explicit isolated evaluation retains a distinct BEAM process identity.
 //!
-//! R1 item 6 of `docs/plans/rust-beam-process-convergence.md` asks for these
-//! to be recorded as fixtures and is explicit that placeholder method names
-//! must NOT be blessed as API. So this file only exercises shapes that exist
-//! today, and states the absent capability by naming the TYPE that lacks it
-//! rather than by inventing the method it will one day have. Nothing here
-//! proposes a name.
+//! Fiber::eval, Node::eval and Node::eval_blocking remain isolated operations
+//! even when invoked from a live Fiber, Async or Thread process. These controls
+//! verify that each evaluation has its own identity rather than borrowing the
+//! native caller. Same-pid apply is a separate process-context operation, covered
+//! by the apply, caller-owned call and service integration tests.
 //!
-//! ## Current shapes, by home
-//!
-//! | Home | Compiling shape today | Caller identity | Endpoint shape |
-//! | --- | --- | --- | --- |
-//! | Fiber | `Fiber::eval` / `eval_mfa` / `eval_terms` | transient helper pid | UNRESOLVED |
-//! | Async task | none on `AsyncCtx`; a captured `Node` | off-VM `Node` caller, then a transient helper pid | UNRESOLVED |
-//! | OS thread | none on `ThreadCtx`; a captured `Node` | off-VM `Node` caller, then a transient helper pid | UNRESOLVED |
-//! | Typed / raw service | none on the callback context; a captured `Node` | as above | UNRESOLVED |
-//! | External Rust scope | does not exist | n/a | UNRESOLVED |
-//! | Off-VM `Node` | `Node::eval*` | deliberately off-VM | RETAINED as an explicit isolated operation |
-//!
-//! Only the last row is settled: ADR 0045 keeps `Node` as the off-VM entry and
-//! keeps explicit isolated eval on it. Every other row is a shape the
-//! activation package (R8) chooses, and choosing it early here would bless a
-//! name before the semantics exist.
-//!
-//! The load-bearing observation is the middle column. The fiber has SOME
-//! process-owned apply verb; the async and thread homes have none at all, so
-//! their only route into BEAM is a cloned `Node`, and a `Node` does not
-//! identify a caller. That is the plan's `High` finding "Native process calls
-//! and registry callbacks can lose caller identity through `Node`", and these
-//! tests are its committed evidence.
+//! Capturing a Node gives routing authority, not the identity of the process
+//! holding it. These tests preserve that distinction across native homes.
 
 #![cfg(feature = "beam")]
 
@@ -61,14 +39,9 @@ fn booted_vm() -> SchedulerRuntime {
     SchedulerRuntime::spawn(sched).expect("scheduler runtime starts")
 }
 
-/// The fiber home is the ONLY native process home with a process-owned apply
-/// verb today. Its shape compiles; its semantics are a transient helper.
-///
-/// UNRESOLVED: whether the converged verb keeps this signature, gains a
-/// process-context receiver, or is replaced by a generated import. This test
-/// records the shape, not a choice.
+/// Fiber's explicit eval retains its isolated target identity.
 #[test]
-fn the_fiber_home_has_an_apply_verb_whose_target_is_not_the_fiber() {
+fn fiber_eval_retains_an_isolated_target_identity() {
     let vm = booted_vm();
     let (tx, rx) = channel();
     vm.node()
@@ -91,21 +64,13 @@ fn the_fiber_home_has_an_apply_verb_whose_target_is_not_the_fiber() {
     let (home_pid, target_pid) = rx.recv_timeout(REPLY_TIMEOUT).expect("fiber reports");
     assert_ne!(
         home_pid, target_pid,
-        "the fiber's apply now runs as the fiber. Record the resolved shape in \
-         this file's table and move the plan's cross-home acceptance row for \
-         the fiber from `current` to `proof`."
+        "explicit Fiber eval must not adopt the caller identity"
     );
 }
 
-/// The async-task home has NO apply verb on its process context. The only
-/// shape that compiles is capturing a `Node` and using its off-VM entry, which
-/// is a deliberate off-VM operation rather than a call by this process.
-///
-/// UNRESOLVED: what an async process's own apply looks like. Naming one here
-/// would bless a placeholder, so this test proves only that the compiling
-/// route today goes through a value that does not identify the caller.
+/// A Node captured by an Async process still performs isolated evaluation.
 #[test]
-fn the_async_home_must_borrow_an_off_vm_node_to_reach_beam() {
+fn async_captured_node_eval_retains_an_isolated_target_identity() {
     let vm = booted_vm();
     let node = vm.node().clone();
     let (tx, rx) = channel();
@@ -113,8 +78,7 @@ fn the_async_home_must_borrow_an_off_vm_node_to_reach_beam() {
         .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
             let home_pid = ctx.self_pid();
             ctx.ready();
-            // The shape: a captured Node, not the process context. `AsyncCtx`
-            // has no apply of its own.
+            // Explicit Node evaluation does not adopt this process context.
             let target_pid: DreamPid = node
                 .eval(
                     "convergence_apply_identity",
@@ -133,18 +97,13 @@ fn the_async_home_must_borrow_an_off_vm_node_to_reach_beam() {
     let (home_pid, target_pid) = rx.recv_timeout(REPLY_TIMEOUT).expect("async task reports");
     assert_ne!(
         home_pid, target_pid,
-        "an async process's BEAM call now reports its own identity. Record the \
-         resolved shape in this file's table and move the plan's cross-home \
-         acceptance row for the async task."
+        "captured Node eval must not adopt the Async caller identity"
     );
 }
 
-/// The OS-thread home is the same story with the blocking entry: no apply verb
-/// on `ThreadCtx`, so the compiling route is a captured `Node`.
-///
-/// UNRESOLVED, for the same reason as the async home.
+/// A Node captured by a Thread process retains blocking isolated evaluation.
 #[test]
-fn the_thread_home_must_borrow_an_off_vm_node_to_reach_beam() {
+fn thread_captured_node_eval_retains_an_isolated_target_identity() {
     let vm = booted_vm();
     let node = vm.node().clone();
     let (tx, rx) = channel();
@@ -171,22 +130,13 @@ fn the_thread_home_must_borrow_an_off_vm_node_to_reach_beam() {
         .expect("thread process reports");
     assert_ne!(
         home_pid, target_pid,
-        "a thread process's BEAM call now reports its own identity. Record the \
-         resolved shape in this file's table and move the plan's cross-home \
-         acceptance row for the OS thread."
+        "captured Node eval must not adopt the Thread caller identity"
     );
 }
 
-/// Every native home reaches BEAM through a route that mints a fresh process,
-/// so no two homes' applies share an identity with each other or with their
-/// callers.
-///
-/// This is the row that makes the three above more than a coincidence: it is
-/// the structural consequence of one shared `spawn_apply_trampoline`, and it
-/// is what the convergence has to remove. It is also the cheapest early
-/// warning that a partial convergence landed for one home only.
+/// Explicit evaluations use distinct targets across the native callers.
 #[test]
-fn no_native_home_shares_an_apply_identity_with_its_caller_today() {
+fn explicit_evaluations_keep_distinct_targets_across_native_homes() {
     let vm = booted_vm();
     let node = vm.node().clone();
     let (tx, rx) = channel();
@@ -253,10 +203,7 @@ fn no_native_home_shares_an_apply_identity_with_its_caller_today() {
     for (label, home, target) in &homes {
         assert_ne!(
             home, target,
-            "the {label} home now applies as itself; convergence has landed for \
-             at least one home, so update this file's table and the plan's \
-             cross-home acceptance matrix rather than leaving a partial state \
-             unrecorded"
+            "explicit eval from the {label} home must retain an isolated target"
         );
     }
 
@@ -271,6 +218,6 @@ fn no_native_home_shares_an_apply_identity_with_its_caller_today() {
     assert_eq!(
         helpers.len(),
         3,
-        "each home's apply admitted its own transient process today"
+        "each explicit eval admits its own transient process"
     );
 }
