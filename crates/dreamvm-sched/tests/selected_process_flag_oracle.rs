@@ -1300,3 +1300,70 @@ fn selected_save_calls_activation_matches_original_dispatch_boundaries() {
         .expect("activate original public wrapper");
     assert_eq!(scenario.run("save_calls_activation"), expected);
 }
+
+#[test]
+fn selected_save_calls_admission_precedes_trace_and_allows_peer_progress() {
+    let expected_otp = concat!(
+        "{{last_calls,['receive',{erlang,put,2}]},",
+        "{last_calls,['receive',{erlang,put,2},'receive',",
+        "{process_flag_selected,save_calls_mark,1},{erlang,process_info,2}]}}\n",
+        "activation_progress\n",
+    );
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
+    let output = Command::new("timeout")
+        .args(["--kill-after=5s", "30s"])
+        .arg(otp.executable("erl").expect("pinned erl executable"))
+        .args(["+S", "1:1", "-noshell", "-eval"])
+        .arg(format!(
+            "{{module,{FIXTURE}}}=code:load_abs(\"{}\"), \
+             io:format(\"~0p~n~0p~n\",[{FIXTURE}:save_calls_traced_entry(), \
+             {FIXTURE}:save_calls_activation_progress()]),halt().",
+            fixture.display()
+        ))
+        .output()
+        .expect("run bounded pinned trace and scheduling oracle");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected_otp);
+
+    let mut scenario = Scenario::new();
+    let erlang = dreamvm_loader::parse_beam(
+        dreamvm_test_fixtures::otp_fixture_bytes("erlang").expect("pinned erlang wrapper"),
+    )
+    .expect("parse public flag and trace wrappers");
+    scenario
+        .scheduler
+        .activate_portable_module(Arc::new(
+            lower(&erlang, &fixture_bif_table()).expect("lower public flag and trace wrappers"),
+        ))
+        .expect("activate public flag and trace wrappers");
+    let mfa = |module, function, arity| {
+        Value::tuple([
+            Value::atom(module),
+            Value::atom(function),
+            Value::small(arity),
+        ])
+    };
+    let history = |entries| Value::tuple([Value::atom("last_calls"), Value::list(entries)]);
+    assert_eq!(
+        scenario.run("save_calls_traced_entry"),
+        Value::tuple([
+            history(vec![Value::atom("receive"), mfa("erlang", "put", 2)]),
+            history(vec![
+                Value::atom("receive"),
+                mfa("erlang", "put", 2),
+                Value::atom("receive"),
+                mfa(FIXTURE, "save_calls_mark", 1),
+                mfa("erlang", "process_info", 2),
+            ]),
+        ])
+    );
+    assert_eq!(
+        scenario.run("save_calls_activation_progress"),
+        Value::atom("activation_progress")
+    );
+}

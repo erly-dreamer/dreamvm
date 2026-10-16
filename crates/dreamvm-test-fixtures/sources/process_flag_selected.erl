@@ -10,6 +10,8 @@
          save_calls_events/0, save_calls_sensitive/0, save_calls_target/2,
          save_calls_boundaries/0,
          save_calls_activation/0, save_calls_activation_target/2,
+         save_calls_traced_entry/0, save_calls_traced_target/1,
+         save_calls_activation_progress/0,
          async_dist_consumer/0, async_dist_plain/0,
          remote_run/0, remote_target/1, remote_exit/0, remote_invalid/3]).
 
@@ -508,3 +510,47 @@ save_calls_activation_target(Parent, Mode) ->
     end,
     Result = process_info(self(), last_calls),
     Parent ! {activation_result, self(), Result}.
+
+%% A real trace recipe must admit history before its event, once across the
+%% source-detachment and emission service turns. The target cannot leave its
+%% put/wait frontier until the tracer has inspected the complete history.
+save_calls_traced_entry() ->
+    Target = spawn(?MODULE, save_calls_traced_target, [self()]),
+    receive {trace_ready, Target} -> ok end,
+    0 = process_flag(Target, save_calls, 32),
+    1 = erlang:trace(Target, true, [call]),
+    1 = erlang:trace_pattern({erlang, put, 2}, true, []),
+    try
+        Target ! trace_go,
+        receive {trace, Target, call, {erlang, put, [traced_entry, once]}} -> ok end,
+        Before = process_info(Target, last_calls),
+        Target ! trace_continue,
+        receive {trace_result, Target, Result} -> {Before, Result} end
+    after
+        erlang:trace_pattern({erlang, put, 2}, false, []),
+        try erlang:trace(Target, false, [call])
+        catch error:badarg -> ok end
+    end.
+
+save_calls_traced_target(Parent) ->
+    Parent ! {trace_ready, self()},
+    receive trace_go -> ok end,
+    undefined = put(traced_entry, once),
+    receive trace_continue -> ok end,
+    one = ?MODULE:save_calls_mark(one),
+    Result = process_info(self(), last_calls),
+    Parent ! {trace_result, self(), Result}.
+
+%% The ready peer gets an ordinary execution turn after self activation and
+%% heavy calls, before the first selected BEAM function returns to its caller.
+%% Inspect unread mail without introducing another receive scheduling point.
+save_calls_activation_progress() ->
+    Parent = self(),
+    Peer = spawn(fun() -> receive go -> Parent ! peer_ran end end),
+    Peer ! go,
+    0 = process_flag(save_calls, 32),
+    undefined = put(activation_progress, enabled),
+    {status, running} = process_info(self(), status),
+    one = ?MODULE:save_calls_mark(one),
+    {messages, [peer_ran]} = process_info(self(), messages),
+    receive peer_ran -> activation_progress end.
