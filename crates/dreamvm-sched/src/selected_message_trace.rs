@@ -193,6 +193,15 @@ impl PendingMessageTraceEvaluation {
                 ExpressionContext::for_message(tracee, dump),
                 budget,
             )? {
+                Progress::Rejected {
+                    failure,
+                    work_charged,
+                } => {
+                    return Ok(MessageTraceEvaluationStep::Rejected {
+                        failure,
+                        work_charged,
+                    });
+                }
                 Progress::Pending {
                     work_charged,
                     allocation_retry,

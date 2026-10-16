@@ -191,7 +191,9 @@ impl LiteralBuild {
     }
 
     /// Append one qualified literal without sealing the enclosing expression.
-    pub fn resume_child(&mut self) -> Result<Option<SelectedTermBuildSession>, (Failure, usize)> {
+    pub(super) fn resume_child(
+        &mut self,
+    ) -> Result<Option<SelectedTermBuildSession>, (Failure, usize)> {
         if self.source_ready
             && self.frames.is_empty()
             && self.close.is_none()
