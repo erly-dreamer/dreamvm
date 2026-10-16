@@ -15938,6 +15938,39 @@ impl Inbox {
         }
     }
 
+    /// The first signal at or after `signal_floor`, ignoring the priority lane.
+    fn first_signal_from_floor(&self) -> Option<&Signal> {
+        self.entries
+            .iter()
+            .skip(self.signal_floor)
+            .find_map(|entry| match entry {
+                InboxEntry::Signal(signal) => Some(&**signal),
+                InboxEntry::Message { .. } => None,
+            })
+    }
+
+    /// The next drainable ordinary signal. A direct kill ahead of it, or an
+    /// empty signal queue, yields `None`.
+    fn front_signal(&self) -> Option<&Signal> {
+        if self.has_high_priority_signal() || self.signal_count == 0 {
+            return None;
+        }
+        self.first_signal_from_floor()
+    }
+
+    fn front_signal_mut(&mut self) -> Option<&mut Signal> {
+        if self.has_high_priority_signal() || self.signal_count == 0 {
+            return None;
+        }
+        self.entries
+            .iter_mut()
+            .skip(self.signal_floor)
+            .find_map(|entry| match entry {
+                InboxEntry::Signal(signal) => Some(signal.as_mut()),
+                InboxEntry::Message { .. } => None,
+            })
+    }
+
     /// Whether the next drainable ordinary signal is an introspection request.
     ///
     /// A direct kill at the signal front makes
@@ -15948,68 +15981,30 @@ impl Inbox {
     #[must_use]
     #[doc(hidden)]
     pub fn next_signal_is_selected_introspect_request(&self) -> bool {
-        if self.has_high_priority_signal() || self.signal_count == 0 {
-            return false;
-        }
-        self.entries
-            .iter()
-            .skip(self.signal_floor)
-            .find_map(|entry| match entry {
-                InboxEntry::Signal(signal) => {
-                    Some(matches!(&**signal, Signal::IntrospectRequest { .. }))
-                }
-                InboxEntry::Message { .. } => None,
-            })
-            .unwrap_or(false)
+        matches!(self.front_signal(), Some(Signal::IntrospectRequest { .. }))
     }
 
     /// Inspect only the original front signal before reserving its mutation.
     #[doc(hidden)]
     pub fn next_signal_process_flag_depth(&self) -> Option<Option<usize>> {
-        self.entries
-            .iter()
-            .skip(self.signal_floor)
-            .find_map(|entry| match entry {
-                InboxEntry::Signal(signal) => Some(match signal.as_ref() {
-                    Signal::ProcessFlagRequest { save_calls, .. } => Some(*save_calls),
-                    _ => None,
-                }),
-                InboxEntry::Message { .. } => None,
-            })
-            .flatten()
+        match self.first_signal_from_floor()? {
+            Signal::ProcessFlagRequest { save_calls, .. } => Some(*save_calls),
+            _ => None,
+        }
     }
 
     /// Whether the next serviceable signal requires the actor's MAIN boundary.
     /// The request and its immutable source remain at the original arrival seat.
     #[doc(hidden)]
     pub fn next_signal_is_selected_trace_change(&self) -> bool {
-        if self.has_high_priority_signal() || self.signal_count == 0 {
-            return false;
-        }
-        self.entries
-            .iter()
-            .skip(self.signal_floor)
-            .find_map(|entry| match entry {
-                InboxEntry::Signal(signal) => {
-                    Some(matches!(&**signal, Signal::SelectedTraceChange { .. }))
-                }
-                InboxEntry::Message { .. } => None,
-            })
-            .unwrap_or(false)
+        matches!(
+            self.front_signal(),
+            Some(Signal::SelectedTraceChange { .. })
+        )
     }
 
     fn next_selected_trace_change_mut(&mut self) -> Option<&mut crate::SelectedTraceChangeRequest> {
-        if self.has_high_priority_signal() || self.signal_count == 0 {
-            return None;
-        }
-        match self
-            .entries
-            .iter_mut()
-            .skip(self.signal_floor)
-            .find_map(|entry| match entry {
-                InboxEntry::Signal(signal) => Some(signal.as_mut()),
-                InboxEntry::Message { .. } => None,
-            })? {
+        match self.front_signal_mut()? {
             Signal::SelectedTraceChange { request } => Some(request),
             _ => None,
         }
@@ -16135,19 +16130,7 @@ impl Inbox {
     #[must_use]
     #[doc(hidden)]
     pub fn next_signal_is_selected_internal_system_task(&self) -> bool {
-        if self.has_high_priority_signal() || self.signal_count == 0 {
-            return false;
-        }
-        self.entries
-            .iter()
-            .skip(self.signal_floor)
-            .find_map(|entry| match entry {
-                InboxEntry::Signal(signal) => {
-                    Some(matches!(&**signal, Signal::InternalSystemTask { .. }))
-                }
-                InboxEntry::Message { .. } => None,
-            })
-            .unwrap_or(false)
+        matches!(self.front_signal(), Some(Signal::InternalSystemTask { .. }))
     }
 
     /// Describe the next selected incoming-monitor storage requirement.
@@ -16158,22 +16141,12 @@ impl Inbox {
     #[must_use]
     #[doc(hidden)]
     pub fn next_signal_selected_monitor_has_registered_name(&self) -> Option<bool> {
-        if self.has_high_priority_signal() || self.signal_count == 0 {
-            return None;
+        match self.front_signal()? {
+            Signal::Monitor {
+                registered_name, ..
+            } => Some(registered_name.is_some()),
+            _ => None,
         }
-        self.entries
-            .iter()
-            .skip(self.signal_floor)
-            .find_map(|entry| match entry {
-                InboxEntry::Signal(signal) => Some(match &**signal {
-                    Signal::Monitor {
-                        registered_name, ..
-                    } => Some(registered_name.is_some()),
-                    _ => None,
-                }),
-                InboxEntry::Message { .. } => None,
-            })
-            .flatten()
     }
 
     /// Snapshot the next link identity and inherited sessions without consuming it.
@@ -16187,18 +16160,7 @@ impl Inbox {
         )>,
         dreamvm_trace::registry::SelectedTraceePublicationRejection,
     > {
-        if self.has_high_priority_signal() || self.signal_count == 0 {
-            return Ok(None);
-        }
-        let signal = self
-            .entries
-            .iter()
-            .skip(self.signal_floor)
-            .find_map(|entry| match entry {
-                InboxEntry::Signal(signal) => Some(&**signal),
-                InboxEntry::Message { .. } => None,
-            });
-        match signal {
+        match self.front_signal() {
             Some(Signal::Link {
                 from,
                 trace_inheritance,
@@ -16217,20 +16179,10 @@ impl Inbox {
     #[must_use]
     #[doc(hidden)]
     pub fn next_signal_selected_unlink_source(&self) -> Option<(dreamvm_term::Pid, u64)> {
-        if self.has_high_priority_signal() || self.signal_count == 0 {
-            return None;
+        match self.front_signal()? {
+            Signal::Unlink { from, id } => Some((from.clone(), *id)),
+            _ => None,
         }
-        self.entries
-            .iter()
-            .skip(self.signal_floor)
-            .find_map(|entry| match entry {
-                InboxEntry::Signal(signal) => Some(match &**signal {
-                    Signal::Unlink { from, id } => Some((from.clone(), *id)),
-                    _ => None,
-                }),
-                InboxEntry::Message { .. } => None,
-            })
-            .flatten()
     }
 
     /// Whether the next ordinary signal needs the selected owner signal fold.
@@ -16239,43 +16191,25 @@ impl Inbox {
     /// therefore prevents admission until the owner has applied it.
     #[must_use]
     pub(crate) fn next_signal_is_resident_fold_candidate(&self) -> bool {
-        if self.has_high_priority_signal() || self.signal_count == 0 {
-            return false;
-        }
-        self.entries
-            .iter()
-            .skip(self.signal_floor)
-            .find_map(|entry| match entry {
-                InboxEntry::Signal(signal) => Some(matches!(
-                    &**signal,
-                    Signal::Exit { .. }
-                        | Signal::PortExit { .. }
-                        | Signal::Down { .. }
-                        | Signal::TimeOffsetChange { .. }
-                        | Signal::AliasMsg { .. }
-                        | Signal::ProcessSuspensionRequest { .. }
-                )),
-                InboxEntry::Message { .. } => None,
-            })
-            .unwrap_or(false)
+        matches!(
+            self.front_signal(),
+            Some(
+                Signal::Exit { .. }
+                    | Signal::PortExit { .. }
+                    | Signal::Down { .. }
+                    | Signal::TimeOffsetChange { .. }
+                    | Signal::AliasMsg { .. }
+                    | Signal::ProcessSuspensionRequest { .. }
+            )
+        )
     }
 
     /// Return the generation of the next ordinary signal-fold placeholder.
     pub(crate) fn next_resident_signal_fold_placeholder(&self) -> Option<core::num::NonZeroU64> {
-        if self.has_high_priority_signal() || self.signal_count == 0 {
-            return None;
+        match self.front_signal()? {
+            Signal::ResidentSignalFold { generation } => Some(*generation),
+            _ => None,
         }
-        self.entries
-            .iter()
-            .skip(self.signal_floor)
-            .find_map(|entry| match entry {
-                InboxEntry::Signal(signal) => match signal.as_ref() {
-                    Signal::ResidentSignalFold { generation } => Some(Some(*generation)),
-                    _ => Some(None),
-                },
-                InboxEntry::Message { .. } => None,
-            })
-            .flatten()
     }
 
     /// Move the next preclassified signal into its process-owned holder.
@@ -16291,16 +16225,10 @@ impl Inbox {
             return None;
         }
         let signal = self
-            .entries
-            .iter_mut()
-            .skip(self.signal_floor)
-            .find_map(|entry| match entry {
-                InboxEntry::Signal(signal) => Some(signal),
-                InboxEntry::Message { .. } => None,
-            })
+            .front_signal_mut()
             .expect("the immutable fold probe retains the first ordinary signal");
         Some(std::mem::replace(
-            signal.as_mut(),
+            signal,
             Signal::ResidentSignalFold { generation },
         ))
     }
