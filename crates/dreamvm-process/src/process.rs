@@ -3702,6 +3702,7 @@ pub enum ResidentSignalFoldSnapshot {
     },
     AliasMessage {
         alias: DreamRef,
+        from: dreamvm_resources::SelectedMessageFrom,
         priority: bool,
     },
 }
@@ -6598,9 +6599,13 @@ impl Process {
                 }
             }
             Signal::AliasMsg {
-                alias, priority, ..
+                alias,
+                from,
+                priority,
+                ..
             } => ResidentSignalFoldSnapshot::AliasMessage {
                 alias: alias.clone(),
+                from: from.clone(),
                 priority: *priority,
             },
             _ => unreachable!("one signal-fold holder retains a classified signal"),
@@ -6834,14 +6839,15 @@ impl Process {
         &mut self,
         request: ResidentSignalFoldRequest,
         priority: bool,
-    ) -> Result<(), ()> {
+    ) -> Result<crate::inbox::SelectedInboxMessageBookmark, ()> {
         let message = self.with_resident_signal_fold(request, |signal| match signal {
             Signal::AliasMsg { msg, .. } => Ok(msg.word()),
             _ => Err(()),
         })??;
         let publication = self.reserve_resident_signal_fold_publication(request, priority, None)?;
+        let bookmark = publication.selected_message_bookmark();
         self.publish_resident_signal_fold(request, publication, message);
-        Ok(())
+        Ok(bookmark)
     }
 
     /// Cancel one unchanged message terminal reservation.
@@ -12016,6 +12022,7 @@ mod migration_tests {
             .expect("the fixture VM mints one alias identity");
         let recipe = ResidentSignalPublicationRecipe::alias_message(
             alias,
+            dreamvm_resources::SelectedMessageFrom::Process(process.pid.clone()),
             roots,
             crate::inbox::ResidentStagedSeqTrace::Live(metadata),
             false,

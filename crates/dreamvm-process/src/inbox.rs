@@ -687,6 +687,7 @@ impl ResidentOwnedSendPayload {
     pub fn into_alias_signal(
         self,
         alias: Ref,
+        from: dreamvm_resources::SelectedMessageFrom,
         priority: bool,
     ) -> Result<ResidentSignalPublicationRecipe, Self> {
         let root_count = 1 + usize::from(self.token.is_some());
@@ -707,6 +708,7 @@ impl ResidentOwnedSendPayload {
             roots: Some(ResidentSignalOwnedRoots::Batch(roots)),
             kind: ResidentSignalRecipeKind::AliasMessage {
                 alias,
+                from,
                 token,
                 priority,
             },
@@ -718,6 +720,7 @@ impl ResidentOwnedSendPayload {
     pub fn into_alias_signal_with_storage(
         self,
         alias: Ref,
+        from: dreamvm_resources::SelectedMessageFrom,
         priority: bool,
         mut roots: Vec<OwnedTerm>,
     ) -> ResidentSignalPublicationRecipe {
@@ -736,6 +739,7 @@ impl ResidentOwnedSendPayload {
             roots: Some(ResidentSignalOwnedRoots::Batch(roots)),
             kind: ResidentSignalRecipeKind::AliasMessage {
                 alias,
+                from,
                 token,
                 priority,
             },
@@ -4293,6 +4297,7 @@ enum ResidentSignalRecipeKind {
     },
     AliasMessage {
         alias: Ref,
+        from: dreamvm_resources::SelectedMessageFrom,
         token: ResidentStagedSeqTrace,
         priority: bool,
     },
@@ -4352,6 +4357,7 @@ enum PreparedOneRootSignal {
     },
     AliasMessage {
         alias: Ref,
+        from: dreamvm_resources::SelectedMessageFrom,
         token: PreparedScalarMessageToken,
         priority: bool,
     },
@@ -4390,6 +4396,7 @@ enum PreparedTwoRootSignal {
     },
     AliasMessageAndTrace {
         alias: Ref,
+        from: dreamvm_resources::SelectedMessageFrom,
         metadata: ResidentSeqTraceMetadata,
         priority: bool,
     },
@@ -4542,10 +4549,12 @@ impl PreparedSignalTarget {
                 }
                 PreparedOneRootSignal::AliasMessage {
                     alias,
+                    from,
                     token,
                     priority,
                 } => ResidentSignalRecipeKind::AliasMessage {
                     alias,
+                    from,
                     token: match token {
                         PreparedScalarMessageToken::Preserve => ResidentStagedSeqTrace::Preserve,
                         PreparedScalarMessageToken::Reset => ResidentStagedSeqTrace::Reset,
@@ -4588,10 +4597,12 @@ impl PreparedSignalTarget {
                 },
                 PreparedTwoRootSignal::AliasMessageAndTrace {
                     alias,
+                    from,
                     metadata,
                     priority,
                 } => ResidentSignalRecipeKind::AliasMessage {
                     alias,
+                    from,
                     token: ResidentStagedSeqTrace::Live(metadata),
                     priority,
                 },
@@ -4676,10 +4687,12 @@ impl PreparedOneRootSignal {
             },
             Self::AliasMessage {
                 alias,
+                from,
                 token,
                 priority,
             } => Signal::AliasMsg {
                 alias,
+                from,
                 msg: crate::signal_queue::ResidentSignalRoot::unpublished(root),
                 token: match token {
                     PreparedScalarMessageToken::Preserve => ResidentInboxMsgToken::Undefined,
@@ -4728,10 +4741,12 @@ impl PreparedTwoRootSignal {
             },
             Self::AliasMessageAndTrace {
                 alias,
+                from,
                 metadata,
                 priority,
             } => Signal::AliasMsg {
                 alias,
+                from,
                 msg: crate::signal_queue::ResidentSignalRoot::unpublished(first),
                 token: ResidentInboxMsgToken::Token(ResidentSeqTraceToken {
                     label: second,
@@ -5352,6 +5367,7 @@ impl ResidentSignalPublicationRecipe {
     )]
     pub(crate) fn alias_message(
         alias: Ref,
+        from: dreamvm_resources::SelectedMessageFrom,
         roots: OwnedTermCohort,
         token: ResidentStagedSeqTrace,
         priority: bool,
@@ -5362,6 +5378,7 @@ impl ResidentSignalPublicationRecipe {
             expected,
             ResidentSignalRecipeKind::AliasMessage {
                 alias,
+                from,
                 token,
                 priority,
             },
@@ -5688,6 +5705,7 @@ impl ResidentSignalPublicationRecipe {
             },
             ResidentSignalRecipeKind::AliasMessage {
                 alias,
+                from,
                 token,
                 priority,
             } => match token {
@@ -5695,6 +5713,7 @@ impl ResidentSignalPublicationRecipe {
                     storage,
                     purpose: PreparedOneRootSignal::AliasMessage {
                         alias,
+                        from,
                         token: PreparedScalarMessageToken::Preserve,
                         priority,
                     },
@@ -5703,6 +5722,7 @@ impl ResidentSignalPublicationRecipe {
                     storage,
                     purpose: PreparedOneRootSignal::AliasMessage {
                         alias,
+                        from,
                         token: PreparedScalarMessageToken::Reset,
                         priority,
                     },
@@ -5711,6 +5731,7 @@ impl ResidentSignalPublicationRecipe {
                     storage,
                     purpose: PreparedTwoRootSignal::AliasMessageAndTrace {
                         alias,
+                        from,
                         metadata,
                         priority,
                     },
@@ -5762,10 +5783,12 @@ impl ResidentSignalPublicationRecipe {
             }
             ResidentSignalRecipeKind::AliasMessage {
                 alias,
+                from,
                 token,
                 priority,
             } => {
                 let _: &Ref = alias;
+                let _: &dreamvm_resources::SelectedMessageFrom = from;
                 let _: &ResidentStagedSeqTrace = token;
                 let _: &bool = priority;
             }
@@ -5861,6 +5884,17 @@ pub struct ResidentSignalFoldPublicationReservation {
     monitor_down: Option<ResidentMonitorDownMessageBox>,
     priority: bool,
     root_count: usize,
+}
+
+impl ResidentSignalFoldPublicationReservation {
+    /// Exact identity of the message reserved by this signal conversion.
+    #[doc(hidden)]
+    pub fn selected_message_bookmark(&self) -> SelectedInboxMessageBookmark {
+        SelectedInboxMessageBookmark {
+            priority: self.priority,
+            epoch: self.reservation.epoch,
+        }
+    }
 }
 
 /// Precommit rejection of an exact resident inbox publication credit.
@@ -13361,6 +13395,7 @@ impl Inbox {
     pub fn prepare_owner_local_alias_signal(
         &mut self,
         alias: Ref,
+        from: dreamvm_resources::SelectedMessageFrom,
         priority: bool,
     ) -> Result<PreparedOwnerLocalAliasSignal<'_>, ()> {
         let after_signal_count = self.signal_count.checked_add(1).ok_or(())?;
@@ -13379,6 +13414,7 @@ impl Inbox {
             storage: PreparedSignalTarget::storage(),
             purpose: PreparedOneRootSignal::AliasMessage {
                 alias,
+                from,
                 token: PreparedScalarMessageToken::Reset,
                 priority,
             },

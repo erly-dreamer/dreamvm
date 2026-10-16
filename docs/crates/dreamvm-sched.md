@@ -7068,3 +7068,11 @@ resident observation. That classification grants no lease authority: host
 restore-capacity admission, fresh resident withdrawal, post-lease callback
 qualification, diagnostic retries and retirement retain their existing gates.
 Original Rust ancestry is inspected only for a terminal settlement.
+
+Process-alias message conversion retains the original sender in its existing
+signal recipe. After alias liveness and reply policy are validated, the
+receiver prepares the ordinary receive-trace routes and exact message credit
+before publishing its already resident payload. The original bookmark gates
+later arrivals and signal changes until the existing trace service settles
+that cohort. Priority and sequential-token roots follow the same conversion;
+no alias-specific trace queue or copied payload is introduced.

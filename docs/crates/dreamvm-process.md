@@ -51,8 +51,11 @@ custody. The receiver still checks alias liveness and priority in signal order.
 The borrowed Inbox retains its empty arrival frontier and exact publication
 snapshot until copy and publication finish; refusal leaves no signal visible.
 
-An alias fold transfers its already resident payload and token roots into the
-original Inbox message reservation. The caller retains the ordered alias
+An alias recipe and resident signal retain the original message sender as
+canonical scalar metadata. An alias fold transfers its already resident
+payload and token roots into the original Inbox message reservation. Its
+publication returns the exact message bookmark so the scheduler can install
+the preadmitted receive trace under the same terminal. The caller retains the ordered alias
 liveness, reply-demonitor and priority checks. No temporary tuple or heap build
 is needed for this holder change; refusal keeps the exact signal placeholder
 and roots available for retry.

@@ -25580,6 +25580,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return Ok(route);
         }
         let lease = self.context.state.term_domain_lease();
+        let sender = self.process().pid.clone();
         let mut published = false;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let result = self.context.residents.with_stopped_send_peer_terms(
@@ -25593,7 +25594,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .with_empty_owner_local_arrival_frontier(|peer| {
                             let prepared = peer
                                 .inbox
-                                .prepare_owner_local_alias_signal(alias.clone(), priority)
+                                .prepare_owner_local_alias_signal(
+                                    alias.clone(),
+                                    dreamvm_resources::SelectedMessageFrom::Process(sender.clone()),
+                                    priority,
+                                )
                                 .ok()?;
                             target
                                 .with_prepared_resident_graph_copy(
@@ -81495,6 +81500,7 @@ impl ProcessKernel {
     /// lifetime check. The immutable source stays with the caller on refusal.
     fn prepare_selected_off_vm_alias_message(
         &self,
+        from: &DreamPid,
         alias: &DreamRef,
         message: &OwnedTerm,
     ) -> Result<Option<(DreamPid, dreamvm_process::PreparedResidentSignalDelivery)>, ()> {
@@ -81507,7 +81513,12 @@ impl ProcessKernel {
         let mut roots = Vec::new();
         roots.try_reserve_exact(1).map_err(|_| ())?;
         let recipe = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message.clone())
-            .into_alias_signal_with_storage(alias.clone(), false, roots);
+            .into_alias_signal_with_storage(
+                alias.clone(),
+                dreamvm_resources::SelectedMessageFrom::Process(from.clone()),
+                false,
+                roots,
+            );
         match route.prepare_signal_recipe_recover(recipe) {
             Ok(delivery) => Ok(Some((target, delivery))),
             Err((route, recipe)) => {
@@ -81536,7 +81547,7 @@ impl ProcessKernel {
             });
             true
         };
-        match self.prepare_selected_off_vm_alias_message(&alias, &message) {
+        match self.prepare_selected_off_vm_alias_message(&from, &alias, &message) {
             Ok(Some((_, delivery))) => {
                 let committed = self.with_resident_owner(|owner| {
                     dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
@@ -81588,7 +81599,7 @@ impl ProcessKernel {
             true
         };
         let (target, delivery) =
-            match self.prepare_selected_off_vm_alias_message(&destination_alias, &message) {
+            match self.prepare_selected_off_vm_alias_message(&from, &destination_alias, &message) {
                 Ok(Some(prepared)) => prepared,
                 Ok(None) => {
                     self.fail_selected_off_vm_call(&reply_alias, "noproc");
@@ -81876,7 +81887,12 @@ impl ProcessKernel {
         let payload =
             dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message.clone());
         let delivery = if let Some(alias) = alias {
-            let recipe = payload.into_alias_signal_with_storage(alias, false, roles);
+            let recipe = payload.into_alias_signal_with_storage(
+                alias,
+                dreamvm_resources::SelectedMessageFrom::Process(from.clone()),
+                false,
+                roles,
+            );
             match route.prepare_signal_recipe_recover(recipe) {
                 Ok(delivery) => delivery,
                 Err((route, recipe)) => {
@@ -90413,6 +90429,18 @@ impl ProcessKernel {
         {
             return SelectedSignalFoldService::Absent;
         }
+        #[cfg(feature = "beam")]
+        if self
+            .with_resident(
+                pid,
+                dreamvm_process::Process::has_selected_receive_trace_holder,
+            )
+            .unwrap_or(false)
+        {
+            // The original receive-trace owner settles this accepted message
+            // before another signal can change its route or consume its roots.
+            return SelectedSignalFoldService::Retry;
+        }
         // Ordinary folds remove physical Inbox seats. Preserve the exact
         // selected receive coordinate until its original task commits removal.
         // Front direct kill keeps the preceding scalar path.
@@ -90734,7 +90762,11 @@ impl ProcessKernel {
                     SelectedSignalFoldService::Exited
                 }
             }
-            ResidentSignalFoldSnapshot::AliasMessage { alias, priority } => {
+            ResidentSignalFoldSnapshot::AliasMessage {
+                alias,
+                from,
+                priority,
+            } => {
                 if self.state().resolve_alias(&alias).as_ref() != Some(resident_pid) {
                     let _ = self.with_resident_mut(pid, |process| {
                         process.take_discarded_resident_signal_fold(request)
@@ -90746,8 +90778,30 @@ impl ProcessKernel {
                     Err(()) => return SelectedSignalFoldService::Retry,
                 };
                 let priority = priority && self.state().is_priority_alias(&alias);
+                #[cfg(feature = "beam")]
+                let receive_vm = self.vm_registries.clone();
+                #[cfg(not(feature = "beam"))]
+                let _ = from;
                 let outcome = match self.with_resident_mut(pid, |process| {
-                    process.publish_resident_alias_signal_fold(request, priority)
+                    #[cfg(feature = "beam")]
+                    let routes =
+                        prepare_selected_receive_trace_routes(receive_vm.as_deref(), process)?;
+                    let bookmark = process.publish_resident_alias_signal_fold(request, priority)?;
+                    #[cfg(feature = "beam")]
+                    if !routes.is_empty() {
+                        process.install_selected_receive_trace_holder(
+                            dreamvm_process::SelectedPendingReceiveTrace {
+                                bookmark,
+                                from,
+                                routes,
+                                message_source: None,
+                                batch_prepared: false,
+                            },
+                        );
+                    }
+                    #[cfg(not(feature = "beam"))]
+                    let _ = bookmark;
+                    Ok::<(), ()>(())
                 }) {
                     Some(Ok(())) => ResidentSignalFoldSliceOutcome::Installed {
                         retirement_incident: false,
@@ -100759,9 +100813,12 @@ impl ProcessKernel {
         let payload =
             dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message.clone());
         let delivery = if let Some(alias) = alias {
-            match route.prepare_signal_recipe_recover(
-                payload.into_alias_signal_with_storage(alias, false, roles),
-            ) {
+            match route.prepare_signal_recipe_recover(payload.into_alias_signal_with_storage(
+                alias,
+                dreamvm_resources::SelectedMessageFrom::Process(pid.clone()),
+                false,
+                roles,
+            )) {
                 Ok(delivery) => delivery,
                 Err((route, recipe)) => {
                     if let Some(incident) = retire_selected_send_values((route, recipe)) {

@@ -590,6 +590,8 @@ pub enum Signal {
         /// The alias reference the message was sent to. Re-checked against the
         /// node-global alias table at drain to decide convert-or-drop.
         alias: dreamvm_term::Ref,
+        /// Original sender used by the existing receive-trace matcher.
+        from: dreamvm_resources::SelectedMessageFrom,
 
         /// Resident alias message payload.
         msg: ResidentSignalRoot,
@@ -808,11 +810,13 @@ impl Signal {
             }
             Self::AliasMsg {
                 alias,
+                from,
                 msg,
                 token,
                 priority,
             } => {
                 let _: &Ref = alias;
+                let _: &dreamvm_resources::SelectedMessageFrom = from;
 
                 let _: &ResidentSignalRoot = msg;
 

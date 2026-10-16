@@ -2263,7 +2263,12 @@ impl PendingResidentSendDestination {
                 roots,
             } => PendingResidentSendPayload::AliasSignal {
                 route,
-                recipe: payload.into_alias_signal_with_storage(alias, priority, roots),
+                recipe: payload.into_alias_signal_with_storage(
+                    alias,
+                    dreamvm_resources::SelectedMessageFrom::Process(sender),
+                    priority,
+                    roots,
+                ),
             },
             Self::ChannelAlias { reservation } => PendingResidentSendPayload::ChannelAlias {
                 reservation,
