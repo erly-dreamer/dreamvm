@@ -3075,6 +3075,7 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::SocketSendfileDuplication(_)
                     | SelectedProcessBifEffect::ProcessLiveness { .. }
                     | SelectedProcessBifEffect::ProcessSuspension { .. }
+                    | SelectedProcessBifEffect::RecipientTimer { .. }
                     | SelectedProcessBifEffect::Introspection { .. }
                     | SelectedProcessBifEffect::RemoteTimerAccess { .. },
                 ),
