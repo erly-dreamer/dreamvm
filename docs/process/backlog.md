@@ -55,6 +55,34 @@ oracles. Confirm temporary allocation removal with populated builders and
 multiple queued messages; any nontrivial performance trade needs matched
 release A/A and interleaved A/B evidence.
 
+### xtask and test-support consolidation
+
+Verified duplication that survives the shared `workspace_root`, `toml_escape`,
+`render_expected_values`, and `rust_files_where` helpers:
+
+- Oracle generators (`crates/xtask/src/oracle/`): the `gen_*` / `verify_*`
+  pair and the `build_*` preamble (mise probe, pinned OTP version, committed
+  file read) repeat across about fourteen generators, and eight more
+  `render_toml` bodies (asn1, bif, crypto, interp, lists, maps, zlib, zstd)
+  have shapes that differ only in how captures are keyed. Replace them with one
+  driver in `oracle/mod.rs` that takes the per-generator input and projection
+  hooks. ADR 0008 requires the gen/verify shape, not the copies.
+- Source enumerators: `fixtures.rs`, `surface_inventory.rs`,
+  `check_test_deadlines.rs`, `check_doc_style.rs`, `check_runtime_shims.rs`,
+  `check_facade_aliases.rs`, `check_process_exit_callers.rs`,
+  `version_stamps.rs`, and `bif_gap_sweep.rs` each walk Rust sources with
+  slightly different include and exclude rules. Fold them onto
+  `workspace::rust_files_where`.
+- `SELECTED_PROCESS_BIF_REGISTRY` and `SelectedProcessBifRegistration` in
+  `dreamvm-bif-erlang` carry a convergence-era adjective. Rename to
+  `PROCESS_BIF_REGISTRY` / `ProcessBifRegistration` in one commit spanning
+  `dreamvm-bif-erlang`, `dreamvm`, and xtask.
+- `dreamvm-test-harness::compare_etf_map_keys` re-derives OTP's exact-mode key
+  order that `erly-etf` already implements privately. Expose
+  `compare_terms_exact(a, b)` (a free function beside `compare_terms`, no
+  `Ord` impl) from erly-etf in an erly worktree, then delete the harness copy
+  and let `canonical_etf_map` sort and dedup with it.
+
 ### Completion wrapper and filesystem retry allocation candidates
 
 Two verified low-priority costs remain in `dreamvm-error`; neither candidate

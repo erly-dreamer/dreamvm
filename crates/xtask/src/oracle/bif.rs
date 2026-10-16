@@ -47,7 +47,9 @@
 use std::collections::HashMap;
 use std::process::Command;
 
-use super::{compile_term_formatter, mise_available, read_pinned_otp_version, workspace_root};
+use super::{
+    compile_term_formatter, mise_available, read_pinned_otp_version, toml_escape, workspace_root,
+};
 
 /// The committed BIF oracle path, relative to the workspace root.
 const BIF_ORACLE_REL: &str = "crates/dreamvm-bif-erlang/tests/oracles/bif_oracle.toml";
@@ -360,9 +362,4 @@ fn render_toml(
     }
 
     Ok(out)
-}
-
-/// Escape a captured term for embedding in a double-quoted TOML basic string.
-fn toml_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
 }

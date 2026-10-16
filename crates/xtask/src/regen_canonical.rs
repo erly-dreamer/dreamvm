@@ -30,9 +30,9 @@
 use std::path::Path;
 use std::process::Command;
 
-use crate::oracle::workspace_root;
 use crate::run_external_preflight_stage;
 use crate::run_preflight_stage;
+use crate::workspace::workspace_root;
 
 pub fn regen() -> Result<(), String> {
     let root = workspace_root()?;
@@ -136,4 +136,28 @@ fn run_r4_releases_oracle(root: &Path) -> Result<(), String> {
         "mise",
         &["exec", "--", "escript", &escript.to_string_lossy()],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ORACLE_GENERATORS;
+
+    /// A new `gen-*-oracle` subcommand must be added to `ORACLE_GENERATORS`, or
+    /// explicitly named here as one `regen-canonical` runs elsewhere.
+    #[test]
+    fn every_dispatched_writing_oracle_generator_is_regenerated() {
+        const NOT_WRITERS: &[&str] = &["gen-all-oracles", "gen-loader-oracle"];
+        let source = include_str!("main.rs");
+        let dispatch =
+            &source[source.find("fn main()").unwrap()..source.find("fn exit_on_err").unwrap()];
+        let mut dispatched: Vec<&str> = dispatch
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("Some(\""))
+            .filter_map(|rest| rest.split('"').next())
+            .filter(|name| name.starts_with("gen-") && name.ends_with("-oracle"))
+            .filter(|name| !NOT_WRITERS.contains(name))
+            .collect();
+        dispatched.sort_unstable();
+        assert_eq!(dispatched, ORACLE_GENERATORS);
+    }
 }

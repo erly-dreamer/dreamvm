@@ -133,7 +133,7 @@ impl InventoryOptions {
     }
 }
 
-fn option_value<'a>(args: &'a [String], index: &mut usize) -> Result<&'a str, String> {
+pub(crate) fn option_value<'a>(args: &'a [String], index: &mut usize) -> Result<&'a str, String> {
     *index += 1;
     args.get(*index)
         .map(String::as_str)

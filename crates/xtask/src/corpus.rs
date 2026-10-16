@@ -44,8 +44,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crate::oracle::workspace_root;
 use crate::otp_matrix::OtpMatrix;
+use crate::workspace::workspace_root;
 
 /// Where the committed per-case baselines live, one file per suite, under a
 /// directory tree that mirrors the upstream corpus.
@@ -846,7 +846,7 @@ fn run_suite(
         // Retries its port: several suites harvesting at once can be handed the
         // same "free" port between choosing it and binding it.
         Some(
-            dreamvm_test_toolchain::SpawnedEpmd::start_on_free_port(&otp, 8, false)
+            dreamvm_test_toolchain::SpawnedEpmd::start_on_free_port(&otp, 8)
                 .map_err(|e| e.to_string())?,
         )
     } else {
@@ -1791,17 +1791,20 @@ struct RecordedDream {
     reasons: BTreeMap<String, String>,
 }
 
+/// The `[[suite]]` entry named `name` in a parsed baseline.
+fn suite_entry<'a>(baseline: &'a toml::Value, name: &str) -> Option<&'a toml::Value> {
+    baseline
+        .get("suite")
+        .and_then(toml::Value::as_array)?
+        .iter()
+        .find(|entry| entry.get("name").and_then(toml::Value::as_str) == Some(name))
+}
+
 /// Recorded DREAM verdicts and reasons for one suite.
 fn parse_baseline(text: &str, suite: &str) -> Result<RecordedDream, String> {
     let value: toml::Value = toml::from_str(text).map_err(|e| format!("parsing baseline: {e}"))?;
-    let suites = value
-        .get("suite")
-        .and_then(toml::Value::as_array)
-        .ok_or("baseline has no [[suite]] entries")?;
-    let entry = suites
-        .iter()
-        .find(|entry| entry.get("name").and_then(toml::Value::as_str) == Some(suite))
-        .ok_or_else(|| format!("baseline has no entry for {suite}"))?;
+    let entry = suite_entry(&value, suite)
+        .ok_or_else(|| format!("baseline has no [[suite]] entry for {suite}"))?;
     let cases = entry
         .get("dream")
         .and_then(toml::Value::as_table)
@@ -3199,15 +3202,8 @@ fn read_suite_status(root: &Path, suite: &SuiteId) -> Result<SuiteStatus, String
 /// One suite's row on the status page, computed from its baseline text alone.
 fn suite_status(text: &str, suite: &SuiteId) -> Result<SuiteStatus, String> {
     let parsed: toml::Value = toml::from_str(text).map_err(|e| format!("parsing: {e}"))?;
-    let entry = parsed
-        .get("suite")
-        .and_then(toml::Value::as_array)
-        .and_then(|entries| {
-            entries
-                .iter()
-                .find(|entry| entry.get("name").and_then(toml::Value::as_str) == Some(suite.name()))
-        })
-        .ok_or_else(|| format!("no entry for {suite}"))?;
+    let entry =
+        suite_entry(&parsed, suite.name()).ok_or_else(|| format!("no entry for {suite}"))?;
     let cases = entry
         .get("dream")
         .and_then(toml::Value::as_table)
@@ -3958,15 +3954,7 @@ fn engine_case_asymmetry(text: &str, suite: &SuiteId) -> Result<Option<String>, 
     }
     let parsed: toml::Value =
         toml::from_str(text).map_err(|e| format!("{}: parsing: {e}", suite.qualified()))?;
-    let Some(entry) = parsed
-        .get("suite")
-        .and_then(toml::Value::as_array)
-        .and_then(|entries| {
-            entries
-                .iter()
-                .find(|entry| entry.get("name").and_then(toml::Value::as_str) == Some(suite.name()))
-        })
-    else {
+    let Some(entry) = suite_entry(&parsed, suite.name()) else {
         return Ok(None);
     };
     let cases = |key: &str| -> BTreeSet<String> {

@@ -115,9 +115,8 @@
 //!                             PARTIAL regenerator: app-not-loaded / set_env
 //!                             round-trip subset authored from OTP, state-
 //!                             dependent entries curated. gen-all-oracles runs
-//!                             it in verify-only mode)
-//!                             ADR 0012: crate removed from main; oracle preserved for
-//!                             potential rust-ac branch revival, run against live OTP.
+//!                             it in verify-only mode; consumed by
+//!                             crates/dreamvm/tests/application_oracle_conformance.rs)
 //!   dreamvm-logging        -- gen-logger-oracle   (logger_oracle.toml)
 //!
 //! Conditionally-live oracles (require external build; skip gracefully when unavailable):

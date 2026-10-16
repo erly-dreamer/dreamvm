@@ -57,8 +57,9 @@
 //!
 //! `cargo xtask check-doc-style` runs in `just gate` and in `just preflight`.
 
+use crate::workspace::workspace_root;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 const BASELINE: &str = "crates/xtask/doc-style-baseline.txt";
@@ -139,16 +140,6 @@ pub fn cmd_check_doc_style() -> Result<(), String> {
         msg.push('\n');
     }
     Err(msg)
-}
-
-/// Locate the workspace root by walking up from the xtask manifest directory.
-fn workspace_root() -> Result<PathBuf, String> {
-    let xtask_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    xtask_dir
-        .ancestors()
-        .find(|p| p.join("Cargo.toml").is_file() && p.join("crates").is_dir())
-        .ok_or_else(|| "could not locate workspace root from xtask CARGO_MANIFEST_DIR".to_string())
-        .map(|p| p.to_path_buf())
 }
 
 /// Tracked markdown on the documentation ladder: everything under `docs/`,

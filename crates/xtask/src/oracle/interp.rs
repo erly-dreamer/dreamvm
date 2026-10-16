@@ -62,7 +62,9 @@
 use std::collections::HashMap;
 use std::process::Command;
 
-use super::{compile_term_formatter, mise_available, read_pinned_otp_version, workspace_root};
+use super::{
+    compile_term_formatter, mise_available, read_pinned_otp_version, toml_escape, workspace_root,
+};
 
 /// The committed interp oracle path, relative to the workspace root.
 const INTERP_ORACLE_REL: &str = "crates/dreamvm-interp/tests/oracles/interp_oracle.toml";
@@ -453,12 +455,4 @@ fn render_toml(
     }
 
     Ok(out)
-}
-
-/// Escape a captured term for embedding in a double-quoted TOML basic string.
-/// OTP `~p` output for the terms in this oracle contains `"` (inside binaries
-/// like `<<"GET">>`) and backslashes only rarely; escape both to keep the TOML
-/// valid and byte-stable.
-fn toml_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
 }

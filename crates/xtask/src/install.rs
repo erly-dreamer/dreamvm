@@ -73,6 +73,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::oracle::read_pinned_otp_version;
+use crate::workspace::workspace_root;
+
 /// Entry point called from `main.rs`.
 pub fn cmd_install(args: &[String]) -> Result<(), String> {
     // Parse --prefix and --vsn from args.
@@ -130,71 +133,23 @@ fn home_dir() -> Result<PathBuf, String> {
 
 /// Read the `version` field from the workspace root `Cargo.toml`.
 fn workspace_version() -> Result<String, String> {
-    // Cargo sets CARGO_MANIFEST_DIR for the xtask crate.  Walk up to the
-    // workspace root (two levels up from crates/xtask).
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
-    let workspace_toml = if manifest_dir.is_empty() {
-        // Fallback: try the current directory chain.
-        find_workspace_toml()?
-    } else {
-        // CARGO_MANIFEST_DIR is .../crates/xtask; workspace root is two up.
-        PathBuf::from(&manifest_dir)
-            .parent()
-            .and_then(|p| p.parent())
-            .map(|p| p.join("Cargo.toml"))
-            .ok_or_else(|| {
-                "cannot navigate to workspace root from CARGO_MANIFEST_DIR".to_string()
-            })?
-    };
-
+    let workspace_toml = workspace_root()?.join("Cargo.toml");
     let text = fs::read_to_string(&workspace_toml)
         .map_err(|e| format!("cannot read {}: {e}", workspace_toml.display()))?;
-
-    // Simple line-by-line search: find `version = "..."` in the [workspace.package] section.
-    // We avoid pulling in a TOML parser to keep xtask deps minimal.
-    // The workspace Cargo.toml has a `[workspace.package]` table with `version = "..."`.
-    let mut in_workspace_package = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed == "[workspace.package]" {
-            in_workspace_package = true;
-            continue;
-        }
-        if trimmed.starts_with('[') && trimmed != "[workspace.package]" {
-            in_workspace_package = false;
-        }
-        if in_workspace_package && let Some(rest) = trimmed.strip_prefix("version") {
-            let rest = rest.trim();
-            if let Some(rest) = rest.strip_prefix('=') {
-                let v = rest.trim().trim_matches('"');
-                if !v.is_empty() {
-                    return Ok(v.to_string());
-                }
-            }
-        }
-    }
-
-    Err(format!(
-        "could not find version in [workspace.package] in {}",
-        workspace_toml.display()
-    ))
-}
-
-fn find_workspace_toml() -> Result<PathBuf, String> {
-    let mut dir = std::env::current_dir().map_err(|e| format!("cannot get current dir: {e}"))?;
-    loop {
-        let candidate = dir.join("Cargo.toml");
-        if candidate.exists() {
-            let text = fs::read_to_string(&candidate)
-                .map_err(|e| format!("cannot read {}: {e}", candidate.display()))?;
-            if text.contains("[workspace]") {
-                return Ok(candidate);
-            }
-        }
-        if !dir.pop() {
-            return Err("cannot find workspace Cargo.toml".to_string());
-        }
-    }
+    let manifest: toml::Value = toml::from_str(&text)
+        .map_err(|e| format!("cannot parse {}: {e}", workspace_toml.display()))?;
+    manifest
+        .get("workspace")
+        .and_then(|w| w.get("package"))
+        .and_then(|p| p.get("version"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            format!(
+                "could not find version in [workspace.package] in {}",
+                workspace_toml.display()
+            )
+        })
 }
 
 fn run_install(prefix: &Path, vsn: &str) -> Result<(), String> {
@@ -378,60 +333,7 @@ fn install_compat_links(dreamvm: &Path, bin_dir: &Path) -> Result<(), String> {
 /// for DREAM's differential tests (ADR 0008); `mise.toml` is the single source
 /// of truth for the pinned toolchain.
 pub(crate) fn read_mise_otp_version() -> Result<String, String> {
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
-    let mise_toml = if manifest_dir.is_empty() {
-        find_workspace_toml()?
-            .parent()
-            .map(|p| p.join("mise.toml"))
-            .ok_or_else(|| "cannot locate workspace root".to_string())?
-    } else {
-        // CARGO_MANIFEST_DIR is .../crates/xtask; workspace root is two up.
-        PathBuf::from(&manifest_dir)
-            .parent()
-            .and_then(|p| p.parent())
-            .map(|p| p.join("mise.toml"))
-            .ok_or_else(|| {
-                "cannot navigate to workspace root from CARGO_MANIFEST_DIR".to_string()
-            })?
-    };
-
-    let text = fs::read_to_string(&mise_toml)
-        .map_err(|e| format!("cannot read {}: {e}", mise_toml.display()))?;
-
-    parse_mise_otp_version(&text).ok_or_else(|| {
-        format!(
-            "erlang version not found in [tools] section of {}",
-            mise_toml.display()
-        )
-    })
-}
-
-/// Parse the OTP version out of mise.toml text.
-///
-/// Looks for `erlang = "<vsn>"` under the `[tools]` section.
-pub(crate) fn parse_mise_otp_version(text: &str) -> Option<String> {
-    let mut in_tools = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed == "[tools]" {
-            in_tools = true;
-            continue;
-        }
-        // Any new section header ends [tools].
-        if trimmed.starts_with('[') && trimmed != "[tools]" {
-            in_tools = false;
-        }
-        if in_tools && let Some(rest) = trimmed.strip_prefix("erlang") {
-            let rest = rest.trim();
-            if let Some(rest) = rest.strip_prefix('=') {
-                let v = rest.trim().trim_matches('"');
-                if !v.is_empty() {
-                    return Some(v.to_string());
-                }
-            }
-        }
-    }
-    None
+    read_pinned_otp_version(&workspace_root()?)
 }
 
 /// Derive the ERTS version for the given OTP version.
@@ -490,23 +392,16 @@ pub(crate) fn erts_vsn_for_otp(otp_vsn: &str) -> String {
 /// Strategy: use `cargo metadata` to find the workspace root, then
 /// `<workspace_root>/target/release/dreamvm`.
 fn locate_release_binary() -> Result<PathBuf, String> {
-    let output = Command::new("cargo")
-        .args(["metadata", "--format-version", "1", "--no-deps"])
-        .output()
-        .map_err(|e| format!("cargo metadata failed: {e}"))?;
-
-    if !output.status.success() {
-        return Err("cargo metadata returned non-zero exit code".to_string());
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // Extract workspace_root from the JSON using a simple search.
-    // We do not pull in serde_json to avoid adding a new xtask dependency.
     // `target_directory`, not `workspace_root` + "target": a worktree that
     // redirects `target-dir` to a per-slot disk builds nothing in-tree, so the
     // joined guess would report a missing binary that exists.
-    let target_directory = extract_json_string(&stdout, "target_directory")?;
-    let candidate = PathBuf::from(&target_directory)
+    let metadata = cargo_metadata::MetadataCommand::new()
+        .no_deps()
+        .exec()
+        .map_err(|e| format!("cargo metadata failed: {e}"))?;
+    let candidate = metadata
+        .target_directory
+        .as_std_path()
         .join("release")
         .join("dreamvm");
 
@@ -523,16 +418,7 @@ fn locate_release_binary() -> Result<PathBuf, String> {
 
 /// Locate the epmd_shim.sh script in the workspace `scripts/` directory.
 fn locate_epmd_shim() -> Result<PathBuf, String> {
-    let output = Command::new("cargo")
-        .args(["metadata", "--format-version", "1", "--no-deps"])
-        .output()
-        .map_err(|e| format!("cargo metadata failed: {e}"))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let workspace_root = extract_json_string(&stdout, "workspace_root")?;
-    let candidate = PathBuf::from(&workspace_root)
-        .join("scripts")
-        .join("epmd_shim.sh");
+    let candidate = workspace_root()?.join("scripts").join("epmd_shim.sh");
 
     if !candidate.exists() {
         return Err(format!(
@@ -543,55 +429,6 @@ fn locate_epmd_shim() -> Result<PathBuf, String> {
     }
 
     Ok(candidate)
-}
-
-/// Extract the value of a top-level string field from a JSON object.
-///
-/// This is a minimal text scan to avoid adding a JSON parser dependency
-/// to xtask. Matches `"<key>": "<value>"` with optional whitespace.
-fn extract_json_string(json: &str, key: &str) -> Result<String, String> {
-    let needle = format!("\"{key}\"");
-    let pos = json
-        .find(&needle)
-        .ok_or_else(|| format!("key {key:?} not found in cargo metadata output"))?;
-    let after = &json[pos + needle.len()..];
-    let colon_pos = after
-        .find(':')
-        .ok_or_else(|| format!("malformed metadata: no ':' after {key:?}"))?;
-    let value_start = &after[colon_pos + 1..];
-    let trimmed = value_start.trim_start();
-    if !trimmed.starts_with('"') {
-        return Err(format!("value for {key:?} is not a JSON string"));
-    }
-    // Walk the string handling backslash escapes.
-    let mut result = String::new();
-    let mut chars = trimmed[1..].chars();
-    loop {
-        match chars.next() {
-            None => return Err(format!("unterminated JSON string for {key:?}")),
-            Some('"') => break,
-            Some('\\') => {
-                match chars.next() {
-                    Some('n') => result.push('\n'),
-                    Some('t') => result.push('\t'),
-                    Some('r') => result.push('\r'),
-                    Some('"') => result.push('"'),
-                    Some('\\') => result.push('\\'),
-                    Some('/') => result.push('/'),
-                    // \uXXXX: skip for path values (ASCII paths only here).
-                    Some('u') => {
-                        for _ in 0..4 {
-                            chars.next();
-                        }
-                    }
-                    Some(c) => result.push(c),
-                    None => return Err("truncated escape".to_string()),
-                }
-            }
-            Some(c) => result.push(c),
-        }
-    }
-    Ok(result)
 }
 
 /// Create a symlink at `dst` pointing to `target`.
@@ -661,70 +498,6 @@ mod tests {
         prepare_legacy_compat_entries(&bin, &dreamvm, false).unwrap();
 
         assert_eq!(fs::read(bin.join("erl")).unwrap(), b"operator-owned erl");
-    }
-
-    // --- parse_mise_otp_version ---
-
-    /// The pinned OTP version from a realistic mise.toml snippet round-trips
-    /// correctly.  The version string is taken verbatim from the project
-    /// `mise.toml` (OTP 29.0.5 as of the current pin).
-    #[test]
-    fn parse_mise_otp_version_returns_pinned_version() {
-        let toml = r#"
-[tools]
-erlang = "29.0.5"
-elixir = "1.20.2-otp-29"
-gleam = "1.16.0"
-"#;
-        assert_eq!(
-            parse_mise_otp_version(toml),
-            Some("29.0.5".to_string()),
-            "must extract the erlang version from [tools]"
-        );
-    }
-
-    /// A version with a patch component (e.g. 27.3.4.12) is returned as-is.
-    #[test]
-    fn parse_mise_otp_version_handles_patch_component() {
-        let toml = "[tools]\nerlang = \"27.3.4.12\"\n";
-        assert_eq!(
-            parse_mise_otp_version(toml),
-            Some("27.3.4.12".to_string()),
-            "patch-level version must be preserved verbatim"
-        );
-    }
-
-    /// When there is no `[tools]` section the function returns `None`.
-    #[test]
-    fn parse_mise_otp_version_missing_tools_section_returns_none() {
-        let toml = "erlang = \"29.0.5\"\n";
-        assert_eq!(
-            parse_mise_otp_version(toml),
-            None,
-            "erlang key outside [tools] must not match"
-        );
-    }
-
-    /// A `[tools]` section without an `erlang` key returns `None`.
-    #[test]
-    fn parse_mise_otp_version_no_erlang_key_returns_none() {
-        let toml = "[tools]\nelixir = \"1.20.0-otp-29\"\n";
-        assert_eq!(
-            parse_mise_otp_version(toml),
-            None,
-            "missing erlang key must return None"
-        );
-    }
-
-    /// An `erlang` key in a later section after `[tools]` is not matched.
-    #[test]
-    fn parse_mise_otp_version_erlang_in_later_section_is_ignored() {
-        let toml = "[tools]\n[other]\nerlang = \"29.0.5\"\n";
-        assert_eq!(
-            parse_mise_otp_version(toml),
-            None,
-            "erlang key outside [tools] section must not match"
-        );
     }
 
     // --- erts_vsn_for_otp ---

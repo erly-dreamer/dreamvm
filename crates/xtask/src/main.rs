@@ -146,9 +146,6 @@
 //!   file, write nothing) and aggregate results into a single pass/fail report.
 //!   All OTP-backed oracles are attempted regardless of earlier failures.
 //!   Useful for pre-tag verification (Z4) and CI.
-//! - `verify-fixtures`   : verify that every committed `.erl` source matches
-//!   its recorded sha256 in `.provenance.toml`. Read-only; safe for CI.
-//!   Reports mismatches (source edited without re-running gen-fixtures).
 //! - `verify-fixtures-deep [STEM ...]`: recompile Erlang fixtures through the
 //!   pinned pipeline and byte-compare them with the committed `.beam` files.
 //!   Read-only and intentionally opt-in because a full run starts hundreds of
@@ -157,8 +154,7 @@
 //!   against the pinned OTP install's copy (OTP-pin drift check).
 //! - `check-fixture-provenance`: for every `.beam` in the fixture directories,
 //!   assert a provenance entry exists and the `.erl` source SHA-256 matches the
-//!   recorded hash. Beam-centric complement to `verify-fixtures` (which is
-//!   provenance-centric). Wired into `just gate`.
+//!   recorded hash. Wired into `just gate`.
 //! - `refresh-fixture-provenance`: recompute the SHA-256 of every `.erl`
 //!   source and update `.provenance.toml` without recompiling any `.beam`.
 //!   OTP toolchain not required. It accepts new pre-compiled fixtures and
@@ -284,6 +280,7 @@ mod regen_canonical;
 mod surface_inventory;
 mod upstream_corpus;
 mod version_stamps;
+mod workspace;
 
 fn main() {
     // Before anything is spawned. `xtask` starts BEAM emulators that survive
@@ -323,7 +320,6 @@ fn main() {
             let force = args.any(|a| a == "--force");
             exit_on_err(fixtures::cmd_gen_fixtures(force))
         }
-        Some("verify-fixtures") => exit_on_err(fixtures::cmd_verify_fixtures()),
         Some("verify-fixtures-deep") => {
             let filters = args.collect::<Vec<_>>();
             exit_on_err(fixtures::cmd_verify_fixtures_deep(&filters))
@@ -513,6 +509,14 @@ fn usage() {
         "  check-rustler-oracle [--dream-executable PATH] compare Rustler probes with stock BEAM"
     );
     eprintln!("  check-layers      enforce the layered-architecture rule");
+    eprintln!(
+        "  check-version-stamps  every committed oracle/provenance otp_version stamp matches the \
+         mise.toml pin"
+    );
+    eprintln!(
+        "  regen-canonical   regenerate every fixture and oracle against the pinned toolchain, \
+         then check the version stamps"
+    );
     eprintln!("  gen-fixtures      recompile .beam fixtures via the mise-pinned OTP");
     eprintln!("  gen-bif-oracle     regenerate the BIF oracle from pinned OTP (full)");
     eprintln!("  gen-counters-oracle regenerate the counters:* oracle from pinned OTP (full)");
@@ -657,7 +661,6 @@ fn usage() {
          /tmp/dream-wt-* caches. Flags: --dry-run, --strategy merged|ttl|both, \
          --ttl-days N, --keep-current"
     );
-    eprintln!("  verify-fixtures    verify .erl sha256 matches provenance (read-only; CI-safe)");
     eprintln!(
         "  verify-fixtures-deep [STEM ...]  recompile and byte-compare committed Erlang fixtures"
     );
@@ -3213,5 +3216,23 @@ mod tests {
             errors.is_empty(),
             "downward dependency must not produce a violation: {errors:?}"
         );
+    }
+
+    /// The dispatch `match` in `main` is the source of truth for what
+    /// subcommands exist; `usage()` must name every one of them.
+    #[test]
+    fn usage_names_every_dispatched_subcommand() {
+        let source = include_str!("main.rs");
+        let dispatch =
+            &source[source.find("fn main()").unwrap()..source.find("fn exit_on_err").unwrap()];
+        let usage =
+            &source[source.find("fn usage()").unwrap()..source.find("fn cmd_preflight").unwrap()];
+        let missing: Vec<&str> = dispatch
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("Some(\""))
+            .filter_map(|rest| rest.split('"').next())
+            .filter(|name| !usage.contains(name))
+            .collect();
+        assert!(missing.is_empty(), "usage() omits: {missing:?}");
     }
 }

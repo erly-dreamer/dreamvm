@@ -1,3 +1,4 @@
+use crate::workspace::workspace_root;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
@@ -37,7 +38,7 @@ struct HexPackage {
 type ToolPin = (&'static str, String, &'static [&'static str]);
 
 pub(crate) fn prepare_release_dependencies() -> Result<(), String> {
-    let root = workspace_root();
+    let root = workspace_root()?;
     let elixir_root = command_stdout(&root, "mise", &["where", "elixir"])
         .map(PathBuf::from)
         .map_err(|error| {
@@ -89,7 +90,7 @@ fn release_dependencies_need_seed(
 }
 
 pub(crate) fn check_release_prerequisites() -> Result<(), String> {
-    let root = workspace_root();
+    let root = workspace_root()?;
     let mut errors = Vec::new();
 
     check_environment(&mut errors);
@@ -153,10 +154,6 @@ pub(crate) fn check_release_prerequisites() -> Result<(), String> {
             errors.join("\n- ")
         ))
     }
-}
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
 fn check_environment(errors: &mut Vec<String>) {

@@ -34,10 +34,11 @@ use std::time::{Duration, Instant};
 use digest::Digest;
 use sha2::Sha256;
 
-use crate::oracle::{mise_available, read_pinned_otp_version, workspace_root};
+use crate::oracle::{mise_available, read_pinned_otp_version};
+use crate::workspace::workspace_root;
 
 /// A pair of (sources, outputs) directories the `gen-fixtures` and
-/// `verify-fixtures` passes operate on.
+/// `check-fixture-provenance` passes operate on.
 ///
 /// `dreamvm-test-fixtures` holds the bulk of the `.erl` fixtures used by tests
 /// (the historical home); `dreamvm-sched` holds production fixtures embedded
@@ -54,7 +55,7 @@ struct FixtureLocation {
     fixtures_dir: PathBuf,
 }
 
-/// All `gen-fixtures` / `verify-fixtures` source <-> artefact locations.
+/// All `gen-fixtures` / `check-fixture-provenance` source <-> artefact locations.
 fn fixture_locations(workspace_root: &Path) -> Vec<FixtureLocation> {
     vec![
         FixtureLocation {
@@ -481,136 +482,6 @@ pub fn read_existing_source_hashes(provenance_path: &Path) -> HashMap<String, St
         .collect()
 }
 
-/// Verify that each `.erl` source in `sources/` has a sha256 that matches the
-/// corresponding entry in `.provenance.toml`, without recompiling anything.
-///
-/// ## Purpose
-///
-/// Guards against a class of inconsistency where someone edits a `.erl` source
-/// file but forgets to re-run `cargo xtask gen-fixtures`. The committed `.beam`
-/// would then disagree with the committed `.erl`. This command makes that
-/// detectable in CI without requiring the OTP toolchain to be present.
-///
-/// ## What it checks
-///
-/// For each entry in `.provenance.toml [sources]`, the command locates the
-/// corresponding `.erl` or `.S` file, recomputes its SHA-256, and compares it
-/// with the recorded hash.
-///
-/// Escript-generated stems (listed in `.escript-fixtures.toml`) have no
-/// `{stem}.erl`/`{stem}.S` in `sources/`; their recorded hash is the combined
-/// hash of the recipe directory's inputs, so they are compared against
-/// `escript_recipe_hash` instead -- mirroring `check-fixture-provenance`.
-///
-/// Mismatches are reported as errors. Missing source files (e.g. a provenance
-/// entry for a fixture whose `.erl` was deleted) are also flagged.
-///
-/// ## Scope
-///
-/// Does not recompile, does not regenerate `.beam` files, does not modify
-/// `.provenance.toml`. Read-only by design so it is safe to run in CI.
-pub fn cmd_verify_fixtures() -> Result<(), String> {
-    let workspace_root = workspace_root()?;
-
-    let mut mismatches: Vec<String> = Vec::new();
-    let mut ok_count = 0usize;
-
-    for loc in fixture_locations(&workspace_root) {
-        let provenance_path = loc.fixtures_dir.join(".provenance.toml");
-        let recorded = read_existing_source_hashes(&provenance_path);
-        if recorded.is_empty() {
-            return Err(format!(
-                "verify-fixtures [{}]: {} is missing or has no [sources] table; \
-                 run `cargo xtask gen-fixtures` first",
-                loc.label,
-                provenance_path.display()
-            ));
-        }
-
-        // Escript-generated fixtures: stem -> recipe dir. These have no
-        // `{stem}.erl`/`{stem}.S` in `sources/`; their provenance hash is the
-        // combined hash of the recipe's inputs (see read_escript_fixtures).
-        // `gen-fixtures` records that hash in `[sources]` so the gate's
-        // every-.beam-has-an-entry check passes, so without this short-circuit
-        // `verify-fixtures` would falsely flag them as MISSING source. Mirrors
-        // the escript handling in `check-fixture-provenance`.
-        let escript_stems: HashMap<String, PathBuf> = match read_escript_fixtures(&loc.fixtures_dir)
-        {
-            Ok(pairs) => pairs.into_iter().collect(),
-            Err(e) => return Err(e),
-        };
-
-        let mut stems: Vec<&str> = recorded.keys().map(String::as_str).collect();
-        stems.sort();
-
-        for stem in &stems {
-            // Escript-generated fixture: verify against the combined hash of its
-            // recipe inputs instead of a single `{stem}.erl`/`{stem}.S`.
-            if let Some(recipe_dir) = escript_stems.get(*stem) {
-                let actual = escript_recipe_hash(recipe_dir)?;
-                let expected = &recorded[*stem];
-                if &actual == expected {
-                    eprintln!(
-                        "verify-fixtures [{}]: ok  {stem} (escript recipe)",
-                        loc.label
-                    );
-                    ok_count += 1;
-                } else {
-                    mismatches.push(format!(
-                        "HASH MISMATCH [{}]: {stem} (escript recipe)\n  provenance: {expected}\n  actual:     {actual}\n  \
-                         (a recipe input in {} was edited without re-running the escript and \
-                         `cargo xtask refresh-fixture-provenance`)",
-                        loc.label,
-                        recipe_dir.display()
-                    ));
-                }
-                continue;
-            }
-
-            // Resolve the source: prefer `.erl`, fall back to `.S` (hand-crafted
-            // assembly fixtures that no current OTP compiler emits directly).
-            // This mirrors `check-fixture-provenance`; without the `.S` fallback
-            // `verify-fixtures` falsely reports `.S`-backed fixtures (e.g.
-            // `bs_test_tail2_fixture`) as MISSING even though their provenance
-            // hash is current.
-            let Some((source_path, source_ext)) = resolve_fixture_source(&loc.sources_dir, stem)
-            else {
-                mismatches.push(format!(
-                    "MISSING source [{}]: {stem}.erl (or {stem}.S) (recorded in provenance but not found in {})",
-                    loc.label,
-                    loc.sources_dir.display()
-                ));
-                continue;
-            };
-            let actual = sha256_of_file(&source_path)?;
-            let expected = &recorded[*stem];
-            if &actual == expected {
-                eprintln!("verify-fixtures [{}]: ok  {stem}.{source_ext}", loc.label);
-                ok_count += 1;
-            } else {
-                mismatches.push(format!(
-                    "HASH MISMATCH [{}]: {stem}.{source_ext}\n  provenance: {expected}\n  actual:     {actual}\n  \
-                     (source was edited without running `cargo xtask gen-fixtures`)",
-                    loc.label
-                ));
-            }
-        }
-    }
-
-    if mismatches.is_empty() {
-        eprintln!("verify-fixtures: all {ok_count} fixture(s) match provenance -- ok");
-        Ok(())
-    } else {
-        for m in &mismatches {
-            eprintln!("{m}");
-        }
-        Err(format!(
-            "verify-fixtures: {} mismatch(es) detected (see above)",
-            mismatches.len()
-        ))
-    }
-}
-
 /// Recompile committed Erlang fixtures and compare the resulting bytes.
 ///
 /// This is the read-only counterpart to [`cmd_gen_fixtures`]. It uses the
@@ -746,7 +617,7 @@ fn fixture_byte_mismatch(committed: &[u8], generated: &[u8]) -> Option<(String, 
 ///
 /// The OTP behaviour modules (gen_server, supervisor, lists, ...) are copied
 /// verbatim from the pinned OTP install. Unlike the user-written `.erl`
-/// fixtures, there is no source in `sources/` to hash, so `verify-fixtures`
+/// fixtures, there is no source in `sources/` to hash, so `check-fixture-provenance`
 /// cannot detect drift in them. If `mise.toml` is bumped to a new OTP version
 /// without re-copying these `.beam` files, DREAM would be testing against the
 /// wrong reference -- a silent OTP-version drift, exactly what
@@ -1415,9 +1286,8 @@ fn chrono_free_timestamp() -> String {
 ///
 /// ## Rationale (backlog: Test discipline -- silent stale fixtures)
 ///
-/// `verify-fixtures` iterates from the provenance table outward (checks that
-/// each recorded hash still matches its source). `check-fixture-provenance`
-/// iterates from the compiled artefacts inward: for every `.beam` present,
+/// `check-fixture-provenance` iterates from the compiled artefacts inward: for
+/// every `.beam` present,
 /// a provenance entry must exist and the source hash must be current. This
 /// catches the orthogonal failure mode where a `.beam` is added to the
 /// fixtures directory without running `gen-fixtures` (and thus without a
@@ -1784,10 +1654,9 @@ fn ensure_refresh_does_not_bless_changed_erl(
 /// `bs_test_tail2_fixture`). Returns the source path and its extension label
 /// (`"erl"` or `"S"`), or `None` if neither exists.
 ///
-/// Both `verify-fixtures` and `check-fixture-provenance` resolve sources the
-/// same way; keeping the logic in one place prevents the two passes from
-/// drifting (the original `verify-fixtures` hardcoded `.erl` and falsely
-/// flagged every `.S`-backed fixture as MISSING).
+/// Every pass resolves sources the same way; keeping the logic in one place
+/// prevents them from drifting (a hardcoded `.erl` once falsely flagged every
+/// `.S`-backed fixture as MISSING).
 fn resolve_fixture_source(sources_dir: &Path, stem: &str) -> Option<(PathBuf, &'static str)> {
     let erl_path = sources_dir.join(format!("{stem}.erl"));
     if erl_path.exists() {
@@ -2385,7 +2254,7 @@ arith     = \"cafebabe\"\n\
 
     /// A stem backed only by a `.S` file resolves to that `.S` source.
     ///
-    /// Regression guard: `verify-fixtures` previously hardcoded `{stem}.erl`
+    /// Regression guard: source resolution once hardcoded `{stem}.erl`
     /// and reported every `.S`-backed fixture (e.g. `bs_test_tail2_fixture`)
     /// as MISSING, failing the whole pass even though the provenance hash was
     /// current. The `.S` fallback fixes that.

@@ -50,9 +50,9 @@
 //! On failure: each duplicate triple is reported with all registration sites
 //! (where available from the `BifRegistration` struct).
 
+use crate::workspace::{rust_files_where, workspace_root};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use dreamvm_bif_erlang::{BIF_REGISTRY, SELECTED_PROCESS_BIF_REGISTRY};
 
@@ -63,7 +63,7 @@ pub fn cmd_check_bif_duplicates() -> Result<(), String> {
     let mut errors: Vec<String> = Vec::new();
 
     check_inventory_bifs(&mut errors);
-    check_selected_process_bif_registry(&mut errors);
+    check_process_bif_registry(&mut errors);
     check_wants_process_registry_coverage(&mut errors)?;
     check_interp_bif_overlap(&mut errors)?;
 
@@ -118,7 +118,7 @@ fn check_inventory_bifs(errors: &mut Vec<String>) {
 }
 
 /// Walk the selected lexical process inventory and report duplicate MFAs.
-fn check_selected_process_bif_registry(errors: &mut Vec<String>) {
+fn check_process_bif_registry(errors: &mut Vec<String>) {
     let mut seen: HashMap<(&'static str, &'static str, u32), usize> = HashMap::new();
 
     for entry in SELECTED_PROCESS_BIF_REGISTRY.iter() {
@@ -189,7 +189,7 @@ fn check_wants_process_registry_coverage(errors: &mut Vec<String>) -> Result<(),
         .map(|e| (e.module.to_string(), e.function.to_string(), e.arity))
         .collect();
 
-    let workspace_root = workspace_root_for_check()?;
+    let workspace_root = workspace_root()?;
     let crates_dir = workspace_root.join("crates");
 
     // Find files that contain `wants_process = true` using rg.
@@ -303,46 +303,9 @@ fn wants_process_declaration_is_covered(
     selected_lexical || registry.contains(module, function, arity)
 }
 
-/// Locate the workspace root by walking up from the xtask manifest directory.
-fn workspace_root_for_check() -> Result<PathBuf, String> {
-    let xtask_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    xtask_dir
-        .ancestors()
-        .find(|p| p.join("Cargo.toml").is_file() && p.join("crates").is_dir())
-        .ok_or_else(|| "could not locate workspace root from xtask CARGO_MANIFEST_DIR".to_string())
-        .map(|p| p.to_path_buf())
-}
-
-/// Run `rg -l 'wants_process = true'` in `dir` to find candidate `.rs` files.
-///
-/// Returns a sorted, deduplicated list of absolute paths. Returns `Err` if
-/// `rg` is not on PATH.
+/// Find the `.rs` files under `dir` that may declare `wants_process = true`.
 fn find_candidate_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let output = Command::new("rg")
-        .args([
-            "--files-with-matches",
-            r"wants_process\s*=\s*true",
-            dir.to_str().unwrap_or("."),
-            "--glob",
-            "*.rs",
-        ])
-        .output()
-        .map_err(|e| {
-            format!(
-                "could not spawn rg -- is ripgrep installed? (error: {e}). \
-                 check-bif-duplicates wants_process coverage requires rg on PATH."
-            )
-        })?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut paths: Vec<PathBuf> = stdout
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(PathBuf::from)
-        .collect();
-    paths.sort();
-    paths.dedup();
-    Ok(paths)
+    rust_files_where(dir, |text| text.contains("wants_process"))
 }
 
 /// Parse a single Rust source file's text and return all `(module, name,
@@ -681,7 +644,7 @@ fn extract_u32_field(block: &str, key: &str) -> Option<u32> {
 ///    attribute (matched by name + arity).
 /// 4. Unanknowledged overlaps are pushed to `errors`.
 fn check_interp_bif_overlap(errors: &mut Vec<String>) -> Result<(), String> {
-    let workspace_root = workspace_root_for_check()?;
+    let workspace_root = workspace_root()?;
     let interp_lib = workspace_root
         .join("crates")
         .join("dreamvm-interp")
@@ -928,33 +891,12 @@ fn extract_port_intercept_mfas(source: &str) -> Vec<(String, String, u32)> {
 /// extracted from the attribute itself using the same parser as the
 /// `wants_process` coverage check.
 ///
-/// Uses `rg` to find candidate files (those containing `#[interp_override_ok`).
+/// Candidate files are those containing `#[interp_override_ok]`.
 fn collect_interp_override_ok_mfas(crates_dir: &Path) -> Result<MfaSet, String> {
     let mut result = MfaSet::default();
 
-    // Find files that contain `#[interp_override_ok`.
-    let output = Command::new("rg")
-        .args([
-            "--files-with-matches",
-            r"#\[interp_override_ok\]",
-            crates_dir.to_str().unwrap_or("."),
-            "--glob",
-            "*.rs",
-        ])
-        .output()
-        .map_err(|e| {
-            format!(
-                "could not spawn rg for interp_override_ok scan (error: {e}). \
-                 check-bif-duplicates interp-overlap requires rg on PATH."
-            )
-        })?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let candidate_files: Vec<PathBuf> = stdout
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(PathBuf::from)
-        .collect();
+    let candidate_files =
+        rust_files_where(crates_dir, |text| text.contains("#[interp_override_ok]"))?;
 
     for file_path in &candidate_files {
         // Skip the proc-macro crate, the xtask crate itself (whose test

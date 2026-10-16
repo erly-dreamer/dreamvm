@@ -244,8 +244,6 @@ Fixture management:
   and `.S` (hand-crafted assembly) sources that have a committed
   `.beam`. Source, OTP-version, or compile-pipeline changes trigger a
   rebuild; `--force` rebuilds unconditionally.
-- `verify-fixtures`: a read-only check that confirms each recorded
-  `.erl`/`.S` hash still matches its source (no OTP toolchain needed).
 - `verify-fixtures-deep [STEM ...]`: read-only, recompiles all Erlang
   fixtures, or only the named stems, through the pinned pipeline and
   byte-compares them with the committed files. A full run is deliberately

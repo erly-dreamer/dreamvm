@@ -50,8 +50,8 @@
 //! `cargo xtask check-shim-callers` is run as part of `just gate` so
 //! violations are caught before commits land.
 
+use crate::workspace::{rust_files_where, workspace_root};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Entry point for `cargo xtask check-shim-callers`.
 pub fn cmd_check_shim_callers() -> Result<(), String> {
@@ -199,46 +199,9 @@ pub(crate) fn extract_shim_name(line: &str) -> Option<String> {
     None
 }
 
-/// Locate the workspace root by searching upward from the xtask manifest.
-fn workspace_root() -> Result<PathBuf, String> {
-    let xtask_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    xtask_dir
-        .ancestors()
-        .find(|p| p.join("Cargo.toml").is_file() && p.join("crates").is_dir())
-        .ok_or_else(|| "could not locate workspace root from xtask CARGO_MANIFEST_DIR".to_string())
-        .map(|p| p.to_path_buf())
-}
-
-/// Run `rg -l 'bif_.*_shim\('` in `dir` to find candidate `.rs` files.
-///
-/// Returns a sorted, deduplicated list of absolute paths. Returns `Err` if
-/// `rg` is not on PATH.
+/// Find the `.rs` files under `dir` that may call a `bif_*_shim` function.
 fn find_candidate_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let output = Command::new("rg")
-        .args([
-            "--files-with-matches",
-            r"bif_[a-z0-9_]+_shim\(",
-            dir.to_str().unwrap_or("."),
-            "--glob",
-            "*.rs",
-        ])
-        .output()
-        .map_err(|e| {
-            format!(
-                "could not spawn rg -- is ripgrep installed? (error: {e}). \
-                 check-shim-callers requires rg on PATH."
-            )
-        })?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut paths: Vec<PathBuf> = stdout
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(PathBuf::from)
-        .collect();
-    paths.sort();
-    paths.dedup();
-    Ok(paths)
+    rust_files_where(dir, |text| text.contains("_shim("))
 }
 
 #[cfg(test)]

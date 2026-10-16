@@ -46,6 +46,7 @@
 //! - `cargo xtask normalize-fixture-paths <beam-path> <relative-source-path>`
 //!   -- rewrite one fixture with an explicit source path.
 
+use crate::workspace::workspace_root;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -274,15 +275,6 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(s, "{b:02x}");
     }
     s
-}
-
-fn workspace_root() -> Result<PathBuf, String> {
-    let xtask_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    xtask_dir
-        .ancestors()
-        .find(|p| p.join("Cargo.toml").is_file() && p.join("crates").is_dir())
-        .ok_or_else(|| "could not locate workspace root from xtask CARGO_MANIFEST_DIR".to_string())
-        .map(Path::to_path_buf)
 }
 
 #[cfg(test)]

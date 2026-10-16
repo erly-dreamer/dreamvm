@@ -245,7 +245,6 @@ against the new `erlc` and updates `.provenance.toml` with the new
 After regeneration, run:
 
 ```
-cargo xtask verify-fixtures
 cargo xtask check-fixture-provenance
 ```
 
@@ -445,7 +444,6 @@ mise current
 
 # 2. Fixtures
 cargo xtask gen-fixtures
-cargo xtask verify-fixtures
 cargo xtask check-fixture-provenance
 
 # 3. OTP module copies (for each module in fixtures/otp/)

@@ -59,7 +59,9 @@
 
 use std::process::Command;
 
-use super::{compile_term_formatter, mise_available, read_pinned_otp_version, workspace_root};
+use super::{
+    compile_term_formatter, mise_available, read_pinned_otp_version, toml_escape, workspace_root,
+};
 
 /// The committed maps oracle path, relative to the workspace root.
 const MAPS_ORACLE_REL: &str = "crates/dreamvm-bif-maps/tests/oracles/maps_oracle.toml";
@@ -401,9 +403,4 @@ fn cross_check_exception(
         )),
         _ => Ok(()),
     }
-}
-
-/// Escape a captured term for embedding in a double-quoted TOML basic string.
-fn toml_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
 }

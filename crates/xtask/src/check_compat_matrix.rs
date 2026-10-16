@@ -57,9 +57,9 @@
 //! On failure: one line per finding in the form
 //! `docs/reference/beam-compat-matrix.md:LINE: <TYPE> -- <detail>`.
 
+use crate::workspace::{rust_files_where, workspace_root};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
 use crate::check_bif_duplicates::extract_interp_intercept_mfas;
 
@@ -309,31 +309,10 @@ pub(crate) fn collect_bif_modules(workspace_root: &Path) -> Result<HashSet<Strin
     let crates_dir = workspace_root.join("crates");
 
     // Include crate-default declarations whose BIFs live in sibling files.
-    let output = Command::new("rg")
-        .args([
-            "--files-with-matches",
-            r#"module\s*[=:]\s*"|bif_module\s*!"#,
-            crates_dir.to_str().unwrap_or("."),
-            "--glob",
-            "*.rs",
-        ])
-        .output()
-        .map_err(|e| {
-            format!(
-                "could not spawn rg -- is ripgrep installed? (error: {e}). \
-                 check-compat-matrix requires rg on PATH."
-            )
-        })?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let candidate_files = rust_files_where(&crates_dir, |text| text.contains("module"))?;
     let mut modules = HashSet::new();
 
-    for file_path_str in stdout.lines() {
-        if file_path_str.is_empty() {
-            continue;
-        }
-        let file_path = PathBuf::from(file_path_str);
-
+    for file_path in candidate_files {
         // Skip excluded paths.
         if should_skip_path(&file_path) {
             continue;
@@ -765,15 +744,6 @@ fn check_status_mismatch(
 // ---------------------------------------------------------------------------
 // Workspace root helper
 // ---------------------------------------------------------------------------
-
-fn workspace_root() -> Result<PathBuf, String> {
-    let xtask_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    xtask_dir
-        .ancestors()
-        .find(|p| p.join("Cargo.toml").is_file() && p.join("crates").is_dir())
-        .ok_or_else(|| "could not locate workspace root from xtask CARGO_MANIFEST_DIR".to_string())
-        .map(|p| p.to_path_buf())
-}
 
 // ---------------------------------------------------------------------------
 // Unit tests

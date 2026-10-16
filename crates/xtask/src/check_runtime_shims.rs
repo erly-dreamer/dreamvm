@@ -6,9 +6,10 @@
 //! reviewers still decide whether an adapter is one-way and state-free and
 //! whether its deletion condition is exact.
 
+use crate::workspace::workspace_root;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 const LEDGER_PATH: &str = "docs/plans/runtime-shim-ledger.toml";
@@ -75,15 +76,6 @@ pub(crate) fn cmd_check_runtime_shims() -> Result<(), String> {
             .collect::<Vec<_>>()
             .join("\n")
     ))
-}
-
-fn workspace_root() -> Result<PathBuf, String> {
-    let xtask_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    xtask_dir
-        .ancestors()
-        .find(|path| path.join("Cargo.toml").is_file() && path.join("crates").is_dir())
-        .map(Path::to_path_buf)
-        .ok_or_else(|| "could not locate workspace root from xtask CARGO_MANIFEST_DIR".to_owned())
 }
 
 /// Return the deterministic marker and ledger-path boundaries.

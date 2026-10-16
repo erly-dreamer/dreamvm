@@ -29,7 +29,8 @@ use serde_json::{Value, json};
 
 use crate::boot_aot_inventory::{
     ArchiveInput, ArchiveRole, BootPopulationInputs, canonical_json_bytes, fingerprint, hex,
-    inventory_bif_table, lower_module, parse_archive, resolve_boot_population, runtime_json,
+    inventory_bif_table, lower_module, option_value, parse_archive, resolve_boot_population,
+    runtime_json,
 };
 
 const SCHEMA_VERSION: u64 = 1;
@@ -160,13 +161,6 @@ impl CorpusOptions {
             output: output.ok_or("missing required --output")?,
         })
     }
-}
-
-fn option_value<'a>(args: &'a [String], index: &mut usize) -> Result<&'a str, String> {
-    *index += 1;
-    args.get(*index)
-        .map(String::as_str)
-        .ok_or_else(|| format!("{} requires a value", args[*index - 1]))
 }
 
 fn parse_beam_source(kind: BeamSourceKind, value: &str) -> Result<BeamSourceInput, String> {

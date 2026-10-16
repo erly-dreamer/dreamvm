@@ -13,7 +13,8 @@
 use std::fs;
 use std::path::Path;
 
-use crate::oracle::{read_pinned_otp_version, workspace_root};
+use crate::oracle::read_pinned_otp_version;
+use crate::workspace::workspace_root;
 
 pub fn check() -> Result<(), String> {
     let root = workspace_root()?;

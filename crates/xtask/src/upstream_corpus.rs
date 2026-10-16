@@ -27,8 +27,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::oracle::workspace_root;
 use crate::otp_matrix::{Corpus, OtpMatrix, manifest_path};
+use crate::workspace::workspace_root;
 
 pub(crate) fn cmd_upstream_corpus(action: Option<&str>, name: Option<&str>) -> Result<(), String> {
     let root = workspace_root()?;

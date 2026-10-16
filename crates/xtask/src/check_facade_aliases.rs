@@ -73,6 +73,7 @@
 //! all three carry paths that no expansion emits (the macro's own rewrite test
 //! names `::dreamvm_bif_erlang::BIF_REGISTRY`, which is not part of the ABI).
 
+use crate::workspace::workspace_root;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -815,16 +816,6 @@ fn rust_sources(dir: &Path) -> Result<Vec<PathBuf>, String> {
         .collect();
     files.sort();
     Ok(files)
-}
-
-/// Locate the workspace root by searching upward from the xtask manifest.
-fn workspace_root() -> Result<PathBuf, String> {
-    let xtask_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    xtask_dir
-        .ancestors()
-        .find(|p| p.join("Cargo.toml").is_file() && p.join("crates").is_dir())
-        .ok_or_else(|| "could not locate workspace root from xtask CARGO_MANIFEST_DIR".to_string())
-        .map(Path::to_path_buf)
 }
 
 #[cfg(test)]

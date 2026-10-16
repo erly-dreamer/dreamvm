@@ -53,6 +53,7 @@
 //! drift shows up as a stale report that regenerating does not clear, and the
 //! failure message says so.
 
+use crate::workspace::workspace_root;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -165,21 +166,12 @@ fn distribution_cli_path(root: &Path) -> PathBuf {
 
 /// The workspace's configured target directory, or `None` if cargo cannot say.
 fn cargo_target_directory(root: &Path) -> Option<PathBuf> {
-    let output = Command::new("cargo")
+    cargo_metadata::MetadataCommand::new()
+        .no_deps()
         .current_dir(root)
-        .args(["metadata", "--no-deps", "--format-version", "1"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(output.stdout).ok()?;
-    // Read the one field without pulling in a deserialization model, matching
-    // how the rest of xtask reads generated documents.
-    let key = "\"target_directory\":\"";
-    let start = text.find(key)? + key.len();
-    let end = start + text[start..].find('"')?;
-    Some(PathBuf::from(&text[start..end]))
+        .exec()
+        .ok()
+        .map(|metadata| metadata.target_directory.into_std_path_buf())
 }
 
 /// One committed lock and the build manifest it was generated from.
@@ -659,15 +651,6 @@ fn indent(text: &str) -> String {
 /// Quote a string as a TOML basic string.
 fn toml_string(value: &str) -> String {
     format!("{}", toml::Value::String(value.to_owned()))
-}
-
-fn workspace_root() -> Result<PathBuf, String> {
-    let xtask_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    xtask_dir
-        .parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .ok_or_else(|| "could not locate workspace root from xtask CARGO_MANIFEST_DIR".to_string())
 }
 
 #[cfg(test)]

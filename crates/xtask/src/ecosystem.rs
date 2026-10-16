@@ -26,7 +26,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use crate::oracle::workspace_root;
+use crate::workspace::workspace_root;
 
 /// One ecosystem package's coordinates.
 #[derive(Debug)]

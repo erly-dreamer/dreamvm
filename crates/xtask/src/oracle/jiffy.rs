@@ -58,7 +58,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{compile_term_formatter, mise_available, workspace_root};
+use super::{compile_term_formatter, mise_available, render_expected_values, workspace_root};
 
 // ---------------------------------------------------------------------------
 // Pinned jiffy version
@@ -380,54 +380,6 @@ fn drive_entries(
     Ok(captured)
 }
 
-/// Re-emit the committed file, substituting each driveable entry's
-/// `expected_value` with the NIF's authored output. The header, comment blocks,
-/// entry skeletons, and curated entries are read through verbatim, so a no-op
-/// regeneration is byte-stable except for value lines authored from the NIF.
-///
-/// Entries are matched to their NIF capture by *position* (not name).
-fn render_toml(
-    committed: &str,
-    parsed: &JiffyFile,
-    captured: &std::collections::HashMap<usize, String>,
-) -> Result<String, String> {
-    let mut out = String::with_capacity(committed.len());
-    // The index of the entry whose block we are currently inside.
-    // `None` until the first `name = ` line; each `name = ` advances.
-    let mut cur_idx: Option<usize> = None;
-
-    for line in committed.lines() {
-        let trimmed = line.trim_start();
-
-        if trimmed.starts_with("name = \"") {
-            cur_idx = Some(cur_idx.map_or(0, |i| i + 1));
-        }
-
-        if let Some(idx) = cur_idx
-            && let Some(entry) = parsed.entries.get(idx)
-            && !entry.curated()
-            && trimmed.starts_with("expected_value = ")
-        {
-            let name = &entry.name;
-            let value = captured
-                .get(&idx)
-                .ok_or_else(|| format!("entry {name:?}: no NIF capture for expected_value"))?;
-            out.push_str(&format!("expected_value = \"{}\"\n", toml_escape(value)));
-            continue;
-        }
-
-        out.push_str(line);
-        out.push('\n');
-    }
-
-    Ok(out)
-}
-
-/// Escape a captured term for embedding in a double-quoted TOML basic string.
-fn toml_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
 /// Drive the pinned jiffy NIF over every driveable entry and render the oracle
 /// TOML in memory. Returns `Ok(Some((toml, n)))` on success, or `Ok(None)` when
 /// the NIF-build toolchain is unavailable (the caller skips gracefully). Builds
@@ -459,7 +411,13 @@ fn build_jiffy_oracle_toml() -> Result<Option<(String, usize)>, String> {
     let fmt_dir = compile_term_formatter()?;
 
     let captured = drive_entries(&jiffy_ebin, fmt_dir.path(), &parsed)?;
-    let toml = render_toml(&committed, &parsed, &captured)?;
+    let toml = render_expected_values(
+        &committed,
+        &parsed.entries,
+        |e| e.name.as_str(),
+        JiffyEntry::curated,
+        &captured,
+    )?;
     Ok(Some((toml, parsed.entries.len())))
 }
 

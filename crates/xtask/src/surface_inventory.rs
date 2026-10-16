@@ -34,6 +34,7 @@
 //! `dreamvm-bif-erlang`'s `dreamvm_internal:connect_node/1` live in the
 //! linked registry.
 
+use crate::workspace::workspace_root;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::BufRead as _;
@@ -389,7 +390,7 @@ fn scan_sdk_surface(root: &Path) -> Result<SdkSurface, String> {
     let mut prelude: BTreeSet<String> = BTreeSet::new();
     for item in &parsed.items {
         let syn::Item::Mod(m) = item else { continue };
-        if m.ident != "prelude" || !selected_default_enabled(&m.attrs) {
+        if m.ident != "prelude" || !default_feature_enabled(&m.attrs) {
             continue;
         }
         for (_, name) in mod_reexports(m) {
@@ -404,7 +405,7 @@ fn scan_sdk_surface(root: &Path) -> Result<SdkSurface, String> {
         if m.ident == "prelude"
             || !matches!(m.vis, syn::Visibility::Public(_))
             || is_doc_hidden(&m.attrs)
-            || !selected_default_enabled(&m.attrs)
+            || !default_feature_enabled(&m.attrs)
         {
             continue;
         }
@@ -460,7 +461,7 @@ fn collect_sdk_modules(
         };
         if !matches!(child.vis, syn::Visibility::Public(_))
             || is_doc_hidden(&child.attrs)
-            || !selected_default_enabled(&child.attrs)
+            || !default_feature_enabled(&child.attrs)
         {
             continue;
         }
@@ -522,10 +523,10 @@ fn is_doc_hidden(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
-/// Include exports active in the default selected SDK. Unknown feature
+/// Include exports active in the default SDK. Unknown feature
 /// conditions remain in the inventory so this scan cannot silently hide a
 /// public item from another supported composition.
-fn selected_default_enabled(attrs: &[syn::Attribute]) -> bool {
+fn default_feature_enabled(attrs: &[syn::Attribute]) -> bool {
     attrs
         .iter()
         .filter(|attr| attr.path().is_ident("cfg"))
@@ -596,7 +597,7 @@ fn mod_reexports(m: &syn::ItemMod) -> Vec<(String, String)> {
     };
     for item in items {
         let syn::Item::Use(u) = item else { continue };
-        if !matches!(u.vis, syn::Visibility::Public(_)) || !selected_default_enabled(&u.attrs) {
+        if !matches!(u.vis, syn::Visibility::Public(_)) || !default_feature_enabled(&u.attrs) {
             continue;
         }
         flatten_use(&u.tree, None, &mut out);
@@ -799,15 +800,6 @@ fn crate_name_of(file: &Path, root: &Path) -> Result<String, String> {
         .and_then(|rel| rel.components().next())
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .ok_or_else(|| format!("{} is not under crates/", file.display()))
-}
-
-fn workspace_root() -> Result<PathBuf, String> {
-    let xtask_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    xtask_dir
-        .ancestors()
-        .find(|p| p.join("Cargo.toml").is_file() && p.join("crates").is_dir())
-        .ok_or_else(|| "could not locate workspace root from xtask CARGO_MANIFEST_DIR".to_string())
-        .map(|p| p.to_path_buf())
 }
 
 #[cfg(test)]
@@ -1039,7 +1031,7 @@ mod tests {
             #[cfg(not(feature = "beam"))]
             pub mod config {}
         };
-        assert!(!selected_default_enabled(&native_only_module.attrs));
+        assert!(!default_feature_enabled(&native_only_module.attrs));
     }
 
     #[test]

@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn the_committed_manifest_parses_and_carries_corpora() {
-        let root = crate::oracle::workspace_root().expect("workspace root");
+        let root = crate::workspace::workspace_root().expect("workspace root");
         let matrix = OtpMatrix::load(&root).expect("otp-matrix.toml parses");
         assert!(!matrix.erlang.is_empty());
         assert!(
@@ -199,7 +199,7 @@ mod tests {
 
     #[test]
     fn the_elixir_tag_drops_the_otp_suffix_upstream_does_not_use() {
-        let root = crate::oracle::workspace_root().expect("workspace root");
+        let root = crate::workspace::workspace_root().expect("workspace root");
         let matrix = OtpMatrix::load(&root).expect("otp-matrix.toml parses");
         assert!(
             !matrix.elixir_base().contains("-otp-"),
@@ -213,7 +213,7 @@ mod tests {
         // literal, so a resolved tag must actually contain the pin it derives
         // from. A rule that resolved to a constant would silently survive a
         // toolchain bump.
-        let root = crate::oracle::workspace_root().expect("workspace root");
+        let root = crate::workspace::workspace_root().expect("workspace root");
         let matrix = OtpMatrix::load(&root).expect("otp-matrix.toml parses");
         for corpus in &matrix.corpora {
             let resolved = matrix.resolve_tag(corpus);

@@ -57,7 +57,10 @@
 
 use std::process::Command;
 
-use super::{compile_term_formatter, mise_available, read_pinned_otp_version, workspace_root};
+use super::{
+    compile_term_formatter, mise_available, read_pinned_otp_version, render_expected_values,
+    workspace_root,
+};
 
 /// The committed application oracle path, relative to the workspace root.
 ///
@@ -184,7 +187,13 @@ fn build_application_oracle_toml() -> Result<(String, String, usize), String> {
 
     let captured = drive_entries(fmt_dir.path(), &parsed)?;
 
-    let toml = render_toml(&committed, &parsed, &captured)?;
+    let toml = render_expected_values(
+        &committed,
+        &parsed.entries,
+        |e| e.name.as_str(),
+        ApplicationEntry::curated,
+        &captured,
+    )?;
     Ok((toml, otp_version, parsed.entries.len()))
 }
 
@@ -259,52 +268,4 @@ fn drive_entries(
         captured.insert(idx, term.to_string());
     }
     Ok(captured)
-}
-
-/// Re-emit the committed file, substituting each driveable entry's
-/// `expected_value` with OTP's authored output.  The header, comment blocks,
-/// entry skeletons, and curated entries are read through verbatim, so a no-op
-/// regeneration is byte-stable except for value lines authored from OTP.
-///
-/// Entries are matched to their OTP capture by *position* (not name).
-fn render_toml(
-    committed: &str,
-    parsed: &ApplicationFile,
-    captured: &std::collections::HashMap<usize, String>,
-) -> Result<String, String> {
-    let mut out = String::with_capacity(committed.len());
-    // The index of the entry whose block we are currently inside.
-    // `None` until the first `name = ` line.  Each `name = ` advances.
-    let mut cur_idx: Option<usize> = None;
-
-    for line in committed.lines() {
-        let trimmed = line.trim_start();
-
-        if trimmed.starts_with("name = \"") {
-            cur_idx = Some(cur_idx.map_or(0, |i| i + 1));
-        }
-
-        if let Some(idx) = cur_idx
-            && let Some(entry) = parsed.entries.get(idx)
-            && !entry.curated()
-            && trimmed.starts_with("expected_value = ")
-        {
-            let name = &entry.name;
-            let value = captured
-                .get(&idx)
-                .ok_or_else(|| format!("entry {name:?}: no OTP capture for expected_value"))?;
-            out.push_str(&format!("expected_value = \"{}\"\n", toml_escape(value)));
-            continue;
-        }
-
-        out.push_str(line);
-        out.push('\n');
-    }
-
-    Ok(out)
-}
-
-/// Escape a captured term for embedding in a double-quoted TOML basic string.
-fn toml_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
 }

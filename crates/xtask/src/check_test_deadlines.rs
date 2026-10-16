@@ -149,7 +149,7 @@ pub(crate) struct Cap {
 }
 
 pub(crate) fn cmd_check_test_deadlines() -> Result<(), String> {
-    let root = crate::oracle::workspace_root()?;
+    let root = crate::workspace::workspace_root()?;
     let config = root.join(".config/nextest.toml");
     let caps = NextestCaps::parse(
         &fs::read_to_string(&config)
@@ -1447,7 +1447,7 @@ slow-timeout = { period = "60s", terminate-after = 6 }
     /// The real config has to parse, or the check is measuring a fiction.
     #[test]
     fn the_committed_nextest_config_parses() {
-        let root = crate::oracle::workspace_root().expect("workspace root");
+        let root = crate::workspace::workspace_root().expect("workspace root");
         let config = fs::read_to_string(root.join(".config/nextest.toml")).expect("nextest config");
         let caps = NextestCaps::parse(&config).expect("the committed config must parse");
         assert_eq!(

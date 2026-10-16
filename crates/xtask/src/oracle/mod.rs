@@ -285,18 +285,10 @@ pub(crate) use zlib::verify_zlib_oracle;
 pub use zstd::gen_zstd_oracle;
 pub(crate) use zstd::verify_zstd_oracle;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-/// The workspace root from xtask's CARGO_MANIFEST_DIR.
-pub(crate) fn workspace_root() -> Result<PathBuf, String> {
-    let xtask_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    xtask_dir
-        .ancestors()
-        .find(|p| p.join("Cargo.toml").is_file() && p.join("crates").is_dir())
-        .ok_or("could not locate workspace root from xtask CARGO_MANIFEST_DIR".to_string())
-        .map(|p| p.to_path_buf())
-}
+use crate::workspace::workspace_root;
 
 /// Compile the `dream_oracle_fmt` canonical term formatter into a fresh temp
 /// dir and return the dir (kept alive by the caller; auto-removed on drop). The
@@ -392,6 +384,56 @@ pub(crate) fn mise_available() -> bool {
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok()
+}
+
+/// Escape a captured term for embedding in a double-quoted TOML basic string.
+pub(crate) fn toml_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Re-emit a committed oracle file, substituting each driveable entry's
+/// `expected_value` with OTP's authored output. The header, comment blocks,
+/// entry skeletons, and curated entries are read through verbatim, so a no-op
+/// regeneration is byte-stable except for value lines authored from OTP.
+///
+/// Entries are matched to their OTP capture by *position* (not name): the
+/// n-th `name = "` line in `committed` belongs to `entries[n]`.
+pub(crate) fn render_expected_values<'a, E: 'a>(
+    committed: &str,
+    entries: &'a [E],
+    name: impl Fn(&'a E) -> &'a str,
+    curated: impl Fn(&E) -> bool,
+    captured: &std::collections::HashMap<usize, String>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(committed.len());
+    // The index of the entry whose block we are currently inside.
+    // `None` until the first `name = ` line; each `name = ` advances.
+    let mut cur_idx: Option<usize> = None;
+
+    for line in committed.lines() {
+        let trimmed = line.trim_start();
+
+        if trimmed.starts_with("name = \"") {
+            cur_idx = Some(cur_idx.map_or(0, |i| i + 1));
+        }
+
+        if let Some(idx) = cur_idx
+            && let Some(entry) = entries.get(idx)
+            && !curated(entry)
+            && trimmed.starts_with("expected_value = ")
+        {
+            let value = captured.get(&idx).ok_or_else(|| {
+                format!("entry {:?}: no OTP capture for expected_value", name(entry))
+            })?;
+            out.push_str(&format!("expected_value = \"{}\"\n", toml_escape(value)));
+            continue;
+        }
+
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    Ok(out)
 }
 
 /// Parse the `[tools] erlang = "X.Y"` line from `mise.toml` in the workspace
