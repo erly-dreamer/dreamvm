@@ -241,10 +241,11 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   Independently owned environments and application-created thread-transfer term
   shapes remain rejected with the permanently declined handleless `OwnedEnv`
   family.
-  `Term::to_binary` and portable `hash_phash2` retain source-compatible
-  signatures but currently refuse the capability. `hash_internal` and Rust's
-  `Hash` use document semantics and remain implementation hashes; do not
-  persist them or compare them with ERTS hashes. Decoded ETF subtrees can be
+  `Term::to_binary` encodes through the selected document codec, and portable
+  `hash_phash2` uses the BEAM hash traversal. `hash_internal` uses document
+  semantics and remains an implementation hash; do not persist it or compare
+  it with ERTS hashes. Rust's `Hash` writes `hash_internal(0)` as one `u32` to
+  the supplied hasher, matching Rustler's source contract. Decoded ETF subtrees can be
   inspected and resent as the same BEAM value. `Debug` is a DREAM diagnostic.
   Ordering exact-tiebreaks integer `1` and float `1.0`, preserving Rust's
   `Eq`/`Ord` contract. Magic references report `is_ref() == true` and

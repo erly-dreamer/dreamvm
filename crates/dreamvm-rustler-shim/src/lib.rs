@@ -347,9 +347,7 @@ impl Ord for Term<'_> {
 impl Hash for Term<'_> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        match self.root.get() {
-            CallTerm::Selected(selected) => selected.hash(state),
-        }
+        state.write_u32(self.hash_internal(0));
     }
 }
 
@@ -458,7 +456,8 @@ impl<'call> Term<'call> {
     /// Equal terms and equal salts produce the same value throughout one
     /// DREAM VM. Like ERTS's internal hash, the numeric result is deliberately
     /// not a cross-runtime, cross-version, or persistence format. Rust's
-    /// [`Hash`] implementation uses the same semantic document authority.
+    /// [`Hash`] implementation writes `hash_internal(0)` as one `u32` to the
+    /// supplied [`Hasher`], matching Rustler's call shape.
     #[inline]
     pub fn hash_internal(&self, salt: u32) -> u32 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -3764,6 +3763,18 @@ mod tests {
 
     #[test]
     fn term_internal_hash_preserves_the_rust_hash_contract() {
+        struct CaptureU32(Option<u32>);
+        impl Hasher for CaptureU32 {
+            fn finish(&self) -> u64 {
+                u64::from(self.0.unwrap_or_default())
+            }
+            fn write(&mut self, _: &[u8]) {
+                panic!("Rustler Term::hash writes one u32");
+            }
+            fn write_u32(&mut self, value: u32) {
+                assert!(self.0.replace(value).is_none(), "hash writes exactly once");
+            }
+        }
         fn hash_in_call(construct: impl for<'call> FnOnce(Env<'call>) -> Term<'call>) -> u64 {
             let hash = std::cell::Cell::new(0);
             let _ = with_term_call(&TestTimeslice, |env| {
@@ -3772,6 +3783,9 @@ mod tests {
                 term.hash(&mut hasher);
                 hash.set(hasher.finish());
                 assert_eq!(term.hash_internal(7), term.hash_internal(7));
+                let mut captured = CaptureU32(None);
+                term.hash(&mut captured);
+                assert_eq!(captured.0, Some(term.hash_internal(0)));
                 term
             });
             hash.get()
