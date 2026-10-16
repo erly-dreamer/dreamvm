@@ -2175,8 +2175,8 @@ static OTP_LOGGER_OLP_BEAM: &[u8] = include_bytes!("../fixtures/otp/logger_olp.b
 // Rust/BEAM process convergence (ADR 0045) semantic fixtures.
 //
 // These pin the pinned-OTP MEANING of "the applied code runs as the applying
-// process" for the semantic evidence matrix in
-// docs/plans/rust-beam-process-convergence.md. They are pure BEAM on purpose:
+// process" under the process contract in
+// docs/design/process/rust-beam-process-convergence.md. They are pure BEAM on purpose:
 // they state the contract a converged native process must satisfy, and every
 // returned term is a relation or a count so a DREAM/OTP differential compares
 // semantics rather than pid and ref representation.

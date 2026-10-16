@@ -1,11 +1,11 @@
 //! Two-node differential: what a fun means to a VM that did not create it,
 //! against OTP-29.
 //!
-//! This is the DISTRIBUTION half of the R1 "freeze semantic fixtures" package
-//! in `docs/plans/rust-beam-process-convergence.md`. Its in-process sibling,
+//! This is the distribution control for the process contract
+//! in `docs/design/process/rust-beam-process-convergence.md`. Its in-process sibling,
 //! `dream_fun_generation_lifecycle_diff`, pins generation identity, reload and
 //! purge on a single node. Three facts are only observable once a fun crosses
-//! a wire, and each one is a rule ADR 0045's R5 package has to satisfy:
+//! a wire, and each one is a process-contract requirement:
 //!
 //! - A received LOCAL fun resolves against the RECEIVER's copy of the
 //!   generation that defined it. The wire form carries the defining module's

@@ -1,6 +1,6 @@
 %% Pinned-OTP reference for the DISTRIBUTION half of the "Local fun" and
-%% "External fun" rows of the semantic evidence matrix in
-%% docs/plans/rust-beam-process-convergence.md.
+%% "External fun" semantics under the process contract in
+%% docs/design/process/rust-beam-process-convergence.md.
 %%
 %% convergence_fun_lifecycle.erl pins what a fun means to the VM that created
 %% it. This fixture pins what a fun means to a DIFFERENT VM: which node's code

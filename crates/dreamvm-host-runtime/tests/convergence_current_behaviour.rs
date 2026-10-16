@@ -1,27 +1,13 @@
-//! What a LIVE native process observes when it applies BEAM code today.
+//! Explicit Fiber::eval preserves its isolated BEAM process semantics.
 //!
-//! This is the DREAM-side half of the R1 "freeze semantic fixtures" package in
-//! `docs/plans/rust-beam-process-convergence.md`. The pinned-OTP half
-//! (`crates/dreamvm/tests/convergence_semantics_diff.rs`) states the contract:
-//! an apply is a call in the applying process, so identity, mailbox,
-//! dictionary and exception edge are all that process's. This file records
-//! what DREAM does instead, so the mismatch is visible, pinned, and impossible
-//! to close silently.
+//! The process contract in
+//! `docs/design/process/rust-beam-process-convergence.md` distinguishes
+//! isolated evaluation from same-pid process-context application. These tests
+//! pin the retained isolated operation: a distinct pid, dictionary, mailbox
+//! and terminal. The apply integration tests cover the active same-pid API.
 //!
-//! **Every assertion here is CURRENT behaviour, not the selected endpoint.**
-//! ADR 0045 selects same-pid execution; DREAM routes a native apply through
-//! `spawn_apply_trampoline`, a real transient BEAM process with its own pid,
-//! mailbox and dictionary. A test asserting the endpoint would be red for the
-//! wrong reason and would have to be rewritten when convergence lands. These
-//! assert the helper's observable signature and name the endpoint in each doc
-//! comment, so when a package makes an apply same-pid the affected test fails
-//! and is rewritten deliberately.
-//!
-//! The fiber is the home used throughout because it is the only native process
-//! home with ANY process-owned apply verb today (`Fiber::eval*` ->
-//! `Desire::Eval`). Async and OS-thread contexts have no apply at all and must
-//! borrow an off-VM `Node`; that gap is recorded in
-//! `convergence_cross_home_shapes.rs`.
+//! Pure-BEAM semantic controls live in
+//! `crates/dreamvm/tests/convergence_semantics_diff.rs`.
 
 #![cfg(feature = "beam")]
 
@@ -103,14 +89,8 @@ fn booted_vm() -> SchedulerRuntime {
     SchedulerRuntime::spawn(sched).expect("scheduler runtime starts")
 }
 
-/// SELECTED ENDPOINT (ADR 0045): `self_pid()` and the BEAM `self()` observed by
-/// an applied target are the same pid.
-///
-/// CURRENT: they differ. `Desire::Eval` reaches `spawn_apply_trampoline`, which
-/// spawns a parentless transient BEAM process (`SpawnOpts::default()`), runs
-/// the target there, and routes the result back through that runner's exit. So
-/// the target's `self()` is a pid that is already dead by the time the fiber
-/// resumes.
+/// Explicit evaluation runs under a distinct transient BEAM pid.
+/// The native fiber resumes after that independent target completes.
 #[test]
 fn fiber_eval_target_reports_the_transient_helpers_pid_not_the_fibers() {
     let vm = booted_vm();
@@ -137,18 +117,12 @@ fn fiber_eval_target_reports_the_transient_helpers_pid_not_the_fibers() {
         .expect("fiber reports both pids");
     assert_ne!(
         native_pid, applied_pid,
-        "A native apply now runs as the applying process. That is the ADR 0045 \
-         endpoint: rewrite this test to assert equality, move the plan's \
-         \"Applying identity\" evidence row, and check the helper-admission \
-         counter is zero."
+        "explicit isolated eval must retain a different pid from its fiber caller"
     );
 }
 
-/// SELECTED ENDPOINT: process-local state is retained across an apply, because
-/// the applied code runs in the applying process.
-///
-/// CURRENT: each apply gets a fresh transient process with an empty dictionary,
-/// so a write in one apply is invisible to the next and to the fiber.
+/// Repeated isolated evaluations each own a fresh dictionary.
+/// Process-context application retains caller state through its separate API.
 #[test]
 fn fiber_eval_does_not_retain_process_dictionary_across_applies() {
     let vm = booted_vm();
@@ -189,19 +163,12 @@ fn fiber_eval_does_not_retain_process_dictionary_across_applies() {
     );
     assert!(
         read.contains("undefined"),
-        "A second apply now reads the first apply's dictionary write. That is \
-         the ADR 0045 endpoint: rewrite this test to assert retention and move \
-         the plan's \"Dictionary and flags\" evidence row. Got {read}"
+        "a fresh isolated evaluation must not inherit the previous dictionary: {read}"
     );
 }
 
-/// SELECTED ENDPOINT: one ordered mailbox. A message already queued for the
-/// native process is consumable by the applied target, and a self-send inside
-/// the target is the process's next eligible message.
-///
-/// CURRENT: two queues. The applied target receives from the transient
-/// helper's own empty mailbox, and its self-send lands in the helper's mailbox
-/// and dies with it.
+/// Isolated evaluation has an independent mailbox. Native queued mail stays
+/// with the fiber, and an evaluated target's self-send stays with that target.
 #[test]
 fn fiber_eval_target_sees_a_separate_mailbox_in_both_directions() {
     let vm = booted_vm();
@@ -293,31 +260,20 @@ fn fiber_eval_target_sees_a_separate_mailbox_in_both_directions() {
     );
     assert!(
         taken.contains("empty"),
-        "An applied target now consumes the native process's queued message. \
-         That is the ADR 0045 endpoint: rewrite this test and move the plan's \
-         \"Mailbox Rust to BEAM\" evidence row. Got {taken}"
+        "an isolated target must not consume its fiber caller's queued message: {taken}"
     );
     assert!(
         !after_self_send,
-        "An applied target's self-send now reaches the native process. That is \
-         the ADR 0045 endpoint: rewrite this test and move the plan's \
-         \"Mailbox BEAM to Rust\" evidence row."
+        "an isolated target's self-send must stay in that target's mailbox"
     );
     assert_eq!(
         queue_len, 0,
-        "`message_queue_len` read inside an apply now reports the native \
-         process's queue instead of the helper's. That is the ADR 0045 \
-         endpoint for the observability row."
+        "isolated message_queue_len must report its own empty mailbox"
     );
 }
 
-/// SELECTED ENDPOINT: a raise in an applied target unwinds the APPLYING
-/// process's stack, so the caller's own frame appears in the stacktrace (the
-/// `caller_frame_present` row of the pinned-OTP exception fixture).
-///
-/// CURRENT: the exception is a transient helper's terminal, forwarded to the
-/// fiber as a typed `EvalError::Raised` value. Class and reason survive; the
-/// fiber's stack was never unwound, and the fiber stays alive either way.
+/// An isolated target's failure returns a typed EvalError::Raised value.
+/// The fiber's stack is not unwound and the original fiber remains usable.
 #[test]
 fn fiber_eval_forwards_a_raise_as_a_value_without_unwinding_the_fiber() {
     let vm = booted_vm();
@@ -400,23 +356,16 @@ fn fiber_eval_forwards_a_raise_as_a_value_without_unwinding_the_fiber() {
 }
 
 // ===========================================================================
-// R1 item 5: the four labeled controls.
-//
-// The plan is explicit that these must be labeled by SEMANTICS and must never
-// be collapsed into one speed ranking. So each control asserts its own
-// IDENTITY signature rather than a duration: what process the work runs as is
-// the property that makes the four incomparable, and it is also the property
-// convergence changes. A later performance packet times exactly these four;
-// this test is what stops it from timing four things that do not mean the same.
+// Independent controls are labeled by semantics. Their identity signatures
+// distinguish isolated evaluation, a served-process call, a pure-BEAM local
+// call and direct Rust computation. They are not interchangeable operations.
 // ===========================================================================
 
-/// Control 1: CURRENT ISOLATED HELPER (`Fiber::eval` -> `spawn_apply_trampoline`).
+/// Control 1: EXPLICIT ISOLATED HELPER (`Fiber::eval` -> `spawn_apply_trampoline`).
 ///
 /// Semantics: real BEAM execution in a fresh transient process with its own
 /// pid, mailbox, dictionary, links and exit. Crash-isolated from the caller,
-/// killable on timeout. ADR 0045 keeps this as an EXPLICIT isolated-eval
-/// operation after convergence; it stops being the implicit route for an
-/// ordinary import.
+/// killable on timeout. Process-context application is a separate operation.
 ///
 /// Control 2: REAL SERVED-PROCESS CALL (`convergence_mixed_target:stamp/1`).
 ///
@@ -430,8 +379,8 @@ fn fiber_eval_forwards_a_raise_as_a_value_without_unwinding_the_fiber() {
 /// Control 3: PURE-BEAM LOCAL CALL
 /// (`convergence_apply_identity:same_pid_through_apply/0`).
 ///
-/// Semantics: the same-process semantic control. This is what a converged
-/// process-owned apply must become indistinguishable from.
+/// Semantics: the same-process semantic control shared with process-owned
+/// application.
 ///
 /// Control 4: CLOSEST PURE-RUST COMPUTATION.
 ///

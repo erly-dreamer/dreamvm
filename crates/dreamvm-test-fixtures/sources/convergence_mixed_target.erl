@@ -1,6 +1,6 @@
-%% The application-shaped mixed-loop target required by package R1 item 3 of
-%% docs/plans/rust-beam-process-convergence.md: "one application-shaped mixed
-%% Rust loop and one yielding or receiving target".
+%% The application-shaped mixed-loop target for the process contract in
+%% docs/design/process/rust-beam-process-convergence.md, covering a mixed
+%% Rust loop and a yielding or receiving BEAM target.
 %%
 %% This module is BOTH halves' BEAM side. `run/0` is a pure-BEAM differential
 %% that pins what the yielding, receiving and collecting targets must observe

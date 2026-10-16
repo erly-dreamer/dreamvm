@@ -1,5 +1,5 @@
-%% Pinned-OTP reference for the "Dictionary and flags" row of the semantic
-%% evidence matrix in docs/plans/rust-beam-process-convergence.md.
+%% Pinned-OTP reference for the "Dictionary and flags" semantics under the
+%% process contract in docs/design/process/rust-beam-process-convergence.md.
 %%
 %% ADR 0045's process-local state section requires ONE resident authority for
 %% the dictionary, current function, flags and subscriptions, and forbids a

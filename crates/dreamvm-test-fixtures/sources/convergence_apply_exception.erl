@@ -1,5 +1,5 @@
-%% Pinned-OTP reference for the "Exception and panic" row of the semantic
-%% evidence matrix in docs/plans/rust-beam-process-convergence.md.
+%% Pinned-OTP reference for the "Exception and panic" semantics under the
+%% process contract in docs/design/process/rust-beam-process-convergence.md.
 %%
 %% ADR 0045 requires that an exception raised by an applied target reaches the
 %% APPLYING process's exception edge -- one lifecycle terminal, one stack. The

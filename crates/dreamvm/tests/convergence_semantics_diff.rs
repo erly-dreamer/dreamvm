@@ -1,7 +1,7 @@
 //! Pinned-OTP differential for the ADR 0045 process-convergence semantics.
 //!
-//! These are the R1 "freeze semantic fixtures" artifacts of
-//! `docs/plans/rust-beam-process-convergence.md`. They pin, against real OTP
+//! These are the semantic fixtures for the process contract in
+//! `docs/design/process/rust-beam-process-convergence.md`. They pin, against real OTP
 //! 29.0.5, what "the applied code runs as the applying process" MEANS:
 //! identity, one ordered mailbox, one process-local state authority, one
 //! exception edge, fun identity and higher-order provenance, and the

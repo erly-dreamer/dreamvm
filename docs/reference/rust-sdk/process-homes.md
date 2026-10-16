@@ -415,9 +415,8 @@ lifecycle effects and `SignalUnsupported` for OS-signal subscriptions.
 
 With receive tracing enabled, messages sent through a live process alias,
 including a priority alias, produce receive-trace events when they enter the
-mailbox. Tracing
-keeps the original pid across same-pid apply. Arrival order in the trace and
-priority order when receiving are separate observations.
+mailbox. Tracing keeps the original pid across same-pid apply. Arrival order
+in the trace and priority order when receiving are separate observations.
 
 Process bodies must respond to teardown. Async and thread mailbox receives
 return `None` after their pid is removed. DREAM cannot interrupt a thread

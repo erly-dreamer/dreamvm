@@ -1,6 +1,6 @@
 %% Pinned-OTP reference for the reload / soft purge / hard purge / missing-code
-%% / stale-fun half of the "Local fun" and "External fun" rows of the semantic
-%% evidence matrix in docs/plans/rust-beam-process-convergence.md.
+%% / stale-fun half of the "Local fun" and "External fun" semantics under the
+%% process contract in docs/design/process/rust-beam-process-convergence.md.
 %%
 %% ADR 0045's design requires a local fun to retain EXACT generation identity
 %% while dormant and to acquire a callable-generation lease at invocation,

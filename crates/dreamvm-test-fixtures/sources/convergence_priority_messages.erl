@@ -1,6 +1,6 @@
 %% Pinned-OTP reference for the PRIORITY half of the "Selective receive and
-%% priority" row of the semantic evidence matrix in
-%% docs/plans/rust-beam-process-convergence.md. The receive half lives in
+%% priority" semantics under the process contract in
+%% docs/design/process/rust-beam-process-convergence.md. The receive half lives in
 %% convergence_apply_mailbox.erl.
 %%
 %% ADR 0045 requires ONE logical queue shared by the Rust and BEAM sides of a

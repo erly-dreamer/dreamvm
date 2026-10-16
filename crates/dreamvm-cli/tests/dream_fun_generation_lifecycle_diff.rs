@@ -1,8 +1,8 @@
 //! Pinned-OTP differential for local-fun generation identity, reload, purge
 //! and the stale-fun edges.
 //!
-//! This is the code-lifetime half of the R1 "freeze semantic fixtures" package
-//! in `docs/plans/rust-beam-process-convergence.md`. A local fun retains
+//! This is the code-lifetime control for the process contract
+//! in `docs/design/process/rust-beam-process-convergence.md`. A local fun retains
 //! logical `ErlFunEntry` identity while dormant and acquires the selected
 //! callable-generation lease at invocation, while an external `fun M:F/A`
 //! resolves the latest exported generation. Those rules are meaningful only

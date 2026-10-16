@@ -56,9 +56,9 @@ canonical scalar metadata. An alias fold transfers its already resident
 payload and token roots into the original Inbox message reservation. Its
 publication returns the exact message bookmark so the scheduler can install
 the preadmitted receive trace under the same terminal. The caller retains the
-ordered alias liveness, reply-demonitor and priority checks. No temporary tuple or heap build
-is needed for this holder change; refusal keeps the exact signal placeholder
-and roots available for retry.
+ordered alias liveness, reply-demonitor and priority checks. No temporary
+tuple or heap build is needed for this holder change; refusal keeps the exact
+signal placeholder and roots available for retry.
 
 Successful interpreter instructions select one pending owner-local action
 through the original resident backend. The selection consumes self-GC before

@@ -1,5 +1,5 @@
-%% Pinned-OTP reference for the "Applying identity" row of the semantic
-%% evidence matrix in docs/plans/rust-beam-process-convergence.md.
+%% Pinned-OTP reference for the "Applying identity" semantics under the
+%% process contract in docs/design/process/rust-beam-process-convergence.md.
 %%
 %% ADR 0045 selects "ordinary same-pid MFA and fun invocation from a live
 %% native process". This fixture is the pure-BEAM statement of what "same pid"
