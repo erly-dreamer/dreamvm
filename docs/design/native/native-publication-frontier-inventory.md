@@ -608,40 +608,41 @@ the service may bind it.
   current process-lifetime ownership cannot retire unused products and must not
   imply shared VM bindings.
 
-### N16: static artifact registration plan and validation
+### N16: static artifact registration plan and provider tuple
 
 - Frontier: `INERT`.
-- Evidence: [`StaticArtifactRegistrationPlan`, `StaticEntryDescriptor`,
-  `StaticMaterialDescriptor`, `StaticArtifactRegistration`, and
-  `ValidatedStaticArtifactRegistration`](../../../crates/dreamvm-native-code/src/registration.rs),
+- Evidence: [`StaticArtifactRegistrationPlan`, `PlannedStaticEntry`,
+  `PlannedStaticMaterial`, and
+  `StaticArtifactProvider`](../../../crates/dreamvm-native-code/src/registration.rs),
   plus [`PersistentArtifactKey`](../../../crates/dreamvm-native-code/src/artifact.rs)
   and [`ArtifactManifest`](../../../crates/dreamvm-native-code/src/manifest.rs).
-- Current authority: `dreamvm-native-code` validates data-only manifest,
-  entry, material, and artifact relationships. It classifies the stable key
-  prefix before complete exact-current validation, requires exact
-  `LegacyOwningAbi12`, compares every key dimension with one complete selected
-  provider tuple, and only then checks the manifest requirements against the
-  concrete runtime, code, and frame prefix headers. A
-  `StaticEntryDescriptor` contains a linked `NativeEntry`, but validation alone
-  does not create a VM binding.
-- Identity: source, artifact-key-v2, and product facts are exact; text is a
-  linked function address without an owner identity or lease; VM/generation
-  none.
+- Current authority: `dreamvm-native-code` projects a completely validated
+  manifest into values only: the canonical entry symbols with their dense
+  ordinals, the serialized materials with their dense ordinals, the artifact
+  digest, and the catalog root's linker name. `StaticArtifactProvider` is one
+  complete tuple of key dimensions and concrete runtime, code, and frame
+  prefix headers that a catalog compares against every key dimension before
+  it applies the manifest's provider-prefix requirements. The plan holds no
+  `NativeEntry`, address, or VM binding; linked addresses enter only in the
+  process-global catalog (N17).
+- Identity: source, artifact-key-v2, and product facts are exact; the plan
+  names symbols and ordinals, not text, an owner identity, or a lease; VM and
+  generation none.
 - C4/C5 destination: retain exact-product-before-prefix validation. A future
   nonlegacy registration exposes definitions only through a compatible
-  independently owned `TextArtifact`; the current linked descriptor cannot
-  construct one from its raw entry.
+  independently owned `TextArtifact`; the plan's symbol and ordinal remain the
+  definition coordinate.
 - Fail closed: `artifact-key-v1`, absent, stale, inactive, unsupported-product,
   complete-dimension mismatch, and provider incompatibility are typed
   non-native fallback without a partial registration. Malformed canonical
   bytes, digest disagreement, missing or dangling inventory, or duplicate exact
   current catalog/artifact/definition identity is fatal even when duplicate
   bytes match.
-- Deletion prerequisite: keep backend-neutral validation. Remove raw
-  `NativeEntry` exposure from registration after definitions resolve through a
-  text-owner handle and definition offset.
-- Multi-VM/density risk: validated descriptors are shareable. Embedding a VM
-  binding or retaining one per scheduler would defeat that property.
+- Deletion prerequisite: keep backend-neutral validation and the value-only
+  plan. Raw `NativeEntry` exposure belongs to the N17 catalog and goes once
+  definitions resolve through a text-owner handle and definition offset.
+- Multi-VM/density risk: the plan is shareable. Embedding a VM binding or
+  retaining one per scheduler would defeat that property.
 
 ### N17: process-global retained static catalog installation
 
