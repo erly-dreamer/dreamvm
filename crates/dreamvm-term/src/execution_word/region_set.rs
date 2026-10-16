@@ -1,15 +1,13 @@
-//! Private term-only RegionSet migration core.
+//! Private term-only RegionSet core.
 //!
 //! The selected [`RegionSetOwner`] is the concrete coallocated B5 owner in the
-//! private storage module. Its exact allocation marker drives higher-ranked
-//! shallow root admission and its consuming stopped kernel performs growth,
-//! relocation, collection, rollback, and terminal retirement. It remains
-//! unreachable from `ProcessHeap`; cross-crate construction is limited to one
-//! empty owner borrowed by the scheduler's non-escaping migration callback.
+//! private storage module, and `dreamvm-gc::ProcessHeap` embeds exactly one.
+//! Its exact allocation marker drives higher-ranked shallow root admission and
+//! its consuming stopped kernel performs growth, relocation, collection,
+//! rollback, and terminal retirement.
 //!
-//! Slice 5b is heap-only. A later Slice 5c may still select an attachment
-//! schema, but it must do so from fresh evidence: no attachment carrier,
-//! occupancy clock, publication guard, or attached receipt exists here.
+//! No attachment carrier, occupancy clock, publication guard, or attached
+//! receipt exists here.
 
 use super::term_domain::{PublicationTargetReceipt, SchedulerTermLease, TermDomainClockRejection};
 use super::{ExecutionWordError, ExecutionWordProof, RegionOwnerGeneration, TermScopeEpoch};
@@ -139,7 +137,7 @@ fn assert_region_set_term_ref_is_move_only_and_thread_bound() {
 
 /// Why the canonical RegionSet owner could not be built.
 ///
-/// This migration-only error keeps term-domain refusal distinct from a real
+/// This error keeps term-domain refusal distinct from a real
 /// allocation failure. The internal-layout arm is an implementation-invariant
 /// rejection and never relabels allocator exhaustion.
 #[doc(hidden)]

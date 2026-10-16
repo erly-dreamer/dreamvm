@@ -135,6 +135,25 @@ duplicate-helper cleanup:
   `packed_start_bytes` each have a projection edition that differs only in the
   error constructor; a small `LayoutRejection` trait would remove them but
   touches every call site.
+- **Smaller `storage.rs` and fragment-lifecycle twins.** Left after the
+  helper extractions: the detached-term and prepared-owned-term install
+  arms share an inline commit assembly; the two nested `fail` plus
+  `map_fragment_rejection` pairs in the map snapshot and `get_map_elements`
+  installs; the non-moving map-update point prologue that repeats its
+  `_with_faults` sibling; the flat and HAMT `map_update_*_descriptor_with_open_source`
+  pair; the word-validation closure written three times in the map-update
+  workspace; the scheduler/lexical refresh and fulfillment twins; the
+  `LiveB5Source::open` and `open_region_set_detach` constructors with the
+  lazy-open block hand-rolled in three wrappers; the four
+  `exact_equal`/`equivalent_equal` forwarders over one flag; the
+  `catch_unwind` retirement wrappers in `fragment_lifecycle.rs`; the
+  `FragmentGenerationCursor` and manifest `GenerationCursor` mint counters;
+  the `refc_info` triple in `binary_storage.rs`; the
+  `prepare_point_remove_probe` and `prepare_selected_point_remove` plan maps in
+  `otp_hamt.rs`; and the `TrapTuple2Build*`/`RustPanicReasonBuild*` builder
+  pair. `ResidentEtsSetStoreVersion` is a forwarding wrapper over
+  `ResidentPersistentTermStoreVersion` with one consumer
+  (`dreamvm-ets/src/selected_store.rs`); keep only the ETS error mapping.
 - **Fault seams on production signatures.** `FragmentHeapCopyFaultPoint`
   arguments, `otp_hamt` `fail_reserve` controls, and the `drop_probe` fields
   are threaded through production types. Move them behind test-only types,
