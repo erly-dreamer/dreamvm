@@ -878,7 +878,7 @@ pub fn iter_native_entry_intercept_mfas() -> impl Iterator<Item = (&'static str,
                 .iter()
                 .flat_map(|&(function, arities, _)| {
                     arities.iter().filter_map(move |&arity| {
-                        dreamvm_bif_erlang::canonical_bifs::is_canonical_bif("ets", function, arity)
+                        dreamvm_bif_erlang::is_canonical_bif("ets", function, arity)
                             .then_some(("ets", function, arity))
                     })
                 }),
