@@ -310,6 +310,15 @@ pub(crate) enum AcceptedStream {
 }
 
 impl AcceptedStream {
+    pub(crate) fn apply_priority(&self, priority: i32) -> std::io::Result<()> {
+        match self {
+            Self::External(io) => {
+                crate::tcp::ConnectKernelOpt::Priority(priority).apply_external(io.descriptor())
+            }
+            _ => socket_set_priority(self.owned_fd().expect("owned stream variant"), priority),
+        }
+    }
+
     fn owned_fd(&self) -> Option<BorrowedFd<'_>> {
         match self {
             Self::Tcp(s) => Some(s.as_fd()),
@@ -757,14 +766,16 @@ impl DatagramSocket {
         }
     }
 
-    /// One non-blocking send on the connected peer. OTP's inet driver never
-    /// parks a datagram send: a full send buffer answers `{error, eagain}`
-    /// (`packet_inet_command`), so there is no writability wait to outlive a
-    /// close or a killed caller. `EINTR` is reported too, as OTP's UDP branch
-    /// replies with the errno unretried.
-    pub(crate) fn send(&self, bytes: &[u8]) -> std::io::Result<usize> {
-        if matches!(self, Self::Sctp(_)) {
-            return Err(unsupported_for_sctp());
+    pub(crate) async fn send(&self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::External(io) => std::future::poll_fn(|cx| io.poll_write(cx, bytes)).await,
+            Self::Inet(io) => io.send(bytes).await,
+            Self::Unix(io) => io.send(bytes).await,
+            Self::Registered(io) => {
+                io.async_io(tokio::io::Interest::WRITABLE, |io| io.send(bytes))
+                    .await
+            }
+            Self::Sctp(_) => Err(unsupported_for_sctp()),
         }
         nix::sys::socket::send(self.as_raw_fd(), bytes, nix::sys::socket::MsgFlags::empty())
             .map_err(std::io::Error::from)
@@ -824,13 +835,7 @@ impl DatagramSocket {
     /// source address.
     pub(crate) async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            DatagramSocket::External(s) => {
-                s.async_io(tokio::io::Interest::READABLE, || {
-                    nix::sys::socket::recv(s.as_raw_fd(), buf, nix::sys::socket::MsgFlags::empty())
-                        .map_err(std::io::Error::from)
-                })
-                .await
-            }
+            DatagramSocket::External(s) => std::future::poll_fn(|cx| s.poll_read(cx, buf)).await,
             DatagramSocket::Inet(s) => s.recv(buf).await,
             DatagramSocket::Registered(s) => {
                 s.async_io(tokio::io::Interest::READABLE, |socket| {
@@ -891,15 +896,13 @@ impl DatagramSocket {
                     Endpoint::Unix(path) => crate::raw_sockopt::sendto_local_address(path)
                         .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?,
                 };
-                crate::raw_sockopt::sendto_ordinal(s.as_raw_fd(), data, 0, &address)
+                s.async_io(tokio::io::Interest::WRITABLE, || {
+                    crate::raw_sockopt::sendto_ordinal(s.as_raw_fd(), data, 0, &address)
+                })
+                .await
             }
-            // The syscalls bypass Tokio's readiness cache on purpose: a
-            // cleared writable edge would otherwise answer `eagain` for a
-            // socket the kernel would accept.
-            (DatagramSocket::Inet(s), Endpoint::Inet(addr)) => {
-                rustix::net::sendto(s, data, rustix::net::SendFlags::empty(), addr)
-                    .map_err(std::io::Error::from)
-            }
+
+            (DatagramSocket::Inet(s), Endpoint::Inet(addr)) => s.send_to(data, *addr).await,
             (DatagramSocket::Registered(s), Endpoint::Inet(addr)) => {
                 let address = socket2::SockAddr::from(*addr);
                 s.get_ref().send_to(data, &address)
@@ -2592,11 +2595,12 @@ impl SocketState {
         stream: AcceptedStream,
         owner: Option<Pid>,
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
-    ) -> std::io::Result<Self> {
+    ) -> Self {
         let stream = match stream {
-            AcceptedStream::External(io) => {
-                return Ok(Self::from_external(io, owner, io_accounting));
+            AcceptedStream::Registered(io) => {
+                return Self::from_registered(io, owner, io_accounting);
             }
+            AcceptedStream::External(io) => return Self::from_external(io, owner, io_accounting),
             stream => stream,
         };
         // Cache addresses before splitting the stream. Both calls are sync
@@ -6294,7 +6298,16 @@ fn read_external_kernel_opts(
         ttl: read!(Ttl, unsigned(libc::IPPROTO_IP, libc::IP_TTL)),
         recvtos: read!(Recvtos, boolean(libc::IPPROTO_IP, libc::IP_RECVTOS)),
         recvttl: read!(Recvttl, boolean(libc::IPPROTO_IP, libc::IP_RECVTTL)),
-        keepidle: read!(Keepidle, unsigned(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE)),
+        keepidle: read!(Keepidle, {
+            #[cfg(target_vendor = "apple")]
+            {
+                unsigned(libc::IPPROTO_TCP, libc::TCP_KEEPALIVE)
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                unsigned(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE)
+            }
+        }),
         keepintvl: read!(Keepintvl, unsigned(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL)),
         keepcnt: read!(Keepcnt, unsigned(libc::IPPROTO_TCP, libc::TCP_KEEPCNT)),
         only_v6: read!(OnlyV6, boolean(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY)),

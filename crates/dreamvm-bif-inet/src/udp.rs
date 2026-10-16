@@ -4063,10 +4063,14 @@ async fn udp_send_connected(inner: &UdpInner, data: Vec<u8>) -> Result<(), std::
     if inner.connected_peer().is_none() {
         return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
     }
-    if matches!(sock.as_ref(), DatagramSocket::Sctp(_)) {
-        return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
-    }
-    let sent = sock.send(&data)?;
+    let sent = match sock.as_ref() {
+        DatagramSocket::Inet(socket) => socket.send(&data).await?,
+        DatagramSocket::Unix(socket) => socket.send(&data).await?,
+        DatagramSocket::Registered(_) | DatagramSocket::External(_) => sock.send(&data).await?,
+        DatagramSocket::Sctp(_) => {
+            return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+        }
+    };
     inner.stats.record_send(sent);
     Ok(())
 }
@@ -5430,6 +5434,11 @@ async fn run_classic_udp_payload(
     } else if inner.connected_peer().is_some() {
         inner.stats.record_send(command.len());
         match socket.as_ref() {
+            DatagramSocket::Inet(socket) => socket.send(command).await,
+            DatagramSocket::Unix(socket) => socket.send(command).await,
+            DatagramSocket::Registered(_) | DatagramSocket::External(_) => {
+                socket.send(command).await
+            }
             DatagramSocket::Sctp(_) => return Err(atom_einval()),
             socket => socket.send(command),
         }
@@ -5523,7 +5532,13 @@ async fn send_classic_udp_controls(
         }
         .map_err(nix_io_error)
     };
-    send()
+    match socket {
+        DatagramSocket::External(socket) => socket.async_io(Interest::WRITABLE, send).await,
+        DatagramSocket::Inet(socket) => socket.async_io(Interest::WRITABLE, send).await,
+        DatagramSocket::Unix(socket) => socket.async_io(Interest::WRITABLE, send).await,
+        DatagramSocket::Registered(socket) => socket.async_io(Interest::WRITABLE, |_| send()).await,
+        DatagramSocket::Sctp(_) => Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]

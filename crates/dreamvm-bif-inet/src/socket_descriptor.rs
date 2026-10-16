@@ -192,6 +192,29 @@ impl ClassicExternalSocket {
         self.descriptor
     }
 
+    pub(crate) async fn async_io<T>(
+        &self,
+        interest: tokio::io::Interest,
+        mut operation: impl FnMut() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let queue = if interest.is_writable() {
+            &self.write
+        } else {
+            &self.read
+        };
+        loop {
+            match operation() {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                result => return result,
+            }
+            let mut ready = queue.readable().await?;
+            if !queue.get_ref().ready()? {
+                ready.clear_ready();
+            }
+        }
+    }
+
     pub(crate) fn poll_read(
         &self,
         cx: &mut std::task::Context<'_>,
