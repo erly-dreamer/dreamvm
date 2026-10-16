@@ -2346,8 +2346,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             else {
                 return Ok(DispatchStep::Continue);
             };
-            let owner = self.cur_module.owner().dispatch_borrow();
-            let Some(function) = owner.function_at_ip(target_ip) else {
+            let Some(function) = self.cur_module.function_at_ip(target_ip) else {
                 return Ok(DispatchStep::Continue);
             };
             if function.arity != arity {
@@ -2366,8 +2365,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             else {
                 return Ok(DispatchStep::Continue);
             };
-            let owner = self.cur_module.owner().dispatch_borrow();
-            let Some(function) = owner.function_at_ip(target_ip) else {
+            let Some(function) = self.cur_module.function_at_ip(target_ip) else {
                 return Ok(DispatchStep::Continue);
             };
             if function.arity != arity {
@@ -2379,14 +2377,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         #[cfg(not(feature = "scoped-term-control-jit"))]
         let term_ready = false;
         let context_ready = prepared_effect_ready || term_ready;
-        if !context_ready
-            && self
-                .cur_module
-                .owner()
-                .dispatch_borrow()
-                .module()
-                .jit_skip_get(target_ip)
-        {
+        if !context_ready && self.cur_module.jit_skip_get(target_ip) {
             return Ok(DispatchStep::Continue);
         }
         let mut needs_word_transport = false;
@@ -3659,7 +3650,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
 
-        let module = request.owner.shared_dispatch_borrow();
+        let module = &request.owner;
         let Some(instruction @ Instruction::CallExt { arity, dest }) =
             module.module().instructions.get(source.offset.index())
         else {
@@ -3694,7 +3685,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let call_ext = self.op_call_ext_with_prepared_scope(
             arity,
             dest,
-            &module,
+            module,
             prepared_scope.as_deref_mut(),
         );
         let step = match call_ext {
@@ -3726,7 +3717,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         DispatchStep::Continue
                     }
                     Ok(InlineStatelessBifSettlement::Replay) => {
-                        match self.finish_resident_stateless_bif_replay_with_lender(Some(&module)) {
+                        match self.finish_resident_stateless_bif_replay_with_lender(Some(module)) {
                             Ok(step) => step,
                             Err(error) => {
                                 return Ok(NativeCallExtDispatchOutcome::Pending(error));
@@ -3927,7 +3918,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
 
-        let module = request.owner.shared_dispatch_borrow();
+        let module = &request.owner;
         let instruction = module
             .module()
             .instructions
@@ -3950,7 +3941,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if failure_ip.is_some() || entry_ip != request.entry_ip {
                 return Err(NativeLocalCallEntryRefusal::Publication);
             }
-            match self.op_call_only_with_native_entry(arity, label, &module, Some(entry_ip)) {
+            match self.op_call_only_with_native_entry(arity, label, module, Some(entry_ip)) {
                 Ok(NativeTermCallOnlyStep::Declined) => {
                     return Ok(NativeTermOperationDispatchOutcome::Declined);
                 }
@@ -3997,7 +3988,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // the local dispatcher state before the shared postlude.
             fcalls = self.process.fcalls;
         } else {
-            match self.dispatch_instr(instruction, &module, fcalls, &mut ip, &mut fcalls) {
+            match self.dispatch_instr(instruction, module, fcalls, &mut ip, &mut fcalls) {
                 Ok(()) => {}
                 Err(DispatchStop::Step(step)) => pending_step = Some(step),
                 Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
@@ -4018,7 +4009,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                         Ok(InlineStatelessBifSettlement::Replay) => {
                             match self
-                                .finish_resident_stateless_bif_replay_with_lender(Some(&module))
+                                .finish_resident_stateless_bif_replay_with_lender(Some(module))
                             {
                                 Ok(DispatchStep::Continue) => {
                                     ip = self.process.ip;

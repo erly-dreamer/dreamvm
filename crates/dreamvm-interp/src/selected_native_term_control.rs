@@ -130,7 +130,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
-        let owner = request.owner.shared_dispatch_borrow();
+        let owner = &request.owner;
         let instruction = owner
             .module()
             .instructions
@@ -189,7 +189,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                         process.ip += 1;
                     }
                     Instruction::Move { src, dst } => {
-                        let prepared = process.prepare_operand(src, *dst, &owner, process.ip)?;
+                        let prepared = process.prepare_operand(src, *dst, owner, process.ip)?;
                         process.publish_prepared_operand(prepared, *dst)?;
                         process.ip += 1;
                     }
@@ -250,14 +250,14 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                     Instruction::GetTupleElement { src, index, dst } => {
                         process.selected_tuple_element_projection(
                             terms,
-                            &owner,
+                            owner,
                             src,
                             *index as usize,
                             *dst,
                         )?;
                     }
                     Instruction::GetMapElements { fail, src, pairs } => {
-                        match process.selected_get_map_elements(*fail, src, pairs, &owner) {
+                        match process.selected_get_map_elements(*fail, src, pairs, owner) {
                             Err(InterpError::GetMapElementsSettlementRequested { request }) => {
                                 match process
                                     .try_settle_lexical_get_map_elements(request, terms, lease)
@@ -295,7 +295,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                             ResidentMapUpdateOperation::Exact
                         };
                         match process.admit_selected_map_update(
-                            operation, *fail, *live, src, *dst, pairs, false, &owner,
+                            operation, *fail, *live, src, *dst, pairs, false, owner,
                         ) {
                             Err(InterpError::MapUpdateSettlementRequested { request }) => {
                                 match process.try_settle_lexical_map_update(request, terms, lease) {
@@ -1207,7 +1207,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         if poll && let Some(stop) = charge_and_poll_term_site(process, epoch, &site, steps)? {
             return Ok(stop);
         }
-        let owner = request.owner.shared_dispatch_borrow();
+        let owner = &request.owner;
         let instruction = binding
             .resolve_instruction(site.source)
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;

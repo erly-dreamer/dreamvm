@@ -69004,11 +69004,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             ("set_primary_archive", 4) => {
                 let file = with_selected_resident_term(terms, self.process.x_regs[0], |value| {
-                    if value
-                        .as_atom()
-                        .map_err(|_| ())?
-                        .is_some_and(|atom| atom.as_str() == "undefined")
-                    {
+                    if value.atom_name_is("undefined").map_err(|_| ())? {
                         Ok(None)
                     } else {
                         Err(())
@@ -70437,10 +70433,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let keep = {
                 let terms = self.proc_ctx.as_deref()?.term_context?;
                 with_selected_resident_term(terms, self.process.x_regs[1], |value| {
-                    Ok(value
-                        .as_atom()
-                        .map_err(|_| ())?
-                        .is_some_and(|value| value.as_str() == "ok"))
+                    value.atom_name_is("ok").map_err(|_| ())
                 })
                 .unwrap_or(false)
             };
@@ -73108,10 +73101,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .as_deref()
                 .and_then(|context| context.term_context)?;
             let terminal = with_selected_resident_term(terms, self.process.x_regs[0], |value| {
-                value
-                    .as_atom()
-                    .map(|atom| atom.is_some_and(|atom| atom.as_str() == "$end_of_table"))
-                    .map_err(|_| ())
+                value.atom_name_is("$end_of_table").map_err(|_| ())
             });
             if matches!(terminal, Ok(true)) {
                 return Some(self.advance_after_intercept(is_tail));
@@ -73569,9 +73559,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     with_selected_resident_term(
                                         terms,
                                         self.process.x_regs[1],
-                                        |item| item.as_atom().map_err(|_| ())
+                                        |item| item.atom_name_is("binary").map_err(|_| ())
                                     ),
-                                    Ok(Some(item)) if item.as_str() == "binary"
+                                    Ok(true)
                                 );
                             if binary {
                                 self.process
@@ -73975,16 +73965,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             let terminal = with_selected_resident_term(
                                 terms,
                                 self.process.x_regs[1],
-                                |value| {
-                                    value
-                                        .as_atom()
-                                        .map(|atom| {
-                                            atom.is_some_and(|atom| {
-                                                atom.as_str() == "$end_of_table"
-                                            })
-                                        })
-                                        .map_err(|_| ())
-                                },
+                                |value| value.atom_name_is("$end_of_table").map_err(|_| ()),
                             );
                             match terminal {
                                 Ok(true) => {
@@ -74176,10 +74157,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     if operation == ResidentEtsOperation::ClearObjects {
                         let second = self.process.x_regs[1];
                         let starts_clear = with_selected_resident_term(terms, second, |value| {
-                            Ok(value
-                                .as_atom()
-                                .map_err(|_| ())?
-                                .is_some_and(|atom| atom.as_str() == "undefined"))
+                            value.atom_name_is("undefined").map_err(|_| ())
                         });
                         match starts_clear {
                             Ok(false) => {
@@ -75595,18 +75573,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let apply_a = *self.process.x_regs.get(2)?;
         let terms = self.proc_ctx.as_ref()?.term_context?;
         let module = with_selected_resident_term(terms, apply_m, |value| {
-            value.as_atom().map_err(|_| ())?.ok_or(())
+            let index = value.atom_registry_index().ok_or(())?;
+            dreamvm_term::atom_registry::resolve(index)
+                .map(|entry| entry.name())
+                .ok_or(())
         })
         .ok();
         let function = with_selected_resident_term(terms, apply_f, |value| {
-            value.as_atom().map_err(|_| ())?.ok_or(())
+            let index = value.atom_registry_index().ok_or(())?;
+            dreamvm_term::atom_registry::resolve(index)
+                .map(|entry| entry.name())
+                .ok_or(())
         })
         .ok();
         let (module, function) = match (module, function) {
             (Some(module), Some(function)) => {
                 let atoms = self.proc_ctx.as_ref()?.atom_table;
-                let module = atoms.intern(module.as_str()).ok()?;
-                let function = atoms.intern(function.as_str()).ok()?;
+                let module = atoms.intern(module).ok()?;
+                let function = atoms.intern(function).ok()?;
                 (module, function)
             }
             _ => {
