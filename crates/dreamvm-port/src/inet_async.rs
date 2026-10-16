@@ -586,19 +586,17 @@ impl PortTable {
             return;
         }
         let ready = PendingClassicAsyncIo::is_nominated;
-        let count = self
-            .inet_drivers
-            .values()
-            .filter(|(_, _, _, pending)| pending.as_ref().is_some_and(&ready))
-            .count()
-            + self.classic_ports.values().filter(|seat| {
+        let nominated = self.inet_drivers.values().any(|(_, _, _, pending)| pending.as_ref().is_some_and(&ready))
+            || self.classic_ports.values().any(|seat| {
                 matches!(seat, ClassicPortSeat::Live { accepts, .. } if accepts.io.as_ref().is_some_and(&ready))
-            }).count();
-        if count == 0 {
+            });
+        if !nominated {
             return;
         }
         let mut cohort = Vec::new();
-        if cohort.try_reserve_exact(count).is_err() {
+        // Wakes may nominate more seats during extraction. Reserve against
+        // the exact installed-seat bound, not a transient readiness census.
+        if cohort.try_reserve_exact(self.installed_classic_io).is_err() {
             return;
         }
         // Capacity precedes withdrawal. No persistent cursor or second owner
