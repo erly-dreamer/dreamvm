@@ -289,6 +289,17 @@ impl YieldingResumeDestination for MessageTracePrimitiveDestination<'_, '_> {
         Err(Failure::BackendInvariant)
     }
 
+    fn atom_identity(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<erly_symbols::Atom>, Failure> {
+        let word = self.roots()?.word(root)?;
+        self.scope
+            .with_term_ref(word, |term| term.as_atom())
+            .map_err(|_| Failure::Projection)?
+            .map_err(|_| Failure::Projection)
+    }
+
     fn small_integer(&mut self, root: YieldingRootId) -> Result<Option<i64>, Failure> {
         let word = self.roots()?.word(root)?;
         self.scope
