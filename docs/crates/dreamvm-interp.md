@@ -343,6 +343,11 @@ Detached TRACE source and expression settlement use the same original
 recipes. Its public runtime seam lends explicit tracee and continuation
 metadata, retains source/build progress in the original transaction, and
 exposes inert transfer custody without any interpreter or mailbox mutation.
+Completed path and expression work remains on the same progress result when a
+later operation rejects. Lower literal, projection and comparison failure work
+joins that debit. Call and match-spec test consumers charge it before their
+original terminal retirement; storage refusal retains its separate Pending
+result and exact retry state.
 
 Selected TRACE primitive invocation borrows the actual inventoried argument
 seats, process term scope and canonical BIF table. The same adapter charges the
