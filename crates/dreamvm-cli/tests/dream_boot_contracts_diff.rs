@@ -362,6 +362,42 @@ fn auth_retains_recognized_raw_cookie_terms() {
 }
 
 #[test]
+fn registered_init_argument_queries_keep_original_mailbox_order() {
+    let Some(otp) = otp_root() else { return };
+    let scratch = tempdir("init-query-owner");
+    std::fs::write(
+        scratch.join("init_get_argument_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("init_get_argument_probe"),
+    )
+    .unwrap();
+    let expression = "erlang:display(init_get_argument_probe:queued_queries()),halt().";
+    for dream in [false, true] {
+        let output = run(launcher(&otp, dream)
+            .args(["-noshell", "-boot", "no_dot_erlang", "-pa"])
+            .arg(&*scratch)
+            .args([
+                "-dream_probe",
+                "alpha",
+                "beta",
+                "-dream_probe",
+                "gamma",
+                "-eval",
+                expression,
+                "-extra",
+                "plain_alpha",
+                "plain_beta",
+            ])
+            .env("DREAM_OTP_ROOT", &otp)
+            .env_remove("ERL_FLAGS")
+            .env_remove("ERL_AFLAGS"));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "{init_query_owner,queued,true}"
+        );
+    }
+}
+
+#[test]
 fn native_cookie_read_waits_for_original_auth_initialization() {
     let Some(otp) = otp_root() else { return };
     let scratch = tempdir("auth-init-owner");

@@ -2,10 +2,68 @@
 %%
 %% OTP source: erts/preloaded/src/init.erl, get_argument/1 and request/1.
 -module(init_get_argument_probe).
--export([read/1, read_pair/2]).
+-export([read/1, read_pair/2, read_bare/0, queued_queries/0]).
 
 read(Flag) ->
     init:get_argument(Flag).
 
 read_pair(Present, Missing) ->
     {init:get_argument(Present), init:get_argument(Missing)}.
+
+%% A bare runtime has canonical arguments without a registered init owner.
+read_bare() ->
+    [{dream_probe, First} | _] = init:get_arguments(),
+    {init:get_argument(dream_probe), First, init:get_plain_arguments()}.
+
+%% The original mailbox is the admission witness for public and raw requests.
+queued_queries() ->
+    Init = whereis(init),
+    true = erlang:suspend_process(Init),
+    Parent = self(),
+    Jobs = [{argument, {get_argument, dream_probe}, fun() -> init:get_argument(dream_probe) end},
+            {arguments, get_arguments, fun() -> init:get_arguments() end},
+            {plain, get_plain_arguments, fun() -> init:get_plain_arguments() end},
+            {bad_flag, {get_argument, []}, fun() -> init:get_argument([]) end},
+            {raw_argument, {get_argument, dream_probe}, fun() ->
+                Init ! {self(), {get_argument, dream_probe}},
+                receive {init, Value} -> Value end
+             end},
+            {raw_plain, get_plain_arguments, fun() ->
+                Init ! {self(), get_plain_arguments},
+                receive {init, Value} -> Value end
+             end}],
+    Workers = [{Tag, spawn(fun() -> Parent ! {init_result, self(), Tag, Call()} end), Request}
+               || {Tag, Request, Call} <- Jobs],
+    try
+        Mode = await_queries(Init, Workers, 5000),
+        true = erlang:resume_process(Init),
+        case Mode of
+            queued ->
+                [Argument, Arguments, Plain, BadFlag, RawArgument, RawPlain] =
+                    [receive {init_result, Pid, Tag, Value} -> Value
+                     after 5000 -> erlang:error({missing_init_reply, Tag}) end
+                     || {Tag, Pid, _} <- Workers],
+                Expected = {ok, [["alpha", "beta"], ["gamma"]]},
+                {init_query_owner, queued,
+                 Argument =:= Expected andalso RawArgument =:= Expected andalso
+                 lists:keyfind(dream_probe, 1, Arguments) =:= {dream_probe, ["alpha", "beta"]} andalso
+                 Plain =:= ["plain_alpha", "plain_beta"] andalso
+                 RawPlain =:= [<<"plain_alpha">>, <<"plain_beta">>] andalso
+                 BadFlag =:= error};
+            Early -> {init_query_owner, Early, false}
+        end
+    after
+        try erlang:resume_process(Init) catch error:badarg -> ok end
+    end.
+
+await_queries(_Init, _Workers, 0) -> erlang:error(missing_init_admission);
+await_queries(Init, Workers, Remaining) ->
+    {messages, Messages} = process_info(Init, messages),
+    case lists:all(fun({_Tag, Pid, Request}) -> lists:member({Pid, Request}, Messages) end, Workers) of
+        true -> queued;
+        false ->
+            receive
+                {init_result, _Pid, Tag, _Value} -> {early, Tag}
+            after 1 -> await_queries(Init, Workers, Remaining - 1)
+            end
+    end.

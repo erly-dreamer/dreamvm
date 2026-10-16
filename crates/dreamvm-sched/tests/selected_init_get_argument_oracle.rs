@@ -54,10 +54,13 @@ fn configured_scheduler() -> (
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower init argument fixture");
     let mut scheduler =
         Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
-    scheduler.set_init_args(InitArgs::from_pairs([
-        ("-dream_probe", vec!["alpha".to_owned(), "beta".to_owned()]),
-        ("-dream_probe", vec!["gamma".to_owned()]),
-    ]));
+    scheduler.set_init_args(
+        InitArgs::from_pairs([
+            ("-dream_probe", vec!["alpha".to_owned(), "beta".to_owned()]),
+            ("-dream_probe", vec!["gamma".to_owned()]),
+        ])
+        .with_plain_arguments(vec!["plain_alpha".to_owned(), "plain_beta".to_owned()]),
+    );
     let owner = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate exact init argument fixture owner");
@@ -210,4 +213,53 @@ fn selected_init_get_argument_matches_pinned_otp_on_beam_stack() {
         }
     }
     panic!("selected init argument fixture exceeded its scheduler budget")
+}
+
+#[test]
+fn bare_init_argument_queries_keep_canonical_metadata_without_a_relay() {
+    std::thread::Builder::new()
+        .name("bare-init-queries".into())
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let (mut scheduler, owner) = configured_scheduler();
+            let function = scheduler.atom_table().intern("read_bare").unwrap();
+            let arguments = scheduler
+                .prepare_selected_direct_entry(function, &[])
+                .unwrap();
+            let entry = scheduler.spawn_activated_module(owner, arguments, SpawnOpts::default());
+            let Term::Tuple(pair) = expected_term() else {
+                unreachable!()
+            };
+            let expected = Term::Tuple(vec![
+                pair[0].clone(),
+                list([charlist("alpha"), charlist("beta")]),
+                list([charlist("plain_alpha"), charlist("plain_beta")]),
+            ]);
+            for _ in 0..DRIVE_BUDGET {
+                match scheduler.run_one() {
+                    RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
+                        let mut visitor = TokenVisitor::default();
+                        value.visit_consuming(&mut visitor).unwrap_or_else(|_| {
+                            panic!("bare queries retain their complete result")
+                        });
+                        assert_eq!(visitor.0, expected_tokens(expected));
+                        return;
+                    }
+                    RunResult::Exited(pid, reason, _) if pid == entry => {
+                        panic!("bare init queries exited: {reason:?}")
+                    }
+                    RunResult::Exception(pid, error) if pid == entry => {
+                        panic!("bare init queries raised: {error:?}")
+                    }
+                    RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                        panic!("bare init query VM terminated")
+                    }
+                    _ => {}
+                }
+            }
+            panic!("bare init queries exceeded the original scheduler budget");
+        })
+        .expect("spawn original-sized bare init driver")
+        .join()
+        .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
 }
