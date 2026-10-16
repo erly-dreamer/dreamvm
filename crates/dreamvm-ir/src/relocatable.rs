@@ -680,20 +680,21 @@ pub fn prepare_relocatable_module<'a>(
         return Err(RelocatableCodecError::TrailingBytes(validation.remaining()));
     }
     let loaded = symbolic_module.loaded_info();
-    let (mut local_fun_rows, mut local_fun_canonical) =
-        symbolic_module.metadata.local_funs.into_storage();
-    let mut local_fun_capture_shapes = std::mem::take(&mut validation.local_fun_capture_shapes);
-    let mut local_fun_owner_starts = std::mem::take(&mut validation.local_fun_owner_starts);
-    let local_fun_count = local_fun_rows.len();
-    if local_fun_capture_shapes.capacity() < local_fun_count {
-        local_fun_capture_shapes
-            .try_reserve_exact(local_fun_count - local_fun_capture_shapes.len())
+    let (rows, canonical) = symbolic_module.metadata.local_funs.into_storage();
+    let mut local_fun_storage = LocalFunDecodeStorage {
+        rows,
+        canonical,
+        capture_shapes: std::mem::take(&mut validation.local_fun.capture_shapes),
+        owner_starts: std::mem::take(&mut validation.local_fun.owner_starts),
+    };
+    let local_fun_count = local_fun_storage.rows.len();
+    if local_fun_storage.capture_shapes.capacity() < local_fun_count {
+        local_fun_storage
+            .capture_shapes
+            .try_reserve_exact(local_fun_count - local_fun_storage.capture_shapes.len())
             .map_err(|_| RelocatableCodecError::Storage("local-fun capture shapes"))?;
     }
-    local_fun_rows.clear();
-    local_fun_canonical.clear();
-    local_fun_capture_shapes.clear();
-    local_fun_owner_starts.clear();
+    local_fun_storage.clear();
 
     Ok(PreparedRelocatableModule {
         bytes,
@@ -704,12 +705,7 @@ pub fn prepare_relocatable_module<'a>(
         source_identity,
         keep_type_facts,
         limits,
-        local_fun_storage: (
-            local_fun_rows,
-            local_fun_canonical,
-            local_fun_capture_shapes,
-            local_fun_owner_starts,
-        ),
+        local_fun_storage,
     })
 }
 
@@ -2395,40 +2391,66 @@ struct Decoder<'a, B> {
     limits: RelocatableDecodeLimits,
     atom_image: Option<PortableModuleAtomImage>,
     module_term_image: Option<(PortableTermImageId, usize)>,
-    local_fun_rows: Vec<LocalFunDeclaration>,
-    local_fun_canonical: Vec<CanonicalLocalFunProjection>,
-    local_fun_capture_shapes: Vec<(u32, u32, u32)>,
-    local_fun_owner_starts: Vec<usize>,
-    local_fun_storage_prepared: bool,
+    local_fun: LocalFunDecodeStorage,
 }
 
-type LocalFunDecodeStorage = (
-    Vec<LocalFunDeclaration>,
-    Vec<CanonicalLocalFunProjection>,
-    Vec<(u32, u32, u32)>,
-    Vec<usize>,
-);
+/// Buffers the decoder fills while reading `FunT` rows. Preparation sizes them
+/// during validation and hands them to the binding pass so it does not
+/// allocate again.
+#[derive(Default)]
+struct LocalFunDecodeStorage {
+    rows: Vec<LocalFunDeclaration>,
+    canonical: Vec<CanonicalLocalFunProjection>,
+    capture_shapes: Vec<(u32, u32, u32)>,
+    owner_starts: Vec<usize>,
+}
 
-fn reserve_local_fun_storage(
-    count: usize,
-    function_count: usize,
-) -> Result<LocalFunDecodeStorage, RelocatableCodecError> {
-    let mut rows = Vec::new();
-    let mut canonical = Vec::new();
-    let mut capture_shapes = Vec::new();
-    let mut owner_starts = Vec::new();
-    rows.try_reserve_exact(count)
-        .map_err(|_| RelocatableCodecError::Storage("local-fun declarations"))?;
-    canonical
-        .try_reserve_exact(count)
-        .map_err(|_| RelocatableCodecError::Storage("local-fun canonical projection"))?;
-    capture_shapes
-        .try_reserve_exact(count)
-        .map_err(|_| RelocatableCodecError::Storage("local-fun capture shapes"))?;
-    owner_starts
-        .try_reserve_exact(function_count)
-        .map_err(|_| RelocatableCodecError::Storage("local-fun function-owner ranges"))?;
-    Ok((rows, canonical, capture_shapes, owner_starts))
+impl LocalFunDecodeStorage {
+    fn reserve(count: usize, function_count: usize) -> Result<Self, RelocatableCodecError> {
+        let mut storage = Self::default();
+        storage
+            .rows
+            .try_reserve_exact(count)
+            .map_err(|_| RelocatableCodecError::Storage("local-fun declarations"))?;
+        storage
+            .canonical
+            .try_reserve_exact(count)
+            .map_err(|_| RelocatableCodecError::Storage("local-fun canonical projection"))?;
+        storage
+            .capture_shapes
+            .try_reserve_exact(count)
+            .map_err(|_| RelocatableCodecError::Storage("local-fun capture shapes"))?;
+        storage
+            .owner_starts
+            .try_reserve_exact(function_count)
+            .map_err(|_| RelocatableCodecError::Storage("local-fun function-owner ranges"))?;
+        Ok(storage)
+    }
+
+    /// Reserve for `count` rows over `function_count` functions unless the
+    /// buffers already hold that much (the prepared, bind-time case).
+    fn ensure_capacity(
+        &mut self,
+        count: usize,
+        function_count: usize,
+    ) -> Result<(), RelocatableCodecError> {
+        if count != 0
+            && (self.rows.capacity() < count
+                || self.canonical.capacity() < count
+                || self.capture_shapes.capacity() < count
+                || self.owner_starts.capacity() < function_count)
+        {
+            *self = Self::reserve(count, function_count)?;
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.canonical.clear();
+        self.capture_shapes.clear();
+        self.owner_starts.clear();
+    }
 }
 
 impl<'a, B: BifResolver> Decoder<'a, B> {
@@ -2440,11 +2462,7 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
             limits,
             atom_image: None,
             module_term_image: None,
-            local_fun_rows: Vec::new(),
-            local_fun_canonical: Vec::new(),
-            local_fun_capture_shapes: Vec::new(),
-            local_fun_owner_starts: Vec::new(),
-            local_fun_storage_prepared: false,
+            local_fun: LocalFunDecodeStorage::default(),
         }
     }
 
@@ -2456,8 +2474,6 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
         limits: RelocatableDecodeLimits,
         local_fun_storage: LocalFunDecodeStorage,
     ) -> Self {
-        let (local_fun_rows, local_fun_canonical, local_fun_capture_shapes, local_fun_owner_starts) =
-            local_fun_storage;
         Self {
             bytes,
             pos,
@@ -2465,11 +2481,7 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
             limits,
             atom_image: Some(atom_image),
             module_term_image: None,
-            local_fun_rows,
-            local_fun_canonical,
-            local_fun_capture_shapes,
-            local_fun_owner_starts,
-            local_fun_storage_prepared: true,
+            local_fun: local_fun_storage,
         }
     }
 
@@ -2862,28 +2874,9 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
             "local-fun declaration count",
             self.limits.max_collection_entries,
         )?;
-        if self.local_fun_storage_prepared {
-            assert!(
-                self.local_fun_rows.capacity() >= local_fun_count
-                    && self.local_fun_canonical.capacity() >= local_fun_count
-                    && self.local_fun_capture_shapes.capacity() >= local_fun_count
-                    && (local_fun_count == 0
-                        || self.local_fun_owner_starts.capacity() >= functions.len()),
-                "prepared local-fun storage must match the symbolically validated payload"
-            );
-        } else if self.local_fun_rows.capacity() < local_fun_count
-            || self.local_fun_canonical.capacity() < local_fun_count
-            || self.local_fun_capture_shapes.capacity() < local_fun_count
-            || (local_fun_count != 0 && self.local_fun_owner_starts.capacity() < functions.len())
-        {
-            let (rows, canonical, capture_shapes, owner_starts) =
-                reserve_local_fun_storage(local_fun_count, functions.len())?;
-            self.local_fun_rows = rows;
-            self.local_fun_canonical = canonical;
-            self.local_fun_capture_shapes = capture_shapes;
-            self.local_fun_owner_starts = owner_starts;
-        }
-        let mut local_fun_rows = std::mem::take(&mut self.local_fun_rows);
+        self.local_fun
+            .ensure_capacity(local_fun_count, functions.len())?;
+        let mut local_fun_rows = std::mem::take(&mut self.local_fun.rows);
         for ordinal in 0..local_fun_count {
             let declared_function = self.atom()?;
             let total_arity = self.u32()?;
@@ -2912,7 +2905,7 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
                 old_uniq,
             });
         }
-        reject_duplicate_local_fun_targets(&local_fun_rows, &mut self.local_fun_capture_shapes)?;
+        reject_duplicate_local_fun_targets(&local_fun_rows, &mut self.local_fun.capture_shapes)?;
 
         let file_count =
             self.bounded_count("line file count", self.limits.max_collection_entries)?;
@@ -3091,7 +3084,7 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
                 &functions,
                 &instructions,
                 &label_offsets,
-                &mut self.local_fun_owner_starts,
+                &mut self.local_fun.owner_starts,
             )?;
             for row in &mut local_fun_rows {
                 if !label_offsets.contains_key(&Label(row.fun_label)) {
@@ -3101,7 +3094,7 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
                     )));
                 }
                 let owner = local_fun_owner(
-                    &self.local_fun_owner_starts,
+                    &self.local_fun.owner_starts,
                     instructions.len(),
                     &label_offsets,
                     row.fun_label,
@@ -3109,7 +3102,7 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
                 row.function = functions[owner].name;
             }
         }
-        let canonical_storage = std::mem::take(&mut self.local_fun_canonical);
+        let canonical_storage = std::mem::take(&mut self.local_fun.canonical);
         let local_funs = LocalFunDeclarations::from_validated_rows_with_storage(
             local_fun_rows,
             canonical_storage,
@@ -3118,7 +3111,7 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
             name,
             &instructions,
             &local_funs,
-            &mut self.local_fun_capture_shapes,
+            &mut self.local_fun.capture_shapes,
         )?;
         let function_entries = function_entry_offsets(&functions, &label_offsets)?;
         for (index, function) in functions.iter().enumerate() {
@@ -4191,7 +4184,7 @@ mod tests {
             num_free: 1,
             old_uniq: 11,
         }];
-        let (_, canonical, _, _) = reserve_local_fun_storage(1, 1).unwrap();
+        let canonical = LocalFunDecodeStorage::reserve(1, 1).unwrap().canonical;
         module.metadata.local_funs =
             LocalFunDeclarations::from_validated_rows_with_storage(rows, canonical);
         module
@@ -4227,7 +4220,7 @@ mod tests {
                 old_uniq: 12,
             },
         ];
-        let (_, canonical, _, _) = reserve_local_fun_storage(2, 1).unwrap();
+        let canonical = LocalFunDecodeStorage::reserve(2, 1).unwrap().canonical;
         module.metadata.local_funs =
             LocalFunDeclarations::from_validated_rows_with_storage(rows, canonical);
         module
@@ -4305,7 +4298,7 @@ mod tests {
     #[test]
     fn local_fun_capacity_overflow_is_storage_not_artifact_corruption() {
         assert!(matches!(
-            reserve_local_fun_storage(usize::MAX, 0),
+            LocalFunDecodeStorage::reserve(usize::MAX, 0).map(|_| ()),
             Err(RelocatableCodecError::Storage("local-fun declarations"))
         ));
     }
@@ -4455,10 +4448,10 @@ mod tests {
             RelocatableDecodeLimits::default(),
         )
         .unwrap();
-        assert_eq!(prepared.local_fun_storage.0.capacity(), 0);
-        assert_eq!(prepared.local_fun_storage.1.capacity(), 0);
-        assert_eq!(prepared.local_fun_storage.2.capacity(), 0);
-        assert_eq!(prepared.local_fun_storage.3.capacity(), 0);
+        assert_eq!(prepared.local_fun_storage.rows.capacity(), 0);
+        assert_eq!(prepared.local_fun_storage.canonical.capacity(), 0);
+        assert_eq!(prepared.local_fun_storage.capture_shapes.capacity(), 0);
+        assert_eq!(prepared.local_fun_storage.owner_starts.capacity(), 0);
     }
 
     #[test]
