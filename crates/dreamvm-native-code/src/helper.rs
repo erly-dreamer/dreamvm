@@ -309,13 +309,6 @@ pub struct UnknownHelperOrdinal {
     raw: u32,
 }
 
-impl UnknownHelperOrdinal {
-    /// Return the unrecognized integer representation.
-    pub const fn get(self) -> u32 {
-        self.raw
-    }
-}
-
 impl fmt::Display for UnknownHelperOrdinal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "native helper ordinal {} is not cataloged", self.raw)

@@ -122,23 +122,21 @@ pub use artifact::{
     CompilerIdentity, Fingerprint, PersistentArtifactError, PersistentArtifactKey, RuntimeIdentity,
 };
 pub use diagnostic_storage::{
-    NATIVE_DIAGNOSTIC_STORAGE_MAX_FILE_NAME_BYTES, NATIVE_DIAGNOSTIC_STORAGE_MAX_RECORD_BYTES,
     NativeDiagnosticDirectory, NativeDiagnosticFileName, NativeDiagnosticStorageError,
-    NativeDiagnosticWrite, NativeDiagnosticWriteStatus, native_diagnostic_file_name,
+    NativeDiagnosticWrite,
 };
 pub use diagnostics::{
     NATIVE_DIAGNOSTIC_ENCODING_VERSION, NATIVE_DIAGNOSTIC_SCHEMA_VERSION, NativeCodePlacement,
     NativeCompilerEvidence, NativeDefinitionDiagnostic, NativeDiagnosticArtifactKey,
     NativeDiagnosticBackend, NativeDiagnosticBytes, NativeDiagnosticCallingConvention,
-    NativeDiagnosticDecodeLimits, NativeDiagnosticDefinition, NativeDiagnosticError,
-    NativeDiagnosticMfa, NativeDiagnosticProducerIdentity, NativeDiagnosticProduct,
-    NativeDiagnosticRecord, NativeDiagnosticRelocation, NativeDiagnosticRelocationKind,
-    NativeDiagnosticRelocationTarget, NativeDiagnosticText, NativeDiagnosticValue,
-    NativeEmissionRecipe, NativeExitKind, NativeGuardDisposition, NativeGuardKind,
-    NativeMachineSourceRange, NativeRejectionDiagnostic, NativeRejectionPhase,
-    NativeRejectionReason, NativeSemanticDecision, NativeSourceId, NativeSourceLocation,
-    NativeSourceSite, NativeTypeFact, NativeTypeFactId, SharedNativeDefinitionIdentity,
-    SyntheticSourceKind,
+    NativeDiagnosticDefinition, NativeDiagnosticError, NativeDiagnosticMfa,
+    NativeDiagnosticProducerIdentity, NativeDiagnosticProduct, NativeDiagnosticRecord,
+    NativeDiagnosticRelocation, NativeDiagnosticRelocationKind, NativeDiagnosticRelocationTarget,
+    NativeDiagnosticText, NativeDiagnosticValue, NativeEmissionRecipe, NativeExitKind,
+    NativeGuardDisposition, NativeGuardKind, NativeMachineSourceRange, NativeRejectionDiagnostic,
+    NativeRejectionPhase, NativeRejectionReason, NativeSemanticDecision, NativeSourceId,
+    NativeSourceLocation, NativeSourceSite, NativeTypeFact, NativeTypeFactId,
+    SharedNativeDefinitionIdentity, SyntheticSourceKind,
 };
 pub use helper::{
     FRAME_CODE_3_U64_TO_U64, HELPER_CATALOG_VERSION, NativeHelper, UnknownHelperOrdinal,
@@ -164,9 +162,8 @@ pub use registration::{
 };
 pub use runtime_observability::{
     NativeBoundaryEvent, NativeBoundaryProbe, NativeBoundaryProbeError, NativeBoundaryScope,
-    NativeBoundarySelector, NativeBoundarySnapshot, enter_native_boundary_callsite,
-    enter_native_boundary_callsite_lazy, enter_native_boundary_definition,
-    record_native_boundary_event,
+    NativeBoundarySelector, NativeBoundarySnapshot, enter_native_boundary_callsite_lazy,
+    enter_native_boundary_definition, record_native_boundary_event,
 };
 pub use symbol::{
     ARTIFACT_SYMBOL_ENCODING_VERSION, ArtifactFunctionSymbol, NativeFunctionIdentity,

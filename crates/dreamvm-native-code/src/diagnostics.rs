@@ -52,11 +52,6 @@ impl SharedNativeDefinitionIdentity {
     pub const fn function(self) -> NativeFunctionIdentity {
         self.function
     }
-
-    /// Return whether this identity can be joined across processes and tiers.
-    pub const fn is_durable(self) -> bool {
-        matches!(self.source, BeamSourceIdentity::RawBeam(_))
-    }
 }
 
 /// Backend product that emitted one diagnostic definition.
@@ -936,27 +931,27 @@ pub enum NativeDiagnosticRecord {
 
 /// Hard correctness bounds for one decoded native diagnostic record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NativeDiagnosticDecodeLimits {
+pub(crate) struct NativeDiagnosticDecodeLimits {
     /// Maximum complete record size.
-    pub max_record_bytes: usize,
+    pub(crate) max_record_bytes: usize,
     /// Maximum UTF-8 bytes in any one string or text blob.
-    pub max_string_bytes: usize,
+    pub(crate) max_string_bytes: usize,
     /// Maximum canonical artifact-key or producer-contract carrier bytes.
-    pub max_artifact_key_bytes: usize,
+    pub(crate) max_artifact_key_bytes: usize,
     /// Maximum MFA navigation entries.
-    pub max_navigation_entries: usize,
+    pub(crate) max_navigation_entries: usize,
     /// Maximum source-table entries.
-    pub max_source_entries: usize,
+    pub(crate) max_source_entries: usize,
     /// Maximum semantic decisions.
-    pub max_decisions: usize,
+    pub(crate) max_decisions: usize,
     /// Maximum captured machine-code bytes.
-    pub max_machine_code_bytes: usize,
+    pub(crate) max_machine_code_bytes: usize,
     /// Maximum attributed machine-code ranges.
-    pub max_source_ranges: usize,
+    pub(crate) max_source_ranges: usize,
     /// Maximum relocation entries.
-    pub max_relocations: usize,
+    pub(crate) max_relocations: usize,
     /// Maximum member entries in one recipe.
-    pub max_recipe_members: usize,
+    pub(crate) max_recipe_members: usize,
 }
 
 impl Default for NativeDiagnosticDecodeLimits {
@@ -1145,7 +1140,7 @@ impl NativeDiagnosticRecord {
     /// complete record. Field decoding additionally surfaces `Truncated`,
     /// `NonzeroReserved`, `UnknownTag`, `LimitExceeded`, `InvalidUtf8`,
     /// `InvalidArtifactKey`, `InvalidProducerIdentity` and `DigestMismatch`.
-    pub fn decode_with_limits(
+    pub(crate) fn decode_with_limits(
         bytes: &[u8],
         limits: NativeDiagnosticDecodeLimits,
     ) -> Result<Self, NativeDiagnosticError> {
@@ -2855,23 +2850,11 @@ mod tests {
         );
 
         assert_eq!(jit.shared(), aot.shared());
-        assert!(jit.shared().is_durable());
         assert_eq!(jit.product(), NativeDiagnosticProduct::LiveJit);
         assert!(matches!(
             aot.product(),
             NativeDiagnosticProduct::StaticArtifact(_)
         ));
-    }
-
-    #[test]
-    fn synthetic_live_definition_is_explicitly_not_durable() {
-        let definition = NativeDiagnosticDefinition::live_jit(
-            BeamSourceIdentity::Synthetic,
-            NativeFunctionIdentity::new(3, NativeFunctionRole::Entry),
-            vec![NativeDiagnosticMfa::new("probe", "synthetic", 0, 3)],
-        );
-
-        assert!(!definition.shared().is_durable());
     }
 
     #[test]

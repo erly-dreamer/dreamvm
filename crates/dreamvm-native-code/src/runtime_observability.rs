@@ -442,12 +442,6 @@ impl NativeBoundaryProbe {
         }
     }
 
-    /// Return the exact selector owned by this probe.
-    #[cfg(feature = "test-observability")]
-    pub fn selector(&self) -> &NativeBoundarySelector {
-        &self.state.selector
-    }
-
     /// Read the current relaxed aggregate snapshot.
     #[cfg(feature = "test-observability")]
     pub fn snapshot(&self) -> NativeBoundarySnapshot {
@@ -555,7 +549,7 @@ fn enter_probe_scope(
 /// The scope records only when `definition` matches the active selector.
 /// Definition scopes accept entry, completion, deoptimization, and resume
 /// events. Exact call-site and body-phase events require
-/// [`enter_native_boundary_callsite`].
+/// [`enter_native_boundary_callsite_lazy`].
 #[inline]
 pub fn enter_native_boundary_definition(
     definition: SharedNativeDefinitionIdentity,
@@ -575,12 +569,9 @@ pub fn enter_native_boundary_definition(
     }
 }
 
-/// Enter one exact definition-local external call.
-///
-/// All selector dimensions must match. A mismatched nested scope masks any
-/// matching parent so unrelated dispatch cannot inherit its attribution.
-#[inline]
-pub fn enter_native_boundary_callsite(
+/// Eager form of [`enter_native_boundary_callsite_lazy`] for tests.
+#[cfg(test)]
+fn enter_native_boundary_callsite(
     definition: SharedNativeDefinitionIdentity,
     callsite: NativeSourceLocation,
     target_module: &str,

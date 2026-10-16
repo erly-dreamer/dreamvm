@@ -19,14 +19,14 @@ use crate::{
 /// This matches the strict decoder's default complete-record bound. Producers
 /// must select a new storage contract rather than publishing a record that an
 /// ordinary maintainer tool refuses to decode.
-pub const NATIVE_DIAGNOSTIC_STORAGE_MAX_RECORD_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const NATIVE_DIAGNOSTIC_STORAGE_MAX_RECORD_BYTES: usize = 256 * 1024 * 1024;
 
 /// Maximum portable filename length admitted by the storage contract.
 ///
 /// Generated names currently remain below this bound. Keeping a margin below
 /// common `NAME_MAX` values leaves room for filesystem implementation details
 /// without truncating any identity component.
-pub const NATIVE_DIAGNOSTIC_STORAGE_MAX_FILE_NAME_BYTES: usize = 240;
+pub(crate) const NATIVE_DIAGNOSTIC_STORAGE_MAX_FILE_NAME_BYTES: usize = 240;
 
 const MAX_TEMPORARY_CREATE_ATTEMPTS: usize = 128;
 
@@ -38,11 +38,6 @@ impl NativeDiagnosticFileName {
     /// Borrow the complete ASCII filename, including the `.ndg` extension.
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-
-    /// Convert the filename into its owned string.
-    pub fn into_string(self) -> String {
-        self.0
     }
 }
 
@@ -65,7 +60,8 @@ impl fmt::Display for NativeDiagnosticFileName {
 /// Returns [`NativeDiagnosticStorageError::InvalidRecord`] when the record
 /// does not canonicalise -- the name is derived from the canonical form, so a
 /// record that cannot produce one has no deterministic name to derive.
-pub fn native_diagnostic_file_name(
+#[cfg(test)]
+fn native_diagnostic_file_name(
     record: &NativeDiagnosticRecord,
 ) -> Result<NativeDiagnosticFileName, NativeDiagnosticStorageError> {
     record
@@ -277,7 +273,7 @@ impl NativeDiagnosticDirectory {
 
 /// Outcome of one successful diagnostic publication request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NativeDiagnosticWriteStatus {
+pub(crate) enum NativeDiagnosticWriteStatus {
     /// This request atomically created the final `.ndg` path.
     Created,
     /// The final path already held the exact canonical payload.
@@ -295,11 +291,6 @@ impl NativeDiagnosticWrite {
     /// Return the final deterministic `.ndg` path.
     pub fn path(&self) -> &Path {
         &self.path
-    }
-
-    /// Return whether this request created or reused the exact payload.
-    pub const fn status(&self) -> NativeDiagnosticWriteStatus {
-        self.status
     }
 }
 
@@ -742,6 +733,14 @@ fn push_hex(output: &mut String, bytes: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn storage_record_bound_matches_the_strict_decoder_default() {
+        assert_eq!(
+            NATIVE_DIAGNOSTIC_STORAGE_MAX_RECORD_BYTES,
+            crate::diagnostics::NativeDiagnosticDecodeLimits::default().max_record_bytes
+        );
+    }
+
     use std::collections::{BTreeMap, BTreeSet};
 
     use dreamvm_loader::RawBeamSha256;
@@ -924,11 +923,8 @@ mod tests {
 
         let created = directory.persist(&definition).unwrap();
         let retried = directory.persist(&definition).unwrap();
-        assert_eq!(created.status(), NativeDiagnosticWriteStatus::Created);
-        assert_eq!(
-            retried.status(),
-            NativeDiagnosticWriteStatus::AlreadyPresent
-        );
+        assert_eq!(created.status, NativeDiagnosticWriteStatus::Created);
+        assert_eq!(retried.status, NativeDiagnosticWriteStatus::AlreadyPresent);
         assert_eq!(created.path(), retried.path());
         let stored = fs::read(created.path()).unwrap();
         assert_eq!(stored, definition.canonical_bytes().unwrap());

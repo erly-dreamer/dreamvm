@@ -491,24 +491,15 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
 
 ### Correctness and parity work
 
-- **`dreamvm-native-code` pruning and file splits.** Remaining from the
-  structure audit: (a) `AbiHeader::check`, `AbiCompatibilityError` and
-  `AbiVersion::supports` have no production caller; either route
-  `manifest.rs` `validate_abi` and the jit prefix check through `check` or
-  delete them and the lib.rs quick-start. (b) Three hand-rolled LE codecs
-  (`artifact.rs` Encoder/Decoder, `manifest.rs` ManifestEncoder/Decoder,
-  `diagnostics.rs` put_*/DiagnosticReader) share fixed-width primitives and
-  the bounded-length guard; one internal `codec` module with error conversion
-  at the edges. (c) `VmNativeTextPrebuildDeclaration` mirrors
-  `VmNativeTextArtifactLimits` field for field; use the limits type directly.
-  (d) Exported members with no external caller: `SharedNativeDefinitionIdentity::is_durable`,
-  `NativeDiagnosticDecodeLimits`/`decode_with_limits`, `native_diagnostic_file_name`
-  and `NativeDiagnosticFileName::into_string`, `NativeDiagnosticWrite::status`,
-  `UnknownHelperOrdinal::get`, eager `enter_native_boundary_callsite` and
-  the unused `NativeBoundaryProbe` accessors, `VmNativeTextLimitError`
-  handlers, and the two sync-by-comment diagnostic storage constants (add an
-  equality test). (e) Split `diagnostics.rs` into `identity` and `codec`, and
-  `manifest.rs` into model, codec, and per-product graph validators, after (b).
+- **`dreamvm-native-code` ABI quick-check and file splits.**
+  `AbiHeader::check`, `AbiCompatibilityError` and `AbiVersion::supports` have
+  no production caller; either route `manifest.rs` `validate_abi` and the jit
+  prefix check through `check` or delete them and the lib.rs quick-start.
+  Split `diagnostics.rs` into `identity` and `codec`, and `manifest.rs` into
+  model, codec, and per-product graph validators; consolidate the three
+  hand-rolled LE codecs' fixed-width primitives and bounded-length guard
+  (`artifact.rs`, `manifest.rs`, `diagnostics.rs`) first, since it touches the
+  same lines.
 
 - **ssl client OCSP stapling (`{stapling, ...}` connect option).** OTP's `ssl`
   client negotiates a certificate status request and validates the staple with
