@@ -3,11 +3,16 @@ use std::time::Duration;
 use std::collections::BTreeMap;
 
 use super::{
-    Abort, AbortReason, BaselineProvenance, DRIVER, Engine, RecordedDream, SuiteId, SuiteLog,
-    SuiteStatus, Verdict, comparable_reasons, diff_against_baseline, divergent_cases,
-    driver_verdict, engine_case_asymmetry, included_headers, incomplete_record, normalise_reason,
-    parse_baseline, parse_suite_log_text, qualified_modules, render_baseline, render_status,
-    suite_status, toml_multiline, unfinished_tail,
+    Abort, AbortReason, DRIVER, Engine, SuiteId, SuiteLog, SuiteStatus, Verdict,
+    comparable_reasons, driver_verdict, engine_case_asymmetry, included_headers, normalise_reason,
+    parse_suite_log_text, qualified_modules, render_status, suite_status, toml_multiline,
+    unfinished_tail,
+};
+
+// @generated-imports
+use super::baseline::{
+    BaselineProvenance, RecordedDream, diff_against_baseline, divergent_cases, incomplete_record,
+    parse_baseline, render_baseline,
 };
 
 fn provenance() -> BaselineProvenance {
