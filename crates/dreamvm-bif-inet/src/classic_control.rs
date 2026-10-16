@@ -39,6 +39,7 @@ pub(crate) fn query(
         Some(11) => stats(resource, data),
         Some(12) => hostname(data),
         Some(4 | 5) => name(resource, command == Some(4)),
+        Some(15) => descriptor_type(resource),
         _ => return Ok(None),
     };
     match reply {
@@ -104,10 +105,12 @@ fn stats(resource: &ClassicPortResource, data: &[u8]) -> Result<Vec<u8>, Classic
     }
     Ok(reply)
 }
-fn name(resource: &ClassicPortResource, peer: bool) -> Result<Vec<u8>, ClassicControlFailure> {
-    use crate::resource::Endpoint;
+fn endpoint(
+    resource: &ClassicPortResource,
+    peer: bool,
+) -> Result<crate::resource::Endpoint, ClassicControlFailure> {
     use ClassicControlFailure as Error;
-    let endpoint = match resource.original_resource() {
+    match resource.original_resource() {
         ClassicResource::Connected(socket) => socket
             .with_value(|state| {
                 if peer {
@@ -136,7 +139,13 @@ fn name(resource: &ClassicPortResource, peer: bool) -> Result<Vec<u8>, ClassicCo
             .ok()
             .flatten(),
     }
-    .ok_or(Error::Driver(if peer { "enotconn" } else { "einval" }))?;
+    .ok_or(Error::Driver(if peer { "enotconn" } else { "einval" }))
+}
+
+fn name(resource: &ClassicPortResource, peer: bool) -> Result<Vec<u8>, ClassicControlFailure> {
+    use crate::resource::Endpoint;
+    use ClassicControlFailure as Error;
+    let endpoint = endpoint(resource, peer)?;
     let size = match &endpoint {
         Endpoint::Inet(address) => {
             if address.is_ipv4() {
@@ -165,6 +174,39 @@ fn name(resource: &ClassicPortResource, peer: bool) -> Result<Vec<u8>, ClassicCo
             reply.extend_from_slice(&path);
         }
     }
+    Ok(reply)
+}
+
+// GETTYPE ignores the request payload, as in inet_drv.c. Promotion keeps
+// the original allocation, so read its current family and actual socket type.
+fn descriptor_type(resource: &ClassicPortResource) -> Result<Vec<u8>, ClassicControlFailure> {
+    use crate::resource::Endpoint;
+    use ClassicControlFailure as Error;
+    let family = match endpoint(resource, false)? {
+        Endpoint::Inet(address) if address.is_ipv4() => 1_u32,
+        Endpoint::Inet(_) => 2,
+        Endpoint::Unix(_) => 5,
+    };
+    let kind = match resource.original_resource() {
+        ClassicResource::Connected(_) | ClassicResource::Listener(_) => socket2::Type::STREAM,
+        ClassicResource::Datagram(socket) => socket
+            .with_value(|state| {
+                socket2::SockRef::from(state.clone_inner().sock_handle.as_ref()).r#type()
+            })
+            .map_err(|_| Error::Driver("einval"))?
+            .map_err(|_| Error::Driver("einval"))?,
+    };
+    let kind = match kind {
+        socket2::Type::STREAM => 1_u32,
+        socket2::Type::DGRAM => 2,
+        socket2::Type::SEQPACKET => 3,
+        _ => 0,
+    };
+    let mut reply = Vec::new();
+    reply.try_reserve_exact(9).map_err(|_| Error::Storage)?;
+    reply.push(1);
+    reply.extend_from_slice(&family.to_be_bytes());
+    reply.extend_from_slice(&kind.to_be_bytes());
     Ok(reply)
 }
 

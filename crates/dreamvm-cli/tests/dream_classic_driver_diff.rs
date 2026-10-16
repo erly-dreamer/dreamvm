@@ -303,6 +303,9 @@ fn linked_prim_inet_listen_accept_retains_original_port() {
 #[test]
 fn linked_prim_inet_type_and_descriptor_survive_backing_transition() {
     let stock = verdict(&run_probe(TYPE_PROBE, false));
-    assert_eq!(stock, "CONNECTED={{ok,{inet,stream}},true}\nDATAGRAM={{ok,{inet,dgram}},true}");
+    assert_eq!(
+        stock,
+        "CONNECTED={{ok,{inet,stream}},true}\nDATAGRAM={{ok,{inet,dgram}},true}"
+    );
     assert_eq!(verdict(&run_probe(TYPE_PROBE, true)), stock);
 }
