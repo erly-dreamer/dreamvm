@@ -367,6 +367,9 @@ impl NetKernelChildFactory {
         };
         let started = match request {
             Some(mut reply) => {
+                // This producer runs outside an interpreter trap. Wake the
+                // existing transport owner after publishing its queue entry.
+                self.sender.wake_scheduler();
                 let result = tokio::select! {
                     biased;
                     _ = cancellation.changed() => {
@@ -420,7 +423,7 @@ impl NetKernelChildFactory {
                         inbound,
                         effects: crate::RuntimeHostEffects::resident(effects.clone()),
                     },
-                    self.sender,
+                    self.sender.clone(),
                     authority.pid_generator(),
                     effects.pid().clone(),
                     config,
@@ -435,6 +438,9 @@ impl NetKernelChildFactory {
         // fence. CLI can join the same completed fence while handling stop.
         lifecycle.stop().await;
         if let Some(stopped) = dreamvm_bif_erlang::request_net_kernel_stop(&self.stop) {
+            // The scheduler may already be parked on the original
+            // supervisor's shutdown timer after the hosted-exit handshake.
+            self.sender.wake_scheduler();
             let _ = stopped.await;
         }
     }
