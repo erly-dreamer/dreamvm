@@ -532,6 +532,12 @@ The body can still encode its registered resource result, and the abandoned
 completion retires the final resource exactly once. VM stop does not join
 that worker; no delivery or graceful termination callback is promised for
 the abandoned caller.
+The linked consumer also kills the original dirty caller while its body is
+held, then releases it and requires exact killed termination without a BEAM
+continuation. A resource-backed binary retains the old activation after its
+other owners exit; old-wrapper decode succeeds, the replacement unloaded
+wrapper refuses before decoding, and final release destroys the allocation
+once. The same source passes the published Rustler profile on pinned OTP.
 Resource registration and the optional load callback execute outside the
 code-server lock; resource values use typed leases after generation
 validation.

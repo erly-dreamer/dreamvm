@@ -1016,7 +1016,10 @@ checked method.
 An unchanged Rustler dirty NIF has no cancellation parameter. DREAM's generated
 wrapper ignores its synthesized token, so the Rustler body runs to completion
 as it does on stock BEAM. A hand-written DREAM dirty BIF may instead accept and
-cooperatively check `CancelToken`.
+cooperatively check `CancelToken`. Killing the Rustler caller suppresses its
+BEAM continuation while the admitted body completes. Its resource owners and
+retained module generation remain valid through completion; a resource-backed
+binary can keep that allocation alive afterward.
 
 The safe ownership handoff has a setup cost. Immediate values are cheap, but a
 large compound argv term must be detached before the scheduler releases it and

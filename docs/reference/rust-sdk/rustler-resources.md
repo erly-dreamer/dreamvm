@@ -197,7 +197,8 @@ values may be returned normally; borrowed `&T` values remain scoped to the
 worker call. Once a dirty call is admitted, it runs to completion even if its
 calling BEAM process exits and no longer waits for the result. Resource
 ownership therefore remains alive until the worker has finished and its
-result has been handed back or discarded.
+result has been handed back or discarded. Killing the caller prevents its
+BEAM continuation from resuming; it does not cancel the admitted Rust body.
 
 `Vm::stop` bounds its application shutdown drain and joins the VM schedulers;
 it does not join admitted dirty callbacks. A callback can finish after stop
@@ -375,6 +376,13 @@ Old code or an admitted dirty worker running under its retained generation can
 still decode its old value.
 This avoids silently treating two generations' callback code and type
 contracts as interchangeable.
+
+A resource-backed binary can remain the final owner after its creating process
+and dirty caller have exited. It keeps the original allocation and its
+registered generation alive. Retained old code can decode that binary as the
+old resource type; a replacement wrapper without an activated NIF continues to
+raise `nif_not_loaded`. The original destructor runs once after the final
+binary or resource owner is released.
 
 An old allocation still invokes its retained old-generation destructor after
 purge. The callback may allocate another resource only when that exact

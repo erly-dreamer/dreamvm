@@ -58,7 +58,10 @@ and observes detached results. The resource echo fixture covers exact
 resource ownership through the selected NIF codec. The external linked-Rustler
 consumer loads a committed wrapper through `code:load_binary` and `on_load`,
 then checks normal return and exceptions, dirty CPU/I/O resource identity,
-reload rejection, and independent VM activation. The native-only consumer
+reload rejection, and independent VM activation. Its held dirty-call control
+kills the original caller before releasing the Rust body, then checks no BEAM
+continuation, retained old-generation resource-binary decoding, and final
+once-only destruction. The native-only consumer
 checks pid, mailbox, and supervision use without a BEAM engine.
 
 The `just preflight` SDK consumer stage checks default, native-only, and
