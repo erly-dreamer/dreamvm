@@ -128,10 +128,9 @@ pub use ets_store::{
     ResidentEtsHashAnchorTransform, ResidentEtsHashCandidate, ResidentEtsHashKeyCursor,
     ResidentEtsHashMutationFailure, ResidentEtsHashPreparedMutation,
     ResidentEtsHashPreparedRemoval, ResidentEtsHashQueryRoute, ResidentEtsHashRemovalFailure,
-    ResidentEtsHashSelectedRoute, ResidentEtsHashSlotCursor, ResidentEtsHashSlotFailure,
-    ResidentEtsHashSlotStep, ResidentEtsHashSnapshot, ResidentEtsHashSnapshotFailure,
-    ResidentEtsHashSnapshotStep, ResidentEtsHashStatistics, ResidentEtsHashStoreVersion,
-    ResidentEtsObjectCursor, ResidentEtsSetStoreRejection,
+    ResidentEtsHashSelectedRoute, ResidentEtsHashSlotCursor, ResidentEtsHashSlotStep,
+    ResidentEtsHashSnapshot, ResidentEtsHashSnapshotStep, ResidentEtsHashStatistics,
+    ResidentEtsHashStoreVersion, ResidentEtsObjectCursor, ResidentEtsSetStoreRejection,
 };
 pub use fragment_lifecycle::{
     DetachedTerm, FragmentBuildRejection, FragmentOwnerGeneration, FragmentShareRejection,
@@ -157,10 +156,9 @@ pub use owned_term_visit::{
 };
 pub use persistent_map::{PersistentRoot, PortableImmediate, PortableImmediateRejection};
 pub use persistent_term_store::{
-    ResidentPersistentTermCohortMutationFailure, ResidentPersistentTermErase,
-    ResidentPersistentTermEraseFailure, ResidentPersistentTermInfoCursor,
-    ResidentPersistentTermInfoProgress, ResidentPersistentTermLookupFailure,
-    ResidentPersistentTermMutation, ResidentPersistentTermMutationFailure,
+    ResidentPersistentTermCohortMutationFailure, ResidentPersistentTermEraseFailure,
+    ResidentPersistentTermInfoCursor, ResidentPersistentTermInfoProgress,
+    ResidentPersistentTermLookupFailure, ResidentPersistentTermMutationFailure,
     ResidentPersistentTermPutNewOutcome, ResidentPersistentTermRejection,
     ResidentPersistentTermSnapshot, ResidentPersistentTermSnapshotStep,
     ResidentPersistentTermStoreVersion,
