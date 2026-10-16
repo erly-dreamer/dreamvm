@@ -637,6 +637,9 @@ fn load_binary_auto_purge_runs_on_load_once_and_restores_failed_candidate() {
         if !injected {
             let client = sched.test_with_resident_ops(|ops| ops.whereis_name(&client_name));
             if let Some(dreamvm_process::RegName::Pid(client)) = client {
+                // The window is the coordinator's unready reply, not where the
+                // client currently holds the request: arrival intake may keep
+                // it staged or install it, and either must settle.
                 let waiting_client = sched
                     .test_with_resident(&client, |process| {
                         process.status == dreamvm_process::ProcessStatus::TrapWaiting
