@@ -700,16 +700,18 @@ The experiment does not falsify the finding that identity hashing supplies no
 fingerprint entropy for sequential PIDs. It leaves the application's resident
 lookup mix and the net value of a cheaper finalizer unresolved.
 
-**Evidence:** Measured on 2026-10-16 against the then-current source, before a
-later upstream integration rebase. The recorded source and frozen products are
-historical experiment inputs; the current tip has not been measured against
-this candidate. Both peers are ordinary `dreamvm` CLI release builds with the
-same default features and build environment. The ON build adds only the direct,
-default-off `dreamvm-sched/resident-hash-finalizer-bench` feature. It is not
-forwarded through the facade and adds no observer, fault, acceptance, or
-test-observability feature. Both builds succeeded. Their normalized Cargo
-artifact graphs each contain 835 rows (394 `opt-level=0`, 441 `opt-level=3`),
-including duplicates; exactly one target-profile scheduler feature row differs.
+**Evidence:** The OFF/ON source snapshot was current at the start of the
+2026-10-16 campaign. Its frozen executables were retained unchanged through a
+later upstream integration rebase; the populated timing extension ran after
+that rebase using those same frozen executables. The current tip has not been
+measured against this candidate. Both peers are ordinary `dreamvm` CLI release
+builds with the same default features and build environment. The ON build adds
+only the direct default-off `dreamvm-sched/resident-hash-finalizer-bench`
+feature. It is not forwarded through the facade and adds no observer, fault,
+acceptance, or test-observability feature. Both builds succeeded. Their
+normalized Cargo artifact graphs each contain 835 rows (394 `opt-level=0`,
+441 `opt-level=3`), including duplicates; exactly one target-profile scheduler
+feature row differs.
 The separate frozen executables and complete build bindings remain in the
 external F-0233 orchestration packet.
 
@@ -723,11 +725,13 @@ cargo build -p dreamvm-cli --bin dreamvm --release \
 ```
 
 Pinned OTP 29.0.5 functional controls passed before timing. Ping-pong, spawn
-stress, and populated scheduler stress each returned status zero, and every
-candidate and baseline full output matched the fresh pinned-OTP output. The
-focused resident-store invariants and selected-send destination oracle also
-passed in both feature states. The measurements used the frozen CLI products,
-the same committed escript inputs on both sides, and
+stress, and populated scheduler stress each returned status zero. Spawn and
+populated-stress output matched fresh pinned-OTP output byte for byte. For
+ping-pong, output matched after normalizing only its anchored, nonnegative
+`elapsed_ms` field; all other bytes, including requested/completed counts and
+the digest line, matched. Resident-store invariant tests and the selected-send
+destination oracle passed in both feature states. Measurements used the frozen
+CLI products, the same committed escript inputs on both sides, and
 `scripts/perf-fixed-compare.py --task-cpu wait4-total --peak-rss`. Each row
 collected two warm legs and seven interleaved A/A pairs followed by seven
 interleaved A/B pairs; the populated row was repeated once with unchanged
@@ -766,8 +770,11 @@ claims can coalesce, so its message count cannot be read as a resident-index
 lookup count. RSS and source-level fingerprint reasoning do not establish a
 memory saving or general hash quality.
 
-**Source:** The experiment changed only the private feature and the final hash
-value; key identity and equality remain unchanged.
+**Source:** The production mechanism candidate changes only the private feature
+and final hash value; key identity and equality remain unchanged. The complete
+experiment snapshot also contains three workload-script changes, focused tests,
+and scheduler-scope wording, which are needed for its fixed consumers and
+qualification rather than changes to the hash algorithm.
 
 ```diff
  fn finish(&self) -> u64 {
