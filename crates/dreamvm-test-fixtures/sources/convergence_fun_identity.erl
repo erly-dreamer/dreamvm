@@ -26,7 +26,8 @@
 %%   erts/emulator/beam/erl_bif_info.c fun_info_2 -- per-item values
 %%   erts/emulator/beam/erl_fun.c                 -- ErlFunEntry identity
 -module(convergence_fun_identity).
--export([run/0, exported/1, make_local/1, make_received_fun/1, metadata_probe/2]).
+-export([run/0, exported/1, make_local/1, make_received_fun/1, metadata_probe/2, stable_init_identity/0,
+         store_preinit_fun/0, stored_init_identity/0]).
 
 run() ->
     Captured = {captured, 7},
@@ -155,3 +156,50 @@ normalise_reason({badarity, {Fun, Args}}) when is_function(Fun), is_list(Args) -
     {badarity, {{fun_arity, FunArity}, {given, length(Args)}}};
 normalise_reason(Reason) ->
     Reason.
+
+%% OTP uses one VM-global init identity for both metadata and NEW_FUN_EXT.
+%% Removing its registered name cannot change that identity or its liveness.
+stable_init_identity() ->
+    check_init_identity(make_local(init_identity)).
+
+%% The ordinary embedding control runs this before explicit OTP bring-up.
+store_preinit_fun() ->
+    undefined = whereis(init),
+    persistent_term:put({?MODULE, preinit_fun}, make_local(preinit)),
+    ok.
+
+stored_init_identity() ->
+    Fun = persistent_term:get({?MODULE, preinit_fun}),
+    try
+        {true,true,true,true,true,true,true} = check_init_identity(Fun),
+        ok
+    after
+        persistent_term:erase({?MODULE, preinit_fun})
+    end.
+
+check_init_identity(Fun) ->
+    Init = whereis(init),
+    {pid, Before} = erlang:fun_info(Fun, pid),
+    WireBefore = wire_creator(Fun),
+    true = unregister(init),
+    try
+        {pid, After} = erlang:fun_info(Fun, pid),
+        {Before =:= Init, is_process_alive(Before), WireBefore =:= Init,
+         whereis(init) =:= undefined, After =:= Before,
+         is_process_alive(After), wire_creator(Fun) =:= Init}
+    after
+        true = register(init, Init)
+    end.
+
+wire_creator(Fun) ->
+    <<131,112,_Size:32,_Arity:8,_Uniq:16/binary,_Index:32,
+      _Free:32,Fields/binary>> = term_to_binary(Fun),
+    wire_creator_fields(3, Fields).
+
+wire_creator_fields(0, Fields) ->
+    {Pid, _Used} = binary_to_term(<<131,Fields/binary>>, [used]),
+    Pid;
+wire_creator_fields(N, Fields) ->
+    {_Value, Used} = binary_to_term(<<131,Fields/binary>>, [used]),
+    <<_Field:(Used-1)/binary,Rest/binary>> = Fields,
+    wire_creator_fields(N-1, Rest).

@@ -370,3 +370,28 @@ fn apply2_local_fun_generation_and_undef_frame_match_pinned_otp() {
 fn strip_layout(row: &str) -> String {
     row.split_whitespace().collect()
 }
+
+/// Full OTP bring-up supplies the stable init identity. The minimal Vm
+/// process-convergence harness deliberately does not perform that boot.
+#[test]
+fn local_fun_init_identity_survives_unregister_matching_otp() {
+    let Some(otp) = otp_root() else {
+        return;
+    };
+    let expression = "io:format(\"init_identity|~w~n\", \
+                      [convergence_fun_identity:stable_init_identity()]), halt().";
+    let expected = eval_otp(&otp, expression);
+    assert_eq!(expected.status, Some(0), "{}", expected.stderr);
+    assert_eq!(
+        expected.rows,
+        ["init_identity|{true,true,true,true,true,true,true}"]
+    );
+    let actual = eval_dream(&otp, expression);
+    assert_eq!(actual.status, Some(0), "{}", actual.stderr);
+    assert_result_lines_match(
+        &actual.rows,
+        &expected.rows,
+        &actual.stderr,
+        "stable init identity",
+    );
+}
