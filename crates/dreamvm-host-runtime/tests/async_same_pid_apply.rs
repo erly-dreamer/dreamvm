@@ -232,7 +232,7 @@ fn same_pid_apply_preserves_priority_mail_and_trace_takeover() {
                 .unwrap();
             assert_eq!(dreamvm_etf::owned_to_etf(readback).unwrap(), expected);
             for message in [
-                "handoff_untraced",
+                "handoff_before_enable",
                 "handoff_priority",
                 "handoff_unread",
                 "handoff_before",

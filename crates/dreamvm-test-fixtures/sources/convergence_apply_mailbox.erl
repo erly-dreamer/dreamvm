@@ -141,6 +141,7 @@ take_wait_started(Tag) ->
 priority_trace_wait(Controller) ->
     Alias = alias([priority]),
     Controller ! {handoff_ready, self(), Alias},
+    receive handoff_prefix_seen -> Controller ! {handoff_prefix_seen, self()} end,
     receive handoff_release -> priority_trace_readback() end.
 
 priority_trace_readback() ->
@@ -159,9 +160,11 @@ priority_trace_control(Target) ->
     receive {handoff_ready, Target, Alias} ->
         First = spawn(fun() -> handoff_trace_sink([]) end),
         Second = spawn(fun() -> handoff_trace_sink([]) end),
-        %% This alias precedes the enabling signal from the same controller.
-        %% It remains unread, but must not acquire the later trace route.
-        ok = erlang:send(Alias, handoff_untraced, [priority]),
+        %% The target acknowledges the later marker while the alias stays
+        %% unread. This pins processing before enable without a scheduling race.
+        ok = erlang:send(Alias, handoff_before_enable, [priority]),
+        Target ! handoff_prefix_seen,
+        receive {handoff_prefix_seen, Target} -> ok end,
         1 = erlang:trace(Target, true, ['receive', {tracer, First}]),
         Target ! handoff_before,
         handoff_trace_barrier(Target),
@@ -207,7 +210,7 @@ run_priority_trace_handoff() ->
             {Self, retained, true} = priority_trace_wait(Controller),
             true = Self =:= self(),
             {Self, retained, true} = priority_trace_readback(),
-            [handoff_untraced, handoff_priority, handoff_unread,
+            [handoff_before_enable, handoff_priority, handoff_unread,
              handoff_before, handoff_after] =
                 [receive Message -> Message end || _ <- lists:seq(1, 5)],
             ok = priority_trace_control_result(),
