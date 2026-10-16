@@ -5,7 +5,6 @@ use erly_symbols::Atom;
 
 use crate::{TableId, TableType, WriteConcurrency};
 
-// @generated-imports
 use super::handles::{ResidentEtsPublicHandle, ResidentEtsTid};
 
 /// Immutable, generation-qualified view of every live selected table handle.

@@ -6,8 +6,7 @@ use dreamvm_term::Pid;
 
 use crate::TableId;
 
-// @generated-imports
-use super::ResidentEtsTable;
+use super::table::ResidentEtsTable;
 
 /// First-fixer clock values supplied by the scheduler's canonical clock.
 #[doc(hidden)]

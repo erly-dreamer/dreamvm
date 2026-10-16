@@ -9,9 +9,9 @@ use crate::{AccessMode, TableType, WriteConcurrency};
 
 use super::*;
 
-// @generated-imports
 use super::handles::MAX_TID_SEQUENCE;
 use super::receipts::ResidentEtsClearVersion;
+use super::table::ResidentEtsTableStorage;
 
 #[cfg(feature = "fixation-exit-presence")]
 mod exit_presence_laws {

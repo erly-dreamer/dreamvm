@@ -7,9 +7,8 @@ use erly_symbols::Atom;
 
 use crate::AccessMode;
 
-// @generated-imports
 use super::info::ResidentEtsInfoValue;
-use super::{ResidentEtsTable, ResidentEtsTableLookup};
+use super::table::{ResidentEtsTable, ResidentEtsTableLookup};
 
 /// Exact table and original locator retained until a rename result is resident.
 #[must_use = "a rename receipt must remain owned through commit or retirement"]

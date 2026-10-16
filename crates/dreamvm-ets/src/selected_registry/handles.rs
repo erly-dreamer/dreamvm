@@ -8,8 +8,7 @@ use erly_symbols::Atom;
 
 use crate::TableId;
 
-// @generated-imports
-use super::ResidentEtsTable;
+use super::table::ResidentEtsTable;
 
 pub(crate) const MAGIC_MARKER: u32 = 1 << 17;
 pub(crate) const TID_LOW_MASK: u64 = (1 << 18) - 1;

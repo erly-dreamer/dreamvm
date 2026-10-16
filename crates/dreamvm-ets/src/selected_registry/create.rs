@@ -7,9 +7,8 @@ use erly_symbols::Atom;
 
 use crate::{AccessMode, TableId, TableType, WriteConcurrency};
 
-// @generated-imports
-use super::ResidentEtsTable;
 use super::handles::ResidentEtsPublicHandle;
+use super::table::ResidentEtsTable;
 
 /// Classification of a selected resident reference at the ETS boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
