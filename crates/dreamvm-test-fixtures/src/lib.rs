@@ -125,6 +125,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // concat exception classes, and flatten/2 improper-tail preservation.
     "lists_parity_edges",
     // Structural allocator query and private error-frame differential.
+    // The actual supervised auth initializer retains native cookie callers.
+    "auth_initialization_order",
     "memory_query_parity",
     "remote_monitor_unnamed",
     // Remote-monitor differential on an unnamed node: external pid returns a ref

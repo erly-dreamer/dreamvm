@@ -362,6 +362,54 @@ fn auth_retains_recognized_raw_cookie_terms() {
 }
 
 #[test]
+fn native_cookie_read_waits_for_original_auth_initialization() {
+    let Some(otp) = otp_root() else { return };
+    let scratch = tempdir("auth-init-owner");
+    let home = scratch.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let cookie = home.join(".erlang.cookie");
+    std::fs::write(&cookie, "initial_cookie\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&cookie, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(
+        scratch.join("auth_initialization_order.beam"),
+        dreamvm_test_fixtures::fixture_bytes("auth_initialization_order"),
+    )
+    .unwrap();
+    let name = format!("dream_auth_init_owner_{}", std::process::id());
+    for dream in [false, true] {
+        let mut command = Command::new("timeout");
+        command.arg("30s");
+        if dream {
+            command.arg(dream_bin()).arg("erl");
+        } else {
+            command.arg(otp.join("bin/erl"));
+        }
+        let output = run(command
+            .args([
+                "+S",
+                "2:2",
+                "-sname",
+                &name,
+                "-noshell",
+                "-boot",
+                "no_dot_erlang",
+                "-pa",
+            ])
+            .arg(&*scratch)
+            .args(["-eval", "auth_initialization_order:run()."])
+            .env("HOME", &home)
+            .env("DREAM_OTP_ROOT", &otp)
+            .env_remove("ERL_FLAGS")
+            .env_remove("ERL_AFLAGS"));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "{auth_init_access,queued,initial_cookie}"
+        );
+    }
+}
+
+#[test]
 fn accepted_auth_cookie_write_survives_waiting_caller_death() {
     let Some(otp) = otp_root() else { return };
     let name = format!("dream_auth_caller_death_{}", std::process::id());
