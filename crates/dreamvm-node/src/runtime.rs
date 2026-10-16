@@ -43,6 +43,10 @@ pub struct DistributionRuntime {
     dynamic_workers: Option<DynamicWorkerBinding>,
     coordinator_notify: Option<Arc<tokio::sync::Notify>>,
     worker_node_name: Option<erly_symbols::NodeName>,
+    configured_kernel: Option<(
+        dreamvm_term::Pid,
+        dreamvm_resources::net_kernel_lifecycle::NetKernelHostLifecycle,
+    )>,
 }
 
 pub(crate) struct DistributionWorkerRuntime {
@@ -336,6 +340,74 @@ impl DistributionRuntime {
             dynamic_workers: None,
             coordinator_notify: None,
             worker_node_name: None,
+            configured_kernel: None,
+        }
+    }
+
+    /// Settle the original supervised child's claim on configured transport.
+    ///
+    /// The launcher has already bound this node before the boot supervisor
+    /// starts. This consumes its native child's original request without
+    /// creating another listener or process. Call between scheduler slots,
+    /// including while the original supervisor is shutting down.
+    #[doc(hidden)]
+    pub async fn service_configured_net_kernel(&mut self, scheduler: &mut Scheduler) {
+        use dreamvm_bif_erlang::lifecycle::{
+            drain_net_kernel_start_requests, drain_net_kernel_stop_requests,
+        };
+        use dreamvm_bif_erlang::{NetKernelStartError, NetKernelStopError};
+
+        for request in drain_net_kernel_start_requests(&scheduler.net_kernel_start_queue()) {
+            let local = self.node.local_name().as_str();
+            let name_matches = request.name == local
+                || (!request.name.contains('@')
+                    && local
+                        .split_once('@')
+                        .is_some_and(|(name, _)| name == request.name));
+            let current = dreamvm_node_substrate::ResidentHostEffects::try_bind_current(
+                scheduler.host_op_sender(),
+                request.child.clone(),
+            )
+            .is_ok_and(|effects| effects.generation() == request.generation);
+            let domain_matches = scheduler
+                .init_args()
+                .node_name_mode()
+                .is_some_and(|mode| mode.is_long() == request.opts.longnames);
+            let result = if !self.accepting
+                || !current
+                || request.lifecycle.is_stopping()
+                || !name_matches
+                || !domain_matches
+                || request.registrar.as_str() != self.node.effective_epmd_module()
+            {
+                Err(NetKernelStartError::Failure("nodistribution".to_owned()))
+            } else if let Some((pid, _)) = &self.configured_kernel {
+                Err(NetKernelStartError::AlreadyStarted(pid.clone()))
+            } else {
+                scheduler
+                    .net_ticktime_state()
+                    .publish_stable(request.opts.net_ticktime_ms);
+                dreamvm_bif_erlang::lifecycle::apply_net_kernel_start_node_flags(
+                    &scheduler.vm_registries(),
+                    &request.opts,
+                );
+                self.configured_kernel = Some((request.child.clone(), request.lifecycle));
+                Ok(request.child)
+            };
+            let _ = request.reply.send(result);
+        }
+
+        for request in drain_net_kernel_stop_requests(&scheduler.net_kernel_stop_queue()) {
+            if let Some((_, lifecycle)) = self.configured_kernel.take() {
+                // The original child has relinquished its producer segment
+                // before requesting stop. Fence its remaining producers, then
+                // retire transport before allowing its terminal reply.
+                lifecycle.stop().await;
+                self.finish_transport().await;
+                let _ = request.reply.send(Ok(()));
+            } else {
+                let _ = request.reply.send(Err(NetKernelStopError::NotFound));
+            }
         }
     }
 
@@ -674,6 +746,10 @@ impl DistributionRuntime {
     }
 
     async fn finish_shutdown_inner(mut self) {
+        self.finish_transport().await;
+    }
+
+    async fn finish_transport(&mut self) {
         self.begin_shutdown().await;
         self.node.stop_listening();
         for peer in self.node.nodes_connected() {

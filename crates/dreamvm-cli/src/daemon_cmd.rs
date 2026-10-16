@@ -3971,7 +3971,15 @@ async fn start_static_configured_distribution(
         node = allocation_context.with_scope(|| node.with_tls(build_tls_config(tls_params)));
     }
 
-    install_native_net_kernel_host(scheduler, node_name, config.node_name_mode.is_long());
+    // A real kernel boot seats net_kernel through its original net_sup child.
+    // Keep the existing root query host only for the bare launch path.
+    if args.boot.is_none()
+        && config.boot.start_apps.is_empty()
+        && args.start.is_empty()
+        && !args.shell
+    {
+        install_native_net_kernel_host(scheduler, node_name, config.node_name_mode.is_long());
+    }
 
     let port = config
         .dist
@@ -4667,6 +4675,13 @@ async fn run_node(
     // not start it, so inspect the actual supervisor rather than launch knobs.
     // Only the explicitly suppressed peer startup remains ours afterward.
     let boot_owns_user = !native_host_name_is_free(&scheduler, "kernel_sup");
+
+    // Custom scripts can omit kernel startup entirely. Only that absent
+    // subtree needs the original bare query host after the script completes.
+    if let Some(distribution) = early_distribution.as_ref() {
+        let name = distribution.node().local_name().as_str().to_owned();
+        install_native_net_kernel_host(&mut scheduler, &name, config.node_name_mode.is_long());
+    }
 
     // `user_sup` has now started `user_drv` in the temporary no-shell mode
     // used to keep `-remsh` from trying to connect before DREAM's native
@@ -6784,40 +6799,7 @@ fn local_hostname_for_node(mode: NodeNameMode) -> String {
     host_part.unwrap_or(hostname)
 }
 
-/// Reference: `lib/kernel/src/heart.erl::check_start_heart/0`.
-///
-/// ## `-name` / `-sname` withheld when DREAM owns distribution (B-DIST)
-///
-/// `native_dist_owns` is `true` whenever DREAM is going to bring up its own
-/// native Rust distribution (the `SupervisedNetKernelHost`/`DreamNode` acceptor
-/// plus EPMD registration in `run_node`), which is exactly when a node name
-/// resolved (`config.node.is_some()`). In that case the `-name`/`-sname` flags
-/// (and the now-orphaned `-proto_dist`) are withheld from `init_args`.
-///
-/// OTP's `kernel_sup` runs `erl_distribution:start_link/0`, which does
-/// `do_start_link([{sname,shortnames},{name,longnames}])` -- reading
-/// `init:get_argument(sname)` then `(name)`. When neither is present it returns
-/// `ignore`, so the whole `net_sup` tree (auth, the epmd client, and crucially
-/// `net_kernel`) is never started. `net_kernel:init/1` is what calls
-/// `prim_inet:open/3` -- which DREAM deliberately stubs to `{error, eafnosupport}`
-/// (a kernel `on_load` stub, since DREAM serves sockets natively, not via the
-/// `inet` port driver). Leaving `-sname` in the init args therefore boots OTP's
-/// `net_kernel`, which hits that stub, fails with `nodistribution`, and crashes
-/// the kernel application before any distributed tool (Common Test, any
-/// `-sname`/`-name` launcher) runs.
-///
-/// Withholding the flags mirrors exactly what the `daemon --name` path already
-/// does implicitly: a `--name`/`--sname` clap flag is threaded into
-/// `config.node` (and the native `DreamNode`) but NEVER reaches the BEAM init
-/// args, so OTP's `erl_distribution:start_link/0` returns `ignore` and DREAM's
-/// native distribution is the sole transport. `erlang:is_alive/0`, `node/0`,
-/// and EPMD registration are answered by the native path (`seed_node_alive`,
-/// `seed_live_node`, `DreamNode::with_epmd` in `run_node`), so the observable
-/// boot state (alive, correct node name, EPMD-registered) matches OTP.
-///
-/// References: `lib/kernel/src/erl_distribution.erl:37-38,110-132` (the
-/// `init:get_argument(sname|name)` -> `ignore` path),
-/// `lib/kernel/src/net_kernel.erl` (`prim_inet:open` via `inet_tcp_dist`).
+/// A remote-shell startup retained until its original transport can progress.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum DeferredRemoteShell {
     Erlang(String),
@@ -6892,16 +6874,8 @@ fn configure_init_args(
     let mut heart_seen = false;
     let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
 
-    // B-DIST: when DREAM owns native distribution, withhold the dist-trigger
-    // flags from the OTP init args so `erl_distribution:start_link/0` returns
-    // `ignore` and OTP's `net_kernel` (which hits the deliberate `prim_inet`
-    // `eafnosupport` stub) never starts. The node name still reaches the native
-    // path via `config.node`. See the function-level doc for the full rationale
-    // and OTP references. `-proto_dist` is only meaningful alongside a node name,
-    // so it is withheld in lockstep -- a lone `-proto_dist` would otherwise be a
-    // dead flag once the dist trigger is removed.
-    let withhold_dist_flag =
-        |name: &str| native_dist_owns && matches!(name, "-name" | "-sname" | "-proto_dist");
+    // The public flags also select OTP's resolver and net_sup. Its original
+    // native child claims the already-bound transport through the start queue.
     // Plain arguments from `-extra` occurrences, accumulated in source order.
     //
     // OTP semantics (`init.erl:parse_boot_args/1`): when `-extra` is
@@ -6925,8 +6899,6 @@ fn configure_init_args(
                 }
             } else if flag.name == "-extra" {
                 plain_args.extend(flag.args.iter().cloned());
-            } else if withhold_dist_flag(&flag.name) {
-                // B-DIST: dropped so OTP's net_kernel does not start.
             } else {
                 pairs.push((flag.name.clone(), flag.args.clone()));
             }
@@ -6941,8 +6913,6 @@ fn configure_init_args(
                 }
             } else if flag.name == "-extra" {
                 plain_args.extend(flag.args.iter().cloned());
-            } else if withhold_dist_flag(&flag.name) {
-                // B-DIST: dropped so OTP's net_kernel does not start.
             } else {
                 let name = if flag.name == "++S" {
                     "-S".to_owned()
@@ -11111,7 +11081,15 @@ fn cli_graceful_shutdown_complete(scheduler: &mut Scheduler) -> bool {
 /// `{'EXIT', Pid, _}`.  When `{Timer, timeout}` fires instead, `throw(timeout)`
 /// propagates and `kill_all_pids` force-kills every surviving process.
 /// (`init.erl:981-987`, `1043-1050`).
-fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Option<u64>) {
+fn drain_on_signal_shutdown(scheduler: &mut Scheduler, shutdown_time_ms: Option<u64>) {
+    drain_on_signal_shutdown_with_progress(scheduler, shutdown_time_ms, &mut |_| {});
+}
+
+fn drain_on_signal_shutdown_with_progress(
+    scheduler: &mut Scheduler,
+    mut shutdown_time_ms: Option<u64>,
+    progress: &mut impl FnMut(&mut Scheduler),
+) {
     use dreamvm_sched::RunResult;
     use std::time::{Duration, Instant};
 
@@ -11161,6 +11139,7 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
 
         let mut batch_drained = false;
         for _ in 0..1024 {
+            progress(scheduler);
             match scheduler.run_one() {
                 RunResult::ProcessCapacityWait(wait) => {
                     scheduler.park_for_process_capacity(wait);
@@ -11222,10 +11201,18 @@ fn settle_cli_observed_halt(
     scheduler: &mut Scheduler,
     shutdown_time_ms: Option<u64>,
 ) -> Option<i32> {
+    settle_cli_observed_halt_with_progress(scheduler, shutdown_time_ms, &mut |_| {})
+}
+
+fn settle_cli_observed_halt_with_progress(
+    scheduler: &mut Scheduler,
+    shutdown_time_ms: Option<u64>,
+    progress: &mut impl FnMut(&mut Scheduler),
+) -> Option<i32> {
     let environment = scheduler.arc_environment();
     loop {
         if scheduler.has_pending_init_stop() {
-            drain_on_signal_shutdown(scheduler, shutdown_time_ms);
+            drain_on_signal_shutdown_with_progress(scheduler, shutdown_time_ms, progress);
         }
         if let Some((code, _)) = environment.halt_cell.get() {
             return Some(code);
@@ -11391,6 +11378,7 @@ async fn run_until_signal(
     let mut next_reconnect = Instant::now() + reconnect_interval;
 
     while forced_exit_code.is_none() {
+        distribution.service_configured_net_kernel(scheduler).await;
         // 1. Drive a bounded batch of BEAM reductions. Stop early on Drained
         //    (nothing runnable), NodeTerminated (a permanent/transient app's
         //    master died -> the start-type policy takes the node down), or
@@ -11483,6 +11471,7 @@ async fn run_until_signal(
                 }
             }
         }
+        distribution.service_configured_net_kernel(scheduler).await;
         // A BEAM-side `Listen(false)` request is applied by the node drive
         // step. Reconcile it before waiting so a detached listener task cannot
         // keep accepting after the node has stopped.
@@ -11675,12 +11664,20 @@ async fn run_until_signal(
         // Use block_in_place so the tokio IO driver keeps ticking during
         // the teardown drain (same pattern as the main BEAM batch above).
         // Without it, a stubborn app's BIF trap futures could not progress.
-        tokio::task::block_in_place(|| drain_on_signal_shutdown(scheduler, shutdown_time_ms));
+        tokio::task::block_in_place(|| {
+            let handle = tokio::runtime::Handle::current();
+            drain_on_signal_shutdown_with_progress(scheduler, shutdown_time_ms, &mut |scheduler| {
+                handle.block_on(distribution.service_configured_net_kernel(scheduler));
+            });
+        });
     }
 
-    if let Some(code) =
-        tokio::task::block_in_place(|| settle_cli_observed_halt(scheduler, shutdown_time_ms))
-    {
+    if let Some(code) = tokio::task::block_in_place(|| {
+        let handle = tokio::runtime::Handle::current();
+        settle_cli_observed_halt_with_progress(scheduler, shutdown_time_ms, &mut |scheduler| {
+            handle.block_on(distribution.service_configured_net_kernel(scheduler));
+        })
+    }) {
         forced_exit_code = Some(halt_code_for_exit(code));
     }
     forced_exit_code.unwrap_or(EXIT_SUCCESS)
@@ -12422,6 +12419,7 @@ async fn serve_master_distribution_boot_step(
     dist: &mut DistributionRuntime,
     scheduler: &mut Scheduler,
 ) {
+    dist.service_configured_net_kernel(scheduler).await;
     service_inbound_listener(dist).await;
 
     if let Err(error) = dist.node_mut().drive_scheduler_boot_once(scheduler).await {
@@ -16365,59 +16363,40 @@ mod tests {
         }
     }
 
-    // -- configure_init_args: B-DIST dist-flag withholding --------------------
-    //
-    // When DREAM owns native distribution (`native_dist_owns = true`, i.e. a
-    // node name resolved), `-name`/`-sname`/`-proto_dist` must NOT reach the OTP
-    // init args -- otherwise `erl_distribution:start_link/0` reads
-    // `init:get_argument(sname|name)`, starts OTP's `net_kernel`, and that hits
-    // the deliberate `prim_inet` `eafnosupport` stub, crashing the kernel app.
-    // See `configure_init_args`'s doc + `erl_distribution.erl:37-38,110-132`.
-
-    /// With `native_dist_owns = true`, the `-sname` flag is withheld from the
-    /// init args so OTP's `erl_distribution:start_link/0` returns `ignore` and
-    /// `net_kernel` never starts.
+    // Public name flags select both original OTP boot and resolver behavior.
     #[test]
-    fn configure_init_args_withholds_sname_when_native_dist_owns() {
+    fn configure_init_args_keeps_sname_when_native_dist_owns() {
         let mut args = bare_daemon_args();
         args.erl_flags = flags(&["-sname", "dreamtest", "-proto_dist", "inet_tcp"]);
         let mut sched = test_scheduler();
-
         configure_init_args(&mut sched, &args, None, true, Some(NodeNameMode::Short))
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
-
         let init_args = sched.init_args();
-        assert!(
-            init_args.get("sname").is_none(),
-            "-sname must be withheld from init args when DREAM owns native dist"
+        assert_eq!(
+            init_args.get("sname"),
+            Some(&vec![vec!["dreamtest".to_owned()]])
         );
-        assert!(
-            init_args.get("proto_dist").is_none(),
-            "-proto_dist must be withheld in lockstep with the dist trigger"
+        assert_eq!(
+            init_args.get("proto_dist"),
+            Some(&vec![vec!["inet_tcp".to_owned()]])
         );
         assert_eq!(init_args.node_name_mode(), Some(NodeNameMode::Short));
     }
 
-    /// With `native_dist_owns = true`, a long `-name` is withheld the same way.
     #[test]
-    fn configure_init_args_withholds_name_when_native_dist_owns() {
+    fn configure_init_args_keeps_name_when_native_dist_owns() {
         let mut args = bare_daemon_args();
         args.erl_flags = flags(&["-name", "dreamtest@127.0.0.1"]);
         let mut sched = test_scheduler();
-
         configure_init_args(&mut sched, &args, None, true, Some(NodeNameMode::Long))
             .unwrap_or_else(|e| panic!("configure_init_args failed: {}", e.message));
-
-        assert!(
-            sched.init_args().get("name").is_none(),
-            "-name must be withheld from init args when DREAM owns native dist"
+        assert_eq!(
+            sched.init_args().get("name"),
+            Some(&vec![vec!["dreamtest@127.0.0.1".to_owned()]])
         );
         assert_eq!(sched.init_args().node_name_mode(), Some(NodeNameMode::Long));
     }
 
-    /// With `native_dist_owns = false` (no node name -- non-distributed boot),
-    /// `-sname` is left untouched in the init args so behaviour is unchanged for
-    /// any path that does not bring up native distribution.
     #[test]
     fn configure_init_args_keeps_sname_when_native_dist_not_owned() {
         let mut args = bare_daemon_args();
