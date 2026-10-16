@@ -11,6 +11,7 @@ use super::*;
 
 // @generated-imports
 use super::handles::MAX_TID_SEQUENCE;
+use super::receipts::ResidentEtsClearVersion;
 
 #[cfg(feature = "fixation-exit-presence")]
 mod exit_presence_laws {
