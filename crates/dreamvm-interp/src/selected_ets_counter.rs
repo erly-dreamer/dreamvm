@@ -345,11 +345,11 @@ fn stage_integer(
     let end = magnitude.count.min(start.saturating_add(budget));
     for ordinal in start..end {
         #[cfg(feature = "ets-counter-one-limb-digit")]
-        if magnitude.count == 1 {
-            if let Some(limb) = value.magnitude().iter_u64_digits().next() {
-                magnitude.limbs.push(limb);
-                continue;
-            }
+        if magnitude.count == 1
+            && let Some(limb) = value.magnitude().iter_u64_digits().next()
+        {
+            magnitude.limbs.push(limb);
+            continue;
         }
         let base = u64::try_from(ordinal)
             .ok()
