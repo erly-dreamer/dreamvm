@@ -1,7 +1,8 @@
 #!/usr/bin/env escript
-%%! -noshell +S 1 -pa crates/dreamvm-test-fixtures/fixtures
+%%! -noshell +S 1 -pz crates/dreamvm-test-fixtures/fixtures
 %% Normal value-expression consumer for the committed compare.beam fixture.
-%% Run from the repository root so the pinned fixture directory is on -pa.
+%% Append the fixture path after OTP libraries: this fixture includes
+%% global.beam and must not shadow OTP's kernel global module.
 %% The measured command includes escript startup, compare.beam loading, the
 %% external compare:neq/2 call, per-result checks, recursion, and GC.
 main([Operator, Shape, CallsText]) ->
