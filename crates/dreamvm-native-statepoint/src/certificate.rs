@@ -9,6 +9,7 @@ use dreamvm_ir::{
 use thiserror::Error;
 
 // @generated-imports
+use crate::blocker::StatepointSchemaResourceError;
 use crate::value::{
     STATEPOINT_SCHEMA_VERSION, StatepointActionRequirement, StatepointEffectRequirement,
     StatepointExceptionRequirement, StatepointResidentSlot, StatepointSchemaVersion,
@@ -16,10 +17,10 @@ use crate::value::{
     StaticActionId, StaticStatepointDescriptor,
 };
 use crate::{
-    StatepointSchemaResourceError, action_direct_payload_bytes,
-    borrowed_execution_ir_requested_bytes, checked_observation_add, checked_observation_bytes,
-    checked_requested_bytes, reserved_vec,
+    action_direct_payload_bytes, borrowed_execution_ir_requested_bytes, checked_observation_add,
+    checked_observation_bytes, checked_requested_bytes, reserved_vec,
 };
+
 /// Verifier-owned inventory whose reservation must succeed before use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StatepointVerifierInventory {
