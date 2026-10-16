@@ -39428,42 +39428,6 @@ impl RegionSetOwner {
         }))
     }
 
-    /// Read rootless fun metadata under one immutable published-source loan.
-    ///
-    /// # Errors
-    /// Returns root admission errors before metadata projection errors. No
-    /// source view or captured environment escapes this call.
-    #[doc(hidden)]
-    pub fn owner_fun_metadata(
-        &self,
-        word: ExecutionWord,
-    ) -> Result<
-        Result<Option<RegionSetFunMetadata>, RegionSetTermProjectionRejection>,
-        RegionSetTermRefRejection,
-    > {
-        let decoded = word.decode().map_err(|error| {
-            RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
-        })?;
-        let DecodedExecutionWord::External(reference) = decoded else {
-            self.validate_owner_term_word(word)?;
-            return Ok(Ok(None));
-        };
-        let source = LiveB5Source::open_region_set_detach(self)
-            .map_err(map_root_storage_rejection)
-            .map_err(RegionSetTermRefRejection::Root)?;
-        source
-            .validate_external(reference, RelocationWordLocation::Root(0))
-            .map_err(map_root_storage_rejection)
-            .map_err(RegionSetTermRefRejection::Root)?;
-        Ok(RegionSetTermRef {
-            owner: self,
-            word,
-            source: None,
-            _thread_bound: PhantomData,
-        }
-        .fun_metadata_in_source(reference, &source))
-    }
-
     /// Observe whether one owner-local control slot holds non-value.
     ///
     /// Every other word is validated as a BEAM value in this exact owner.

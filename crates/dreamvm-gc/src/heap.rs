@@ -2504,24 +2504,6 @@ impl ProcessTermScope<'_> {
         self.heap.region_set.atom_word(atom)
     }
 
-    /// Read owned callable metadata without retaining an owner view.
-    ///
-    /// # Errors
-    /// Root admission precedes callable descriptor projection.
-    #[doc(hidden)]
-    pub fn fun_metadata(
-        &mut self,
-        word: ExecutionWord,
-    ) -> Result<
-        Result<
-            Option<dreamvm_term::RegionSetFunMetadata>,
-            dreamvm_term::RegionSetTermProjectionRejection,
-        >,
-        RegionSetTermRefRejection,
-    > {
-        self.heap.region_set.owner_fun_metadata(word)
-    }
-
     /// Lend one exact owner-joined term to a lexical read callback.
     ///
     /// Nested tuple and cons children remain inside this callback family. No
@@ -6995,7 +6977,6 @@ impl ProcessTermScope<'_> {
                 self.heap.settle_region_set_install_report(&commit.report);
                 output_slots.copy_from_slice(&commit.exported_roots);
                 Ok(Ok(Some(ProcessRegionOwnedTermCohortInstallCommit {
-                    installed_values: output_slots.len(),
                     report: commit.report,
                     retirement_incident: commit.retirement_incident,
                 })))
@@ -7376,31 +7357,6 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
             yielding_map_snapshots: Vec::new(),
             yielding_semantic_pair: None,
         }
-    }
-
-    /// Bind one running map-update workspace to its verified category range.
-    ///
-    /// # Panics
-    ///
-    /// Panics if root counts overflow or do not match the category length.
-    #[must_use]
-    pub fn map_update(
-        update_generation: u64,
-        category_start: usize,
-        category_len: usize,
-        roots_len: usize,
-        semantic_roots_len: usize,
-        workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
-    ) -> Self {
-        Self::map_update_with_pending_point_roots(
-            update_generation,
-            category_start,
-            category_len,
-            roots_len,
-            semantic_roots_len,
-            0,
-            workspace,
-        )
     }
 
     /// Bind the original map workspace and its unpublished point-root suffix.
@@ -8920,8 +8876,6 @@ pub struct ProcessRegionOwnedTermImportBatchInstaller<'heap, 'roots, 'outputs> {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessRegionOwnedTermCohortInstallCommit {
-    /// Number of resident holder slots installed atomically.
-    pub installed_values: usize,
     /// Imported graph and binary virtual-heap accounting.
     pub report: RegionSetFragmentInstallReport,
     /// A contained owner panicked while retiring after publication.
@@ -9491,7 +9445,6 @@ impl ProcessRegionOwnedTermCohortInstaller<'_, '_, '_> {
         debug_assert_eq!(output_slots.len(), commit.exported_roots.len());
         output_slots.copy_from_slice(&commit.exported_roots);
         Ok(ProcessRegionOwnedTermCohortInstallCommit {
-            installed_values: output_slots.len(),
             report: commit.report,
             retirement_incident: commit.retirement_incident,
         })
@@ -9532,7 +9485,6 @@ impl ProcessRegionOwnedTermImportBatchInstaller<'_, '_, '_> {
         debug_assert_eq!(output_slots.len(), commit.exported_roots.len());
         output_slots.copy_from_slice(&commit.exported_roots);
         Ok(ProcessRegionOwnedTermCohortInstallCommit {
-            installed_values: output_slots.len(),
             report: commit.report,
             retirement_incident: commit.retirement_incident,
         })
@@ -9742,7 +9694,7 @@ fn hibernate_region_set_young_limit(live_words: usize) -> usize {
 /// Resize a binary virtual heap after a collection has measured what survived.
 ///
 /// This is OTP's `do_next_vheap_size`, a three-band hysteresis rather than the
-/// Fibonacci table that [`next_bin_vheap_size`] applies. The distinction is
+/// Fibonacci table that [`next_bin_vheap_size_with_floor`] applies. The distinction is
 /// load-bearing and easy to get wrong: the table rounds the *floor* a user
 /// requests through `process_flag(min_bin_vheap_size, N)`, while a collection
 /// resizes the live limit by ratio.
@@ -9873,30 +9825,6 @@ pub const DEFAULT_MAX_MINOR_GCS: u16 = u16::MAX;
 /// OTP 29 (64-bit): 137 entries, starting `[12, 38, 51, 90, 142, ...]`.
 pub fn heap_sizes_slice() -> &'static [usize] {
     &HEAP_SIZES
-}
-
-/// Round a requested `min_bin_vheap_size` to OTP's stored value: floor at
-/// [`BIN_VH_MIN_SIZE`], then round UP to the next heap-size table entry.
-///
-/// This convenience uses the boot default. VM-local control paths whose
-/// `system_flag/2` floor may have changed use
-/// [`next_bin_vheap_size_with_floor`] instead. OTP runs the requested value
-/// through `erts_next_heap_size`, which returns the smallest internal heap-size
-/// table entry `>= N`: the same Fibonacci/20% growth table that backs
-/// `system_info(heap_sizes)`. Combined with the boot `BIN_VH_MIN_SIZE` floor
-/// (itself a table entry, `46422`), the stored value is the smallest table entry
-/// `>= max(N, BIN_VH_MIN_SIZE)`.
-///
-/// Differential oracle (OTP 29): `process_flag(min_bin_vheap_size, 50000)`
-/// stores `75113` (50000 falls between the `46422` and `75113` entries);
-/// `46422` stays `46422`; any value below the floor stores `46422`.
-///
-/// Requests larger than every bounded table entry saturate at the last entry.
-/// C BEAM terminates when `erts_next_heap_size` cannot find a successor;
-/// DREAM uses the same fail-closed saturation as its generation sizing rather
-/// than publishing a value outside the supported heap geometry.
-pub fn next_bin_vheap_size(requested: usize) -> usize {
-    next_bin_vheap_size_with_floor(requested, BIN_VH_MIN_SIZE)
 }
 
 /// Round a binary-vheap request against an explicit VM-local floor.
@@ -10993,7 +10921,7 @@ impl ProcessHeap {
     ///
     /// This changes only the floor used by later collection transitions.
     /// `process_flag(min_bin_vheap_size, N)` has already rounded `N` through
-    /// [`next_bin_vheap_size`]. OTP does not rewrite either live limit in the
+    /// [`next_bin_vheap_size_with_floor`]. OTP does not rewrite either live limit in the
     /// flag BIF; the next minor or full sweep applies the new floor while
     /// resizing the corresponding limit. Returns the prior process-owned floor.
     ///

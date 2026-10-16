@@ -38,8 +38,7 @@
 //!   from.
 //! - [`GcStats`] and [`gc_cost`]: per-pass and VM-aggregate collection
 //!   accounting.
-//! - [`heap_sizes_slice`], [`next_bin_vheap_size`], and
-//!   [`next_bin_vheap_size_with_floor`]: OTP's heap-size growth table and
+//! - [`heap_sizes_slice`] and [`next_bin_vheap_size_with_floor`]: OTP's heap-size growth table and
 //!   binary-vheap rounding.
 //!
 //! # Related crates
@@ -78,8 +77,7 @@ pub use heap::test_arm_process_region_term_build_retirement_incident;
 pub use heap::{
     BIN_VH_MIN_SIZE, DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap, ProcessHeapObservation,
     ProcessHeapOwnerInstallReceipt, ProcessHeapOwnerTransfer, ProcessHeapOwnerTransferFailure,
-    full_collection_max_heap_block, heap_sizes_slice, next_bin_vheap_size,
-    next_bin_vheap_size_with_floor,
+    full_collection_max_heap_block, heap_sizes_slice, next_bin_vheap_size_with_floor,
 };
 #[doc(hidden)]
 pub use heap::{

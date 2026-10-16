@@ -1704,7 +1704,6 @@ fn same_vm_owned_term_cohort_installs_aliases_and_immediates_atomically() {
         .unwrap();
 
     assert_eq!(resolver_calls, 1);
-    assert_eq!(commit.installed_values, outputs.len());
     assert_eq!(commit.report.exported_roots, 2);
     let policy_after = heap.observation();
     assert_eq!(policy_after.young_len, policy_before.young_len + 4);
@@ -1969,7 +1968,6 @@ fn same_vm_owned_term_import_batch_commits_distinct_sources_once() {
 
     assert!(guarded_batch.is_none());
     assert_eq!(resolver_calls, 1);
-    assert_eq!(commit.installed_values, outputs.len());
     assert_eq!(commit.report.exported_roots, 3);
     assert_eq!(commit.report.imported_young_binary_words, 0);
     assert_eq!(
