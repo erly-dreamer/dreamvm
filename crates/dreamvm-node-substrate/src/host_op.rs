@@ -1390,10 +1390,8 @@ impl HostOpSender {
     /// # Errors
     /// Returns an error if the subject has no current directory generation or
     /// the effect channel is closed. A supplied acknowledgement receives
-    /// `ProcessGone` or `VmStopped`, respectively.
-    ///
-    /// # Panics
-    /// Panics if a read is requested without an acknowledgement.
+    /// `ProcessGone` or `VmStopped`, respectively. A read requested without an
+    /// acknowledgement is also an error, since it could never be answered.
     pub fn send_selected_native_timer_access(
         &self,
         subject: Pid,
@@ -3221,10 +3219,10 @@ trait ResidentLane {
         let op = if cancel {
             ResidentHostOp::CancelNativeTimer { ref_, ack }
         } else {
-            ResidentHostOp::ReadNativeTimer {
-                ref_,
-                ack: ack.expect("a selected timer read owns one acknowledgement"),
-            }
+            let Some(ack) = ack else {
+                return Err(HostOpSendError);
+            };
+            ResidentHostOp::ReadNativeTimer { ref_, ack }
         };
         self.send_resident(op).map_err(|rejected| {
             let (error, op) = rejected.split();
@@ -3589,10 +3587,8 @@ impl ResidentHostEffects {
     /// # Errors
     /// Returns an error if the resident generation is no longer current or the
     /// effect channel is closed. A supplied acknowledgement receives
-    /// `ProcessGone` or `VmStopped`, respectively.
-    ///
-    /// # Panics
-    /// Panics if a read is requested without an acknowledgement.
+    /// `ProcessGone` or `VmStopped`, respectively. A read requested without an
+    /// acknowledgement is also an error, since it could never be answered.
     pub fn send_selected_native_timer_access(
         &self,
         ref_: Ref,
@@ -3903,6 +3899,23 @@ mod tests {
             "preadmission cancellation contains encoder retirement"
         );
         assert_eq!(retired.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn native_timer_read_without_acknowledgement_is_a_typed_error() {
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let subject = identity_domain
+            .mint_pid(17, 0)
+            .expect("the test domain mints one local resident");
+        let timer = identity_domain
+            .mint_ref([1, 2, 3])
+            .expect("the test domain mints one local reference");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let sender = super::HostOpSender::without_wake_in_domain(tx, identity_domain);
+
+        let result = sender.send_selected_native_timer_access(subject, timer, false, None);
+
+        assert!(result.is_err());
     }
 
     #[test]
