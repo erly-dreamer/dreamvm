@@ -314,6 +314,13 @@ pub enum SelectedPortHomeCall {
         operation: u32,
         data: Vec<u8>,
     },
+    /// A completed linked setup retains its sole reply until backing admission.
+    /// The original callback bytes and host syscall are no longer replayable.
+    ControlAwaitBacking {
+        operation: u32,
+        result: Vec<u8>,
+        incident: Option<Box<dyn std::any::Any + Send>>,
+    },
     /// The same original home FIFO head retains its original target grant.
     /// Later Port operations cannot overtake this acknowledgement.
     ConnectAwait {
@@ -333,6 +340,7 @@ impl SelectedPortHomeCall {
             | Self::Monitor { .. }
             | Self::Demonitor { .. } => true,
             Self::Control { .. }
+            | Self::ControlAwaitBacking { .. }
             | Self::CommandSource { .. }
             | Self::BangCommandSource { .. }
             | Self::DatagramPreparing { .. }
@@ -429,6 +437,23 @@ impl SelectedPortHomeCall {
             }
             Self::Control { data, .. } => {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data)))
+            }
+            Self::ControlAwaitBacking {
+                result, incident, ..
+            } => {
+                let later = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(result)));
+                match (incident, later) {
+                    (None, result) => result,
+                    (Some(first), Ok(())) => Err(first),
+                    (Some(first), Err(later)) => {
+                        if let Err(replacement) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(later)))
+                        {
+                            std::mem::forget(replacement);
+                        }
+                        Err(first)
+                    }
+                }
             }
             Self::ConnectAwait {
                 prepared,

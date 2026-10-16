@@ -694,6 +694,48 @@ impl PortTable {
         Ok(Some(reply))
     }
 
+    /// Observe a completed setup still waiting in its original descriptor seat.
+    #[doc(hidden)]
+    pub fn linked_setup_is_pending(&self, port: &DreamPort, operation: u32) -> bool {
+        let Ok(key) = self.require_local_port(port) else {
+            return false;
+        };
+        matches!(self.inet_drivers.get(&key), Some((_, actual, _, Some(pending)))
+            if actual == port && &pending.port == port && pending.reference.is_none()
+                && matches!((operation, &pending.outcome),
+                    (0x03f1_a306, Some(ClassicIoOutcome::DatagramBound))
+                    | (0x03f1_a31b, Some(ClassicIoOutcome::ListenerBound))))
+    }
+
+    /// Keep the original Home reply behind its same-Port backing transition.
+    /// Full Port identity includes its original VM generation. The retained
+    /// Home head prevents another setup from replacing its descriptor first.
+    #[doc(hidden)]
+    pub fn linked_setup_is_ready(
+        &self,
+        port: &DreamPort,
+        operation: u32,
+    ) -> Result<bool, crate::ResidentPortControlError> {
+        use crate::ResidentPortControlError as Error;
+        let key = self.require_local_port(port).map_err(|_| Error::Badarg)?;
+        if self.linked_setup_is_pending(port, operation) {
+            return Ok(false);
+        }
+        match self.classic_ports.get(&key) {
+            Some(ClassicPortSeat::Live {
+                port: actual,
+                resource,
+                ..
+            }) if actual == port && resource.matches_linked_setup(operation) => Ok(true),
+            _ if !self.port_exists(key) => {
+                // Close after the committed host callback retires its original
+                // descriptor operation; it cannot cause syscall replay.
+                Ok(true)
+            }
+            _ => Err(Error::Badarg),
+        }
+    }
+
     /// Advance one nominated cohort in a single pass over the original seats.
     #[doc(hidden)]
     pub fn advance_linked_tcp_connect(&mut self) {

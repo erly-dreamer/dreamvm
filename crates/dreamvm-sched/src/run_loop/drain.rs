@@ -7760,6 +7760,34 @@ impl Scheduler {
                 }
                 return;
             }
+            SelectedPortHomeCall::ControlAwaitBacking { operation, result, incident } => {
+                let ready = self.io.port_table.linked_setup_is_ready(&port, operation);
+                if matches!(ready, Ok(false)) {
+                    self.kernel.retain_pending_port_home(
+                        dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                            command_execution, port, resume_ip,
+                            call: SelectedPortHomeCall::ControlAwaitBacking { operation, result, incident },
+                            completion,
+                        },
+                    );
+                    self.arm_selected_native_continuation_retry();
+                    return;
+                }
+                let result = match ready {
+                    Ok(true) => Ok(result),
+                    Err(error) => { drop(result); Err(error) },
+                    Ok(false) => unreachable!("pending backing retains its original head"),
+                };
+                let result = SelectedPortHomeCompletion {
+                    port, resume_ip,
+                    result: dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult::Control {
+                        result, binary_reply: false,
+                    },
+                    incident: crate::process_kernel::ProcessKernel::port_receive_input_incident(input, incident),
+                };
+                self.complete_original_home_port_input(completion, result, input, None);
+                return;
+            }
             SelectedPortHomeCall::Control { operation, data } => {
                 let (result, incident) =
                     match self.settle_original_home_port_control(
@@ -7781,6 +7809,23 @@ impl Scheduler {
                             return;
                         }
                     };
+                let result = match result {
+                    dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult::Control {
+                        result: Ok(result), binary_reply: false,
+                    } if self.io.port_table.linked_setup_is_pending(&port, operation) => {
+                        let incident = crate::process_kernel::ProcessKernel::port_receive_input_incident(input, incident);
+                        self.kernel.retain_pending_port_home(
+                            dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                                command_execution, port, resume_ip,
+                                call: SelectedPortHomeCall::ControlAwaitBacking { operation, result, incident },
+                                completion,
+                            },
+                        );
+                        self.arm_selected_native_continuation_retry();
+                        return;
+                    }
+                    result => result,
+                };
                 let result = SelectedPortHomeCompletion {
                     port,
                     resume_ip,
