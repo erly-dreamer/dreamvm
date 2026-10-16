@@ -2297,6 +2297,16 @@ exercise terminal paths. The max-heap policy is installed after the observed
 receive suspension so the unchanged logical limit applies to the intended
 collection rather than an earlier argument-import collection.
 
+The same consumer also calls an application-authored process-aware Rust
+helper from the native callback. Its owned apply runs the committed BEAM child
+on the original PID, retains dictionary and unread-mail state through receive
+and collection, resumes its Rust continuation once, and returns through the
+original native callback. Ordinary BEAM helpers hold setup and readback; the
+native parent owns the actual process-aware call and final Return. Source Trim
+uses the sealed original frame transfer and canonical interpreter dispatcher,
+including physical retirement of discarded root slots. This does not promote
+the owning-crate feature or widen the admitted instruction policy generally.
+
 Pre-existing call tracing conservatively excludes native entry. Trace
 installation and identical-byte reload after observed native receive suspension
 invalidate native continuation admission; the original interpreter completes
