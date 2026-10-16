@@ -1273,8 +1273,12 @@ retains each active pair's own source ordinals and workspace for refresh;
 message banks never reuse the interpreter's pair authority. Whole-owner
 transfer moves the same seats and workspace through its prepared forward and
 rollback storage. Rootless recipes and program progress remain in the original
-scheduler send or visible-receive transaction. Storage admission alone does
-not complete event-time pattern filtering. The native-only scheduler has no
+scheduler send or visible-receive transaction. Before a catchable evaluation
+failure retires, the original request withdraws its exact bank and contains
+primitive and bank destruction. A later event can admit its own generation.
+Allocation refusal before bank admission retains the original source request;
+an identity refusal does not become a storage retry. Storage admission alone
+does not complete event-time pattern filtering. The native-only scheduler has no
 message expression producer and requires both banks to be absent at its
 words-only collection boundary.
 

@@ -9130,7 +9130,7 @@ fn service_selected_message_trace_evaluation(
 > {
     use crate::selected_message_trace::{MessageTraceHeapBuild, MessageTraceServiceStep as Step};
     use dreamvm_interp::selected_trace_expression::Failure;
-    match evaluation.service(process, heap, lease, atoms, kind, &[])? {
+    let outcome = (|| match evaluation.service(process, heap, lease, atoms, kind, &[])? {
         Step::Pending {
             work,
             allocation_retry,
@@ -9197,7 +9197,13 @@ fn service_selected_message_trace_evaluation(
             }
         }
         ready @ Step::Ready { .. } => Ok(ready),
+    })();
+    if let Err((_, work)) = &outcome
+        && let Err(failure) = evaluation.retire_primitive_roots(process)
+    {
+        return Err((failure, *work));
     }
+    outcome
 }
 
 #[cfg(feature = "beam")]
@@ -27520,6 +27526,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let ResidentAccess::Current(resident) = &mut self.context.residents else {
             unreachable!("the original running send owns its resident");
         };
+        if self.hosts.contains(&resident.process().pid)
+            || self.fibers.contains(&resident.process().pid)
+        {
+            return Err((Failure::Resource, 0));
+        }
         let state = &*self.context.state;
         let lease = state.term_domain_lease();
         let absence = NativeOwnerAbsence {

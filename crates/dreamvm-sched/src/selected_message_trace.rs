@@ -277,7 +277,10 @@ impl PendingMessageTraceEvaluation {
         }
         let roots = process
             .prepare_selected_message_trace_roots(kind, argument_count, nil)
-            .map_err(|_| Failure::Storage)?;
+            .map_err(|failure| match failure {
+                dreamvm_error::YieldingResumeFailure::Allocation => Failure::Storage,
+                _ => Failure::Semantic,
+            })?;
         let primitive = match self.take_primitive() {
             Ok(primitive) if primitive.arguments.len() == argument_count => primitive,
             _ => {
@@ -287,6 +290,30 @@ impl PendingMessageTraceEvaluation {
         };
         self.primitive = Some(PendingMessageTracePrimitive::new(primitive, roots));
         Ok(())
+    }
+
+    /// Withdraw the exact bank before a failed original evaluation retires.
+    /// A caught send failure may leave the process alive for another event.
+    pub(crate) fn retire_primitive_roots(
+        &mut self,
+        process: &mut dreamvm_process::Process,
+    ) -> Result<(), Failure> {
+        let Some(primitive) = self.primitive.as_ref() else {
+            return Ok(());
+        };
+        let bank = process
+            .finish_selected_message_trace_roots(&primitive.roots)
+            .map_err(|_| Failure::Semantic)?;
+        let primitive = self
+            .primitive
+            .take()
+            .expect("the validated original primitive remains owned");
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop((primitive, bank)))).map_err(
+            |payload| {
+                crate::host_attachment::retire_panic_contained(payload);
+                Failure::Resource
+            },
+        )
     }
 
     pub(crate) fn finish_ready_primitive(
@@ -410,12 +437,18 @@ impl PendingMessageTraceEvaluation {
                 allocation_retry,
             }),
             MessageTraceEvaluationStep::Primitive { argument_count } => {
-                self.prepare_primitive(process, kind, scope.nil(), argument_count)
-                    .map_err(|failure| (failure, 0))?;
-                Ok(Step::Pending {
-                    work: 0,
-                    allocation_retry: false,
-                })
+                match self.prepare_primitive(process, kind, scope.nil(), argument_count) {
+                    Ok(()) => Ok(Step::Pending {
+                        work: 0,
+                        allocation_retry: false,
+                    }),
+                    // No primitive or bank moves before this fallible admission.
+                    Err(Failure::Storage) => Ok(Step::Pending {
+                        work: 0,
+                        allocation_retry: true,
+                    }),
+                    Err(failure) => Err((failure, 0)),
+                }
             }
             MessageTraceEvaluationStep::Rejected {
                 failure,
