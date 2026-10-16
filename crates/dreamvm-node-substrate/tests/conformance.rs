@@ -163,39 +163,32 @@ impl DreamConformance {
     }
 
     /// Drive the actual taskless signal and lifecycle service to quiescence.
+    ///
+    /// A `Drained` turn is a snapshot, not a barrier: the turn that retires the
+    /// last work can itself retain a resident Action that only the next turn
+    /// reports (`ResidentActionWait`), and `has_runnable_work` does not see it.
+    /// Quiescence is therefore two consecutive `Drained` turns after the fence
+    /// is acknowledged with nothing runnable.
     fn pump(&mut self) {
         let fence = dreamvm_node_substrate::QuiescenceAck::new();
         self.sched
             .host_op_sender()
             .send(dreamvm_node_substrate::HostOp::QuiescenceFence { ack: fence.clone() })
             .expect("the conformance scheduler accepts its effect fence");
+        let mut drained_turns = 0;
         for _ in 0..10_000 {
-            let _ = self.sched.run_one();
+            let result = self.sched.run_one();
             self.collect_mailbox_messages();
             self.collect_deaths();
-            if fence.is_acknowledged()
-                && !self.sched.has_runnable_work()
-                && self.tracked_residents_idle()
-            {
+            let drained = matches!(result, RunResult::Drained)
+                && fence.is_acknowledged()
+                && !self.sched.has_runnable_work();
+            drained_turns = if drained { drained_turns + 1 } else { 0 };
+            if drained_turns == 2 {
                 return;
             }
         }
         panic!("production conformance service did not reach quiescence");
-    }
-
-    /// No tracked resident holds an unfolded signal, a staged arrival, or a
-    /// deferred message build. A queued DOWN is not "runnable work" until its
-    /// recipient is scheduled, so run-queue emptiness alone is not quiescence.
-    fn tracked_residents_idle(&self) -> bool {
-        self.sinks.values().all(|(pid, _)| {
-            self.sched
-                .test_with_resident(pid, |process| {
-                    !process.has_pending_signals()
-                        && !process.has_staged_arrival()
-                        && !process.has_deferred_message_builders()
-                })
-                .unwrap_or(true)
-        })
     }
 
     /// Drive until the operation's actual mailbox or terminal observation arrives.
@@ -429,10 +422,6 @@ impl NodeSubstrate for DreamConformance {
             self.drive_observation(|subject| {
                 !subject.death_monitors.values().any(|target| *target == pid)
             });
-            // The transmitter's DOWN is one monitor among the target's; settle
-            // the rest of the exit fan-out before the battery's non-blocking
-            // `observe`.
-            self.pump();
         }
     }
 
