@@ -104101,6 +104101,138 @@ mod tests {
 
     #[cfg(feature = "beam")]
     #[test]
+    fn receive_trace_batch_settles_before_bound_owner_migration() {
+        use dreamvm_trace::flags::TRACE_RECEIVE;
+        use dreamvm_trace::registry::{
+            SESSION_DEFAULT, SelectedTraceDestination, SelectedTraceeAssociation,
+        };
+
+        let mut bifs = dreamvm_bif_erlang::BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "selected_send_destinations",
+        ))
+        .unwrap();
+        let portable =
+            dreamvm_ir::lower(&beam, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
+        let module = scheduler
+            .activate_portable_module(Arc::new(portable))
+            .unwrap();
+        let receiver = scheduler.spawn_activated_module(
+            module,
+            crate::EntryPoint {
+                function: scheduler.atom_table().intern("receive_two").unwrap(),
+                args: Vec::new(),
+            },
+            SpawnOpts::default(),
+        );
+        let tracer = scheduler.kernel.spawn_resident(SpawnOpts::default());
+        {
+            let vm = scheduler.vm_registries();
+            let mut sessions = vm.trace.write().unwrap();
+            let reservation = sessions
+                .reserve_selected_tracee(SESSION_DEFAULT, 1)
+                .unwrap();
+            sessions
+                .publish_selected_tracee(
+                    &reservation,
+                    receiver.clone(),
+                    dreamvm_trace::registry::SelectedTraceePublication::Set {
+                        flags: TRACE_RECEIVE,
+                        association: SelectedTraceeAssociation::Direct(
+                            SelectedTraceDestination::Process(tracer.clone()),
+                        ),
+                    },
+                )
+                .unwrap();
+        }
+        let kernel = &mut scheduler.kernel;
+        kernel
+            .publish_selected_mailbox_payload(
+                &receiver,
+                SelectedMailboxPayload::Owned(OwnedTerm::portable_small(73).unwrap()),
+                dreamvm_process::InboxMessageTokenPurpose::Preserve,
+                false,
+                true,
+                Some(dreamvm_resources::SelectedMessageFrom::Process(tracer)),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+
+        // Prepare the actual batch without publishing its trace destinations.
+        // The original resident holder must retain this kernel-local cursor.
+        let term_lease = kernel.state.term_domain_lease();
+        let mut lease = kernel.residents.lease_pid(&receiver).unwrap().unwrap();
+        let batch = lease
+            .with_active_beam(|scope| {
+                let (_, mut heap_scope, _, mut resident) = scope.into_parts();
+                prepare_selected_receive_trace_batch(
+                    &kernel.state,
+                    resident.process_mut(),
+                    &mut heap_scope,
+                    term_lease,
+                    None,
+                    None,
+                )
+            })
+            .unwrap();
+        let SelectedReceiveTracePreparation::Ready(batch) = batch else {
+            panic!("the actual receive batch is prepared before migration");
+        };
+        lease.restore_origin().unwrap();
+        assert!(
+            kernel
+                .pending_selected_receive_traces
+                .insert(receiver.clone(), batch)
+                .is_none()
+        );
+        assert!(kernel.residents.migration_candidate().is_err());
+        kernel.with_resident_mut(&receiver, |process| process.set_scheduler_binding(2));
+        assert!(
+            kernel
+                .residents
+                .binding_migration_destination(&receiver)
+                .is_err()
+        );
+        let route = kernel
+            .state
+            .pid_directory_handle()
+            .resolve_route(&receiver)
+            .unwrap();
+        assert!(kernel.residents.withdraw_migration(&route).is_err());
+
+        assert!(matches!(
+            kernel.service_selected_receive_trace(&receiver, None, None, None),
+            SelectedReceiveTraceService::Completed
+        ));
+        assert!(
+            !kernel
+                .pending_selected_receive_traces
+                .contains_key(&receiver)
+        );
+        assert_eq!(
+            kernel.with_resident(&receiver, |process| process
+                .has_selected_receive_trace_holder()),
+            Some(false)
+        );
+        assert_eq!(
+            kernel
+                .residents
+                .binding_migration_destination(&receiver)
+                .unwrap(),
+            Some(1)
+        );
+        let (source, body) = kernel.residents.withdraw_migration(&route).unwrap();
+        kernel
+            .residents
+            .abort_prepared_migration(source, body, &route)
+            .unwrap_or_else(|_| panic!("the exact original body restores after qualification"));
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
     fn selected_native_receive_trace_settles_before_next_arrival() {
         use dreamvm_trace::flags::TRACE_RECEIVE;
         use dreamvm_trace::registry::{
