@@ -10242,11 +10242,58 @@ fn selected_binary_to_atom<'call>(
             );
         }
     };
-    let mut bytes = [0u8; SELECTED_ATOM_MAX_UTF8_BYTES];
-    match args.with_term_ref(0, |value| {
-        value.with_binary_window(0, length, |window| bytes[..length].copy_from_slice(window))
+    let atom = match args.with_term_ref(0, |value| {
+        value.with_binary_window(0, length, |bytes| {
+            let mut latin1_name = SelectedAtomName::new();
+            let name = if latin1 {
+                if length > SELECTED_ATOM_MAX_CHARS {
+                    return Err(if existing_only {
+                        ExceptionSpec::Badarg
+                    } else {
+                        ExceptionSpec::SystemLimit
+                    });
+                }
+                for byte in bytes {
+                    if !matches!(
+                        latin1_name.push_small(Some(i64::from(*byte))),
+                        SelectedAtomNamePush::Accepted
+                    ) {
+                        return Err(ExceptionSpec::RustPanic);
+                    }
+                }
+                match latin1_name.as_str() {
+                    Ok(name) => name,
+                    Err(_) => return Err(ExceptionSpec::RustPanic),
+                }
+            } else {
+                let name = match std::str::from_utf8(bytes) {
+                    Ok(name) => name,
+                    Err(_) => return Err(ExceptionSpec::Badarg),
+                };
+                if name.chars().count() > SELECTED_ATOM_MAX_CHARS {
+                    return Err(if existing_only {
+                        ExceptionSpec::Badarg
+                    } else {
+                        ExceptionSpec::SystemLimit
+                    });
+                }
+                name
+            };
+            if existing_only {
+                process
+                    .existing_atom_name(name)
+                    .ok_or(ExceptionSpec::Badarg)
+            } else {
+                process
+                    .intern_atom_name(name)
+                    .map_err(|SelectedAtomInternRejection::SystemLimit| ExceptionSpec::SystemLimit)
+            }
+        })
     }) {
-        Ok(Ok(Some(()))) => {}
+        Ok(Ok(Some(Ok(atom)))) => atom,
+        Ok(Ok(Some(Err(exception)))) => {
+            return selected_atom_conversion_exception(call, exception);
+        }
         Ok(Ok(None)) => return selected_atom_conversion_exception(call, ExceptionSpec::RustPanic),
         Ok(Err(rejection)) => {
             return selected_atom_conversion_exception(
@@ -10259,60 +10306,6 @@ fn selected_binary_to_atom<'call>(
                 call,
                 crate::arith::selected_access_exception(rejection),
             );
-        }
-    }
-    let mut latin1_name = SelectedAtomName::new();
-    let name = if latin1 {
-        if length > SELECTED_ATOM_MAX_CHARS {
-            return selected_atom_conversion_exception(
-                call,
-                if existing_only {
-                    ExceptionSpec::Badarg
-                } else {
-                    ExceptionSpec::SystemLimit
-                },
-            );
-        }
-        for byte in &bytes[..length] {
-            if !matches!(
-                latin1_name.push_small(Some(i64::from(*byte))),
-                SelectedAtomNamePush::Accepted
-            ) {
-                return selected_atom_conversion_exception(call, ExceptionSpec::RustPanic);
-            }
-        }
-        match latin1_name.as_str() {
-            Ok(name) => name,
-            Err(_) => return selected_atom_conversion_exception(call, ExceptionSpec::RustPanic),
-        }
-    } else {
-        let name = match std::str::from_utf8(&bytes[..length]) {
-            Ok(name) => name,
-            Err(_) => return selected_atom_conversion_exception(call, ExceptionSpec::Badarg),
-        };
-        if name.chars().count() > SELECTED_ATOM_MAX_CHARS {
-            return selected_atom_conversion_exception(
-                call,
-                if existing_only {
-                    ExceptionSpec::Badarg
-                } else {
-                    ExceptionSpec::SystemLimit
-                },
-            );
-        }
-        name
-    };
-    let atom = if existing_only {
-        match process.existing_atom_name(name) {
-            Some(atom) => atom,
-            None => return selected_atom_conversion_exception(call, ExceptionSpec::Badarg),
-        }
-    } else {
-        match process.intern_atom_name(name) {
-            Ok(atom) => atom,
-            Err(SelectedAtomInternRejection::SystemLimit) => {
-                return selected_atom_conversion_exception(call, ExceptionSpec::SystemLimit);
-            }
         }
     };
     match call.return_atom(args, atom) {
