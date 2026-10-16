@@ -334,11 +334,11 @@ destination before lending register inputs as local pins. The same request
 and allocation-free destination credit settle both fitting append and moving
 fallback; no literal intermediate becomes an execution root.
 
-Completed call-trace source and expression work remains on the same progress
-result when a later operation rejects. Lower literal, projection and comparison
-failure work joins that debit. Call and match-spec test consumers charge it
-before their original terminal retirement; storage refusal retains its
-separate Pending result and exact retry state.
+Selected TRACE primitive invocation borrows the actual inventoried argument
+seats, process term scope and canonical BIF table. The same adapter charges the
+owning scheduling policy and records invocation before native dispatch; result
+settlement retains the original holder and cannot invoke the callback again.
+It does not require an interpreter instance or advance an instruction pointer.
 
 Call routes retain their admitted immutable programs through scheduler retry;
 a later provider publication cannot replay a preceding event. Not-yet-probed
