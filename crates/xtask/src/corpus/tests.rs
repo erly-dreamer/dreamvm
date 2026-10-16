@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use super::{
     Abort, AbortReason, DRIVER, Engine, SuiteId, SuiteLog, Verdict, comparable_reasons,
-    driver_verdict, engine_case_asymmetry, included_headers, normalise_reason,
-    parse_suite_log_text, qualified_modules, toml_multiline, unfinished_tail,
+    driver_verdict, included_headers, normalise_reason, parse_suite_log_text, qualified_modules,
+    toml_multiline, unfinished_tail,
 };
 
 // @generated-imports
@@ -13,6 +13,7 @@ use super::baseline::{
     BaselineProvenance, RecordedDream, diff_against_baseline, divergent_cases, incomplete_record,
     parse_baseline, render_baseline,
 };
+use super::inventory::engine_case_asymmetry;
 use super::status::{SuiteStatus, render_status, suite_status};
 
 fn provenance() -> BaselineProvenance {

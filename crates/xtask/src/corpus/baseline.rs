@@ -7,9 +7,10 @@ use std::time::Duration;
 use crate::otp_matrix::OtpMatrix;
 
 // @generated-imports
+use super::inventory::suite_classification;
 use super::{
     Abort, Engine, SuiteId, SuiteLog, Verdict, comparable_reasons, engine_label, reason_excerpt,
-    suite_classification, toml_key, toml_multiline,
+    toml_key, toml_multiline,
 };
 
 pub(crate) fn compare_to_baseline(

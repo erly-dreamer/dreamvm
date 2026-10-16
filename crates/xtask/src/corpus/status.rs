@@ -7,7 +7,8 @@ use crate::workspace::workspace_root;
 
 // @generated-imports
 use super::baseline::{IncompleteRecord, incomplete_record, suite_entry};
-use super::{SuiteId, baselined_suites, candidate_suites};
+use super::inventory::candidate_suites;
+use super::{SuiteId, baselined_suites};
 
 /// Where the generated per-corpus status pages live.
 ///
