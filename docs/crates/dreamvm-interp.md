@@ -1226,6 +1226,15 @@ activated owner, function, arity and provider before consuming the completed
 holder. It does not advance into the preloaded bytecode fallback or repeat the
 local call's frame and trace admission.
 
+Resident transaction failure withdraws an abandoned Rustler call holder before
+publishing its replacement exception. The existing contained-drop boundary
+releases retained argument preparation, callback documents, terminal plans and
+reply receipts without replaying the callback. A detached invocation keeps its
+own resource capability; closing its caller receipt does not steal that packet
+or stop an admitted dirty body. The constructed
+`transaction_failure_retires_original_rustler_call` law pins caller-holder and
+independent packet custody, separately from actual dirty-body lifecycle tests.
+
 Linked Rustler process-BIF calls also receive the exact committed resource set
 for their callable generation. Before constructing the mutable call `Env`, the
 interpreter verifies that the process-BIF entry's native owner matches the

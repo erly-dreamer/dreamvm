@@ -56774,6 +56774,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.withdraw_resident_init_notification();
         self.clear_resident_stateless_bif();
         self.parked_direct_process_bif_trap = None;
+        contain_inline_owned_drop(self.resident_rustler_call.take());
         self.resident_lexical_semantic.clear();
         self.cancel_current_ets_holder();
         contain_inline_owned_drop(self.completed_return.take());
@@ -86899,13 +86900,13 @@ mod tests {
                 if waiting_worker { 2 } else { 1 }
             );
             if let (Some(invocation), Some(reply)) = (invocation, reply) {
-                // The admitted worker still owns its packet. Discarding the
-                // caller receipt cannot replay or prematurely retire that body.
+                // The detached invocation still owns its packet. This custody
+                // unit does not execute or schedule a dirty callback body.
                 let completion = ResidentRustlerCallCompletion::Callback {
                     invocation,
                     outcome: dreamvm_bif_traits::NifCallOutcome::BadArg,
                 };
-                drop(
+                contain_inline_owned_drop(
                     reply
                         .send(Some(completion))
                         .expect_err("the abandoned caller receipt is closed"),
