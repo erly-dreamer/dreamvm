@@ -158,8 +158,10 @@ impl PendingResidentMaterialization {
             Self::CallTrace(_) | Self::ExceptionFrom(_) => true,
             Self::Send(pending) => match pending {
                 PendingResidentSend::Prepared { ordinary, .. }
-                | PendingResidentSend::RetiringNoProcess { ordinary, .. }
-                | PendingResidentSend::BeamPreparing { ordinary, .. }
+                | PendingResidentSend::RetiringNoProcess { ordinary, .. } => ordinary
+                    .iter()
+                    .any(|event| !matches!(event, PendingResidentOrdinarySendTrace::Dropped)),
+                PendingResidentSend::BeamPreparing { ordinary, .. }
                 | PendingResidentSend::RuntimeDebuggerPreparing { ordinary, .. }
                 | PendingResidentSend::NativePreparing { ordinary, .. } => ordinary
                     .iter()
@@ -1692,7 +1694,7 @@ pub(crate) enum PendingResidentSend {
     RetiringNoProcess {
         completion: PendingNativeFiberSendContinuation,
         admission: Option<crate::process_kernel::PreparedSelectedSendAdmission>,
-        ordinary: Vec<PendingResidentOrdinarySendTrace>,
+        ordinary: PreparedResidentSendTraces,
         seq_trace: Option<PendingResidentSeqTraceSend>,
         payload: PendingResidentSendPayload,
     },
@@ -1700,7 +1702,7 @@ pub(crate) enum PendingResidentSend {
     Prepared {
         admission: Option<crate::process_kernel::PreparedSelectedSendAdmission>,
         completion: PendingResidentSendCompletion,
-        ordinary: Vec<PendingResidentOrdinarySendTrace>,
+        ordinary: PreparedResidentSendTraces,
         seq_trace: Option<PendingResidentSeqTraceSend>,
         payload: PendingResidentSendPayload,
     },
@@ -2525,6 +2527,70 @@ pub(crate) enum PendingResidentOrdinarySendTrace {
     PortBatched(PendingSelectedPortTrace),
     Dropped,
 }
+
+/// Ordinary traces retained by the prepared-send phase. The candidate cursor
+/// belongs to this existing move-only owner so retries and owner transfers
+/// preserve progress with the trace sources themselves.
+#[cfg(feature = "prepared-send-trace-cursor")]
+pub(crate) struct PreparedResidentSendTraces {
+    events: Vec<PendingResidentOrdinarySendTrace>,
+    next_to_advance: usize,
+}
+
+#[cfg(feature = "prepared-send-trace-cursor")]
+impl PreparedResidentSendTraces {
+    pub(crate) fn next_to_advance(&self) -> usize {
+        self.next_to_advance
+    }
+
+    pub(crate) fn advance_after_ready(&mut self, index: usize) {
+        debug_assert_eq!(
+            index, self.next_to_advance,
+            "prepared send trace progress advances in route order"
+        );
+        self.next_to_advance = index + 1;
+    }
+}
+
+#[cfg(feature = "prepared-send-trace-cursor")]
+impl From<Vec<PendingResidentOrdinarySendTrace>> for PreparedResidentSendTraces {
+    fn from(events: Vec<PendingResidentOrdinarySendTrace>) -> Self {
+        Self {
+            events,
+            next_to_advance: 0,
+        }
+    }
+}
+
+#[cfg(feature = "prepared-send-trace-cursor")]
+impl std::ops::Deref for PreparedResidentSendTraces {
+    type Target = Vec<PendingResidentOrdinarySendTrace>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.events
+    }
+}
+
+#[cfg(feature = "prepared-send-trace-cursor")]
+impl std::ops::DerefMut for PreparedResidentSendTraces {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.events
+    }
+}
+
+#[cfg(feature = "prepared-send-trace-cursor")]
+impl IntoIterator for PreparedResidentSendTraces {
+    type Item = PendingResidentOrdinarySendTrace;
+    type IntoIter = std::vec::IntoIter<PendingResidentOrdinarySendTrace>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.events.into_iter()
+    }
+}
+
+/// The ordinary scheduler build keeps the original Vec field and layout.
+#[cfg(not(feature = "prepared-send-trace-cursor"))]
+pub(crate) type PreparedResidentSendTraces = Vec<PendingResidentOrdinarySendTrace>;
 
 impl PendingResidentOrdinarySendTrace {
     pub(crate) fn retire(self) -> std::thread::Result<()> {
@@ -7325,7 +7391,7 @@ pub(crate) enum PendingResidentSendFlight {
     RetiringNoProcess {
         completion: PendingNativeFiberSendContinuationFlight,
         admission: Option<crate::process_kernel::PreparedSelectedSendAdmissionFlight>,
-        ordinary: Vec<PendingResidentOrdinarySendTrace>,
+        ordinary: PreparedResidentSendTraces,
         seq_trace: Option<PendingResidentSeqTraceSend>,
         payload: PendingResidentSendPayload,
     },
@@ -7333,7 +7399,7 @@ pub(crate) enum PendingResidentSendFlight {
     Prepared {
         admission: Option<crate::process_kernel::PreparedSelectedSendAdmissionFlight>,
         completion: PendingResidentSendCompletionFlight,
-        ordinary: Vec<PendingResidentOrdinarySendTrace>,
+        ordinary: PreparedResidentSendTraces,
         seq_trace: Option<PendingResidentSeqTraceSend>,
         payload: PendingResidentSendPayload,
     },

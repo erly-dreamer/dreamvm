@@ -26226,7 +26226,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     PendingResidentSend::Prepared {
                         admission: None,
                         completion: crate::task::PendingResidentSendCompletion::Beam(request),
-                        ordinary,
+                        ordinary: ordinary.into(),
                         seq_trace,
                         payload,
                     },
@@ -26382,7 +26382,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingResidentSend::Prepared {
                 admission: None,
                 completion: crate::task::PendingResidentSendCompletion::Beam(request),
-                ordinary,
+                ordinary: ordinary.into(),
                 seq_trace,
                 payload,
             }
@@ -26724,7 +26724,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingResidentSend::Prepared {
                 admission: None,
                 completion,
-                ordinary,
+                ordinary: ordinary.into(),
                 seq_trace,
                 payload: destination.bind_payload(sender, payload_message),
             }
@@ -26861,7 +26861,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingResidentSend::Prepared {
                 admission: None,
                 completion: crate::task::PendingResidentSendCompletion::RuntimeDebugger(request),
-                ordinary,
+                ordinary: ordinary.into(),
                 seq_trace: None,
                 payload: destination.bind_payload(sender, payload_message),
             }
@@ -27111,7 +27111,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingResidentSend::Prepared {
                 admission: None,
                 completion,
-                ordinary,
+                ordinary: ordinary.into(),
                 seq_trace,
                 payload,
             }
@@ -27195,6 +27195,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         else {
             unreachable!("one selected send is prepared before destination settlement")
         };
+        #[cfg(feature = "prepared-send-trace-cursor")]
+        let first_ordinary = ordinary.next_to_advance();
+        #[cfg(not(feature = "prepared-send-trace-cursor"))]
+        let first_ordinary = 0;
 
         if let crate::task::PendingResidentSendCompletion::Beam(request) = &completion
             && let Err(failure) = task.interp.validate_selected_send(request)
@@ -27225,7 +27229,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ));
             return RunningResidentSendSettlement::Fatal(failure);
         }
-        for index in 0..ordinary.len() {
+        for index in first_ordinary..ordinary.len() {
             let state = std::mem::replace(
                 &mut ordinary[index],
                 PendingResidentOrdinarySendTrace::Dropped,
@@ -27239,6 +27243,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     task.interp
                         .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
                     ordinary[index] = next;
+                    #[cfg(feature = "prepared-send-trace-cursor")]
+                    ordinary.advance_after_ready(index);
                 }
                 RunningOrdinarySendTraceAdvance::Retry(next, work_charged, observed) => {
                     *disposition = observed;
@@ -27867,7 +27873,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 PendingResidentSend::Prepared {
                     admission: None,
                     completion,
-                    ordinary,
+                    ordinary: ordinary.into(),
                     seq_trace,
                     payload: destination.bind_payload(sender.clone(), payload_source),
                 }
@@ -27922,6 +27928,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         else {
             unreachable!("one RustHost send normalizes to prepared publication")
         };
+        #[cfg(feature = "prepared-send-trace-cursor")]
+        let first_ordinary = ordinary.next_to_advance();
+        #[cfg(not(feature = "prepared-send-trace-cursor"))]
+        let first_ordinary = 0;
         if !matches!(completion, PendingResidentSendCompletion::RustHost) {
             return RustHostResidentSendSettlement::FatalRetiring {
                 retirement_incident: false,
@@ -27937,14 +27947,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
         }
 
-        for index in 0..ordinary.len() {
+        for index in first_ordinary..ordinary.len() {
             let state = std::mem::replace(
                 &mut ordinary[index],
                 PendingResidentOrdinarySendTrace::Dropped,
             );
             match Self::advance_selected_ordinary_send_trace(context, port_table.as_deref(), state)
             {
-                RunningOrdinarySendTraceAdvance::Ready(next, _) => ordinary[index] = next,
+                RunningOrdinarySendTraceAdvance::Ready(next, _) => {
+                    ordinary[index] = next;
+                    #[cfg(feature = "prepared-send-trace-cursor")]
+                    ordinary.advance_after_ready(index);
+                }
                 RunningOrdinarySendTraceAdvance::Retry(next, _, _) => {
                     ordinary[index] = next;
                     return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
@@ -28311,7 +28325,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn commit_prepared_selected_send_traces_in(
         context: &mut ResidentCallbackContext<'_, '_>,
-        ordinary: Vec<crate::task::PendingResidentOrdinarySendTrace>,
+        ordinary: crate::task::PreparedResidentSendTraces,
         seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
     ) -> std::thread::Result<()> {
         use crate::task::{PendingResidentOrdinarySendTrace as Trace, PendingResidentSeqTraceSend};
@@ -28343,7 +28357,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn commit_prepared_selected_send_traces(
         &mut self,
-        ordinary: Vec<crate::task::PendingResidentOrdinarySendTrace>,
+        ordinary: crate::task::PreparedResidentSendTraces,
         seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
     ) -> std::thread::Result<()> {
         Self::commit_prepared_selected_send_traces_in(&mut self.context, ordinary, seq_trace)
@@ -28460,7 +28474,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
         request: dreamvm_interp::SelectedSendRequest,
-        ordinary: Vec<crate::task::PendingResidentOrdinarySendTrace>,
+        ordinary: crate::task::PreparedResidentSendTraces,
         seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
         port: dreamvm_term::Port,
         home: Option<usize>,
@@ -29289,7 +29303,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         port_table: &mut dreamvm_port::PortTable,
         mut admission: Option<PreparedSelectedSendAdmission>,
         mut completion: crate::task::PendingResidentSendCompletion,
-        mut ordinary: Vec<crate::task::PendingResidentOrdinarySendTrace>,
+        mut ordinary: crate::task::PreparedResidentSendTraces,
         seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
         payload: crate::task::PendingResidentSendPayload,
     ) -> RunningResidentSendSettlement {
