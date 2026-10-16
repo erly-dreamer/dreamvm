@@ -2839,13 +2839,6 @@ retains the original action instead; this disposition is distinct from a
 consumed stale mutation. A successful commit cannot replay. Original sources,
 rejected point receipts and displaced versions retire through the existing ETS cleanup seat after the resident lease.
 
-Counter result staging remains charged one unit per 64-bit magnitude limb and
-one unit for completion. The private `ets-counter-one-limb-digit` peer only
-changes extraction for a single-limb magnitude; empty and multi-limb results
-retain the existing path, and refused staging keeps its original vector for
-retry. The term builder still receives the same owned magnitude and owns the
-same publication and refusal behavior.
-
 Selected process trace mutation retains one target-owner acknowledgement for
 both the public wrapper's internal trace/3 call and session trace/4. Their
 single yielding holder keeps preadmitted return alternatives in the existing
