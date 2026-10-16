@@ -3980,7 +3980,13 @@ async fn start_static_configured_distribution(
         .unwrap_or(0);
     let listen_addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listen_result = if node.uses_custom_epmd_module() && config.dist.erl_dist_port.is_none() {
-        pump_scheduler_until(scheduler, node.listen(listen_addr)).await
+        pump_scheduler_until_tracked(scheduler, &mut None, node.listen(listen_addr))
+            .await
+            .map_err(|code| {
+                DaemonError::load(format!(
+                    "scheduler stopped (exit code {code}) while dist listen was pending"
+                ))
+            })?
     } else {
         node.listen(listen_addr).await
     };
@@ -10412,95 +10418,6 @@ fn install_native_net_kernel_host(scheduler: &mut Scheduler, node_name_str: &str
     );
 }
 
-/// Extract the `kernel` `error_logger_format_depth` value from the effective
-/// `sys.config` sources and push it into the `dreamvm-logging` backend so the
-/// `error_logger:get_format_depth/0` BIF reports the configured depth.
-///
-/// Uses the same sys.config source precedence as `collect_daemon_env_tuples`
-/// (release-discovered first, then explicit
-/// `--sys-config`, then `-config` entries from vm.args / erl_flags), so the
-/// depth seen by the BIF matches the env the application controller seeds.
-/// Last-wins: a later file's `error_logger_format_depth` overrides earlier ones.
-///
-/// Returns `None` when no sys.config configures the key. Configured terms are
-/// preserved exactly; `get_format_depth/0` later clamps integers, recognizes
-/// `unlimited`, or raises `case_clause` for an invalid value. An unreadable or
-/// unparseable file is skipped here because `collect_daemon_env_tuples` already
-/// surfaced that error.
-///
-/// ## OTP reference
-///
-/// `lib/kernel/src/error_logger.erl::get_format_depth/0`.
-/// Wait for `sync_nodes_mandatory` and attempt `sync_nodes_optional` nodes
-/// before the node enters its serve loop.
-///
-/// This mirrors the `kernel_config:sync_nodes/0` +  `wait_nodes/2` logic in
-/// OTP, implemented in Rust at the daemon boot path. The OTP implementation
-/// is in `lib/kernel/src/kernel_config.erl` (lines 96-158 in OTP 27):
-///
-/// - For each mandatory + optional node: attempt `node.connect(peer)`.
-///   The connect is best-effort (OTP calls `net_adm:ping`); an immediate
-///   failure just means the peer is not yet up and we wait.
-/// - Poll `node.nodes_connected()` until all mandatory nodes are visible
-///   or the timeout fires.
-/// - Timeout with mandatory nodes still missing: log and return
-///   `sync_error` (OTP exits with `{error, {mandatory_nodes_down, Nodes}}`).
-/// - Optional nodes missing at timeout: log and continue (OTP: `ok`).
-///
-/// ## OTP reference
-///
-/// `lib/kernel/src/kernel_config.erl::sync_nodes/0` and `wait_nodes/2`
-/// (OTP 27, lines 96-158).  The poll interval is not specified by OTP
-/// (it uses a `receive ... after Timeout` pattern that blocks until the
-/// next nodeup signal); DREAM polls on a 250 ms cadence.
-/// Drive `fut` to completion while pumping the scheduler, for a boot-path
-/// coordinator operation that awaits a native-callback-into-BEAM result (a
-/// custom `epmd_module`'s `register_node/3` etc., applied on the VM).
-///
-/// The applied MFA is a real BEAM process: its result one-shot only fires when
-/// `scheduler.run_one()` routes the transient applier's exit. This boot point
-/// runs BEFORE the serve loop, so nothing else pumps the scheduler. This helper
-/// interleaves bounded `run_one` bursts -- wrapped in `block_in_place` so the
-/// tokio reactor keeps advancing the future's own network I/O and the one-shot
-/// send lands -- with polls of `fut` until it resolves. It never blocks a
-/// scheduler thread (`run_one` is the cooperative slot driver; the await is off
-/// the scheduler), honouring the resilience discipline.
-///
-/// Only the custom-`epmd_module` path uses this; the default registration is
-/// pure Rust I/O and awaits directly.
-async fn pump_scheduler_until<F>(scheduler: &mut Scheduler, fut: F) -> F::Output
-where
-    F: std::future::Future,
-{
-    tokio::pin!(fut);
-    loop {
-        tokio::task::block_in_place(|| {
-            for _ in 0..256 {
-                match scheduler.run_one() {
-                    dreamvm_sched::RunResult::ProcessCapacityWait(wait) => {
-                        scheduler.park_for_process_capacity(wait);
-                        break;
-                    }
-
-                    dreamvm_sched::RunResult::ResidentActionWait(_)
-                    | dreamvm_sched::RunResult::ProfileDeliveryWait
-                    | dreamvm_sched::RunResult::TraceLifecycleWait => {
-                        scheduler.park_for_io_public(10);
-                        break;
-                    }
-                    dreamvm_sched::RunResult::Drained => break,
-                    _ => {}
-                }
-            }
-        });
-        tokio::select! {
-            biased;
-            out = &mut fut => return out,
-            _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ServeRunObservation {
     Drained,
@@ -10568,37 +10485,44 @@ where
 {
     tokio::pin!(fut);
     loop {
-        let stop_code = tokio::task::block_in_place(|| {
+        let batch = tokio::task::block_in_place(|| {
             for _ in 0..256 {
                 match observe_serve_run_result(scheduler.run_one(), shim_runner) {
                     ServeRunObservation::ProcessCapacityWait(wait) => {
                         scheduler.park_for_process_capacity(wait);
-                        break;
+                        return Ok(true);
                     }
-
-                    ServeRunObservation::ResidentActionWait => {
+                    ServeRunObservation::ResidentActionWait
+                    | ServeRunObservation::ProfileDeliveryWait => {
                         scheduler.park_for_io_public(10);
-                        break;
+                        return Ok(true);
                     }
-
-                    ServeRunObservation::ProfileDeliveryWait => {
-                        scheduler.park_for_io_public(10);
-                        break;
-                    }
-                    ServeRunObservation::Drained => break,
+                    ServeRunObservation::Drained => return Ok(true),
                     ServeRunObservation::Continue => {}
-                    ServeRunObservation::Stop(code) => return Some(code),
+                    ServeRunObservation::Stop(code) => return Err(code),
                 }
             }
-            None
+            Ok(false)
         });
-        if let Some(code) = stop_code {
-            return Err(code);
-        }
-        tokio::select! {
-            biased;
-            out = &mut fut => return Ok(out),
-            _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+        let drained = batch?;
+        if drained {
+            // No runnable BEAM work: whatever `fut` awaits is off-VM, so
+            // parking is right and re-running an empty scheduler would spin.
+            tokio::select! {
+                biased;
+                out = &mut fut => return Ok(out),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+            }
+        } else {
+            // The batch ran out before the scheduler did. On the custom-EPMD
+            // dial path that queued work produces the callback reply `fut`
+            // awaits, so sleeping would quantise the dial to 256 reductions
+            // per millisecond. Yield to the reactor and run the next batch.
+            tokio::select! {
+                biased;
+                out = &mut fut => return Ok(out),
+                () = tokio::task::yield_now() => {}
+            }
         }
     }
 }
@@ -19098,22 +19022,27 @@ port_please(_Name, _Ip) -> {{port, {port}, 6}}.
 
         // A listens (the pumped boot path, which is the working example we mirror).
         drop(port_reservation);
-        let bound = pump_scheduler_until(
+        let bound = pump_scheduler_until_tracked(
             &mut sched_a,
+            &mut None,
             node_a.listen(SocketAddr::from(([127, 0, 0, 1], 0))),
         )
         .await
+        .expect("scheduler keeps running during A.listen")
         .expect("A.listen via my_epmd");
         assert_eq!(bound, port, "listen_port_please must fix the bind port");
 
         // Ordinary outbound callbacks use the same pump as boot and serve.
         let peer = NodeName::parse("sa3@127.0.0.1").unwrap();
+        let mut no_runner = None;
         let (b_res, a_acc) = tokio::join!(
-            pump_scheduler_until(&mut sched_b, node_b.connect(&peer)),
+            pump_scheduler_until_tracked(&mut sched_b, &mut no_runner, node_b.connect(&peer)),
             node_a.accept_loop(Some(1), Some(Duration::from_secs(10))),
         );
 
-        b_res.expect("ordinary custom-EPMD dial connects B to A");
+        b_res
+            .expect("scheduler keeps running during the dial")
+            .expect("ordinary custom-EPMD dial connects B to A");
         let accepted = a_acc.expect("A.accept_loop");
         assert_eq!(
             accepted,
