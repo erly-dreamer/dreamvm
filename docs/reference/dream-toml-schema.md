@@ -368,7 +368,7 @@ Controls what happens when no cookie is supplied via `--cookie`,
 | Value | Behaviour |
 | ----- | --------- |
 | `"auto_mint"` | Silently mint (or reuse) `~/.erlang.cookie`. Default; zero friction for development. |
-| `"warn_if_missing"` | Log a warning and continue with an empty-string cookie sentinel. Distribution rejects connections from peers with a real cookie set. |
+| `"warn_if_missing"` | Log a warning and use the empty authentication cookie. Only peers with the same cookie can connect. |
 | `"fail_if_missing"` | Log an error and refuse to start. Use in production where a missing cookie is an operator error. |
 
 Example:

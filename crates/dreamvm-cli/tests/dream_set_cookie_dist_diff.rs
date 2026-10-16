@@ -144,6 +144,173 @@ fn explicit_empty_cookie_survives_inline_and_file_startup() {
     }
 }
 
+#[test]
+fn explicit_empty_cookie_authenticates_only_matching_peers() {
+    let otp_root = mise_otp_root().expect("pinned OTP empty-cookie wire oracle");
+    let epmd_port = free_port();
+    let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("private wire EPMD");
+    let empty_short = format!("empty_peer_{}", std::process::id());
+    let other_short = format!("other_peer_{}", std::process::id());
+    let _empty =
+        PeerGuard::start(&otp_root, epmd_port, &empty_short, "").expect("start empty-cookie peer");
+    let _other = PeerGuard::start(&otp_root, epmd_port, &other_short, "other_peer_cookie")
+        .expect("start mismatched peer");
+    let host_probe = Command::new("timeout")
+        .args(["--signal=KILL", "15s"])
+        .arg(otp_root.join("bin/erl"))
+        .args([
+            "+S",
+            "2:2",
+            "-noshell",
+            "-eval",
+            "io:format(\"HOST=~s~n\",[element(2,inet:gethostname())]), halt().",
+        ])
+        .output()
+        .expect("read original OTP short hostname");
+    assert!(host_probe.status.success(), "OTP hostname probe failed");
+    let host_output = String::from_utf8_lossy(&host_probe.stdout);
+    let host = host_output
+        .lines()
+        .find_map(|line| line.strip_prefix("HOST="))
+        .expect("OTP short hostname");
+    let empty_node = format!("{empty_short}@{host}");
+    let other_node = format!("{other_short}@{host}");
+    for (engine, (binary, prefix)) in [
+        (otp_root.join("bin/erl"), &[][..]),
+        (dream_bin(), &["erl"][..]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for arm in ["named", "on_demand", "default", "per_node"] {
+            let directory = support::tempdir("empty-cookie-wire");
+            let name = format!("empty_wire_{}_{}_{}", std::process::id(), engine, arm);
+            let mutation = match arm {
+                "default" => {
+                    format!("pang=net_adm:ping('{empty_node}'), true=erlang:set_cookie(''),")
+                }
+                "per_node" => format!(
+                    "pang=net_adm:ping('{empty_node}'), true=erlang:set_cookie('{empty_node}',''),"
+                ),
+                _ => String::new(),
+            };
+            let expression = format!(
+                "Me=self(), put(cookie_owner,Me), Ref=make_ref(), self()!{{unread,Ref}}, \
+                 case is_alive() of false -> {{ok,_}}=net_kernel:start([{name},shortnames]); true -> ok end, \
+                 {mutation} pong=net_adm:ping('{empty_node}'), pang=net_adm:ping('{other_node}'), \
+                 Default=(erlang:get_cookie() =:= {}), Peer=(erlang:get_cookie('{empty_node}') =:= ''), \
+                 Connected=(lists:member('{empty_node}',nodes()) andalso not lists:member('{other_node}',nodes())), \
+                 Owner=(self()=:=Me andalso get(cookie_owner)=:=Me), receive {{unread,Ref}} -> ok end, \
+                 io:format(\"CK=~p~n\",[{{Default,Peer,Connected,Owner}}]), halt().",
+                if arm == "per_node" {
+                    "wrong_launch_cookie"
+                } else {
+                    "''"
+                },
+            );
+            let mut command = Command::new("timeout");
+            command
+                .args(["--signal=KILL", "15s"])
+                .arg(&binary)
+                .args(prefix)
+                .args([
+                    "+S",
+                    "2:2",
+                    "-noshell",
+                    "-setcookie",
+                    if matches!(arm, "default" | "per_node") {
+                        "wrong_launch_cookie"
+                    } else {
+                        ""
+                    },
+                ]);
+            if arm == "named" {
+                command.args(["-sname", &name]);
+            }
+            let output = command
+                .args(["-eval", &expression])
+                .env("ERL_EPMD_PORT", epmd_port.to_string())
+                .env("DREAM_OTP_ROOT", &otp_root)
+                .env("DREAM_LOG", "off")
+                .env("RUST_LOG", "off")
+                .env_remove("ERL_FLAGS")
+                .env_remove("ERL_AFLAGS")
+                .env_remove("DREAM_COOKIE")
+                .env_remove("ERL_COOKIE")
+                .current_dir(&directory)
+                .output()
+                .expect("run empty-cookie wire probe");
+            assert!(
+                output.status.success(),
+                "{} {arm}: {:?}\nstdout={}\nstderr={}",
+                binary.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                ck_lines(&String::from_utf8_lossy(&output.stdout)),
+                ["{true,true,true,true}"],
+                "{} {arm}",
+                binary.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn explicit_empty_environment_cookie_survives_launcher_startup() {
+    let otp_root = mise_otp_root().expect("pinned OTP distribution support");
+    let epmd_port = free_port();
+    let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("private environment EPMD");
+    for variable in ["DREAM_COOKIE", "ERL_COOKIE"] {
+        for named in [false, true] {
+            let directory = support::tempdir("empty-cookie-environment");
+            let name = format!(
+                "empty_env_{}_{}_{}",
+                std::process::id(),
+                variable.to_lowercase(),
+                u8::from(named)
+            );
+            let expression = EMPTY_COOKIE_VALUE_EVAL.replace("empty_cookie_probe", &name);
+            let mut command = Command::new("timeout");
+            command
+                .args(["--signal=KILL", "15s"])
+                .arg(dream_bin())
+                .args(["erl", "+S", "2:2", "-noshell"]);
+            if named {
+                command.args(["-sname", &name]);
+            }
+            let output = command
+                .args(["-eval", &expression])
+                .env_remove("DREAM_COOKIE")
+                .env_remove("ERL_COOKIE")
+                .env(variable, "")
+                .env("ERL_EPMD_PORT", epmd_port.to_string())
+                .env("DREAM_OTP_ROOT", &otp_root)
+                .env("DREAM_LOG", "off")
+                .env("RUST_LOG", "off")
+                .env_remove("ERL_FLAGS")
+                .env_remove("ERL_AFLAGS")
+                .current_dir(&directory)
+                .output()
+                .expect("run original empty cookie environment");
+            assert!(
+                output.status.success(),
+                "{variable} named={named}: {:?}\nstdout={}\nstderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                ck_lines(&String::from_utf8_lossy(&output.stdout)),
+                ["{true,true,true,true,true,true}"],
+                "{variable} named={named}"
+            );
+        }
+    }
+}
+
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");

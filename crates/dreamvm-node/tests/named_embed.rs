@@ -29,6 +29,32 @@ fn private_node(name: &str, epmd: SocketAddr) -> NamedNodeConfig {
 }
 
 #[test]
+fn named_node_accepts_an_explicit_empty_authentication_cookie() -> Result<(), Box<dyn Error>> {
+    let _serial = serial_test();
+    let fixture = FixtureLibrary::named_boot_probe();
+    let name = "empty_named_cookie@127.0.0.1";
+    let vm = Vm::start_blocking(
+        VmConfig::new().library_dir(fixture.root()).named_node(
+            NamedNodeConfig::new(NodeName::parse(name)?, "")
+                .epmd(EpmdStrategy::Embedded, unused_address())
+                .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        ),
+    )?;
+    let (observed, alive, cookie, creation, net_kernel): (Atom, bool, Atom, i64, bool) =
+        vm.node().eval_blocking(
+            "named_boot_probe",
+            "identity",
+            &[] as &[i64],
+            Duration::from_secs(2),
+        )?;
+    assert_eq!(observed.as_str(), name);
+    assert!(alive && net_kernel && creation > 0);
+    assert_eq!(cookie.as_str(), "");
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    Ok(())
+}
+
+#[test]
 fn named_node_config_debug_redacts_cookie() {
     let secret = "debug-output-must-not-contain-this-cookie";
     let debug = format!(

@@ -3467,8 +3467,8 @@ fn resolve_missing_cookie(mode: CookieMode) -> Result<String, DaemonError> {
         }
         CookieMode::WarnIfMissing => {
             tracing::warn!(
-                "no ~/.erlang.cookie found; proceeding with empty cookie -- \
-                 distribution will reject all connections from peers with a real cookie set \
+                "no ~/.erlang.cookie found; using the empty authentication cookie. \
+                 Only peers with the same cookie can authenticate \
                  (set [security] cookie_mode = \"auto_mint\" or supply --cookie to suppress this)"
             );
             Ok(String::new())
@@ -15582,7 +15582,7 @@ mod tests {
     //
     //  3. When the file is absent and `cookie_mode = warn_if_missing`,
     //     `resolve_missing_cookie` emits a tracing WARN and returns the
-    //     empty-string sentinel without creating anything.
+    //     empty authentication cookie without creating anything.
     //
     // HOME-manipulation tests (which require `unsafe { set_var }`) cannot live
     // here because the workspace `forbid(unsafe_code)` lint is in force.
@@ -15638,7 +15638,7 @@ mod tests {
     }
 
     /// `~/.erlang.cookie` missing, `cookie_mode = warn_if_missing`: emits a
-    /// WARN and returns the empty-string sentinel without writing any file.
+    /// WARN and returns the empty authentication cookie without writing any file.
     #[test]
     fn cookie_read_precedence_warn_if_missing_returns_empty_sentinel() {
         let result = resolve_missing_cookie(CookieMode::WarnIfMissing);
@@ -15646,7 +15646,7 @@ mod tests {
             result.unwrap_or_else(|e| panic!("warn_if_missing must not fail: {}", e.message));
         assert_eq!(
             cookie, "",
-            "warn_if_missing must return the empty-string sentinel, not mint a cookie"
+            "warn_if_missing must return the empty authentication cookie, not mint a cookie"
         );
     }
 
@@ -15682,7 +15682,7 @@ mod tests {
             result.unwrap_or_else(|e| panic!("warn_if_missing must not fail: {}", e.message));
         assert_eq!(
             cookie, "",
-            "warn_if_missing must return the empty-string sentinel"
+            "warn_if_missing must return the empty authentication cookie"
         );
     }
 

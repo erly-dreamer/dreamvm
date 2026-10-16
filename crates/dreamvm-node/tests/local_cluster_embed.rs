@@ -33,6 +33,44 @@ fn node_name(name: &str) -> NodeName {
 }
 
 #[test]
+fn local_cluster_authenticates_with_an_explicit_empty_cookie() -> Result<(), Box<dyn Error>> {
+    let _serial = serial_test();
+    let fixture = FixtureLibrary::named_boot_probe();
+    let alpha = "empty_alpha@127.0.0.1";
+    let beta = "empty_beta@127.0.0.1";
+    let cluster = LocalCluster::start_blocking(
+        LocalClusterConfig::new("")
+            .node(node_name(alpha), member_config(&fixture))
+            .node(node_name(beta), member_config(&fixture)),
+    )?;
+    await_connected(&cluster, alpha, &[beta]);
+    await_connected(&cluster, beta, &[alpha]);
+    for name in [alpha, beta] {
+        let (observed, alive, cookie, creation, net_kernel): (Atom, bool, Atom, i64, bool) =
+            cluster
+                .node(&node_name(name))
+                .expect("original cluster member")
+                .eval_blocking(
+                    "named_boot_probe",
+                    "identity",
+                    &[] as &[i64],
+                    Duration::from_secs(2),
+                )?;
+        assert_eq!(observed.as_str(), name);
+        assert!(alive && net_kernel && creation > 0);
+        assert_eq!(cookie.as_str(), "");
+    }
+    assert_eq!(
+        cluster.stop_blocking(),
+        vec![
+            (node_name(alpha), ShutdownOutcome::Drained),
+            (node_name(beta), ShutdownOutcome::Drained)
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn local_cluster_config_debug_redacts_cookie() {
     let secret = "cluster-debug-output-must-not-contain-this-cookie";
     let debug = format!(

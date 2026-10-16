@@ -4009,6 +4009,29 @@ mod tests {
     }
 
     #[test]
+    fn environment_cookie_preserves_empty_values_and_precedence() {
+        let file = DreamToml::parse("cookie = \"file_cookie\"\n").unwrap();
+        for (primary, fallback, expected) in [
+            (None, None, None),
+            (Some(""), Some("fallback"), Some("")),
+            (None, Some(""), Some("")),
+            (Some("primary"), Some(""), Some("primary")),
+        ] {
+            let mut values = BTreeMap::new();
+            if let Some(value) = primary {
+                values.insert("DREAM_COOKIE", OsString::from(value));
+            }
+            if let Some(value) = fallback {
+                values.insert("ERL_COOKIE", OsString::from(value));
+            }
+            let env = EnvOverrides::from_env_with(|name| values.get(name).cloned()).unwrap();
+            assert_eq!(env.cookie.as_deref(), expected);
+            let resolved = resolve(&CliOverrides::default(), &env, &file, &VmFlags::default());
+            assert_eq!(resolved.cookie.as_deref(), expected.or(Some("file_cookie")));
+        }
+    }
+
+    #[test]
     fn environment_reader_accepts_raw_ipv6_epmd_address_and_port_override() {
         for (host, port, expected) in [
             ("::1", None, "[::1]:4369"),
