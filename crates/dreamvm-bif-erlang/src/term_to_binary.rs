@@ -1591,8 +1591,8 @@ impl SelectedEtfContinuation {
                         self.runtime = SelectedEtfRuntime::New;
                         return Ok(YieldingBifStep::Yielded { reductions: 1 });
                     }
-                    // Reserve once while empty, then initialize and copy only
-                    // one charged window per scheduler activation.
+                    // Reserve once while empty, then populate only one charged
+                    // window per scheduler activation.
                     self.runtime = SelectedEtfRuntime::DecodeCopy {
                         bytes,
                         copied: 0,
@@ -2343,9 +2343,37 @@ impl SelectedEtfContinuation {
             } => {
                 let take = (target_len - copied).min(SELECTED_ETF_WORK_PER_SLICE as usize * 128);
                 let end = copied + take;
+                #[cfg(not(feature = "etf-copy-window-append"))]
                 bytes.resize(end, 0);
+                #[cfg(feature = "etf-copy-window-append")]
+                bytes.truncate(copied);
                 if take != 0 {
-                    match context.copy_binary_window(self.source, copied, &mut bytes[copied..end]) {
+                    let copied_window = {
+                        #[cfg(feature = "etf-copy-window-append")]
+                        {
+                            context
+                                .with_binary_window(self.source, copied, take, |source| {
+                                    bytes.extend_from_slice(source);
+                                })
+                                // Match the copy adapter's source allocation-refusal path.
+                                .map(|window| window.is_some())
+                                .map_err(|failure| match failure {
+                                    YieldingResumeFailure::Allocation => {
+                                        YieldingResumeFailure::Projection
+                                    }
+                                    failure => failure,
+                                })
+                        }
+                        #[cfg(not(feature = "etf-copy-window-append"))]
+                        {
+                            context.copy_binary_window(
+                                self.source,
+                                copied,
+                                &mut bytes[copied..end],
+                            )
+                        }
+                    };
+                    match copied_window {
                         Ok(true) => {}
                         Ok(false) => {
                             context.raise_badarg()?;
@@ -2356,6 +2384,8 @@ impl SelectedEtfContinuation {
                             | YieldingResumeFailure::Build
                             | YieldingResumeFailure::RootInventory,
                         ) => {
+                            #[cfg(feature = "etf-copy-window-append")]
+                            bytes.truncate(copied);
                             self.runtime = SelectedEtfRuntime::DecodeCopy {
                                 bytes,
                                 copied,
@@ -2363,7 +2393,11 @@ impl SelectedEtfContinuation {
                             };
                             return Ok(YieldingBifStep::Yielded { reductions: 1 });
                         }
-                        Err(error) => return Err(error),
+                        Err(error) => {
+                            #[cfg(feature = "etf-copy-window-append")]
+                            bytes.truncate(copied);
+                            return Err(error);
+                        }
                     }
                 }
                 let reductions = self.reductions_for(take, 128, false);
