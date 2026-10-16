@@ -62,9 +62,9 @@ use dreamvm_config::{
 };
 use dreamvm_distribution::DistTlsConfig;
 use dreamvm_node::{
-    DistributionRuntime, DistributionWorkerBridge, DistributionWorkerEndpointDrive,
-    DistributionWorkerTransitionOutcome, DreamNode, EpmdLease, EpmdOwnership, EpmdStrategy,
-    InboundListenerEvent,
+    DistributionRuntime, DistributionWorkerBridge, DistributionWorkerEndpoint,
+    DistributionWorkerEndpointDrive, DistributionWorkerTransitionOutcome, DreamNode, EpmdLease,
+    EpmdOwnership, EpmdStrategy, InboundListenerEvent,
 };
 use dreamvm_sched::Scheduler;
 use erly_symbols::NodeName;
@@ -7524,6 +7524,156 @@ impl ShimSiblings {
     }
 }
 
+/// Spawn the OS thread driving sibling scheduler `index + 2` (the primary is 1).
+///
+/// The thread is entered into the live tokio runtime so `park_for_io_public`
+/// has a reactor, and loops over scheduler work until `stop` or the shared halt
+/// is observed. With `dynamic` set it also drives the sibling's distribution
+/// endpoint through the worker phases; without it the sibling always runs
+/// ordinary slots and winds down on any final halt.
+fn spawn_sibling_scheduler(
+    index: usize,
+    mut sib: Scheduler,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: tokio::runtime::Handle,
+    dynamic: Option<(DynamicDistWorkers, DistributionWorkerEndpoint)>,
+) -> std::thread::JoinHandle<StoppedRuntimeObservation> {
+    use dreamvm_sched::RunResult;
+
+    let scheduler_number = index + 2;
+    let accounting = sib
+        .vm_registries()
+        .memory_accounting
+        .context(dreamvm_alloc::AllocationCategory::Other);
+    std::thread::Builder::new()
+        .name(format!("dreamvm-scheduler-{scheduler_number}"))
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(move || {
+            accounting.with_scope(move || {
+                let _guard = handle.enter();
+                // #158: pin this scheduler thread to its assigned logical CPU
+                // when a bind type (`+stbt` / `+sbt`) is set. No-op when unbound.
+                let _affinity = dreamvm_sched::affinity::enter_scheduler_thread(
+                    &sib.vm_registries(),
+                    scheduler_number,
+                );
+                let (dynamic_dist, mut endpoint) = match dynamic {
+                    Some((workers, endpoint)) => (Some(workers), Some(endpoint)),
+                    None => (None, None),
+                };
+                let phase_now = || {
+                    dynamic_dist
+                        .as_ref()
+                        .map_or(DynamicDistWorkerPhase::Dormant, DynamicDistWorkers::phase)
+                };
+                loop {
+                    if forced_scheduler_stop_requested(&stop, &sib) {
+                        break;
+                    }
+                    // The distribution phase is a bounded VM transition fence,
+                    // not a `schedulers_online` drive gate. During activation or
+                    // quiescence the primary actively drains retained worker
+                    // batches, and the bridge either reaches its next phase
+                    // within the transition timeout or fails the VM closed.
+                    // `Terminal` is entered only after final quiescence or
+                    // immediately before fail-closed exit.
+                    let phase = phase_now();
+                    let mut run_ordinary_slot = match phase {
+                        DynamicDistWorkerPhase::Dormant => true,
+                        DynamicDistWorkerPhase::Terminal => false,
+                        DynamicDistWorkerPhase::Activating
+                        | DynamicDistWorkerPhase::Running
+                        | DynamicDistWorkerPhase::Quiescing => {
+                            let endpoint = endpoint.as_mut().expect("dynamic phase has endpoint");
+                            match endpoint.drive(&mut sib) {
+                                Ok(DistributionWorkerEndpointDrive::Ready) => {
+                                    phase == DynamicDistWorkerPhase::Running
+                                        || (phase == DynamicDistWorkerPhase::Quiescing
+                                            && endpoint.is_active())
+                                }
+                                Ok(DistributionWorkerEndpointDrive::Backpressured) => false,
+                                Err(error) => {
+                                    if let Some(workers) = &dynamic_dist {
+                                        workers.fail_terminal();
+                                    }
+                                    fail_closed_dynamic_distribution(format!(
+                                        "scheduler {scheduler_number} could not drive its distribution endpoint: {error}"
+                                    ));
+                                }
+                            }
+                        }
+                    };
+                    if !run_ordinary_slot {
+                        // No alternate loop owns this scheduler. Pausing here is
+                        // safe only because the primary makes bounded transition
+                        // or FIFO progress while this endpoint retains no newly
+                        // generated ordinary work.
+                        sib.park_for_io_public(10);
+                        continue;
+                    }
+                    // Pinned residency requires one complete local slot on every
+                    // physical worker. `schedulers_online` remains reporting
+                    // state until complete owner transfer exists.
+                    let result = sib.run_one();
+                    if phase != DynamicDistWorkerPhase::Dormant {
+                        let endpoint = endpoint.as_mut().expect("dynamic phase has endpoint");
+                        match endpoint.drive(&mut sib) {
+                            Ok(DistributionWorkerEndpointDrive::Ready) => {}
+                            Ok(DistributionWorkerEndpointDrive::Backpressured) => {
+                                run_ordinary_slot = false;
+                            }
+                            Err(error) => {
+                                if let Some(workers) = &dynamic_dist {
+                                    workers.fail_terminal();
+                                }
+                                fail_closed_dynamic_distribution(format!(
+                                    "scheduler {scheduler_number} could not publish distribution work: {error}"
+                                ));
+                            }
+                        }
+                    }
+                    if !run_ordinary_slot {
+                        sib.park_for_io_public(10);
+                        continue;
+                    }
+                    match result {
+                        RunResult::ProcessCapacityWait(wait) => {
+                            sib.park_for_process_capacity(wait);
+                        }
+                        RunResult::ResidentActionWait(_)
+                        | RunResult::ProfileDeliveryWait
+                        | RunResult::TraceLifecycleWait => {
+                            sib.park_for_io_public(10);
+                        }
+                        // An empty process batch can retain native work. Keep it
+                        // on the busy cadence while preserving a bounded park for
+                        // cross-scheduler signals and stop.
+                        RunResult::Drained => {
+                            if forced_scheduler_stop_requested(&stop, &sib) {
+                                break;
+                            }
+                            sib.park_for_io_public(if sib.has_runnable_work() { 1 } else { 10 });
+                        }
+                        // The Heart owner must keep serving until the primary
+                        // finishes application shutdown and the retained stop.
+                        RunResult::HaltRequested(_) if sib.has_pending_init_stop() => {}
+                        // A sibling that observes the final shared halt winds
+                        // down, unless an active dynamic node still owes worker
+                        // quiescence.
+                        RunResult::HaltRequested(_) | RunResult::NodeTerminated(_)
+                            if phase_now() == DynamicDistWorkerPhase::Dormant =>
+                        {
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                stopped_runtime_observation(&sib)
+            })
+        })
+        .expect("spawn sibling scheduler thread")
+}
+
 /// Run the OTP erl-shim flags with the final N-thread topology already live.
 ///
 /// The shim drives the primary scheduler synchronously until the eval/run driver
@@ -7540,7 +7690,7 @@ fn run_erl_shim_flags_scaled(
     scheduler_counts: SchedulerCounts,
     on_demand_dist: &mut Option<OnDemandDist>,
 ) -> Result<(Scheduler, Option<u8>, ShimSiblings), DaemonError> {
-    use dreamvm_sched::{RunResult, SchedulerSet};
+    use dreamvm_sched::SchedulerSet;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
@@ -7588,116 +7738,14 @@ fn run_erl_shim_flags_scaled(
         .into_iter()
         .zip(endpoints)
         .enumerate()
-        .map(|(i, (mut sib, mut endpoint))| {
-            let stop_sib = Arc::clone(&stop);
-            let handle = handle.clone();
-            let dynamic_dist = dynamic_dist.clone();
-            let accounting = sib
-                .vm_registries()
-                .memory_accounting
-                .context(dreamvm_alloc::AllocationCategory::Other);
-            std::thread::Builder::new()
-                .name(format!("dreamvm-scheduler-{}", i + 2))
-                .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
-                .spawn(move || accounting.with_scope(move || {
-                    let _guard = handle.enter();
-                    // #158: pin this scheduler thread to its assigned logical CPU
-                    // when a bind type (`+stbt` / `+sbt`) is set. Sibling `i` is
-                    // scheduler `i + 2` (the primary is 1). No-op when unbound.
-                    let _affinity = dreamvm_sched::affinity::enter_scheduler_thread(&sib.vm_registries(), i + 2);
-                    loop {
-                        if forced_scheduler_stop_requested(&stop_sib, &sib) {
-                            break;
-                        }
-                        // The distribution phase is a bounded VM transition
-                        // fence, not a `schedulers_online` drive gate. During
-                        // activation or quiescence the primary actively drains
-                        // retained worker batches, and the bridge either reaches
-                        // its next phase within the transition timeout or fails
-                        // the VM closed. `Terminal` is entered only after final
-                        // quiescence or immediately before fail-closed exit.
-                        let phase = dynamic_dist.phase();
-                        let mut run_ordinary_slot = match phase {
-                            DynamicDistWorkerPhase::Dormant => true,
-                            DynamicDistWorkerPhase::Terminal => false,
-                            DynamicDistWorkerPhase::Activating
-                            | DynamicDistWorkerPhase::Running
-                            | DynamicDistWorkerPhase::Quiescing => {
-                                match endpoint.drive(&mut sib) {
-                                    Ok(DistributionWorkerEndpointDrive::Ready) => {
-                                        phase == DynamicDistWorkerPhase::Running
-                                            || (phase == DynamicDistWorkerPhase::Quiescing
-                                                && endpoint.is_active())
-                                    }
-                                    Ok(DistributionWorkerEndpointDrive::Backpressured) => false,
-                                    Err(error) => {
-                                        dynamic_dist.fail_terminal();
-                                        fail_closed_dynamic_distribution(format!(
-                                            "scheduler {} could not drive its distribution endpoint: {error}",
-                                            i + 2
-                                        ));
-                                    }
-                                }
-                            }
-                        };
-                        if !run_ordinary_slot {
-                            // No alternate loop owns this scheduler. Pausing here
-                            // is safe only because the primary makes bounded
-                            // transition or FIFO progress while this endpoint
-                            // retains no newly generated ordinary work.
-                            sib.park_for_io_public(10);
-                            continue;
-                        }
-                        // Pinned residency requires one complete local slot on
-                        // every physical worker. `schedulers_online` remains
-                        // reporting state until complete owner transfer exists.
-                        let result = sib.run_one();
-                        if phase != DynamicDistWorkerPhase::Dormant {
-                            match endpoint.drive(&mut sib) {
-                                Ok(DistributionWorkerEndpointDrive::Ready) => {}
-                                Ok(DistributionWorkerEndpointDrive::Backpressured) => {
-                                    run_ordinary_slot = false;
-                                }
-                                Err(error) => {
-                                    dynamic_dist.fail_terminal();
-                                    fail_closed_dynamic_distribution(format!(
-                                        "scheduler {} could not publish distribution work: {error}",
-                                        i + 2
-                                    ));
-                                }
-                            }
-                        }
-                        if !run_ordinary_slot {
-                            sib.park_for_io_public(10);
-                            continue;
-                        }
-                        match result {
-                            RunResult::ProcessCapacityWait(wait) => {
-                                sib.park_for_process_capacity(wait);
-                            }
-
-                            RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait | RunResult::TraceLifecycleWait => {
-                                sib.park_for_io_public(10);
-                            }
-                            RunResult::Drained => {
-                                if forced_scheduler_stop_requested(&stop_sib, &sib) {
-                                    break;
-                                }
-                                sib.park_for_io_public(if sib.has_runnable_work() { 1 } else { 10 });
-                            }
-                            RunResult::HaltRequested(_) if sib.has_pending_init_stop() => {}
-                            RunResult::HaltRequested(_) | RunResult::NodeTerminated(_)
-                                if dynamic_dist.phase() == DynamicDistWorkerPhase::Dormant =>
-                            {
-                                break;
-                            }
-                            RunResult::HaltRequested(_) | RunResult::NodeTerminated(_) => {}
-                            _ => {}
-                        }
-                    }
-                    stopped_runtime_observation(&sib)
-                }))
-                .expect("spawn sibling scheduler thread")
+        .map(|(i, (sib, endpoint))| {
+            spawn_sibling_scheduler(
+                i,
+                sib,
+                Arc::clone(&stop),
+                handle.clone(),
+                Some((dynamic_dist.clone(), endpoint)),
+            )
         })
         .collect();
 
@@ -10824,70 +10872,14 @@ async fn drive_scheduler_until_signal(
     let sibling_handles: Vec<std::thread::JoinHandle<StoppedRuntimeObservation>> = siblings
         .into_iter()
         .enumerate()
-        .map(|(i, mut sib)| {
-            let stop_sib = Arc::clone(&stop);
-            let handle = tokio::runtime::Handle::current();
-            let accounting = sib
-                .vm_registries()
-                .memory_accounting
-                .context(dreamvm_alloc::AllocationCategory::Other);
-            std::thread::Builder::new()
-                .name(format!("dreamvm-scheduler-{}", i + 2))
-                .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
-                .spawn(move || {
-                    accounting.with_scope(move || {
-                        let _guard = handle.enter();
-                        // #158: pin this scheduler thread to its assigned logical CPU
-                        // when a bind type (`+stbt` / `+sbt`) is set. Sibling `i` is
-                        // scheduler `i + 2` (the primary is 1). No-op when unbound.
-                        let _affinity = dreamvm_sched::affinity::enter_scheduler_thread(
-                            &sib.vm_registries(),
-                            i + 2,
-                        );
-                        loop {
-                            if forced_scheduler_stop_requested(&stop_sib, &sib) {
-                                break;
-                            }
-                            // Pinned residency requires one complete local slot on
-                            // every physical worker. `schedulers_online` remains
-                            // reporting state until complete owner transfer exists.
-                            match sib.run_one() {
-                                RunResult::ProcessCapacityWait(wait) => {
-                                    sib.park_for_process_capacity(wait);
-                                }
-
-                                RunResult::ResidentActionWait(_)
-                                | RunResult::ProfileDeliveryWait
-                                | RunResult::TraceLifecycleWait => {
-                                    sib.park_for_io_public(10);
-                                }
-                                // An empty process batch can retain native work.
-                                // Keep it on the busy cadence while preserving a
-                                // bounded park for cross-scheduler signals and stop.
-                                RunResult::Drained => {
-                                    if forced_scheduler_stop_requested(&stop_sib, &sib) {
-                                        break;
-                                    }
-                                    sib.park_for_io_public(if sib.has_runnable_work() {
-                                        1
-                                    } else {
-                                        10
-                                    });
-                                }
-                                // The Heart owner must keep serving until the primary
-                                // finishes application shutdown and the retained stop.
-                                RunResult::HaltRequested(_) if sib.has_pending_init_stop() => {}
-                                // A sibling that observes the final shared halt winds down.
-                                RunResult::HaltRequested(_) | RunResult::NodeTerminated(_) => {
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
-                        stopped_runtime_observation(&sib)
-                    })
-                })
-                .expect("spawn sibling scheduler drive thread")
+        .map(|(i, sib)| {
+            spawn_sibling_scheduler(
+                i,
+                sib,
+                Arc::clone(&stop),
+                tokio::runtime::Handle::current(),
+                None,
+            )
         })
         .collect();
 
@@ -11790,6 +11782,66 @@ fn fail_closed_on_demand_dist(
     fail_closed_dynamic_distribution(message)
 }
 
+/// Drive the primary scheduler until every sibling distribution worker has
+/// quiesced, failing the VM closed on any ownership error. Returns the
+/// distribution handle for the caller's remaining shutdown steps.
+fn quiesce_dist_workers(
+    mut distribution: OnDemandDist,
+    workers: &DynamicDistWorkers,
+    scheduler: &mut Scheduler,
+    handle: &tokio::runtime::Handle,
+) -> OnDemandDist {
+    use dreamvm_sched::RunResult;
+
+    let transition = match workers.begin_quiescence() {
+        Ok(transition) => transition,
+        Err(error) => fail_closed_on_demand_dist(distribution, handle, error),
+    };
+    loop {
+        match transition.try_wait() {
+            Some(Ok(DistributionWorkerTransitionOutcome::Quiesced(_))) => return distribution,
+            Some(Ok(outcome)) => fail_closed_on_demand_dist(
+                distribution,
+                handle,
+                format!("distribution worker quiescence returned {outcome:?}"),
+            ),
+            Some(Err(error)) => fail_closed_on_demand_dist(
+                distribution,
+                handle,
+                format!("distribution worker quiescence failed: {error}"),
+            ),
+            None => {
+                // The primary must apply its fence while sibling endpoints
+                // publish their own final batches. A worker may be retaining
+                // one final batch behind a full bounded FIFO, so make room
+                // before the unconditional primary slot. Repeating the loop
+                // therefore always places a primary boundary between drains.
+                if let Err(error) =
+                    handle.block_on(distribution.runtime.drive_dynamic_worker_ops(scheduler))
+                {
+                    fail_closed_on_demand_dist(
+                        distribution,
+                        handle,
+                        format!("distribution worker quiescence drain failed: {error}"),
+                    );
+                }
+                match scheduler.run_one() {
+                    RunResult::ProcessCapacityWait(wait) => {
+                        scheduler.park_for_process_capacity(wait);
+                    }
+                    RunResult::ResidentActionWait(_)
+                    | RunResult::ProfileDeliveryWait
+                    | RunResult::TraceLifecycleWait => {
+                        scheduler.park_for_io_public(10);
+                    }
+                    RunResult::Drained => std::thread::yield_now(),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 /// Quiesce sibling endpoints, drain their final operations, then release the
 /// network runtime.
 fn finish_on_demand_dist(
@@ -11810,65 +11862,7 @@ fn finish_on_demand_dist(
         return;
     };
 
-    let transition = match workers.begin_quiescence() {
-        Ok(transition) => transition,
-        Err(error) => fail_closed_on_demand_dist(distribution, handle, error),
-    };
-    loop {
-        match transition.try_wait() {
-            Some(Ok(DistributionWorkerTransitionOutcome::Quiesced(_))) => break,
-            Some(Ok(DistributionWorkerTransitionOutcome::Activated(_))) => {
-                fail_closed_on_demand_dist(
-                    distribution,
-                    handle,
-                    "distribution worker quiescence returned activation".to_owned(),
-                );
-            }
-            Some(Ok(DistributionWorkerTransitionOutcome::IncarnationReset(_))) => {
-                fail_closed_on_demand_dist(
-                    distribution,
-                    handle,
-                    "distribution worker quiescence returned incarnation reset".to_owned(),
-                );
-            }
-            Some(Err(error)) => {
-                fail_closed_on_demand_dist(
-                    distribution,
-                    handle,
-                    format!("distribution worker quiescence failed: {error}"),
-                );
-            }
-            None => {
-                // The primary must apply its fence while sibling endpoints
-                // publish their own final batches. A worker may be retaining
-                // one final batch behind a full bounded FIFO, so make room
-                // before the unconditional primary slot. Repeating the loop
-                // therefore always places a primary boundary between drains.
-                if let Err(error) =
-                    handle.block_on(distribution.runtime.drive_dynamic_worker_ops(scheduler))
-                {
-                    fail_closed_on_demand_dist(
-                        distribution,
-                        handle,
-                        format!("distribution worker quiescence drain failed: {error}"),
-                    );
-                }
-                match scheduler.run_one() {
-                    RunResult::ProcessCapacityWait(wait) => {
-                        scheduler.park_for_process_capacity(wait);
-                    }
-
-                    RunResult::ResidentActionWait(_)
-                    | RunResult::ProfileDeliveryWait
-                    | RunResult::TraceLifecycleWait => {
-                        scheduler.park_for_io_public(10);
-                    }
-                    RunResult::Drained => std::thread::yield_now(),
-                    _ => {}
-                }
-            }
-        }
-    }
+    let mut distribution = quiesce_dist_workers(distribution, &workers, scheduler, handle);
 
     loop {
         if let Err(error) =
@@ -11923,49 +11917,7 @@ fn stop_on_demand_dist(
     handle.block_on(distribution.begin_shutdown());
 
     if let Some(workers) = distribution.workers.clone() {
-        let transition = match workers.begin_quiescence() {
-            Ok(transition) => transition,
-            Err(error) => fail_closed_on_demand_dist(distribution, handle, error),
-        };
-        loop {
-            match transition.try_wait() {
-                Some(Ok(DistributionWorkerTransitionOutcome::Quiesced(_))) => break,
-                Some(Ok(outcome)) => fail_closed_on_demand_dist(
-                    distribution,
-                    handle,
-                    format!("distribution worker quiescence returned {outcome:?}"),
-                ),
-                Some(Err(error)) => fail_closed_on_demand_dist(
-                    distribution,
-                    handle,
-                    format!("distribution worker quiescence failed: {error}"),
-                ),
-                None => {
-                    if let Err(error) =
-                        handle.block_on(distribution.runtime.drive_dynamic_worker_ops(scheduler))
-                    {
-                        fail_closed_on_demand_dist(
-                            distribution,
-                            handle,
-                            format!("distribution worker quiescence drain failed: {error}"),
-                        );
-                    }
-                    match scheduler.run_one() {
-                        dreamvm_sched::RunResult::ProcessCapacityWait(wait) => {
-                            scheduler.park_for_process_capacity(wait);
-                        }
-
-                        dreamvm_sched::RunResult::ResidentActionWait(_)
-                        | dreamvm_sched::RunResult::ProfileDeliveryWait
-                        | dreamvm_sched::RunResult::TraceLifecycleWait => {
-                            scheduler.park_for_io_public(10);
-                        }
-                        dreamvm_sched::RunResult::Drained => std::thread::yield_now(),
-                        _ => {}
-                    }
-                }
-            }
-        }
+        distribution = quiesce_dist_workers(distribution, &workers, scheduler, handle);
         if let Err(error) =
             handle.block_on(distribution.runtime.drain_quiesced_worker_ops(scheduler))
         {
