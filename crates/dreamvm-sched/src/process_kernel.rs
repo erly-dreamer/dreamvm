@@ -9043,8 +9043,7 @@ fn prepare_selected_receive_trace_batch(
         let message = holder
             .message_source
             .as_ref()
-            .expect("one copied receive message remains owned")
-            .clone();
+            .expect("one copied receive message remains owned");
         if let SelectedTraceDestination::Module { module, state } = &route.destination
             && module.as_str() != "erl_tracer"
         {
@@ -9056,7 +9055,7 @@ fn prepare_selected_receive_trace_batch(
                     module.clone(),
                     state.clone(),
                     dreamvm_process::ResidentSendTraceRecipe::receive(
-                        message,
+                        message.clone(),
                         tracee.clone(),
                         timestamp,
                     )
@@ -9083,7 +9082,11 @@ fn prepare_selected_receive_trace_batch(
                     Ok(None) => continue,
                     Err(()) => return SelectedReceiveTracePreparation::Pending,
                 };
-                match delivery_route.prepare_receive_trace(message, tracee.clone(), timestamp) {
+                match delivery_route.prepare_receive_trace(
+                    message.clone(),
+                    tracee.clone(),
+                    timestamp,
+                ) {
                     Ok(delivery) => {
                         routes.push(Some(PendingSelectedReceiveTraceRoute::Process(delivery)))
                     }
@@ -9098,7 +9101,7 @@ fn prepare_selected_receive_trace_batch(
                     crate::task::PendingSelectedPortTrace::new(
                         port,
                         dreamvm_process::ResidentSendTraceRecipe::receive(
-                            message,
+                            message.clone(),
                             tracee.clone(),
                             timestamp,
                         )
