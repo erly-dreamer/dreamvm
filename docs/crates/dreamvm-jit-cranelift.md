@@ -2304,8 +2304,14 @@ and collection, resumes its Rust continuation once, and returns through the
 original native callback. Ordinary BEAM helpers hold setup and readback; the
 native parent owns the actual process-aware call and final Return. Source Trim
 uses the sealed original frame transfer and canonical interpreter dispatcher,
-including physical retirement of discarded root slots. This does not promote
-the owning-crate feature or widen the admitted instruction policy generally.
+including physical retirement of discarded root slots. Repeated fresh-server
+transactions also use the ordinary cold runtime factory. Natural pending
+admission may run bytecode first; the retained source-bound observations
+require eventual native callback returns, while each Rust child continuation
+still resumes once. A nested helper's unpaid before-instruction deopt retires
+its ended holder so the original native parent can restore from its existing
+caller attachment. This does not promote the owning-crate feature or widen
+the admitted instruction policy generally.
 
 Pre-existing call tracing conservatively excludes native entry. Trace
 installation and identical-byte reload after observed native receive suspension
