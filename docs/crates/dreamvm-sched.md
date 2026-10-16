@@ -3718,6 +3718,10 @@ effect. The batch then advances its original ordered cursor outside resident,
 heap, trace, and code guards. A pending callback retains that exact cursor and
 its completed enabled result; previously committed routes are never replayed.
 Target close explicitly retires the remaining event owners outside guards.
+An original receive holder also defers BEAM owner transfer while this kernel
+owns its prepared batch. General Service remains local and clears the holder
+only after settlement; binding nominations retry and offline evacuation cannot
+acknowledge the retained transaction as absent.
 Nonempty receive match specs remain pending. Registered custom module tracers
 use the same admitted batch and target-owner publication contract.
 

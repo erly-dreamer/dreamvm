@@ -74243,6 +74243,18 @@ impl ProcessKernel {
         if home.source.is_some() {
             return Ok(false);
         }
+        if self
+            .with_resident(
+                &pid,
+                dreamvm_process::Process::has_selected_receive_trace_holder,
+            )
+            .unwrap_or(false)
+        {
+            // Do not prepare arrival/timer withdrawal while this home still
+            // owns the receiver's admitted trace batch. General Service can
+            // settle it locally before the original nomination retries.
+            return Err(());
+        }
         let directory = self.state.pid_directory_handle();
         let route = directory.resolve_route(&pid).map_err(|_| ())?;
         let sender = home.routes.get(destination).ok_or(())?.sender.clone();

@@ -3667,6 +3667,7 @@ impl ResidentStore {
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
         }
+        let mut receive_trace_pending = false;
         for slot_id in self.index.values() {
             let slot = &self.arena[slot_id.index()];
             // In-flight bodies are owned by the source migration token, not
@@ -3683,6 +3684,12 @@ impl ResidentStore {
             if body.process.scheduler_binding().is_some() || !body.execution.is_migratable_beam() {
                 continue;
             }
+            if body.process.has_selected_receive_trace_holder() {
+                // Its original prepared batch belongs to this kernel until
+                // receive service commits the event and clears the holder.
+                receive_trace_pending = true;
+                continue;
+            }
             match slot.membership {
                 Membership::Parked | Membership::Queued(_) => {
                     return Ok(Some(body.process.pid.clone()));
@@ -3690,7 +3697,13 @@ impl ResidentStore {
                 _ => return Err(ResidentSeatError::RecoveryPending),
             }
         }
-        Ok(None)
+        if receive_trace_pending {
+            // An offline home cannot acknowledge evacuation with this original
+            // transaction still resident, even when no other body can move.
+            Err(ResidentSeatError::RecoveryPending)
+        } else {
+            Ok(None)
+        }
     }
 
     /// Qualify an original nomination against its exact canonical binding.
@@ -3721,6 +3734,10 @@ impl ResidentStore {
             && body.execution.is_migratable_beam()
             && matches!(slot.membership, Membership::Parked | Membership::Queued(_))
         {
+            if body.process.has_selected_receive_trace_holder() {
+                // Refusal retains the original binding nomination for retry.
+                return Err(ResidentSeatError::RecoveryPending);
+            }
             return Ok(Some(binding - 1));
         }
         Ok(None)
@@ -3758,6 +3775,9 @@ impl ResidentStore {
             || !body.execution.is_migratable_beam()
         {
             return Err(ResidentSeatError::AdmissionMismatch);
+        }
+        if body.process.has_selected_receive_trace_holder() {
+            return Err(ResidentSeatError::RecoveryPending);
         }
         let origin = match slot.membership {
             Membership::Parked => LeaseOrigin::Parked,
