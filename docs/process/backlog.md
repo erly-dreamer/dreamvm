@@ -458,6 +458,16 @@ ADR 0029 owns the architecture. Task guides live in
   budget or treating static sibling capability as progress. The Rustler
   assembly uses the existing explicit host compiler tool while its executable
   and complete profile probes run on current DREAM.
+- **Embedded SDK compiler deadline failure.** The external
+  `embedded-child-tools` consumer's
+  `mix_can_reenter_the_embedding_binary_without_host_tools` control fails at
+  the first VM's `compile:forms/2` stage under the original shared ten-second
+  `compile_and_load_blocking` deadline. The integrated gate and two unchanged
+  prebuilt-test retries reproduce it. A prior integrated run passes the same
+  control, so the failure remains unresolved rather than diagnosed as runtime
+  liveness, compiler cost, or host contention. Attribute the original compiler
+  completion and cancellation boundary without widening the deadline; preserve
+  the empty host PATH, two independent VMs, and child-command assertions.
 - **Application-scale compilation.** Keep `Node::compile_and_load` small and
   ergonomic for generated Erlang modules. A real application compiler should
   consume bundle or development-overlay files, preserve source identity,
