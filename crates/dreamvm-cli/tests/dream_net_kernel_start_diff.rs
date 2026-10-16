@@ -583,7 +583,10 @@ fn net_kernel_stop_resets_and_restarts_the_on_demand_owner() {
                           erlang:system_info(creation),whereis(net_kernel)}, \
                  {ok,P2}=net_kernel:start([restartable,shortnames]), \
                  C2=erlang:system_info(creation), \
-                 Running={node(),is_alive(),nodes(),whereis(net_kernel)=:=P2}, \
+                 K2=whereis(net_kernel), \
+                 Running={node(),is_alive(),nodes(), \
+                          whereis(net_sup)=:=P2 andalso is_pid(K2) \
+                          andalso K2=/=P2}, \
                  StaleControl=receive {ConnectRef,_} -> true \
                               after 100 -> false end, \
                  ok=net_kernel:stop(), \
