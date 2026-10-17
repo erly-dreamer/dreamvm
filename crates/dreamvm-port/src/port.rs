@@ -3186,6 +3186,26 @@ mod tests {
         rt.handle().clone()
     }
 
+    /// Poll for the port's first `Data` message. A fixed sleep before a single
+    /// drain flakes whenever the host is busy enough to delay the child.
+    fn first_data(port: &mut Port, handle: &tokio::runtime::Handle) -> Option<Vec<u8>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let data = port.drain_messages().into_iter().find_map(|message| {
+                if let PortMessage::Data(bytes) = message {
+                    Some(bytes)
+                } else {
+                    None
+                }
+            });
+            if data.is_some() || std::time::Instant::now() >= deadline {
+                return data;
+            }
+            handle
+                .block_on(async { tokio::time::sleep(std::time::Duration::from_millis(5)).await });
+        }
+    }
+
     fn test_domain() -> dreamvm_term::VmIdentityDomain {
         use std::sync::OnceLock;
         static DOMAIN: OnceLock<dreamvm_term::VmIdentityDomain> = OnceLock::new();
@@ -3255,29 +3275,10 @@ mod tests {
         let mut port = Port::spawn(&cfg, id, test_owner(), &handle, notify)
             .expect("spawn /bin/echo must succeed");
 
-        // Give the reader task time to receive output.
-        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(100)).await });
-
-        let msgs = port.drain_messages();
-        assert!(
-            !msgs.is_empty(),
-            "/bin/echo must produce at least one message"
-        );
-        // First message must be Data with "hello\n".
-        let first_data = msgs.iter().find_map(|m| {
-            if let PortMessage::Data(b) = m {
-                Some(b.clone())
-            } else {
-                None
-            }
-        });
-        assert!(
-            first_data.is_some(),
-            "first message from /bin/echo must be Data"
-        );
+        let first_data = first_data(&mut port, &handle);
         assert_eq!(
-            first_data.unwrap(),
-            b"hello\n",
+            first_data.as_deref(),
+            Some(b"hello\n".as_slice()),
             "/bin/echo hello must output 'hello\\n'"
         );
 
@@ -3302,20 +3303,10 @@ mod tests {
         };
         result.expect("write must succeed");
 
-        // Give the reader task time to echo the output.
-        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(100)).await });
-
-        let msgs = port.drain_messages();
-        let data = msgs.iter().find_map(|m| {
-            if let PortMessage::Data(b) = m {
-                Some(b.clone())
-            } else {
-                None
-            }
-        });
+        let data = first_data(&mut port, &handle);
         assert_eq!(
-            data.expect("/bin/cat must echo input back"),
-            b"ping\n",
+            data.as_deref(),
+            Some(b"ping\n".as_slice()),
             "/bin/cat must echo stdin to stdout"
         );
 
@@ -3342,14 +3333,7 @@ mod tests {
         )
         .expect("spawn /bin/sh with explicit arg0");
 
-        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(100)).await });
-        let data = port
-            .drain_messages()
-            .into_iter()
-            .find_map(|message| match message {
-                PortMessage::Data(bytes) => Some(bytes),
-                _ => None,
-            });
+        let data = first_data(&mut port, &handle);
         assert_eq!(data.as_deref(), Some(b"arg0=dream-argv-zero".as_slice()));
         port.close(&handle);
     }
@@ -3382,14 +3366,7 @@ mod tests {
             port.write(b"from-port\n")
                 .expect("write command through fd 3");
         }
-        handle.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(100)).await });
-        let data = port
-            .drain_messages()
-            .into_iter()
-            .find_map(|message| match message {
-                PortMessage::Data(bytes) => Some(bytes),
-                _ => None,
-            });
+        let data = first_data(&mut port, &handle);
         assert_eq!(data.as_deref(), Some(b"fd4=from-port".as_slice()));
         port.close(&handle);
     }
