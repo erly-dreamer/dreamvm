@@ -2271,7 +2271,7 @@ async fn inbound_cookie_selection_preserves_typed_failure_and_timeout() {
             assert!(matches!(
                 result,
                 Err(TlsDistTokioError::Timeout {
-                    stage: TimeoutStage::AcceptCookieResolution
+                    stage: TimeoutStage::CookieResolution
                 })
             ));
         } else {

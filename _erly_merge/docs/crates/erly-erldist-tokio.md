@@ -274,7 +274,7 @@ pub enum AcceptDecision { Accept, AllowSimultaneous, Refuse, NotAllowed, UpPendi
 pub enum TimeoutStage {
     Connect, Write, Read,
     HandshakeWrite, HandshakeRead,
-    AcceptHandshakeWrite, AcceptHandshakeRead, AcceptCookieResolution,
+    AcceptHandshakeWrite, AcceptHandshakeRead, CookieResolution,
     HealthCheck,
 }
 
@@ -366,7 +366,7 @@ pub enum DistTokioError {
 ```
 
 `TimeoutStage` retains the blocking adapter's transport stages and adds
-`AcceptCookieResolution` for awaiting a name-qualified cookie owner. The enums
+`CookieResolution` for awaiting a name-qualified cookie owner. The enums
 remain local because the async crate has no runtime dependency on its blocking
 sibling.
 

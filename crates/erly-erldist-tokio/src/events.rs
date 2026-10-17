@@ -99,7 +99,7 @@ pub enum TimeoutStage {
     /// Timeout during an acceptor-side handshake read.
     AcceptHandshakeRead,
     /// Timeout while awaiting the original inbound cookie source.
-    AcceptCookieResolution,
+    CookieResolution,
     /// Timeout during a health-check RPC round trip.
     HealthCheck,
 }
@@ -114,7 +114,7 @@ impl fmt::Display for TimeoutStage {
             Self::HandshakeRead => write!(f, "handshake_read"),
             Self::AcceptHandshakeWrite => write!(f, "accept_handshake_write"),
             Self::AcceptHandshakeRead => write!(f, "accept_handshake_read"),
-            Self::AcceptCookieResolution => write!(f, "accept_cookie_resolution"),
+            Self::CookieResolution => write!(f, "accept_cookie_resolution"),
             Self::HealthCheck => write!(f, "health_check"),
         }
     }

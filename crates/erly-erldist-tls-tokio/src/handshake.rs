@@ -505,7 +505,7 @@ where
                 let result = time::timeout(hs_timeout, resolver(peer))
                     .await
                     .map_err(|_| TlsDistTokioError::Timeout {
-                        stage: TimeoutStage::AcceptCookieResolution,
+                        stage: TimeoutStage::CookieResolution,
                     })?;
                 let failure = result.as_ref().err().copied();
                 pending.extend(handshake.resolve_accept_cookie(result));
@@ -608,7 +608,7 @@ where
                     let result = time::timeout(hs_timeout, resolver(peer))
                         .await
                         .map_err(|_| TlsDistTokioError::Timeout {
-                            stage: TimeoutStage::AcceptCookieResolution,
+                            stage: TimeoutStage::CookieResolution,
                         })?;
                     let failure = result.as_ref().err().copied();
                     pending.extend(handshake.resolve_accept_cookie(result));

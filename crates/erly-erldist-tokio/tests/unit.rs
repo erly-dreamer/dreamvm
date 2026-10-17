@@ -1543,7 +1543,7 @@ async fn accepted_cookie_resolution_preserves_typed_failure_and_timeout() {
             assert!(matches!(
                 result,
                 Err(DistTokioError::Timeout {
-                    stage: TimeoutStage::AcceptCookieResolution
+                    stage: TimeoutStage::CookieResolution
                 })
             ));
         } else {
