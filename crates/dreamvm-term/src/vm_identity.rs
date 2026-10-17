@@ -2167,11 +2167,7 @@ impl VmIdentityDomain {
     /// The configured startup deletion delay; None means infinity.
     #[doc(hidden)]
     pub fn node_table_gc_delay(&self) -> Option<u32> {
-        self.0
-            .node_entries
-            .state
-            .lock()
-            .unwrap()
+        lock_unpoisoned(&self.0.node_entries.state)
             .delete_delay
             .map(|delay| {
                 u32::try_from(delay.as_secs()).expect("node deletion delay came from u32 seconds")
