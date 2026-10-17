@@ -35,15 +35,9 @@ fn main() {
         .load_fixture(FIXTURE)
         .expect("load committed populated-ETS consumer fixture");
     let args = [integer(ROWS), integer(REPEATS)];
-    let actual = harness
+    harness
         .run_scheduled_etf(FIXTURE, function, &args)
-        .result
-        .unwrap_or_else(|error| panic!("{mode} selected ETS consumer failed: {error}"));
-    assert_eq!(
-        actual,
-        integer(TOTAL_MATCHES),
-        "every select_count result and the total are checked inside the BEAM fixture"
-    );
+        .expect_value(integer(TOTAL_MATCHES));
 
     println!(
         "schema=dreamvm-perf-v1 workload=f52-match-spec-and-or mode={mode} rows={ROWS} scans={REPEATS} row_evaluations={TOTAL_MATCHES} checked_result=ok"
