@@ -1,13 +1,381 @@
-# First-class Rust closures in BEAM code
+# First-class Rust/BEAM interoperability
 
 Status: proposed design. This page describes future capability, not available
 API. It informs the functionality side of
 [runtime delivery](runtime-architecture-ceiling-removal.md); it neither
 reorders OTP parity work nor adds a performance campaign. Documentation effect:
-future design only. Implementation must add a public callback guide, checked
-mixed-language examples, SDK reference, and rustdoc with each usable slice.
+future design only. Implementation must update the affected public guides,
+checked mixed-language examples, SDK reference, and rustdoc with each usable
+slice. Current-code examples below are labeled; every proposed API remains a
+design sketch without a compile or lifecycle proof.
 
-## Outcome and developer experience
+## Make existing workflows compose
+
+DREAM already supports same-pid BEAM application from Rust process homes,
+typed services, linked native functions, and Rust-owned embedding. The next
+ergonomic improvement should let the result of one operation pass naturally
+to the next: decode an envelope while retaining its unknown body, call BEAM
+without manufacturing raw terms, update service state across suspended work,
+and expose native functions as discoverable application modules. Captured Rust
+funs are a concrete new consumer of the same boundaries.
+
+Keep execution intent visible: `apply` enters BEAM as the original process,
+`eval` uses an isolated caller, and `call` sends a service request. Async,
+Thread, and Fiber legitimately wait differently; a shared declaration need
+not erase those differences. Contexts remain exclusive, mail remains under its
+original owner, and a returned Rust value grants no ambient heap authority.
+
+| Priority | Useful result | Smallest coherent change | Larger change justified only by a consumer |
+| --- | --- | --- | --- |
+| First | Typed dynamic calls and protocol envelopes retain values, native handles, and actionable failures | Typed argument cohorts and decode-result helpers; complete nested owned-role decoding | A source-aware typed decoder replacing the source-free-only assumption |
+| Next | Service logic can express sequential work under its original pid and state | Keep existing actions and deferred replies; add a lending serialized async adapter where it removes real nesting | Complete the same service-request contract across homes using existing monitored request owners |
+| Alongside captured funs | Ordinary Rust functions are easy to expose and discover from BEAM | Optional typed `#[bif]` adapter and an opt-in real module companion | Native callable/provider integration with the existing generation owner |
+| Consumer-driven | Embedding, selection, and child completion need less lifecycle glue | Checked retained-operation idioms, explicit birth monitor receipt, optional body-and-stop helper | Broader build-plan extraction only when CLI and Rust embedding share a real producer |
+
+These priorities order this design's dependencies, not the active project's
+shipping queue. They do not require implementing every optional adapter.
+
+### Typed calls, owned values, and useful failures
+
+Current [`Node::eval<T, A>`](../../crates/dreamvm-host-runtime/src/node.rs)
+takes a homogeneous `&[A]`. Heterogeneous dynamic arguments instead use selected
+sources and return an `OwnedTerm`. The checked
+[calling-BEAM example](../../examples/calling-beam/src/main.rs) implements a
+decode loop for `Enum.join/2`; the
+[embedded-rules example](../../examples/embedded-rules/src/main.rs) repeats a
+generic decoder. The public `OwnedDecodeSession::drive` already supplies that
+loop, so the immediate current-code form is smaller:
+
+```rust
+let source = node.eval_selected_sources_blocking(
+    "Elixir.Enum", "join",
+    vec![
+        SelectedEncodeSource::from_owned(vec![1_i64, 2, 3]),
+        SelectedEncodeSource::from_owned("-"),
+    ],
+    timeout,
+)?;
+let (source, joined) = OwnedDecodeSession::<String>::drive(source, 256)
+    .map_err(|(_, why)| std::io::Error::other(format!("{why:?}")))?;
+drop(source);
+assert_eq!(joined, "1-2-3");
+```
+
+Proposed typed cohort adapters should make the ordinary operation direct:
+
+```rust
+let joined: String = node.eval_args(
+    "Elixir.Enum", "join", (vec![1_i64, 2, 3], "-"), timeout,
+).await?;
+
+let target: Mfa = "order_rules:quote/2".parse()?;
+let quote: Quote = process
+    .apply_typed_caught(&target, (120_u64, 20_u64)).await?;
+```
+
+The outer tuple is the argument cohort, not one BEAM tuple. A single tuple
+argument is `((a, b),)` and a single list argument is `(values,)`. Validate
+target arity before dispatch and retain each original argument once. Existing
+slices and owned-term methods remain useful escape hatches. Off-thread calls
+can move transferable sources; caller-owned process adapters can seal borrowed
+or non-`Send` input on that executor before suspension. Do not impose the
+off-thread source bound on every call mode.
+
+Fixed signatures already have typed imports. A minimal refinement can generate
+explicit `pricing::apply::quote(&mut context, ...)` and
+`pricing::eval::quote(&node, ..., timeout)` families from one declaration and
+one target inventory, with blocking and Fiber forms where appropriate. Today
+plain `#[import]` is isolated in every home; `#[import(process)]` is same-pid
+and caught, with no import timeout. The
+[generated source](../../crates/dreamvm-nif-derive/src/lib.rs) and
+[runtime adapter](../../crates/dreamvm-nif/src/imports.rs) establish that
+distinction. A clean-sheet typed callable descriptor could expose `.apply`,
+`.eval`, and `.prepare`, but add that indirection only if checked examples
+improve. The macro flag or an implicit current process must not quietly choose
+caller identity. Preserve caught versus process-terminal application and
+service-request semantics rather than flattening them into one call verb.
+
+The more consequential gap is compositional decoding. This desired protocol
+cannot currently be derived into a working decoder:
+
+```rust
+// Proposed composition; Session is an ordinary registered resource type.
+#[derive(Encode, Decode)]
+struct Job {
+    id: u64,
+    payload: OwnedTerm,
+    session: Resource<Session>,
+}
+```
+
+[`Decode::decode_owned_root`](../../crates/dreamvm-nif/src/selected.rs) has a
+top-level resource hook, but `Resource<T>::begin_decode` rejects source-free
+nodes. `OwnedTerm` implements `Encode`, not `Decode`. A derived envelope cannot
+currently decode an opaque payload or nested resource merely because the
+standalone handle works. Proposed `Fun<Args, R>` must also work as a field,
+list member, or service argument; a top-level-only codec would repeat this gap.
+The raw-service escape hatch converts through ETF and
+[rejects resource-bearing requests](../../crates/dreamvm-host-runtime/tests/service_spec.rs),
+so changing to raw callbacks is not an equivalent solution. Whole owned-term
+foreign hooks remain useful when the application deliberately handles the
+entire open protocol itself.
+
+Prefer an admitted source-aware decode context in the existing codec owner.
+Decode scalar structure while retaining the exact source and semantic paths
+for requested opaque leaves. Select those leaves as real owned roles through
+the Fragment/manifest authority, then project resources from their actual
+retained allocation. The existing
+[`OwnedTermRolePath` and `select_same_backing_roles`](../../crates/dreamvm-term/src/execution_word/owned_term_visit.rs)
+provide a starting point with exact-source recovery on refusal. They reject
+persistent-map cross-backing paths today; complete that consumer before
+claiming general nested protocols. Do not silently restrict the public codec
+to small maps or copy through ETF.
+
+A clean-sheet typed decoder would always receive a bounded source capability,
+with scalar reads and explicit retained-leaf operations. The minimal design can
+join source roles to current derived decoder state instead. Both keep portable
+source-free documents for consumers that actually need host documents; neither
+puts resource authority into such a document or revives an owning `Term`
+backend. Output roles preserve aliases, VM provenance, and resource identity.
+A small retained field may retain a larger backing, so document and test that
+lifetime instead of promising either zero-copy or immediate whole-parent
+reclamation. Bounded selective detachment remains an owning-layer choice.
+
+Hide routine decoder driving behind typed APIs and an owned-result helper,
+while keeping the resumable session available. `drive` slices internal work but
+does not yield its host thread; async and scheduler consumers still need their
+appropriate cooperative driver. Preserve typed storage/projection failures and
+the exact original result on mismatch. A caller should be able to inspect or
+decode the returned value differently without repeating an effectful BEAM
+operation. Current
+[`imports::decode_owned`](../../crates/dreamvm-nif/src/imports.rs) drops the
+source on failure and maps non-typed result-decode failures to
+`EncodingUnavailable`; a refined boundary must distinguish result conversion
+from argument preparation and runtime admission.
+
+Use one shared structured BEAM-exception payload where possible, with distinct
+operational errors for eval, apply, import, and service calls. Include target,
+argument/result phase, and a bounded field/index path when relevant. Actual
+[`ConvError`](../../crates/dreamvm-nif/src/selected.rs) currently contains only
+private expected/observed strings; richer path/kind claims in public references
+are documentation drift, not existing functionality. Correct the references
+while adding the real contract. Keep class, reason, stacktrace, and retained
+result accessible; display text should give a useful bounded summary rather
+than force applications to parse it. Never retry user code automatically to
+improve an error report.
+
+### Sequential service work without losing the service
+
+The current typed service is already concise for synchronous state updates.
+For suspended serialized work,
+[embedded-rules](../../examples/embedded-rules/src/main.rs) prepares a process
+import and returns `TypedCallReply::import`, whose continuation receives state,
+the decoded result, and a fresh context. Further calls nest more continuations.
+Async initialization already borrows `ServiceInitContext`, whereas ordinary
+callbacks return actions. These are real capabilities worth preserving.
+
+A proposed optional serialized async adapter could run this complete handler
+method under the existing callback action owner:
+
+```rust
+// Proposed handler shape, with Quote, QuoteRequest and ImportError as protocol
+// and boundary types. Registration must choose how an error stops or replies.
+async fn quote(
+    &mut self,
+    request: QuoteRequest,
+    cx: &mut SerializedServiceContext<'_>,
+) -> Result<Quote, ImportError> {
+    let quote = rules::apply::quote(cx, request.sku, request.quantity).await?;
+    self.last_quote = Some(quote.clone());
+    Ok(quote)
+}
+```
+
+This is a new lending callback context, not today's borrowed `ServiceContext`
+escaping into a `'static` future. The driver owns the exclusive state borrow,
+reply capability, pending effects, and terminal. Other callbacks wait until
+this handler settles, just as with an action continuation. The adapter must
+require an explicit error-to-stop or error-to-reply policy; an application
+error remains a typed reply value, not an implicit process crash. Preserve raw
+consuming-state actions and existing synchronous traits when they fit better.
+
+[`TypedCallReply::defer`](../../crates/dreamvm-host-runtime/src/typed_gen_server.rs)
+has a different useful meaning: the service keeps handling messages while an
+owned `Send + 'static` reply future runs. It cannot borrow mutable service
+state or the exclusive process context. Do not turn a sequential async handler
+into `defer` behind the reader's back. Share the original invocation/effect
+owners with native closure reentry where their contracts match, without a
+universal callback scheduler or new mailbox.
+
+Service requests also need a clearer cross-home contract. Current
+[`AsyncCtx::call` and `ThreadCtx::call`](../../crates/dreamvm-host-runtime/src/process_tier.rs)
+apply `gen_server:call/3`, require BEAM execution, and expose timeout/server
+failures as caught exceptions under `CallError::Apply`. The existing native-only
+tests intentionally qualify `Unavailable`. In contrast,
+[`Fiber::call`](../../crates/dreamvm-fiber/src/handle.rs) and `Node::call` use
+monitored request owners and work without BEAM. This is an implementation
+choice, not a limit of same-pid native messaging.
+
+Prefer a coherent typed request contract for direct pid/local-name destinations
+through the existing monitored request/alias owner in each home, preserving
+ordinary `Timeout` and exact `ServerDown` outcomes. Keep `global`/`via`
+resolution under the original process and preserve their registry semantics.
+Retain an explicit ordinary OTP `gen_server:call` import when that exact
+exception/timeout behavior is required. A cutover needs complete request,
+monitor, reply, cancellation, and resource ownership; adding another helper pid
+or unread queue would defeat the reason to use a process context.
+
+### Native functions and real module presence
+
+The current
+[`service_fee` BIF](../../examples/embedded-rules/src/main.rs) manually projects
+a nonnegative integer, handles nested failures, and builds a return for
+`u64 -> u64`. Canonical
+[`#[bif]`](../../crates/dreamvm-bif-macro/src/lib.rs) accepts lexical signatures
+only. An optional typed mode can infer argument arity and apply the existing
+codec and destination transaction:
+
+```rust
+// Proposed mode of canonical #[bif], not a second registration system.
+#[bif(module = "order_rules", typed)]
+fn service_fee(net: u64) -> u64 {
+    net / 10
+}
+```
+
+Keep lexical `NativeCall` for purpose-specific projection and outcome control.
+Typed async and explicit blocking/dirty adapters can consume owned arguments
+through existing execution owners once their complete context/terminal joins
+exist. DREAM-native dirty declarations are currently rejected outside generated
+Rustler callbacks; that authoring restriction is not a semantic requirement to
+use Rustler for every native blocking function. Rustler compatibility retains
+its actual Env, normal/dirty, resource, and source-version contracts; do not
+smuggle new same-pid async methods into that API.
+
+Linked functions currently satisfy `function_exported`, but do not by
+themselves create a module discoverable with `code:ensure_loaded` or
+`module_info`. The scheduler's
+[hidden native-entry catalog](../../crates/dreamvm-sched/src/beam.rs) serves
+execution support, not complete public module discovery. An opt-in module
+companion generated from one declared provider can supply real validated BEAM
+bytes admitted by the code server, exports, and module metadata. Do not fake
+loaded-module answers or synthesize replacements for every OTP module that
+contains a BIF. The larger clean-sheet option is a native module provider
+integrated with the same exact-generation admission; it needs real load,
+on_load, upgrade, purge, and frame behavior before replacing the companion.
+This module problem is related to, but distinct from, the private closure bridge.
+
+### Embedding and lifecycle composition
+
+Keep `Node::with_process` as the small external same-pid scope; it already
+supports borrowed non-`Send` local state. Sharing it across calls must not turn
+`Node::eval` into same-pid execution or make a retained Node own a process.
+Compiler-facing glue also matters: public process
+[examples](../../examples/process-homes/src/main.rs) and the external
+[SDK consumer](../../tests/external-consumers/native-sdk/src/lib.rs) should not need to
+raise rustc's recursion limit just to prove internal effect graphs `Send`.
+Expose appropriate verified future bounds or one purposeful owned adapter at
+the owning boundary, without blanket `unsafe Send` or banning borrowed modes.
+
+Cancellation deserves a working idiom before a new abstraction. Current
+[`AsyncCtx`](../../crates/dreamvm-host-runtime/src/process_tier.rs) drops a
+received value if cancellation races after mailbox commit; use `recv_timeout`
+for its owner-selected cutoff. Dropping dispatched apply terminates the
+original process. To report a slow call while retaining it, existing Rust can
+keep the same pinned future through selection:
+
+```rust
+let pending = rules::quote(&mut context, sku, quantity); // process import
+tokio::pin!(pending);
+tokio::select! {
+    result = &mut pending => return result,
+    _ = tokio::time::sleep(warning_after) => report_slow_call(),
+}
+pending.await
+```
+
+The context remains exclusively borrowed until the operation settles. A future
+guard with `wait(&mut self)` can package this idiom if a real consumer needs
+it; guard drop must keep the existing process-terminal policy. Abandoning an
+arbitrary in-process BEAM call and continuing Rust requires a new unwind
+contract. Alias-only abandonment of an independently addressed service request
+is a narrower possible contract at its actual pending-reply boundary.
+
+[`ProcessHandle::wait`](../../crates/dreamvm-host-runtime/src/node.rs) installs
+a new monitor; it can see `noproc` after a fast child has retired. A proposed
+`spawn_monitored` can return `(address, exit_receipt)` with monitor admission
+before the body can run. Only that explicit receipt retains the exact exit;
+dropping it unregisters the monitor without killing the child. Keep ordinary
+address handles and later-monitor OTP semantics unchanged. Typed task results
+are a separate consumer, not a reason for permanent process tombstones.
+
+Rust-owned examples call `stop` after fallible work; an early `?` instead takes
+[`Vm::drop`'s immediate teardown](../../crates/dreamvm-host-runtime/src/embed.rs).
+An optional `Vm::run(config, body)` can always start bounded graceful stop after
+body success or a returned error and expose both body and shutdown outcomes.
+Cancellation before stop is polled still needs an explicit immediate-teardown
+contract; this is not async Drop. Borrowed runtimes remain owned by the host.
+
+For application assembly, keep `dreamvm build` as the manifest-driven path and
+[`dreamvm-build`](../crates/dreamvm-build.md) as the packer for already-compiled
+applications. The hand-written
+[embedded-rules build script](../../examples/embedded-rules/build.rs) shows
+where an explicit direct-erlc helper could help. Extract a broader shared
+producer only when both CLI and Cargo consumers use it; do not add a second
+dependency solver, toolchain discovery policy, or runtime compiler requirement.
+
+## Shared implementation slices and migration
+
+First make one `Job` protocol round trip through a real typed service and a
+dynamic BEAM function, retaining its opaque body and nested resource. Extend
+the exact-source role selector and derives together. Cover tuples, lists,
+small and large maps, persistent-map backing edges, legal key positions,
+duplicate aliases, and nested funs once those exist. Prove capacity refusal
+returns original owners, retries do not duplicate roles, foreign-VM inputs are
+qualified, and keeping one field has a defined backing/resource lifetime.
+Include wrong resource types and drop behavior after the envelope retires.
+Source-free documents remain their own explicit conversion; they are not the
+mandatory intermediate for an owned opaque leaf.
+
+Then expose heterogeneous typed eval/apply and result helpers through that
+same codec. Migrate the checked calling-BEAM and embedded-rules examples first;
+they must no longer author decoder capacity loops. Prove argument-cohort arity,
+single tuple/list arguments, caught/uncaught behavior, non-`Send` borrowed
+inputs where already supported, and typed decode failure retaining the exact
+effect result without replay. Verify async driving yields while synchronous
+host driving has an explicit execution contract. Improve structured error
+phase/path information in this consumer rather than inventing a new error
+hierarchy for every API.
+
+Qualify one serialized service handler across BEAM and service-request waits,
+alongside a responsive deferred reply control. Prove original pid, state,
+mailbox order, init readiness, cancellation, caller timeout, and VM shutdown.
+For direct service-request convergence, compare native-only and BEAM Async,
+Thread, and Fiber homes through the same monitored transaction and independent
+OTP protocol controls. Preserve explicit raw OTP-call behavior. A new async
+adapter must demonstrate less application glue than the existing action form;
+do not replace working synchronous handlers or consuming-state APIs merely to
+make every signature look alike.
+
+Typed native authoring should prove one small synchronous function, one
+owned blocking/dirty consumer, and the callback reentry consumer described
+below. Decode before invoking user code and retain the exact outcome through
+post-body installation retries; never rerun the body or fall back to BEAM after
+an encoding refusal. A module companion must pass actual OTP discovery,
+reflection, badarg/badarity/undef, and generation/load-refusal cases, preserving
+real wrapper frames rather than blanket synthetic-frame suppression. Use one
+provider declaration and canonical BIF registration.
+
+Select lifecycle additions by a checked consumer: default compiler recursion
+budget in an external crate, a fast monitored child, a retained call surviving a
+warning timer, or returned body error followed by graceful VM stop. No new
+public type is needed when a clear example solves the problem. Every accepted
+slice updates the matching imports, terms/codec, process-home, native-function,
+or embedding public learning path and rustdoc. Break and simplify pre-1.0 APIs
+where justified, migrate their real consumers in the same cut, and delete
+retired adapters instead of retaining parallel execution or value authorities.
+
+## Captured Rust funs: developer experience
 
 Rust should be able to create a captured closure, pass it to an ordinary BEAM
 higher-order function, and let BEAM retain it for later calls. Application
@@ -469,9 +837,10 @@ also derives callable arity by subtracting captures. DREAM's
 establish the narrower current behavior above. Validate actual round trips
 before advertising any new callback transport guarantee.
 
-## Functional slices and acceptance
+## Captured fun implementation slices and acceptance
 
-1. **Mint and use a shared owned fun.** Add typed construction and codec
+1. **Mint and use a shared owned fun.** Build on the compositional codec above,
+   then add typed construction and codec
    composition through one private wrapper/provider and the chosen existing
    resource owner. Prove an external Rust consumer using real `lists:map/2`,
    filter, arbitrary local send, and retained callback after creator death.
@@ -520,6 +889,14 @@ simple answer when the code already calls a gen_server protocol.
 
 ## Recommendation and decisions to discuss
 
+Start with complete value composition and typed result recovery, because the
+service, native-function, and fun APIs all consume that boundary. Add the small
+typed call adapters around the existing owners. Use real multi-step service
+logic to decide the lending async adapter and direct request convergence; do
+not redesign every process home to make a shared signature possible. Native
+typed authoring and real module presence can share the fun invocation work.
+Keep lifecycle and assembly helpers conditional on the concrete examples above.
+
 Deliver the typed owned shared fun on an ordinary BEAM wrapper, preferably
 using the existing canonical native-allocation/MagicRef owner with a narrow
 callback consumer. Specify the invocation-frame contract before asynchronous
@@ -527,7 +904,13 @@ reentry so the first simple constructor does not lock in a synchronous-only
 ABI. Implement the complete shared and process-aware workflows before adding
 the optional state, executor, or transport modes.
 
-The decisions that need agreement are the public error vocabulary for closed,
+The cross-cutting choices are how a decoder admits nested source roles across
+backings, how result errors return their exact source, and which serialized
+async service consumer justifies the new context. Keep operational error enums
+distinct while sharing exception data and useful context. Exact suffix or
+descriptor spelling should follow the checked consumers, not lead the design.
+
+The fun-specific decisions are the public error vocabulary for closed,
 busy and consumed callbacks; the private wrapper loading/purge policy; the
 minimal native resource-registration generalization; and whether the first
 transport consumer needs weak local recovery, an address, or a recipe.
