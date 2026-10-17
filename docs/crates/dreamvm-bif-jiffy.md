@@ -104,8 +104,9 @@ The ordinary provider has no migration selector. All four MFAs use lexical
 continuations that retain only opaque process-root and map-snapshot IDs plus
 host JSON state. Scalar projection, map traversal, canonical last-write-wins
 map construction, return publication, and late structured exceptions execute
-through the scheduler's exact destination. Allocation or destination failure
-keeps the current continuation task and its source roots retryable. Process
+through the scheduler's exact destination. A resume that fails
+with an allocation or destination error retires the continuation and its roots;
+it is never replayed. Process
 exit drops the continuation, snapshots, and process-owned root slab together;
 no raw term or detached heap owner crosses a slice boundary. The raw owning-term
 encoder, decoder, callbacks, and registry have been deleted.

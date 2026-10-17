@@ -890,8 +890,6 @@ struct DecodeContinuation {
     flatten: Vec<IodataPiece>,
     bytes: Vec<u8>,
     parser: Option<Parser>,
-    /// The parser event whose roots could not be installed yet.
-    pending: Option<Event>,
     /// First number that is not a finite double; jiffy raises it after the
     /// whole document parsed.
     range_fault: Option<Vec<u8>>,
@@ -917,7 +915,6 @@ impl DecodeContinuation {
             flatten: Vec::new(),
             bytes: Vec::new(),
             parser: None,
-            pending: None,
             range_fault: None,
             trailer: Vec::new(),
             results: Vec::new(),
@@ -1214,8 +1211,7 @@ impl DecodeContinuation {
     ) -> Result<(), YieldingResumeFailure> {
         let consumed = pairs.saturating_mul(2);
         let all = self.copy_results(consumed)?;
-        // Duplicate members stay on the stack until the object is installed,
-        // so a retried close sees the same roots.
+        // Dropped duplicates stay on the stack until the object is installed.
         let (roots, dropped) = match keep {
             None => (all, Vec::new()),
             Some(keep) => {
@@ -1306,30 +1302,24 @@ impl DecodeContinuation {
         );
         let mut events = 0;
         loop {
-            let event = match self.pending.take() {
-                Some(event) => event,
-                None => match parser.step(&self.bytes, yield_at) {
-                    Ok(Step::Event(event)) => event,
-                    Ok(Step::Yield) => break,
-                    Ok(Step::Finished) => {
-                        return match parser.finish(&self.bytes, self.options.return_trailer) {
-                            Ok(trailer) => {
-                                if let Some(at) = trailer {
-                                    self.trailer = try_clone_bytes(&self.bytes[at..])?;
-                                }
-                                self.parsed = true;
-                                Ok(None)
+            let event = match parser.step(&self.bytes, yield_at) {
+                Ok(Step::Event(event)) => event,
+                Ok(Step::Yield) => break,
+                Ok(Step::Finished) => {
+                    return match parser.finish(&self.bytes, self.options.return_trailer) {
+                        Ok(trailer) => {
+                            if let Some(at) = trailer {
+                                self.trailer = try_clone_bytes(&self.bytes[at..])?;
                             }
-                            Err(failure) => self.syntax_failure(context, failure).map(Some),
-                        };
-                    }
-                    Err(failure) => return self.syntax_failure(context, failure).map(Some),
-                },
+                            self.parsed = true;
+                            Ok(None)
+                        }
+                        Err(failure) => self.syntax_failure(context, failure).map(Some),
+                    };
+                }
+                Err(failure) => return self.syntax_failure(context, failure).map(Some),
             };
-            if let Err(error) = self.apply(context, &event) {
-                self.pending = Some(event);
-                return Err(error);
-            }
+            self.apply(context, &event)?;
             events += 1;
             if events >= REDUCTIONS_PER_SLICE {
                 break;
