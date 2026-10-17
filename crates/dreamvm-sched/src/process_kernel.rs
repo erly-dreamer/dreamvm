@@ -90824,7 +90824,8 @@ impl ProcessKernel {
             crate::host_attachment::retire_panic_contained(previous);
         }
         if let Some(incident) = incident {
-            std::panic::resume_unwind(incident);
+            self.exit_process_with_contained_incident(pid, ExitReason::SystemLimit, incident);
+            return SelectedSignalFoldService::Exited;
         }
         SelectedSignalFoldService::Progressed
     }
@@ -94326,7 +94327,12 @@ impl ProcessKernel {
                     if let Err(incident) = self.with_resident_owner(|owner| {
                         dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
                     }) {
-                        std::panic::resume_unwind(incident);
+                        self.exit_process_with_contained_incident(
+                            &resident_pid,
+                            ExitReason::SystemLimit,
+                            incident,
+                        );
+                        break;
                     }
                 }
 
@@ -94341,7 +94347,12 @@ impl ProcessKernel {
                     if let Err(incident) = self.with_resident_owner(|owner| {
                         dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
                     }) {
-                        std::panic::resume_unwind(incident);
+                        self.exit_process_with_contained_incident(
+                            &resident_pid,
+                            ExitReason::SystemLimit,
+                            incident,
+                        );
+                        break;
                     }
                 }
 
@@ -94367,7 +94378,12 @@ impl ProcessKernel {
                     if let Err(incident) = self.with_resident_owner(|owner| {
                         dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
                     }) {
-                        std::panic::resume_unwind(incident);
+                        self.exit_process_with_contained_incident(
+                            &resident_pid,
+                            ExitReason::SystemLimit,
+                            incident,
+                        );
+                        break;
                     }
                 }
 
@@ -94399,7 +94415,12 @@ impl ProcessKernel {
                     if let Err(incident) = self.with_resident_owner(|owner| {
                         dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
                     }) {
-                        std::panic::resume_unwind(incident);
+                        self.exit_process_with_contained_incident(
+                            &resident_pid,
+                            ExitReason::SystemLimit,
+                            incident,
+                        );
+                        break;
                     }
                 }
 
@@ -94416,7 +94437,12 @@ impl ProcessKernel {
                     if let Err(incident) = self.with_resident_owner(|owner| {
                         dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
                     }) {
-                        std::panic::resume_unwind(incident);
+                        self.exit_process_with_contained_incident(
+                            &resident_pid,
+                            ExitReason::SystemLimit,
+                            incident,
+                        );
+                        break;
                     }
                 }
 
