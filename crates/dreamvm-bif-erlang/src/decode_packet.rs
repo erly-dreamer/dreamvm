@@ -87,11 +87,10 @@ pub fn bif_decode_packet_3<'call>(
 ) -> NativeOutcome<'call> {
     let result = selected_packet_arguments(args).and_then(|(ptype, opts)| {
         args.with_term_ref(1, |source| {
-            let bytes = source
-                .copy_aligned_bitstring_bytes()
+            let value = source
+                .with_binary_bytes(|bytes| parse_packet(ptype, bytes, &opts))
                 .map_err(crate::arith::selected_projection_exception)?
                 .ok_or(ExceptionSpec::Badarg)?;
-            let value = parse_packet(ptype, &bytes, &opts);
             call.return_built(args, &[], move |builder| {
                 let result = build_packet_value(builder, value, source)?;
                 builder.select(result)
