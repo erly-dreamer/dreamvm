@@ -124,6 +124,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Public-MFA differential oracle for lists:min/max numeric representatives,
     // concat exception classes, and flatten/2 improper-tail preservation.
     "lists_parity_edges",
+    // Original map argument generation and direct large-map ETF decoding.
+    "maps_yielding",
     // Structural allocator query and private error-frame differential.
     // The actual supervised auth initializer retains native cookie callers.
     "auth_initialization_order",
