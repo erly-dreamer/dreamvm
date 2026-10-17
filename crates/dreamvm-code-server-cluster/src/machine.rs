@@ -90,6 +90,8 @@ pub enum Role {
 pub struct ClusterReloadConfig {
     /// How long a participant that reported `prepared` waits for a commit/abort
     /// before self-aborting (the bounded-prepare safety net). Default 60 s.
+    /// A timeout too large to add to the clock (such as `Duration::MAX`) means
+    /// the participant never self-aborts.
     ///
     /// OTP analogue: there is no single OTP timer here. This is the DREAM
     /// hot-reload protocol's partition-safety net, so a `prepared` node never
@@ -342,11 +344,12 @@ enum Phase {
         prepared_ok: BTreeSet<String>,
     },
     /// Participant: candidate staged, awaiting commit/abort. Carries the
-    /// self-abort deadline (the bounded-prepare safety net).
+    /// self-abort deadline (the bounded-prepare safety net); `None` when the
+    /// configured timeout is too large to represent, which never expires.
     Prepared {
         update_id: UpdateId,
         staged: Staged,
-        deadline: Instant,
+        deadline: Option<Instant>,
     },
 }
 
@@ -617,7 +620,7 @@ impl ClusterReload {
                 self.phase = Phase::Prepared {
                     update_id,
                     staged,
-                    deadline: now + self.config.prepare_timeout,
+                    deadline: now.checked_add(self.config.prepare_timeout),
                 };
                 vec![self.reply_prepared(update_id, coordinator_node)]
             }
@@ -686,7 +689,7 @@ impl ClusterReload {
         self.phase = Phase::Prepared {
             update_id,
             staged,
-            deadline: now + self.config.prepare_timeout,
+            deadline: now.checked_add(self.config.prepare_timeout),
         };
         vec![self.reply_prepared(update_id, coordinator_node)]
     }
@@ -953,7 +956,7 @@ impl ClusterReload {
             deadline,
             ..
         } = &self.phase
-            && now >= *deadline
+            && deadline.is_some_and(|deadline| now >= deadline)
         {
             let update_id = *update_id;
             self.phase = Phase::Idle;
@@ -1874,6 +1877,40 @@ mod tests {
             "the original deadline must not have been reset by the replay; got {timeout:?}"
         );
         assert!(part.is_idle(), "the bounded-prepare self-abort fired");
+    }
+
+    #[test]
+    fn an_unrepresentable_prepare_timeout_means_no_self_abort() {
+        let t0 = Instant::now();
+        let config = ClusterReloadConfig {
+            prepare_timeout: Duration::MAX,
+        };
+        let mut part = ClusterReload::new("b@h", config);
+        let actions = part.on_message(
+            ClusterReloadMsg::RollbackPrepare {
+                update_id: 7,
+                module: "mod".to_string(),
+                migration_fn: None,
+            },
+            "a@h",
+            t0,
+            SlotStatus::Ready,
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [ClusterReloadAction::ReplyToCoordinator {
+                msg: ClusterReloadMsg::Prepared {
+                    result: PrepareResult::Prepared,
+                    ..
+                },
+                ..
+            }]
+        ));
+        assert!(part.tick(t0 + Duration::from_secs(86_400)).is_empty());
+        assert!(
+            !part.is_idle(),
+            "a prepared participant with no deadline waits"
+        );
     }
 
     #[test]
