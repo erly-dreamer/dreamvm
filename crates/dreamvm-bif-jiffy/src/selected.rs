@@ -1251,23 +1251,29 @@ impl DecodeContinuation {
             return Ok(None);
         }
         let mut survivors: Vec<usize> = (0..pairs).filter(|pair| kept(*pair)).collect();
-        if self.options.return_maps {
-            // A map keeps the last value of a repeated key.
-            let mut last = std::collections::HashMap::new();
-            let mut keys = Vec::new();
-            keys.try_reserve_exact(pairs)
-                .map_err(|_| YieldingResumeFailure::Allocation)?;
-            for pair in 0..pairs {
-                keys.push(binary_bytes(context, all[pair * 2])?);
-            }
-            for pair in &survivors {
-                last.insert(keys[*pair].as_slice(), *pair);
-            }
-            survivors.retain(|pair| last.get(keys[*pair].as_slice()) == Some(pair));
+        if !self.options.return_maps {
+            let first = survivors
+                .into_iter()
+                .find(|pair| faulted(&self.faults, *pair));
+            return Ok(first.and_then(|pair| self.faults[base + pair * 2 + 1].take()));
         }
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(pairs)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        for pair in 0..pairs {
+            keys.push(binary_bytes(context, all[pair * 2])?);
+        }
+        // A map keeps the last value of a repeated key.
+        let mut last = std::collections::HashMap::new();
+        for pair in &survivors {
+            last.insert(keys[*pair].as_slice(), *pair);
+        }
+        survivors.retain(|pair| last.get(keys[*pair].as_slice()) == Some(pair));
+        // `maps:map` visits a map's values in key order.
         let first = survivors
             .into_iter()
-            .find(|pair| faulted(&self.faults, *pair));
+            .filter(|pair| faulted(&self.faults, *pair))
+            .min_by(|left, right| keys[*left].cmp(&keys[*right]));
         Ok(first.and_then(|pair| self.faults[base + pair * 2 + 1].take()))
     }
 

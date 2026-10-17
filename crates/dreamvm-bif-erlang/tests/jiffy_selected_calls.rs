@@ -241,3 +241,24 @@ fn a_dropped_out_of_range_member_does_not_raise() {
         "a proplist keeps both members"
     );
 }
+
+/// With `return_maps` jiffy visits members in map order, so the smallest
+/// key's out-of-range number is reported, not the first in the document.
+#[test]
+fn return_maps_reports_the_first_out_of_range_member_in_key_order() {
+    let harness = harness();
+    let json = br#"{"b":1e400,"a":2e400}"#;
+    assert_eq!(
+        error_reason(decode(&harness, json, &["return_maps"])),
+        range("2e400")
+    );
+    assert_eq!(error_reason(decode(&harness, json, &[])), range("1e400"));
+    assert_eq!(
+        error_reason(decode(
+            &harness,
+            br#"[{"x":[3e400]},{"y":4e400}]"#,
+            &["return_maps"]
+        )),
+        range("3e400")
+    );
+}
