@@ -302,6 +302,9 @@ fn run_suite(
     } else {
         None
     };
+    let distribution_home = needs_distribution
+        .then(|| prepare_distribution_home(&work))
+        .transpose()?;
     // Distinct per engine so the two runs of the same suite never share a node
     // name, and per suite so concurrent suites do not either.
     let node_name = if needs_distribution {
@@ -326,6 +329,9 @@ fn run_suite(
                 .map(|(_, port)| ("ERL_EPMD_PORT", port.to_string())),
         )
         .envs(needs_distribution.then(|| ("ERL_FLAGS", format!("-setcookie {CORPUS_COOKIE}"))))
+        .envs(distribution_home.as_ref().map(|home| ("HOME", home)))
+        .env_remove("DREAM_COOKIE")
+        .env_remove("ERL_COOKIE")
         .env("DREAM_LOG", "off")
         .env("RUST_LOG", "off")
         // Equalise the launcher identity across engines. `erlexec` reads
@@ -448,10 +454,19 @@ const DRIVER_SENTINEL: &str = "ct_result|";
 
 /// Cookie shared by the corpus origin and any peer it starts.
 ///
+/// Keep the corpus driver's children within its existing per-run directory.
+/// Cookie seeding is added after the real slave before-law qualification.
+pub(super) fn prepare_distribution_home(work: &Path) -> Result<PathBuf, String> {
+    let home = work.join("home");
+    std::fs::create_dir_all(&home)
+        .map_err(|error| format!("creating {}: {error}", home.display()))?;
+    Ok(home)
+}
+
 /// Explicit rather than the user's `~/.erlang.cookie`: `peer` inherits only the
 /// `args` it is handed, and a run must not depend on -- or disturb -- whatever
 /// the developer's home cookie happens to be.
-const CORPUS_COOKIE: &str = "dream_corpus_cookie";
+pub(super) const CORPUS_COOKIE: &str = "dream_corpus_cookie";
 
 /// A node-name-safe rendering of a suite name.
 fn sanitise_node_part(suite: &str) -> String {

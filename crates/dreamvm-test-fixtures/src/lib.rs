@@ -68,6 +68,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "lists_subtract_roots_perf",
     "arith",
     "application_get_env_probe",
+    "corpus_cookie_SUITE",
     "compare",
     "comparison_bif_sites",
     "compiled_magic_ref_test",
