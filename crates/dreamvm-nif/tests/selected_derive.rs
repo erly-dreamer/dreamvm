@@ -92,3 +92,64 @@ fn selected_named_enum_maps_retain_bounded_field_semantics() {
         }
     }
 }
+
+#[derive(Debug, PartialEq, dreamvm_nif::Encode, dreamvm_nif::Decode)]
+enum Command {
+    Configure {
+        retries: u64,
+        note: Option<dreamvm_nif::__private::Atom>,
+    },
+}
+
+#[test]
+fn named_variant_omits_a_none_field_and_round_trips() {
+    use core::convert::Infallible;
+    use dreamvm_nif::{OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession};
+    use dreamvm_term::{VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry};
+
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_owner, lease) = runtime.claim_term_domain_owner().expect("one test owner");
+    let original = Command::Configure {
+        retries: 3,
+        note: None,
+    };
+    let recipe = dreamvm_nif::SelectedEncodeRecipe::try_from_owned(original)
+        .unwrap_or_else(|_| panic!("named variant encodes"));
+    let (roles, plan) = recipe.into_parts();
+    assert!(roles.is_empty());
+    let (source, incident) =
+        dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(&lease, plan, |atom| {
+            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .expect("canonical named-variant tuple builds");
+    assert!(!incident);
+    let mut session = OwnedDecodeSession::<Command>::new(source);
+    loop {
+        match session.resume(1) {
+            OwnedDecodeProgress::Pending { session: next, .. } => session = next,
+            OwnedDecodeProgress::NeedCapacity {
+                session: next,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => {
+                session = next
+                    .reserve_cursor_capacity(required)
+                    .unwrap_or_else(|_| panic!("cursor capacity"))
+            }
+            OwnedDecodeProgress::Ready { value, .. } => {
+                assert_eq!(
+                    value,
+                    Command::Configure {
+                        retries: 3,
+                        note: None
+                    }
+                );
+                break;
+            }
+            OwnedDecodeProgress::NeedCapacity { .. } => panic!("scalar output capacity"),
+            OwnedDecodeProgress::Failed { rejection, .. } => {
+                panic!("a None field must be omitted, not sent as nil: {rejection:?}")
+            }
+        }
+    }
+}

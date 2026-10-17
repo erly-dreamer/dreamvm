@@ -818,23 +818,7 @@ fn selected_encode_struct_body(
             let id = field.ident.as_ref().expect("named field");
             let attrs = parse_term_attrs(&field.attrs)?;
             let key = attrs.rename.unwrap_or_else(|| inferred_wire_name(id));
-            if option_inner(&field.ty).is_some() {
-                pushes.push(quote! {
-                    if let ::core::option::Option::Some(__value) = &self.#id {
-                        __pairs.push((
-                            dreamvm_nif::__private::known_atom(#key),
-                            dreamvm_nif::Encode::encode_selected(__value, __context)?,
-                        ));
-                    }
-                });
-            } else {
-                pushes.push(quote! {
-                    __pairs.push((
-                        dreamvm_nif::__private::known_atom(#key),
-                        dreamvm_nif::Encode::encode_selected(&self.#id, __context)?,
-                    ));
-                });
-            }
+            pushes.push(selected_map_pair_push(field, &key, quote!(&self.#id)));
         }
         Ok(quote! {
             let mut __pairs = ::std::vec::Vec::new();
@@ -842,6 +826,29 @@ fn selected_encode_struct_body(
             __pairs.sort_by(|left, right| left.0.cmp(&right.0));
             __context.ordered_atom_map(&__pairs)
         })
+    }
+}
+
+/// Push one named field into an encode-side map. `value` is a reference to the
+/// field. An `Option` field omits its key when `None`: the decoder reads a
+/// present key as the inner value, so `nil` would not round-trip.
+fn selected_map_pair_push(field: &syn::Field, key: &str, value: TokenStream2) -> TokenStream2 {
+    if option_inner(&field.ty).is_some() {
+        quote! {
+            if let ::core::option::Option::Some(__value) = #value {
+                __pairs.push((
+                    dreamvm_nif::__private::known_atom(#key),
+                    dreamvm_nif::Encode::encode_selected(__value, __context)?,
+                ));
+            }
+        }
+    } else {
+        quote! {
+            __pairs.push((
+                dreamvm_nif::__private::known_atom(#key),
+                dreamvm_nif::Encode::encode_selected(#value, __context)?,
+            ));
+        }
     }
 }
 
@@ -904,12 +911,7 @@ fn selected_encode_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> 
                     let key = field_attrs
                         .rename
                         .unwrap_or_else(|| inferred_wire_name(field_id));
-                    pushes.push(quote! {
-                        __pairs.push((
-                            dreamvm_nif::__private::known_atom(#key),
-                            dreamvm_nif::Encode::encode_selected(#field_id, __context)?,
-                        ));
-                    });
+                    pushes.push(selected_map_pair_push(field, &key, quote!(#field_id)));
                 }
                 arms.push(quote! {
                     Self::#ident { #(#bindings),* } => {
