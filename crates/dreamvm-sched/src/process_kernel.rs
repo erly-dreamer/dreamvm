@@ -47441,10 +47441,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         // Capture each once for this diagnostic construction attempt.
         let diagnostic_counts = matches!(query, Query::DiagnosticInfo).then(|| {
             [
-                (
-                    "process_count",
-                    self.context.state.live_set_len() as u64,
-                ),
+                ("process_count", self.context.state.live_set_len() as u64),
                 ("atom_count", self.context.state.atom_table().len() as u64),
                 ("port_count", port_table.vm_port_count() as u64),
                 (
@@ -81551,11 +81548,7 @@ impl ProcessKernel {
     #[doc(hidden)]
     #[must_use]
     pub fn channel_alias_count_for_runtime_observation(&self) -> usize {
-        self.state()
-            .alias_registry_handle()
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+        self.state().alias_registry_len()
     }
 
     /// Clone the VM atom table handle.

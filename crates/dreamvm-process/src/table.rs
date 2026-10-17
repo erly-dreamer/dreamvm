@@ -9915,6 +9915,15 @@ impl ProcessState {
         Arc::clone(&self.alias_table)
     }
 
+    /// Return the total number of aliases in the VM registry.
+    #[doc(hidden)]
+    pub fn alias_registry_len(&self) -> usize {
+        self.alias_table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
     #[doc(hidden)]
     pub fn set_alias_registry(&mut self, registry: SharedAliasRegistry) {
         self.alias_table = registry;
