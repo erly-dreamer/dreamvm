@@ -531,3 +531,78 @@ fn two_dream_nodes_converge_pg_membership_over_the_wire() {
     a.handle.shutdown();
     b.handle.shutdown();
 }
+
+/// `erlang:disconnect_node/1` (and `LocalCluster::sever`) removes the peer from
+/// the pool; the pg host must hear about it, or the departed node's members stay
+/// in `get_members` and scope monitors never see them leave. OTP's pg removes a
+/// node's members on `{nodedown, Node}` (`pg.erl` `handle_info`).
+#[test]
+fn disconnect_node_drops_the_departed_peers_pg_members() {
+    let daemon = EpmdGuard::start();
+    let epmd_addr = daemon.addr();
+    let node_a_name = "dream_pg_dc_a@127.0.0.1";
+    let node_b_name = "dream_pg_dc_b@127.0.0.1";
+
+    let rt = runtime();
+    let mut a = build_pg_node(node_a_name, epmd_addr, rt.handle());
+    let mut b = build_pg_node(node_b_name, epmd_addr, rt.handle());
+    let node_b = NodeName::parse(node_b_name).unwrap();
+
+    let b_member_dream = b.local_member(200);
+    let b_member = b_member_dream.to_erly();
+    rt.block_on(
+        b.handle
+            .join(EtfTerm::Atom(erl_atom(GROUP)), vec![b_member_dream]),
+    )
+    .expect("B joins its local member");
+
+    rt.block_on(async {
+        let connect_a = a.node_mut().connect(&node_b);
+        let accept_b = b.node_mut().accept_one();
+        let (ca, ab) = tokio::join!(connect_a, accept_b);
+        ca.expect("A dials B via EPMD");
+        ab.expect("B accepts A");
+    });
+    for _ in 0..100 {
+        rt.block_on(async {
+            a.pump().await;
+            b.pump().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        });
+        if a.members().contains(&b_member) {
+            break;
+        }
+    }
+    assert!(
+        a.members().contains(&b_member),
+        "A learns B's member before the disconnect: {:?}",
+        a.members()
+    );
+
+    let (inbox, _events) = dreamvm_resources::DistInbox::new_in_domain(a.sched.identity_domain());
+    rt.block_on(a.node_mut().disconnect_and_fanout(&node_b, &inbox))
+        .expect("disconnect_node fan-out");
+
+    let mut dropped = false;
+    for _ in 0..100 {
+        if !a.members().contains(&b_member) {
+            dropped = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        dropped,
+        "A must drop the departed peer's pg members on disconnect. A sees: {:?}",
+        a.members()
+    );
+
+    rt.block_on(
+        b.node_mut()
+            .disconnect(&NodeName::parse(node_a_name).unwrap()),
+    );
+    a.handle.shutdown();
+    b.handle.shutdown();
+    a.node_mut().stop_listening();
+    b.node_mut().stop_listening();
+}

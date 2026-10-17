@@ -1508,7 +1508,7 @@ impl DreamNode {
             }
             for name in failed {
                 self.nodedown_fanout(&name, NodeDownCause::SendNetTickFailed, inbox)?;
-                self.pool.remove(&name);
+                self.remove_peer(&name);
             }
             change.next_aux_tick = now
                 .checked_add(change.aux_interval)
@@ -3132,6 +3132,18 @@ impl DreamNode {
         }
     }
 
+    /// Drop `peer_node` from the pool and tell the attached pg host it left, so
+    /// the host removes that node's members and notifies scope monitors. Every
+    /// pool removal goes through here; a closed host channel means the host has
+    /// already shut down and is ignored.
+    fn remove_peer(&mut self, peer_node: &NodeName) -> Option<PooledPeer> {
+        let peer = self.pool.remove(peer_node)?;
+        if let Some(host) = &self.pg_host {
+            let _ = host.peer_disconnected(peer_node);
+        }
+        Some(peer)
+    }
+
     /// Returns `true` if the pool holds a connection to the given peer.
     pub fn is_connected(&self, peer_node: &NodeName) -> bool {
         self.pool.contains_key(peer_node)
@@ -3279,10 +3291,7 @@ impl DreamNode {
             return Ok(());
         }
         self.nodedown_fanout(peer_node, NodeDownCause::ConnectionClosed, inbox)?;
-        if let Some(host) = &self.pg_host {
-            let _ = host.peer_disconnected(peer_node);
-        }
-        self.pool.remove(peer_node);
+        self.remove_peer(peer_node);
         Ok(())
     }
 
@@ -3680,7 +3689,7 @@ impl DreamNode {
     /// [`disconnect_and_fanout`](Self::disconnect_and_fanout) instead, which
     /// fires the `noconnection` fan-out C BEAM delivers.
     pub async fn disconnect(&mut self, peer_node: &NodeName) {
-        if let Some(peer) = self.pool.remove(peer_node) {
+        if let Some(peer) = self.remove_peer(peer_node) {
             let _ = peer.conn.close().await;
         }
     }
@@ -3744,7 +3753,7 @@ impl DreamNode {
         // subscriber info-field differs.
         self.retain_peer_teardown(peer_node, DistInboxNodeDownCause::Disconnect);
         self.publish_peer_teardown(peer_node, DistInboxNodeDownCause::Disconnect, inbox)?;
-        if let Some(peer) = self.pool.remove(peer_node) {
+        if let Some(peer) = self.remove_peer(peer_node) {
             let _ = peer.conn.close().await;
         }
         Ok(())
@@ -4509,10 +4518,7 @@ impl DreamNode {
         }
         for (node, cause) in pending {
             self.publish_peer_teardown(&node, cause, inbox)?;
-            if let Some(host) = &self.pg_host {
-                let _ = host.peer_disconnected(&node);
-            }
-            self.pool.remove(&node);
+            self.remove_peer(&node);
         }
         Ok(())
     }
