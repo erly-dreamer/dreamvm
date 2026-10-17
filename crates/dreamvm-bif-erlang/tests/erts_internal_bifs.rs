@@ -213,6 +213,36 @@ fn term_to_string_2_undefined_limit() {
     );
 }
 
+/// Binary diagnostics preserve OTP's quoted, escaped, numeric, and truncated forms.
+/// The expected charlists were captured from `erts_internal:term_to_string/1,2`
+/// on the pinned OTP 29.0.5.
+#[test]
+fn term_to_string_binary_rendering_and_precision_match_otp_29() {
+    let t = new_harness();
+    let charlist = |text: &str| Term::List {
+        elements: text.bytes().map(Term::SmallInteger).collect(),
+        tail: Box::new(Term::Nil),
+    };
+
+    for (input, expected) in [
+        (binary(b""), "<<>>"),
+        (binary(b"plain"), "<<\"plain\">>"),
+        (binary(b"a\"b"), "<<\"a\\\"b\">>"),
+        (binary(&[0, 1, 255]), "<<0,1,255>>"),
+    ] {
+        assert_eq!(
+            ei_call(&t, "term_to_string", &[input]).expect("term_to_string/1"),
+            charlist(expected)
+        );
+    }
+
+    assert_eq!(
+        ei_call(&t, "term_to_string", &[binary(b"abcdef"), int(4)])
+            .expect("term_to_string/2 with finite precision"),
+        charlist("<<\"abcd... ")
+    );
+}
+
 // ---------------------------------------------------------------------------
 // erts_internal:cmp_term/2
 //
