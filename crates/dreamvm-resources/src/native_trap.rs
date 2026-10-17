@@ -469,6 +469,19 @@ where
     Ok(BlockingTask { slot, producer })
 }
 
+/// Box a trap body whose leaves are Tokio receivers or join handles.
+///
+/// The scheduler polls trap futures by hand, and nothing refills the Tokio
+/// task budget while it does, so a ready receiver would report `Pending` once
+/// the surrounding task's budget is spent and strand the parked caller.
+/// Opting out of the budget keeps every leaf awaitable.
+#[doc(hidden)]
+pub fn unconstrained_trap_future(
+    body: impl Future<Output = TrapCompletion> + Send + 'static,
+) -> dreamvm_error::TrapFuture {
+    Box::pin(tokio::task::unconstrained(body))
+}
+
 /// The completion holder is `TrapCompletion::Resume` over a
 /// `Box<dyn ResumeRecipe + Send>` with cancel-on-drop: the producer thread
 /// never builds a term, touches a process word, or blocks on a runtime.
@@ -1064,6 +1077,36 @@ mod resume_tests {
                 Poll::Pending => panic!("destination-scoped blocking trap did not complete"),
             }
         }
+    }
+
+    /// A ready oneshot receiver reports `Pending` once the surrounding Tokio
+    /// task spends its cooperative budget; a trap polled by hand never gets the
+    /// budget refilled, so its body must opt out.
+    #[tokio::test]
+    async fn unconstrained_trap_future_completes_after_the_tokio_budget_is_spent() {
+        std::future::poll_fn(|_| {
+            let mut context = Context::from_waker(std::task::Waker::noop());
+            let mut spent = false;
+            for _ in 0..1024 {
+                let (sender, mut receiver) = tokio::sync::oneshot::channel::<()>();
+                sender.send(()).expect("receiver is alive");
+                if Pin::new(&mut receiver).poll(&mut context).is_pending() {
+                    spent = true;
+                    break;
+                }
+            }
+            assert!(spent, "the task budget must run out within one poll");
+
+            let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+            sender.send(()).expect("receiver is alive");
+            let mut trap = unconstrained_trap_future(async move {
+                receiver.await.expect("sender sent");
+                TrapCompletion::Resume(return_ok())
+            });
+            assert!(trap.as_mut().poll(&mut context).is_ready());
+            Poll::Ready(())
+        })
+        .await;
     }
 
     #[tokio::test]

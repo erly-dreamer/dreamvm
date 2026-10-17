@@ -491,25 +491,27 @@ fn selected_pg_trap<'call>(
     let Some(wait) = process.pg_host_request(group_argument) else {
         return raise(call, ExceptionSpec::RustPanic);
     };
-    NativeOutcome::TrapFuture(Box::pin(async move {
-        let group = match wait.wait().await {
-            Ok(Some(group)) => match dreamvm_etf::owned_to_etf(group) {
-                Ok(group) => Some(group),
-                Err(_) if read_group => None,
-                Err(_) => {
-                    return TrapCompletion::Resume(Box::new(PgResumeRecipe::badarg()));
+    NativeOutcome::TrapFuture(dreamvm_resources::native_trap::unconstrained_trap_future(
+        async move {
+            let group = match wait.wait().await {
+                Ok(Some(group)) => match dreamvm_etf::owned_to_etf(group) {
+                    Ok(group) => Some(group),
+                    Err(_) if read_group => None,
+                    Err(_) => {
+                        return TrapCompletion::Resume(Box::new(PgResumeRecipe::badarg()));
+                    }
+                },
+                Ok(None) => None,
+                Err(()) => {
+                    return TrapCompletion::Resume(Box::new(PgResumeRecipe::new(
+                        PgResumeTerminal::Host(HostRuntimeError::HostGone),
+                        &service.identity_domain,
+                    )));
                 }
-            },
-            Ok(None) => None,
-            Err(()) => {
-                return TrapCompletion::Resume(Box::new(PgResumeRecipe::new(
-                    PgResumeTerminal::Host(HostRuntimeError::HostGone),
-                    &service.identity_domain,
-                )));
-            }
-        };
-        TrapCompletion::Resume(Box::new(service.execute(request, group).await))
-    }))
+            };
+            TrapCompletion::Resume(Box::new(service.execute(request, group).await))
+        },
+    ))
 }
 
 #[bif(
