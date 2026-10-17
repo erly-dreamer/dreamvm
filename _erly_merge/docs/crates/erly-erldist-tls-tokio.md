@@ -534,6 +534,15 @@ measurements.
 
 ## Tick policy
 
+`set_tick_configuration(time, intensity)` applies an owning coordinator's
+initial kernel configuration after transport construction, before or between
+polls. It validates both inputs before changing either, preserves the
+consumed fraction of the outstanding dead-peer deadline, and supplies the
+divisor retained by later `set_net_ticktime` calls. It does not alter socket,
+handshake, write-buffer, or connection ownership. Divisors outside 4..=1000
+and intervals below one millisecond are refused without state changes.
+
+
 The live connection exposes the same `net_ticktime`, `tick_interval`, and
 `set_net_ticktime` primitives as the plaintext tokio adapter. A successful
 change preserves the connection's tick intensity, applies the new cadence to

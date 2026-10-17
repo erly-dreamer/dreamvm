@@ -544,7 +544,21 @@ impl AsyncDistState {
         &mut self,
         net_ticktime: Duration,
     ) -> Result<(), DistTokioError> {
-        let tick_interval = net_ticktime / self.tick_intensity;
+        self.set_tick_configuration(net_ticktime, self.tick_intensity)
+    }
+
+    /// Apply the coordinator's admitted tick configuration between polls.
+    pub(crate) fn set_tick_configuration(
+        &mut self,
+        net_ticktime: Duration,
+        tick_intensity: u32,
+    ) -> Result<(), DistTokioError> {
+        if !(4..=1000).contains(&tick_intensity) {
+            return Err(DistTokioError::InvalidConfig {
+                reason: "tick_intensity must be in the range 4..=1000 per dist_util.erl",
+            });
+        }
+        let tick_interval = net_ticktime / tick_intensity;
         if tick_interval < Duration::from_millis(1) {
             return Err(DistTokioError::InvalidConfig {
                 reason: "net_ticktime / tick_intensity must be at least 1ms; \
@@ -556,6 +570,7 @@ impl AsyncDistState {
         let remaining = self.not_responding_at.saturating_duration_since(now);
         self.not_responding_at = now + rescale(remaining, self.net_ticktime, net_ticktime);
         self.net_ticktime = net_ticktime;
+        self.tick_intensity = tick_intensity;
         self.tick_interval = tick_interval;
         Ok(())
     }
@@ -1210,6 +1225,55 @@ mod tests {
     ///
     /// Fail-when-reverted: leave `tick_interval` untouched in
     /// `set_net_ticktime` and the middle assertion fires.
+    #[test]
+    fn selected_tick_configuration_is_atomic_and_preserves_later_divisor() {
+        let mut state = make_state_with_flags(DFlags::default().set(DFlag::Published));
+        state.not_responding_at = Instant::now() + Duration::from_secs(30);
+        state.last_write_at = Instant::now() - Duration::from_secs(1);
+        state
+            .set_tick_configuration(Duration::from_secs(20), 100)
+            .expect("admit the coordinator's tick configuration");
+        assert_eq!(state.net_ticktime, Duration::from_secs(20));
+        assert_eq!(state.tick_intensity, 100);
+        assert_eq!(state.tick_interval, Duration::from_millis(200));
+        assert!(state.should_send_tick());
+        let remaining = state
+            .not_responding_at
+            .saturating_duration_since(Instant::now());
+        assert!(remaining > Duration::from_secs(9) && remaining <= Duration::from_secs(10));
+
+        let before = (
+            state.net_ticktime,
+            state.tick_intensity,
+            state.tick_interval,
+            state.not_responding_at,
+        );
+        for (time, intensity) in [
+            (Duration::from_secs(20), 0),
+            (Duration::from_secs(20), 1001),
+            (Duration::from_millis(99), 100),
+        ] {
+            assert!(matches!(
+                state.set_tick_configuration(time, intensity),
+                Err(DistTokioError::InvalidConfig { .. })
+            ));
+            assert_eq!(
+                (
+                    state.net_ticktime,
+                    state.tick_intensity,
+                    state.tick_interval,
+                    state.not_responding_at
+                ),
+                before
+            );
+        }
+        state
+            .set_net_ticktime(Duration::from_secs(10))
+            .expect("change only the time");
+        assert_eq!(state.tick_intensity, 100);
+        assert_eq!(state.tick_interval, Duration::from_millis(100));
+    }
+
     #[test]
     fn set_net_ticktime_moves_the_tick_decision_onto_the_new_cadence() {
         let mut state = make_state_with_flags(DFlags::default().set(DFlag::Published));

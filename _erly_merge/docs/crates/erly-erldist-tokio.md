@@ -477,6 +477,15 @@ per-connection footprint on a large mesh.
 
 ### Live net-ticktime changes
 
+`set_tick_configuration(time, intensity)` applies an owning coordinator's
+initial kernel configuration after transport construction, before or between
+polls. It validates both inputs before changing either, preserves the
+consumed fraction of the outstanding dead-peer deadline, and supplies the
+divisor retained by later `set_net_ticktime` calls. It does not alter socket,
+handshake, write-buffer, or connection ownership. Divisors outside 4..=1000
+and intervals below one millisecond are refused without state changes.
+
+
 `ConnectOptions::net_ticktime` / `AcceptOptions::net_ticktime` are
 the *initial* value, not a frozen one.
 `DistConnection::set_net_ticktime` changes it on an established

@@ -206,6 +206,28 @@ where
         self.state.set_net_ticktime(net_ticktime)
     }
 
+    /// Apply the owning coordinator's time and divisor between polls.
+    ///
+    /// Use this when the coordinator admits its initial kernel configuration
+    /// after transport construction. Both values become effective together;
+    /// the outstanding dead-peer deadline keeps the same consumed fraction.
+    /// Subsequent [`Self::set_net_ticktime`] calls retain this divisor.
+    /// This does not run OTP's fleet-level ticktime transition protocol.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistTokioError::InvalidConfig`] when the divisor is outside
+    /// 4..=1000 or the derived interval is below one millisecond. No state is
+    /// changed on refusal.
+    pub fn set_tick_configuration(
+        &mut self,
+        net_ticktime: std::time::Duration,
+        tick_intensity: u32,
+    ) -> Result<(), DistTokioError> {
+        self.state
+            .set_tick_configuration(net_ticktime, tick_intensity)
+    }
+
     /// Encode and QUEUE a message for transmission WITHOUT flushing to the socket
     /// (the accumulating-producer seam).
     ///
