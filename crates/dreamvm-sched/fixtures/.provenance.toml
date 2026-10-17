@@ -11,7 +11,7 @@ generated_at     = "2026-10-17T03:53:10Z"
 git_commit       = "040a08f89cb2262e16e55613fa626977081529d5"
 
 [sources]
-dreamvm_boot_driver = "e1e22aff0c30456b9d9efc497bb328ebd13784565730ff6986393c1d0a3347b1"
+dreamvm_boot_driver = "693b20d50c3242c2d53eb27491214346bcb6ced37d4daa0a827d4b406304cfa9"
 dreamvm_dist_ac = "19f01924b82eec3b728ec577167f3f3299582f09ab3f665ed3f23bce7a61f8ce"
 dreamvm_native_apply = "3a4cb17b1b54152532612ed9e7c528eba879380f7d5234af13c250866e4f280e"
 dreamvm_net_kernel = "a26f644c65e087bfc95f457a3ee5f433066456c0610331c41ebb8cee26470f23"
