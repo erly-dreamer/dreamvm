@@ -1276,11 +1276,15 @@ impl dreamvm_error::ResumeRecipe for TtySelectResumeRecipe {
 /// readable (including HUP/EOF, which epoll reports as readable so the
 /// subsequent `read(2)` can observe the close), `false` when the fd
 /// cannot be registered with the reactor (reactor shutdown).
+///
+/// epoll refuses regular files and `/dev/null` with `EPERM`. ERTS moves such an
+/// fd to its fallback pollset where it is always ready, so it counts as
+/// readable here too and the following `read(2)` returns data or EOF.
 async fn await_readable(fd: BorrowedFd<'_>) -> bool {
     let async_fd = match tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE)
     {
         Ok(a) => a,
-        Err(_) => return false,
+        Err(error) => return error.raw_os_error() == Some(libc::EPERM),
     };
     async_fd.readable().await.is_ok()
 }
@@ -2919,6 +2923,21 @@ impl dreamvm_error::ResumeRecipe for TinfoResumeRecipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_regular_file_is_always_readable() {
+        use std::io::Write;
+        use std::os::fd::AsFd;
+
+        let mut file = tempfile::tempfile().expect("temp file");
+        file.write_all(b"io:format(\"from_file~n\").\n")
+            .expect("fill");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        assert!(runtime.block_on(await_readable(file.as_fd())));
+    }
 
     #[test]
     fn selected_write_keeps_otp_iovec_error_boundary() {
