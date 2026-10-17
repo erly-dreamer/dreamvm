@@ -199,7 +199,10 @@ records left afterward participate in the ordinary actual-reason exit fanout.
 The modern nonzero `UNLINK_ID` acknowledgement remains connection-owned. The
 connection retires the exact `(local, remote)` link pair before handing the
 unlink event to the scheduler, then emits one `UNLINK_ID_ACK` after the event
-is accepted by the persistent inbox. The scheduler applies the local unlink
+is accepted by the persistent inbox. While a segmented send owns the write
+head the acknowledgement stays queued on the connection and is written by the
+next `backstop_flush`; a busy output queue never closes the connection. The
+scheduler applies the local unlink
 but emits no second acknowledgement, including when a later process exit
 releases that queued signal. A future process-owned cutover must migrate both
 the live and exit-queued paths together rather than add an exit-only carrier.

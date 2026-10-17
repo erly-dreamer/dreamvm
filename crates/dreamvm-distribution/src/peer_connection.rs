@@ -195,6 +195,11 @@ pub struct PeerConnection {
     retained_destination: Option<VmIdentityDomain>,
     retained_head: Option<DistEvent>,
     retained_projection: Option<PreparedInboundEvent>,
+    /// `UNLINK_ID_ACK` frames owed to the peer. The transport refuses ordinary
+    /// enqueues while a segmented send owns its write head, and OTP never
+    /// refuses a control signal for queue state, so a refused acknowledgement
+    /// waits here for the next flush rather than closing the connection.
+    pending_unlink_acks: std::collections::VecDeque<DistMessage>,
 }
 
 /// Admission failure for an identity-only group-leader control.
@@ -569,6 +574,7 @@ impl PeerConnection {
             retained_destination: None,
             retained_head: None,
             retained_projection: None,
+            pending_unlink_acks: std::collections::VecDeque::new(),
         }
     }
 
@@ -716,6 +722,9 @@ impl PeerConnection {
     /// with WouldBlock tolerated). A transport write error surfaces as `Err`; the
     /// caller folds it to a peer close exactly as a failed `poll`/`send` would.
     ///
+    /// Also emits any `UNLINK_ID_ACK` that an inbound `UNLINK_ID` could not
+    /// write while a segmented send owned the write head.
+    ///
     /// # Errors
     ///
     /// Returns `DistError::DynamicNameAdoptionPending` if this connection is
@@ -727,7 +736,7 @@ impl PeerConnection {
         self.conn.try_flush()?;
         self.out_queue
             .reconcile_flushed(self.conn.pending_write_bytes() as u64);
-        Ok(())
+        self.flush_pending_unlink_acks()
     }
 
     /// Set this connection's `+zdbbl` distribution buffer busy limit (bytes).
@@ -1165,6 +1174,11 @@ impl PeerConnection {
             }
             _ => None,
         };
+        if acknowledgement.is_some() {
+            self.pending_unlink_acks
+                .try_reserve(1)
+                .map_err(|_| DistError::InboundStorageCapacity)?;
+        }
         let monitor_exit = projection.monitor_exit.clone();
         let links = &mut self.dist_links;
         let monitors = &mut self.dist_monitors;
@@ -1231,17 +1245,44 @@ impl PeerConnection {
         drop(retired_monitor);
         self.retained_projection = None;
         self.retained_head = None;
-        if let Some((id, from, to)) = acknowledgement
-            && let Err(error) = self.dispatch_control(DistMessage::UnlinkIdAck { id, from, to })
-        {
-            match error {
-                DistError::Connection(_) | DistError::Tls(_) => {
-                    return Ok((pushed, Some(NodeDownCause::ConnectionClosed)));
+        if let Some((id, from, to)) = acknowledgement {
+            self.pending_unlink_acks
+                .push_back(DistMessage::UnlinkIdAck { id, from, to });
+            if let Err(error) = self.flush_pending_unlink_acks() {
+                match error {
+                    DistError::Connection(_) | DistError::Tls(_) => {
+                        return Ok((pushed, Some(NodeDownCause::ConnectionClosed)));
+                    }
+                    other => return Err(other),
                 }
-                other => return Err(other),
             }
         }
         Ok((pushed, None))
+    }
+
+    /// Write every owed `UNLINK_ID_ACK` the transport will accept now, oldest
+    /// first. A full or streaming write head leaves the rest queued for the
+    /// next flush; any other transport failure is returned.
+    fn flush_pending_unlink_acks(&mut self) -> Result<(), DistError> {
+        while !self.pending_unlink_acks.is_empty() && !self.conn.has_pending_prepared_write() {
+            let Some(ack) = self.pending_unlink_acks.front().cloned() else {
+                break;
+            };
+            match self.dispatch_control(ack) {
+                Ok(()) => {}
+                Err(
+                    DistError::Connection(erly_erldist_tokio::DistTokioError::WriteBufferFull {
+                        ..
+                    })
+                    | DistError::Tls(erly_erldist_tls_tokio::TlsDistTokioError::WriteBufferFull {
+                        ..
+                    }),
+                ) => break,
+                Err(error) => return Err(error),
+            }
+            self.pending_unlink_acks.pop_front();
+        }
+        Ok(())
     }
 
     fn reserve_inbound_relationship(

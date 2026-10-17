@@ -1033,6 +1033,103 @@ async fn improper_spawn_argument_list_closes_only_the_carrying_peer() {
     assert!(receiver.drain().is_empty());
 }
 
+// OTP never refuses a control signal for output-queue state. While a large
+// prepared send still owns the adapter head, the transport refuses ordinary
+// enqueues; an inbound UNLINK_ID arriving then must keep the connection and
+// emit its acknowledgement once the head has drained.
+#[tokio::test]
+async fn unlink_ack_waits_for_a_streaming_prepared_send_instead_of_closing() {
+    use std::time::Duration;
+
+    use erly_erldist::PreencodedEtfTerm;
+
+    let (mut peer, mut server_connection) = connected_test_peer().await;
+    let atom_table = Arc::new(AtomTable::default());
+    let domain = distributed_identity("unlink-ack-wait-client@127.0.0.1", 1);
+    let local = domain.mint_pid(11, 0).unwrap();
+    let remote = ErlPid::new(Atom::known("server@127.0.0.1"), 22, 0, 2);
+    peer.dist_links.insert(local.clone(), remote.clone());
+    let (inbox, receiver) = DistInbox::new_in_domain(domain);
+    peer.bind_inbound_domain(inbox.identity_domain()).unwrap();
+
+    // The server stays silent, so the socket backs up and the prepared frame
+    // remains installed at the adapter head.
+    for _ in 0..64 {
+        let payload_len = 64_u32 * 1024;
+        let mut payload = Vec::with_capacity(payload_len as usize + 5);
+        payload.push(109);
+        payload.extend_from_slice(&payload_len.to_be_bytes());
+        payload.resize(payload_len as usize + 5, 0x5a);
+        let payload = PreencodedEtfTerm::try_from_chunks(vec![payload.into_boxed_slice()])
+            .expect("one valid BINARY_EXT body");
+        let frame = peer
+            .prepare_selected_preencoded_send(PreparedDistSend::new(
+                local.to_erly(),
+                PreparedDistSendTarget::Pid {
+                    pid: remote.clone(),
+                    priority: false,
+                },
+                None,
+                payload,
+            ))
+            .expect("the selected payload frames within the peer budget");
+        peer.commit_selected_prepared_send(frame, None, || Ok::<_, core::convert::Infallible>(()))
+            .expect("the accumulating selected path must not fail on a stalled peer");
+        if peer.has_pending_selected_prepared_write() {
+            break;
+        }
+    }
+    assert!(
+        peer.has_pending_selected_prepared_write(),
+        "the probe must leave a prepared frame at the adapter head"
+    );
+
+    let outcome = peer
+        .route_events_to_inbox(
+            vec![DistEvent::Message(Box::new(DistMessage::UnlinkId {
+                id: 37,
+                from: remote.clone(),
+                to: local.to_erly(),
+            }))],
+            &inbox,
+            &atom_table,
+        )
+        .await
+        .expect("route the unlink while the head streams");
+    assert_eq!(outcome.routed, 1);
+    assert_eq!(
+        outcome.closed, None,
+        "a busy output queue is not a dead connection"
+    );
+    assert!(matches!(
+        receiver.drain().as_slice(),
+        [DreamDistEvent::Unlink { id: 37, .. }]
+    ));
+
+    let mut acknowledged = false;
+    for _ in 0..200 {
+        for event in server_connection
+            .poll_with_timeout(Duration::from_millis(20))
+            .await
+            .expect("the live server drains the prepared send")
+        {
+            if let DistEvent::Message(message) = event
+                && matches!(*message, DistMessage::UnlinkIdAck { id: 37, .. })
+            {
+                acknowledged = true;
+            }
+        }
+        peer.backstop_flush().expect("flush the peer");
+        if acknowledged {
+            break;
+        }
+    }
+    assert!(
+        acknowledged,
+        "the acknowledgement follows once the head drains"
+    );
+}
+
 // A peer that sends UNLINK_ID and immediately closes produces a poll batch
 // carrying both the message and a `Closed` event. Routing the message tries
 // to write the optimistic UNLINK_ID_ACK to the now-dead socket; that write
