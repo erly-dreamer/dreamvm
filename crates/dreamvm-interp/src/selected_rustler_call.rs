@@ -763,6 +763,131 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 }
 
+/// Why a callback terminal could not be sealed.
+enum RustlerTerminalFailure {
+    /// Reservation was refused; a later attempt may succeed.
+    Allocation,
+    /// The result exceeds a fixed admission budget; every attempt fails alike.
+    Capacity,
+    /// The result could not be planned for another reason.
+    Dispatch,
+}
+
+impl RustlerTerminalFailure {
+    fn into_stateless(self) -> ResidentStatelessBifFailure {
+        match self {
+            Self::Allocation | Self::Capacity => ResidentStatelessBifFailure::HolderAllocation,
+            Self::Dispatch => ResidentStatelessBifFailure::Dispatch,
+        }
+    }
+}
+
+/// Seal the callback's terminal, raising `system_limit` for a result that no
+/// admission budget can hold: it fails the same way on every retry, so
+/// reporting it as a transient reservation refusal would loop the caller.
+fn seal_rustler_terminal(
+    arguments: &[std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>],
+    outcome: &dreamvm_bif_traits::NifCallOutcome,
+    module: &'static str,
+    function: &'static str,
+) -> Result<(dreamvm_nif::SelectedEncodeRecipe, bool, u8), ResidentStatelessBifFailure> {
+    match rustler_terminal_recipe(arguments, outcome, module, function) {
+        Err(RustlerTerminalFailure::Capacity) => rustler_terminal_recipe(
+            arguments,
+            &dreamvm_bif_traits::NifCallOutcome::Raise(std::sync::Arc::new(
+                dreamvm_bif_traits::NifCallTermDocument::Atom(erly_symbols::Atom::known(
+                    "system_limit",
+                )),
+            )),
+            module,
+            function,
+        ),
+        sealed => sealed,
+    }
+    .map_err(RustlerTerminalFailure::into_stateless)
+}
+
+/// Plan the return value, or the exception for any other outcome.
+fn rustler_terminal_recipe(
+    arguments: &[std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>],
+    outcome: &dreamvm_bif_traits::NifCallOutcome,
+    module: &'static str,
+    function: &'static str,
+) -> Result<(dreamvm_nif::SelectedEncodeRecipe, bool, u8), RustlerTerminalFailure> {
+    use dreamvm_bif_traits::{NifCallOutcome as Outcome, NifCallTermDocument as Document};
+    let (recipe, raises, reason_code) = match outcome {
+        Outcome::Return(document) => (
+            dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(document),
+            false,
+            0,
+        ),
+        outcome => {
+            let (reason, code) = match outcome {
+                Outcome::Raise(reason) => (reason.clone(), 0),
+                Outcome::BadArg => (
+                    std::sync::Arc::new(Document::Atom(erly_symbols::Atom::known("badarg"))),
+                    3,
+                ),
+                Outcome::Panicked => (
+                    std::sync::Arc::new(Document::Atom(erly_symbols::Atom::known("nif_panicked"))),
+                    0,
+                ),
+                Outcome::Return(_) => unreachable!("returns use the first terminal branch"),
+            };
+            let mut args = Vec::new();
+            args.try_reserve_exact(arguments.len())
+                .map_err(|_| RustlerTerminalFailure::Allocation)?;
+            args.extend(arguments.iter().cloned());
+            let mut roles = Vec::new();
+            roles
+                .try_reserve_exact(4)
+                .map_err(|_| RustlerTerminalFailure::Allocation)?;
+            roles.push(reason);
+            roles.push(std::sync::Arc::new(Document::Atom(
+                erly_symbols::Atom::known(module),
+            )));
+            roles.push(std::sync::Arc::new(Document::Atom(
+                erly_symbols::Atom::known(function),
+            )));
+            roles.push(std::sync::Arc::new(Document::flat_list(
+                args,
+                std::sync::Arc::new(Document::Nil),
+            )));
+            let document = std::sync::Arc::new(Document::Tuple(roles));
+            (
+                dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&document),
+                true,
+                code,
+            )
+        }
+    };
+    let recipe = recipe.map_err(|failure| {
+        let (owned, rejection, incident) = failure.into_parts();
+        drop(owned);
+        let failure = match (incident.is_none(), rejection) {
+            (true, Some(dreamvm_nif::SelectedEncodeRejection::Storage)) => {
+                RustlerTerminalFailure::Allocation
+            }
+            (
+                true,
+                Some(dreamvm_nif::SelectedEncodeRejection::Plan(
+                    dreamvm_term::RegionSetTermBuildRejection::Allocation,
+                )),
+            ) => RustlerTerminalFailure::Allocation,
+            (
+                true,
+                Some(dreamvm_nif::SelectedEncodeRejection::Plan(
+                    dreamvm_term::RegionSetTermBuildRejection::Capacity,
+                )),
+            ) => RustlerTerminalFailure::Capacity,
+            _ => RustlerTerminalFailure::Dispatch,
+        };
+        drop(incident);
+        failure
+    })?;
+    Ok((recipe, raises, reason_code))
+}
+
 impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Seal an actual callback terminal once and retain its source roles across installs.
     #[doc(hidden)]
@@ -787,74 +912,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if !effects.is_empty() {
             return Err(ResidentStatelessBifFailure::Dispatch);
         }
-        use dreamvm_bif_traits::{NifCallOutcome as Outcome, NifCallTermDocument as Document};
-        let (recipe, raises, reason_code) = match outcome {
-            Outcome::Return(document) => (
-                dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(document),
-                false,
-                0,
-            ),
-            outcome => {
-                let (reason, code) = match outcome {
-                    Outcome::Raise(reason) => (reason.clone(), 0),
-                    Outcome::BadArg => (
-                        std::sync::Arc::new(Document::Atom(erly_symbols::Atom::known("badarg"))),
-                        3,
-                    ),
-                    Outcome::Panicked => (
-                        std::sync::Arc::new(Document::Atom(erly_symbols::Atom::known(
-                            "nif_panicked",
-                        ))),
-                        0,
-                    ),
-                    Outcome::Return(_) => unreachable!("returns use the first terminal branch"),
-                };
-                let mut args = Vec::new();
-                args.try_reserve_exact(arguments.len())
-                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-                args.extend(arguments.iter().cloned());
-                let mut roles = Vec::new();
-                roles
-                    .try_reserve_exact(4)
-                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-                roles.push(reason);
-                roles.push(std::sync::Arc::new(Document::Atom(
-                    erly_symbols::Atom::known(module),
-                )));
-                roles.push(std::sync::Arc::new(Document::Atom(
-                    erly_symbols::Atom::known(function),
-                )));
-                roles.push(std::sync::Arc::new(Document::flat_list(
-                    args,
-                    std::sync::Arc::new(Document::Nil),
-                )));
-                let document = std::sync::Arc::new(Document::Tuple(roles));
-                (
-                    dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&document),
-                    true,
-                    code,
-                )
-            }
-        };
-        let recipe = recipe.map_err(|failure| {
-            let (owned, rejection, incident) = failure.into_parts();
-            drop(owned);
-            let resource = incident.is_none()
-                && matches!(
-                    rejection,
-                    Some(dreamvm_nif::SelectedEncodeRejection::Storage)
-                        | Some(dreamvm_nif::SelectedEncodeRejection::Plan(
-                            dreamvm_term::RegionSetTermBuildRejection::Allocation
-                                | dreamvm_term::RegionSetTermBuildRejection::Capacity
-                        ))
-                );
-            drop(incident);
-            if resource {
-                ResidentStatelessBifFailure::HolderAllocation
-            } else {
-                ResidentStatelessBifFailure::Dispatch
-            }
-        })?;
+        let (recipe, raises, reason_code) =
+            seal_rustler_terminal(arguments, outcome, module, function)?;
         let (owned, plan) = recipe.into_parts();
         holder.stage = ResidentRustlerCallStage::Terminal {
             raises,
@@ -1347,5 +1406,46 @@ impl crate::resident_owner_transfer::Custody for ResidentRustlerCallStage {
             }
             _ => panic!("custody storage must match its unchanged source stage"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_bif_traits::{NifCallOutcome, NifCallTermDocument as Document};
+    use std::sync::Arc;
+
+    fn binary_keyed_map(keys: u32) -> Arc<Document> {
+        let pairs = (0..keys)
+            .map(|key| {
+                let mut bytes = vec![0_u8; 30];
+                bytes[..4].copy_from_slice(&key.to_be_bytes());
+                (
+                    Arc::new(Document::Binary(bytes.into())),
+                    Arc::new(Document::Nil),
+                )
+            })
+            .collect();
+        Arc::new(Document::Map(pairs))
+    }
+
+    #[test]
+    fn a_result_within_the_admission_budget_returns() {
+        let (_, raises, _) =
+            seal_rustler_terminal(&[], &NifCallOutcome::Return(binary_keyed_map(15)), "m", "f")
+                .expect("a small map seals");
+        assert!(!raises);
+    }
+
+    #[test]
+    fn a_result_past_the_admission_budget_raises_instead_of_retrying() {
+        let (_, raises, _) = seal_rustler_terminal(
+            &[],
+            &NifCallOutcome::Return(binary_keyed_map(20_000)),
+            "m",
+            "f",
+        )
+        .expect("a deterministic capacity refusal seals as an exception");
+        assert!(raises);
     }
 }
