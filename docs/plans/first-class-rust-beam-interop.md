@@ -360,6 +360,10 @@ the actual private wrapper module, local type, callable arity, and opaque
 environment holder. Rust labels can be separate diagnostics; do not forge a
 user module, expose opaque Rust fields as an invented environment, or introduce
 a third `fun_info(type)` into pure-BEAM behavior.
+The reported local-fun pid and ETF creator follow pinned OTP's init-process
+projection through DREAM's existing VM identity anchor. `node.fun` therefore
+needs VM construction authority, not a fabricated constructor pid or helper
+process for reflection.
 
 Wrapper generation admission and purge remain real. Dormant funs do not
 automatically retain executable code. Executing calls retain the selected
