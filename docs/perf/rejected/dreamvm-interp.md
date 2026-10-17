@@ -143,3 +143,116 @@
   fallback workloads. There is no fixed percentage threshold; compare the
   complete current behavior with A/A controls and checked BEAM-compatible
   results.
+
+## Inline-capable binary-match destinations
+
+- **Idea:** Store transient destination coordinates in the existing
+  `SmallVec<[Register; 4]>` answer representation from admission onward,
+  avoiding the intermediate `Vec` and its conversion. The candidate was a
+  direct-crate, default-off `dreamvm-interp/binary-match-inline-destinations`
+  feature. The retained `ResidentBinaryMatchAnswer` was already inline-capable;
+  the candidate changed producer storage and removed its conversion step.
+- **Verdict:** **slower on this workload set:** paired-median cycles were
+  higher on all three binary rows.
+  Reject the candidate for this workload set. It lowered instructions and
+  peak RSS on the binary rows, but paired-median cycles were higher on all
+  three; paired-median child CPU was higher on `bin_match` and `ws_header`,
+  with `utf16` essentially flat. The arithmetic control also had higher
+  pooled child CPU.
+  This is a measured resource trade, not an established general application
+  result. The feature and producer branch were removed; the independent
+  real-BEAM consumer remains for future comparisons.
+- **Scope and method:** The owning `dreamvm-interp` Harness benchmark called
+  one committed BEAM runner per selected mode. Each runner made 65,536 calls,
+  checked each result inside BEAM, and returned a fixed call count and digest.
+  Rows were `arith` (control), `bin_match`, `utf16`, and `ws_header`. Each
+  baseline and candidate was an ordinary optimized owning-crate bench binary,
+  with the same consumer feature enabled; the candidate added only the direct
+  implementation feature. No facade forwarding, test-observability,
+  diagnostics, or fault-injection feature was enabled. The normalized Cargo
+  artifact multisets differed only by that implementation feature.
+
+  ```sh
+  cargo bench -p dreamvm-interp --bench binary_match_admission \
+    --features binary-match-admission-consumer --no-run \
+    --message-format=json-render-diagnostics -j 2
+  cargo bench -p dreamvm-interp --bench binary_match_admission \
+    --features binary-match-admission-consumer,binary-match-inline-destinations \
+    --no-run --message-format=json-render-diagnostics -j 2
+  python3 scripts/perf-fixed-compare.py \
+    --baseline /home/dhedlund/audrey/dreamvm/orchestration/interp-f0014-owning-consumer-2026-10-17/ordinary-builds/off/binary_match_admission \
+    --candidate /home/dhedlund/audrey/dreamvm/orchestration/interp-f0014-owning-consumer-2026-10-17/ordinary-builds/on/binary_match_admission \
+    --cpu 1 --output <row.json> --reps 7 --peak-rss \
+    --task-cpu wait4-total --env RUST_LOG=warn \
+    --env TMPDIR=/home/dhedlund/dream-slot-2-disk/tmp -- <mode>
+  ```
+
+  The last command was run once per mode in an initial and an extension
+  block, changing `<mode>` to `arith`, `bin_match`, `utf16`, and `ws_header`
+  and using a distinct output path for every run. Each row in each block had
+  two warmups, seven A/A pairs, and seven interleaved A/B pairs. All 240 child
+  runs, including warmups, exited successfully, and each full output matched its
+  pinned-OTP control byte-for-byte. Pair deltas are `(ON / OFF - 1) × 100`;
+  signs count pairs where ON was lower, higher, or tied. Values are pooled
+  medians across the 14 pairs; negative means lower measured cost.
+
+  | Workload | Child CPU | Instructions | Cycles | Peak RSS |
+  | --- | ---: | ---: | ---: | ---: |
+  | `arith` | +0.3338% (6/8/0) | +0.0036% (7/7/0) | +0.4851% (5/9/0) | -0.1889% (9/5/0) |
+  | `bin_match` | +0.6159% (3/11/0) | -0.4485% (14/0/0) | +0.6574% (2/12/0) | -0.9824% (14/0/0) |
+  | `utf16` | -0.0024% (7/7/0) | -0.4417% (14/0/0) | +0.2473% (2/12/0) | -0.9273% (12/2/0) |
+  | `ws_header` | +0.6195% (2/12/0) | -0.2774% (14/0/0) | +0.4199% (0/14/0) | -1.2707% (14/0/0) |
+
+  Same-binary A/A paired-median deltas (lower/higher/tied signs) were:
+
+  | Workload | Child CPU | Instructions | Cycles | Peak RSS |
+  | --- | ---: | ---: | ---: | ---: |
+  | `arith` | -0.2491% (7/7/0) | -0.0076% (9/5/0) | +0.0914% (7/7/0) | +0.1346% (7/7/0) |
+  | `bin_match` | -0.0711% (8/6/0) | +0.0002% (6/8/0) | +0.0976% (6/8/0) | -0.0457% (7/6/1) |
+  | `utf16` | -0.0965% (8/6/0) | -0.0007% (9/5/0) | -0.0994% (8/6/0) | -0.2701% (9/5/0) |
+  | `ws_header` | +0.2241% (5/9/0) | -0.0065% (9/5/0) | +0.1582% (3/11/0) | +0.2389% (4/10/0) |
+
+  The candidate lowered instructions and peak RSS across all 14 pairs on
+  `bin_match` and `ws_header`; `utf16` also had lower instructions in 14/14
+  and lower peak RSS in 12/14. Cycles were higher in 12/14 pairs for both
+  `bin_match` and `utf16`, and in 14/14 for `ws_header`. Child CPU was higher
+  in 11/14 pairs for `bin_match` and 12/14 for `ws_header`; `utf16` split
+  evenly. The arithmetic control had effectively unchanged instructions.
+  The AA values show ordinary run-to-run variation, so these measurements do
+  not justify an application-wide speed or memory claim. The original UTF-16
+  outlier remains in the sample; no observations were excluded. Host monitoring
+  sampled at one-second intervals and cannot resolve frequency or contention
+  during each short child run.
+- **Evidence (2026-10-17 CEST, UTC 16):** The frozen OFF and ON ELF SHA-256
+  values were
+  `7fe68bbb35df486eceb62d17dbfdf025a1299d3d3144c9720af63973a2442579` and
+  `381bd1b1834f7b3c76b2a4c6df8fc46d29d0e7a5eaa4c56b051c4a9924aef1a5`.
+  The source snapshot and binaries were frozen at campaign start and kept
+  unchanged through the extension block. The current repository tip is not the
+  measured source. Measurements ran on Linux 7.2.2 x86_64 with an Intel Core
+  Ultra 9 285HX, `perf` 7.2.2-1, CPU 1 pinned,
+  and the `powersave` governor. CPU 1 frequency varied from about 0.8 to
+  5.4 GHz. The host was not idle during the initial block; extension snapshots
+  showed light overall load with brief activity. No samples were excluded.
+  Instructions and cycles include the `perf-fixed-compare.py` wrapper
+  process. Wait4 child CPU combines user and system CPU, and peak RSS is for
+  the measured child; no wall-time or separate user/system result is reported.
+  Raw records and the frozen artifacts remain in
+  `/home/dhedlund/audrey/dreamvm/orchestration/interp-f0014-owning-consumer-2026-10-17`;
+  the frozen candidate source is preserved in
+  `/home/dhedlund/audrey/dreamvm/orchestration/slot-2-f14-preservation-2026-10-17/agent-slot-2.bundle`.
+- **Source:** The baseline fallibly gathers coordinates in an exactly-sized
+  `Vec<Register>`, then converts it to the retained `SmallVec` answer. The
+  candidate passed that `SmallVec` directly with a spill-aware capacity check:
+
+  ```text
+  baseline: Vec::try_reserve_exact + extend -> SmallVec::from_vec
+  candidate: SmallVec destinations -> resident preparation
+  ```
+
+  The feature and producer branch were deleted after rejection. The fixed
+  consumer and baseline admission regression remain.
+- **Reopen when:** A representative real-BEAM consumer shows this storage
+  change reducing CPU or cycles without moving cost to other common rows.
+  There is no fixed percentage threshold; compare the complete baseline and
+  candidate with the same fixed inputs and A/A controls.

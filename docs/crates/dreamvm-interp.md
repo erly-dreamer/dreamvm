@@ -3435,15 +3435,28 @@ publication retain their original error/debit and destination ordering. A
 capacity miss enters the existing stateless moving path, which requalifies the
 original request instead of retaining a source loan across collection or yield.
 
-The private direct-crate `binary-match-inline-destinations` feature compares
-canonical destination admission using inline-capable storage with its original
-Vec input and conversion. Both paths retain the same inline-capable match
-answer and exact reservation, snapshot, retry and debit ordering. Fitting
-ordinary BsMatch already uses that answer storage and is an unchanged control.
-The private peer changes transient producer storage and storage-dispatch work;
-its allocation reduction alone does not establish a performance improvement.
-The spill/alias/refusal law qualifies admission only, not executed matching,
-collection, allocation faults or a real capacity-fallback workload.
+Ordinary BsMatch admission gathers transient destination coordinates in a
+fallible Vec, checks exact capacity before preparing the retained holder, and
+converts that Vec into the holder's inline-capable answer storage. A later
+capacity fallback reconstructs the transient Vec fallibly before canonical
+preparation. Admission preserves destination order, aliases, refusal
+precedence, and opcode debit. The focused admission test checks those
+constructed holder invariants; it does not exercise matching, collection,
+allocator refusal, or the runtime capacity-fallback path.
+
+`dreamvm-test-fixtures/sources/binary_match_admission.erl` defines four fixed
+real-BEAM rows: arithmetic control, grouped `bin_match:sum_words/1`, UTF-16
+matching with a bit tail, and `bin_match:ws_header/1`. Each exported runner
+makes 65,536 leaf calls in BEAM, checks every result there, and returns the
+call count with its small result-derived digest. The explicit-mode escript and
+the owning `binary_match_admission` Harness consumer invoke the selected runner
+once after loading the same committed fixtures. The consumer feature is
+independent of the production implementation and keeps these fixed rows
+available for future baseline comparisons. The script takes its mode and
+fixture directory explicitly so OTP and DREAM can use the same inputs. These
+rows do not by themselves prove a particular lowered destination count or an
+observed capacity-fallback event; inspect the compiled fixture and actual
+consumer path before attributing work to either.
 
 Ordinary inline Bif and GcBif sites can invoke their original stateless body
 inside the current process term lender after exact request qualification.

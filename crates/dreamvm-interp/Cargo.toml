@@ -7,8 +7,8 @@ license.workspace = true
 description = "DREAM's BEAM bytecode interpreter and scheduler handoff layer"
 
 [features]
-# Private measured canonical binary-match destination-storage peer; no forwarding.
-binary-match-inline-destinations = []
+# Owning Interp consumer for fixed real-BEAM binary-match rows; no forwarding.
+binary-match-admission-consumer = []
 # Private Bif0 consumer of original lowered table hints; no forwarding.
 bif0-dispatch-hints = []
 # Private consumer wiring for the owning backend's scoped term component.
@@ -178,6 +178,11 @@ tracing-subscriber = { workspace = true }
 [[bench]]
 name = "dispatch"
 harness = false
+
+[[bench]]
+name = "binary_match_admission"
+harness = false
+required-features = ["binary-match-admission-consumer"]
 
 [lints.rust]
 # dreamvm-interp is safe Rust. The ADR 0009 unsafe deviation (the

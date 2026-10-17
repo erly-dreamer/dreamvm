@@ -16742,22 +16742,12 @@ enum ResidentBinaryMatchOperation {
     },
 }
 
-// Canonical admission owns Vec storage unless the private storage peer is selected.
-#[cfg(not(feature = "binary-match-inline-destinations"))]
+// Canonical admission owns Vec storage.
 type BinaryMatchDestinations = Vec<Register>;
-#[cfg(feature = "binary-match-inline-destinations")]
-type BinaryMatchDestinations = smallvec::SmallVec<[Register; 4]>;
 
 macro_rules! binary_match_destinations {
     ($($destination:expr),+ $(,)?) => {{
-        #[cfg(not(feature = "binary-match-inline-destinations"))]
-        {
-            Vec::from([$($destination),+])
-        }
-        #[cfg(feature = "binary-match-inline-destinations")]
-        {
-            smallvec::smallvec![$($destination),+]
-        }
+        Vec::from([$($destination),+])
     }};
 }
 
@@ -32899,7 +32889,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         // The exact original opcode remains borrowed. Canonical preparation
         // takes its ordinary snapshots again, before any destination publishes.
-        #[cfg(not(feature = "binary-match-inline-destinations"))]
         let preparation = (|| {
             let mut destinations = Vec::new();
             destinations
@@ -32914,14 +32903,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 answer.operation,
             )
         })();
-        #[cfg(feature = "binary-match-inline-destinations")]
-        let preparation = self.prepare_resident_binary_match(
-            core::slice::from_ref(ctx),
-            answer.destinations,
-            *fail,
-            owner.shared_dispatch_borrow(),
-            answer.operation,
-        );
         match preparation {
             Err(InterpError::StatelessBifDispatchRequested { request }) => Ok(Some(request)),
             Err(error) => {
@@ -32978,16 +32959,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         owner: ExecutionModuleDispatchBorrow,
         operation: ResidentBinaryMatchOperation,
     ) -> Result<(), InterpError> {
-        if inputs.is_empty() || destinations.is_empty() || {
-            #[cfg(not(feature = "binary-match-inline-destinations"))]
-            {
-                destinations.capacity() != destinations.len()
-            }
-            #[cfg(feature = "binary-match-inline-destinations")]
-            {
-                destinations.spilled() && destinations.capacity() != destinations.len()
-            }
-        } {
+        if inputs.is_empty()
+            || destinations.is_empty()
+            || destinations.capacity() != destinations.len()
+        {
             return Err(ResidentStatelessBifFailure::HolderAllocation.into());
         }
         for destination in &destinations {
@@ -33001,16 +32976,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let answer = ResidentBinaryMatchAnswer {
             operation,
             input_count: inputs.len(),
-            destinations: {
-                #[cfg(not(feature = "binary-match-inline-destinations"))]
-                {
-                    smallvec::SmallVec::from_vec(destinations)
-                }
-                #[cfg(feature = "binary-match-inline-destinations")]
-                {
-                    destinations
-                }
-            },
+            destinations: smallvec::SmallVec::from_vec(destinations),
             cursor_update: None,
         };
         let operands = (0..total).map(|ordinal| {
@@ -88835,8 +88801,6 @@ mod tests {
         let mut spilled = BinaryMatchDestinations::new();
         spilled.try_reserve_exact(destinations.len()).unwrap();
         spilled.extend(destinations);
-        #[cfg(feature = "binary-match-inline-destinations")]
-        assert!(spilled.spilled());
         assert_eq!(spilled.capacity(), spilled.len());
         assert!(matches!(
             process.prepare_resident_binary_match(
@@ -88877,10 +88841,7 @@ mod tests {
             let destinations = if nonexact_spill {
                 let mut backing = Vec::with_capacity(8);
                 backing.extend([Register::Y(0); 5]);
-                #[cfg(not(feature = "binary-match-inline-destinations"))]
                 let spilled = backing;
-                #[cfg(feature = "binary-match-inline-destinations")]
-                let spilled = smallvec::SmallVec::<[Register; 4]>::from_vec(backing);
                 assert_ne!(spilled.capacity(), spilled.len());
                 spilled
             } else {

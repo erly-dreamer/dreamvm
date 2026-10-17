@@ -584,6 +584,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "bin_match",
     // Sub-byte BitBinary match tails.
     "bin_match_bits",
+    // Fixed real-BEAM binary-match consumer loops used by Interp qualification.
+    "binary_match_admission",
     // Bit-syntax sweep: float-segment match rejects NaN / +/-inf.
     "bs_float_match",
     // Dynamic standalone match-side field-size classification.
