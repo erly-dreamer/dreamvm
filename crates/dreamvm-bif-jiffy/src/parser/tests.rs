@@ -14,6 +14,8 @@ enum Value {
     String(Vec<u8>),
     Int(String),
     Float(f64),
+    /// A number beyond a finite double; `jiffy:decode/2` raises on it.
+    Range(Vec<u8>),
     Array(Vec<Value>),
     Object(Vec<(Vec<u8>, Value)>),
 }
@@ -36,6 +38,16 @@ fn unhex(text: &str) -> Vec<u8> {
 }
 
 impl Value {
+    /// The first out-of-range number `finish_decode` meets in the finished value.
+    fn first_range(&self) -> Option<&[u8]> {
+        match self {
+            Value::Range(text) => Some(text),
+            Value::Array(items) => items.iter().find_map(Value::first_range),
+            Value::Object(pairs) => pairs.iter().find_map(|(_, value)| value.first_range()),
+            _ => None,
+        }
+    }
+
     fn render(&self, out: &mut String) {
         match self {
             Value::Null => out.push_str("null"),
@@ -52,6 +64,10 @@ impl Value {
             Value::Float(value) => {
                 out.push_str("f:");
                 out.push_str(&dreamvm_term::format_float(*value));
+            }
+            Value::Range(text) => {
+                out.push_str("range:");
+                out.push_str(&hex(text));
             }
             Value::Array(items) => {
                 out.push('[');
@@ -83,8 +99,6 @@ impl Value {
 /// Fold parser events into a value the way the BIF's result stack does.
 struct Builder {
     stack: Vec<Value>,
-    keys: Vec<Vec<u8>>,
-    range_fault: Option<Vec<u8>>,
 }
 
 impl Builder {
@@ -101,17 +115,11 @@ impl Builder {
                         Value::Int(String::from_utf8(text).expect("ascii digits"))
                     }
                     Scalar::Float(value) => Value::Float(value),
-                    Scalar::OutOfRange(text) => {
-                        self.range_fault.get_or_insert(text);
-                        Value::Null
-                    }
+                    Scalar::OutOfRange(text) => Value::Range(text),
                 };
                 self.stack.push(value);
             }
-            Event::Key(name) => {
-                self.keys.push(name.clone());
-                self.stack.push(Value::String(name));
-            }
+            Event::Key(name) => self.stack.push(Value::String(name)),
             Event::CloseArray { len } => {
                 let items = self.stack.split_off(self.stack.len() - len);
                 self.stack.push(Value::Array(items));
@@ -138,11 +146,7 @@ impl Builder {
 fn decode(input: &[u8], mode: &str) -> String {
     let (dedupe, trailer) = (mode == "dedupe", mode == "trailer");
     let mut parser = Parser::new(dedupe);
-    let mut builder = Builder {
-        stack: Vec::new(),
-        keys: Vec::new(),
-        range_fault: None,
-    };
+    let mut builder = Builder { stack: Vec::new() };
     loop {
         match parser.step(input, usize::MAX) {
             Ok(Step::Event(event)) => builder.apply(event),
@@ -155,11 +159,11 @@ fn decode(input: &[u8], mode: &str) -> String {
         Ok(rest) => rest,
         Err(failure) => return fault(failure),
     };
-    if let Some(text) = builder.range_fault {
-        return format!("range:{}", hex(&text));
+    let value = builder.stack.pop().expect("one document value");
+    if let Some(text) = value.first_range() {
+        return format!("range:{}", hex(text));
     }
     let mut out = String::new();
-    let value = builder.stack.pop().expect("one document value");
     match rest {
         Some(at) => {
             out.push_str("trailer(");

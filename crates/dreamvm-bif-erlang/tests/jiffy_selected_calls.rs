@@ -262,3 +262,12 @@ fn return_maps_reports_the_first_out_of_range_member_in_key_order() {
         range("3e400")
     );
 }
+
+/// A value that rounds to zero is flagged out of range by the NIF, and
+/// jiffy's Erlang wrapper recomputes it as `IVal * math:pow(10, EVal)`.
+#[test]
+fn an_underflowing_number_follows_the_wrappers_arithmetic() {
+    let harness = harness();
+    decode(&harness, b"[0.00000024703282e-317, 1e-400]", &[])
+        .expect_value(list(vec![float(5.0e-324), float(0.0)]));
+}

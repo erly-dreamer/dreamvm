@@ -574,10 +574,22 @@ impl Parser {
                 Err(_) => Scalar::BigInt(copy_text(text)?),
             });
         }
-        match as_str.parse::<f64>() {
-            Ok(value) if value.is_finite() => Ok(Scalar::Float(value)),
-            _ => Ok(Scalar::OutOfRange(copy_text(text)?)),
+        let nearest = as_str.parse::<f64>().unwrap_or(f64::INFINITY);
+        let underflow = nearest == 0.0
+            && text
+                .split(|b| matches!(b, b'e' | b'E'))
+                .next()
+                .is_some_and(|mantissa| mantissa.iter().any(|b| (b'1'..=b'9').contains(b)));
+        if nearest.is_finite() && !underflow {
+            return Ok(Scalar::Float(nearest));
         }
+        // jiffy's decoder flags a value that overflows or rounds to zero as
+        // out of range and its Erlang wrapper converts it with `IVal *
+        // math:pow(10, EVal)`; keep that arithmetic, including its rounding.
+        Ok(match wrapper_float(as_str) {
+            Some(value) => Scalar::Float(value),
+            None => Scalar::OutOfRange(copy_text(text)?),
+        })
     }
 
     /// Resolve the end of the document once [`Step::Finished`] was returned.
@@ -601,6 +613,19 @@ impl Parser {
         }
         Ok(trailer)
     }
+}
+
+/// `jiffy:finish_decode/1` for a number the NIF reported as out of range.
+///
+/// `None` is the `{range, Text}` error: an overflowing power of ten or product.
+fn wrapper_float(text: &str) -> Option<f64> {
+    let Some((mantissa, exponent)) = text.split_once(['e', 'E']) else {
+        return text.parse::<f64>().ok().filter(|value| value.is_finite());
+    };
+    let exponent: i64 = exponent.parse().ok()?;
+    let scale = 10f64.powf(exponent as f64);
+    let product = mantissa.parse::<f64>().ok()? * scale;
+    (scale.is_finite() && product.is_finite()).then_some(product)
 }
 
 fn copy_text(text: &[u8]) -> Result<Vec<u8>, Failure> {
