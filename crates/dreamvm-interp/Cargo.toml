@@ -16,6 +16,8 @@ binary-match-inline-destinations = []
 # Private measured skip of gathered-vector reservation for non-short-circuit
 # And/Or expression frames; no forwarding.
 skip-and-or-gathered-reservation = []
+# Private fixed-work real-ETS consumer for the And/Or reservation candidate.
+selected-call-trace-and-or-bench = []
 # Private Bif0 consumer of original lowered table hints; no forwarding.
 bif0-dispatch-hints = []
 # Private consumer wiring for the owning backend's scoped term component.
@@ -195,6 +197,11 @@ required-features = ["binary-match-admission-consumer"]
 name = "map_update_effective_operands"
 harness = false
 required-features = ["map-update-effective-operands-consumer"]
+
+[[bench]]
+name = "selected_call_trace_and_or"
+harness = false
+required-features = ["selected-call-trace-and-or-bench"]
 
 [lints.rust]
 # dreamvm-interp is safe Rust. The ADR 0009 unsafe deviation (the

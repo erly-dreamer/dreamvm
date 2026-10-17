@@ -83,6 +83,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "eprof_driver",
     // Runtime match-spec nesting and validation differential, invoked as main([]).
     "ets_match_spec_nesting_probe",
+    // Populated ETS match-spec And/Or evaluator consumer. Source:
+    // sources/f52_match_spec_and_or.erl.
+    "f52_match_spec_and_or",
     // fprof differential driver: runs the OTP `fprof` profiler over its own
     // go/1 + helper/1 via the live tracer-process path (fprof:profile([start]) +
     // fprof:trace([start, {tracer, Pid}, ...]) + return_to tracing with the
