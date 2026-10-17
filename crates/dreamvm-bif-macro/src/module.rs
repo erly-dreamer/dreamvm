@@ -105,20 +105,45 @@ impl Parse for BifModule {
 
 impl BifModule {
     pub(crate) fn expand(mut self) -> TokenStream2 {
-        for item in &mut self.items {
-            if let Item::Fn(f) = item {
-                for attr in &mut f.attrs {
-                    if attr.path().is_ident("bif")
-                        && let Err(e) = stamp_bif_attr(attr, &self.module, self.capability.as_ref())
-                    {
-                        return e.to_compile_error();
-                    }
-                }
-            }
+        if let Err(e) = stamp_items(&mut self.items, &self.module, self.capability.as_ref()) {
+            return e.to_compile_error();
         }
         let items = &self.items;
         quote! { #(#items)* }
     }
+}
+
+/// Stamp every `#[bif]` in `items`, however the attribute path is spelled
+/// (`#[bif]`, `#[dreamvm_bif_macro::bif]`, ...), including inside inline
+/// modules, so no callback escapes the block's module and capability.
+fn stamp_items(
+    items: &mut [Item],
+    module: &LitStr,
+    capability: Option<&LitStr>,
+) -> syn::Result<()> {
+    for item in items {
+        match item {
+            Item::Fn(f) => {
+                for attr in &mut f.attrs {
+                    if attr
+                        .path()
+                        .segments
+                        .last()
+                        .is_some_and(|s| s.ident == "bif")
+                    {
+                        stamp_bif_attr(attr, module, capability)?;
+                    }
+                }
+            }
+            Item::Mod(m) => {
+                if let Some((_, inner)) = &mut m.content {
+                    stamp_items(inner, module, capability)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Splice the block's hoisted keys into one `#[bif]` attribute.
