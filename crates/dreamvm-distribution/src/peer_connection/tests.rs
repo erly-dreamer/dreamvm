@@ -996,6 +996,43 @@ async fn inbound_link_exit_retires_the_pair_but_exit2_does_not() {
     assert_eq!(receiver.drain().len(), 4);
 }
 
+// A frame the receiver cannot represent is a fault of the carrying connection.
+// It must close that connection, not leave the head retained where every later
+// poll retries it and the node coordinator's routing loop errors out before it
+// reaches the peers after it.
+#[tokio::test]
+async fn improper_spawn_argument_list_closes_only_the_carrying_peer() {
+    let (mut peer, _server_connection) = connected_test_peer().await;
+    let atom_table = Arc::new(AtomTable::default());
+    let domain = distributed_identity("spawn-fault-client@127.0.0.1", 1);
+    let server = Atom::known("server@127.0.0.1");
+    let (inbox, receiver) = DistInbox::new_in_domain(domain);
+    peer.bind_inbound_domain(inbox.identity_domain()).unwrap();
+
+    let outcome = peer
+        .route_events_to_inbox(
+            vec![DistEvent::Message(Box::new(DistMessage::SpawnRequest {
+                request_id: ErlRef::new(server.clone(), 2, &[1, 0, 0]).unwrap(),
+                from: ErlPid::new(server.clone(), 22, 0, 2),
+                group_leader: ErlPid::new(server, 23, 0, 2),
+                module: "erlang".parse().unwrap(),
+                function: "display".parse().unwrap(),
+                arity: 1,
+                arg_list: EtfTerm::SmallInteger(1),
+                options: erly_erldist::SpawnOptList::proper(Vec::new()),
+                trace_token: None,
+            }))],
+            &inbox,
+            &atom_table,
+        )
+        .await
+        .expect("a malformed spawn request is a connection fault, not a routing error");
+
+    assert_eq!(outcome.routed, 0);
+    assert_eq!(outcome.closed, Some(NodeDownCause::BadFrame));
+    assert!(receiver.drain().is_empty());
+}
+
 // A peer that sends UNLINK_ID and immediately closes produces a poll batch
 // carrying both the message and a `Closed` event. Routing the message tries
 // to write the optimistic UNLINK_ID_ACK to the now-dead socket; that write

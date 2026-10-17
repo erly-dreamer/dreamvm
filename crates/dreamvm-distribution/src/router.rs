@@ -735,9 +735,12 @@ fn summarize_global_arg(t: &erly_etf::Term) -> String {
 /// # Errors
 ///
 /// Returns [`DistError::AtomCapExceeded`] when the atom table is full and the
-/// peer tried to intern a new atom via an inbound frame. Any other conversion
-/// error (unsupported shape, decode failure) is mapped to `Ok(false)` so
-/// routing of subsequent messages in the batch is not aborted.
+/// peer tried to intern a new atom via an inbound frame. Returns
+/// [`DistError::UnsupportedTermShape`] or [`DistError::InboundTermUnbuildable`]
+/// for a frame the receiver cannot represent; the carrying
+/// [`PeerConnection`](crate::PeerConnection) closes that connection. A stale
+/// pid or an unregistered name is mapped to `Ok(false)` so routing of
+/// subsequent messages in the batch is not aborted.
 pub fn collect_dist_events(
     msg: &DistMessage,
     atom_table: &Arc<AtomTable>,
@@ -1356,7 +1359,6 @@ pub(crate) fn prepare_dist_event_for_recipient(
             group_leader,
             module,
             function,
-            arity,
             arg_list,
             options,
             ..
@@ -1404,32 +1406,38 @@ pub(crate) fn prepare_dist_event_for_recipient(
                                 }));
                             }
                         };
+                        // OTP's `erts_internal:dist_spawn_init/1` ignores the MFA
+                        // arity and runs `erlang:apply(M, F, Args)` on the list as
+                        // sent, so the argument count is the list length. An
+                        // improper list would exit `badarg` in the child after the
+                        // spawn reply; DREAM instead closes the carrying
+                        // connection, which only a non-conforming peer can provoke.
+                        //
                         // LIST_EXT tails may themselves be proper lists. The selected
                         // encoder emits one cons per segment, so count the entire
                         // spine without changing the original decoded source.
                         let mut remaining = arg_list;
-                        let mut argument_count = Some(0usize);
-                        let arguments_are_exact = loop {
+                        let mut argument_count = 0usize;
+                        let proper_arguments = loop {
                             match remaining {
-                                erly_etf::Term::Nil => {
-                                    break argument_count == usize::try_from(*arity).ok();
-                                }
+                                erly_etf::Term::Nil => break true,
                                 erly_etf::Term::List { elements, tail } => {
-                                    argument_count = argument_count
-                                        .and_then(|count| count.checked_add(elements.len()));
-                                    if argument_count.is_none() {
+                                    let Some(count) = argument_count.checked_add(elements.len())
+                                    else {
                                         break false;
-                                    }
+                                    };
+                                    argument_count = count;
                                     remaining = tail.as_ref();
                                 }
                                 _ => break false,
                             }
                         };
-                        if !arguments_are_exact {
-                            return Err(DistError::UnsupportedTermShape {
-                                reason: "SPAWN_REQUEST argument list does not match MFA arity",
-                            });
-                        }
+                        let arity = u32::try_from(argument_count)
+                            .ok()
+                            .filter(|_| proper_arguments)
+                            .ok_or(DistError::UnsupportedTermShape {
+                                reason: "SPAWN_REQUEST argument list is not a proper list",
+                            })?;
                         let arguments = match compile_selected_etf_recipe(
                             arg_list,
                             atom_table,
@@ -1445,7 +1453,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
                             Some(arguments) => SelectedInboundDistSpawnRequest::Build {
                                 module: module.clone(),
                                 function: function.clone(),
-                                arity: *arity,
+                                arity,
                                 arguments: Arc::new(arguments),
                                 options,
                             },
@@ -2779,10 +2787,15 @@ mod tests {
         let DistMessage::SpawnRequest { arity, .. } = &mut message else {
             unreachable!()
         };
+        // OTP applies the argument list as sent and ignores the MFA arity.
         *arity = 1;
+        assert!(collect_dist_events(&message, &at, &tx).unwrap());
         assert!(matches!(
-            collect_dist_events(&message, &at, &tx),
-            Err(DistError::UnsupportedTermShape { .. })
+            rx.drain().as_slice(),
+            [DistEvent::SpawnRequest {
+                request: SelectedInboundDistSpawnRequest::Build { arity: 2, .. },
+                ..
+            }]
         ));
         let DistMessage::SpawnRequest {
             arity, arg_list, ..

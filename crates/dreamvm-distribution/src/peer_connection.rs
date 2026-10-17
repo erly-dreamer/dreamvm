@@ -1118,6 +1118,14 @@ impl PeerConnection {
                 Err(DistError::AtomCapExceeded) => {
                     return Ok((false, Some(NodeDownCause::ConnectionClosed)));
                 }
+                Err(DistError::UnsupportedTermShape { reason }) => {
+                    tracing::warn!(
+                        peer = %peer_node,
+                        reason,
+                        "dist: malformed inbound control message; closing connection"
+                    );
+                    return Ok((false, Some(NodeDownCause::BadFrame)));
+                }
                 Err(DistError::InboundTermUnbuildable) => {
                     tracing::warn!(
                         peer = %peer_node,
