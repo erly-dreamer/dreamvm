@@ -204,6 +204,10 @@ struct DecodeOptions {
     return_trailer: bool,
     dedupe_keys: bool,
     bytes_per_red: u32,
+    /// A list cell of the option list was read.
+    listed: bool,
+    /// The options are not a list, which no clause of `jiffy:decode/2` takes.
+    not_a_list: bool,
 }
 
 impl Default for DecodeOptions {
@@ -213,6 +217,8 @@ impl Default for DecodeOptions {
             return_trailer: false,
             dedupe_keys: false,
             bytes_per_red: DEFAULT_BYTES_PER_RED,
+            listed: false,
+            not_a_list: false,
         }
     }
 }
@@ -231,15 +237,28 @@ enum OptionProgress {
 fn parse_options(
     context: &mut YieldingResumeContext<'_>,
     cursor: YieldingRootId,
-    target: OptionTarget<'_>,
+    mut target: OptionTarget<'_>,
 ) -> Result<OptionProgress, YieldingResumeFailure> {
     let head = match context.pop_list_root(cursor)? {
-        YieldingListCell::Cons { head } => head,
+        YieldingListCell::Cons { head } => {
+            if let OptionTarget::Decode(options, _) = &mut target {
+                options.listed = true;
+            }
+            head
+        }
         YieldingListCell::Nil => {
             context.release_root(cursor)?;
             return Ok(OptionProgress::Done);
         }
         YieldingListCell::Improper => {
+            // The wrapper's `decode/2` guards `is_list(Options)`, an improper
+            // list passes it, and the NIF stops reading at the improper tail.
+            // `encode/2` hands its options to `lists:member/2`, which rejects both.
+            if let OptionTarget::Decode(options, _) = &mut target {
+                options.not_a_list = !options.listed;
+                context.release_root(cursor)?;
+                return Ok(OptionProgress::Done);
+            }
             context.raise_badarg()?;
             return Ok(OptionProgress::Raised);
         }
@@ -331,14 +350,26 @@ fn slice_reductions(work: usize, bytes_per_red: u32) -> u32 {
         .expect("one selected jiffy slice is bounded")
 }
 
-fn positive_small_u32(
+/// jiffy's `enif_get_uint`: a non-negative integer that fits 32 bits.
+fn uint32(
     context: &mut YieldingResumeContext<'_>,
     value: YieldingRootId,
 ) -> Result<Option<u32>, YieldingResumeFailure> {
     Ok(context
         .small_integer(value)?
-        .and_then(|value| u32::try_from(value).ok())
-        .filter(|value| *value != 0))
+        .and_then(|value| u32::try_from(value).ok()))
+}
+
+/// Bytes per reduction for `{bytes_per_red, N}` or `{bytes_per_iter, N}`.
+///
+/// jiffy clamps a zero to one, and counts an iteration as 4,000 reductions.
+fn bytes_per_red(name: &str, count: u32) -> u32 {
+    let bytes = if name == "bytes_per_iter" {
+        count / REDUCTIONS_PER_SLICE as u32
+    } else {
+        count
+    };
+    bytes.max(1)
 }
 
 fn parse_tuple_option(
@@ -349,20 +380,23 @@ fn parse_tuple_option(
 ) -> Result<bool, YieldingResumeFailure> {
     match (name, target) {
         ("bytes_per_red" | "bytes_per_iter", OptionTarget::Encode(options)) => {
-            let Some(value) = positive_small_u32(context, value)? else {
+            let Some(count) = uint32(context, value)? else {
                 return Ok(false);
             };
-            options.bytes_per_red = value;
+            options.bytes_per_red = bytes_per_red(name, count);
             Ok(true)
         }
         ("bytes_per_red" | "bytes_per_iter", OptionTarget::Decode(options, _)) => {
-            let Some(value) = positive_small_u32(context, value)? else {
+            let Some(count) = uint32(context, value)? else {
                 return Ok(false);
             };
-            options.bytes_per_red = value;
+            options.bytes_per_red = bytes_per_red(name, count);
             Ok(true)
         }
         ("null_term", OptionTarget::Decode(_, null_term)) => {
+            if context.atom_identity(value)?.is_none() {
+                return Ok(false);
+            }
             let replacement = context.retain_root(value)?;
             context.release_root(*null_term)?;
             *null_term = replacement;
@@ -908,6 +942,8 @@ struct DecodeContinuation {
     input: Option<YieldingRootId>,
     flatten: Vec<IodataPiece>,
     bytes: Vec<u8>,
+    /// Whether the next flattened piece is the call's data argument itself.
+    at_data: bool,
     parser: Option<Parser>,
     /// Per result, the number jiffy's `finish_decode` reaches first in that
     /// value when it is not a finite double. Parallel to `results`.
@@ -933,6 +969,7 @@ impl DecodeContinuation {
             input: Some(input),
             flatten: Vec::new(),
             bytes: Vec::new(),
+            at_data: true,
             parser: None,
             faults: Vec::new(),
             trailer: Vec::new(),
@@ -979,6 +1016,7 @@ impl DecodeContinuation {
             let Some(mut piece) = self.flatten.pop() else {
                 return Ok(None);
             };
+            let is_data = std::mem::take(&mut self.at_data);
             if let Some(len) = context.binary_len(piece.root)? {
                 let allowance = limit.saturating_sub(self.bytes.len() - start);
                 let take = len.saturating_sub(piece.offset).min(allowance.max(1));
@@ -1021,18 +1059,33 @@ impl DecodeContinuation {
                         context.release_root(piece.root)?;
                         continue;
                     }
-                    context.raise_error(&[], |builder, roots| {
-                        debug_assert!(roots.is_empty());
-                        let reason = builder.atom(erly_symbols::Atom::known("function_clause"))?;
-                        builder.select_result(reason)
-                    })?;
-                    return Ok(Some(YieldingBifStep::Complete { reductions: 1 }));
+                    // The wrapper has no clause for data that is neither a
+                    // binary nor a list; bad content inside a list fails
+                    // `iolist_to_binary/1` first.
+                    return if is_data {
+                        Self::raise_atom(context, "function_clause").map(Some)
+                    } else {
+                        context.raise_badarg()?;
+                        Ok(Some(YieldingBifStep::Complete { reductions: 1 }))
+                    };
                 }
             }
         }
         Ok(Some(YieldingBifStep::Yielded {
             reductions: self.reductions(self.bytes.len() - start),
         }))
+    }
+
+    fn raise_atom(
+        context: &mut YieldingResumeContext<'_>,
+        reason: &'static str,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.raise_error(&[], move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let reason = builder.atom(erly_symbols::Atom::known(reason))?;
+            builder.select_result(reason)
+        })?;
+        Ok(YieldingBifStep::Complete { reductions: 1 })
     }
 
     /// Release every value built so far, then raise jiffy's `{Position, Kind}`.
@@ -1476,6 +1529,9 @@ impl YieldingBifContinuation for DecodeContinuation {
             if let Some(step) = self.flatten_slice(context, limit)? {
                 return Ok(step);
             }
+        }
+        if self.options.not_a_list {
+            return Self::raise_atom(context, "function_clause");
         }
         if !self.parsed {
             let mut parser = self

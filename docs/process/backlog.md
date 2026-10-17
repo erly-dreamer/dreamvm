@@ -765,6 +765,15 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   answer, and audit the other `ResidentOps` read/write sites that `expect` on the
   same `Err` (`visit_any_process*` and about 115 callers).
 
+- **jiffy `copy_strings` and sub-binary decoding.** jiffy returns decoded
+  strings as sub-binaries of the input unless `copy_strings` is set, so a small
+  string keeps the whole input alive. DREAM always builds an owned copy and
+  accepts `copy_strings` as a no-op. A sub-binary result would need the
+  continuation to build windows over the retained input binary, but the decoder
+  flattens an iolist into a private buffer first, so only a plain binary input
+  could share storage. Decide whether the saved copy is worth a second string
+  path before changing it.
+
 - **`os:set_signal(Sig, default)` after the signal was armed.** OTP restores
   `SIG_DFL` through `sigaction`. DREAM stops forwarding and disarms its watcher,
   but Tokio keeps the libc handler it installed for the life of the process

@@ -66,9 +66,14 @@ encodes as `{"foo":1}` and decodes with `return_maps` as
 - `copy_strings`;
 - `{bytes_per_red, N}` and `{bytes_per_iter, N}`.
 
-Unknown, malformed, or improper option lists raise `badarg`. The byte-count
-options validate a non-negative integer. `copy_strings` has no observable
-effect because DREAM already creates owned binaries.
+Unknown or malformed options raise `badarg`, as do `{null_term, T}` with a
+non-atom `T` and a byte-count option that is not a 32-bit non-negative integer.
+Like jiffy's wrapper, `decode/2` raises `function_clause` when the options are
+not a list and accepts an improper list, ignoring everything from its tail;
+`encode/2` raises `badarg` for both. Decode data that is neither a binary nor a
+list raises `function_clause`; bad content inside an iolist raises `badarg`.
+`copy_strings` has no observable effect because DREAM already creates owned
+binaries.
 
 Encode and decode use the byte-count options to set their resumable slice size.
 The default is ten bytes per reduction; `bytes_per_iter` is converted using

@@ -229,10 +229,8 @@ fn range(text: &str) -> Term {
 fn a_dropped_out_of_range_member_does_not_raise() {
     let harness = harness();
     let json = br#"{"a":1e400,"a":1}"#;
-    decode(&harness, json, &["return_maps"]).expect_value(Term::Map(vec![(
-        binary("a"),
-        Term::SmallInteger(1),
-    )]));
+    decode(&harness, json, &["return_maps"])
+        .expect_value(Term::Map(vec![(binary("a"), Term::SmallInteger(1))]));
     decode(&harness, json, &["dedupe_keys"])
         .expect_value(object(vec![(binary("a"), Term::SmallInteger(1))]));
     assert_eq!(
@@ -270,4 +268,131 @@ fn an_underflowing_number_follows_the_wrappers_arithmetic() {
     let harness = harness();
     decode(&harness, b"[0.00000024703282e-317, 1e-400]", &[])
         .expect_value(list(vec![float(5.0e-324), float(0.0)]));
+}
+
+fn decode_with(harness: &Harness, data: Term, options: Term) -> CallResult {
+    call(harness, "decode", &[data, options])
+}
+
+fn tuple_option(name: &str, value: Term) -> Term {
+    Term::Tuple(vec![atom(name), value])
+}
+
+fn one() -> Term {
+    list(vec![Term::SmallInteger(1)])
+}
+
+#[test]
+fn byte_count_options_accept_zero_and_reject_what_is_not_a_uint32() {
+    let harness = harness();
+    let json = || Term::Binary(b"[1]".to_vec());
+    for name in ["bytes_per_red", "bytes_per_iter"] {
+        for count in [Term::SmallInteger(0), Term::Integer(i32::MAX)] {
+            decode_with(&harness, json(), list(vec![tuple_option(name, count)]))
+                .expect_value(one());
+        }
+        for bad in [Term::Integer(-1), atom("x")] {
+            assert_eq!(
+                error_reason(decode_with(
+                    &harness,
+                    json(),
+                    list(vec![tuple_option(name, bad)])
+                )),
+                atom("badarg"),
+                "{name}"
+            );
+        }
+    }
+    call(
+        &harness,
+        "encode",
+        &[
+            one(),
+            list(vec![tuple_option("bytes_per_red", Term::SmallInteger(0))]),
+        ],
+    )
+    .expect_value(binary("[1]"));
+}
+
+#[test]
+fn null_term_must_be_an_atom() {
+    let harness = harness();
+    let null = || Term::Binary(b"[null]".to_vec());
+    assert_eq!(
+        error_reason(decode_with(
+            &harness,
+            null(),
+            list(vec![tuple_option("null_term", Term::SmallInteger(5))])
+        )),
+        atom("badarg")
+    );
+    decode_with(
+        &harness,
+        null(),
+        list(vec![tuple_option("null_term", atom("foo"))]),
+    )
+    .expect_value(list(vec![atom("foo")]));
+}
+
+/// `jiffy:decode/2` only checks `is_list(Options)`; the NIF stops reading at an
+/// improper tail. Anything else matches no clause of the wrapper.
+#[test]
+fn decode_option_list_shapes_follow_the_wrapper() {
+    let harness = harness();
+    let json = || Term::Binary(b"[1]".to_vec());
+    decode_with(
+        &harness,
+        json(),
+        Term::List {
+            elements: vec![atom("return_maps")],
+            tail: Box::new(atom("foo")),
+        },
+    )
+    .expect_value(one());
+    for options in [
+        atom("foo"),
+        Term::SmallInteger(3),
+        Term::Tuple(vec![atom("a")]),
+    ] {
+        assert_eq!(
+            error_reason(decode_with(&harness, json(), options)),
+            atom("function_clause")
+        );
+    }
+}
+
+/// `iolist_to_binary/1` runs first for a list, so bad list content is a
+/// `badarg`; data that is neither binary nor list has no wrapper clause.
+#[test]
+fn decode_data_shapes_follow_the_wrapper() {
+    let harness = harness();
+    for data in [
+        Term::List {
+            elements: vec![Term::Binary(b"1".to_vec())],
+            tail: Box::new(atom("foo")),
+        },
+        list(vec![Term::Integer(256)]),
+        list(vec![Term::Integer(-1)]),
+        list(vec![list(vec![Term::Binary(b"1".to_vec())]), atom("foo")]),
+    ] {
+        assert_eq!(
+            error_reason(decode_with(&harness, data, Term::Nil)),
+            atom("badarg")
+        );
+    }
+    for data in [atom("foo"), Term::SmallInteger(5)] {
+        assert_eq!(
+            error_reason(decode_with(&harness, data, Term::Nil)),
+            atom("function_clause")
+        );
+    }
+    decode_with(
+        &harness,
+        list(vec![
+            Term::Binary(b"[1,".to_vec()),
+            list(vec![Term::SmallInteger(b'2'), Term::Binary(b"]".to_vec())]),
+        ]),
+        Term::Nil,
+    )
+    .expect_value(list(vec![Term::SmallInteger(1), Term::SmallInteger(2)]));
 }
