@@ -642,3 +642,63 @@ fn selected_native_spawn_atom(args: BifArgs<'_>, index: usize) -> Result<Atom, E
         Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
     }
 }
+
+/// Project immutable launch input for the original loaded auth bootstrap.
+///
+/// This private boot bridge never reads managed cookie state. Cookie queries
+/// continue through the actual registered auth process, including during init.
+#[dreamvm_bif_macro::bif(
+    module = "dreamvm_boot_driver",
+    name = "auth_launch_initialization",
+    arity = 0,
+    cost = 1
+)]
+pub fn bif_auth_launch_initialization_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    use crate::vm_registries::{AuthLaunchInitialization, CookieProjectionError};
+    let seed = {
+        let vm = crate::vm_registries::current_or_fallback();
+        let store = vm.cookies.read();
+        match store {
+            Ok(store) => store.auth_launch.get().cloned(),
+            Err(_) => Some(Err(CookieProjectionError::Unavailable)),
+        }
+    };
+    let seed = match seed {
+        Some(Ok(seed)) => seed,
+        Some(Err(error)) => {
+            let spec = match error {
+                CookieProjectionError::InvalidCookie => ExceptionSpec::Badarg,
+                CookieProjectionError::Unavailable => ExceptionSpec::SystemLimit,
+            };
+            return call.raise(spec).expect("auth launch refusal terminal");
+        }
+        None => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("auth launch absent terminal");
+        }
+    };
+    match call.return_built(args, &[], move |builder| {
+        let value = match seed {
+            AuthLaunchInitialization::Otp => builder.atom(Atom::known("otp"))?,
+            AuthLaunchInitialization::Configured { cookie, peers } => {
+                let cookie = builder.atom(cookie)?;
+                let mut rows = builder.nil()?;
+                for (node, cookie) in peers.iter().rev() {
+                    let node = builder.atom(node.clone())?;
+                    let cookie = builder.atom(cookie.clone())?;
+                    let row = builder.tuple(&[node, cookie])?;
+                    rows = builder.cons(row, rows)?;
+                }
+                builder.tuple(&[cookie, rows])?
+            }
+        };
+        builder.select(value)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_resource_info_install_failure(call, rejection),
+    }
+}
