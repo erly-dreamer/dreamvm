@@ -394,7 +394,14 @@ fn read_eddsa_key(args: BifArgs<'_>, index: usize) -> Result<(String, Vec<u8>), 
 }
 
 fn read_rsa_private(args: BifArgs<'_>, index: usize) -> Result<rsa::RsaPrivateKey, PkeyFailure> {
-    let parts = read_binary_list(args, index, 16)?;
+    rsa_private_from_parts(&read_binary_list(args, index, 16)?)
+}
+
+/// `[E, N, D]` or `[E, N, D, P, Q | _]`. Without primes the `rsa` crate
+/// recovers them with big-integer arithmetic that panics on a zero `N` or `D`,
+/// so those are rejected here with the errors OpenSSL raises (a zero `D` is
+/// checked first, as `crypto:sign(rsa, _, _, [65537, 0, 0])` shows).
+fn rsa_private_from_parts(parts: &[Vec<u8>]) -> Result<rsa::RsaPrivateKey, PkeyFailure> {
     if parts.len() < 3 {
         return Err(PkeyFailure::Badarg);
     }
@@ -407,6 +414,12 @@ fn read_rsa_private(args: BifArgs<'_>, index: usize) -> Result<rsa::RsaPrivateKe
             rsa::BigUint::from_bytes_be(&parts[4]),
         ]
     } else {
+        if d.bits() == 0 {
+            return Err(PkeyFailure::Provider);
+        }
+        if n.bits() == 0 {
+            return Err(PkeyFailure::Badarg);
+        }
         Vec::new()
     };
     rsa::RsaPrivateKey::from_components(n, e, d, primes).map_err(|_| PkeyFailure::Badarg)
@@ -1147,3 +1160,39 @@ pub fn bif_pkey_verify_nif_6_selected<'call>(
 #[cfg(test)]
 #[path = "pkey_selected_kat.rs"]
 mod kat_vectors;
+
+#[cfg(test)]
+mod rsa_private_key_tests {
+    use super::*;
+
+    fn parts(values: &[&[u8]]) -> Vec<Vec<u8>> {
+        values.iter().map(|v| v.to_vec()).collect()
+    }
+
+    #[test]
+    fn three_part_key_with_zero_private_exponent_is_a_provider_error() {
+        let key = parts(&[&[1, 0, 1], &[0x0c, 0xa1], &[]]);
+        assert!(matches!(
+            rsa_private_from_parts(&key),
+            Err(PkeyFailure::Provider)
+        ));
+    }
+
+    #[test]
+    fn zero_private_exponent_wins_over_zero_modulus() {
+        let key = parts(&[&[1, 0, 1], &[], &[]]);
+        assert!(matches!(
+            rsa_private_from_parts(&key),
+            Err(PkeyFailure::Provider)
+        ));
+    }
+
+    #[test]
+    fn three_part_key_with_zero_modulus_is_badarg() {
+        let key = parts(&[&[1, 0, 1], &[], &[1]]);
+        assert!(matches!(
+            rsa_private_from_parts(&key),
+            Err(PkeyFailure::Badarg)
+        ));
+    }
+}
