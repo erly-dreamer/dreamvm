@@ -16445,9 +16445,7 @@ mod selected_tests {
         let prepared = table
             .state
             .prepare_selected_resolved_publication_route(observed, false)
-            .unwrap_or_else(|_| {
-                panic!("the activated route prepares after one bounded refresh")
-            })
+            .unwrap_or_else(|_| panic!("the activated route prepares after one bounded refresh"))
             .expect("the exact active child remains live");
         let SelectedOwnerExitWake::Local { route, .. } = &prepared.wake else {
             panic!("the same-home active route stays local to this outbox");
