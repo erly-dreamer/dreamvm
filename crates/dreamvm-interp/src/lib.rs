@@ -49918,29 +49918,37 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             append(current, self.ip, self.ip);
         }
         let mut active_module: Option<ExecutionModuleDispatchBorrow> = None;
-        for return_frame in self.call_stack.iter().rev() {
-            if return_frame
-                .return_trace
-                .as_ref()
-                .is_some_and(|mark| mark.native_origin.is_some())
-            {
-                continue;
-            }
-
-            let module = match return_frame.return_module.as_ref() {
-                Some(owner) => {
-                    active_module = Some(owner.dispatch_borrow());
-                    active_module
-                        .as_ref()
-                        .expect("a return owner was installed")
+        // The measured candidate skips an already-full prefix (including cap
+        // zero) and stops before resolving any unused return-frame owner.
+        if !cfg!(feature = "resident-stacktrace-cap-walk") || frames.len() < cap {
+            for return_frame in self.call_stack.iter().rev() {
+                #[cfg(feature = "resident-stacktrace-cap-walk")]
+                if frames.len() >= cap {
+                    break;
                 }
-                None => active_module.as_ref().unwrap_or(current),
-            };
-            append(
-                module,
-                return_frame.return_ip,
-                return_frame.return_ip.saturating_sub(1),
-            );
+                if return_frame
+                    .return_trace
+                    .as_ref()
+                    .is_some_and(|mark| mark.native_origin.is_some())
+                {
+                    continue;
+                }
+
+                let module = match return_frame.return_module.as_ref() {
+                    Some(owner) => {
+                        active_module = Some(owner.dispatch_borrow());
+                        active_module
+                            .as_ref()
+                            .expect("a return owner was installed")
+                    }
+                    None => active_module.as_ref().unwrap_or(current),
+                };
+                append(
+                    module,
+                    return_frame.return_ip,
+                    return_frame.return_ip.saturating_sub(1),
+                );
+            }
         }
         normalize_captured_boot_tail(
             &mut frames,
