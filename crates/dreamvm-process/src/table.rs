@@ -11216,6 +11216,12 @@ impl ProcessState {
         self.pid_directory.live_set()
     }
 
+    /// Count live node pids through the canonical liveness set.
+    #[doc(hidden)]
+    pub fn live_set_len(&self) -> usize {
+        self.pid_directory.live_set_len()
+    }
+
     /// Snapshot node-wide live PID addresses without granting resident access.
     #[doc(hidden)]
     pub fn live_pids(&self) -> Vec<Pid> {

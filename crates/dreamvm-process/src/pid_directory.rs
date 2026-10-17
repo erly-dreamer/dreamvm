@@ -279,6 +279,10 @@ impl PidDirectory {
         Arc::clone(&self.live_set)
     }
 
+    pub(crate) fn live_set_len(&self) -> usize {
+        self.live_set.len()
+    }
+
     /// Enable cross-scheduler routes and return their read-only facade.
     ///
     /// Route storage belongs to this joined authority. The facade cannot seed

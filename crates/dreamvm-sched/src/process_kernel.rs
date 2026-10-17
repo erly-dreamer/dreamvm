@@ -47443,7 +47443,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             [
                 (
                     "process_count",
-                    self.context.state.live_set_handle().len() as u64,
+                    self.context.state.live_set_len() as u64,
                 ),
                 ("atom_count", self.context.state.atom_table().len() as u64),
                 ("port_count", port_table.vm_port_count() as u64),
@@ -47652,7 +47652,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         Query::EtsCount(value) | Query::EtsLimit(value) => value,
                         Query::PortCount => port_table.vm_port_count() as u64,
                         Query::PortLimit => u64::from(port_table.max_ports()),
-                        Query::ProcessCount => self.context.state.live_set_handle().len() as u64,
+                        Query::ProcessCount => self.context.state.live_set_len() as u64,
                         Query::ProcessLimit => u64::from(self.context.state.max_processes()),
                         Query::AtomCount => self.context.state.atom_table().len() as u64,
                         Query::AtomLimit => self.context.state.atom_table().capacity() as u64,
