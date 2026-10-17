@@ -58,6 +58,21 @@ fn lookup_core_bifs_returns_some() {
 }
 
 #[test]
+fn cookie_providers_resolve_only_with_the_original_process_context() {
+    let process = dreamvm_bif_erlang::ProcessBifTable::new();
+    let stateless = BifTable::new();
+    for (function, arity) in [
+        ("get_cookie", 0),
+        ("get_cookie", 1),
+        ("set_cookie", 1),
+        ("set_cookie", 2),
+    ] {
+        assert!(process.lookup("erlang", function, arity).is_some());
+        assert!(stateless.lookup("erlang", function, arity).is_none());
+    }
+}
+
+#[test]
 fn lookup_returns_none_for_unregistered_mfa() {
     let table = BifTable::new();
     assert!(table.lookup("erlang", "not_a_bif", 0).is_none());
