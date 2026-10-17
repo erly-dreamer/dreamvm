@@ -21162,13 +21162,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         name,
                         node,
                         resolved_local_pid: _,
-                    } if node.atom().clone() != self.context.state.local_node() => {
+                    } if node.atom() != &self.context.state.local_node() => {
                         let admission = match self.context.state.prepare_selected_dist_demonitor(
                             PendingDistDemonitor {
                                 watcher: observer.clone(),
                                 target: DistMonitorTarget::Name {
-                                    node: node.atom().clone(),
-                                    name: name.atom().clone(),
+                                    node: node.into(),
+                                    name: name.into(),
                                 },
                                 ref_: reference.clone(),
                             },
@@ -55434,7 +55434,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 flush,
                 info: _,
             } => {
-                let observer = self.process().pid.clone();
                 let origin = reference.as_ref().and_then(|reference| {
                     self.process()
                         .rare_opt()
@@ -55459,6 +55458,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Some(OutgoingMonitorTarget::Pid(target))
                         if target.local_parts(self.identity_domain()).is_none() =>
                     {
+                        let observer = self.process().pid.clone();
                         let admission = self
                             .context
                             .state
@@ -55476,8 +55476,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         (None, Some(admission))
                     }
                     Some(OutgoingMonitorTarget::Name { name, node, .. })
-                        if node.atom().clone() != self.context.state.local_node() =>
+                        if node.atom() != &self.context.state.local_node() =>
                     {
+                        let observer = self.process().pid.clone();
                         let admission = self
                             .context
                             .state
@@ -55485,8 +55486,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 dreamvm_process::PendingDistDemonitor {
                                     watcher: observer,
                                     target: dreamvm_process::DistMonitorTarget::Name {
-                                        node: node.atom().clone(),
-                                        name: name.atom().clone(),
+                                        node: node.into(),
+                                        name: name.into(),
                                     },
                                     ref_: reference
                                         .as_ref()
@@ -68083,8 +68084,8 @@ impl ProcessKernel {
                 let pending = dreamvm_process::PendingDistDemonitor {
                     watcher: observer.clone(),
                     target: dreamvm_process::DistMonitorTarget::Name {
-                        node: node.atom().clone(),
-                        name: name.atom().clone(),
+                        node: node.into(),
+                        name: name.into(),
                     },
                     ref_: reference.clone(),
                 };
