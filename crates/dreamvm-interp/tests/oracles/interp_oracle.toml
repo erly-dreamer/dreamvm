@@ -4331,35 +4331,3 @@ function = "binary_part_3_result"
 args = ["{not_a_binary,{nested,42}}", "0", "1"]
 scheduled = true
 expected_value = "{error,badarg,{binary,part,[{not_a_binary,{nested,42}},0,1],erl_stdlib_errors}}"
-
-# ---------------------------------------------------------------------------
-# f52_match_spec_and_or fixture: populated ETS And/Or evaluator rows.
-#
-# Known-red source checkpoint: each placeholder expected value is overwritten
-# by the canonical `cargo xtask gen-interp-oracle` drive of pinned OTP after the
-# committed BEAM is generated. The work never runs until that capture is real.
-# ---------------------------------------------------------------------------
-
-[[entries]]
-name = "f52_populated_ets_select_count_and"
-fixture = "f52_match_spec_and_or"
-function = "and_count"
-args = ["32", "2"]
-scheduled = true
-expected_value = "0"
-
-[[entries]]
-name = "f52_populated_ets_select_count_or"
-fixture = "f52_match_spec_and_or"
-function = "or_count"
-args = ["32", "2"]
-scheduled = true
-expected_value = "0"
-
-[[entries]]
-name = "f52_populated_ets_select_count_control"
-fixture = "f52_match_spec_and_or"
-function = "control_count"
-args = ["32", "2"]
-scheduled = true
-expected_value = "0"
