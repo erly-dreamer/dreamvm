@@ -109,7 +109,12 @@ impl DistCookieResolver for VmCookieResolver {
                     .await
                     .map_err(|_| CookieResolverError::Unavailable)?;
                 match &value {
-                    Term::Atom(tag) if tag.as_str() == "absent" => {}
+                    // This query was admitted against an actual auth owner.
+                    // Its disappearance selects OTP's absent-auth cookie, never
+                    // an unmanaged seed or the transport construction cookie.
+                    Term::Atom(tag) if tag.as_str() == "absent" => {
+                        return Ok(Some("nocookie".to_owned()));
+                    }
                     Term::Atom(tag) if tag.as_str() == "invalid" => {
                         return Err(CookieResolverError::InvalidCookie);
                     }
