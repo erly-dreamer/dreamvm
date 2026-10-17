@@ -130,7 +130,6 @@ const NET_KERNEL_TYPE: &str = "dreamvm_net_kernel";
 struct CompiledFactories {
     runtime: Handle,
     net_kernel: crate::net_kernel_host::NetKernelChildFactory,
-    auth: crate::auth_host::AuthChildFactory,
     registrations: HashMap<&'static str, &'static CompiledNativeChildRegistration>,
 }
 
@@ -154,7 +153,7 @@ fn index_registrations(
 ) -> Result<HashMap<&'static str, &'static CompiledNativeChildRegistration>, RegistrationConflict> {
     let mut index = HashMap::new();
     for registration in registrations {
-        let reserved = registration.name == NET_KERNEL_TYPE || registration.name == "dreamvm_auth";
+        let reserved = registration.name == NET_KERNEL_TYPE;
         if reserved || index.insert(registration.name, registration).is_some() {
             return Err(RegistrationConflict(registration.name));
         }
@@ -186,12 +185,6 @@ impl SelectedNativeChildFactories for CompiledFactories {
         name: Atom,
         arguments: OwnedTerm,
     ) -> Result<SelectedNativeChildPlan, SelectedNativeChildFactoryRefusal> {
-        if type_name.as_str() == "dreamvm_auth" {
-            return self
-                .auth
-                .prepare(arguments, name, &self.runtime)
-                .map(selected_native_child_plan);
-        }
         if type_name.as_str() == NET_KERNEL_TYPE {
             return self
                 .net_kernel
@@ -223,19 +216,19 @@ impl SelectedNativeChildFactories for CompiledFactories {
 /// # Panics
 ///
 /// Panics when two linked registrations, or a registration and the runtime's
-/// own `dreamvm_net_kernel` or `dreamvm_auth`, claim one type name: which service BEAM code
+/// own `dreamvm_net_kernel`, claim one type name: which service BEAM code
 /// would start under that atom would otherwise depend on link order.
 #[doc(hidden)]
 pub fn install_compiled_native_child_factories(
     scheduler: &dreamvm_sched::Scheduler,
     runtime: &Handle,
 ) {
+    capture_auth_launch_initialization(scheduler);
     let registrations = index_registrations(inventory::iter::<CompiledNativeChildRegistration>)
         .unwrap_or_else(|conflict| panic!("{conflict}"));
     let factories: Arc<dyn SelectedNativeChildFactories> = Arc::new(CompiledFactories {
         runtime: runtime.clone(),
         net_kernel: crate::net_kernel_host::NetKernelChildFactory::new(scheduler),
-        auth: crate::auth_host::AuthChildFactory::new(scheduler),
         registrations,
     });
     assert!(
@@ -243,6 +236,56 @@ pub fn install_compiled_native_child_factories(
             .install_compiled_native_child_factories(factories)
             .is_ok(),
         "compiled native child factories are installed once per VM"
+    );
+}
+
+// Immutable launch input, independent of the managed auth generation. The
+// loaded owner creates and owns its actual cookie state and ETS table.
+fn capture_auth_launch_initialization(scheduler: &dreamvm_sched::Scheduler) {
+    use dreamvm_bif_erlang::vm_registries::{AuthLaunchInitialization, CookieProjectionError};
+    let registries = scheduler.vm_registries();
+    let (cookie, peers) = {
+        let store = registries.cookies.read().expect("cookie store poisoned");
+        (store.default_cookie.clone(), store.per_node.clone())
+    };
+    let launch = (|| {
+        let Some(cookie) = cookie else {
+            return Ok(AuthLaunchInitialization::Otp);
+        };
+        let source = peers
+            .snapshot()
+            .map_err(|_| CookieProjectionError::Unavailable)?;
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(source.len())
+            .map_err(|_| CookieProjectionError::Unavailable)?;
+        for (node, cookie) in source {
+            rows.push((
+                node.as_portable_atom()
+                    .ok_or(CookieProjectionError::InvalidCookie)?
+                    .clone(),
+                cookie
+                    .as_portable_atom()
+                    .ok_or(CookieProjectionError::InvalidCookie)?
+                    .clone(),
+            ));
+        }
+        Ok(AuthLaunchInitialization::Configured {
+            cookie: cookie
+                .as_portable_atom()
+                .ok_or(CookieProjectionError::InvalidCookie)?
+                .clone(),
+            peers: rows.into(),
+        })
+    })();
+    assert!(
+        registries
+            .cookies
+            .write()
+            .expect("cookie store poisoned")
+            .auth_launch
+            .set(launch)
+            .is_ok(),
+        "auth launch input is captured once"
     );
 }
 

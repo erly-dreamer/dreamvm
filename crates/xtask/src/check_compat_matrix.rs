@@ -392,10 +392,7 @@ fn collect_hosted_modules(workspace_root: &Path) -> Result<HashSet<String>, Stri
     let wiring = std::fs::read_to_string(&wiring_path)
         .map_err(|error| format!("read {}: {error}", wiring_path.display()))?;
     let mut modules = HashSet::new();
-    for (owner, factory) in [
-        ("auth_host", "AuthChildFactory"),
-        ("net_kernel_host", "NetKernelChildFactory"),
-    ] {
+    for (owner, factory) in [("net_kernel_host", "NetKernelChildFactory")] {
         let field_type = format!(": crate::{owner}::{factory},");
         if !wiring.lines().any(|line| {
             let line = line.trim();
@@ -826,7 +823,7 @@ mod tests {
         let root = crate::workspace::workspace_root().expect("workspace root");
         assert_eq!(
             collect_hosted_modules(&root).expect("hosted inventory"),
-            HashSet::from(["auth".to_owned(), "net_kernel".to_owned()])
+            HashSet::from(["net_kernel".to_owned()])
         );
     }
 

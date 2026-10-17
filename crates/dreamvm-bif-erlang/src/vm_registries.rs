@@ -404,8 +404,6 @@ pub enum CookieOwner {
     /// Native-only runtimes use their original explicit seed directly.
     #[default]
     Native,
-    /// The exact supervised auth child currently owns the mutable data.
-    Auth(dreamvm_term::LocalPidIdentityKey),
     /// The supervised auth owner has retired and cannot serve cookie calls.
     Absent,
 }
@@ -426,19 +424,18 @@ pub enum AuthLaunchInitialization {
     },
 }
 
-/// Canonical cookie values under their original VM identity domain.
+/// Original unmanaged cookie capability and immutable auth launch input.
 ///
-/// Raw auth calls accept arbitrary terms for both peer keys and cookies. The
-/// same immutable term-store version supplies their exact-key lookup; the
-/// transport projects only atom values at its protocol boundary.
+/// Managed values live only in the loaded auth process and its actual ETS table.
+/// Native-only hosts retain their original selected term store and atom boundary.
 pub struct CookieStore {
     /// Original launch input captured once before any managed child runs.
     pub auth_launch: OnceLock<Result<AuthLaunchInitialization, CookieProjectionError>>,
-    /// Original native or supervised authority for the current generation.
+    /// Whether an unmanaged host may consult the original native values.
     pub owner: CookieOwner,
     /// An absent launch seed differs from the explicitly empty cookie atom.
     pub default_cookie: Option<dreamvm_term::OwnedTerm>,
-    /// Arbitrary peer keys and cookie values accepted by the auth protocol.
+    /// Original unmanaged per-node cookie overrides.
     pub per_node: dreamvm_term::ResidentPersistentTermStoreVersion,
 }
 

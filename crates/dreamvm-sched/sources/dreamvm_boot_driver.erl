@@ -56,7 +56,7 @@
 %% behaviour.
 -module(dreamvm_boot_driver).
 
--export([run/1, eval/1, ensure_application_started/1, start_net_kernel/4, start_auth/4, seed_auth_cookie/0, auth_cast/1, auth_info/1, init_it/6, auth_launch_initialization/0, auth_cookie_for_handshake/1]).
+-export([run/1, eval/1, ensure_application_started/1, start_net_kernel/4, start_auth/4, init_it/6, auth_launch_initialization/0, auth_cookie_for_handshake/1]).
 
 %% The public OTP wrapper and net_sup own validation and supervision. Only
 %% their concrete transport child uses the existing compiled-native admission.
@@ -69,13 +69,15 @@ start_net_kernel({local, net_kernel}, net_kernel,
                          {Name, Domain, Ticktime, Intensity, Listen, Hidden,
                           net_kernel:epmd_module()}, net_kernel).
 
-%% The original net_sup owns auth's PID/link/start reply. Its native child
-%% reads the same cookie capability as BIFs and the transport handshake.
-start_auth({local, auth}, auth, [], []) ->
-    dreamvm:spawn_native(dreamvm_auth, {}, auth).
+%% Keep the actual auth callback and proc_lib lifecycle. Configured hosts
+%% supply immutable original seed atoms; OTP-selected hosts run auth:init/1.
+start_auth({local, auth} = Name, auth, [], Options) ->
+    case auth_launch_initialization() of
+        otp -> gen:start(gen_server, link, Name, auth, [], Options);
+        {Cookie, Peers} -> gen:start(?MODULE, link, Name, auth, {Cookie, Peers}, Options)
+    end.
 
 %% The selected native provider projects only immutable original launch input.
-%% Startup switches to this producer with the complete managed-owner cut.
 auth_launch_initialization() -> erlang:nif_error(undef).
 
 %% Keep raw cookie graphs on the actual auth process. The native transport
@@ -90,10 +92,8 @@ auth_cookie_for_handshake(Node) ->
             end
     end.
 
-
 %% The configured successor uses gen's original proc_lib admission and name
 %% ownership, then enters the loaded auth callback loop with its genuine state.
-%% This entry is wired only when the complete managed-owner cut is selected.
 init_it(Starter, _Parent, {local, auth} = Name, auth,
         {Cookie, Peers}, Options) ->
     State = try
@@ -107,33 +107,6 @@ init_it(Starter, _Parent, {local, auth} = Name, auth,
     end,
     proc_lib:init_ack(Starter, {ok, self()}),
     gen_server:enter_loop(auth, Options, State, Name).
-
-%% An unseeded native auth child runs OTP's actual initializer under its own
-%% PID. Its temporary private ETS table is withdrawn before readiness.
-seed_auth_cookie() ->
-    {ok, {state, Cookie, Table}} = auth:init([]),
-    try {Cookie, ets:tab2list(Table)}
-    after ets:delete(Table)
-    end.
-
-auth_cast(Message) ->
-    {noreply, undefined} = auth:handle_cast(Message, undefined),
-    ok.
-
-%% These original callbacks never inspect auth's private state. Their effects
-%% remain under the supervised auth PID and the loaded OTP callback body.
-auth_info(M = {F,badcookie,net_kernel,{F,spawn,_,_,_,_}}) -> auth_info_callback(M);
-auth_info(M = {F,badcookie,net_kernel,{F,spawn_link,_,_,_,_}}) -> auth_info_callback(M);
-auth_info(M = {_,badcookie,ddd_server,_}) -> auth_info_callback(M);
-auth_info(M = {_,badcookie,rex,_}) -> auth_info_callback(M);
-auth_info(M = {F,badcookie,net_kernel,{'$gen_call',{F,_},{is_auth,_}}}) -> auth_info_callback(M);
-auth_info(M = {_,badcookie,_,{{auth_reply,_},_}}) -> auth_info_callback(M);
-auth_info({_,badcookie,_,_}) -> erlang:error(not_supported);
-auth_info(_) -> ok.
-
-auth_info_callback(Message) ->
-    {noreply, undefined} = auth:handle_info(Message, undefined),
-    ok.
 
 run(Script) ->
     process_flag(trap_exit, true),

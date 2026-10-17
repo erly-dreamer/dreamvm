@@ -60957,6 +60957,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return None;
         }
+        // This original admitted start distinguishes managed absence from an
+        // unmanaged host's explicit seed, without retaining managed cookie data.
+        let auth_cookies = if child.0 == "auth" {
+            Some(Arc::clone(
+                &self.proc_ctx.as_deref()?.vm_registries?.cookies,
+            ))
+        } else {
+            None
+        };
         // Qualify the original exported surface before resolving the bridge.
         // If gen_server is absent, its ordinary fallback owns autoload/errors.
         let original = self
@@ -60985,6 +60994,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 original_ip,
                 is_tail,
             )?;
+            if let Some(cookies) = auth_cookies {
+                cookies
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .owner = dreamvm_bif_erlang::vm_registries::CookieOwner::Absent;
+            }
             let native_caller = self.process.commit_native_external_caller(
                 self.cur_module.owner(),
                 self.process.ip,
