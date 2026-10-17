@@ -503,6 +503,11 @@ impl PeerConnection {
         self.conn.tick_interval()
     }
 
+    /// Original eligible periodic tick deadline for the owning drive loop.
+    pub fn next_tick_deadline(&self) -> Option<std::time::Instant> {
+        self.conn.next_tick_deadline()
+    }
+
     /// Queue the auxiliary tick used during a net-ticktime transition.
     ///
     /// OTP skips only visible peers which already have pending output. Idle

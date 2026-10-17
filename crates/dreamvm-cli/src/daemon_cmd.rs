@@ -10748,7 +10748,7 @@ async fn drive_scheduler_until_signal(
                     RunResult::ResidentActionWait(_)
                     | RunResult::ProfileDeliveryWait
                     | RunResult::TraceLifecycleWait => {
-                        scheduler.park_for_io_public(10);
+                        scheduler.park_for_io_public(on_demand_tick_wait(on_demand.as_ref(), 10));
                         break;
                     }
                     RunResult::Drained => {
@@ -10765,11 +10765,11 @@ async fn drive_scheduler_until_signal(
                         // idle work still parks for up to 10 ms, with socket
                         // deliveries waking it promptly. The cap also bounds
                         // stop checks and receive-timer firing.
-                        scheduler.park_for_io_public(if scheduler.has_runnable_work() {
-                            1
-                        } else {
-                            10
-                        });
+                        let max_wait_ms = if scheduler.has_runnable_work() { 1 } else { 10 };
+                        scheduler.park_for_io_public(on_demand_tick_wait(
+                            on_demand.as_ref(),
+                            max_wait_ms,
+                        ));
                         break;
                     }
                     RunResult::NodeTerminated(reason) => {
@@ -11269,9 +11269,9 @@ fn settle_cli_observed_halt_with_progress(
 /// Under Phoenix the steady state is FULLY IDLE: every BEAM process parked on
 /// `accept`/`recv`, zero inbound traffic. The dist net-tick (~60s heartbeat that
 /// stops peers declaring nodedown) is driven by `poll_all`. The idle wait below
-/// is 50ms -- far under `net_ticktime / tick_intensity` (~15s) -- and the loop
-/// ALWAYS wakes from it to run `poll_all` (the `sleep(wait)` arm fires on the
-/// timer; it is never gated on socket readiness). So three idle nodes keep
+/// is bounded by the original transport's next eligible tick deadline as well
+/// as the ordinary socket re-poll cap. The loop wakes to run `poll_all` at
+/// that deadline even without socket readiness. So three idle nodes keep
 /// ticking and stay connected. Do not make `poll_all`/the tick event-driven on
 /// inbound readiness, or idle nodes would spuriously nodedown each other.
 ///
@@ -11605,8 +11605,8 @@ async fn run_until_signal(
             // NOTHING -- the bytes sit in the kernel buffer until the next
             // `poll_all`, and `poll_events` is not cancel-safe so it cannot be a
             // select arm. So when peers are connected the re-poll deadline must
-            // stay at the dist poll window (50ms), matching the pre-"wake on
-            // push" idle-poll cadence; otherwise a `gen_server:multi_call` /
+            // remain bounded by the dist poll window (50ms), and by any
+            // earlier original tick deadline; otherwise a `gen_server:multi_call` /
             // `global:set_lock` round-trip stalls up to `idle_timeout` PER HOP
             // (two hops blew past the 8s RPC budget -> `global:register_name`
             // timed out, breaking cross-node `global` convergence).
@@ -11619,6 +11619,11 @@ async fn run_until_signal(
             } else {
                 idle_repoll
             };
+            let idle_wait = distribution
+                .node()
+                .next_tick_deadline()
+                .map(|deadline| idle_wait.min(deadline.saturating_duration_since(Instant::now())))
+                .unwrap_or(idle_wait);
             tokio::select! {
                 biased;
                 _ = shutdown_signals.recv() => break,
@@ -12348,6 +12353,18 @@ async fn drain_on_demand_dist_workers(dist: &mut OnDemandDist, scheduler: &mut S
         }
     }
     false
+}
+
+/// Bound the original scheduler park by its live distribution tick owner.
+fn on_demand_tick_wait(dist: Option<&OnDemandDist>, max_wait_ms: u64) -> u64 {
+    dist.and_then(|dist| dist.runtime.node().next_tick_deadline())
+        .map(|deadline| {
+            deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis()
+                .min(u128::from(max_wait_ms)) as u64
+        })
+        .unwrap_or(max_wait_ms)
 }
 
 /// Drive one network-owner step for a node started by `net_kernel`, at the

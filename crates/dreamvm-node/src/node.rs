@@ -1404,6 +1404,21 @@ impl DreamNode {
         Ok(())
     }
 
+    /// Next original periodic or transition tick deadline for the drive loop.
+    ///
+    /// This projects live transport traffic eligibility and the retained
+    /// transition, without advancing either or creating another tick timer.
+    pub fn next_tick_deadline(&self) -> Option<Instant> {
+        self.pool
+            .values()
+            .filter_map(|peer| peer.conn.next_tick_deadline())
+            .chain(
+                self.net_ticktime_transition
+                    .map(|change| change.next_aux_tick.min(change.transition_end)),
+            )
+            .min()
+    }
+
     fn apply_live_net_ticktime(&mut self, net_ticktime: Duration) {
         self.net_ticktime = net_ticktime;
         for peer in self.pool.values_mut() {
@@ -5089,6 +5104,7 @@ mod tests {
     #[tokio::test]
     async fn kernel_tick_admission_updates_existing_and_future_peers() {
         let mut node = dream_node(&atom_table());
+        assert_eq!(node.next_tick_deadline(), None);
         let (first, _first_remote) =
             attach_test_peer(&mut node, "tick-existing@localhost", 1).await;
         assert_eq!(
@@ -5106,6 +5122,16 @@ mod tests {
             node.pool[&first].conn.tick_interval(),
             Duration::from_millis(10)
         );
+        let original_deadline = node.next_tick_deadline().expect("live periodic owner");
+        assert_eq!(node.next_tick_deadline(), Some(original_deadline));
+        node.pool
+            .get_mut(&first)
+            .unwrap()
+            .conn
+            .enqueue_aux_tick()
+            .expect("the actual hidden connection admits its auxiliary tick");
+        let updated_deadline = node.next_tick_deadline().expect("same periodic owner");
+        assert!(updated_deadline > original_deadline);
         assert!(
             node.apply_kernel_tick_configuration(Duration::from_millis(99), 100)
                 .is_err()

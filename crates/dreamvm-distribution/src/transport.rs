@@ -44,7 +44,7 @@
 //! per-connection transport selection.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use erly_erldist::{
     PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure, PreparedDistSpawnReply,
@@ -303,6 +303,14 @@ impl DistTransport {
         match self {
             DistTransport::Plain(c, _) => c.tick_interval(),
             DistTransport::Tls(c, _) => c.tick_interval(),
+        }
+    }
+
+    /// Original eligible periodic tick deadline on the live transport.
+    pub fn next_tick_deadline(&self) -> Option<Instant> {
+        match self {
+            DistTransport::Plain(c, _) => c.next_tick_deadline(),
+            DistTransport::Tls(c, _) => c.next_tick_deadline(),
         }
     }
 
