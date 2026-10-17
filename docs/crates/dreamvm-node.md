@@ -175,7 +175,8 @@ both values to the same node, dialer, and existing pool before readiness.
 Every completed handshake receives that current configuration before pool
 publication, including a detached preboot listener's result. Runtime changes
 preserve the selected divisor for rounding, report an in-progress target,
-lengthen live plaintext and TLS peers immediately, defer shortening until the transition ends, and send auxiliary
+lengthen live plaintext and TLS peers immediately, defer shortening until the
+transition ends, and send auxiliary
 ticks to idle visible peers and every hidden peer at the faster old/new cadence
 during that transition. Auxiliary ticks join each peer's normal output queue
 and are flushed non-blockingly, so a backpressured connection cannot freeze
@@ -816,6 +817,11 @@ There is no static oracle for nonces, sockets, and assigned ports.
   driver abstraction. `DreamNode` currently implements OTP distribution.
 
 ## Verification
+
+The `dist_listen` and `hidden` start options have validation and source
+coverage. Their option-specific peer-visible effects still need dedicated
+`nodes()` and `nodes(hidden)` controls. This qualification is separate from
+the real static and dynamic tick-configuration wire controls.
 
 Unit tests cover construction, pool enumeration, signal routing, node-event
 subscriptions, reconnect backoff, and error behavior without live sockets.

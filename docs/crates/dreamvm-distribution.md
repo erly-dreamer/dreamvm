@@ -315,7 +315,8 @@ every plain or TLS transport they create, including direct-address and
 EPMD-free paths. The node coordinator stamps newly folded peers with both
 current values before pool publication, including a handshake whose listener
 captured earlier construction options. The admitted kernel claim also updates
-existing peers. The coordinator drives the live per-connection setters when `net_kernel:set_net_ticktime/1,2` changes
+existing peers. The coordinator drives the live per-connection setters when
+`net_kernel:set_net_ticktime/1,2` changes
 the fleet. It owns OTP's rounding and transition protocol; this crate owns the
 transport-blind plaintext/TLS mutation primitive and non-blocking auxiliary
 tick enqueue. The deadline query forwards the same TCP or TLS tick owner's
