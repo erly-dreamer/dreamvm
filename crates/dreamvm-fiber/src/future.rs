@@ -160,6 +160,11 @@ impl TestCoroutine {
 /// ordinary process-exit cleanup demonitors the target. A wrong-thread drop
 /// (a safe-caller lifecycle violation) deliberately leaks the coroutine stack
 /// rather than run thread-affine destructors on the wrong thread.
+///
+/// A destructor that calls a fiber verb during that unwind has no scheduler
+/// poll to park on. A verb returning `Result` reports its closed-process
+/// refusal; a verb with no refusal to return continues the unwind. A body
+/// must not catch the unwind and keep running.
 pub struct FiberFuture {
     /// `Option` lets `Drop` take and leak a suspended coroutine if a safe caller
     /// violates the runtime's thread-home lifecycle. It is `Some` for every
@@ -487,5 +492,57 @@ mod selected_tests {
             settle(poll_once(&mut future)),
             (ResumeContextTerminal::Raised, 0, 1)
         );
+    }
+
+    #[test]
+    fn a_result_verb_called_from_a_destructor_during_cancellation_is_refused() {
+        use dreamvm_messaging::ProcessEffectError;
+        use std::sync::Mutex;
+
+        struct Lease<'a, 'y> {
+            fiber: &'a mut Fiber<'y>,
+            to: dreamvm_term::Pid,
+            outcome: Arc<Mutex<Option<Result<(), ProcessEffectError>>>>,
+        }
+        impl Drop for Lease<'_, '_> {
+            fn drop(&mut self) {
+                let outcome = self.fiber.send(self.to.clone(), 1_u64);
+                *self.outcome.lock().unwrap() = Some(outcome);
+            }
+        }
+
+        let domain = VmIdentityDomain::new();
+        let to = domain.mint_pid(1, 0).unwrap();
+        let outcome = Arc::new(Mutex::new(None));
+        let body_outcome = Arc::clone(&outcome);
+        let build = FiberBuild {
+            label: "selected-cancel".to_owned(),
+            stack_bytes: DEFAULT_STACK_BYTES,
+            on_init_ack: None,
+            on_pre_ack_fault: None,
+        };
+        let mut future = FiberFuture::from_body(build, move |fiber| {
+            let lease = Lease {
+                fiber,
+                to,
+                outcome: body_outcome,
+            };
+            let _: dreamvm_messaging::Delivery<u64> = lease.fiber.recv();
+            selected_normal_completion()
+        })
+        .expect("the selected test stack allocates");
+        future.identity_domain_setter()(domain);
+
+        channel::install(Resume::Start);
+        let mut context = Context::from_waker(noop_waker_ref());
+        assert!(Pin::new(&mut future).poll(&mut context).is_pending());
+        assert!(channel::take_down().is_some(), "the fiber parks in recv");
+
+        drop(future);
+
+        assert!(matches!(
+            outcome.lock().unwrap().take(),
+            Some(Err(ProcessEffectError::ProcessGone))
+        ));
     }
 }

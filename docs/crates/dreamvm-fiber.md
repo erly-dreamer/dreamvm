@@ -296,7 +296,12 @@ an error becomes the exact process exit reason. If either step fails, the
 scheduler uses its existing `system_limit` failed-resume terminal instead of
 publishing a partial or approximate reason. A panic is caught at the fiber
 boundary and becomes `{rust_panic, Message}`. Dropping a suspended fiber forces
-the coroutine to unwind so Rust destructors run. An unflushed remote call is
+the coroutine to unwind so Rust destructors run. A destructor that calls a
+fiber verb during that unwind has no scheduler poll to park on: verbs that
+return a `Result` answer with their closed-process refusal
+(`ProcessGone`, `CallError::Resolve(Closed)`, `EvalError::Unavailable`), and
+verbs with no refusal to return continue the unwind. A body must not catch the
+unwind and keep running. An unflushed remote call is
 removed from the distribution monitor and request queues. Once sent, normal
 process-exit cleanup demonitors the remote target.
 

@@ -84,6 +84,39 @@ fn retire_contained<T>(value: T) {
     }
 }
 
+/// A fiber verb reached while the fiber is being torn down.
+///
+/// Dropping a parked fiber force-unwinds its stack outside any scheduler poll,
+/// so no resume channel is installed and a verb called from a destructor has
+/// nothing to park on.
+struct Cancelled;
+
+/// Private unwind payload for a verb with no value to return during teardown.
+struct FiberCancelled;
+
+/// Continue the teardown unwind from a verb that cannot report a refusal.
+fn unwind_cancelled() -> ! {
+    std::panic::resume_unwind(Box::new(FiberCancelled))
+}
+
+impl From<Cancelled> for ProcessEffectError {
+    fn from(Cancelled: Cancelled) -> Self {
+        Self::ProcessGone
+    }
+}
+
+impl From<Cancelled> for CallError {
+    fn from(Cancelled: Cancelled) -> Self {
+        Self::Resolve(dreamvm_messaging::ProcessApplyError::Closed)
+    }
+}
+
+impl From<Cancelled> for EvalError {
+    fn from(Cancelled: Cancelled) -> Self {
+        Self::Unavailable
+    }
+}
+
 impl Timeout {
     /// Never time out (`infinity`).
     pub const fn infinity() -> Self {
@@ -449,10 +482,28 @@ impl<'y> Fiber<'y> {
         }
     }
 
-    fn yield_decode_slice(&self) {
-        channel::record_desire(Desire::DecodeYield);
+    /// Record `desire`, yield to the poller, and return its completion.
+    ///
+    /// Fails only while the fiber is being cancelled: a destructor running in
+    /// the forced unwind calls a verb with no channel installed.
+    fn park(&self, desire: Desire) -> Result<Resume, Cancelled> {
+        if !channel::is_installed() {
+            return Err(Cancelled);
+        }
+        channel::record_desire(desire);
         self.yielder.suspend(());
-        match channel::take_resume() {
+        Ok(channel::take_resume())
+    }
+
+    /// [`park`](Self::park) for a verb with no refusal to return: during
+    /// cancellation it continues the unwind.
+    fn park_or_unwind(&self, desire: Desire) -> Resume {
+        self.park(desire)
+            .unwrap_or_else(|Cancelled| unwind_cancelled())
+    }
+
+    fn yield_decode_slice(&self) {
+        match self.park_or_unwind(Desire::DecodeYield) {
             Resume::EffectDone => {}
             other => unreachable!("selected decode resumed with {other:?}, expected EffectDone"),
         }
@@ -560,9 +611,7 @@ impl<'y> Fiber<'y> {
     /// The first `recv` acks init.
     pub fn recv<T: Decode>(&mut self) -> Delivery<T> {
         self.ack_init();
-        channel::record_desire(Desire::MailboxAny { deadline_ms: None });
-        self.yielder.suspend(());
-        match channel::take_resume() {
+        match self.park_or_unwind(Desire::MailboxAny { deadline_ms: None }) {
             Resume::Message(term) => self.classify(term),
             other => unreachable!("recv resumed with {other:?}, expected Message"),
         }
@@ -578,11 +627,9 @@ impl<'y> Fiber<'y> {
     /// never waits for a message that is not already there.
     pub fn try_recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
         self.ack_init();
-        channel::record_desire(Desire::MailboxAny {
+        match self.park_or_unwind(Desire::MailboxAny {
             deadline_ms: Some(0),
-        });
-        self.yielder.suspend(());
-        match channel::take_resume() {
+        }) {
             Resume::Message(term) => Some(self.classify(term)),
             Resume::TimedOut => None,
             other => unreachable!("try_recv resumed with {other:?}, expected Message | TimedOut"),
@@ -603,11 +650,9 @@ impl<'y> Fiber<'y> {
         timeout: impl Into<Timeout>,
     ) -> Result<Delivery<T>, RecvTimeout> {
         self.ack_init();
-        channel::record_desire(Desire::MailboxAny {
+        match self.park_or_unwind(Desire::MailboxAny {
             deadline_ms: timeout.into().as_relative_ms(),
-        });
-        self.yielder.suspend(());
-        match channel::take_resume() {
+        }) {
             Resume::Message(term) => Ok(self.classify(term)),
             Resume::TimedOut => Err(RecvTimeout),
             other => {
@@ -635,12 +680,10 @@ impl<'y> Fiber<'y> {
         timeout: impl Into<Timeout>,
     ) -> Result<Delivery<T>, RecvTimeout> {
         self.ack_init();
-        channel::record_desire(Desire::MailboxRefs {
+        match self.park_or_unwind(Desire::MailboxRefs {
             refs: refs.to_vec(),
             deadline_ms: timeout.into().as_relative_ms(),
-        });
-        self.yielder.suspend(());
-        match channel::take_resume() {
+        }) {
             Resume::Message(term) => Ok(self.classify(term)),
             Resume::TimedOut => Err(RecvTimeout),
             other => unreachable!("recv_refs resumed with {other:?}, expected Message | TimedOut"),
@@ -651,9 +694,7 @@ impl<'y> Fiber<'y> {
     /// init: a body sleeping before its receive loop is not yet "ready" (which
     /// is what makes a finite init-timeout observable).
     pub fn sleep(&mut self, duration: Duration) {
-        channel::record_desire(Desire::SleepMs(duration_to_relative_ms(duration)));
-        self.yielder.suspend(());
-        match channel::take_resume() {
+        match self.park_or_unwind(Desire::SleepMs(duration_to_relative_ms(duration))) {
             Resume::TimerFired => {}
             other => unreachable!("sleep resumed with {other:?}, expected TimerFired"),
         }
@@ -685,9 +726,7 @@ impl<'y> Fiber<'y> {
         if let Some(pid) = &self.self_pid_cache {
             return pid.clone();
         }
-        channel::record_desire(Desire::SelfPid);
-        self.yielder.suspend(());
-        match channel::take_resume() {
+        match self.park_or_unwind(Desire::SelfPid) {
             Resume::SelfPid(pid) => {
                 self.self_pid_cache = Some(pid.clone());
                 pid
@@ -810,9 +849,7 @@ impl<'y> Fiber<'y> {
     }
 
     fn yield_send(&mut self, desire: Desire) -> Result<(), ProcessEffectError> {
-        channel::record_desire(desire);
-        self.yielder.suspend(());
-        match channel::take_resume() {
+        match self.park(desire)? {
             Resume::EffectDone => Ok(()),
             Resume::EffectUnroutable => Err(ProcessEffectError::UnroutableDestination),
             other => {
@@ -943,14 +980,12 @@ impl<'y> Fiber<'y> {
             }
         };
         let msg = self.prepare_encode_recipe(msg)?;
-        channel::record_desire(Desire::ArmTimer {
+        match self.park(Desire::ArmTimer {
             dest,
             when,
             msg,
             wrapped,
-        });
-        self.yielder.suspend(());
-        match channel::take_resume() {
+        })? {
             Resume::TimerArmed(reference) => Ok(reference),
             Resume::EffectRemoteUnsupported => Err(ProcessEffectError::RemoteUnsupported),
             other => unreachable!("selected arm timer resumed with {other:?}"),
@@ -985,12 +1020,10 @@ impl<'y> Fiber<'y> {
         timer: &Ref,
         cancel: bool,
     ) -> Result<Option<Duration>, ProcessEffectError> {
-        channel::record_desire(Desire::AccessTimer {
+        match self.park(Desire::AccessTimer {
             ref_: timer.clone(),
             cancel,
-        });
-        self.yielder.suspend(());
-        match channel::take_resume() {
+        })? {
             Resume::TimerAccess(remaining) => Ok(remaining.map(Duration::from_millis)),
             other => unreachable!("timer access resumed with {other:?}"),
         }
@@ -1004,9 +1037,7 @@ impl<'y> Fiber<'y> {
     /// and [`ProcessEffectError::RemoteUnsupported`] if `target` is a remote
     /// pid and this runtime cannot route a remote link.
     pub fn link(&mut self, target: Pid) -> Result<(), ProcessEffectError> {
-        channel::record_desire(Desire::Link { target });
-        self.yielder.suspend(());
-        match channel::take_resume() {
+        match self.park(Desire::Link { target })? {
             Resume::EffectDone => Ok(()),
             Resume::EffectNoProcess => Err(ProcessEffectError::NoProcess),
             Resume::EffectRemoteUnsupported => Err(ProcessEffectError::RemoteUnsupported),
@@ -1024,9 +1055,7 @@ impl<'y> Fiber<'y> {
     /// Returns [`ProcessEffectError::RemoteUnsupported`] if `target` is a
     /// remote pid and this runtime cannot route a remote unlink.
     pub fn unlink(&mut self, target: Pid) -> Result<(), ProcessEffectError> {
-        channel::record_desire(Desire::Unlink { target });
-        self.yielder.suspend(());
-        match channel::take_resume() {
+        match self.park(Desire::Unlink { target })? {
             Resume::EffectDone => Ok(()),
             Resume::EffectRemoteUnsupported => Err(ProcessEffectError::RemoteUnsupported),
             other => unreachable!("unlink resumed with {other:?}"),
@@ -1041,9 +1070,7 @@ impl<'y> Fiber<'y> {
     /// cannot be routed.
     pub fn exit<T: Encode>(&mut self, target: Pid, reason: T) -> Result<(), ProcessEffectError> {
         let reason = self.prepare_encode_recipe(reason)?;
-        channel::record_desire(Desire::Exit { target, reason });
-        self.yielder.suspend(());
-        match channel::take_resume() {
+        match self.park(Desire::Exit { target, reason })? {
             Resume::EffectDone => Ok(()),
             Resume::EffectRemoteUnsupported => Err(ProcessEffectError::RemoteUnsupported),
             other => unreachable!("selected exit resumed with {other:?}"),
@@ -1072,12 +1099,10 @@ impl<'y> Fiber<'y> {
             .identity_domain()
             .mint_ref(words)
             .expect("fresh process monitor ref uses valid words");
-        channel::record_desire(Desire::Monitor {
+        match self.park(Desire::Monitor {
             target,
             ref_: reference.clone(),
-        });
-        self.yielder.suspend(());
-        match channel::take_resume() {
+        })? {
             Resume::EffectDone => Ok(ProcessMonitor::new(reference)),
             Resume::EffectRemoteUnsupported => Err(ProcessEffectError::RemoteUnsupported),
             other => unreachable!("monitor resumed with {other:?}"),
@@ -1092,11 +1117,9 @@ impl<'y> Fiber<'y> {
     /// targets a remote pid and this runtime cannot route a remote
     /// demonitor.
     pub fn demonitor(&mut self, monitor: &ProcessMonitor) -> Result<bool, ProcessEffectError> {
-        channel::record_desire(Desire::Demonitor {
+        match self.park(Desire::Demonitor {
             ref_: monitor.as_ref().clone(),
-        });
-        self.yielder.suspend(());
-        match channel::take_resume() {
+        })? {
             Resume::Demonitored(active) => Ok(active),
             Resume::EffectRemoteUnsupported => Err(ProcessEffectError::RemoteUnsupported),
             other => unreachable!("demonitor resumed with {other:?}"),
@@ -1154,9 +1177,7 @@ impl<'y> Fiber<'y> {
         module: Atom,
         name: SelectedEncodeRecipe,
     ) -> Result<Pid, CallError> {
-        channel::record_desire(Desire::ResolveName { module, name });
-        self.yielder.suspend(());
-        let result = match channel::take_resume() {
+        let result = match self.park(Desire::ResolveName { module, name })? {
             Resume::ApplyResult(result) => result.map_err(CallError::Resolve)?,
             Resume::CallUnroutable => return Err(CallError::Unroutable(UnroutableDest)),
             other => unreachable!("selected resolver resumed with {other:?}"),
@@ -1176,17 +1197,11 @@ impl<'y> Fiber<'y> {
         req: SelectedEncodeRecipe,
         timeout: Timeout,
     ) -> Result<OwnedTerm, CallError> {
-        channel::record_desire(Desire::GenCall {
+        match self.park(Desire::GenCall {
             server,
             req,
             deadline_ms: timeout.as_relative_ms(),
-        });
-        self.yielder.suspend(());
-        self.gen_call_resume_owned()
-    }
-
-    fn gen_call_resume_owned(&mut self) -> Result<OwnedTerm, CallError> {
-        match channel::take_resume() {
+        })? {
             Resume::Message(reply) => Ok(reply),
             Resume::CallFailed(reason) => Err(CallError::ServerDown(reason)),
             Resume::CallUnroutable => Err(CallError::Unroutable(UnroutableDest)),
@@ -1223,13 +1238,11 @@ impl<'y> Fiber<'y> {
                     .collect();
             }
         };
-        channel::record_desire(Desire::MultiCall {
+        match self.park_or_unwind(Desire::MultiCall {
             servers: servers.iter().cloned().map(Dest::Pid).collect(),
             req,
             deadline_ms: timeout.into().as_relative_ms(),
-        });
-        self.yielder.suspend(());
-        match channel::take_resume() {
+        }) {
             Resume::MultiCallDone { outcomes } => outcomes
                 .into_iter()
                 .map(|(destination, completion)| {
@@ -1264,9 +1277,7 @@ impl<'y> Fiber<'y> {
     /// armed. A node that connects during the operation may therefore appear
     /// both in the snapshot and as [`Delivery::NodeUp`], but it is not missed.
     pub fn monitor_nodes(&mut self) -> Vec<NodeName> {
-        channel::record_desire(Desire::MonitorNodes);
-        self.yielder.suspend(());
-        match channel::take_resume() {
+        match self.park_or_unwind(Desire::MonitorNodes) {
             Resume::NodeSnapshot(nodes) => {
                 self.kernel_mask = self.kernel_mask.with(KernelMask::NODES);
                 nodes
@@ -1286,9 +1297,7 @@ impl<'y> Fiber<'y> {
     /// Returns [`ProcessEffectError::SignalUnsupported`] on a native-only
     /// runtime with no OS-signal delivery.
     pub fn trap_signal(&mut self, signal: Sig) -> Result<(), ProcessEffectError> {
-        channel::record_desire(Desire::TrapSignal { signal });
-        self.yielder.suspend(());
-        match channel::take_resume() {
+        match self.park(Desire::TrapSignal { signal })? {
             Resume::EffectDone => {
                 self.kernel_mask = self.kernel_mask.with(KernelMask::SIGNALS);
                 Ok(())
@@ -1391,13 +1400,15 @@ impl<'y> Fiber<'y> {
         arguments: ProcessApplyArguments,
         caught: bool,
     ) -> ProcessApplyResult {
-        channel::record_desire(Desire::Apply {
-            target,
-            arguments,
-            caught,
-        });
-        self.yielder.suspend(());
-        match channel::take_resume() {
+        match self
+            .park(Desire::Apply {
+                target,
+                arguments,
+                caught,
+            })
+            .unwrap_or_else(|Cancelled| {
+                Resume::ApplyResult(Err(dreamvm_messaging::ProcessApplyError::Closed))
+            }) {
             Resume::ApplyResult(result) => result,
             _ => unreachable!("fiber apply resumes with its original application terminal"),
         }
@@ -1538,14 +1549,12 @@ impl<'y> Fiber<'y> {
         args: Vec<SelectedEncodeRecipe>,
         timeout: Duration,
     ) -> Result<OwnedTerm, EvalError> {
-        channel::record_desire(Desire::Eval {
+        match self.park(Desire::Eval {
             module,
             function,
             args,
             deadline_ms: duration_to_relative_ms(timeout),
-        });
-        self.yielder.suspend(());
-        match channel::take_resume() {
+        })? {
             Resume::EvalReturn(term) => Ok(term),
             Resume::EvalRaised {
                 class,
@@ -1589,9 +1598,7 @@ impl<'y> Fiber<'y> {
     /// Arm the PG kernel-mask bit for this fiber (parks one slot). Private:
     /// [`pg_monitor`](Self::pg_monitor) is the only arming path today.
     fn arm_pg_mask(&mut self) {
-        channel::record_desire(Desire::ArmPgMask);
-        self.yielder.suspend(());
-        match channel::take_resume() {
+        match self.park_or_unwind(Desire::ArmPgMask) {
             Resume::EffectDone => self.kernel_mask = self.kernel_mask.with(KernelMask::PG),
             other => unreachable!("arm_pg_mask resumed with {other:?}, expected EffectDone"),
         }
