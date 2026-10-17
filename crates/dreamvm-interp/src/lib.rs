@@ -49883,23 +49883,25 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         frames
             .try_reserve_exact(cap)
             .map_err(|_| ResidentExceptionUnwindFailure::BuildPlan)?;
-        let mut append =
-            |module: &ExecutionModuleDispatchBorrow, function_ip: usize, line_ip: usize| {
-                if frames.len() >= cap {
-                    return;
-                }
-                let Some(function) = module.function_at_ip(function_ip) else {
-                    return;
-                };
-                let location = module.location_at_ip(line_ip);
-                frames.push(ResidentStacktraceFrame {
-                    module: module.atom(module.name).atom().clone(),
-                    function: module.atom(function.name).atom().clone(),
-                    arity: i64::from(function.arity),
-                    file: location.as_ref().map(|location| location.file.to_string()),
-                    line: location.map_or(0, |location| location.line),
-                });
+        let append = |frames: &mut Vec<ResidentStacktraceFrame>,
+                      module: &ExecutionModuleDispatchBorrow,
+                      function_ip: usize,
+                      line_ip: usize| {
+            if frames.len() >= cap {
+                return;
+            }
+            let Some(function) = module.function_at_ip(function_ip) else {
+                return;
             };
+            let location = module.location_at_ip(line_ip);
+            frames.push(ResidentStacktraceFrame {
+                module: module.atom(module.name).atom().clone(),
+                function: module.atom(function.name).atom().clone(),
+                arity: i64::from(function.arity),
+                file: location.as_ref().map(|location| location.file.to_string()),
+                line: location.map_or(0, |location| location.line),
+            });
+        };
         // Builtin catalog coordinates are not BEAM callers. The exact native
         // entry intercept also admits OTP's exported apply instruction wrappers;
         // those retain their genuine wrapper frame behind any BIF error prefix.
@@ -49915,7 +49917,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 )
             });
         if !omit_raise_site && (!current.is_native_process_entry() || instruction_wrapper) {
-            append(current, self.ip, self.ip);
+            append(&mut frames, current, self.ip, self.ip);
         }
         let mut active_module: Option<ExecutionModuleDispatchBorrow> = None;
         // The measured candidate skips an already-full prefix (including cap
@@ -49944,6 +49946,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     None => active_module.as_ref().unwrap_or(current),
                 };
                 append(
+                    &mut frames,
                     module,
                     return_frame.return_ip,
                     return_frame.return_ip.saturating_sub(1),
