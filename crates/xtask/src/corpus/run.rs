@@ -302,7 +302,7 @@ fn run_suite(
     } else {
         None
     };
-    let distribution_home = needs_distribution
+    let distribution_home = (cfg!(unix) && needs_distribution)
         .then(|| prepare_distribution_home(&work))
         .transpose()?;
     // Distinct per engine so the two runs of the same suite never share a node
