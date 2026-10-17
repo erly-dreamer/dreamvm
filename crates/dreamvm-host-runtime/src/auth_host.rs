@@ -44,6 +44,55 @@ impl AuthChildFactory {
                 None => AuthInitialization::Otp,
             }
         };
+        // Freeze only canonical seed atoms for the loaded auth successor.
+        // Current native requests continue to use their original owner until
+        // the complete mailbox/transport cut replaces this implementation.
+        let launch = (|| {
+            use dreamvm_bif_erlang::vm_registries::{
+                AuthLaunchInitialization, CookieProjectionError,
+            };
+            Ok(match &initialization {
+                AuthInitialization::Otp => AuthLaunchInitialization::Otp,
+                AuthInitialization::Configured { cookie, peers } => {
+                    let source = peers
+                        .snapshot()
+                        .map_err(|_| CookieProjectionError::Unavailable)?;
+                    let mut peers = Vec::new();
+                    peers
+                        .try_reserve_exact(source.len())
+                        .map_err(|_| CookieProjectionError::Unavailable)?;
+                    for (node, cookie) in source {
+                        peers.push((
+                            node.as_portable_atom()
+                                .ok_or(CookieProjectionError::InvalidCookie)?
+                                .clone(),
+                            cookie
+                                .as_portable_atom()
+                                .ok_or(CookieProjectionError::InvalidCookie)?
+                                .clone(),
+                        ));
+                    }
+                    AuthLaunchInitialization::Configured {
+                        cookie: cookie
+                            .as_portable_atom()
+                            .ok_or(CookieProjectionError::InvalidCookie)?
+                            .clone(),
+                        peers: peers.into(),
+                    }
+                }
+            })
+        })();
+        assert!(
+            scheduler
+                .vm_registries()
+                .cookies
+                .write()
+                .expect("cookie store poisoned")
+                .auth_launch
+                .set(launch)
+                .is_ok(),
+            "auth launch input is captured once"
+        );
         Self {
             initialization,
             cookies: Arc::clone(&scheduler.vm_registries().cookies),

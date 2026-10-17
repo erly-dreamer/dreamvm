@@ -410,12 +410,30 @@ pub enum CookieOwner {
     Absent,
 }
 
+/// Immutable original input for each loaded auth process birth.
+///
+/// This seed is not consulted by cookie queries or handshake selection.
+#[derive(Clone)]
+pub enum AuthLaunchInitialization {
+    /// Run the loaded OTP initializer with its original file and init inputs.
+    Otp,
+    /// Initialize the real auth state from the host-selected atom seed.
+    Configured {
+        /// Original default cookie, including the explicit empty atom.
+        cookie: erly_symbols::Atom,
+        /// Original per-node atom overrides, independent of later mutations.
+        peers: std::sync::Arc<[(erly_symbols::Atom, erly_symbols::Atom)]>,
+    },
+}
+
 /// Canonical cookie values under their original VM identity domain.
 ///
 /// Raw auth calls accept arbitrary terms for both peer keys and cookies. The
 /// same immutable term-store version supplies their exact-key lookup; the
 /// transport projects only atom values at its protocol boundary.
 pub struct CookieStore {
+    /// Original launch input captured once before any managed child runs.
+    pub auth_launch: OnceLock<Result<AuthLaunchInitialization, CookieProjectionError>>,
     /// Original native or supervised authority for the current generation.
     pub owner: CookieOwner,
     /// An absent launch seed differs from the explicitly empty cookie atom.
@@ -448,6 +466,7 @@ impl CookieStore {
     fn new(identity: dreamvm_term::VmIdentityDomain) -> Self {
         Self {
             owner: CookieOwner::Native,
+            auth_launch: OnceLock::new(),
             default_cookie: None,
             per_node: dreamvm_term::ResidentPersistentTermStoreVersion::new(identity),
         }

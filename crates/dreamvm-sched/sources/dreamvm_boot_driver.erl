@@ -56,7 +56,7 @@
 %% behaviour.
 -module(dreamvm_boot_driver).
 
--export([run/1, eval/1, ensure_application_started/1, start_net_kernel/4, start_auth/4, seed_auth_cookie/0, auth_cast/1, auth_info/1]).
+-export([run/1, eval/1, ensure_application_started/1, start_net_kernel/4, start_auth/4, seed_auth_cookie/0, auth_cast/1, auth_info/1, init_it/6]).
 
 %% The public OTP wrapper and net_sup own validation and supervision. Only
 %% their concrete transport child uses the existing compiled-native admission.
@@ -73,6 +73,23 @@ start_net_kernel({local, net_kernel}, net_kernel,
 %% reads the same cookie capability as BIFs and the transport handshake.
 start_auth({local, auth}, auth, [], []) ->
     dreamvm:spawn_native(dreamvm_auth, {}, auth).
+
+%% The configured successor uses gen's original proc_lib admission and name
+%% ownership, then enters the loaded auth callback loop with its genuine state.
+%% This entry is wired only when the complete managed-owner cut is selected.
+init_it(Starter, _Parent, {local, auth} = Name, auth,
+        {Cookie, Peers}, Options) ->
+    State = try
+        process_flag(trap_exit, true),
+        Table = ets:new(cookies, [protected]),
+        true = ets:insert(Table, Peers),
+        {state, Cookie, Table}
+    catch Class:Reason:Stack ->
+        gen:unregister_name(Name),
+        erlang:raise(Class, Reason, Stack)
+    end,
+    proc_lib:init_ack(Starter, {ok, self()}),
+    gen_server:enter_loop(auth, Options, State, Name).
 
 %% An unseeded native auth child runs OTP's actual initializer under its own
 %% PID. Its temporary private ETS table is withdrawn before readiness.
