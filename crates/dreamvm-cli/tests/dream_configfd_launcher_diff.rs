@@ -840,13 +840,24 @@ fn sync_startup_uses_real_mandatory_and_optional_peer_readiness() {
 // No -eval or -boot: this exercises the daemon startup owner rather than
 // implicitly starting kernel through the erl launcher's boot script.
 fn bare_sync_readiness(config: &str, expect_ready: Option<bool>) -> Output {
-    bare_sync_readiness_with_peer(config, expect_ready, false)
+    bare_sync_readiness_with_peer(config, expect_ready, false, &[])
 }
+
+/// A bare daemon that must stay unready and print `evidence`. The observer
+/// waits for that evidence instead of for a fixed window.
+fn bare_sync_failure_output(config: &str, evidence: &[&str]) -> Output {
+    bare_sync_readiness_with_peer(config, Some(false), false, evidence)
+}
+
+/// Upper bound on any wait for the daemon, well inside the nextest cap even
+/// when a test starts several daemons in turn.
+const BARE_DAEMON_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 
 fn bare_sync_readiness_with_peer(
     config: &str,
     expect_ready: Option<bool>,
     release_peer: bool,
+    evidence: &[&str],
 ) -> Output {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
@@ -895,7 +906,7 @@ fn bare_sync_readiness_with_peer(
         .process_group(0)
         .spawn()
         .expect("start bare daemon");
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + BARE_DAEMON_DEADLINE;
     let mut observed = None;
     let mut ready = false;
     let mut peer = None;
@@ -968,12 +979,22 @@ fn bare_sync_readiness_with_peer(
                 }
             }
         }
-        // Once the original probe is serving, retain an observation window
-        // for a prematurely completed optional-only barrier.
-        if expect_ready == Some(false)
-            && observed.is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
-        {
-            break;
+        if expect_ready == Some(false) && observed.is_some() {
+            if evidence.is_empty() {
+                // Nothing to wait for: retain an observation window for a
+                // prematurely completed optional-only barrier.
+                if observed.is_some_and(|at| at.elapsed() >= Duration::from_secs(2)) {
+                    break;
+                }
+            } else {
+                let text = ["daemon.stdout", "daemon.stderr"]
+                    .iter()
+                    .map(|name| std::fs::read_to_string(directory.join(name)).unwrap_or_default())
+                    .collect::<String>();
+                if evidence.iter().all(|needle| text.contains(needle)) {
+                    break;
+                }
+            }
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -1044,9 +1065,9 @@ fn bare_daemon_absent_sync_timeout_bypasses_unused_configuration() {
 
 #[test]
 fn bare_daemon_oversized_timer_retains_original_worker_failure() {
-    let output = bare_sync_readiness(
+    let output = bare_sync_failure_output(
         "[{kernel,[{sync_nodes_timeout,4294967296},{sync_nodes_mandatory,[missing@localhost]}]}].",
-        Some(false),
+        &["timeout_value", "send_timeout"],
     );
     let text = format!(
         "{}{}",
@@ -1148,6 +1169,7 @@ fn bare_daemon_original_kernel_wait_releases_on_real_peer_nodeup() {
             ),
             Some(true),
             true,
+            &[],
         );
     }
 }
