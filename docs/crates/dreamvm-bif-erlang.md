@@ -438,25 +438,26 @@ against independent IEEE-754 bits; the Float and boxed modes retain
 the full non-Small fallback paths. This is private measurement
 tooling, not a public API or behavior change.
 
-The selected `unicode:characters_to_binary/2` continuation processes each
-binary input through a borrowed, at-most-4096-byte window. It reserves output
-before visiting the window and decodes directly from the borrowed bytes,
-avoiding the former staging vector, zero-fill, and copy. The existing rooted
-continuation, cursor updates, carry handling, output publication, and local
-allocation-to-projection failure mapping remain in force. The window path adds
-no retained state or runtime feature switch.
+The selected `unicode:characters_to_binary/2` and
+`unicode:characters_to_list/2` continuations share a borrowed, at-most-4096-byte
+binary window. They reserve output before visiting the window and decode
+straight from borrowed bytes, avoiding the staging vector, zero-fill, and copy.
+The existing rooted continuation, cursor updates, carry handling, output
+publication, and local allocation-to-projection failure mapping remain in
+force. The window path adds no retained state or runtime feature switch.
 
 The private owning-crate bench at
 `crates/dreamvm-bif-erlang/benches/unicode_borrowed_window_consumer.rs`
-uses the committed fixture's `unicode_conv_wrapper:ctb2_loop/4`: one Harness
-entry performs 1,024 `unicode:characters_to_binary/2` CallExt conversions in a
-BEAM loop, comparing each complete binary result with its supplied golden.
-Rust checks the completed-call count and the full final result bytes and digest.
-The four fixed-work rows cover small ASCII, large list-wrapped ASCII, large
-Latin-1 high bytes, and UTF-8 carry across binary leaves. The ASCII rows are
-list-wrapped with a following codepoint to bypass the whole-binary identity
-return; the Latin-1 row expands its high bytes. It uses ordinary aligned
-fixture binaries and does not exercise refused destination admission.
+uses the committed `unicode_conv_wrapper:ctb2_loop/4` fixture. One Harness entry performs
+1,024 real `unicode:characters_to_binary/2` CallExt conversions in a BEAM loop,
+comparing each full binary result with its supplied golden; Rust checks the
+completed count and full final result bytes and digest. Its fixed-work rows are
+small ASCII, large list-wrapped ASCII, large Latin-1 high bytes, and UTF-8 carry
+across binary leaves. The ASCII input is list-wrapped with a following
+codepoint to bypass whole-binary identity; Latin-1 high bytes expand on output.
+Inputs use ordinary aligned fixture binaries. The bench target is gated by the
+private `unicode-borrowed-window-consumer` feature, which does not select
+runtime behavior.
 
 The semantic controls in
 `crates/dreamvm-bif-erlang/tests/unicode_borrowed_window_semantics.rs` use the
@@ -464,27 +465,6 @@ same real wrapper and owning Harness to cover UTF-8 error and incomplete
 results at the 4095-byte prefix boundary, continuation across three binary
 leaves, wrong-type `badarg`, and 65-codepoint list publication. Unaligned
 backing and actual destination-admission refusal remain unqualified.
-
-The matched fixed-work campaign retained this implementation as a bounded
-tradeoff. Candidate-versus-control changes are percentages: paired medians
-for task-clock, instructions, cycles, and peak RSS, plus separate task-clock
-ratios of leg medians:
-
-| Row | Pairs | Task-clock paired | Task-clock leg ratio | Instructions | Cycles | Peak RSS |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Small ASCII | 14 | +0.690490% | -0.618417% | -0.016704% | +0.075966% | +0.481223% |
-| Large ASCII | 14 | -0.107947% | -0.217156% | -0.524078% | -0.380851% | +0.239095% |
-| Large Latin-1 | 7 | -0.858577% | -1.044356% | -0.386473% | -0.733091% | +0.619635% |
-| Fragmented UTF-8 | 14 | +0.586855% | +0.785393% | -0.034865% | +0.645294% | +0.030536% |
-
-Latin-1 stopped at seven pairs at the predeclared decision boundary. The
-control/control AA paired task-clock medians were +0.725216% for small ASCII,
-+0.021487% for large ASCII, -0.090037% for large Latin-1, and +1.180347% for
-fragmented UTF-8; AA was not subtracted. The small-ASCII paired task-clock
-median and ratio of leg medians have opposite signs. Task-clock is mixed across
-rows and peak RSS increased in every row. The measurements support the
-Latin-1 workload result and this bounded source tradeoff; they do not establish
-a universal CPU, memory, or whole-application gain.
 
 The selected `math` NIF family projects numeric arguments from execution
 words, performs the operation on detached `f64` values, and builds the float
