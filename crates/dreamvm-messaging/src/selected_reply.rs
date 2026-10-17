@@ -166,16 +166,15 @@ impl<T: Encode + Send + 'static> PrepareSelectedNodeReply for TypedSelectedNodeR
     }
 }
 
+/// Only host storage pressure is transient. `Capacity` describes the value
+/// itself (a NaN float, an oversize fun or map), so retrying cannot succeed.
 fn selected_encode_rejection_is_retryable(rejection: &SelectedEncodeRejection) -> bool {
     matches!(
         rejection,
         SelectedEncodeRejection::Storage
-            | SelectedEncodeRejection::Plan(
-                RegionSetTermBuildRejection::Capacity | RegionSetTermBuildRejection::Allocation
-            )
+            | SelectedEncodeRejection::Plan(RegionSetTermBuildRejection::Allocation)
     )
 }
-
 fn retire_one_contained<T>(value: T) -> Option<SelectedNodeReplyPanic> {
     catch_unwind(AssertUnwindSafe(|| drop(value))).err()
 }
@@ -566,7 +565,7 @@ mod tests {
             context: &mut SelectedEncodeContext<'build, '_>,
         ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
             if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Err(RegionSetTermBuildRejection::Capacity);
+                return Err(RegionSetTermBuildRejection::Allocation);
             }
             context.signed(83)
         }
@@ -647,7 +646,7 @@ mod tests {
         assert!(matches!(
             source.prepare(),
             SelectedNodeReplyPreparation::Retry(SelectedEncodeRejection::Plan(
-                RegionSetTermBuildRejection::Capacity
+                RegionSetTermBuildRejection::Allocation
             ))
         ));
         let SelectedNodeReplyPreparation::Ready {
@@ -662,6 +661,25 @@ mod tests {
         let (roles, _plan) = recipe.into_parts();
         assert_eq!(roles.len(), 1);
         assert_reply_tag(&roles[0]);
+    }
+
+    #[test]
+    fn node_reply_with_an_unencodable_value_is_fatal_not_retried() {
+        let tag = OwnedTerm::portable_atom(Atom::known("selected_reply_tag"));
+        let (_target, mut source) = match capability(tag).into_unscoped_node_reply_source(f64::NAN)
+        {
+            Ok(parts) => parts,
+            Err(_) => panic!("a semantic Node reply does not prepare off-thread"),
+        };
+        assert!(matches!(
+            source.prepare(),
+            SelectedNodeReplyPreparation::Fatal {
+                rejection: Some(SelectedEncodeRejection::Plan(
+                    RegionSetTermBuildRejection::Capacity
+                )),
+                ..
+            }
+        ));
     }
 
     struct PanicOnRetireEncode {
