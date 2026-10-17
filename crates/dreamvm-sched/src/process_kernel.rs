@@ -103335,6 +103335,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn prepared_send_trace_cursor_type_layout() {
         use crate::task::{
@@ -103399,6 +103400,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn prepared_send_trace_cursor_survives_later_port_retry_and_owner_transfer() {
         use crate::task::{
