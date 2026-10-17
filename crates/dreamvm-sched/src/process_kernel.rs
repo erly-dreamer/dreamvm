@@ -45181,9 +45181,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         )
                         .map_err(|_| Failure::RootInventory)??
                         .map_err(detach_failure)?;
-                    let sender = self.process().pid.clone();
                     let recipe = dreamvm_bif_erlang::seq_trace::prepare_selected_print_event(
-                        &sender,
+                        &self.process().pid,
                         tracer,
                         message,
                         label,
@@ -45451,7 +45450,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             label_index
         };
-        let owner = self.process().pid.clone();
+        let owner = &self.process().pid;
         let present = label_index.is_some();
         let fake_info = matches!(&destination, SelectedSeqTraceDestination::MatchSpec(_));
         let plan = PreparedTermBuildPlan::build(pins.len(), move |builder, roots| {
@@ -45500,7 +45499,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                         )?;
                         let serial = builder.signed_integer(serial_pair.1)?;
-                        let sender = builder.pid(metadata.selected_sender(&owner))?;
+                        let sender = builder.pid(metadata.selected_sender(owner))?;
                         let previous = builder.signed_integer(serial_pair.0)?;
                         builder.tuple(&[flags, label, serial, sender, previous])?
                     }
