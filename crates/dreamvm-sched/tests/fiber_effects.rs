@@ -2541,6 +2541,14 @@ fn dropping_parked_multi_call_removes_every_local_monitor() {
         !sched.test_contains_resident(&client),
         "the exact owner physically retires"
     );
+    // The watcher's exit retires each monitor by publishing a Demonitor signal
+    // (OTP: erts_proc_sig_send_demonitor), which a target folds when it next
+    // runs. Drive the scheduler until the targets have handled it.
+    for _ in 0..200 {
+        if matches!(sched.run_one(), RunResult::Drained) {
+            break;
+        }
+    }
     for server in [&first, &second] {
         assert!(
             sched
