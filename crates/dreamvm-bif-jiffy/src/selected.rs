@@ -1101,12 +1101,11 @@ impl DecodeContinuation {
     fn build_binary(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
-        bytes: &[u8],
+        bytes: Vec<u8>,
     ) -> Result<(), YieldingResumeFailure> {
-        let retained = try_clone_bytes(bytes)?;
         self.build_value(context, move |builder, roots| {
             debug_assert!(roots.is_empty());
-            let value = builder.binary(OwnedBinaryBytes::from_vec(retained))?;
+            let value = builder.binary(OwnedBinaryBytes::from_vec(bytes))?;
             builder.select_result(value)
         })
     }
@@ -1114,7 +1113,7 @@ impl DecodeContinuation {
     fn build_scalar(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
-        scalar: &Scalar,
+        scalar: Scalar,
     ) -> Result<(), YieldingResumeFailure> {
         match scalar {
             Scalar::Null => {
@@ -1124,7 +1123,7 @@ impl DecodeContinuation {
                 })
             }
             Scalar::True | Scalar::False => {
-                let name = if matches!(scalar, Scalar::True) {
+                let name = if scalar == Scalar::True {
                     "true"
                 } else {
                     "false"
@@ -1136,37 +1135,30 @@ impl DecodeContinuation {
                 })
             }
             Scalar::String(bytes) => self.build_binary(context, bytes),
-            Scalar::Int(value) => {
-                let value = *value;
-                self.build_value(context, move |builder, roots| {
-                    debug_assert!(roots.is_empty());
-                    let value = builder.signed_integer(value)?;
-                    builder.select_result(value)
-                })
-            }
+            Scalar::Int(value) => self.build_value(context, move |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let value = builder.signed_integer(value)?;
+                builder.select_result(value)
+            }),
             Scalar::BigInt(text) => {
                 let value =
-                    NumBigInt::parse_bytes(text, 10).ok_or(YieldingResumeFailure::Projection)?;
+                    NumBigInt::parse_bytes(&text, 10).ok_or(YieldingResumeFailure::Projection)?;
                 self.build_value(context, move |builder, roots| {
                     debug_assert!(roots.is_empty());
                     let value = builder.bigint(value)?;
                     builder.select_result(value)
                 })
             }
-            Scalar::Float(value) => {
-                let value = *value;
-                self.build_value(context, move |builder, roots| {
-                    debug_assert!(roots.is_empty());
-                    let value = builder.float(value)?;
-                    builder.select_result(value)
-                })
-            }
+            Scalar::Float(value) => self.build_value(context, move |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let value = builder.float(value)?;
+                builder.select_result(value)
+            }),
             Scalar::OutOfRange(text) => {
                 // A placeholder keeps the stack shape. The call raises
                 // `{range, Text}` only if the finished value still holds it.
-                let fault = try_clone_bytes(text)?;
                 let root = self.new_target(context)?;
-                self.push_result(root, Some(fault)).inspect_err(|_| {
+                self.push_result(root, Some(text)).inspect_err(|_| {
                     let _ = context.release_root(root);
                 })
             }
@@ -1353,14 +1345,14 @@ impl DecodeContinuation {
     fn apply(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
-        event: &Event,
+        event: Event,
     ) -> Result<(), YieldingResumeFailure> {
         match event {
             Event::Scalar(scalar) => self.build_scalar(context, scalar),
             Event::Key(name) => self.build_binary(context, name),
-            Event::CloseArray { len } => self.close_array(context, *len),
+            Event::CloseArray { len } => self.close_array(context, len),
             Event::CloseObject { pairs, keep } => {
-                self.close_object(context, *pairs, keep.as_deref())
+                self.close_object(context, pairs, keep.as_deref())
             }
         }
     }
@@ -1395,7 +1387,7 @@ impl DecodeContinuation {
                 }
                 Err(failure) => return self.syntax_failure(context, failure).map(Some),
             };
-            self.apply(context, &event)?;
+            self.apply(context, event)?;
             events += 1;
             if events >= REDUCTIONS_PER_SLICE {
                 break;
