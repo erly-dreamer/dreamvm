@@ -426,6 +426,80 @@ enum WireArm {
     PerNode,
 }
 
+/// A queued cookie query remains subject to the original distribution setup
+/// deadline. Dropping its handshake waiter does not cancel the auth request.
+#[test]
+fn suspended_auth_dial_times_out_then_recovers() {
+    let otp = mise_otp_root().expect("pinned OTP auth setup deadline oracle");
+    let epmd_port = free_port();
+    let _epmd = SpawnedEpmd::start(&otp, epmd_port).expect("private auth setup EPMD");
+    let peer_name = format!("auth_setup_peer_{}", std::process::id());
+    let _peer = PeerGuard::start(&otp, epmd_port, &peer_name, "auth_setup_cookie")
+        .expect("original OTP auth setup peer");
+    let host = Command::new("timeout")
+        .args(["10s"])
+        .arg(otp.join("bin/erl"))
+        .args([
+            "+S",
+            "1",
+            "-noshell",
+            "-eval",
+            "io:format(\"HOST=~s~n\",[element(2,inet:gethostname())]),halt().",
+        ])
+        .output()
+        .expect("original host query");
+    assert!(host.status.success(), "host query: {host:?}");
+    let host = String::from_utf8(host.stdout).unwrap();
+    let host = host
+        .lines()
+        .find_map(|line| line.strip_prefix("HOST="))
+        .unwrap();
+    let peer = format!("{peer_name}@{host}");
+    for dream in [false, true] {
+        let node = format!("auth_setup_{}_{}", std::process::id(), u8::from(dream));
+        let expression = format!(
+            "{{ok,_}}=net_kernel:start([{node},shortnames]),P=whereis(auth),ok=sys:suspend(P),\
+             Parent=self(),spawn(fun()->Parent!{{dial_result,net_adm:ping('{peer}')}} end),\
+             Wait=fun F(0)->erlang:error(missing_cookie_request);F(N)->\
+             {{messages,Ms}}=process_info(P,messages),\
+             case lists:any(fun({{'$gen_call',_,{{get_cookie,'{peer}'}}}})->true;(_)->false end,Ms) of \
+             true->ok;false->receive {{dial_result,Early}}->erlang:error({{early_dial,Early}}) \
+             after 1->F(N-1) end end end,ok=Wait(5000),\
+             receive {{dial_result,pang}}->ok after 15000->erlang:error(dial_not_bounded) end,\
+             true=(P=:=whereis(auth)),ok=sys:resume(P),hello=gen_server:call(P,echo),\
+             pong=net_adm:ping('{peer}'),\
+             erlang:display({{auth_setup_recovered,P=:=whereis(auth)}}),halt()."
+        );
+        let mut command = Command::new("timeout");
+        command.arg("30s");
+        if dream {
+            command.arg(dream_bin()).arg("erl");
+        } else {
+            command.arg(otp.join("bin/erl"));
+        }
+        let output = command
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .env("DREAM_OTP_ROOT", &otp)
+            .args([
+                "+S",
+                "1",
+                "-noshell",
+                "-setcookie",
+                "auth_setup_cookie",
+                "-eval",
+                &expression,
+            ])
+            .output()
+            .expect("bounded auth setup control");
+        assert!(output.status.success(), "dream={dream}: {output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            "{auth_setup_recovered,true}",
+            "dream={dream}"
+        );
+    }
+}
+
 #[test]
 fn runtime_default_cookie_changes_authenticate_inbound_peers() {
     inbound_cookie_changes_match_otp(InboundCookieChange::Write(WireArm::Default));
