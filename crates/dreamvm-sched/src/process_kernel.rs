@@ -22062,10 +22062,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         };
 
-        let caller = self.process().pid.clone();
         let encoded = dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&(
             erly_symbols::Atom::known("$gen_call"),
-            (caller, reply_ref.clone()),
+            (&self.process().pid, &reply_ref),
             &source,
         ));
         let envelope = match encoded {
@@ -22999,10 +22998,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let Some(PendingNativeResidentSendSource::Owned(request)) = scatter.request.as_ref() else {
             unreachable!("one multi-call request is canonical before envelope preparation")
         };
-        let caller = self.process().pid.clone();
         let envelope = match dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&(
             erly_symbols::Atom::known("$gen_call"),
-            (caller, reply_ref.clone()),
+            (&self.process().pid, &reply_ref),
             request,
         )) {
             Ok(envelope) => envelope,
@@ -102434,7 +102432,7 @@ impl ProcessKernel {
                 PendingNativeGenCallSource::RequestOwned(request) => {
                     let encoded = dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&(
                         erly_symbols::Atom::known("$gen_call"),
-                        (caller.clone(), pending.reply_ref.clone()),
+                        (caller, &pending.reply_ref),
                         &request,
                     ));
                     match encoded {
