@@ -1335,7 +1335,10 @@ fn read_header(source: &OwnedTerm, path: OwnedTermRolePath) -> HeaderRead {
                 }
                 break;
             }
-            _ => break,
+            // A representation redirect (a HAMT map's persistent store) is
+            // charged without emitting the root announcement; keep stepping.
+            Ok(dreamvm_term::OwnedTermVisitCursorProgress::Pending { .. }) => {}
+            Ok(dreamvm_term::OwnedTermVisitCursorProgress::Ready { .. }) => break,
         }
     }
     let Some(header) = visitor.0 else {
