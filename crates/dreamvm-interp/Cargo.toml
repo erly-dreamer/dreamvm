@@ -11,10 +11,7 @@ description = "DREAM's BEAM bytecode interpreter and scheduler handoff layer"
 binary-match-admission-consumer = []
 # Fixed real-BEAM map-update consumer, independent of the measured candidate.
 map-update-effective-operands-consumer = []
-# Private measured skip of gathered-vector reservation for non-short-circuit
-# And/Or expression frames; no forwarding.
-skip-and-or-gathered-reservation = []
-# Private fixed-work real-ETS consumer for the And/Or reservation candidate.
+# Private fixed-work real-ETS consumer for selected match-spec And/Or evaluation.
 selected-call-trace-and-or-bench = []
 # Private Bif0 consumer of original lowered table hints; no forwarding.
 bif0-dispatch-hints = []

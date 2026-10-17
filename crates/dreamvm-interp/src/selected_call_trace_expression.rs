@@ -804,11 +804,6 @@ impl Expression {
                         .try_reserve_exact(count)
                         .map_err(|_| Failure::Storage)?;
                     let mut gathered = Vec::new();
-                    #[cfg(not(feature = "skip-and-or-gathered-reservation"))]
-                    gathered
-                        .try_reserve_exact(count)
-                        .map_err(|_| Failure::Storage)?;
-                    #[cfg(feature = "skip-and-or-gathered-reservation")]
                     if !matches!(opcode, Op::Call(Call::And | Call::Or)) {
                         gathered
                             .try_reserve_exact(count)

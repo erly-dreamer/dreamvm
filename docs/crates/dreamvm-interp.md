@@ -3571,6 +3571,22 @@ the runtime-smallint row checks its complete three-entry result. A literal
 compound-update row provides the control. The pinned-OTP escript invokes the
 same fixture runner, so both consumers share the same fixed inputs and checks.
 
+Selected trace match-spec `and` and `or` evaluate every operand from the
+frame's values vector and fold them into one boolean result. They leave the
+generic gathered-result vector empty, so their frames do not reserve capacity
+that no result consumes; other expression frames retain their exact reservation
+and allocation-refusal boundary. The `selected_call_trace_and_or` fixed-work
+bench exercises populated real-ETS calls through the owning `Harness`; each
+row evaluates 4,096 entries in four scans and checks the full result count.
+Run an owning-runtime row and its pinned-OTP control with:
+
+```console
+cargo bench -p dreamvm-interp --bench selected_call_trace_and_or \
+  --features selected-call-trace-and-or-bench -- and
+env -u ERL_AFLAGS -u ERL_FLAGS -u ERLC_EMULATOR mise exec -- escript \
+  scripts/perf-rigs/f52_match_spec_and_or.escript and
+```
+
 The scoped term-control consumer lends the original ProcessImpl and current
 ProcessTermScope through ProcessTermContext. Its typed site selects only the
 original instruction's primitive family; operands come from the retained
