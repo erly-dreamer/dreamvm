@@ -46,6 +46,7 @@ use tokio::runtime::Runtime;
 const NODE: &str = "dream@127.0.0.1";
 const DEVICE_READ_CREATION: u32 = 11;
 const DEVICE_LIMIT_CREATION: u32 = 12;
+const DEVICE_ORPHAN_CREATION: u32 = 13;
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
@@ -271,6 +272,77 @@ fn open_returns_system_limit_without_publishing_a_device_pid() {
         sched.test_resident_count(),
         baseline + 1,
         "a rejected open must not publish a file-device process"
+    );
+}
+
+/// OTP links each `file_io_server` to the `file_server` that opened it, so
+/// killing the server takes its open devices with it. A device left behind as a
+/// bare mailbox would hang every later `file:read/2` on it forever.
+#[test]
+fn killing_the_file_server_takes_its_open_devices_with_it() {
+    let rt = runtime();
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    std::fs::write(dir.path().join("poem.txt"), b"line one\n").expect("seed file");
+
+    let mut sched = common::scheduler_on_node_creation(
+        AtomTable::default(),
+        BifTable::new(),
+        Some((NODE, DEVICE_ORPHAN_CREATION)),
+    );
+    let supervisor_pid = install_file_server_2(
+        &mut sched,
+        FileRoot::new(dir.path().to_path_buf()),
+        FileHostConfig::default(),
+        rt.handle(),
+    )
+    .expect("test process capacity");
+    let _ = sched.run_one();
+
+    let caller_pid = sched.test_admit_resident(SpawnOpts::default());
+    park(&mut sched, &caller_pid);
+    let open_mref =
+        ErlRef::new(atom(NODE), DEVICE_ORPHAN_CREATION, &[1, 0, 0]).expect("3-word ref");
+    let open_envelope = EtfTerm::Tuple(vec![
+        atom_term("$gen_call"),
+        EtfTerm::Tuple(vec![
+            EtfTerm::Pid(caller_pid.to_erly()),
+            EtfTerm::Reference(open_mref.clone()),
+        ]),
+        EtfTerm::Tuple(vec![
+            atom_term("open"),
+            charlist("poem.txt"),
+            read_mode_list(),
+        ]),
+    ]);
+    assert!(send_request(&sched, &supervisor_pid, &open_envelope));
+    let open_reply = poll_for_reply(&mut sched, &caller_pid, 400, "file open");
+    let device_pid = extract_open_ok_pid(&sched, &open_reply, &open_mref);
+    assert!(sched.test_contains_resident(&device_pid));
+
+    let kill = dreamvm_node_substrate::SelectedHostSendSource::from_etf(
+        &atom_term("kill"),
+        sched.vm_identity_domain(),
+    )
+    .expect("classify exit reason in this VM");
+    sched
+        .host_op_sender()
+        .send_selected_exit_source(caller_pid.clone(), supervisor_pid.clone(), kill, None)
+        .expect("kill enters the signal lane");
+
+    for _ in 0..400 {
+        let _ = sched.run_one();
+        if !sched.test_contains_resident(&device_pid) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !sched.test_contains_resident(&supervisor_pid),
+        "the killed file server is gone"
+    );
+    assert!(
+        !sched.test_contains_resident(&device_pid),
+        "an open device must not outlive the file server that opened it"
     );
 }
 

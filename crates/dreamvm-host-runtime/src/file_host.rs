@@ -209,6 +209,10 @@ impl SupervisedFileHost {
             supervisor_pid.clone(),
             host_op_tx.clone(),
         ));
+        let reaper = DeviceReaper {
+            host_op_tx: host_op_tx.clone(),
+            pid_gen: pid_gen.clone(),
+        };
         crate::supervise::spawn_supervised(
             runtime,
             "file_server_2",
@@ -229,7 +233,7 @@ impl SupervisedFileHost {
             ),
         );
 
-        FileDeviceDriver::new(lifecycle_rx, device_msg_tx)
+        FileDeviceDriver::new(lifecycle_rx, device_msg_tx, reaper)
     }
 }
 
@@ -377,8 +381,9 @@ enum DeviceLifecycle {
 /// execution attachment. Its [`FileDeviceServiceDriver::is_closed`] tracks the
 /// drive task: when the supervisor exits and the task ends, the task drops its
 /// lifecycle sender, the channel disconnects, and the scheduler drops the
-/// service. Any straggler device slots were already reclaimed by the host's
-/// `terminate_local` effects.
+/// service. Dropping the service kills every device it still tracks, as the
+/// `spawn_link` from OTP's `file_server` takes its `file_io_server` devices
+/// down with it.
 pub struct FileDeviceDriver {
     /// Device births/deaths from the tokio drive task's [`DeviceObservingTx`].
     lifecycle_rx: StdReceiver<DeviceLifecycle>,
@@ -390,6 +395,30 @@ pub struct FileDeviceDriver {
     closed: bool,
     /// One selected message retained while its receive event settles.
     pending_selected_message: Option<PendingSelectedFileDeviceMessage>,
+    /// How to kill the tracked devices once the service is dropped.
+    reaper: DeviceReaper,
+}
+
+/// The substrate pieces needed to exit a device from outside the drive task.
+struct DeviceReaper {
+    host_op_tx: HostOpSender,
+    pid_gen: Arc<PidGenerator>,
+}
+
+impl Drop for FileDeviceDriver {
+    /// A device outlives its file server only as a bare mailbox that never
+    /// answers, so every caller blocked on it would hang. Kill each one still
+    /// tracked; a device that already closed was untracked by `Terminated`.
+    fn drop(&mut self) {
+        for pid in self.devices.drain(..) {
+            let mut tx = DreamSubstrateTx::with_self_pid(
+                self.reaper.host_op_tx.clone(),
+                self.reaper.pid_gen.clone(),
+                pid.clone(),
+            );
+            let _ = tx.exit(pid.to_erly(), erly_etf::Term::Atom(Atom::known("kill")));
+        }
+    }
 }
 
 struct PendingSelectedFileDeviceMessage {
@@ -403,6 +432,7 @@ impl FileDeviceDriver {
     fn new(
         lifecycle_rx: StdReceiver<DeviceLifecycle>,
         device_msg_tx: UnboundedSender<(DreamPid, FileMailboxTerm)>,
+        reaper: DeviceReaper,
     ) -> Self {
         Self {
             lifecycle_rx,
@@ -411,6 +441,7 @@ impl FileDeviceDriver {
             closed: false,
 
             pending_selected_message: None,
+            reaper,
         }
     }
 
@@ -957,6 +988,13 @@ mod tests {
 
     use super::*;
 
+    fn test_reaper(scheduler: &Scheduler) -> DeviceReaper {
+        DeviceReaper {
+            host_op_tx: scheduler.host_op_sender(),
+            pid_gen: scheduler.arc_pid_gen(),
+        }
+    }
+
     #[test]
     fn disconnected_device_service_has_no_resident_identity_and_is_reaped() {
         let mut scheduler =
@@ -966,7 +1004,7 @@ mod tests {
             tokio_unbounded_channel::<(DreamPid, FileMailboxTerm)>();
         drop(lifecycle_tx);
 
-        let driver = FileDeviceDriver::new(lifecycle_rx, device_msg_tx);
+        let driver = FileDeviceDriver::new(lifecycle_rx, device_msg_tx, test_reaper(&scheduler));
         let type_name = std::any::type_name::<FileDeviceDriver>();
         let resident_count = scheduler.test_resident_count();
         scheduler.install_file_device_service(Box::new(driver));
@@ -1033,7 +1071,7 @@ mod tests {
         let (lifecycle_tx, lifecycle_rx) = std_channel::<DeviceLifecycle>();
         let (device_msg_tx, _device_msg_rx) =
             tokio_unbounded_channel::<(DreamPid, FileMailboxTerm)>();
-        let driver = FileDeviceDriver::new(lifecycle_rx, device_msg_tx);
+        let driver = FileDeviceDriver::new(lifecycle_rx, device_msg_tx, test_reaper(&owner));
         owner.install_file_device_service(Box::new(driver));
         let (wait_probe_tx, wait_probe_rx) = std_channel::<DreamPid>();
         let (finished_tx, finished_rx) = std_channel::<ErlPid>();
