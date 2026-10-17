@@ -90,7 +90,8 @@ Names inferred from Rust identifiers use one canonical snake-case conversion.
 Acronyms stay together, digits stay with their surrounding word, and raw
 identifier syntax is not part of the wire name: `TCPReady` becomes
 `tcp_ready`, `HTTP2Error` becomes `http2_error`, and `r#type` becomes `type`.
-An explicit `rename` or `tag` is used exactly as written. Two unit variants
+An explicit `rename` or `tag` is used exactly as written and must fit a BEAM
+atom (at most 255 characters). Two unit variants
 cannot share an atom tag, and two data variants cannot share a tagged-tuple
 tag.
 

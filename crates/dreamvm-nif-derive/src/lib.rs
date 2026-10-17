@@ -187,6 +187,26 @@ struct TermAttrs {
     byte_list: bool,
 }
 
+/// OTP's atom length cap. The runtime converts every emitted wire name with
+/// `Atom::known`, which panics past it, so the macros reject longer names.
+const MAX_ATOM_CHARACTERS: usize = 255;
+
+fn check_atom_length(name: &str, spanned: &impl quote::ToTokens) -> syn::Result<()> {
+    if name.chars().count() > MAX_ATOM_CHARACTERS {
+        return Err(syn::Error::new_spanned(
+            spanned,
+            format!("a BEAM atom is at most {MAX_ATOM_CHARACTERS} characters"),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_wire_name(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<String> {
+    let lit = meta.value()?.parse::<syn::LitStr>()?;
+    check_atom_length(&lit.value(), &lit)?;
+    Ok(lit.value())
+}
+
 fn parse_term_attrs(attrs: &[syn::Attribute]) -> syn::Result<TermAttrs> {
     let mut out = TermAttrs::default();
     for attr in attrs {
@@ -213,12 +233,12 @@ fn parse_term_attrs(attrs: &[syn::Attribute]) -> syn::Result<TermAttrs> {
                 if out.rename.is_some() {
                     return Err(meta.error("duplicate `rename` option"));
                 }
-                out.rename = Some(meta.value()?.parse::<syn::LitStr>()?.value());
+                out.rename = Some(parse_wire_name(&meta)?);
             } else if meta.path.is_ident("tag") {
                 if out.tag.is_some() {
                     return Err(meta.error("duplicate `tag` option"));
                 }
-                out.tag = Some(meta.value()?.parse::<syn::LitStr>()?.value());
+                out.tag = Some(parse_wire_name(&meta)?);
             } else {
                 return Err(meta.error(
                     "unknown `#[term(...)]` option; expected one of: `tuple`, \
@@ -1876,6 +1896,7 @@ impl syn::parse::Parse for BeamModule {
 }
 
 fn validate_module_string(lit: &LitStr) -> syn::Result<()> {
+    check_atom_length(&lit.value(), lit)?;
     if is_valid_module(&lit.value()) {
         Ok(())
     } else {
@@ -2182,6 +2203,7 @@ fn expand_beam_module(
     let mut declared_targets = std::collections::HashSet::new();
     for function in &module.fns {
         let wire_name = inferred_wire_name(&function.sig.ident);
+        check_atom_length(&wire_name, &function.sig.ident)?;
         let arity = function.sig.inputs.len();
         if !declared_targets.insert((wire_name.clone(), arity)) {
             return Err(syn::Error::new_spanned(
