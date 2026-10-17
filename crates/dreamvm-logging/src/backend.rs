@@ -29,7 +29,9 @@ pub struct Backend {
     /// The bounded ring buffer of recent rendered events.
     ring: Mutex<RingBuffer>,
     /// Rust-side additional handlers attached to this VM.
-    handlers: RwLock<Vec<Box<dyn crate::handler::LogHandler>>>,
+    /// Each handler's id is read once at registration, so no embedder code
+    /// runs while the lock is held.
+    handlers: RwLock<Vec<(String, Box<dyn crate::handler::LogHandler>)>>,
 }
 
 impl Backend {
@@ -99,71 +101,77 @@ impl Backend {
 
     /// Register or replace an additional Rust-side handler.
     ///
-    /// # Panics
-    ///
-    /// Panics if the internal `handlers` lock is poisoned, i.e. another
-    /// thread holding it panicked earlier. This method never panics while
-    /// holding the lock itself.
+    /// A panic in the replaced handler's `Drop` propagates to the caller after
+    /// the registry lock is released, so it does not disable logging.
     pub fn add_handler(&self, handler: Box<dyn crate::handler::LogHandler>) {
-        let mut handlers = self
-            .handlers
-            .write()
-            .expect("logger handler registry poisoned");
         let id = handler.id().to_string();
-        if let Some(slot) = handlers.iter_mut().find(|candidate| candidate.id() == id) {
-            *slot = handler;
-        } else {
-            handlers.push(handler);
-        }
+        let replaced = {
+            let mut handlers = self.handlers_write();
+            match handlers.iter_mut().find(|(candidate, _)| *candidate == id) {
+                Some((_, slot)) => Some(std::mem::replace(slot, handler)),
+                None => {
+                    handlers.push((id, handler));
+                    None
+                }
+            }
+        };
+        drop(replaced);
     }
 
     /// Remove an additional handler by id.
     ///
-    /// # Panics
-    ///
-    /// Panics if the internal `handlers` lock is poisoned, i.e. another
-    /// thread holding it panicked earlier. This method never panics while
-    /// holding the lock itself.
+    /// A panic in a removed handler's `Drop` propagates to the caller after
+    /// the registry lock is released, so it does not disable logging.
     pub fn remove_handler(&self, id: &str) -> bool {
-        let mut handlers = self
-            .handlers
-            .write()
-            .expect("logger handler registry poisoned");
-        let before = handlers.len();
-        handlers.retain(|handler| handler.id() != id);
-        handlers.len() != before
+        let removed: Vec<_> = {
+            let mut handlers = self.handlers_write();
+            let (removed, kept) = std::mem::take(&mut *handlers)
+                .into_iter()
+                .partition(|(candidate, _)| candidate == id);
+            *handlers = kept;
+            removed
+        };
+        let found = !removed.is_empty();
+        drop(removed);
+        found
     }
 
     /// Return the number of additional handlers attached to this VM.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal `handlers` lock is poisoned, i.e. another
-    /// thread holding it panicked earlier. This method never panics while
-    /// holding the lock itself.
     #[must_use]
     pub fn handler_count(&self) -> usize {
+        self.handlers_read().len()
+    }
+
+    // The guarded value is a plain `Vec` that every section edits only with
+    // container operations, so a poisoned lock still holds a whole registry.
+    fn handlers_read(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, Vec<(String, Box<dyn crate::handler::LogHandler>)>> {
         self.handlers
             .read()
-            .expect("logger handler registry poisoned")
-            .len()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn handlers_write(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, Vec<(String, Box<dyn crate::handler::LogHandler>)>> {
+        self.handlers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Emit an event through this VM's handlers, ring, and host broker.
     ///
     /// # Panics
     ///
-    /// Panics if the internal `handlers` or ring-buffer lock is poisoned,
-    /// i.e. another thread holding one of them panicked earlier. This
-    /// method never panics while holding either lock itself.
+    /// Panics if the ring-buffer lock is poisoned, i.e. another thread
+    /// holding it panicked earlier. This method never panics while holding
+    /// the lock itself.
     pub fn emit(&self, event: LogEvent) {
         bridge_to_tracing(&event);
         {
-            let handlers = self
-                .handlers
-                .read()
-                .expect("logger handler registry poisoned");
-            for handler in handlers.iter() {
+            let handlers = self.handlers_read();
+            for (_, handler) in handlers.iter() {
                 handler.handle(&event);
             }
         }

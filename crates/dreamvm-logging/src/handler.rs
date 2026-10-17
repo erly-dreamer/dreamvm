@@ -94,4 +94,37 @@ mod tests {
         assert_eq!(c2.load(Ordering::SeqCst), 1);
         remove_handler("dup-id");
     }
+
+    struct PanicsOnDrop;
+
+    impl LogHandler for PanicsOnDrop {
+        fn id(&self) -> &str {
+            "test-handler-panics-on-drop"
+        }
+        fn handle(&self, _event: &LogEvent) {}
+    }
+
+    impl Drop for PanicsOnDrop {
+        fn drop(&mut self) {
+            panic!("hostile handler teardown");
+        }
+    }
+
+    #[test]
+    fn a_panicking_handler_drop_does_not_poison_the_registry() {
+        add_handler(Box::new(PanicsOnDrop));
+        let removal = std::panic::catch_unwind(|| remove_handler("test-handler-panics-on-drop"));
+        assert!(removal.is_err(), "the handler's own panic still propagates");
+
+        assert_eq!(handler_count(), 0);
+        crate::backend::emit(LogEvent::new(Level::Info, "after", Vec::new()));
+        let count = Arc::new(AtomicUsize::new(0));
+        add_handler(Box::new(Counting {
+            id: "test-handler-after-panic".to_string(),
+            count: count.clone(),
+        }));
+        crate::backend::emit(LogEvent::new(Level::Info, "again", Vec::new()));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        remove_handler("test-handler-after-panic");
+    }
 }
