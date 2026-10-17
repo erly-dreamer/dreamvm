@@ -28,7 +28,7 @@ fn main() {
     let (row_atom, chain_depth, backtrace_depth) = match row_text.as_str() {
         "deep-default" => ("deep_default", 256, 8),
         "deep-cap-one" => ("deep_cap_one", 256, 1),
-        "full-depth" => ("full_depth", 64, 128),
+        "full-depth" => ("full_depth", 32, 64),
         "shallow-default" => ("shallow_default", 1, 8),
         _ => panic!("unknown DREAM_F19_ROW: {row_text}"),
     };

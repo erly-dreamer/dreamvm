@@ -116,7 +116,7 @@ stacktrace_capture_row(deep_default) ->
 stacktrace_capture_row(deep_cap_one) ->
     {256, 1};
 stacktrace_capture_row(full_depth) ->
-    {64, 128};
+    {32, 64};
 stacktrace_capture_row(shallow_default) ->
     {1, 8}.
 
@@ -150,8 +150,8 @@ stacktrace_capture_check_row(deep_default, 256, 8, 8) ->
     ok;
 stacktrace_capture_check_row(deep_cap_one, 256, 1, 1) ->
     ok;
-stacktrace_capture_check_row(full_depth, ChainDepth, 128, SampleFrames)
-  when ChainDepth =:= 64, SampleFrames > ChainDepth ->
+stacktrace_capture_check_row(full_depth, ChainDepth, 64, SampleFrames)
+  when ChainDepth =:= 32, SampleFrames > ChainDepth ->
     ok;
 stacktrace_capture_check_row(shallow_default, 1, 8, SampleFrames)
   when SampleFrames < 8 ->

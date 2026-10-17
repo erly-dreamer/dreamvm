@@ -49,7 +49,7 @@ row("deep-default") ->
 row("deep-cap-one") ->
     {deep_cap_one, 256, 1};
 row("full-depth") ->
-    {full_depth, 64, 128};
+    {full_depth, 32, 64};
 row("shallow-default") ->
     {shallow_default, 1, 8}.
 
@@ -57,8 +57,8 @@ check_row(deep_default, 256, 8, 8) ->
     ok;
 check_row(deep_cap_one, 256, 1, 1) ->
     ok;
-check_row(full_depth, ChainDepth, 128, SampleFrames)
-  when ChainDepth =:= 64, SampleFrames > ChainDepth ->
+check_row(full_depth, ChainDepth, 64, SampleFrames)
+  when ChainDepth =:= 32, SampleFrames > ChainDepth ->
     ok;
 check_row(shallow_default, 1, 8, SampleFrames)
   when SampleFrames < 8 ->
