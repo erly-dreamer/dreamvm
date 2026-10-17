@@ -362,11 +362,13 @@ impl CompressCtx {
     }
 
     /// Load a raw dictionary (`ZSTD_CCtx_loadDictionary`, copies internally). An
-    /// empty dictionary resets the context to "no dictionary". Clears any
-    /// previously pinned `CDict`.
+    /// empty dictionary resets the context to "no dictionary". Releases any
+    /// previously pinned `CDict`, but only once libzstd has accepted the load:
+    /// mid-frame it fails without dropping its pointer to the referenced dict.
     pub(crate) fn load_dictionary(&mut self, dict: &[u8]) -> Result<(), ZstdError> {
+        check(self.cctx.load_dictionary(dict))?;
         self.pinned_dict = None;
-        check(self.cctx.load_dictionary(dict)).map(|_| ())
+        Ok(())
     }
 
     /// Reference a prepared `CDict` (`ZSTD_CCtx_refCDict`) and pin it alive.
@@ -462,9 +464,12 @@ impl DecompressCtx {
         Ok(ParamGet::Int(i64::from(self.window_log_max.unwrap_or(27))))
     }
 
+    /// Load a raw dictionary, releasing any pinned `DDict` only once libzstd
+    /// has accepted it (see `CompressCtx::load_dictionary`).
     pub(crate) fn load_dictionary(&mut self, dict: &[u8]) -> Result<(), ZstdError> {
+        check(self.dctx.load_dictionary(dict))?;
         self.pinned_dict = None;
-        check(self.dctx.load_dictionary(dict)).map(|_| ())
+        Ok(())
     }
 
     pub(crate) fn ref_ddict(&mut self, dict: &Resource<DecompressDict>) -> Result<(), ZstdError> {
@@ -843,6 +848,42 @@ mod tests {
         let mut dctx = DecompressCtx::new(None);
         dctx.ref_ddict(&ddict_res).expect("ref ddict");
         assert_eq!(drive_stream(|d, dir| dctx.stream(d, dir), &frame), data);
+    }
+
+    #[test]
+    fn failed_mid_stream_compress_dictionary_load_keeps_the_cdict_pinned() {
+        let dict_bytes = b"common-prefix-shared-across-records-".repeat(32);
+        let data = b"common-prefix-shared-across-records-payload-42".to_vec();
+
+        let cdict = Resource::new(create_cdict(&dict_bytes, DEFAULT_LEVEL).expect("cdict"));
+        let mut cctx = CompressCtx::new(None);
+        cctx.ref_cdict(&cdict).expect("ref cdict");
+        cctx.stream(b"hello", EndDirective::Continue)
+            .expect("start a frame");
+        // libzstd refuses to load a dictionary mid-frame and keeps its
+        // pointer to the referenced CDict, so the pin must survive the error.
+        assert!(cctx.load_dictionary(b"other").is_err());
+        assert!(cctx.pinned_dict.is_some());
+        drop(cdict);
+        let finished = cctx.stream(&data, EndDirective::End).expect("finish frame");
+        assert!(matches!(finished, CodecOutcome::Done { .. }));
+    }
+
+    #[test]
+    fn failed_mid_stream_decompress_dictionary_load_keeps_the_ddict_pinned() {
+        let dict_bytes = b"common-prefix-shared-across-records-".repeat(32);
+        let data = b"common-prefix-shared-across-records-payload-42".to_vec();
+        let mut plain = CompressCtx::new(None);
+        plain.set_pledged_src_size(data.len() as u64).unwrap();
+        let frame = drive_stream(|d, dir| plain.stream(d, dir), &data);
+
+        let ddict = Resource::new(create_ddict(&dict_bytes).expect("ddict"));
+        let mut dctx = DecompressCtx::new(None);
+        dctx.ref_ddict(&ddict).expect("ref ddict");
+        dctx.stream(&frame[..frame.len() / 2], EndDirective::Continue)
+            .expect("start a frame");
+        assert!(dctx.load_dictionary(b"other").is_err());
+        assert!(dctx.pinned_dict.is_some());
     }
 
     fn cdict_id_res(res: &Resource<CompressDict>) -> u32 {
