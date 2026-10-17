@@ -24,7 +24,7 @@
 use password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng};
 use scrypt::{Params, Scrypt};
 
-use crate::PasswordError;
+use crate::{PasswordError, ensure_reservable};
 
 /// Parameters for scrypt hashing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,10 +60,12 @@ impl Default for ScryptParams {
 /// # Errors
 ///
 /// - `PasswordError::InvalidParams`: params out of range for the scrypt crate.
-/// - `PasswordError::HashFailed`: internal hash error.
+/// - `PasswordError::HashFailed`: the work factor cannot be allocated, or an
+///   internal hash error.
 pub fn hash_scrypt(password: &[u8], params: &ScryptParams) -> Result<String, PasswordError> {
     let scrypt_params = Params::new(params.ln, params.r, params.p, params.output_len)
         .map_err(|e| PasswordError::InvalidParams(format!("scrypt params: {e}")))?;
+    ensure_reservable(scrypt_memory_bytes(&scrypt_params))?;
     let salt = SaltString::generate(&mut OsRng);
     let hash = Scrypt
         .hash_password_customized(password, None, None, scrypt_params, &salt)
@@ -80,16 +82,52 @@ pub fn hash_scrypt(password: &[u8], params: &ScryptParams) -> Result<String, Pas
 /// # Errors
 ///
 /// - `PasswordError::InvalidHash`: `hash_str` is not a valid PHC string.
+/// - `PasswordError::HashFailed`: the stored work factor cannot be allocated.
 pub fn verify_scrypt(password: &[u8], hash_str: &str) -> Result<bool, PasswordError> {
     let parsed = PasswordHash::new(hash_str)
         .map_err(|e| PasswordError::InvalidHash(format!("scrypt parse: {e}")))?;
+    if let Ok(stored_params) = Params::try_from(&parsed) {
+        ensure_reservable(scrypt_memory_bytes(&stored_params))?;
+    }
     let ok = Scrypt.verify_password(password, &parsed).is_ok();
     Ok(ok)
+}
+
+/// The two work buffers `scrypt::scrypt` allocates: `N * r * 128` bytes of
+/// mixing state and `p * r * 128` bytes of block data.
+fn scrypt_memory_bytes(params: &Params) -> Option<usize> {
+    let block = usize::try_from(params.r()).ok()?.checked_mul(128)?;
+    let mixing = 1_usize
+        .checked_shl(u32::from(params.log_n()))?
+        .checked_mul(block)?;
+    let blocks = usize::try_from(params.p()).ok()?.checked_mul(block)?;
+    mixing.checked_add(blocks)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_reports_an_unreservable_work_factor_instead_of_aborting() {
+        let hash = "$scrypt$ln=50,r=8,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaA";
+        assert!(matches!(
+            verify_scrypt(b"pw", hash),
+            Err(PasswordError::HashFailed(_))
+        ));
+    }
+
+    #[test]
+    fn hash_reports_an_unreservable_work_factor_instead_of_aborting() {
+        let params = ScryptParams {
+            ln: 50,
+            ..ScryptParams::default()
+        };
+        assert!(matches!(
+            hash_scrypt(b"pw", &params),
+            Err(PasswordError::HashFailed(_))
+        ));
+    }
 
     // -------------------------------------------------------------------------
     // Round-trip tests
