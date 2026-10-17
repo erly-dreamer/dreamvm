@@ -454,12 +454,39 @@ const DRIVER_SENTINEL: &str = "ct_result|";
 
 /// Cookie shared by the corpus origin and any peer it starts.
 ///
-/// Keep the corpus driver's children within its existing per-run directory.
-/// Cookie seeding is added after the real slave before-law qualification.
+/// Seed the original run's cookie for slave children, which supply no argv
+/// cookie after the driver clears ERL_FLAGS for peer children.
+///
+/// # Errors
+/// Returns a filesystem error before launching the driver when its private
+/// home or owner-only cookie cannot be prepared.
 pub(super) fn prepare_distribution_home(work: &Path) -> Result<PathBuf, String> {
+    use std::io::Write;
+
     let home = work.join("home");
     std::fs::create_dir_all(&home)
         .map_err(|error| format!("creating {}: {error}", home.display()))?;
+    let path = home.join(".erlang.cookie");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut cookie = options
+        .open(&path)
+        .map_err(|error| format!("opening {}: {error}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        cookie
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("protecting {}: {error}", path.display()))?;
+    }
+    cookie
+        .write_all(CORPUS_COOKIE.as_bytes())
+        .map_err(|error| format!("writing {}: {error}", path.display()))?;
     Ok(home)
 }
 
@@ -1083,13 +1110,9 @@ start_distribution("-", _Cookie) ->
     %% This suite never reaches for a peer, so it runs non-distributed.
     ok;
 start_distribution(NodeName, _Cookie) ->
-    %% The cookie arrives as `-setcookie` in ERL_FLAGS, so it is already in
-    %% place when the VM starts -- exactly how a real launcher supplies it.
-    %% It cannot be set from here: erlang:set_cookie/1 goes through
-    %% auth:set_cookie/1, which raises `distribution_not_started` before
-    %% net_kernel is up, and setting it AFTER hits the open parity row "a
-    %% cookie changed after boot does not reach the inbound handshake" --
-    %% which this harness reproduced as `bad cookie` at challenge_reply.
+    %% The parent consumes its single -setcookie before main/1. The run's
+    %% private home gives slave descendants the same cookie after ERL_FLAGS
+    %% is cleared, while peer supplies its own explicit cookie argument.
     case net_kernel:start([list_to_atom(NodeName), shortnames]) of
         {ok, _} ->
             io:format("corpus_node|~p~n", [node()]);

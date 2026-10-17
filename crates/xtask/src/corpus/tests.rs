@@ -1087,6 +1087,14 @@ fn run_corpus_slave_cookie_control(engine: Engine) {
     )
     .unwrap();
     let home = super::run::prepare_distribution_home(work.path()).unwrap();
+    assert_eq!(
+        fs::metadata(home.join(".erlang.cookie"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
     let logs = work.path().join("logs");
     fs::create_dir(&logs).unwrap();
     fs::write(work.path().join("run.escript"), DRIVER).unwrap();
