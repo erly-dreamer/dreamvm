@@ -58463,6 +58463,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Returns an existing semantic-service retry on dump allocation refusal,
     /// or a semantic-service failure when no original dispatch module is retained.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "the original interpreter error retains its move-only request inline"
+    )]
     pub fn selected_message_trace_dump(&self) -> Result<Vec<u8>, InterpError> {
         let owner =
             self.dispatch_module
@@ -58475,7 +58479,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map(|(_, dump)| dump)
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(
+        clippy::type_complexity,
+        clippy::result_large_err,
+        reason = "context capture preserves the original inline interpreter error and request owner"
+    )]
     fn capture_selected_context(
         &self,
         current: &ExecutionModuleDispatchBorrow,
@@ -68255,7 +68263,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let context = self.proc_ctx.as_deref()?;
                 let init = AtomIndex::pack(erly_symbols::Atom::known("init"), 0, 0);
                 let registered = context.services.whereis_name(&init);
-                if private_query.is_some() {
+                if let Some((_, private_function)) = private_query {
                     let qualified = context.current_process.as_ref().is_some_and(|current| {
                         context.services.identity_domain().init_process_pid() == *current.pid
                     });
@@ -68264,7 +68272,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .process
                             .request_bif_badarg_materialization(
                                 "dreamvm_user_io",
-                                private_query.expect("private query admission").1,
+                                private_function,
                                 arity as usize,
                             )
                             .unwrap_or_else(

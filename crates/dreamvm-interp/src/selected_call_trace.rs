@@ -264,6 +264,10 @@ const _: () = {
 };
 
 impl SourceRequest {
+    /// Retain the original source for one supported semantic request.
+    ///
+    /// # Errors
+    /// Returns [`Failure::Semantic`] for an unsupported semantic operation.
     pub fn new(request: SelectedTraceSemanticRequest, source: OwnedTerm) -> Result<Self, Failure> {
         let expression = match request.operation() {
             SelectedTraceSemanticOperation::EvaluateGuard { recipe } => {
@@ -335,18 +339,34 @@ impl SourceRequest {
     pub fn take_expression_build(&mut self) -> Option<ExpressionBuild> {
         self.expression.as_mut()?.take_build()
     }
+    /// Restore a refused expression build to its original pending seat.
+    ///
+    /// # Errors
+    /// Returns [`Failure::Semantic`] when no expression build was taken or
+    /// another build already occupies that seat.
     pub fn restore_expression_build(&mut self, build: ExpressionBuild) -> Result<(), Failure> {
         self.expression
             .as_mut()
             .ok_or(Failure::Semantic)?
             .restore_build(build)
     }
+    /// Settle the original pending expression build with its owned result.
+    ///
+    /// # Errors
+    /// Returns [`Failure::Semantic`] when no expression build was taken or
+    /// another build already occupies that seat.
     pub fn finish_expression_build(&mut self, source: OwnedTerm) -> Result<(), Failure> {
         self.expression
             .as_mut()
             .ok_or(Failure::Semantic)?
             .finish_build(source)
     }
+    /// Finish a ready projection under the supplied original term lease.
+    ///
+    /// # Errors
+    /// Returns [`Failure::Semantic`] for inconsistent projection state or a
+    /// rejected source/lease pairing. Storage refusal returns `Ok(Some(true))`
+    /// so the same projection can retry.
     pub fn finish_expression_projection(
         &mut self,
         lease: &dreamvm_term::SchedulerTermLease,
@@ -365,6 +385,12 @@ impl SourceRequest {
     pub fn take_expression_primitive(&mut self) -> Option<ExpressionPrimitive> {
         self.expression.as_mut()?.take_primitive()
     }
+    /// Settle the original taken primitive with its result or BEAM failure.
+    ///
+    /// # Errors
+    /// Returns [`Failure::Semantic`] when no primitive was taken or another
+    /// primitive still occupies that seat. A supplied primitive failure is
+    /// evaluated as the expression failure rather than returned here.
     pub fn finish_expression_primitive(
         &mut self,
         result: Result<OwnedTerm, ()>,
@@ -379,6 +405,12 @@ impl SourceRequest {
         self.lookup_done && self.lookup_value.is_none()
     }
 
+    /// Publish a completed map lookup under the original term lease.
+    ///
+    /// # Errors
+    /// Returns [`Failure::Semantic`] when the pending comparison is absent or
+    /// its source/lease pairing is rejected. Storage refusal returns `Ok(true)`
+    /// and retains the lookup for retry.
     pub fn finish_map_lookup(
         &mut self,
         lease: &dreamvm_term::SchedulerTermLease,
@@ -405,6 +437,11 @@ impl SourceRequest {
         matches!(self.literal_source, Some(LiteralSource::Prepared(Some(_))))
     }
 
+    /// Take the original prepared literal plan, if it is currently available.
+    ///
+    /// # Errors
+    /// This phase check produces no failure. An absent or already-taken plan
+    /// returns `Ok(None)`.
     pub fn take_literal_plan(&mut self) -> Result<Option<PreparedTermBuildPlan>, Failure> {
         match self.literal_source.as_mut() {
             Some(LiteralSource::Prepared(plan)) => Ok(plan.take()),
@@ -412,6 +449,11 @@ impl SourceRequest {
         }
     }
 
+    /// Restore a refused literal plan to its original empty prepared seat.
+    ///
+    /// # Errors
+    /// Returns [`Failure::Semantic`] when the literal is in another phase or
+    /// its prepared seat is already occupied.
     pub fn restore_literal_plan(&mut self, plan: PreparedTermBuildPlan) -> Result<(), Failure> {
         match self.literal_source.as_mut() {
             Some(LiteralSource::Prepared(slot)) if slot.is_none() => {
@@ -422,6 +464,11 @@ impl SourceRequest {
         }
     }
 
+    /// Replace the taken literal plan with its completed owned source.
+    ///
+    /// # Errors
+    /// Returns [`Failure::Semantic`] unless the original literal plan has been
+    /// taken and its prepared seat is empty.
     pub fn finish_literal_source(&mut self, source: OwnedTerm) -> Result<(), Failure> {
         if !matches!(self.literal_source, Some(LiteralSource::Prepared(None))) {
             return Err(Failure::Semantic);
@@ -430,6 +477,11 @@ impl SourceRequest {
         Ok(())
     }
 
+    /// Advance the retained request within the supplied work budget.
+    ///
+    /// # Errors
+    /// Returns [`Failure::Semantic`] for a zero work budget. Rejections reached
+    /// during evaluation retain their charged work in [`Progress::Rejected`].
     pub fn resume(
         &mut self,
         workspace: &SelectedTraceMatchEvaluationWorkspace,
