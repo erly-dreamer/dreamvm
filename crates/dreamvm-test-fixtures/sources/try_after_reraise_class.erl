@@ -29,7 +29,7 @@
     repeat_nested_try/2,
     stacktrace_capture_fixed_work/2,
     stacktrace_capture_worker/5,
-    stacktrace_capture_chain/2
+    stacktrace_capture_chain/3
 ]).
 
 -define(STACKTRACE_CAPTURE_REPEATS, 1024).
@@ -120,12 +120,10 @@ stacktrace_capture_row(shallow_default) ->
     {1, 8}.
 
 stacktrace_capture_worker(Parent, Row, ChainDepth, BacktraceDepth, BadArg) ->
-    {Completed, Sample} = stacktrace_capture_repeat(
-        ?STACKTRACE_CAPTURE_REPEATS,
+    {badarg, Completed, Sample} = stacktrace_capture_chain(
         ChainDepth,
         BadArg,
-        0,
-        undefined
+        ?STACKTRACE_CAPTURE_REPEATS
     ),
     SampleFrames = length(Sample),
     true = SampleFrames > 0,
@@ -158,41 +156,35 @@ stacktrace_capture_check_row(shallow_default, 1, 8, SampleFrames)
   when SampleFrames < 8 ->
     ok.
 
-stacktrace_capture_repeat(0, _ChainDepth, _BadArg, Completed, Sample) ->
-    {Completed, Sample};
-stacktrace_capture_repeat(Remaining, ChainDepth, BadArg, Completed, Sample) ->
-    {badarg, Stack} = stacktrace_capture_chain(ChainDepth, BadArg),
-    [{erlang, abs, [BadArg], _} | _] = Stack,
-    FirstSample = case Sample of
-        undefined -> Stack;
-        _ -> Sample
-    end,
-    stacktrace_capture_repeat(
-        Remaining - 1,
-        ChainDepth,
-        BadArg,
-        Completed + 1,
-        FirstSample
-    ).
-
-%% The remote self-call retains a real return frame at every level. Matching
-%% the child's result after the call prevents the compiler from tail-collapsing
-%% the caller chain before the innermost BIF is caught.
-stacktrace_capture_chain(0, BadArg) ->
-    stacktrace_capture_leaf(BadArg);
-stacktrace_capture_chain(Depth, BadArg) when Depth > 0 ->
-    Result = ?MODULE:stacktrace_capture_chain(Depth - 1, BadArg),
-    {badarg, _} = Result,
-    Result.
-
-stacktrace_capture_leaf(BadArg) ->
+stacktrace_capture_leaf(_BadArg, 0, Completed, Sample) ->
+    {badarg, Completed, Sample};
+stacktrace_capture_leaf(BadArg, Remaining, Completed, Sample) ->
     try erlang:abs(BadArg) of
         _ -> erlang:error(f19_abs_unexpectedly_succeeded)
     catch
         error:badarg:Stack ->
             [{erlang, abs, [BadArg], _} | _] = Stack,
-            {badarg, Stack}
+            FirstSample = case Sample of
+                undefined -> Stack;
+                _ -> Sample
+            end,
+            stacktrace_capture_leaf(
+                BadArg,
+                Remaining - 1,
+                Completed + 1,
+                FirstSample
+            )
     end.
+
+%% The remote self-call retains a real return frame at every level. Matching
+%% the child's result after the call prevents the compiler from tail-collapsing
+%% the caller chain before the innermost BIF is caught.
+stacktrace_capture_chain(0, BadArg, Repeats) ->
+    stacktrace_capture_leaf(BadArg, Repeats, 0, undefined);
+stacktrace_capture_chain(Depth, BadArg, Repeats) when Depth > 0 ->
+    Result = ?MODULE:stacktrace_capture_chain(Depth - 1, BadArg, Repeats),
+    {badarg, _, _} = Result,
+    Result.
 
 catch_class(Fun) ->
     try guard(Fun)

@@ -202,6 +202,11 @@ name = "selected_call_trace_and_or"
 harness = false
 required-features = ["selected-call-trace-and-or-bench"]
 
+[[bench]]
+name = "resident_stacktrace_capture"
+harness = false
+required-features = ["resident-stacktrace-capture-bench"]
+
 [lints.rust]
 # dreamvm-interp is safe Rust. The ADR 0009 unsafe deviation (the
 # `apply_fun` raw-pointer recovery of a layer-5-opaque `BifCtx` handle)
