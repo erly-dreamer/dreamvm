@@ -1613,3 +1613,37 @@ fn binary_info_cursor_is_version_bound_and_work_bounded() {
         "a keyed cursor does not enter a second table key"
     );
 }
+
+#[test]
+fn owner_exit_never_hands_an_inherited_table_back_to_its_exiting_owner() {
+    let vm = VmIdentityDomain::new();
+    let first_owner = vm.mint_pid(1, 0).unwrap();
+    let heir = vm.mint_pid(2, 0).unwrap();
+    let registry = ResidentEtsRegistry::new(vm);
+    let table = create_table(
+        &registry,
+        atom("inherited"),
+        first_owner.clone(),
+        ResidentEtsCreateOptions {
+            named_table: true,
+            heir: Some((heir.clone(), Some(OwnedTerm::portable_atom(atom("data"))))),
+            ..ResidentEtsCreateOptions::default()
+        },
+    )
+    .unwrap();
+    let (transfers, _) = registry
+        .handle_owner_exit(&first_owner, |candidate| candidate == &heir)
+        .into_parts();
+    assert_eq!(transfers.len(), 1);
+    assert_eq!(table.owner(), heir);
+
+    // The heir is now owner and heir at once. A liveness callback that still
+    // reports the exiting pid as live must not resurrect the table for it.
+    let (transfers, retired) = registry.handle_owner_exit(&heir, |_| true).into_parts();
+    assert!(transfers.is_empty());
+    assert_eq!(retired.len(), 1);
+    assert!(matches!(
+        registry.resolve_name(&table.name()),
+        ResidentEtsTableLookup::Missing
+    ));
+}

@@ -2027,7 +2027,8 @@ impl ResidentEtsRegistry {
 
     /// Settle every selected table owned by one exiting process.
     ///
-    /// Tables whose configured heir is still resident transfer before their
+    /// Tables whose configured heir is still resident (and is not the exiting
+    /// owner itself, as for an inherited table) transfer before their
     /// optional `ETS-TRANSFER` event is returned. Tables without a live heir
     /// are removed atomically from every directory index. The result order is
     /// ascending table identity, a deterministic refinement of OTP's
@@ -2106,7 +2107,7 @@ impl ResidentEtsRegistry {
             let live_heir = metadata
                 .heir
                 .as_ref()
-                .filter(|(heir, _)| heir_is_live(heir))
+                .filter(|(heir, _)| heir != owner && heir_is_live(heir))
                 .cloned();
             if let Some((heir, data)) = live_heir {
                 metadata.owner = heir.clone();
