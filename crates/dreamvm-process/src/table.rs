@@ -7706,6 +7706,9 @@ impl ProcessState {
 
     // Reuse the coherent route observation and its generation pin. Opening
     // ingress below still revalidates the exact cell and epoch before admission.
+    // A PendingSpawn route can be superseded by activation between resolution
+    // and admission; in that one same-epoch transition, discard this unadmitted
+    // preparation and rebuild it from the current Active observation.
     fn prepare_selected_resolved_publication_route(
         &self,
         route: ResolvedPidRoute,
@@ -7758,6 +7761,34 @@ impl ProcessState {
             Ok(producer) => producer,
             Err(crate::PidMigrationError::NotLive | crate::PidMigrationError::StaleGeneration) => {
                 return Ok(None);
+            }
+            Err(crate::PidMigrationError::NotActive) => {
+                let refreshed = match ingress_route.state() {
+                    ResolvedPidRouteState::PendingSpawn { home } => {
+                        match self.pid_directory.re_resolve_route(ingress_route) {
+                            crate::PidRouteRelation::Superseded { current }
+                                if current.key() == ingress_route.key()
+                                    && current.same_arrival_cell(ingress_route)
+                                    && current.state()
+                                        == (ResolvedPidRouteState::Active { home }) =>
+                            {
+                                Some(current)
+                            }
+                            _ => None,
+                        }
+                    }
+                    ResolvedPidRouteState::Active { .. } | ResolvedPidRouteState::Moving { .. } => {
+                        None
+                    }
+                };
+                if let Some(current) = refreshed {
+                    // The failed attempt never acquired ingress authority.
+                    // Drop its wake and reservations before rebuilding the
+                    // complete route from the fresh observation.
+                    drop(wake);
+                    return self.prepare_selected_resolved_publication_route(current, transferable);
+                }
+                return Err(SelectedOwnerExitRoutePrepareError::Unavailable);
             }
             Err(_) => return Err(SelectedOwnerExitRoutePrepareError::Unavailable),
         };
