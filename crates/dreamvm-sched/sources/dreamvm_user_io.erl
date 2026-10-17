@@ -130,7 +130,7 @@ ensure_kernel_io() ->
         _SerrPid -> ok
     end,
     case whereis(user) of
-        undefined -> _ = start(), ok;
+        undefined -> _ = start_standard_io(default_opts()), ok;
         _UserPid -> ok
     end,
     case whereis(user_drv) of
@@ -227,7 +227,23 @@ settle_user_process(N) ->
 
 -spec start() -> pid().
 start() ->
-    Pid = spawn(?MODULE, loop, [default_opts(), dreamvm_host_stdout]),
+    %% The selected OTP user module replaces user_drv's initialization.
+    %% Its standard_error sibling already belongs to the kernel supervisor.
+    %% Preserve the actual encoding request made by user_drv, rather than
+    %% bypassing the io wrapper when installing the headless user process.
+    Opts = default_opts(),
+    {encoding, DefaultEncoding} = lists:keyfind(encoding, 1, Opts),
+    Encoding = case application:get_env(kernel, standard_io_encoding, default) of
+        latin1 -> latin1;
+        unicode -> unicode;
+        _ -> DefaultEncoding
+    end,
+    ok = io:setopts(standard_error, [{encoding, Encoding}]),
+    start_standard_io(lists:keystore(encoding, 1, Opts, {encoding, Encoding})).
+
+%% Bare kernel-I/O bootstrap has no OTP user_sup or io module requirement.
+start_standard_io(Opts) ->
+    Pid = spawn(?MODULE, loop, [Opts, dreamvm_host_stdout]),
     register(user, Pid),
     Pid.
 

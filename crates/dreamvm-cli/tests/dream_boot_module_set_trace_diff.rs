@@ -8,28 +8,10 @@
 //! observable: a pattern installed at the top of a script covers a module on
 //! one engine and not the other, purely because one booted with it loaded.
 //!
-//! The initial unloaded sets still differ. Ordinary boot now loads `rand`
-//! and `string` on DREAM; `io` is absent from the first captured set, but
-//! printing that set calls the real `io:format/2` wrapper and loads `io`.
-//! The subsequent pattern therefore covers `io` on both engines.
-//!
-//! ## What is compared
-//!
-//! **The recorded initial sets.** The fixed common-module sample captures
-//! unloaded modules before its first output call. Changes fail this snapshot
-//! so the parity register can describe the current difference accurately.
-//!
-//! **The agreement, asserted row for row.** After `code:ensure_loaded(io)` both
-//! engines match the same function count, install the same breakpoint, read
-//! back `{call_count, 0}`, and count the next call. Nothing about serving a
-//! module natively makes it untraceable; it only has to be loaded first, which
-//! is the same rule OTP follows.
-//!
-//! **The boot-set difference is enumerated, not assumed.** The probe reports
-//! which of a fixed list of common modules each engine has NOT loaded, so the
-//! register row can name the exact set rather than gesturing at "some
-//! natively-served modules", and so a future DREAM that stops loading a third
-//! module fails here instead of silently widening the gap.
+//! The fixed common-module sample is captured before the first output call.
+//! It must match OTP, as must every later trace-pattern and call-count row.
+//! This checks the real boot assembly rather than changing loaded-module
+//! observations to disguise a missing startup consumer.
 //!
 //! `{io, '_', '_'}` is deliberately NOT probed: arming a `call_count`
 //! breakpoint across all of `io` takes the pinned OTP's own `io:format/2`
@@ -154,7 +136,7 @@ fn run(mut command: Command) -> String {
 }
 
 #[test]
-fn a_natively_served_module_is_traceable_once_loaded_but_boots_unloaded() {
+fn initial_common_modules_and_loaded_trace_patterns_match_otp() {
     let Some(otp_root) = otp_root() else {
         return;
     };
@@ -201,15 +183,11 @@ fn a_natively_served_module_is_traceable_once_loaded_but_boots_unloaded() {
     let dream = rows(&dream_text);
     assert_eq!(row(&dream, "done"), "ok", "DREAM probe did not finish");
 
-    // --- REGISTERED DIVERGENCE: DREAM's boot module set --------------------
-    // Capture the initial set before the probe's first io:format call.
-    // Ordinary wrapper resolution loads io before the later pattern rows.
+    // Capture the actual initial set before any output can load io.
     assert_eq!(
         row(&dream, "a_not_loaded_at_boot"),
-        "[array,base64,calendar,crypto,dict,digraph,io,math,re,sofs,timer]",
-        "DREAM's unloaded-at-boot set changed. If a module LEFT the list the gap \
-         narrowed -- update the register row. If one JOINED it, the gap widened \
-         and needs a reason.\n{dream_text}"
+        row(&otp, "a_not_loaded_at_boot"),
+        "initial common modules must match before printing\nDREAM: {dream_text}\nOTP: {oracle_text}"
     );
     assert_eq!(
         row(&otp, "a_not_loaded_at_boot"),
