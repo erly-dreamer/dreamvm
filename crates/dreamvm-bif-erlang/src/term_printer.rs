@@ -749,13 +749,18 @@ impl Printer {
                 let byte = context
                     .etf_bitstring_chunk(*root, *offset, width)?
                     .ok_or(YieldingResumeFailure::Projection)?;
-                let mut text = Vec::new();
                 if *quoted {
+                    let mut text = [0; 2];
+                    let mut text_len = 0;
                     if byte == u64::from(b'"') {
-                        text.push(b'\\');
+                        text[text_len] = b'\\';
+                        text_len += 1;
                     }
-                    text.push(byte as u8);
+                    text[text_len] = byte as u8;
+                    text_len += 1;
+                    self.append(&text[..text_len])?;
                 } else {
+                    let mut text = Vec::new();
                     if *offset != 0 {
                         text.push(b',');
                     }
@@ -763,8 +768,8 @@ impl Printer {
                     if width != 8 {
                         text.extend_from_slice(format!(":{width}").as_bytes());
                     }
+                    self.append(&text)?;
                 }
-                self.append(&text)?;
                 *offset += u64::from(width);
                 // Binary octets debit after output, including the octet that
                 // observes an exhausted counter. Trailing bits do not debit.
