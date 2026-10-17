@@ -929,3 +929,78 @@ fn start_rejects_an_invalid_tree_without_spawning() {
         .expect("the rejected tree did not claim the child name");
     drop(vm);
 }
+
+/// Stops normally on `stop`; an init argument of `slow` makes its `terminate`
+/// take a while, holding a tree shutdown on this child.
+struct Mortal;
+
+impl GenServer for Mortal {
+    type State = bool;
+
+    fn init(args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(matches!(&args, EtfTerm::Atom(mode) if mode.as_str() == "slow"))
+    }
+
+    fn handle_call(state: Self::State, call: Call, _: &mut Ctx<'_>) -> CallReply<Self::State> {
+        call.stop(
+            EtfTerm::Atom(atom("ok")),
+            EtfTerm::Atom(atom("normal")),
+            state,
+        )
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
+    }
+
+    fn terminate(_reason: EtfTerm, slow: Self::State, _: &mut Ctx<'_>) {
+        if slow {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
+
+#[test]
+fn tree_shutdown_completes_when_a_sibling_dies_while_another_is_terminating() {
+    let vm = SchedulerRuntime::spawn(scheduler()).expect("scheduler runtime starts");
+    let node = vm.node();
+
+    // Reverse start order terminates `slow` first, then `early`. `early` dies
+    // on its own while `slow` is still shutting down, so its DOWN arrives
+    // before the supervisor turns to it.
+    let spec = SupervisorSpec::new()
+        .named(atom("shutdown_race_sup"))
+        .intensity(0, Duration::from_secs(60))
+        .child(
+            registered_raw_service::<Mortal>(atom("early"), EtfTerm::Nil)
+                .shutdown(Shutdown::Timeout(Duration::from_millis(200))),
+        )
+        .child(registered_raw_service::<Mortal>(
+            atom("trigger"),
+            EtfTerm::Nil,
+        ))
+        .child(registered_raw_service::<Mortal>(
+            atom("slow"),
+            EtfTerm::Atom(atom("slow")),
+        ));
+    let supervisor = node
+        .spawn_supervisor_blocking(spec)
+        .expect("valid tree starts through Node");
+
+    // One restart exceeds an intensity of zero and stops the tree.
+    node.call_blocking(atom("trigger"), StopWorker, Duration::from_secs(1))
+        .expect("trigger stops");
+    std::thread::sleep(Duration::from_millis(150));
+    node.call_blocking(atom("early"), StopWorker, Duration::from_secs(1))
+        .expect("early stops while slow terminates");
+
+    let _exit = supervisor
+        .process()
+        .wait_timeout_blocking(Duration::from_secs(5))
+        .expect("the supervisor exits instead of waiting on a child that is already gone");
+    drop(vm);
+}

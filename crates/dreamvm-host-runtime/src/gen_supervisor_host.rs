@@ -1293,7 +1293,14 @@ async fn terminate_surviving_children(
         })
         .collect();
 
+    // A child can die on its own while an earlier one is being terminated. Its
+    // DOWN is read here and never repeated, so remember it instead of waiting
+    // for a second one.
+    let mut already_down = Vec::new();
     for (pid, shutdown) in children {
+        if already_down.contains(&pid.to_erly()) {
+            continue;
+        }
         let initial_kill = mode == TreeExitMode::Killed || matches!(shutdown, Shutdown::BrutalKill);
         let initial = if initial_kill {
             EtfTerm::Atom(Atom::known("kill"))
@@ -1368,9 +1375,11 @@ async fn terminate_surviving_children(
             else {
                 continue;
             };
-            if matches!(target, erly_node_substrate::MonitorDownTarget::Pid(ref down_pid) if down_pid == &pid.to_erly())
-            {
-                break;
+            if let erly_node_substrate::MonitorDownTarget::Pid(down_pid) = target {
+                if down_pid == pid.to_erly() {
+                    break;
+                }
+                already_down.push(down_pid);
             }
         }
     }
