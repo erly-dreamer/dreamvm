@@ -1026,24 +1026,25 @@ chardata_utf8(Chars) ->
 %% (a raw latin1 byte that never went through ~ts conversion) passes through.
 downcode_latin1([], Acc) ->
     Acc;
+downcode_latin1([H | T], Acc) when is_integer(H), H < 512 ->
+    downcode_latin1(T, <<Acc/binary, H>>);
 downcode_latin1([H | T], Acc) when is_integer(H) ->
-    downcode_latin1(T, <<Acc/binary, (latin1_bytes(H))/binary>>);
+    downcode_latin1(T, <<Acc/binary, (latin1_escape(H))/binary>>);
 downcode_latin1([H | T], Acc) ->
     downcode_latin1(T, downcode_latin1(H, Acc));
+downcode_latin1(<<C/utf8, Rest/binary>>, Acc) when C < 512 ->
+    downcode_latin1(Rest, <<Acc/binary, C>>);
 downcode_latin1(<<C/utf8, Rest/binary>>, Acc) ->
-    downcode_latin1(Rest, <<Acc/binary, (latin1_bytes(C))/binary>>);
+    downcode_latin1(Rest, <<Acc/binary, (latin1_escape(C))/binary>>);
 downcode_latin1(<<Byte, Rest/binary>>, Acc) ->
     downcode_latin1(Rest, <<Acc/binary, Byte>>);
 downcode_latin1(<<>>, Acc) ->
     Acc.
 
-%% One codepoint to its latin1 down-coded byte(s), per OTP
-%% `prim_tty:char_to_latin1/2` for the non-tty case: escape at 16#200+,
-%% otherwise the truncated low byte.
-latin1_bytes(C) when C >= 512 ->
-    <<"\\x{", (integer_to_binary(C, 16))/binary, "}">>;
-latin1_bytes(C) ->
-    <<C>>.
+%% Escape codepoints at 16#200+ per OTP
+%% `prim_tty:char_to_latin1/2` for the non-tty case.
+latin1_escape(C) ->
+    <<"\\x{", (integer_to_binary(C, 16))/binary, "}">>.
 
 %% Merge a new proplist of opts into the stored opts. Later entries in
 %% NewOpts win over existing entries (matching OTP's do_setopts behaviour

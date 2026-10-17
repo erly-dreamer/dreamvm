@@ -83,6 +83,8 @@ process-info-snapshot-bench = ["beam"]
 lists-seq-admission-bench = ["beam"]
 # Private real-BEAM subtraction consumer; no decision forwarding.
 lists-subtract-roots-bench = ["beam"]
+# Private owning-crate real user_io consumer; no facade forwarding.
+user-io-latin1-consumer-bench = ["beam"]
 mailbox-await-bench = ["beam"]
 # Owning-crate fixed-work consumer for prepared ordinary-send trace retries.
 prepared-send-trace-cursor-bench = ["beam"]
@@ -527,6 +529,11 @@ harness = false
 [[bench]]
 name = "lists_subtract_roots"
 required-features = ["lists-subtract-roots-bench"]
+harness = false
+
+[[bench]]
+name = "user_io_latin1_consumer"
+required-features = ["user-io-latin1-consumer-bench"]
 harness = false
 
 [[bench]]

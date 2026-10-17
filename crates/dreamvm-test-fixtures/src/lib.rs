@@ -62,6 +62,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Real Jiffy decode/2 [return_maps] source-order map consumer. Source:
     // sources/canonical_map_sort_consumer.erl.
     "canonical_map_sort_consumer",
+    // Real io_request consumer for the selected Latin-1 user output path.
+    // Source: sources/user_io_latin1_probe.erl. OTP 29.0.5.
+    "user_io_latin1_probe",
     "crypto_chacha_decrypt_perf",
     "ets_fixation_exit_perf",
     "ets_slot_rank_perf",
