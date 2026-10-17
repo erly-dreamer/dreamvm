@@ -4148,6 +4148,12 @@ pub(crate) fn prepare_fiber(
                 Err(source) => selected_fiber_exit_completion(source, &done_latch),
             },
             Err(payload) => {
+                // Dropping a parked coroutine resumes it once with no channel
+                // installed, to unwind its stack. That is cancellation, not a
+                // panic: let it finish.
+                if !dreamvm_fiber::channel::is_installed() {
+                    std::panic::resume_unwind(payload);
+                }
                 let message =
                     dreamvm_resources::truncate_panic_message(&payload_string(payload)).to_owned();
                 tracing::error!(
