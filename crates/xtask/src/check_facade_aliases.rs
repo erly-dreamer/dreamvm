@@ -445,13 +445,21 @@ fn shim_exports(path: &Path) -> Result<Exports, String> {
         .items
         .iter()
         .find_map(|item| match item {
-            syn::Item::Mod(m) if m.ident == "__private" => m.content.as_ref(),
+            syn::Item::Mod(m) if m.ident == "__private" => Some(m),
             _ => None,
         })
         .ok_or_else(|| format!("could not find `pub mod __private` in {SHIM}"))?;
 
     let mut modules = BTreeMap::new();
-    collect_module(&private.1, "", &mut modules);
+    match &private.content {
+        Some((_, items)) => collect_module(items, "", &mut modules),
+        None => {
+            let out_of_line = path.with_file_name("__private.rs");
+            let file = syn::parse_file(&read(&out_of_line)?)
+                .map_err(|e| format!("parsing {}: {e}", out_of_line.display()))?;
+            collect_module(&file.items, "", &mut modules);
+        }
+    }
     Ok(Exports { modules })
 }
 
