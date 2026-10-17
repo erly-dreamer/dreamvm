@@ -604,9 +604,7 @@ impl AsyncDistState {
 
     /// Original periodic deadline when current traffic permits a tick.
     pub(crate) fn next_tick_deadline(&self) -> Option<Instant> {
-        if self.connection.is_none() {
-            return None;
-        }
+        self.connection.as_ref()?;
         // OTP's first clauses permit a tick on an empty output queue. Its
         // hidden-peer clause permits it with queued output only while no new
         // bytes have arrived since the previous tick.
