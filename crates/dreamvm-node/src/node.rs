@@ -1727,6 +1727,16 @@ impl DreamNode {
         self.uses_custom_epmd_module() && self.erl_dist_port.is_none()
     }
 
+    /// Whether an outbound dial can await this VM's original callback owner.
+    /// This includes managed auth even with default EPMD or a fixed peer port.
+    pub fn dial_requires_vm_progress(&self) -> bool {
+        self.dials_via_epmd_module()
+            || self
+                .cookie_resolver
+                .as_ref()
+                .is_some_and(|resolver| resolver.requires_vm_progress())
+    }
+
     /// Give the coordinator a [`NativeCallbackHandle`] so it can apply a custom
     /// `epmd_module`'s BEAM callbacks on the VM.
     ///

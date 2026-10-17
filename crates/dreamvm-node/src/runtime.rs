@@ -1128,7 +1128,7 @@ impl DistributionRuntime {
 
     async fn drive_control(
         &mut self,
-        scheduler: &Scheduler,
+        scheduler: &mut Scheduler,
     ) -> Vec<std::sync::mpsc::SyncSender<Vec<erly_symbols::NodeName>>> {
         let mut peer_queries = Vec::new();
         let Some(control) = self.control.as_mut() else {
@@ -1146,10 +1146,15 @@ impl DistributionRuntime {
                             crate::NodeCoordError::NoConnection { peer },
                         ))
                     } else {
-                        tokio::time::timeout(timeout, self.node.connect(&peer))
-                            .await
-                            .map_err(|_| DistributionControlError::Timeout)
-                            .and_then(|result| result.map_err(DistributionControlError::Node))
+                        let pump = self.node.dial_requires_vm_progress();
+                        crate::driver::maybe_pump_dial(
+                            pump,
+                            scheduler,
+                            tokio::time::timeout(timeout, self.node.connect(&peer)),
+                        )
+                        .await
+                        .map_err(|_| DistributionControlError::Timeout)
+                        .and_then(|result| result.map_err(DistributionControlError::Node))
                     };
                     let _ = reply.send(result);
                 }

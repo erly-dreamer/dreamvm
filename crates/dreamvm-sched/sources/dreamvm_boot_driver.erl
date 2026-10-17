@@ -56,7 +56,7 @@
 %% behaviour.
 -module(dreamvm_boot_driver).
 
--export([run/1, eval/1, ensure_application_started/1, start_net_kernel/4, start_auth/4, seed_auth_cookie/0, auth_cast/1, auth_info/1, init_it/6, auth_launch_initialization/0]).
+-export([run/1, eval/1, ensure_application_started/1, start_net_kernel/4, start_auth/4, seed_auth_cookie/0, auth_cast/1, auth_info/1, init_it/6, auth_launch_initialization/0, auth_cookie_for_handshake/1]).
 
 %% The public OTP wrapper and net_sup own validation and supervision. Only
 %% their concrete transport child uses the existing compiled-native admission.
@@ -77,6 +77,19 @@ start_auth({local, auth}, auth, [], []) ->
 %% The selected native provider projects only immutable original launch input.
 %% Startup switches to this producer with the complete managed-owner cut.
 auth_launch_initialization() -> erlang:nif_error(undef).
+
+%% Keep raw cookie graphs on the actual auth process. The native transport
+%% receives only the atom selection or its typed non-atom classification.
+auth_cookie_for_handshake(Node) ->
+    case whereis(auth) of
+        undefined -> absent;
+        _ ->
+            case auth:get_cookie(Node) of
+                Cookie when is_atom(Cookie) -> {cookie, Cookie};
+                _ -> invalid
+            end
+    end.
+
 
 %% The configured successor uses gen's original proc_lib admission and name
 %% ownership, then enters the loaded auth callback loop with its genuine state.

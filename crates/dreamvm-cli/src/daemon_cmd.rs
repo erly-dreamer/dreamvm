@@ -3956,9 +3956,12 @@ async fn start_static_configured_distribution(
         // Outgoing handshakes read the VM cookie store at dial time, so
         // `erlang:set_cookie/{1,2}` reaches the wire (OTP's `auth:get_cookie(Node)`
         // per handshake) instead of being pinned to the boot cookie.
-        .with_cookie_resolver(Arc::new(dreamvm_node::VmCookieResolver::new(Arc::clone(
-            &vm_regs,
-        ))))
+        .with_cookie_resolver(Arc::new(
+            dreamvm_node::VmCookieResolver::new(Arc::clone(&vm_regs)).with_auth_queries(
+                scheduler.native_callback_handle(),
+                scheduler.process_services().clone(),
+            ),
+        ))
     };
     if let Some(tls_params) = &config.dist.tls {
         node = allocation_context.with_scope(|| node.with_tls(build_tls_config(tls_params)));
@@ -10408,7 +10411,7 @@ fn observe_serve_run_result(
     }
 }
 
-/// Custom-EPMD scheduler pump that forwards every terminal serve-loop result.
+/// Callback scheduler pump that forwards every terminal serve-loop result.
 async fn pump_scheduler_until_tracked<F>(
     scheduler: &mut Scheduler,
     shim_runner: &mut Option<dreamvm_term::Pid>,
@@ -10461,7 +10464,7 @@ where
     }
 }
 
-/// Pump custom BEAM EPMD callbacks during an outbound dial without losing
+/// Pump BEAM cookie and EPMD callbacks during an outbound dial without losing
 /// the original startup runner exit or VM-wide halt.
 async fn maybe_pump_dial_tracked<F: std::future::Future>(
     pump: bool,
@@ -11361,7 +11364,7 @@ async fn run_until_signal(
         // Custom-`epmd_module` seeds resolve via BEAM callbacks; pump the
         // scheduler around the dial (see `maybe_pump_dial_tracked`). Default dials await
         // directly, unchanged.
-        let pump = distribution.node().dials_via_epmd_module();
+        let pump = distribution.node().dial_requires_vm_progress();
         match maybe_pump_dial_tracked(
             pump,
             scheduler,
@@ -11493,7 +11496,7 @@ async fn run_until_signal(
             // Custom-`epmd_module` re-dials resolve via BEAM callbacks; pump the
             // scheduler around them (see `maybe_pump_dial_tracked`). Default dials await
             // directly, unchanged.
-            let pump = distribution.node().dials_via_epmd_module();
+            let pump = distribution.node().dial_requires_vm_progress();
             let quarantined: Vec<_> = scheduler
                 .dist_spawn_cleanup_quarantined_peers()
                 .into_iter()
@@ -12130,9 +12133,12 @@ async fn bring_up_on_demand_dist(
     .map_err(|error| format!("invalid tick intensity: {error}"))?
     // Outgoing handshakes read the VM cookie store at dial time, so
     // `erlang:set_cookie/{1,2}` reaches the wire.
-    .with_cookie_resolver(Arc::new(dreamvm_node::VmCookieResolver::new(
-        scheduler.vm_registries(),
-    )));
+    .with_cookie_resolver(Arc::new(
+        dreamvm_node::VmCookieResolver::new(scheduler.vm_registries()).with_auth_queries(
+            scheduler.native_callback_handle(),
+            scheduler.process_services().clone(),
+        ),
+    ));
 
     // Listener and EPMD acquisition happen before any scheduler-visible
     // identity or `net_kernel` registration. A bind failure therefore leaves

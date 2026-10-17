@@ -258,9 +258,12 @@ fn build_named_node(
                     .with_native_callback_handle(scheduler.native_callback_handle())
                     .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit())
                     // Outgoing handshakes read the VM cookie store at dial time.
-                    .with_cookie_resolver(std::sync::Arc::new(crate::VmCookieResolver::new(
-                        scheduler.vm_registries(),
-                    )))
+                    .with_cookie_resolver(std::sync::Arc::new(
+                        crate::VmCookieResolver::new(scheduler.vm_registries()).with_auth_queries(
+                            scheduler.native_callback_handle(),
+                            scheduler.process_services().clone(),
+                        ),
+                    ))
             }),
             Err(error) => {
                 epmd.shutdown().await;

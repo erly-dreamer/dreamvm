@@ -73,12 +73,15 @@ pub trait DistCookieResolver: Send + Sync {
     /// client or listener's construction cookie. A typed error rejects the
     /// handshake without substituting that construction cookie.
     ///
-    /// # Errors
-    /// Returns a typed rejection when the selected cookie cannot authenticate.
-    fn cookie_for(
-        &self,
-        peer_node: &NodeName,
-    ) -> Result<Option<String>, erly_erldist::CookieResolverError>;
+    /// The returned future owns its peer selection. An error rejects the
+    /// handshake; cancellation follows the source owner's admitted-work contract.
+    fn cookie_for(&self, peer_node: &NodeName) -> erly_erldist::AcceptCookieFuture;
+
+    /// Whether resolving this source can await work on the owning BEAM VM.
+    /// Runtime drivers must continue driving that VM during an outbound dial.
+    fn requires_vm_progress(&self) -> bool {
+        false
+    }
 }
 
 /// DREAM's outbound Erlang distribution client.
@@ -267,13 +270,14 @@ impl DistClient {
 
     /// The cookie to present to `peer_node`: the resolver's answer when one is
     /// installed and has an opinion, else the construction cookie.
-    fn cookie_for(&self, peer_node: &NodeName) -> Result<std::borrow::Cow<'_, str>, DistError> {
-        let selected = self
-            .cookie_resolver
-            .as_ref()
-            .map(|resolver| resolver.cookie_for(peer_node))
-            .transpose()?
-            .flatten();
+    async fn cookie_for(
+        &self,
+        peer_node: &NodeName,
+    ) -> Result<std::borrow::Cow<'_, str>, DistError> {
+        let selected = match &self.cookie_resolver {
+            Some(resolver) => resolver.cookie_for(peer_node).await?,
+            None => None,
+        };
         Ok(match selected {
             Some(cookie) => std::borrow::Cow::Owned(cookie),
             None => std::borrow::Cow::Borrowed(self.cookie.as_str()),
@@ -532,7 +536,7 @@ impl DistClient {
 
     async fn connect_peer_inner(&self, peer_node: &NodeName) -> Result<PeerConnection, DistError> {
         let (dynamic_name_admission, pending) = self.dynamic_name_admission();
-        let cookie = self.cookie_for(peer_node)?;
+        let cookie = self.cookie_for(peer_node).await?;
         let conn: DistTransport = match &self.tls {
             None => {
                 let options = ConnectOptions {
@@ -619,7 +623,7 @@ impl DistClient {
         peer_addr: SocketAddr,
     ) -> Result<PeerConnection, DistError> {
         let (dynamic_name_admission, pending) = self.dynamic_name_admission();
-        let cookie = self.cookie_for(peer_node)?;
+        let cookie = self.cookie_for(peer_node).await?;
         let options_no_epmd = ConnectOptions {
             epmd_address: self.epmd_addr,
             net_ticktime: self.net_ticktime,

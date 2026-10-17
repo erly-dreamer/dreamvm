@@ -1,19 +1,16 @@
-//! The VM cookie store as a per-handshake cookie source.
+//! Distribution cookie selection from the VM's original auth owner.
 //!
-//! `erlang:set_cookie/{1,2}` writes into the per-VM
-//! [`CookieStore`](dreamvm_bif_erlang::vm_registries::CookieStore); the
-//! distribution dialer reads its cookie through a
-//! [`DistCookieResolver`]. [`VmCookieResolver`] is the join between the two, so
-//! a cookie changed at runtime authenticates the next incoming or outgoing handshake,
-//! OTP's behaviour, where the handshake calls `auth:get_cookie(Node)` right
-//! before each handshake rather than caching the boot cookie.
+//! Managed selection queries the actual registered auth process through the
+//! original VM callback path. Its loaded helper classifies the value on the VM,
+//! so only an atom cookie crosses ETF; arbitrary raw cookie graphs stay in auth.
+//! Registered-but-initializing auth therefore retains the ordinary mailbox wait.
+//! The runtime must drive that same VM while awaiting this callback.
 //!
-//! Lookup order matches `auth`'s `handle_call({get_cookie, Node}, ...)`: the
-//! per-node override written by `erlang:set_cookie(Node, C)` if there is one,
-//! otherwise the VM-wide default. When neither is set the resolver answers
-//! `None`, which leaves a native-only dialer on its construction cookie. A
-//! retired supervised auth owner instead selects the literal `nocookie`, as
-//! OTP auth:get_cookie does while that original process is absent.
+//! An absent managed auth process selects `nocookie`. An unmanaged native host
+//! reads its original explicit seed, with `None` retaining the construction cookie
+//! and an explicit empty atom selecting empty-cookie authentication. Rejection
+//! never substitutes the construction cookie. Dropping a dispatched callback
+//! waiter discards its outcome without canceling the accepted auth operation.
 
 use std::sync::Arc;
 
@@ -21,19 +18,39 @@ use dreamvm_bif_erlang::vm_registries::{CookieOwner, VmRegistries};
 use dreamvm_distribution::client::DistCookieResolver;
 use erly_symbols::NodeName;
 
-/// Resolves distribution authentication cookies from a VM's cookie store.
+/// Resolve distribution cookies through the actual managed or native owner.
 ///
 /// Install with [`DreamNode::with_cookie_resolver`](crate::DreamNode::with_cookie_resolver).
 pub struct VmCookieResolver {
     /// The VM whose cookie store `erlang:set_cookie/{1,2}` writes to.
     registries: Arc<VmRegistries>,
+    callback: Option<(
+        dreamvm_sched::NativeCallbackHandle,
+        dreamvm_process::ProcessServices,
+    )>,
 }
 
 impl VmCookieResolver {
-    /// Resolve cookies from `registries`.
+    /// Resolve cookies from an unmanaged native VM's original capability.
+    /// Add [`Self::with_auth_queries`] when the VM runs a managed auth process.
     #[must_use]
     pub fn new(registries: Arc<VmRegistries>) -> Self {
-        Self { registries }
+        Self {
+            registries,
+            callback: None,
+        }
+    }
+
+    /// Query the actual managed auth process through the original VM callback.
+    /// The runtime must continue driving its scheduler while this query waits.
+    #[must_use]
+    pub fn with_auth_queries(
+        mut self,
+        callback: dreamvm_sched::NativeCallbackHandle,
+        services: dreamvm_process::ProcessServices,
+    ) -> Self {
+        self.callback = Some((callback, services));
+        self
     }
 }
 
@@ -45,29 +62,74 @@ impl std::fmt::Debug for VmCookieResolver {
     }
 }
 
+fn native_cookie_for(
+    registries: &VmRegistries,
+    peer_node: &NodeName,
+) -> Result<Option<String>, erly_erldist::CookieResolverError> {
+    use dreamvm_bif_erlang::vm_registries::{CookieProjectionError, CookieStore};
+    use erly_erldist::CookieResolverError;
+    let store = registries
+        .cookies
+        .read()
+        .map_err(|_| CookieResolverError::Unavailable)?;
+    if !matches!(store.owner, CookieOwner::Native) {
+        return Ok(Some("nocookie".to_owned()));
+    }
+    let value = store
+        .cookie_for(peer_node.clone().into())
+        .map_err(|_| CookieResolverError::Unavailable)?;
+    CookieStore::project(value.as_ref()).map_err(|error| match error {
+        CookieProjectionError::InvalidCookie => CookieResolverError::InvalidCookie,
+        CookieProjectionError::Unavailable => CookieResolverError::Unavailable,
+    })
+}
+
 impl DistCookieResolver for VmCookieResolver {
-    fn cookie_for(
-        &self,
-        peer_node: &NodeName,
-    ) -> Result<Option<String>, erly_erldist::CookieResolverError> {
-        use dreamvm_bif_erlang::vm_registries::{CookieProjectionError, CookieStore};
-        use erly_erldist::CookieResolverError;
-        let store = self
-            .registries
-            .cookies
-            .read()
-            .map_err(|_| CookieResolverError::Unavailable)?;
-        if matches!(store.owner, CookieOwner::Absent) {
-            return Ok(Some("nocookie".to_owned()));
-        }
-        let key = peer_node.clone().into();
-        let value = store
-            .cookie_for(key)
-            .map_err(|_| CookieResolverError::Unavailable)?;
-        CookieStore::project(value.as_ref()).map_err(|error| match error {
-            CookieProjectionError::InvalidCookie => CookieResolverError::InvalidCookie,
-            CookieProjectionError::Unavailable => CookieResolverError::Unavailable,
+    fn cookie_for(&self, peer_node: &NodeName) -> erly_erldist::AcceptCookieFuture {
+        let peer_node = peer_node.clone();
+        let callback = self.callback.clone();
+        let registries = Arc::clone(&self.registries);
+        Box::pin(async move {
+            use erly_erldist::CookieResolverError;
+            use erly_etf::Term;
+            use erly_symbols::Atom;
+            if let Some((callback, services)) = callback
+                && services
+                    .whereis_name(&dreamvm_term::AtomIndex::pack(Atom::known("auth"), 0, 0))
+                    .is_some()
+            {
+                // Classify the original value on the VM. Only an atom cookie
+                // crosses ETF; arbitrary raw cookie graphs remain in auth.
+                let value = callback
+                    .apply(
+                        Atom::known("dreamvm_boot_driver"),
+                        Atom::known("auth_cookie_for_handshake"),
+                        vec![Term::Atom(peer_node.clone().into())],
+                    )
+                    .await
+                    .map_err(|_| CookieResolverError::Unavailable)?;
+                match &value {
+                    Term::Atom(tag) if tag.as_str() == "absent" => {}
+                    Term::Atom(tag) if tag.as_str() == "invalid" => {
+                        return Err(CookieResolverError::InvalidCookie);
+                    }
+                    Term::Tuple(pair) if pair.len() == 2 => {
+                        if let (Term::Atom(tag), Term::Atom(cookie)) = (&pair[0], &pair[1])
+                            && tag.as_str() == "cookie"
+                        {
+                            return Ok(Some(cookie.as_str().to_owned()));
+                        }
+                        return Err(CookieResolverError::Unavailable);
+                    }
+                    _ => return Err(CookieResolverError::Unavailable),
+                }
+            }
+            native_cookie_for(&registries, &peer_node)
         })
+    }
+
+    fn requires_vm_progress(&self) -> bool {
+        self.callback.is_some()
     }
 }
 
@@ -86,7 +148,7 @@ mod tests {
     #[test]
     fn empty_store_has_no_opinion() {
         let resolver = VmCookieResolver::new(registries());
-        assert_eq!(resolver.cookie_for(&peer()), Ok(None));
+        assert_eq!(native_cookie_for(&resolver.registries, &peer()), Ok(None));
     }
 
     #[test]
@@ -96,7 +158,10 @@ mod tests {
             erly_symbols::Atom::known(""),
         ));
         let resolver = VmCookieResolver::new(Arc::clone(&vm));
-        assert_eq!(resolver.cookie_for(&peer()), Ok(Some(String::new())));
+        assert_eq!(
+            native_cookie_for(&resolver.registries, &peer()),
+            Ok(Some(String::new()))
+        );
         let mut store = vm.cookies.write().unwrap();
         store.default_cookie = Some(dreamvm_term::OwnedTerm::portable_atom(
             erly_symbols::Atom::known("construction_override"),
@@ -111,7 +176,10 @@ mod tests {
             .into_version()
             .unwrap();
         drop(store);
-        assert_eq!(resolver.cookie_for(&peer()), Ok(Some(String::new())));
+        assert_eq!(
+            native_cookie_for(&resolver.registries, &peer()),
+            Ok(Some(String::new()))
+        );
     }
 
     #[test]
@@ -121,7 +189,10 @@ mod tests {
             erly_symbols::Atom::known("shared"),
         ));
         let resolver = VmCookieResolver::new(vm);
-        assert_eq!(resolver.cookie_for(&peer()), Ok(Some("shared".to_owned())));
+        assert_eq!(
+            native_cookie_for(&resolver.registries, &peer()),
+            Ok(Some("shared".to_owned()))
+        );
     }
 
     #[test]
@@ -143,9 +214,15 @@ mod tests {
                 .unwrap();
         }
         let resolver = VmCookieResolver::new(vm);
-        assert_eq!(resolver.cookie_for(&peer()), Ok(Some("private".to_owned())));
+        assert_eq!(
+            native_cookie_for(&resolver.registries, &peer()),
+            Ok(Some("private".to_owned()))
+        );
         let other = NodeName::parse("other@host").expect("valid node name");
-        assert_eq!(resolver.cookie_for(&other), Ok(Some("shared".to_owned())));
+        assert_eq!(
+            native_cookie_for(&resolver.registries, &other),
+            Ok(Some("shared".to_owned()))
+        );
     }
     #[test]
     fn a_present_nonatom_cookie_never_uses_the_construction_fallback() {
@@ -155,7 +232,7 @@ mod tests {
         vm.cookies.write().unwrap().default_cookie = Some(OwnedTerm::portable_nil());
         let resolver = VmCookieResolver::new(Arc::clone(&vm));
         assert_eq!(
-            resolver.cookie_for(&peer()),
+            native_cookie_for(&resolver.registries, &peer()),
             Err(CookieResolverError::InvalidCookie)
         );
         {
@@ -174,12 +251,12 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            resolver.cookie_for(&peer()),
+            native_cookie_for(&resolver.registries, &peer()),
             Err(CookieResolverError::InvalidCookie)
         );
         vm.cookies.write().unwrap().owner = CookieOwner::Absent;
         assert_eq!(
-            resolver.cookie_for(&peer()),
+            native_cookie_for(&resolver.registries, &peer()),
             Ok(Some("nocookie".to_owned()))
         );
     }

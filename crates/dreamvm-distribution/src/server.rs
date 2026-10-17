@@ -259,10 +259,7 @@ impl DistServer {
     /// value still performs ordinary cookie authentication.
     #[must_use]
     pub fn with_cookie_resolver(mut self, resolver: Arc<dyn DistCookieResolver>) -> Self {
-        self.cookie_resolver = Some(Arc::new(move |peer| {
-            let cookie = resolver.cookie_for(&peer);
-            Box::pin(std::future::ready(Ok(cookie)))
-        }));
+        self.cookie_resolver = Some(Arc::new(move |peer| resolver.cookie_for(&peer)));
         self
     }
 

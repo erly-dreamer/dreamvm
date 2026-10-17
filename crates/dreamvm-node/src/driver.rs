@@ -2676,7 +2676,11 @@ where
     }
 }
 
-async fn maybe_pump_dial<F: Future>(pump: bool, scheduler: &mut Scheduler, fut: F) -> F::Output {
+pub(crate) async fn maybe_pump_dial<F: Future>(
+    pump: bool,
+    scheduler: &mut Scheduler,
+    fut: F,
+) -> F::Output {
     if pump {
         pump_scheduler_until(scheduler, fut).await
     } else {
@@ -2703,12 +2707,10 @@ pub(crate) async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler:
         } else if node.is_connected(&peer_node) {
             true
         } else {
-            // A custom-`epmd_module` dial resolves the peer via BEAM callbacks;
-            // pump the scheduler around it (see `maybe_pump_dial`). This drain
-            // runs between scheduler batches, so no other code is driving the
-            // scheduler during this await. A bare custom-epmd `.await` would
-            // therefore deadlock.
-            let pump = node.dials_via_epmd_module();
+            // Managed cookie selection and custom EPMD can both await BEAM
+            // callbacks. This drain runs between scheduler batches, so drive
+            // the original VM while the dial waits for those same owners.
+            let pump = node.dial_requires_vm_progress();
             match maybe_pump_dial(pump, scheduler, node.connect(&peer_node)).await {
                 Ok(()) => {
                     tracing::info!(peer = %peer_node, "BEAM-triggered distribution connection established");
