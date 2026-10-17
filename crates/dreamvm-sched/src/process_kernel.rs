@@ -2237,16 +2237,6 @@ impl ResidentAccess<'_> {
         }
     }
 
-    fn visit_residents(
-        &self,
-        visit: impl for<'resident> FnMut(&'resident dreamvm_process::Process),
-    ) {
-        match self {
-            Self::Current(lease) => lease.visit_residents(visit),
-            Self::Unleased(store) => store.visit_residents(visit),
-        }
-    }
-
     fn visit_residents_with_heap_observation(
         &self,
         visit: impl for<'resident> FnMut(

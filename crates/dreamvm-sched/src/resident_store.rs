@@ -11387,17 +11387,6 @@ impl ActiveBeamResidentScope<'_> {
         self.store.index.len()
     }
 
-    pub(crate) fn visit_residents(&self, mut visit: impl for<'resident> FnMut(&'resident Process)) {
-        visit(self.process);
-        for (index, slot) in self.store.arena.iter().enumerate() {
-            if index != self.address.slot.index()
-                && let Some(body) = slot.body.as_deref()
-            {
-                visit(&body.process);
-            }
-        }
-    }
-
     /// Visit every resident beside heap scalars available in this scope.
     pub(crate) fn visit_residents_with_heap_observation(
         &self,
