@@ -1435,6 +1435,34 @@ The remaining items share the current `DistEvent::SpawnRequest` /
   than a regression. Needs its own design and tests in BOTH node crates,
   which is why it was not folded into the codec commit.
 
+- **Outbound distribution signals reach the wire in category order, not in
+  production order.** High, silent wrong result. The scheduler parks each kind
+  of remote signal on its own queue (`pending_dist_sends`, `_links`, `_exits`,
+  `_unlinks`, monitors, spawn work, ...) and `DreamNode::drive_scheduler_once`
+  drains the queues in a fixed category order, so two signals one process sends
+  to one remote process in a single slice can swap. `exit(R, kill), R ! go`
+  puts SEND before EXIT2 (R sees `go`; OTP delivers the kill first and the
+  message is never observed). `unlink(R), link(R)` puts LINK before UNLINK_ID:
+  the peer treats the LINK as a duplicate, then drops the link on UNLINK_ID,
+  while the local process still believes it is linked (the BEAM `link/1` path
+  re-links an unlinking peer correctly, matching `bif.c`), so neither the
+  remote exit nor `noconnection` is ever delivered. The multi-worker path
+  (`publish_worker_ops` in `runtime.rs`) applies the same category order. OTP
+  keeps one FIFO per dist entry (`erts_dsig_send` runs in program order).
+  Shape of the fix: one ordered outbound signal FIFO per scheduler (an enum of
+  the existing pending record types, pushed where `dreamvm-process` parks them
+  today) drained in production order through the existing selected-head
+  machinery; that deletes the category-ordering rules and their comments in
+  `driver.rs`. The category order is not arbitrary today (a spawn-reply
+  admission installs the connection's incoming monitor/link before an already
+  completed child's reverse terminal; a link precedes a same-batch send or RPC
+  reply), so each such dependency needs a test before the merge. Cheaper
+  fallback: a per-scheduler sequence stamp on each record, merged by it at
+  drain time. Touches `dreamvm-process`, `dreamvm-sched`, `dreamvm-node`, and
+  adds a counter bump on the send, exit, link, and unlink paths (benchmark the
+  send path). Test first: a BEAM fixture running the two sequences against an
+  OTP peer, asserting the arrival order.
+
 ## v0.9 and pre-1.0 work
 
 - **Path-qualified compiler terminals.** The IR analyzer intentionally rejects
