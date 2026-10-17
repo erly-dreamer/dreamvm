@@ -3435,12 +3435,13 @@ publication retain their original error/debit and destination ordering. A
 capacity miss enters the existing stateless moving path, which requalifies the
 original request instead of retaining a source loan across collection or yield.
 
-Ordinary BsMatch admission gathers transient destination coordinates in a
-fallible Vec, checks exact capacity before preparing the retained holder, and
-converts that Vec into the holder's inline-capable answer storage. A later
+Canonical resident binary-match preparation accepts transient destination
+coordinates in a fallible Vec, checks exact capacity before preparing the
+retained holder, and converts that Vec into the holder's inline-capable answer
+storage. Fitting ordinary BsMatch already uses that inline answer directly; a
 capacity fallback reconstructs the transient Vec fallibly before canonical
-preparation. Admission preserves destination order, aliases, refusal
-precedence, and opcode debit. The focused admission test checks those
+preparation. The preparation path preserves destination order, aliases,
+refusal precedence, and opcode debit. The focused admission test checks those
 constructed holder invariants; it does not exercise matching, collection,
 allocator refusal, or the runtime capacity-fallback path.
 
