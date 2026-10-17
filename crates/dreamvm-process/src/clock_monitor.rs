@@ -49,10 +49,11 @@ impl ClockMonitorRegistry {
     /// Borrow the original cohort for preparation or qualified publication.
     pub fn lock(&self) -> ClockMonitorRegistryGuard<'_> {
         ClockMonitorRegistryGuard {
+            // Plain push/remove/assign after every check, so poison carries no information.
             cohort: self
                 .cohort
                 .lock()
-                .expect("clock monitor cohort lock poisoned"),
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
         }
     }
 }
@@ -250,5 +251,19 @@ mod tests {
         drop(cohort);
         assert_eq!(retired.observer, observer);
         assert_eq!(retired.reference, reference);
+    }
+
+    #[test]
+    fn a_panic_while_the_cohort_is_held_does_not_poison_later_callers() {
+        let registry = ClockMonitorRegistry::default();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _cohort = registry.lock();
+            panic!("contained");
+        }));
+        assert!(panicked.is_err());
+        assert!(registry.cohort.is_poisoned());
+
+        let cohort = registry.lock();
+        assert!(cohort.entries().is_empty());
     }
 }

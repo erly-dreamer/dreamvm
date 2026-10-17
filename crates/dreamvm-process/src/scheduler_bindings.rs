@@ -1,6 +1,6 @@
 //! Exact VM scheduler binding policy and realized CPU assignments.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 const SCHED_BIND_UNBOUND: u8 = 0;
 const SCHED_BIND_SPREAD: u8 = 1;
@@ -101,18 +101,17 @@ pub enum SchedulerBindingFailure {
 }
 
 impl SchedulerBindings {
+    /// The state is plain scalars and `Vec`s assigned after each caller closure
+    /// returns, so a guard recovered from poison is never torn.
+    fn lock(&self) -> MutexGuard<'_, BindingState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Read the configured binding policy.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn policy(&self) -> &'static str {
-        scheduler_bind_order_name(
-            self.state
-                .lock()
-                .expect("scheduler binding lock poisoned")
-                .order,
-        )
+        scheduler_bind_order_name(self.lock().order)
     }
 
     /// Validate a policy without changing this VM.
@@ -120,17 +119,13 @@ impl SchedulerBindings {
     /// # Errors
     ///
     /// Returns `Invalid` for an unknown policy, or `Storage` when generation or capacity is exhausted.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn prepare(
         &self,
         name: &str,
         count: usize,
     ) -> Result<PreparedSchedulerBinding, SchedulerBindingFailure> {
         let order = scheduler_bind_order_from_name(name).ok_or(SchedulerBindingFailure::Invalid)?;
-        let mut state = self.state.lock().expect("scheduler binding lock poisoned");
+        let mut state = self.lock();
         let generation = state
             .generation
             .checked_add(1)
@@ -158,12 +153,8 @@ impl SchedulerBindings {
     }
 
     /// Check that an admitted policy still belongs to the current generation.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn is_current(&self, prepared: &PreparedSchedulerBinding) -> bool {
-        let state = self.state.lock().expect("scheduler binding lock poisoned");
+        let state = self.lock();
         Arc::ptr_eq(&self.state, &prepared.owner) && state.generation == prepared.expected
     }
 
@@ -172,15 +163,11 @@ impl SchedulerBindings {
     /// # Errors
     ///
     /// Returns `Stale` when the prepared owner or generation no longer matches.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn activate(
         &self,
         prepared: PreparedSchedulerBinding,
     ) -> Result<(), SchedulerBindingFailure> {
-        let mut state = self.state.lock().expect("scheduler binding lock poisoned");
+        let mut state = self.lock();
         if !Arc::ptr_eq(&self.state, &prepared.owner) || state.generation != prepared.expected {
             return Err(SchedulerBindingFailure::Stale);
         }
@@ -195,16 +182,12 @@ impl SchedulerBindings {
     /// # Errors
     ///
     /// Returns `Invalid` when the home coordinate overflows, or `Storage` when capacity is exhausted.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn retain_initial_mask(
         &self,
         home: usize,
         mask: Vec<u32>,
     ) -> Result<(), SchedulerBindingFailure> {
-        let mut state = self.state.lock().expect("scheduler binding lock poisoned");
+        let mut state = self.lock();
         let count = home
             .checked_add(1)
             .ok_or(SchedulerBindingFailure::Invalid)?;
@@ -231,12 +214,8 @@ impl SchedulerBindings {
     }
 
     /// Borrow the original mask, including during an already bound thread's retry.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn with_initial_mask<R>(&self, home: usize, f: impl FnOnce(Option<&[u32]>) -> R) -> R {
-        let state = self.state.lock().expect("scheduler binding lock poisoned");
+        let state = self.lock();
         f(state.initial_masks.get(home).and_then(Option::as_deref))
     }
 
@@ -246,17 +225,13 @@ impl SchedulerBindings {
     ///
     /// Returns `Stale` for a changed generation or `Invalid` for an absent home.
     /// The inner result preserves the syscall error without changing the observation.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn apply<E>(
         &self,
         generation: u64,
         home: usize,
         action: impl FnOnce() -> Result<Option<u32>, E>,
     ) -> Result<Result<Option<u32>, E>, SchedulerBindingFailure> {
-        let mut state = self.state.lock().expect("scheduler binding lock poisoned");
+        let mut state = self.lock();
         if state.generation != generation {
             return Err(SchedulerBindingFailure::Stale);
         }
@@ -280,16 +255,12 @@ impl SchedulerBindings {
     ///
     /// Returns `Invalid` when the home has no original mask or realized slot.
     /// The inner result preserves the restore error without retiring the binding.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn release_home<E>(
         &self,
         home: usize,
         restore: impl FnOnce(&[u32]) -> Result<(), E>,
     ) -> Result<Result<(), E>, SchedulerBindingFailure> {
-        let mut state = self.state.lock().expect("scheduler binding lock poisoned");
+        let mut state = self.lock();
         let mask = state
             .initial_masks
             .get(home)
@@ -306,44 +277,45 @@ impl SchedulerBindings {
     }
 
     /// Coherent policy and generation for scheduler-thread entry.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn configuration(&self) -> (&'static str, u64) {
-        let state = self.state.lock().expect("scheduler binding lock poisoned");
+        let state = self.lock();
         (scheduler_bind_order_name(state.order), state.generation)
     }
 
     /// Current generation for initial scheduler-thread application.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn generation(&self) -> u64 {
-        self.state
-            .lock()
-            .expect("scheduler binding lock poisoned")
-            .generation
+        self.lock().generation
     }
 
     /// Read one coherent requested assignment and generation for thread entry.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn current_request(&self, home: usize) -> (u64, Option<Option<u32>>) {
-        let state = self.state.lock().expect("scheduler binding lock poisoned");
+        let state = self.lock();
         (state.generation, state.requested.get(home).copied())
     }
 
     /// Observe actual OS results while holding this VM's sole binding owner.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a prior owner operation poisoned the binding lock.
     pub fn with_realized<R>(&self, f: impl FnOnce(&[Option<u32>]) -> R) -> R {
-        let state = self.state.lock().expect("scheduler binding lock poisoned");
+        let state = self.lock();
         f(&state.realized)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_inside_a_guarded_closure_does_not_poison_later_callers() {
+        let bindings = SchedulerBindings::default();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            bindings.with_realized(|_| panic!("contained"));
+        }));
+        assert!(panicked.is_err());
+        assert!(bindings.state.is_poisoned());
+
+        assert_eq!(bindings.policy(), "unbound");
+        assert_eq!(bindings.with_realized(|realized| realized.len()), 0);
+        let (_, generation) = bindings.configuration();
+        assert_eq!(bindings.generation(), generation);
     }
 }
