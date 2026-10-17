@@ -4,7 +4,7 @@ use dreamvm_test_harness::{Harness, Term, parse_term_notation};
 
 const FIXTURE: &str = "f52_match_spec_and_or";
 const ROWS: i64 = 4096;
-const REPEATS: i64 = 32;
+const REPEATS: i64 = 4;
 const TOTAL_MATCHES: i64 = ROWS * REPEATS;
 
 fn integer(value: i64) -> Term {

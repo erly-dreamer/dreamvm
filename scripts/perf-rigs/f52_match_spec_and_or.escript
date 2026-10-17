@@ -3,7 +3,7 @@
 %% Pinned-OTP control for the same committed populated-ETS fixture exports used
 %% by the DREAM owning-crate benchmark.
 -define(ROWS, 4096).
--define(REPEATS, 32).
+-define(REPEATS, 4).
 
 main([Mode]) when
     Mode =:= "and";
