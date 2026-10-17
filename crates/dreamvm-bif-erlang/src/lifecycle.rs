@@ -32,7 +32,7 @@
 //! the actual registered `auth` process through the original caller's apply
 //! engine. Its accepted requests retain actor ordering and survive waiting
 //! caller death. Native-only hosts without a supervised auth generation use
-//! the same canonical VM store directly.
+//! their original unmanaged cookie capability directly.
 //!
 //! Loaded auth owns raw values and arbitrary peer keys in its actual table.
 //! Only distribution projects a selected cookie
