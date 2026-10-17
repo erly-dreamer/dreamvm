@@ -18,6 +18,8 @@
 
 #![allow(dead_code)] // Not every consuming test file uses every helper.
 
+pub mod cli;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
