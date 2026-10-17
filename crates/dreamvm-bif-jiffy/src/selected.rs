@@ -27,6 +27,25 @@ fn write_float(out: &mut Vec<u8>, value: f64) -> std::io::Result<()> {
     out.write_all(dreamvm_term::format_float(value).as_bytes())
 }
 
+/// Copy the bytes of the binary held in `root`.
+fn binary_bytes(
+    context: &mut YieldingResumeContext<'_>,
+    root: YieldingRootId,
+) -> Result<Vec<u8>, YieldingResumeFailure> {
+    let len = context
+        .binary_len(root)?
+        .ok_or(YieldingResumeFailure::Projection)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| YieldingResumeFailure::Allocation)?;
+    bytes.resize(len, 0);
+    if !context.copy_binary_window(root, 0, &mut bytes)? {
+        return Err(YieldingResumeFailure::Projection);
+    }
+    Ok(bytes)
+}
+
 fn try_clone_bytes(bytes: &[u8]) -> Result<Vec<u8>, YieldingResumeFailure> {
     let mut retained = Vec::new();
     retained
@@ -890,9 +909,9 @@ struct DecodeContinuation {
     flatten: Vec<IodataPiece>,
     bytes: Vec<u8>,
     parser: Option<Parser>,
-    /// First number that is not a finite double; jiffy raises it after the
-    /// whole document parsed.
-    range_fault: Option<Vec<u8>>,
+    /// Per result, the number jiffy's `finish_decode` reaches first in that
+    /// value when it is not a finite double. Parallel to `results`.
+    faults: Vec<Option<Vec<u8>>>,
     trailer: Vec<u8>,
     results: Vec<YieldingRootId>,
     parsed: bool,
@@ -915,7 +934,7 @@ impl DecodeContinuation {
             flatten: Vec::new(),
             bytes: Vec::new(),
             parser: None,
-            range_fault: None,
+            faults: Vec::new(),
             trailer: Vec::new(),
             results: Vec::new(),
             parsed: false,
@@ -1031,17 +1050,24 @@ impl DecodeContinuation {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<(), YieldingResumeFailure> {
+        self.faults.clear();
         while let Some(root) = self.results.pop() {
             context.release_root(root)?;
         }
         Ok(())
     }
 
-    fn push_result(&mut self, root: YieldingRootId) -> Result<(), YieldingResumeFailure> {
+    fn push_result(
+        &mut self,
+        root: YieldingRootId,
+        fault: Option<Vec<u8>>,
+    ) -> Result<(), YieldingResumeFailure> {
         self.results
             .try_reserve(1)
+            .and_then(|()| self.faults.try_reserve(1))
             .map_err(|_| YieldingResumeFailure::Allocation)?;
         self.results.push(root);
+        self.faults.push(fault);
         Ok(())
     }
 
@@ -1064,7 +1090,7 @@ impl DecodeContinuation {
         let target = self.new_target(context)?;
         let installed = context
             .replace_root(target, &[], build)
-            .and_then(|()| self.push_result(target));
+            .and_then(|()| self.push_result(target, None));
         if let Err(error) = installed {
             context.release_root(target)?;
             return Err(error);
@@ -1093,7 +1119,7 @@ impl DecodeContinuation {
         match scalar {
             Scalar::Null => {
                 let root = context.retain_root(self.null_term)?;
-                self.push_result(root).inspect_err(|_| {
+                self.push_result(root, None).inspect_err(|_| {
                     let _ = context.release_root(root);
                 })
             }
@@ -1136,13 +1162,11 @@ impl DecodeContinuation {
                 })
             }
             Scalar::OutOfRange(text) => {
-                if self.range_fault.is_none() {
-                    self.range_fault = Some(try_clone_bytes(text)?);
-                }
-                // A placeholder keeps the stack shape; the call raises
-                // `{range, Text}` once the document is known to be valid.
+                // A placeholder keeps the stack shape. The call raises
+                // `{range, Text}` only if the finished value still holds it.
+                let fault = try_clone_bytes(text)?;
                 let root = self.new_target(context)?;
-                self.push_result(root).inspect_err(|_| {
+                self.push_result(root, Some(fault)).inspect_err(|_| {
                     let _ = context.release_root(root);
                 })
             }
@@ -1169,12 +1193,14 @@ impl DecodeContinuation {
         target: YieldingRootId,
         consumed: usize,
         release: impl IntoIterator<Item = YieldingRootId>,
+        fault: Option<Vec<u8>>,
     ) -> Result<(), YieldingResumeFailure> {
         self.results.truncate(self.results.len() - consumed);
+        self.faults.truncate(self.results.len());
         for root in release {
             context.release_root(root)?;
         }
-        self.push_result(target)
+        self.push_result(target, fault)
     }
 
     fn close_array(
@@ -1200,7 +1226,49 @@ impl DecodeContinuation {
             context.release_root(target)?;
             return Err(error);
         }
-        self.finish_container(context, target, roots.len(), roots.iter().copied())
+        let first = self.faults.len() - roots.len();
+        let fault = self.faults[first..].iter_mut().find_map(Option::take);
+        self.finish_container(context, target, roots.len(), roots.iter().copied(), fault)
+    }
+
+    /// The out-of-range number jiffy's `finish_decode` reaches first in an
+    /// object, looking only at members that survive in the finished value.
+    ///
+    /// `all` holds the members' roots, key then value, in document order; the
+    /// values' faults sit on top of `self.faults`.
+    fn object_fault(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        all: &[YieldingRootId],
+        keep: Option<&[bool]>,
+    ) -> Result<Option<Vec<u8>>, YieldingResumeFailure> {
+        let base = self.faults.len() - all.len();
+        let kept = |pair: usize| keep.is_none_or(|keep| keep.get(pair).copied().unwrap_or(true));
+        let faulted =
+            |faults: &[Option<Vec<u8>>], pair: usize| faults[base + pair * 2 + 1].is_some();
+        let pairs = all.len() / 2;
+        if !(0..pairs).any(|pair| kept(pair) && faulted(&self.faults, pair)) {
+            return Ok(None);
+        }
+        let mut survivors: Vec<usize> = (0..pairs).filter(|pair| kept(*pair)).collect();
+        if self.options.return_maps {
+            // A map keeps the last value of a repeated key.
+            let mut last = std::collections::HashMap::new();
+            let mut keys = Vec::new();
+            keys.try_reserve_exact(pairs)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            for pair in 0..pairs {
+                keys.push(binary_bytes(context, all[pair * 2])?);
+            }
+            for pair in &survivors {
+                last.insert(keys[*pair].as_slice(), *pair);
+            }
+            survivors.retain(|pair| last.get(keys[*pair].as_slice()) == Some(pair));
+        }
+        let first = survivors
+            .into_iter()
+            .find(|pair| faulted(&self.faults, *pair));
+        Ok(first.and_then(|pair| self.faults[base + pair * 2 + 1].take()))
     }
 
     fn close_object(
@@ -1211,6 +1279,7 @@ impl DecodeContinuation {
     ) -> Result<(), YieldingResumeFailure> {
         let consumed = pairs.saturating_mul(2);
         let all = self.copy_results(consumed)?;
+        let fault = self.object_fault(context, &all, keep)?;
         // Dropped duplicates stay on the stack until the object is installed.
         let (roots, dropped) = match keep {
             None => (all, Vec::new()),
@@ -1242,7 +1311,7 @@ impl DecodeContinuation {
                 return Err(error);
             }
             // The map transaction consumed the kept members' seats.
-            return self.finish_container(context, target, consumed, dropped);
+            return self.finish_container(context, target, consumed, dropped, fault);
         }
         let result =
             context.replace_root(target, &roots, move |builder, local| {
@@ -1271,6 +1340,7 @@ impl DecodeContinuation {
             target,
             consumed,
             roots.iter().chain(&dropped).copied(),
+            fault,
         )
     }
 
@@ -1346,7 +1416,7 @@ impl DecodeContinuation {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        if let Some(text) = &self.range_fault {
+        if let Some(Some(text)) = self.faults.first() {
             let text = try_clone_bytes(text)?;
             self.release_results(context)?;
             context.raise_error(&[], move |builder, roots| {

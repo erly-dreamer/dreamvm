@@ -218,3 +218,26 @@ fn encode_writes_floats_in_jiffys_shortest_layout() {
         call(&harness, "encode", &[float(value)]).expect_value(binary(text));
     }
 }
+
+fn range(text: &str) -> Term {
+    Term::Tuple(vec![atom("range"), binary(text)])
+}
+
+/// jiffy raises `{range, Text}` from the finished tree, so a number in a
+/// member that deduplication drops never raises.
+#[test]
+fn a_dropped_out_of_range_member_does_not_raise() {
+    let harness = harness();
+    let json = br#"{"a":1e400,"a":1}"#;
+    decode(&harness, json, &["return_maps"]).expect_value(Term::Map(vec![(
+        binary("a"),
+        Term::SmallInteger(1),
+    )]));
+    decode(&harness, json, &["dedupe_keys"])
+        .expect_value(object(vec![(binary("a"), Term::SmallInteger(1))]));
+    assert_eq!(
+        error_reason(decode(&harness, json, &[])),
+        range("1e400"),
+        "a proplist keeps both members"
+    );
+}
