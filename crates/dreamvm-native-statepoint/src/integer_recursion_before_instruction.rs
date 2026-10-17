@@ -772,7 +772,9 @@ impl OwnedIntegerRecursionParentRecords<'_, '_> {
                     .filter(|action| {
                         matches!(
                             action.kind,
-                            dreamvm_ir::ControlFlowEdgeKind::CallReturn { .. }
+                            dreamvm_ir::ControlFlowEdgeKind::CallReturn {
+                                target: dreamvm_ir::CallTarget::Local { .. }
+                            }
                         )
                     })
                     .nth(ordinal)
