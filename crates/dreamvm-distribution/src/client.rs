@@ -273,15 +273,33 @@ impl DistClient {
     async fn cookie_for(
         &self,
         peer_node: &NodeName,
-    ) -> Result<std::borrow::Cow<'_, str>, DistError> {
+    ) -> Result<(std::borrow::Cow<'_, str>, std::time::Duration), DistError> {
+        // Both transport constructors below use this original default handshake
+        // duration. Selection consumes it before the wire handshake begins.
+        let deadline = tokio::time::Instant::now() + ConnectOptions::default().handshake_timeout;
         let selected = match &self.cookie_resolver {
-            Some(resolver) => resolver.cookie_for(peer_node).await?,
+            Some(resolver) => tokio::time::timeout_at(deadline, resolver.cookie_for(peer_node))
+                .await
+                .map_err(|_| match &self.tls {
+                    None => DistError::from(erly_erldist_tokio::DistTokioError::Timeout {
+                        stage: erly_erldist_tokio::TimeoutStage::CookieResolution,
+                    }),
+                    Some(_) => {
+                        DistError::from(erly_erldist_tls_tokio::TlsDistTokioError::Timeout {
+                            stage: erly_erldist_tokio::TimeoutStage::CookieResolution,
+                        })
+                    }
+                })??,
             None => None,
         };
-        Ok(match selected {
+        let cookie = match selected {
             Some(cookie) => std::borrow::Cow::Owned(cookie),
             None => std::borrow::Cow::Borrowed(self.cookie.as_str()),
-        })
+        };
+        Ok((
+            cookie,
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+        ))
     }
 
     /// Use the supplied VM-owned socket-wire accounting handle.
@@ -536,10 +554,11 @@ impl DistClient {
 
     async fn connect_peer_inner(&self, peer_node: &NodeName) -> Result<PeerConnection, DistError> {
         let (dynamic_name_admission, pending) = self.dynamic_name_admission();
-        let cookie = self.cookie_for(peer_node).await?;
+        let (cookie, handshake_timeout) = self.cookie_for(peer_node).await?;
         let conn: DistTransport = match &self.tls {
             None => {
                 let options = ConnectOptions {
+                    handshake_timeout,
                     epmd_address: self.epmd_addr,
                     net_ticktime: self.net_ticktime,
                     tick_intensity: self.tick_intensity,
@@ -553,6 +572,7 @@ impl DistClient {
             }
             Some(tls) => {
                 let options = TlsConnectOptions {
+                    handshake_timeout,
                     epmd_address: self.epmd_addr,
                     net_ticktime: self.net_ticktime,
                     tick_intensity: self.tick_intensity,
@@ -623,8 +643,9 @@ impl DistClient {
         peer_addr: SocketAddr,
     ) -> Result<PeerConnection, DistError> {
         let (dynamic_name_admission, pending) = self.dynamic_name_admission();
-        let cookie = self.cookie_for(peer_node).await?;
+        let (cookie, handshake_timeout) = self.cookie_for(peer_node).await?;
         let options_no_epmd = ConnectOptions {
+            handshake_timeout,
             epmd_address: self.epmd_addr,
             net_ticktime: self.net_ticktime,
             tick_intensity: self.tick_intensity,
@@ -646,6 +667,7 @@ impl DistClient {
             ),
             Some(tls) => {
                 let tls_options = TlsConnectOptions {
+                    handshake_timeout,
                     epmd_address: self.epmd_addr,
                     net_ticktime: self.net_ticktime,
                     tick_intensity: self.tick_intensity,
