@@ -342,6 +342,10 @@ pub struct DreamModule {
     /// existing [`DreamModule`] fields still carry VM-local atom indices until
     /// the separate executable-atom activation cut replaces them.
     pub literal_image: PortableModuleTermImage,
+    /// Label count declared by the source `Code` header: every label
+    /// definition is below it. Hand-built modules declare one past their
+    /// highest label.
+    pub label_count: u32,
     /// Maps `Label` values to offsets in `instructions`.
     ///
     /// Built during lowering. The interpreter uses this table for `jump`,
@@ -721,6 +725,11 @@ impl DreamModule {
             "instruction atom loci must come from the module's own atom image"
         );
         let (select_val_index_slots, select_val_indices) = build_select_val_indices(&instructions);
+        let label_count = label_offsets
+            .iter()
+            .map(|(label, _)| label.0 + 1)
+            .max()
+            .unwrap_or(1);
         DreamModule {
             atom_image,
             name,
@@ -730,6 +739,7 @@ impl DreamModule {
             literal_image: PortableModuleTermImage::empty(),
             select_val_index_slots,
             select_val_indices,
+            label_count,
             label_offsets,
             metadata: ModuleMetadata::default(),
             line_map: LineMap::default(),

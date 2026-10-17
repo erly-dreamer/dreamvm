@@ -19,6 +19,7 @@ pub fn empty_module_repr(name: Atom) -> ModuleRepr {
         exports: Vec::new(),
         imports: Vec::new(),
         locals: Vec::new(),
+        label_count: 1_000_000,
         functions: Vec::new(),
         lambdas: Vec::new(),
         type_chunk_version: None,

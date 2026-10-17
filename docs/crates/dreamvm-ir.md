@@ -637,11 +637,11 @@ module payload that defines their image. Decoding first constructs that
 payload's images, then mints every `ModuleAtomIndex`, `ModuleTermIndex`, and
 `ModuleValue` coordinate against those exact images. The current Rust
 representation therefore does not make an ordinal globally meaningful and
-does not change schema 11's bytes. A future change that alters the encoded
+does not change schema 12's bytes. A future change that alters the encoded
 meaning or omits the containing image requires a schema-version change rather
 than a compatibility inference.
 
-Schema 11 carries the exact source `LitT` prefix, every deterministic appended
+Schema 12 carries the exact source `LitT` prefix, every deterministic appended
 ETF or local-fun root, and all complete-image indices used by operands,
 metadata, record defaults, and select cases. It additionally retains debugger
 body-marker liveness and rejects schema 10 before any VM
@@ -657,6 +657,12 @@ rejects before publication, matching the OTP loader. Wire resolution
 additionally requires raw BEAM provenance and the exact 16-byte module digest,
 including an all-zero digest. Synthetic modules never gain wire-resolution
 authority.
+
+Schema 12 also carries the source `Code` header's label count. Lowering and
+decoding reject any label definition outside `0 < label < label_count`, as OTP's
+loader does (`emu_load.c`, "invalid label num"), which bounds the dense
+label-offset table by the declared count instead of by an operand. A repeated
+definition is also rejected ("label defined more than once").
 
 `DreamModule::owns_local_fun` answers whether a callable generation owns one
 closure's logical ErlFunEntry identity. It compares the closure digest with
@@ -681,10 +687,10 @@ The payload preserves the complete BEAM import table in declaration order as a
 top-level `DreamModule::imports` field. Imports are runtime linkage input, not
 reflection metadata: keeping them outside `ModuleMetadata` lets artifact
 binding reconstruct OTP export-entry visibility even when an import is never
-reached by a lowered instruction. Schema 3 added this field; schema 11 rejects
+reached by a lowered instruction. Schema 3 added this field; schema 12 rejects
 every older payload before module decoding.
 
-The schema-2 `NifStart` rule remains in schema 11: `NifStart` at a function body
+The schema-2 `NifStart` rule remains in schema 12: `NifStart` at a function body
 head and the live `NifStartBifIntercept` form
 share one canonical wire marker. The payload carries neither producer-side
 native coverage nor a numeric BIF handle. Binding resolves the containing MFA
@@ -837,7 +843,7 @@ instruction, operand, module value, portable image entry, binary command,
 binary segment, operand role, fact kind, and fact-bound shape. Focused tests
 prove that equal source literals retain distinct indices, repeated occurrences
 reuse the exact source root, each zero-environment `FunT` row contributes one
-root, schemas 9 and 10 reject before module decoding, and schema 11 preserves the
+root, schemas 9 through 11 reject before module decoding, and schema 12 preserves the
 complete image and every reference to it. Corruption tests cover payload,
 instruction, collection, string, and ETF limits; truncation; unknown primary
 and secondary tags; dangling labels; trailing bytes; hidden atom identities;

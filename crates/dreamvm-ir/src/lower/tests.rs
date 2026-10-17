@@ -59,6 +59,7 @@ mod fun_old_index_failure_order_tests {
             exports: Vec::new(),
             imports: Vec::new(),
             locals: Vec::new(),
+            label_count: 1_000,
             functions: vec![Function {
                 name: function.clone(),
                 arity: 0,
@@ -200,6 +201,31 @@ mod fun_old_index_failure_order_tests {
         rejects_before_publication(&module, |error| {
             matches!(error, IrError::DuplicateLabel { label: 1 })
         });
+    }
+
+    /// OTP requires `0 < label < label_count` for every definition
+    /// (`emu_load.c` "invalid label num"). The dense table is sized by the
+    /// largest label, so a bound from the Code header also bounds memory.
+    #[test]
+    fn a_label_outside_the_header_count_is_rejected() {
+        for (label_count, label) in [(3, 3), (3, 0), (3, u32::MAX - 15)] {
+            let mut module = module_with(base_lambda());
+            module.label_count = label_count;
+            module.functions[0].instructions.push(DisasmInstruction {
+                op: Opcode {
+                    num: 1,
+                    name: "label",
+                    arity: 1,
+                    deprecated: false,
+                },
+                args: vec![DisasmOperand::U(u64::from(label))],
+                location: None,
+            });
+            rejects_before_publication(
+                &module,
+                |error| matches!(error, IrError::LabelOutsideCodeHeader { label: l, .. } if *l == label),
+            );
+        }
     }
 
     #[test]

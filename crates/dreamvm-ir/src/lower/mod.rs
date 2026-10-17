@@ -169,6 +169,12 @@ pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<Dre
             // one Label, but we walk the range defensively.
             for (i, ir) in instructions.iter().enumerate().skip(before) {
                 if let Instruction::Label { n } = ir {
+                    if *n == 0 || *n >= module.label_count {
+                        return Err(IrError::LabelOutsideCodeHeader {
+                            label: *n,
+                            label_count: module.label_count,
+                        });
+                    }
                     if label_offsets.contains_key(&Label(*n)) {
                         return Err(IrError::DuplicateLabel { label: *n });
                     }
@@ -375,6 +381,7 @@ pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<Dre
         literal_image,
         select_val_index_slots,
         select_val_indices,
+        label_count: module.label_count,
         label_offsets,
         metadata,
         line_map,

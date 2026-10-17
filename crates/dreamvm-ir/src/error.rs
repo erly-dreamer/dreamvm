@@ -49,6 +49,15 @@ pub enum IrError {
         label: u32,
     },
 
+    /// A label definition is outside the `Code` header's label count.
+    #[error("decoded label {label} is outside the declared label count {label_count}")]
+    LabelOutsideCodeHeader {
+        /// Defined label number.
+        label: u32,
+        /// Label count declared by the `Code` header.
+        label_count: u32,
+    },
+
     /// The decoded module defines one label more than once.
     #[error("decoded label {label} is defined more than once")]
     DuplicateLabel {

@@ -26,7 +26,7 @@ use crate::{
 
 const MAGIC: &[u8; 8] = b"DREAMIR\0";
 /// Exact version of the relocatable one-module wire schema.
-pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 11;
+pub const RELOCATABLE_IR_SCHEMA_VERSION: u32 = 12;
 
 /// Canonical atoms of one module image, in image order, without its identity.
 ///
@@ -305,6 +305,7 @@ pub fn encode_relocatable_module(
     enc.u32(RELOCATABLE_IR_SCHEMA_VERSION);
     enc.u32(0);
     enc.atom_image()?;
+    enc.u32(module.label_count);
     enc.module(module)?;
     Ok(enc.bytes)
 }
@@ -921,6 +922,7 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
         }
         let image = self.atom_image()?;
         self.atom_image = Some(image.clone());
+        self.label_count = self.u32()?;
         Ok(image)
     }
 }
@@ -2390,6 +2392,9 @@ struct Decoder<'a, B> {
     bifs: &'a B,
     limits: RelocatableDecodeLimits,
     atom_image: Option<PortableModuleAtomImage>,
+    /// Label count declared by the source `Code` header; read after the atom
+    /// image and bounds every label definition.
+    label_count: u32,
     module_term_image: Option<(PortableTermImageId, usize)>,
     local_fun: LocalFunDecodeStorage,
 }
@@ -2461,6 +2466,7 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
             bifs,
             limits,
             atom_image: None,
+            label_count: 0,
             module_term_image: None,
             local_fun: LocalFunDecodeStorage::default(),
         }
@@ -2480,6 +2486,12 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
             bifs,
             limits,
             atom_image: Some(atom_image),
+            // The header word just before `pos`, already validated by preparation.
+            label_count: pos
+                .checked_sub(4)
+                .and_then(|start| bytes.get(start..pos))
+                .and_then(|word| <[u8; 4]>::try_from(word).ok())
+                .map_or(0, u32::from_le_bytes),
             module_term_image: None,
             local_fun: local_fun_storage,
         }
@@ -2834,6 +2846,7 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
         keep_type_facts: bool,
     ) -> Result<DreamModule, RelocatableCodecError> {
         let name = self.atom()?;
+        let label_count = self.label_count;
         let function_count =
             self.bounded_count("function count", self.limits.max_collection_entries)?;
         let mut functions = Vec::with_capacity(function_count);
@@ -3070,6 +3083,11 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
         let mut label_offsets = LabelOffsets::new();
         for (ip, instruction) in instructions.iter().enumerate() {
             if let Instruction::Label { n } = instruction {
+                if *n == 0 || *n >= label_count {
+                    return Err(RelocatableCodecError::InvalidModule(format!(
+                        "label {n} is outside the declared label count {label_count}"
+                    )));
+                }
                 if label_offsets.contains_key(&Label(*n)) {
                     return Err(RelocatableCodecError::InvalidModule(format!(
                         "duplicate label {n}"
@@ -3171,6 +3189,7 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
             function_index: std::sync::OnceLock::new(),
             select_val_index_slots,
             select_val_indices,
+            label_count,
             exported_function_index: std::sync::OnceLock::new(),
             entry_ip_index: std::sync::OnceLock::new(),
             export_call_cache: std::sync::OnceLock::new(),
@@ -4118,6 +4137,7 @@ mod tests {
             }],
             instructions,
             literal_image: PortableModuleTermImage::empty(),
+            label_count: 2,
             label_offsets,
             metadata: ModuleMetadata::default(),
             line_map: LineMap::default(),
@@ -4173,6 +4193,7 @@ mod tests {
             Instruction::Return,
         ];
         module.label_offsets = [(Label(1), 0), (Label(2), 2)].into_iter().collect();
+        module.label_count = 3;
         let rows = vec![LocalFunDeclaration {
             declared_function: indexed("declared", 2),
             function: indexed("run", 1),
@@ -4196,6 +4217,7 @@ mod tests {
         module.label_offsets = [(Label(1), 0), (Label(2), 2), (Label(3), 3)]
             .into_iter()
             .collect();
+        module.label_count = 4;
         let rows = vec![
             LocalFunDeclaration {
                 declared_function: indexed("declared", 2),
@@ -4263,6 +4285,34 @@ mod tests {
         let decoded = prepared.bind(&NoBifs).unwrap();
 
         assert_eq!(decoded.instructions, simple_module().instructions);
+    }
+
+    /// A payload is as untrusted as a `.beam`: a label at or past its declared
+    /// count (including one sized to exhaust memory in the dense table) is a
+    /// typed rejection, not an allocation.
+    #[test]
+    fn labels_outside_the_declared_count_are_rejected_before_the_table_is_built() {
+        for label in [0, 1, u32::MAX] {
+            let mut module = simple_module();
+            module.label_count = 1;
+            module
+                .instructions
+                .insert(1, Instruction::Label { n: label });
+            let bytes = encode_relocatable_module(&module, &NoBifs).unwrap();
+            let error = prepare_relocatable_module(
+                &bytes,
+                &NoBifs,
+                BeamSourceIdentity::Synthetic,
+                true,
+                RelocatableDecodeLimits::default(),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("label {label} must be rejected"));
+            assert!(
+                matches!(error, RelocatableCodecError::InvalidModule(_)),
+                "label {label} reported {error:?}"
+            );
+        }
     }
 
     #[test]

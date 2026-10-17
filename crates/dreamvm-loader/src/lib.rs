@@ -247,6 +247,12 @@ pub struct ModuleRepr {
     pub imports: Vec<Import>,
     /// Local function table from the `LocT` chunk; empty when absent.
     pub locals: Vec<Local>,
+    /// Label count declared by the `Code` chunk header.
+    ///
+    /// Every `label` definition must satisfy `0 < n < label_count`, as in
+    /// OTP (`emu_load.c` "invalid label num", `beam_file.c` `LoadAssert(label > 0
+    /// && label < label_count)`). Synthetic representations declare their own.
+    pub label_count: u32,
     /// Decoded function bodies in code order.
     ///
     /// Each [`Function`] carries the name, arity, entry label, and
@@ -528,6 +534,13 @@ fn build_module_repr(beam: &ParsedBeam, complete_input: &[u8]) -> Result<ModuleR
         None => Vec::new(),
     };
     erly_beam_disasm::validate_executable_structure(beam, &literals)?;
+    // `validate_executable_structure` proved the Code chunk exists and its
+    // header is complete; NumLabels is the big-endian word at offset 12.
+    let label_count = beam
+        .chunk(b"Code")
+        .and_then(|chunk| chunk.data.get(12..16))
+        .map(|word| u32::from_be_bytes([word[0], word[1], word[2], word[3]]))
+        .expect("validated executable structure retains the Code header");
     let line_table = match beam.lines() {
         Some(result) => Some(result?),
         None => None,
@@ -600,6 +613,7 @@ fn build_module_repr(beam: &ParsedBeam, complete_input: &[u8]) -> Result<ModuleR
         exports,
         imports,
         locals,
+        label_count,
         functions,
         lambdas,
         type_chunk_version,
