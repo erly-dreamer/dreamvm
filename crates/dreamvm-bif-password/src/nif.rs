@@ -1072,7 +1072,7 @@ pub fn bif_argon2_encodedlen_nif_6<'call>(
         None => return selected_raise(call, ExceptionSpec::Badarg),
     };
     let len = argon2_encodedlen(t_cost, m_cost, parallelism, saltlen, hashlen, type_int);
-    selected_return_small(call, args, i64::from(len))
+    selected_return_small(call, args, len)
 }
 
 // ---------------------------------------------------------------------------
@@ -1102,6 +1102,9 @@ fn hex_lower(bytes: &[u8]) -> Result<Vec<u8>, ()> {
 /// Compute the encoded PHC string length, mirroring the argon2 reference
 /// `argon2_encodedlen`. It combines the fixed PHC fields, decimal parameters,
 /// base64 salt and hash lengths, and the trailing NUL required by the C buffer.
+///
+/// The reference sums in `size_t` and the NIF returns it through `int`, so the
+/// sum cannot overflow and the result is truncated to its low 32 bits.
 fn argon2_encodedlen(
     t_cost: u32,
     m_cost: u32,
@@ -1109,21 +1112,21 @@ fn argon2_encodedlen(
     saltlen: u32,
     hashlen: u32,
     type_int: u32,
-) -> u32 {
+) -> i64 {
     // Reference formula (encoding.c:argon2_encodedlen):
     //   strlen("$$v=$m=,t=,p=$$") + numlen(t) + numlen(m) + numlen(p)
     //   + b64len(saltlen) + b64len(hashlen) + numlen(version) + strlen(type)
     // We reproduce its arithmetic exactly so the length matches the C NIF.
-    fn b64len(len: u32) -> u32 {
-        let olen = len.div_ceil(3) * 4;
+    fn b64len(len: u32) -> u64 {
+        let olen = u64::from(len.div_ceil(3)) * 4;
         // The reference strips '=' padding.
         match len % 3 {
-            1 => olen.saturating_sub(2),
-            2 => olen.saturating_sub(1),
+            1 => olen - 2,
+            2 => olen - 1,
             _ => olen,
         }
     }
-    fn numlen(mut n: u32) -> u32 {
+    fn numlen(mut n: u32) -> u64 {
         let mut l = 1;
         while n >= 10 {
             n /= 10;
@@ -1132,13 +1135,14 @@ fn argon2_encodedlen(
         l
     }
     let type_str_len = match type_int {
-        0 => "argon2d".len() as u32,
-        1 => "argon2i".len() as u32,
-        _ => "argon2id".len() as u32,
+        0 => "argon2d".len() as u64,
+        1 => "argon2i".len() as u64,
+        _ => "argon2id".len() as u64,
     };
     // "$" + type + "$v=" + numlen(version=19=2) + "$m=" + numlen(m) + ",t="
     //   + numlen(t) + ",p=" + numlen(p) + "$" + b64(salt) + "$" + b64(hash)
-    1 + type_str_len
+    let total = 1
+        + type_str_len
         + 3
         + numlen(ARGON2_VERSION_13)
         + 3
@@ -1151,7 +1155,8 @@ fn argon2_encodedlen(
         + b64len(saltlen)
         + 1
         + b64len(hashlen)
-        + 1 // trailing NUL in argon2_encodedlen's C buffer size
+        + 1; // trailing NUL in argon2_encodedlen's C buffer size
+    i64::from(total as i32)
 }
 
 /// Complete argon2 reference error-message table (`argon2_error_message`).
@@ -1219,6 +1224,18 @@ mod tests {
             "A".repeat(43)
         );
         assert_eq!(length as usize, phc.len() + 1);
+    }
+
+    #[test]
+    fn argon2_encoded_length_sums_without_overflow_and_truncates_to_int() {
+        let base = argon2_encodedlen(1, 256, 1, 0, 32, 2);
+        // b64len(u32::MAX) is 5_726_623_060; the C NIF returns the low 32 bits.
+        assert_eq!(
+            argon2_encodedlen(1, 256, 1, u32::MAX, 32, 2),
+            base + 1_431_655_764
+        );
+        // Both at u32::MAX leave the low 32 bits above i32::MAX: a negative int.
+        assert!(argon2_encodedlen(1, 256, 1, u32::MAX, u32::MAX, 2) < 0);
         assert_eq!(
             argon2_error_message(ARGON2_VERIFY_MISMATCH),
             "The password does not match the supplied hash"
