@@ -17072,6 +17072,9 @@ impl Scheduler {
                         dreamvm_resources::cross_sched::MigrationOverrideReservationError::ForeignPid
                         | dreamvm_resources::cross_sched::MigrationOverrideReservationError::AlreadyPresent,
                     ) => {
+                        // The terminal closes this PID's live-set shard, which
+                        // the activation guard holds write-locked.
+                        drop(directory_activation);
                         self.terminate_process_immediately(&pid, ExitReason::SystemLimit);
                         continue;
                     }
@@ -19211,6 +19214,53 @@ mod resident_locality_tests {
                 Ok(dreamvm_process::ResolvedPidRouteState::Active { .. })
             ));
         }
+    }
+
+    #[test]
+    fn pending_child_with_a_stale_placement_override_exits_without_wedging_its_pid_shard() {
+        let primary = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        )
+        .expect("qualified test VM clock");
+        let mut schedulers = crate::SchedulerSet::build(primary, 2).into_schedulers();
+        let mut scheduler = schedulers.remove(1);
+        scheduler
+            .kernel
+            .claim_resident_home()
+            .expect("the direct placement-refusal drain runs on its Store home");
+        let module = scheduler.atom_table().intern("erlang").unwrap();
+        let function = scheduler.atom_table().intern("node").unwrap();
+        let child = loop {
+            let child = scheduler
+                .test_admit_pending_beam(
+                    SpawnOpts::default(),
+                    dreamvm_process::SpawnIntent::Mfa {
+                        module: module.clone(),
+                        function: function.clone(),
+                        args: Vec::new(),
+                    },
+                )
+                .expect("pending child admission");
+            if crate::home_index(&child, scheduler.vm_identity_domain(), 2) != Some(1) {
+                break child;
+            }
+            scheduler.terminate_process(&child, ExitReason::Kill);
+        };
+        scheduler
+            .migration_override()
+            .prepare_fresh_set(&child, 0)
+            .expect("the override directory starts empty")
+            .publish();
+
+        scheduler.drain_spawn_intents();
+        for _ in 0..8 {
+            if !scheduler.test_contains_resident(&child) { break; }
+            let _ = scheduler.run_one();
+        }
+
+        assert!(!scheduler.test_contains_resident(&child));
+        assert!(!scheduler.has_task(&child));
     }
 
     /// A published BEAM child remains pending-spawn work until its
