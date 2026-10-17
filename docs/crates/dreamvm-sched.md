@@ -373,6 +373,9 @@ do not requalify suppression through a live PID lookup.
 Selected message trace admission checks the original resident sensitive flag
 before snapshotting registry routes. Already admitted trace sources retain
 their original replay and retirement protocol.
+An unpublished yielding trace seed retains inert transfer custody until the
+original root-bank owner restores it locally for binding; refusal returns any
+unconsumed seed to that same custody.
 
 A cross-scheduler monitor of a missing local target publishes remote-watcher
 `noproc` through the original prepared distribution relationship outbox. Local
