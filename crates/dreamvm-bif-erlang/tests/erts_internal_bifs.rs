@@ -241,6 +241,16 @@ fn term_to_string_binary_rendering_and_precision_match_otp_29() {
             .expect("term_to_string/2 with finite precision"),
         charlist("<<\"abcd... ")
     );
+
+    assert_eq!(
+        ei_call(
+            &t,
+            "term_to_string",
+            &[binary(&[0, 1, 255, 4, 5, 6]), int(4)],
+        )
+        .expect("term_to_string/2 with finite numeric precision"),
+        charlist("<<0,1,255,4... ")
+    );
 }
 
 // ---------------------------------------------------------------------------
