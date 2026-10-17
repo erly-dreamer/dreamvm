@@ -847,6 +847,13 @@ publishes only a destination-scoped recipe. No process-local word or owning
 `Term` crosses the worker boundary; the destination `ResumeContext` and
 `TermBuilder` install the eventual result or exception.
 
+The scheduler polls a trap future by hand, and nothing refills the Tokio task
+budget while it does, so a ready oneshot receiver or join handle awaited inside
+a trap body would report `Pending` once that budget is spent and strand the
+parked caller. `unconstrained_trap_future` wraps such a body in
+`tokio::task::unconstrained`; a producer whose trap awaits a Tokio leaf (the pg
+provider does) boxes its future through it.
+
 The process mailbox-await state owns its move-only recipe while parked. The
 recipe may retain typed data and exact detached resources while contributing
 zero mutable process-word roots. Match, timeout, or interruption consumes it;
