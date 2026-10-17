@@ -2265,9 +2265,11 @@ follows the platform, including BSD-only `siginfo`; Windows raises `badarg`
 after handler validation. `handle` forwards the signal to `erl_signal_server`.
 `ignore` keeps a VM-owned watcher armed with server delivery off, so the signal
 is consumed rather than applying its default action. `default` stops forwarding
-and disarms the watcher unless a native subscriber remains; a signal that was
-ever armed stays swallowed because Tokio never restores a libc handler it
-installed. The raw owning-term callbacks are deleted. The
+and disarms the watcher unless a native subscriber remains. This is a known
+difference from OTP, which reinstalls `SIG_DFL`: Tokio never restores a libc
+handler it installed, so `ignore` followed by `default` (or `handle` followed by
+`default`) leaves the signal swallowed instead of returning it to its default
+action. A signal that was never armed already has the OS default. The raw owning-term callbacks are deleted. The
 existing real BEAM error-info and interactive job-control differentials cover
 validation and the live watcher-to-scheduler delivery path.
 
