@@ -1081,6 +1081,46 @@ fn selected_nonbusy_send_returns_its_source_without_waiting_for_host_io() {
 }
 
 #[test]
+fn natural_removal_releases_senders_parked_on_a_busy_os_port() {
+    use std::sync::atomic::Ordering;
+
+    let handle = local_handle();
+    let mut table = PortTable::new(VmIdentityDomain::new());
+    let owner = make_pid(&table, 1);
+    let port = table
+        .open_port(&cat_config(), owner, &handle)
+        .expect("open selected port");
+    let (busy, busy_notify) = {
+        let live = table
+            .get_mut(&port)
+            .expect("selected port identity")
+            .expect("selected port remains live");
+        live.busy.store(true, Ordering::Release);
+        (Arc::clone(&live.busy), Arc::clone(&live.busy_notify))
+    };
+
+    // A sender parked in the busy loop is waiting on this notification.
+    let released = handle.block_on(async {
+        let notified = busy_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        table
+            .remove_port(&port)
+            .expect("local port")
+            .retire_port_data()
+            .expect("removed port sources retire contained");
+        tokio::time::timeout(std::time::Duration::from_secs(5), notified)
+            .await
+            .is_ok()
+    });
+    assert!(
+        released,
+        "EOF removal must close the command side and wake parked senders, as explicit close does"
+    );
+    assert!(!busy.load(Ordering::Acquire));
+}
+
+#[test]
 fn selected_busy_suspend_reservation_failure_preserves_the_return_source() {
     use std::sync::atomic::Ordering;
 

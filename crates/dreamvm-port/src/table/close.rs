@@ -50,7 +50,8 @@ pub struct SelectedPortRetirement {
     pub(super) observer_activity: Option<Arc<crate::profile_activity::PortActivityToken>>,
 }
 
-// OS EOF retains the already terminated driver here without closing it again.
+// OS EOF retains the reader-terminated driver here; retirement still closes its
+// command side so senders parked on a busy port are released.
 // Keep the actual owner inline: withdrawal must not allocate a replacement
 // box after canonical membership has already been removed.
 #[allow(clippy::large_enum_variant)]
@@ -96,7 +97,10 @@ impl SelectedPortDriverRetirement {
             Self::TracerCommandFrame(frame) => {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(frame)))
             }
-            Self::Os(port) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port))),
+            Self::Os(mut port) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                port.close_on_admitting_runtime();
+                drop(port);
+            })),
             Self::Ram(port) => {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port)))
             }
