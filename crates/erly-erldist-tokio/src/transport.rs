@@ -1242,7 +1242,7 @@ mod tests {
         ] {
             assert!(matches!(
                 state.set_tick_configuration(time, intensity),
-                Err(DistTokioError::InvalidConfig { .. })
+                Err(crate::DistTokioError::InvalidConfig { .. })
             ));
             assert_eq!(
                 (

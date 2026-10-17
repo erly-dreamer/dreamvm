@@ -1916,7 +1916,7 @@ mod tests {
         ] {
             assert!(matches!(
                 state.set_tick_configuration(time, intensity),
-                Err(TlsDistTokioError::InvalidConfig { .. })
+                Err(crate::TlsDistTokioError::InvalidConfig { .. })
             ));
             assert_eq!(
                 (
