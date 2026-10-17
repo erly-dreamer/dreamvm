@@ -48,7 +48,5 @@ fn main() {
     println!(
         "schema=dreamvm-perf-v1 workload=f52-match-spec-and-or mode={mode} rows={ROWS} scans={REPEATS} row_evaluations={TOTAL_MATCHES} checked_result=ok"
     );
-    println!(
-        "work_digest=f52-match-spec-and-or:{mode}:{ROWS}:{REPEATS}:{TOTAL_MATCHES}"
-    );
+    println!("work_digest=f52-match-spec-and-or:{mode}:{ROWS}:{REPEATS}:{TOTAL_MATCHES}");
 }
