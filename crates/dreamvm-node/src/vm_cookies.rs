@@ -68,16 +68,18 @@ fn native_cookie_for(
 ) -> Result<Option<String>, erly_erldist::CookieResolverError> {
     use dreamvm_bif_erlang::vm_registries::{CookieProjectionError, CookieStore};
     use erly_erldist::CookieResolverError;
-    let store = registries
-        .cookies
-        .read()
-        .map_err(|_| CookieResolverError::Unavailable)?;
-    if !matches!(store.owner, CookieOwner::Native) {
-        return Ok(Some("nocookie".to_owned()));
-    }
-    let value = store
-        .cookie_for(peer_node.clone().into())
-        .map_err(|_| CookieResolverError::Unavailable)?;
+    let value = {
+        let store = registries
+            .cookies
+            .read()
+            .map_err(|_| CookieResolverError::Unavailable)?;
+        if !matches!(store.owner, CookieOwner::Native) {
+            return Ok(Some("nocookie".to_owned()));
+        }
+        store
+            .cookie_for(peer_node.clone().into())
+            .map_err(|_| CookieResolverError::Unavailable)?
+    };
     CookieStore::project(value.as_ref()).map_err(|error| match error {
         CookieProjectionError::InvalidCookie => CookieResolverError::InvalidCookie,
         CookieProjectionError::Unavailable => CookieResolverError::Unavailable,
