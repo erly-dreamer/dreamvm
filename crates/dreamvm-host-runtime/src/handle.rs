@@ -154,12 +154,11 @@ impl PgHostHandle {
 
         let (command_tx, command_rx) = unbounded_channel::<HostCommand>();
         let (event_tx, event_rx): (StdSender<HostEvent>, StdReceiver<HostEvent>) = std_channel();
-        // P2 exit-to-peers: unlike the mint-pid-first hosts (file/code/io/
-        // global/net_kernel/erpc), each pg scope's BEAM-visible resident pid is
-        // minted later by the host task through the scheduler-owned child
-        // admission lane. There is therefore no single pid to hand the watcher
-        // at task start, and pg stays log-only on a panic for now. Closing this
-        // needs a scope-aware watcher design; `None` keeps today's behaviour.
+        // Unlike the mint-pid-first hosts (file/code/io/global/net_kernel/erpc),
+        // each pg scope's BEAM-visible resident pid is minted later by the host
+        // task through the scheduler-owned child admission lane, so there is no
+        // single pid to hand the watcher at task start. The task retires its
+        // scope processes itself when it ends, panic included.
         let default_scope = scope.clone();
         crate::supervise::spawn_supervised(
             &runtime,

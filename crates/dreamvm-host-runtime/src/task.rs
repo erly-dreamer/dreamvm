@@ -118,6 +118,20 @@ struct ScopeState {
     pg: PgHost<HostMailbox>,
     /// This scope's own substrate, bound to `pid` as its send/reply origin.
     tx: DreamSubstrateTx,
+    /// The scope's resident process, retired when the host task ends.
+    pid: DreamPid,
+}
+
+impl Drop for ScopeState {
+    /// The scope process belongs to the host task, which is the only thing
+    /// that ever reads its mail. Left alive after a shutdown or a task panic
+    /// it would keep the scope name and member monitors while dropping every
+    /// message, and block the next host from binding the name.
+    fn drop(&mut self) {
+        let _ = self
+            .tx
+            .exit(self.pid.to_erly(), EtfTerm::Atom(Atom::known("shutdown")));
+    }
 }
 
 /// A mailbox term delivered to one scope's resident process.
@@ -212,7 +226,8 @@ impl RustProcess for PgScopeProcess {
 ///
 /// Returns when the command channel closes (every sender dropped) or a
 /// [`HostCommand::Shutdown`] arrives -- the supervising DREAM process owns both
-/// triggers, so the host's lifetime is tied to that process.
+/// triggers, so the host's lifetime is tied to that process. Every scope
+/// process the task created exits with it, whichever way the task ends.
 pub(crate) async fn run(
     default_scope: Atom,
     wiring: PgSchedulerWiring,
@@ -605,7 +620,7 @@ async fn create_scope(
     // which is the correct degraded behaviour.
     let _ = tx.register(scope.clone(), pid.to_erly());
 
-    Some(ScopeState { pg, tx })
+    Some(ScopeState { pg, tx, pid })
 }
 
 /// Spawn one scope's resident [`PgScopeProcess`] on the scheduler thread.

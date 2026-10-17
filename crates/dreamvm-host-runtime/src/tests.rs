@@ -1252,6 +1252,38 @@ fn host_gone_after_shutdown() {
     );
 }
 
+/// A stopped host must release the scope names it registered. Otherwise the
+/// next host for the same node cannot bind `pg`, and peers keep sending to a
+/// process that drops everything.
+#[test]
+fn shutdown_retires_the_scope_processes_and_releases_their_names() {
+    let vm = PgTestVm::start();
+    let rt = runtime();
+    let (handle, _events) = spawn_host(&vm, &rt);
+    rt.block_on(handle.which_groups())
+        .expect("the default scope exists once the host answers");
+    let registered = |vm: &PgTestVm| {
+        for _ in 0..200 {
+            if vm.registered_pid(&atom("pg")).is_some() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    };
+    assert!(registered(&vm), "the host binds its default scope name");
+
+    handle.shutdown();
+
+    for _ in 0..200 {
+        if vm.registered_pid(&atom("pg")).is_none() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the stopped host left its scope process registered as `pg`");
+}
+
 // ---------------------------------------------------------------------------
 // P2: a panicking supervised host task must die loudly, not silently.
 // ---------------------------------------------------------------------------
