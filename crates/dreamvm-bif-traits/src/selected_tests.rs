@@ -1058,26 +1058,31 @@ fn immediate_small_and_nil_returns_preserve_brand_latch_and_invalid_value() {
         assert_eq!(recording.returned_nil, nil);
         assert!(!recording.built);
     }
-    let mut recording = RecordingCall {
-        immediate_returns: true,
-        ..RecordingCall::default()
-    };
-    {
-        let brand = NativeCallBrand::new();
-        let arguments = EmptyArgs;
-        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &arguments));
-        let mut call = NativeCall::from_backend(&brand, &mut recording);
-        assert!(matches!(
-            call.return_small(args, i64::MAX),
-            Ok(NativeOutcome::Return(_))
-        ));
-        assert!(matches!(
-            call.return_nil(args),
-            Err(NativeCallInstallRejection::TerminalAlreadyInstalled)
-        ));
+    // A value beyond the fixnum range skips the immediate terminal and takes
+    // the build path, whose integer builder yields a bignum rather than
+    // rejecting it.
+    for value in [i64::MAX, i64::MIN, dreamvm_term::fixnum::FIXNUM_MAX + 1] {
+        let mut recording = RecordingCall {
+            immediate_returns: true,
+            ..RecordingCall::default()
+        };
+        {
+            let brand = NativeCallBrand::new();
+            let arguments = EmptyArgs;
+            let args = BifArgs::from_scope(TermScope::from_backend(&brand, &arguments));
+            let mut call = NativeCall::from_backend(&brand, &mut recording);
+            assert!(matches!(
+                call.return_small(args, value),
+                Ok(NativeOutcome::Return(_))
+            ));
+            assert!(matches!(
+                call.return_nil(args),
+                Err(NativeCallInstallRejection::TerminalAlreadyInstalled)
+            ));
+        }
+        assert!(recording.returned_small.is_none(), "{value}");
+        assert!(recording.built, "{value}");
     }
-    assert!(recording.returned_small.is_none());
-    assert!(recording.built);
 }
 
 #[test]
