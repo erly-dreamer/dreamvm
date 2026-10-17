@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-17T00:32:58Z"
-git_commit       = "db538035d098f187282b29ca54d4580fd5510282"
+generated_at     = "2026-10-17T00:58:27Z"
+git_commit       = "14764096d2a6d8f0448d23421516f6e2f0ffdd56"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -131,7 +131,7 @@ eunit_framework_driver = "1855100dd9b3f255160dc8893bd97db60040cb57d4d6920dc23932
 exc_sweep = "31856b3825423c475cdf9a2a4e090d2e0efabaa73f86af5440596e3794e8c108"
 exceptions = "d41ac3ad5fdb23ce499eecf51353b627ef75515727bf7e95a6b6ec4b582dd204"
 export_table_gate = "3a6f5764fa1bbed8d232d883053b2a6682d53fb78128c10bccb05718735a7acd"
-f52_match_spec_and_or = "dce8e378caf3f0451181945cb2f019c01661091d87b43550482cf8a6d1031ad9"
+f52_match_spec_and_or = "543ad311405ed84353846f02e9bac6c692e9c7a33010cf25eb6332d8d0b38676"
 factorial = "d7a3c4c3ba65ca7eac83c6693094057cb76fd96ac9ba43498356f2840f203432"
 factorial_no_type_opt = "8b50024417497a552c80a936589e10c0e4bf57080a81ca298a272c317c664f1d"
 fairness_balanced = "41c8ce24d611d7e805b46acb9a3fc06b468c710e528ee8a2e4b49a073e28f97b"
