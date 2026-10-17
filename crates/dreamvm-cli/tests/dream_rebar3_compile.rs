@@ -1,7 +1,4 @@
-//! Integration tests for `dreamvm-cli` using `assert_cmd`.
-//!
-//! These tests drive the real binary and verify exit codes and stdout/stderr.
-//! All tests use the committed `.beam` fixtures from `dreamvm-test-fixtures`.
+//! rebar3 compile and eunit through the pinned toolchain compared against OTP.
 
 mod support;
 
