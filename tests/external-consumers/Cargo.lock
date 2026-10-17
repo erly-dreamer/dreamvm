@@ -1119,6 +1119,7 @@ dependencies = [
  "dreamvm-etf",
  "dreamvm-gc",
  "dreamvm-loader",
+ "dreamvm-messaging",
  "dreamvm-process",
  "dreamvm-resources",
  "dreamvm-term",
