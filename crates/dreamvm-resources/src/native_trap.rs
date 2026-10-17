@@ -248,6 +248,9 @@ enum TrapTask {
 struct TrapProducer {
     task: TrapTask,
     ended: Arc<AtomicBool>,
+    /// Whether retiring the trap cancels the task. A committed write turns
+    /// this off: it must finish whatever becomes of the process that sent it.
+    abort_on_retire: bool,
 }
 
 impl TrapProducer {
@@ -269,7 +272,7 @@ impl TrapProducer {
 
 impl Drop for TrapProducer {
     fn drop(&mut self) {
-        if let TrapTask::Tokio(handle) = &self.task {
+        if let (true, TrapTask::Tokio(handle)) = (self.abort_on_retire, &self.task) {
             // Dropping a JoinHandle otherwise detaches the operation. The
             // original trap owner must cancel its pending async source.
             // Started blocking jobs retain their cooperative cancellation law.
@@ -432,6 +435,7 @@ where
             TrapProducer {
                 task: TrapTask::Tokio(handle.spawn_blocking(work)),
                 ended,
+                abort_on_retire: true,
             }
         }
         Err(_) => {
@@ -458,6 +462,7 @@ where
             TrapProducer {
                 task: TrapTask::Fallback(task),
                 ended,
+                abort_on_retire: true,
             }
         }
     };
@@ -528,6 +533,48 @@ where
     Build: FnOnce(T) -> Box<dyn ResumeRecipe + Send> + Send + 'static,
     Dead: FnOnce() -> Box<dyn ResumeRecipe + Send> + Send + 'static,
 {
+    admit_host_trap(io, off_slot_dead, build, dead, true)
+}
+
+/// Like [`trap_future_resume_host`] for an operation already committed to its
+/// driver, such as a port command accepted into the output queue. The caller's
+/// death retires the trap but lets `io` run to completion, so no second task
+/// is needed to keep the committed work whole.
+///
+/// # Errors
+///
+/// As [`trap_future_resume_host`].
+#[doc(hidden)]
+pub fn trap_committed_future_resume_host<F, T, DeadHost, Build, Dead>(
+    io: F,
+    off_slot_dead: DeadHost,
+    build: Build,
+    dead: Dead,
+) -> Result<SelectedTrapAdmission<T>, SelectedTrapAdmissionError>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+    DeadHost: FnOnce() -> T,
+    Build: FnOnce(T) -> Box<dyn ResumeRecipe + Send> + Send + 'static,
+    Dead: FnOnce() -> Box<dyn ResumeRecipe + Send> + Send + 'static,
+{
+    admit_host_trap(io, off_slot_dead, build, dead, false)
+}
+
+fn admit_host_trap<F, T, DeadHost, Build, Dead>(
+    io: F,
+    off_slot_dead: DeadHost,
+    build: Build,
+    dead: Dead,
+    abort_on_retire: bool,
+) -> Result<SelectedTrapAdmission<T>, SelectedTrapAdmissionError>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+    DeadHost: FnOnce() -> T,
+    Build: FnOnce(T) -> Box<dyn ResumeRecipe + Send> + Send + 'static,
+    Dead: FnOnce() -> Box<dyn ResumeRecipe + Send> + Send + 'static,
+{
     let allocation_context = dreamvm_alloc::capture_context();
     let handle =
         tokio::runtime::Handle::try_current().map_err(|_| SelectedTrapAdmissionError::NoRuntime)?;
@@ -560,6 +607,7 @@ where
             TrapProducer {
                 task: TrapTask::Tokio(join_handle),
                 ended,
+                abort_on_retire,
             },
             None,
             build,
@@ -747,12 +795,14 @@ where
                     crate::blocking_pool::run_tracked(accounting.as_deref(), work)
                 })),
                 ended: Arc::new(AtomicBool::new(false)),
+                abort_on_retire: true,
             }
         }
         Err(_) => match crate::blocking_pool::spawn_fallback(accounting.as_deref(), cancel, work) {
             Ok(task) => TrapProducer {
                 task: TrapTask::Fallback(task),
                 ended: Arc::new(AtomicBool::new(false)),
+                abort_on_retire: true,
             },
             Err(error) => {
                 let source = slot

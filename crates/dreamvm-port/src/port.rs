@@ -2441,10 +2441,20 @@ impl Port {
             }
             result
         };
-        let policy = dreamvm_resources::native_trap::DetachPolicy::at_admission();
-        let future: std::pin::Pin<Box<dyn Future<Output = PortWriteCompletion> + Send>> =
-            if already_busy {
-                Box::pin(async move {
+        let build = |completion| match completion {
+            PortWriteCompletion::Success => dreamvm_error::resume::return_build(|builder| {
+                let result = builder.atom(erly_symbols::Atom::known("true"))?;
+                builder.select_result(result)
+            }),
+            PortWriteCompletion::Error => selected_port_command_badarg_recipe(),
+        };
+        let admission = if already_busy {
+            // The wait for the port to drain is cancellable: a command that
+            // was never queued is never sent. Only the write that follows is
+            // handed to a task of its own.
+            let policy = dreamvm_resources::native_trap::DetachPolicy::at_admission();
+            dreamvm_resources::native_trap::trap_future_resume_host(
+                async move {
                     // The admitted event slots remain owned until this worker
                     // either completes or is cancelled, including busy waiting.
                     let profile_activity = worker_profile_activity;
@@ -2474,31 +2484,27 @@ impl Port {
                         .start(write_to_pipe(turn, profile_activity))
                         .await
                         .unwrap_or(PortWriteCompletion::Error)
-                })
-            } else {
-                // Start at admission, not at the producer's first poll: a
-                // caller retired in between must still finish what commit
-                // queued.
-                let task = policy.start(async move {
+                },
+                || PortWriteCompletion::Error,
+                build,
+                selected_port_command_badarg_recipe,
+            )
+        } else {
+            // The trap's own task is the committed write: it survives its
+            // caller, and ends by itself if the command is never committed
+            // (the start latch drops).
+            dreamvm_resources::native_trap::trap_committed_future_resume_host(
+                async move {
                     let Ok(turn) = ready.await else {
                         return PortWriteCompletion::Error;
                     };
                     write_to_pipe(turn, worker_profile_activity).await
-                });
-                Box::pin(async move { task.await.unwrap_or(PortWriteCompletion::Error) })
-            };
-        let admission = dreamvm_resources::native_trap::trap_future_resume_host(
-            future,
-            || PortWriteCompletion::Error,
-            |completion| match completion {
-                PortWriteCompletion::Success => dreamvm_error::resume::return_build(|builder| {
-                    let result = builder.atom(erly_symbols::Atom::known("true"))?;
-                    builder.select_result(result)
-                }),
-                PortWriteCompletion::Error => selected_port_command_badarg_recipe(),
-            },
-            selected_port_command_badarg_recipe,
-        )
+                },
+                || PortWriteCompletion::Error,
+                build,
+                selected_port_command_badarg_recipe,
+            )
+        }
         .map_err(SelectedPortWriteError::from)?;
         let future = match admission {
             dreamvm_resources::native_trap::SelectedTrapAdmission::Trap(future) => future,
@@ -2704,10 +2710,20 @@ impl Port {
             drop(turn);
             result
         };
-        let policy = dreamvm_resources::native_trap::DetachPolicy::at_admission();
-        let fut: std::pin::Pin<Box<dyn Future<Output = PortWriteCompletion> + Send>> =
-            if already_busy {
-                Box::pin(async move {
+        let build = |completion| match completion {
+            PortWriteCompletion::Success => dreamvm_error::resume::return_build(move |builder| {
+                let result = builder.atom(erly_symbols::Atom::known("true"))?;
+                builder.select_result(result)
+            }),
+            PortWriteCompletion::Error => selected_port_command_badarg_recipe(),
+        };
+        let admission = if already_busy {
+            // The wait for the port to drain is cancellable: a command that
+            // was never queued is never sent. Only the write that follows is
+            // handed to a task of its own.
+            let policy = dreamvm_resources::native_trap::DetachPolicy::at_admission();
+            dreamvm_resources::native_trap::trap_future_resume_host(
+                async move {
                     // Chunk 2 -- suspend the sender on a busy port. This is DREAM's
                     // analogue of OTP's `erts_suspend(BIF_P, .., prt)`: the process parks
                     // (as an async trap) until the port drains below the low watermark
@@ -2742,33 +2758,24 @@ impl Port {
                         .start(write_to_pipe(queued))
                         .await
                         .unwrap_or(PortWriteCompletion::Error)
-                })
-            } else {
-                // The command is already queued above. Start its write now, not
-                // at the producer's first poll: a caller retired in between
-                // must still drain the queue it filled.
-                let queued = admitted_queue.expect("an unbusy command was queued at admission");
-                let task = policy.start(write_to_pipe(queued));
-                Box::pin(async move { task.await.unwrap_or(PortWriteCompletion::Error) })
-            };
-
-        let outcome = SelectedPortWriteOutcome::Command(
-            dreamvm_resources::native_trap::trap_future_resume_host(
-                fut,
-                || PortWriteCompletion::Error,
-                |completion| match completion {
-                    PortWriteCompletion::Success => {
-                        dreamvm_error::resume::return_build(move |builder| {
-                            let result = builder.atom(erly_symbols::Atom::known("true"))?;
-                            builder.select_result(result)
-                        })
-                    }
-                    PortWriteCompletion::Error => selected_port_command_badarg_recipe(),
                 },
+                || PortWriteCompletion::Error,
+                build,
                 selected_port_command_badarg_recipe,
             )
-            .map_err(SelectedPortWriteError::from)?,
-        );
+        } else {
+            // Already queued: the trap's own task is the committed write, so
+            // it survives its caller without a task of its own.
+            let queued = admitted_queue.expect("an unbusy command was queued at admission");
+            dreamvm_resources::native_trap::trap_committed_future_resume_host(
+                write_to_pipe(queued),
+                || PortWriteCompletion::Error,
+                build,
+                selected_port_command_badarg_recipe,
+            )
+        }
+        .map_err(SelectedPortWriteError::from)?;
+        let outcome = SelectedPortWriteOutcome::Command(admission);
 
         Ok(PortWrite {
             outcome,

@@ -4232,7 +4232,7 @@ fn socket_send_command(
         }
         // A close ends the wait for the writer lock. It also ends the caller's
         // wait for the write itself, but not the write: see `write_committed`.
-        let mut wh = tokio::select! {
+        let wh = tokio::select! {
             wh = Arc::clone(&inner.write_half).lock_owned() => wh,
             () = socket_closed_signal(&inner) => return Err(socket_closed_error()),
         };
@@ -4280,10 +4280,7 @@ fn socket_send_command(
 fn write_zero(inner: &SocketInner) -> std::io::Error {
     write_failed(
         inner,
-        std::io::Error::new(
-            std::io::ErrorKind::WriteZero,
-            "socket write returned zero",
-        ),
+        std::io::Error::new(std::io::ErrorKind::WriteZero, "socket write returned zero"),
     )
 }
 
@@ -6532,6 +6529,17 @@ mod tests {
         let sending = socket_send(inner, data);
         dreamvm_resources::async_bif::clear_current_pid();
         sending
+    }
+
+    #[tokio::test]
+    async fn a_send_that_fits_the_kernel_buffer_finishes_on_its_first_poll() {
+        let (inner, _peer) = loopback_pair_inner().await;
+        let mut sending = Box::pin(attributed_send(&inner, vec![1; 1024]));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            matches!(sending.as_mut().poll(&mut context), Poll::Ready(Ok(()))),
+            "an immediate send needs no spawned task"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
