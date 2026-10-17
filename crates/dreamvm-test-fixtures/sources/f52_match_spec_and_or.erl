@@ -2,7 +2,40 @@
 %% evaluation. Each entry reuses one raw match specification across repeated
 %% select_count calls; ETS recompiles the raw spec as part of each call.
 -module(f52_match_spec_and_or).
--export([and_count/2, or_count/2, control_count/2]).
+-export([and_count/2, or_count/2, control_count/2, semantic_controls/0]).
+
+semantic_controls() ->
+    Expected = [
+        ['EXIT'],
+        ['EXIT'],
+        [true],
+        [false],
+        [true],
+        [false],
+        [true],
+        [true]
+    ],
+    Expected = [
+        run_expression({'and', false, not_boolean}),
+        run_expression({'or', true, not_boolean}),
+        run_expression({'and', true, {'or', false, true}}),
+        run_expression({'or', false, {'and', true, false}}),
+        run_expression({'and', true}),
+        run_expression({'or', false}),
+        run_expression(wide_and()),
+        run_expression(wide_or())
+    ],
+    ok.
+
+run_expression(Expression) ->
+    ets:match_spec_run([value],
+                       ets:match_spec_compile([{'_', [], [Expression]}])).
+
+wide_and() ->
+    list_to_tuple(['and' | lists:duplicate(32, true)]).
+
+wide_or() ->
+    list_to_tuple(['or' | lists:duplicate(31, false) ++ [true]]).
 
 and_count(Rows, Repeats) ->
     run(Rows, Repeats,

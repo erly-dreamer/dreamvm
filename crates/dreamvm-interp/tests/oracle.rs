@@ -273,6 +273,22 @@ fn interp_oracle_passes() {
     );
 }
 
+/// Pin the selected match-spec And/Or evaluator's error and arity boundaries
+/// through the real fixture and owning VM Harness. The Erlang fixture checks
+/// each result against OTP-compatible expectations before returning `ok`.
+#[test]
+fn f52_match_spec_boolean_semantic_controls_match_pinned_otp() {
+    use dreamvm_test_harness::{Harness, parse_term_notation};
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture("f52_match_spec_and_or")
+        .expect("F52 match-spec consumer fixture must load");
+    harness
+        .run_scheduled_etf("f52_match_spec_and_or", "semantic_controls", &[])
+        .expect_value(parse_term_notation("ok").expect("ok atom parses"));
+}
+
 /// Smoke test: oracle file loads and parses cleanly via the shared schema.
 ///
 /// Verifies that the extended fields (`fixture`, `function`) are silently
