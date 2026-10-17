@@ -27,7 +27,7 @@ use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -1358,5 +1358,125 @@ fn failed_registration_rolls_back_the_original_supervisor_and_can_restart() {
             output.status
         );
         assert!(text.contains("REGISTRATION_ROLLBACK"), "{text}");
+    }
+}
+
+/// Observe real inbound tick frames from the requested node, not its BIF
+/// readback. The wide cadence separation distinguishes intensity 100 from the
+/// default 4 without requiring exact clock-phase or tick-count equality.
+#[test]
+fn net_kernel_start_intensity_reaches_inbound_wire_ticks() {
+    use erly_erldist_tokio::{ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
+    use erly_symbols::NodeName;
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+
+    let Some(otp) = mise_otp_root() else { return };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let program = "{ok,_}=net_kernel:start('tick_subject@127.0.0.1', \
+        #{name_domain=>longnames,net_ticktime=>1,net_tickintensity=>100}), \
+        io:format(\"TICK_READY=~w~n\",[{node(),net_kernel:get_net_ticktime()}]), \
+        timer:sleep(20000),halt().";
+    for dream in [false, true] {
+        let epmd_port = free_port();
+        let _epmd = SpawnedEpmd::start(&otp, epmd_port).expect("private EPMD");
+        let mut command = if dream {
+            let mut command = Command::new(dream_bin());
+            command.arg("erl");
+            command
+        } else {
+            Command::new(otp.join("bin/erl"))
+        };
+        let mut child = command
+            .args([
+                "+S",
+                "2:2",
+                "-noshell",
+                "-setcookie",
+                "tick_cookie",
+                "-eval",
+                program,
+            ])
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .env("DREAM_OTP_ROOT", &otp)
+            .env_remove("ERL_FLAGS")
+            .env_remove("ERL_AFLAGS")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("start tick subject");
+        let stdout = child.stdout.take().unwrap();
+        let subject = PeerGuard { peer: child };
+        let (sender, lines) = mpsc::channel();
+        let output = std::thread::spawn(move || {
+            let mut transcript = String::new();
+            for line in BufReader::new(stdout).lines() {
+                let line = line.expect("read tick subject output");
+                transcript.push_str(&line);
+                transcript.push('\n');
+                let _ = sender.send(line);
+            }
+            transcript
+        });
+        let ready_by = Instant::now() + Duration::from_secs(20);
+        let ready = loop {
+            let line = lines
+                .recv_timeout(ready_by.saturating_duration_since(Instant::now()))
+                .expect("tick subject must finish original startup");
+            if line.starts_with("TICK_READY=") {
+                break line;
+            }
+        };
+        assert_eq!(ready, "TICK_READY={'tick_subject@127.0.0.1',1}");
+        let count = runtime.block_on(async {
+            let local = HandshakeIdentity::new(
+                NodeName::parse("tick_observer@127.0.0.1").unwrap(),
+                1,
+                HandshakeRole::Initiator,
+                DFlags::default(),
+            );
+            let options = ConnectOptions {
+                epmd_address: ([127, 0, 0, 1], epmd_port).into(),
+                connect_timeout: Duration::from_secs(5),
+                handshake_timeout: Duration::from_secs(5),
+                ..ConnectOptions::default()
+            };
+            let mut connection = erly_erldist_tokio::connect(
+                &local,
+                &NodeName::parse("tick_subject@127.0.0.1").unwrap(),
+                "tick_cookie",
+                &options,
+            )
+            .await
+            .expect("connect actual quiet wire observer");
+            let until = Instant::now() + Duration::from_secs(2);
+            let initial = connection.stats().ticks_received;
+            let mut observed = initial;
+            while Instant::now() < until {
+                let window = until
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(20));
+                connection.poll_with_timeout(window).await.unwrap();
+                let current = connection.stats().ticks_received;
+                if current != observed {
+                    // Echo actual inbound ticks so the subject's original
+                    // silence deadline cannot terminate this quiet observer.
+                    connection.enqueue_aux_tick().unwrap();
+                    connection.try_flush().unwrap();
+                    observed = current;
+                }
+            }
+            connection.close().await.unwrap();
+            observed - initial
+        });
+        drop(subject);
+        let transcript = output.join().expect("tick output reader");
+        let engine = if dream { "DREAM" } else { "OTP" };
+        eprintln!("{engine}: ticks_received={count}, readback={ready}\n{transcript}");
+        assert!(
+            count >= 32,
+            "{engine} must use the requested intensity on its actual wire; \
+             ticks_received={count} in the two-second window\n{transcript}"
+        );
     }
 }
