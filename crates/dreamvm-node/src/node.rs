@@ -1947,15 +1947,14 @@ impl DreamNode {
         Ok(port)
     }
 
-    /// Complete a test fixture whose transport has already finalized identity.
+    /// Make a static node alive under its own name without a listener.
     ///
-    /// This deliberately exercises the real domain reservation and exact-token
-    /// activation path, then retains that token beside the matching coordinator
-    /// identity. It does not manufacture scheduler authority or model listener
-    /// ownership; production activation remains owned by the completed
-    /// transport paths.
-    #[cfg(test)]
-    pub(crate) fn complete_transport_activation_for_test(&mut self) -> Result<(), NodeCoordError> {
+    /// OTP's `-dist_listen false` still calls `net_kernel:set_node/2` with a
+    /// fresh creation (`start_protos_no_listen`), so every local pid, ref, and
+    /// port the node puts on the wire names it and a peer can route replies,
+    /// links, and monitors back. Reserve the name, activate the identity
+    /// domain, and stamp the dialer's handshake creation from it.
+    pub(crate) fn activate_identity_without_listener(&mut self) -> Result<(), NodeCoordError> {
         let incarnation = self.identity_domain.begin_distribution_incarnation()?;
         let mut reservation =
             NodeIdentityReservation::select(self.local_name.clone(), self.dialer.local_creation());
@@ -2285,7 +2284,7 @@ impl DreamNode {
         }
         self.listener.as_ref().map_or_else(
             || {
-                if self.dynamic_name && self.identity_incarnation.is_some() {
+                if self.identity_incarnation.is_some() {
                     self.dialer.local_creation()
                 } else {
                     0
@@ -2938,10 +2937,17 @@ impl DreamNode {
     /// same-direction collision is a stale-socket reconnect the new connection
     /// supersedes.
     ///
+    /// A static-name node that has not listened becomes alive under its own
+    /// name with a fresh creation on its first connect, as an OTP node started
+    /// with `-dist_listen false` does. Its local pids then name it on the wire,
+    /// so replies, links, and monitors route back. A later [`Self::listen`]
+    /// while peers are connected is refused with
+    /// [`NodeCoordError::ListenerRebindWithActivePeers`].
+    ///
     /// # Errors
     ///
-    /// Returns [`NodeCoordError::IdentityLifecycle`] if a dynamic-name node
-    /// without an incarnation yet cannot begin one. Returns
+    /// Returns [`NodeCoordError::IdentityLifecycle`] if the node cannot begin
+    /// or activate its identity incarnation. Returns
     /// [`NodeCoordError::CustomEpmdModuleUnsupported`] or
     /// [`NodeCoordError::EpmdModuleCallbackFailed`] when a custom
     /// `epmd_module` is configured (see `Self::connect_via_epmd_module`).
@@ -2970,6 +2976,9 @@ impl DreamNode {
         } else {
             None
         };
+        if !self.dynamic_name && self.identity_incarnation.is_none() {
+            self.activate_identity_without_listener()?;
+        }
         // Custom epmd_module: OTP's `inet_tcp_dist` `fam_setup` resolves the
         // peer's address + port via `EpmdMod:address_please/3` + `port_please/2`
         // instead of contacting `epmd`. DREAM applies those BEAM callbacks

@@ -413,10 +413,12 @@ async fn registered_payload_nested_pids_resolve_on_wire() {
     let _ = peer_conn.close().await;
 }
 
-/// Pre-registration node: a local `From` pid stays `nonode@nohost` / `0` on the
-/// wire -- the correct non-distributed shape.
+/// A node that connects without listening is still alive under its own name
+/// (OTP's `-dist_listen false` calls `net_kernel:set_node/2` with a fresh
+/// creation), so the pids it puts on the wire name it instead of the boot
+/// sentinel and a reply can route back.
 #[tokio::test]
-async fn pre_registration_local_pid_stays_nonode() {
+async fn connecting_without_listening_puts_the_real_node_name_on_the_wire() {
     let daemon = EpmdGuard::start();
 
     // An erly acceptor registered with EPMD that DREAM will dial.
@@ -448,8 +450,7 @@ async fn pre_registration_local_pid_stays_nonode() {
         Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
     let atom_table = scheduler.arc_atom_table();
     let identity_domain = scheduler.vm_identity_domain().clone();
-    // DREAM does NOT listen -- it is a non-distributed (client-only) node, so it
-    // has no registered identity and `local_identity()` is None.
+    // DREAM never listens: it only dials.
     let mut node = DreamNode::with_epmd_in_domain(
         NodeName::parse("dream_unreg_c4c@127.0.0.1").unwrap(),
         COOKIE,
@@ -462,7 +463,7 @@ async fn pre_registration_local_pid_stays_nonode() {
     assert_eq!(
         node.node_creation(),
         0,
-        "an unregistered node reports creation 0"
+        "a node that is not alive yet reports creation 0"
     );
 
     let peer = NodeName::parse("erlyacc_c4c@127.0.0.1").unwrap();
@@ -487,13 +488,18 @@ async fn pre_registration_local_pid_stays_nonode() {
     let observed = recv_reg_send_from(&mut peer_conn).await;
     assert_eq!(
         observed.node().as_str(),
-        "nonode@nohost",
-        "an unregistered node must leave a local From pid at the boot sentinel"
+        "dream_unreg_c4c@127.0.0.1",
+        "a connected node names itself on the wire even without a listener"
+    );
+    assert_ne!(
+        observed.creation(),
+        0,
+        "the wire creation is the node's fresh incarnation"
     );
     assert_eq!(
         observed.creation(),
-        0,
-        "an unregistered node must leave a local From pid at creation 0"
+        node.node_creation(),
+        "pids carry the creation the node reports"
     );
 
     let _ = peer_conn.close().await;

@@ -4310,7 +4310,7 @@ mod selected_tests {
             primary.port_id_generator(),
         )
         .unwrap();
-        node.complete_transport_activation_for_test().unwrap();
+        node.activate_identity_without_listener().unwrap();
         let peer = NodeName::parse("stop-peer@identity.test").unwrap();
         let mut expected = Vec::new();
         let mut requests = Vec::new();
@@ -4500,7 +4500,6 @@ mod selected_tests {
             dreamvm_bif_erlang::BifTable::new(),
         )
         .expect("qualified test VM clock");
-        activate_selected_test_identity(&scheduler, "selected-dist-ack@identity.test");
         let mut node = DreamNode::with_epmd_in_domain(
             NodeName::parse("selected-dist-ack@identity.test").unwrap(),
             "cookie",
@@ -4510,6 +4509,8 @@ mod selected_tests {
             scheduler.port_id_generator(),
         )
         .expect("construct the disconnected exact-VM node");
+        node.activate_identity_without_listener()
+            .expect("the coordinator owns the VM's distribution identity");
         let target = DreamPid::external(erly_symbols::Pid::new(
             "missing-ack-peer@identity.test".parse().unwrap(),
             7,
@@ -4840,7 +4841,6 @@ mod selected_tests {
             AcceptOptions, DFlags, HandshakeIdentity, HandshakeRole, bind_without_epmd,
         };
         let (mut scheduler, module) = selected_receive_scenario();
-        activate_selected_test_identity(&scheduler, "selected-spawn@127.0.0.1");
         let requester = selected_waiting_receiver(&mut scheduler, &module);
         let peer = NodeName::parse("spawn-epoch-peer@127.0.0.1").unwrap();
         let child = DreamPid::external(erly_symbols::Pid::new(peer.as_atom().clone(), 90, 0, 1));
@@ -4870,6 +4870,8 @@ mod selected_tests {
         )
         .unwrap()
         .with_erl_dist_port(Some(listener.local_addr().port()));
+        node.activate_identity_without_listener()
+            .expect("the coordinator owns the VM's distribution identity");
         let (first, connected) = tokio::join!(listener.accept(), node.connect(&peer));
         let first = first.unwrap();
         connected.unwrap();

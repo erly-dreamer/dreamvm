@@ -749,13 +749,16 @@ still notify `monitor_nodes` and the `net_kernel` host.
 
 ## Identity and wire compatibility
 
-Before listening, locally minted pids, ports, and references use
+Before listening or connecting, locally minted pids, ports, and references use
 `nonode@nohost` with creation `0`. After registration, every current static,
 on-demand, and dynamically named activation path publishes the registered node
 and final collision-free creation as one atomic VM-domain snapshot. EPMD, a
 custom registrar, or a NameMe peer supplies the requested starting value;
 static activation clamps values below `4` and advances past an exact pair
-already live in this process before publication. Send paths still
+already live in this process before publication. A static node that only
+dials activates the same way on its first `connect`, as OTP's
+`-dist_listen false` does, because a peer must be able to route replies to its
+pids. Send paths still
 resolve the current transparent-wrapper terms against the cached local node
 name and final creation before encoding them. This matches the observable
 role of OTP's `erts_this_node` without forking canonical identity types; the

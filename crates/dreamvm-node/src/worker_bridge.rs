@@ -1045,7 +1045,7 @@ mod tests {
             primary.port_id_generator(),
         )
         .unwrap();
-        node.complete_transport_activation_for_test()
+        node.activate_identity_without_listener()
             .expect("fixture models an identity finalized by transport");
         DistributionRuntime::new(node, None)
     }
