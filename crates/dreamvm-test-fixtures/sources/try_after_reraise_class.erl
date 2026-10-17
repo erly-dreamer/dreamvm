@@ -29,7 +29,8 @@
     repeat_nested_try/2,
     stacktrace_capture_fixed_work/2,
     stacktrace_capture_worker/5,
-    stacktrace_capture_chain/3
+    stacktrace_capture_chain/3,
+    stacktrace_capture_chain_alternate/3
 ]).
 
 -define(STACKTRACE_CAPTURE_REPEATS, 1024).
@@ -176,12 +177,19 @@ stacktrace_capture_leaf(BadArg, Remaining, Completed, Sample) ->
             )
     end.
 
-%% The remote self-call retains a real return frame at every level. Matching
-%% the child's result after the call prevents the compiler from tail-collapsing
-%% the caller chain before the innermost BIF is caught.
+%% Alternate two remote callsites and match the child's result after each call.
+%% This retains a non-tail frame at every level and gives OTP distinct adjacent
+%% continuation pointers, which its stacktrace builder otherwise coalesces.
 stacktrace_capture_chain(0, BadArg, Repeats) ->
     stacktrace_capture_leaf(BadArg, Repeats, 0, undefined);
 stacktrace_capture_chain(Depth, BadArg, Repeats) when Depth > 0 ->
+    Result = ?MODULE:stacktrace_capture_chain_alternate(Depth - 1, BadArg, Repeats),
+    {badarg, _, _} = Result,
+    Result.
+
+stacktrace_capture_chain_alternate(0, BadArg, Repeats) ->
+    stacktrace_capture_leaf(BadArg, Repeats, 0, undefined);
+stacktrace_capture_chain_alternate(Depth, BadArg, Repeats) when Depth > 0 ->
     Result = ?MODULE:stacktrace_capture_chain(Depth - 1, BadArg, Repeats),
     {badarg, _, _} = Result,
     Result.
