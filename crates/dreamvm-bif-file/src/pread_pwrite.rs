@@ -93,6 +93,10 @@ fn selected_pread_once(
 ) -> Result<PreadItem, Atom> {
     let offset = selected_position(offset)?;
     let size = selected_position(size)?;
+    // prim_file_nif.c reads Size with enif_get_int64.
+    if i64::try_from(size).is_err() {
+        return Err(Atom::known("einval"));
+    }
     let size = usize::try_from(size).map_err(|_| Atom::known("einval"))?;
     match file {
         crate::handles::PrimFileBacking::Host(file) => {
@@ -102,11 +106,7 @@ fn selected_pread_once(
             if token.is_cancelled() {
                 return Err(Atom::known("closed"));
             }
-            let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(size)
-                .map_err(|_| Atom::known("enomem"))?;
-            bytes.resize(size, 0);
+            let mut bytes = zeroed_buffer(size)?;
             let count = file.read_at(&mut bytes, offset).map_err(|error| {
                 crate::errno::errno_to_atom(
                     rustix::io::Errno::from_io_error(&error).unwrap_or(rustix::io::Errno::IO),
@@ -120,6 +120,16 @@ fn selected_pread_once(
             }
         }
     }
+}
+
+/// A zero-filled read buffer, or `enomem` where `enif_alloc_binary` fails.
+fn zeroed_buffer(size: usize) -> Result<Vec<u8>, Atom> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size)
+        .map_err(|_| Atom::known("enomem"))?;
+    bytes.resize(size, 0);
+    Ok(bytes)
 }
 
 fn selected_pwrite_once(
@@ -308,7 +318,7 @@ fn blocking_pread_once_cancellable(
         return Ok(PreadItem::Eof);
     }
 
-    let mut buf = vec![0u8; size];
+    let mut buf = zeroed_buffer(size)?;
     loop {
         if token.is_cancelled() {
             return Err(Atom::known("closed"));
@@ -376,3 +386,37 @@ fn blocking_pwrite_loop_cancellable(
 }
 
 use crate::errno::errno_to_atom;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handles::PrimFileBacking;
+
+    fn pread(size: u64) -> Result<PreadItem, Atom> {
+        let file = PrimFileBacking::Host(File::open("/dev/null").expect("open /dev/null"));
+        let token = dreamvm_resources::CancelToken::new();
+        selected_pread_once(
+            &file,
+            SelectedPosition::Value(0),
+            SelectedPosition::Value(size),
+            &token,
+        )
+    }
+
+    #[test]
+    fn unallocatable_size_is_enomem_not_an_abort() {
+        assert_eq!(pread(1 << 40).err(), Some(Atom::known("enomem")));
+        assert_eq!(pread(1 << 62).err(), Some(Atom::known("enomem")));
+    }
+
+    #[test]
+    fn size_beyond_int64_is_einval() {
+        assert_eq!(pread(1 << 63).err(), Some(Atom::known("einval")));
+        assert_eq!(pread(u64::MAX).err(), Some(Atom::known("einval")));
+    }
+
+    #[test]
+    fn reading_nothing_from_a_host_file_is_eof() {
+        assert!(matches!(pread(16), Ok(PreadItem::Eof)));
+    }
+}
