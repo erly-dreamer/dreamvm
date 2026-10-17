@@ -2394,7 +2394,7 @@ fn build_selected_timer_payload(
         // graph; this private same-VM build cannot move resident roots.
         let recipe = match dreamvm_nif::SelectedEncodeRecipe::try_from_owned((
             erly_symbols::Atom::known("timeout"),
-            timer_ref.clone(),
+            timer_ref,
             payload,
         )) {
             Ok(recipe) => recipe,
@@ -2411,12 +2411,11 @@ fn build_selected_timer_payload(
             }
         };
         let (owned, plan) = recipe.into_parts();
-        let atoms = state.arc_atom_table();
         match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
             state.term_domain_lease(),
             owned,
             plan,
-            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+            |atom: erly_symbols::Atom| state.atom_table().intern(atom.as_str()),
         ) {
             Ok((payload, retirement_incident)) => {
                 report_running_resident_stateless_build_retirement(
@@ -21800,7 +21799,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if let PendingResidentFiberTimerSource::Wrap(payload) = source {
             let encoded = SelectedEncodeRecipe::try_from_owned((
                 erly_symbols::Atom::known("timeout"),
-                timer_ref.clone(),
+                &timer_ref,
                 payload,
             ));
             return match encoded {
@@ -41208,7 +41207,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             if !roots.is_empty() {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
-            let value = builder.reference(result_ref.clone())?;
+            let value = builder.reference(result_ref)?;
             builder.select_result(value)
         }) {
             Ok(plan) => plan,
@@ -81325,7 +81324,7 @@ impl ProcessKernel {
                 // result separately and retain the exact payload on refusal.
                 match dreamvm_nif::SelectedEncodeRecipe::try_from_owned((
                     erly_symbols::Atom::known("timeout"),
-                    timer_ref.clone(),
+                    timer_ref,
                     message,
                 )) {
                     Ok(recipe) => {
@@ -96553,7 +96552,7 @@ impl ProcessKernel {
             // receive-timeout arbitration consumes this same envelope.
             let recipe = match dreamvm_nif::SelectedEncodeRecipe::try_from_owned((
                 erly_symbols::Atom::known("timeout"),
-                timer_ref.clone(),
+                &timer_ref,
                 payload,
             )) {
                 Ok(recipe) => recipe,
@@ -102116,7 +102115,7 @@ impl ProcessKernel {
         if let PendingResidentFiberTimerSource::Wrap(payload) = source {
             let encoded = SelectedEncodeRecipe::try_from_owned((
                 erly_symbols::Atom::known("timeout"),
-                timer_ref.clone(),
+                &timer_ref,
                 payload,
             ));
             let source = match encoded {
