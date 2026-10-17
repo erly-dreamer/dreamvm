@@ -448,9 +448,9 @@ pub struct VmConfig {
     pub native: NativeConfig,
 }
 
-/// Largest accepted `[logging] ring_capacity`. The ring preallocates its
-/// capacity at boot, so an unbounded value would abort on allocation failure
-/// instead of reporting an operator typo.
+/// Largest accepted `[logging] ring_capacity`. The ring holds every retained
+/// event in memory, so an unbounded value reads as an operator typo rather than
+/// a retention policy.
 const MAX_LOG_RING_CAPACITY: usize = 1 << 20;
 
 /// Logging knobs resolved from DREAM-native configuration sources.

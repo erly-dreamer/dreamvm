@@ -27,10 +27,13 @@ impl RingBuffer {
     /// A `capacity` of 0 is clamped to 1: a zero-capacity log buffer is never
     /// useful and would make `push` a silent no-op, which is a worse failure
     /// mode than keeping one event.
+    ///
+    /// Storage grows with the events pushed, so a large bound costs nothing
+    /// until that many events arrive.
     pub fn with_capacity(capacity: usize) -> Self {
         let capacity = capacity.max(1);
         RingBuffer {
-            events: VecDeque::with_capacity(capacity),
+            events: VecDeque::new(),
             capacity,
         }
     }
@@ -86,6 +89,13 @@ mod tests {
 
     fn ev(msg: &str) -> LogEvent {
         LogEvent::new(Level::Info, msg, Vec::new())
+    }
+
+    #[test]
+    fn a_huge_capacity_does_not_reserve_storage_up_front() {
+        let mut r = RingBuffer::with_capacity(usize::MAX);
+        r.push(ev("a"));
+        assert_eq!(r.len(), 1);
     }
 
     #[test]
