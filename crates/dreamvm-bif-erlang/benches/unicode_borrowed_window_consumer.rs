@@ -118,8 +118,8 @@ fn main() {
         input,
         Term::Atom(Atom::known(encoding)),
         binary(expected.clone()),
-        Term::SmallInteger(
-            i32::try_from(ITERATIONS).expect("consumer call count fits a small integer"),
+        Term::Integer(
+            i32::try_from(ITERATIONS).expect("consumer call count fits the ETF integer variant"),
         ),
     ];
     let expected_result_digest = digest_bytes(DIGEST_OFFSET, &expected);
@@ -138,11 +138,14 @@ fn main() {
         panic!("Unicode loop must return a two-element tuple");
     };
     assert_eq!(result.len(), 2, "Unicode loop result arity");
-    let completed = match &result[0] {
-        Term::SmallInteger(completed) => usize::try_from(*completed)
-            .unwrap_or_else(|_| panic!("Unicode loop returned negative count {completed}")),
-        other => panic!("Unicode loop count must be a small integer, got {other:?}"),
+    let Term::Integer(completed) = &result[0] else {
+        panic!(
+            "Unicode loop count must use the integer ETF variant, got {:?}",
+            result[0]
+        );
     };
+    let completed = usize::try_from(*completed)
+        .unwrap_or_else(|_| panic!("Unicode loop returned negative count {completed}"));
     assert_eq!(completed, ITERATIONS, "every native conversion completed");
     let Term::Binary(result) = &result[1] else {
         panic!("Unicode loop must return its last actual result as a binary");

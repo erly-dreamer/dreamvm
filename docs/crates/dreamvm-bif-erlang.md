@@ -450,6 +450,13 @@ with a following codepoint to bypass the whole-binary identity return; the
 Latin-1 row expands its high bytes. It uses ordinary aligned fixture binaries
 and does not exercise refused destination admission.
 
+`crates/dreamvm-bif-erlang/tests/unicode_borrowed_window_semantics.rs` uses
+the same real wrapper and owning Harness to cover UTF-8 error and incomplete
+results at the 4095-byte prefix boundary, continuation across three binary
+leaves, wrong-type `badarg`, and 65-codepoint list publication. These focused
+controls run with the owning crate's ordinary and borrowed-window feature
+builds; they do not establish unaligned-backing or refusal behavior.
+
 The selected `math` NIF family projects numeric arguments from execution
 words, performs the operation on detached `f64` values, and builds the float
 result in the destination transaction. Big integers outside the finite double
