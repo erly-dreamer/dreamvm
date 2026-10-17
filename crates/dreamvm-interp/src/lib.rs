@@ -49920,11 +49920,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             append(&mut frames, current, self.ip, self.ip);
         }
         let mut active_module: Option<ExecutionModuleDispatchBorrow> = None;
-        // The measured candidate skips an already-full prefix (including cap
-        // zero) and stops before resolving any unused return-frame owner.
-        if !cfg!(feature = "resident-stacktrace-cap-walk") || frames.len() < cap {
+        // Resolve return-frame owners only while the requested prefix has room.
+        if frames.len() < cap {
             for return_frame in self.call_stack.iter().rev() {
-                #[cfg(feature = "resident-stacktrace-cap-walk")]
                 if frames.len() >= cap {
                     break;
                 }

@@ -13,8 +13,6 @@ binary-match-admission-consumer = []
 map-update-effective-operands-consumer = []
 # Private fixed-work real-ETS consumer for selected match-spec And/Or evaluation.
 selected-call-trace-and-or-bench = []
-# Private measured cap-aware exception stacktrace walk; no forwarding.
-resident-stacktrace-cap-walk = []
 # Private owning-Harness consumer for the stacktrace-cap comparison.
 resident-stacktrace-capture-bench = []
 # Private Bif0 consumer of original lowered table hints; no forwarding.
