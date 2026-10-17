@@ -3833,7 +3833,7 @@ impl Scheduler {
                     };
                     if self
                         .kernel
-                        .publish_selected_profile_message(&pid, plan)
+                        .publish_selected_system_message(&pid, plan)
                         .is_err()
                     {
                         return false;

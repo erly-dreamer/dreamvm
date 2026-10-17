@@ -12422,23 +12422,9 @@ impl Scheduler {
                         Ok(plan) => plan,
                         Err(_) => return Err(event),
                     };
-                match self
-                    .kernel
-                    .publish_selected_message_build_plan(&monitor, plan, true)
-                {
-                    Ok(publication) => {
-                        if publication
-                            .as_ref()
-                            .is_some_and(|outcome| outcome.retirement_incident)
-                        {
-                            tracing::error!(
-                                target: "dreamvm_sched::distribution",
-                                "busy distribution port monitor publication contained a retirement panic"
-                            );
-                        }
-                        Ok(())
-                    }
-                    Err(_) => Err(event),
+                match self.kernel.publish_selected_system_message(&monitor, plan) {
+                    Ok(()) => Ok(()),
+                    Err(()) => Err(event),
                 }
             }
             DistEvent::NativeFiberSendComplete {
@@ -15196,8 +15182,9 @@ impl Scheduler {
     /// Publish one bounded FIFO slice of installed process-group events.
     ///
     /// A failed recipe preparation or destination transaction restores the
-    /// exact notification to the service head. Dead subscribers consume their
-    /// event, matching ordinary send-to-dead-pid semantics.
+    /// exact notification to the service head. The event routes to a subscriber
+    /// homed on any scheduler, and a dead subscriber consumes it, matching
+    /// ordinary send-to-dead-pid semantics.
     fn deliver_selected_pg_notifications(&mut self) {
         const PG_NOTIFICATION_PASS_BOUND: usize = 64;
 
@@ -15215,7 +15202,7 @@ impl Scheduler {
             };
             if self
                 .kernel
-                .publish_selected_message_build_plan(&notification.subscriber, plan, true)
+                .publish_selected_system_message(&notification.subscriber, plan)
                 .is_err()
             {
                 services.restore_pg_notification(notification);
@@ -19408,6 +19395,76 @@ mod resident_locality_tests {
             scheduler.io.pending_native_messages.len(),
             1,
             "the second message waits its turn instead of being refused"
+        );
+    }
+
+    /// The process-group notification queue is VM-wide, so whichever scheduler
+    /// drains first may hold an event for a subscriber homed on a sibling. It
+    /// must reach that subscriber, not be consumed as if the pid were dead.
+    #[test]
+    fn pg_notification_drained_by_a_sibling_scheduler_reaches_its_subscriber() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        struct QueuedPg(Mutex<VecDeque<dreamvm_resources::pg_service::SelectedPgNotification>>);
+
+        let primary = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        )
+        .expect("qualified test VM clock");
+        let mut schedulers = crate::SchedulerSet::build(primary, 2).into_schedulers();
+        let mut subscriber_home = schedulers.pop().expect("second scheduler");
+        let mut drainer = schedulers.pop().expect("first scheduler");
+        for scheduler in [&mut drainer, &mut subscriber_home] {
+            scheduler
+                .kernel
+                .claim_resident_home()
+                .expect("each direct drain runs on its Store home");
+        }
+        let subscriber = subscriber_home.test_admit_resident(SpawnOpts::default());
+        let domain = subscriber_home.vm_identity_domain();
+        let reference = domain.mint_ref([1, 2, 3]).expect("fresh reference");
+        let payload = dreamvm_etf::SelectedEtfTermBuildRecipe::from_structurally_validated(
+            &erly_etf::Term::Atom(Atom::known("pg_event")),
+            domain,
+            dreamvm_etf::SelectedEtfTermBuildLimits::unlimited(),
+        )
+        .expect("scalar payload recipe");
+        let queue = Arc::new(QueuedPg(Mutex::new(VecDeque::from([
+            dreamvm_resources::pg_service::SelectedPgNotification {
+                subscriber: subscriber.clone(),
+                reference,
+                payload,
+            },
+        ]))));
+        drainer
+            .env
+            .vm_registries
+            .services
+            .install_pg(
+                queue,
+                |queue| queue.0.lock().unwrap().pop_front(),
+                |queue, notification| queue.0.lock().unwrap().push_front(notification),
+                |_, _| {},
+            )
+            .unwrap_or_else(|_| panic!("the VM has no process-group host yet"));
+
+        drainer.deliver_async_io_messages();
+
+        let mut delivered = None;
+        for _ in 0..16 {
+            let _ = subscriber_home.run_one();
+            delivered = subscriber_home
+                .test_take_mailbox_message(&subscriber)
+                .expect("mailbox take");
+            if delivered.is_some() {
+                break;
+            }
+        }
+        assert!(
+            delivered.is_some(),
+            "the subscriber's home scheduler receives the event"
         );
     }
 

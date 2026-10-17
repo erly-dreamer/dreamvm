@@ -102,23 +102,14 @@ impl Scheduler {
                     Ok(plan) => plan,
                     Err(_) => return,
                 };
-                let publication = match self
+                if self
                     .kernel
-                    .publish_selected_message_build_plan(monitor, plan, true)
+                    .publish_selected_system_message(monitor, plan)
+                    .is_err()
                 {
-                    Ok(publication) => publication,
-                    Err(_) => return,
-                };
-                suspends.mark_front_recipient_delivered();
-                if publication
-                    .as_ref()
-                    .is_some_and(|outcome| outcome.retirement_incident)
-                {
-                    tracing::error!(
-                        target: "dreamvm_sched::port_delivery",
-                        "busy-port monitor publication contained a destination retirement panic"
-                    );
+                    return;
                 }
+                suspends.mark_front_recipient_delivered();
             }
             let _event = suspends
                 .commit_front()

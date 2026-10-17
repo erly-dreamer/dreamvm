@@ -69449,10 +69449,12 @@ impl ProcessKernel {
         ))
     }
 
-    /// Publish a VM-generated profile payload through its exact owner route.
+    /// Publish a VM-generated system payload (profile, process-group and
+    /// system-monitor events) through its exact owner route, which reaches a
+    /// recipient homed on any scheduler. A dead recipient consumes the event.
     /// Prepublication refusal leaves the caller's captured edge available.
     #[cfg(feature = "beam")]
-    pub(crate) fn publish_selected_profile_message(
+    pub(crate) fn publish_selected_system_message(
         &mut self,
         target: &DreamPid,
         plan: PreparedTermBuildPlan,
