@@ -66,7 +66,9 @@ passes between decode, callback completion, and mailbox publication.
   in bounded slices. The direct decoder already stages scalar bytes in
   bounded slices. Final reachability and placement sealing also yields;
   destination plan resolution and installation have their own admission
-  boundary.
+  boundary. Canonical-map work estimates saturate at the host counter ceiling;
+  an overflowing conservative estimate does not reject valid ETF. Actual source
+  dimensions, workspace admission and checked work increments keep their bounds.
 - The immutable selected recipe lends its original postfix operations to the
   NIF callback-document consumer. The same direct decoder validates complete
   input before ordered atom and export admission, preserves full runtime

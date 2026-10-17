@@ -1826,12 +1826,12 @@ impl<'build> TermBuilder<'build> {
             return Err(RegionSetTermBuildRejection::Capacity);
         }
         // One comparison pairs objects of two keys, memoized by pair, so it
-        // visits at most the product of those keys' own source work.
+        // visits at most the product of those keys' own source work. Overflow
+        // of this conservative estimate is not an actual source/work overflow.
         let per_comparison_work = source_work
             .largest_key
-            .checked_mul(source_work.largest_key)
-            .map(|work| work.max(1))
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+            .saturating_mul(source_work.largest_key)
+            .max(1);
         let ordering_moves = pair_count
             .checked_mul(if pair_count <= 1 {
                 0
@@ -1841,10 +1841,9 @@ impl<'build> TermBuilder<'build> {
             .and_then(|moves| moves.checked_add(pair_count))
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let required_semantic_work = comparison_bound
-            .checked_mul(per_comparison_work)
-            .and_then(|work| work.checked_add(source_work.total))
-            .and_then(|work| work.checked_add(ordering_moves))
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+            .saturating_mul(per_comparison_work)
+            .saturating_add(source_work.total)
+            .saturating_add(ordering_moves);
         if required_semantic_work > budget.maximum_semantic_work {
             return Err(RegionSetTermBuildRejection::Capacity);
         }
@@ -4065,5 +4064,40 @@ impl SelectedTermBuildSession {
 impl Default for SelectedTermBuildSession {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_map_saturates_only_the_conservative_work_estimate() {
+        let count = 1_000_001;
+        let estimate = |ceiling| {
+            TermBuilder::check_canonical_map_budget_after_source_work(
+                count,
+                CanonicalMapBuildBudget::new(count, count * 65, ceiling, 0),
+                CanonicalMapSourceWork {
+                    total: count * 2 + 1,
+                    largest_key: count + 1,
+                },
+            )
+        };
+        assert_eq!(estimate(usize::MAX), Ok(()));
+        assert_eq!(
+            estimate(usize::MAX - 1),
+            Err(RegionSetTermBuildRejection::Capacity)
+        );
+        let builder = TermBuilder::new(0);
+        let mut census = SelectedTermBuildMapCensus::new(
+            0,
+            BuildVec::new_in(capture_allocator()),
+            CanonicalMapBuildBudget::new(0, 0, usize::MAX, 0),
+            &builder,
+        )
+        .unwrap();
+        census.key_work = usize::MAX;
+        assert_eq!(census.charge(1), Err(RegionSetTermBuildRejection::Capacity));
     }
 }

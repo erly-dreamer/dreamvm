@@ -1900,11 +1900,13 @@ impl SelectedEtfTermBuildRecipe {
             .semantic_work
             .checked_add(self.scalar_bytes)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        // This is a conservative comparison estimate, not an allocation or
+        // wire width. Saturate its ceiling rather than rejecting a valid map
+        // whose actual bounded comparisons need far less work.
         let semantic_work = source_work
-            .checked_mul(source_work)
-            .and_then(|work| work.checked_mul(comparisons.max(1)))
-            .and_then(|work| work.checked_add(source_work))
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+            .saturating_mul(source_work)
+            .saturating_mul(comparisons.max(1))
+            .saturating_add(source_work);
         let workspace = self
             .semantic_work
             .checked_mul(256)
@@ -3169,6 +3171,23 @@ mod tests {
                 expected,
             );
         }
+    }
+
+    #[test]
+    fn large_map_comparison_estimate_does_not_reject_valid_recipe_geometry() {
+        let count = 1_000_001;
+        let recipe = SelectedEtfTermBuildRecipe {
+            ops: Box::new([]),
+            atoms: Box::new([]),
+            semantic_work: count * 2 + 1,
+            scalar_bytes: 0,
+        };
+        assert!(recipe.map_budget(count).is_ok());
+        // Actual source-directory arithmetic remains a capacity bound.
+        assert!(matches!(
+            recipe.map_budget(usize::MAX),
+            Err(RegionSetTermBuildRejection::Capacity)
+        ));
     }
 
     #[test]
