@@ -270,6 +270,11 @@ impl PreparedRamFileCommand<'_> {
                 if file.end > file.cur {
                     file.buf[file.cur..file.end].fill(0);
                 }
+                // A cursor seeked past EOF extends the file with zeros, so
+                // `end <= buf.len()` keeps holding for every read.
+                if file.cur > file.buf.len() {
+                    file.buf.resize(file.cur, 0);
+                }
                 file.end = file.cur;
             }
         }
@@ -610,6 +615,7 @@ impl RamFilePort {
                 self.try_selected_error("eacces")?,
             ));
         }
+        self.reserve_selected_buffer(self.cur)?;
         Ok((PreparedRamFileMutation::Truncate, self.try_selected_ok()?))
     }
 
@@ -856,11 +862,15 @@ impl RamFilePort {
         if self.flags & RAM_FILE_MODE_WRITE == 0 {
             return RamReply::error("eacces");
         }
-        // Zero the dropped region to match the C driver, then move `end`.
+        // Zero the dropped region to match the C driver, then move `end`. A
+        // cursor seeked past EOF zero-extends the buffer so reads stay in range.
         if self.end > self.cur {
             for b in &mut self.buf[self.cur..self.end] {
                 *b = 0;
             }
+        }
+        if self.cur > self.buf.len() {
+            self.buf.resize(self.cur, 0);
         }
         self.end = self.cur;
         RamReply::ok()
@@ -1328,6 +1338,64 @@ mod tests {
 
         f.command(&[RAM_FILE_SIZE]);
         assert_eq!(f.take_pending(), vec![RamReply::number(5)]);
+    }
+
+    /// Truncating after seeking past EOF zero-extends the file, as the C
+    /// driver's over-allocated buffer does, instead of leaving `end` beyond the
+    /// buffer for the next read to index out of range.
+    #[test]
+    fn truncate_after_seeking_past_eof_zero_extends() {
+        let seek_past_eof = |f: &mut RamFilePort| {
+            let mut seek = vec![RAM_FILE_LSEEK];
+            seek.extend_from_slice(&100u32.to_be_bytes());
+            seek.extend_from_slice(&RAM_FILE_SEEK_SET.to_be_bytes());
+            f.command(&seek);
+            f.take_pending();
+        };
+        let rewind_and_read = |f: &mut RamFilePort| {
+            let mut seek = vec![RAM_FILE_LSEEK];
+            seek.extend_from_slice(&0u32.to_be_bytes());
+            seek.extend_from_slice(&RAM_FILE_SEEK_SET.to_be_bytes());
+            f.command(&seek);
+            f.take_pending();
+            let mut read = vec![RAM_FILE_READ];
+            read.extend_from_slice(&10u32.to_be_bytes());
+            f.command(&read);
+            f.take_pending()
+        };
+        let mut expected = b"abc".to_vec();
+        expected.resize(10, 0);
+
+        let open = |f: &mut RamFilePort| {
+            let mut open = vec![RAM_FILE_OPEN];
+            open.extend_from_slice(&RAM_FILE_MODE_READ_WRITE().to_be_bytes());
+            open.extend_from_slice(b"abc");
+            f.command(&open);
+            f.take_pending();
+        };
+
+        let mut legacy = RamFilePort::new(true);
+        open(&mut legacy);
+        seek_past_eof(&mut legacy);
+        legacy.command(&[RAM_FILE_TRUNCATE]);
+        assert_eq!(legacy.take_pending(), vec![RamReply::ok()]);
+        assert_eq!(
+            rewind_and_read(&mut legacy),
+            vec![RamReply::data(expected.clone())]
+        );
+
+        let mut selected = RamFilePort::new(true);
+        open(&mut selected);
+        seek_past_eof(&mut selected);
+        selected
+            .prepare_command(&[RAM_FILE_TRUNCATE])
+            .expect("truncate prepares")
+            .expect("truncate is a command")
+            .commit(&mut selected);
+        assert_eq!(selected.take_pending(), vec![RamReply::ok()]);
+        assert_eq!(selected.end, 100);
+        assert!(selected.buf.len() >= selected.end);
+        assert_eq!(rewind_and_read(&mut selected)[0], RamReply::data(expected));
     }
 
     /// Read-write open mode bits (test helper).
