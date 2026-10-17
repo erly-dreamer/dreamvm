@@ -8920,6 +8920,23 @@ pub(crate) enum ResidentMailboxPublicationFailure {
     UnsupportedToken,
 }
 
+impl ResidentMailboxPublicationFailure {
+    /// Whether the same publication can succeed once the owner makes progress
+    /// or memory frees, as opposed to a structural refusal of this owner.
+    pub(crate) const fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::OutputAllocation
+                | Self::TracePending
+                | Self::Reservation
+                | Self::RootInventory
+                | Self::RootScratchAllocation
+                | Self::ImportPreparation
+                | Self::HeapInstallAllocation
+        )
+    }
+}
+
 /// Owner-side result of one selected mailbox publication.
 #[cfg(feature = "beam")]
 #[derive(Debug)]

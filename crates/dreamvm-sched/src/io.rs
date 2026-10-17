@@ -630,6 +630,10 @@ pub struct SchedulerIo {
     /// Exact socket delivery and drain suffix retained after admission refusal.
     pub(crate) pending_selected_socket_deliveries: Option<PendingSelectedSocketDeliveries>,
 
+    /// Drained native messages awaiting their owner's receive-trace terminal.
+    pub(crate) pending_native_messages:
+        std::collections::VecDeque<(DreamPid, dreamvm_resources::OwnedMessageEnvelope)>,
+
     /// Exact selected OS-signal front and current recipient transaction.
     pub(crate) pending_selected_os_signal: Option<PendingSelectedOsSignalFanout>,
 
@@ -1167,6 +1171,8 @@ impl SchedulerIo {
             pending_selected_nodedown: None,
 
             pending_selected_socket_deliveries: None,
+
+            pending_native_messages: std::collections::VecDeque::new(),
 
             pending_selected_os_signal: None,
             dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),

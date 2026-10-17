@@ -14535,15 +14535,37 @@ impl Scheduler {
                     })
                     .transpose()
                     .expect("active http_bin passive plan is allocation-complete");
-                self.kernel
+                match self
+                    .kernel
                     .publish_selected_message_build_plan(owner, data, passive.is_none())
-                    .expect("active http_bin data publishes under its destination owner");
-                if let Some(passive) = passive {
-                    self.kernel
-                        .publish_selected_message_build_plan(owner, passive, true)
-                        .expect(
-                            "active http_bin passive notice follows its destination-owned data",
+                {
+                    Ok(_) => {}
+                    Err(failure) if failure.is_transient() => {
+                        socket_deliveries.restore_front(delivery);
+                        self.io.pending_selected_socket_deliveries = Some(socket_deliveries);
+                        break;
+                    }
+                    Err(failure) => {
+                        tracing::error!(
+                            target: "dreamvm_sched::socket",
+                            ?failure,
+                            "active http_bin data refused by its destination owner"
                         );
+                        continue;
+                    }
+                }
+                // The data is visible, so a refused notice cannot restore the
+                // delivery without replaying the data.
+                if let Some(passive) = passive
+                    && let Err(failure) =
+                        self.kernel
+                            .publish_selected_message_build_plan(owner, passive, true)
+                {
+                    tracing::error!(
+                        target: "dreamvm_sched::socket",
+                        ?failure,
+                        "active http_bin passive notice refused after its data was published"
+                    );
                 }
                 continue;
             }
@@ -14561,9 +14583,24 @@ impl Scheduler {
                 )
                 .expect("selected socket terminal plan is allocation-complete")
                 .expect("closed and error are selected socket terminal variants");
-                self.kernel
+                match self
+                    .kernel
                     .publish_selected_message_build_plan(owner, plan, true)
-                    .expect("selected socket terminal publishes under its destination owner");
+                {
+                    Ok(_) => {}
+                    Err(failure) if failure.is_transient() => {
+                        socket_deliveries.restore_front(delivery);
+                        self.io.pending_selected_socket_deliveries = Some(socket_deliveries);
+                        break;
+                    }
+                    Err(failure) => {
+                        tracing::error!(
+                            target: "dreamvm_sched::socket",
+                            ?failure,
+                            "socket terminal refused by its destination owner"
+                        );
+                    }
+                }
                 continue;
             }
         }
@@ -14583,16 +14620,9 @@ impl Scheduler {
             .env
             .native_message_inbox
             .drain_where(|to| kernel.drain_disposition(to));
-        for completion in completions {
-            let owner = completion.to;
-            if self.kernel.with_resident(&owner, |_| ()).is_none() {
-                continue; // owner exited before completion; drop silently
-            };
-
-            self.kernel
-                .publish_selected_message_envelope(&owner, completion.message, true)
-                .expect("a selected native message publishes under its destination owner");
-        }
+        self.io
+            .pending_native_messages
+            .extend(completions.into_iter().map(|c| (c.to, c.message)));
 
         // Emulator-service messages addressed to a local registered name.
         //
@@ -14615,15 +14645,13 @@ impl Scheduler {
             });
         for message in registered {
             let name = AtomIndex::pack(message.to, 0, 0);
-            let Some(RegName::Pid(owner)) = self.kernel.services.whereis_name(&name) else {
-                continue;
-            };
-            if self.kernel.with_resident(&owner, |_| ()).is_some() {
-                self.kernel
-                    .publish_selected_message_envelope(&owner, message.message, true)
-                    .expect("a selected registered message publishes under its destination owner");
+            if let Some(RegName::Pid(owner)) = self.kernel.services.whereis_name(&name) {
+                self.io
+                    .pending_native_messages
+                    .push_back((owner, message.message));
             }
         }
+        self.publish_pending_native_messages();
 
         // The accepted CONNECT keeps its original descriptor operation even
         // when its caller disappears. Only recipient publication is discarded.
@@ -15132,6 +15160,37 @@ impl Scheduler {
             }
         }
         debug_assert!(staged.completions.is_empty());
+    }
+
+    /// Publish drained native messages to their owners in arrival order.
+    ///
+    /// The drains are destructive, so an owner that still holds an earlier
+    /// receive-trace terminal keeps the head and everything behind it queued
+    /// until its next service clears the holder. Owners that exited drop their
+    /// messages, as ordinary sends to dead pids do.
+    fn publish_pending_native_messages(&mut self) {
+        while let Some((owner, message)) = self.io.pending_native_messages.pop_front() {
+            let Some(trace_pending) = self
+                .kernel
+                .with_resident(&owner, |process| process.has_selected_receive_trace_holder())
+            else {
+                continue;
+            };
+            if trace_pending {
+                self.io.pending_native_messages.push_front((owner, message));
+                break;
+            }
+            if let Err(failure) = self
+                .kernel
+                .publish_selected_message_envelope(&owner, message, true)
+            {
+                tracing::error!(
+                    target: "dreamvm_sched::native_message",
+                    ?failure,
+                    "native message refused by its destination owner"
+                );
+            }
+        }
     }
 
     /// Publish one bounded FIFO slice of installed process-group events.
@@ -19261,6 +19320,95 @@ mod resident_locality_tests {
 
         assert!(!scheduler.test_contains_resident(&child));
         assert!(!scheduler.has_task(&child));
+    }
+
+    /// A receive-traced owner refuses a second publication until its first
+    /// traced arrival has been serviced. Native messages drained in the same
+    /// pass must wait their turn, not take the scheduler down or be dropped.
+    #[test]
+    fn native_messages_wait_behind_a_receive_traced_owners_pending_terminal() {
+        use dreamvm_trace::flags::TRACE_RECEIVE;
+        use dreamvm_trace::registry::{
+            SESSION_DEFAULT, SelectedTraceDestination, SelectedTraceeAssociation,
+        };
+
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        )
+        .expect("qualified test VM clock");
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "selected_send_destinations",
+        ))
+        .unwrap();
+        let portable =
+            dreamvm_ir::lower(&beam, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
+        let module = scheduler
+            .activate_portable_module(Arc::new(portable))
+            .unwrap();
+        let receiver = scheduler.spawn_activated_module(
+            module,
+            crate::EntryPoint {
+                function: scheduler.atom_table().intern("receive_two").unwrap(),
+                args: Vec::new(),
+            },
+            SpawnOpts::default(),
+        );
+        let mut waiting = false;
+        for _ in 0..32 {
+            if matches!(scheduler.run_one(), crate::RunResult::Waiting(ref pid) if pid == &receiver)
+            {
+                waiting = true;
+                break;
+            }
+        }
+        assert!(waiting, "the receiver parks before any message arrives");
+        let tracer = scheduler.kernel.spawn_resident(SpawnOpts::default());
+        {
+            let vm = scheduler.vm_registries();
+            let mut sessions = vm.trace.write().unwrap();
+            let reservation = sessions
+                .reserve_selected_tracee(SESSION_DEFAULT, 1)
+                .unwrap();
+            sessions
+                .publish_selected_tracee(
+                    &reservation,
+                    receiver.clone(),
+                    dreamvm_trace::registry::SelectedTraceePublication::Set {
+                        flags: TRACE_RECEIVE,
+                        association: SelectedTraceeAssociation::Direct(
+                            SelectedTraceDestination::Process(tracer),
+                        ),
+                    },
+                )
+                .unwrap();
+        }
+        for value in [1, 2] {
+            scheduler.env.native_message_inbox.push(
+                receiver.clone(),
+                dreamvm_resources::OwnedMessageEnvelope::new(
+                    OwnedTerm::portable_small(value).unwrap(),
+                    dreamvm_resources::StagedToken::Preserve,
+                    false,
+                    dreamvm_resources::SelectedMessageFrom::Atom(Atom::known("system")),
+                ),
+            );
+        }
+
+        scheduler.deliver_async_io_messages();
+
+        assert_eq!(
+            scheduler.test_with_resident(&receiver, |process| {
+                process.has_selected_receive_trace_holder()
+            }),
+            Some(true),
+            "the first traced arrival owns the receiver's trace terminal"
+        );
+        assert_eq!(
+            scheduler.io.pending_native_messages.len(),
+            1,
+            "the second message waits its turn instead of being refused"
+        );
     }
 
     /// A published BEAM child remains pending-spawn work until its
