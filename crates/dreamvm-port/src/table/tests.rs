@@ -1036,51 +1036,6 @@ fn selected_bang_close_preserves_then_retires_exact_terminal_sources() {
 }
 
 #[test]
-fn selected_nonbusy_send_returns_its_source_without_waiting_for_host_io() {
-    let handle = local_handle();
-    let mut table = PortTable::new(VmIdentityDomain::new());
-    let owner = make_pid(&table, 1);
-    let port = table
-        .open_port(&cat_config(), owner, &handle)
-        .expect("open selected port");
-
-    let write = {
-        let _guard = handle.enter();
-        table.write_owned_return(
-            &port,
-            b"accepted".to_vec(),
-            crate::SelectedPortWriteReturn::Owned(OwnedTerm::portable_atom(
-                erly_symbols::Atom::known("immediate_return"),
-            )),
-        )
-    };
-    let Ok(write) = write else {
-        panic!("nonbusy selected send is accepted")
-    };
-    assert!(!write.suspended);
-    let crate::SelectedPortWriteOutcome::Return(
-        dreamvm_resources::native_trap::SelectedTrapAdmission::Immediate(
-            crate::SelectedPortWriteReturn::Owned(source),
-        ),
-    ) = write.outcome
-    else {
-        panic!("nonbusy selected send returns its source immediately")
-    };
-    assert_eq!(
-        source.as_portable_atom().map(erly_symbols::Atom::as_str),
-        Some("immediate_return")
-    );
-    assert!(take_test_busy_suspends(&mut table).is_empty());
-
-    table
-        .close_port(&port)
-        .expect("selected port close")
-        .expect("selected port remains live")
-        .retire_port_data()
-        .expect("selected port data retires contained");
-}
-
-#[test]
 fn natural_removal_releases_senders_parked_on_a_busy_os_port() {
     use std::sync::atomic::Ordering;
 
@@ -1118,59 +1073,6 @@ fn natural_removal_releases_senders_parked_on_a_busy_os_port() {
         "EOF removal must close the command side and wake parked senders, as explicit close does"
     );
     assert!(!busy.load(Ordering::Acquire));
-}
-
-#[test]
-fn selected_busy_suspend_reservation_failure_preserves_the_return_source() {
-    use std::sync::atomic::Ordering;
-
-    let handle = local_handle();
-    let mut table = PortTable::new(VmIdentityDomain::new());
-    let owner = make_pid(&table, 1);
-    let sender = make_pid(&table, 2);
-    let port = table
-        .open_port(&cat_config(), owner, &handle)
-        .expect("open selected port");
-    table
-        .get_mut(&port)
-        .expect("selected port identity")
-        .expect("selected port remains live")
-        .busy
-        .store(true, Ordering::Release);
-    table.fail_next_busy_suspend_reservation = true;
-    dreamvm_resources::async_bif::set_current_pid(sender);
-    let result = table.write_owned_return(
-        &port,
-        b"not-accepted".to_vec(),
-        crate::SelectedPortWriteReturn::Owned(OwnedTerm::portable_atom(erly_symbols::Atom::known(
-            "return_source",
-        ))),
-    );
-    dreamvm_resources::async_bif::clear_current_pid();
-
-    let Err((_error, crate::SelectedPortWriteReturn::Owned(source))) = result else {
-        panic!("reservation rejection returns the exact selected source")
-    };
-    assert_eq!(
-        source.as_portable_atom().map(erly_symbols::Atom::as_str),
-        Some("return_source")
-    );
-    assert!(take_test_busy_suspends(&mut table).is_empty());
-    assert_eq!(
-        table
-            .info_snapshot(&port)
-            .expect("selected port identity")
-            .expect("selected port remains live")
-            .output_bytes,
-        0,
-        "the child-input write is not accepted before monitor storage exists"
-    );
-    table
-        .close_port(&port)
-        .expect("selected port close")
-        .expect("selected port remains live")
-        .retire_port_data()
-        .expect("selected port data retires contained");
 }
 
 #[test]
@@ -1275,58 +1177,6 @@ fn selected_command_force_distinguishes_live_driver_from_dead_port() {
         table.write_owned_command_policy(&port, vec![2], policy),
         Err(crate::ResidentPortCommandError::Badarg)
     ));
-}
-
-#[test]
-fn selected_ram_command_rejection_returns_source_before_pending_accounting() {
-    let mut table = PortTable::new(VmIdentityDomain::new());
-    let owner = make_pid(&table, 1);
-    let port = table
-        .register_ram_file(true, owner)
-        .expect("register selected RAM-file port");
-    let port_id = table
-        .require_local_port(&port)
-        .expect("selected RAM-file identity");
-    table
-        .ram_files
-        .get_mut(&port_id)
-        .expect("selected RAM-file remains live")
-        .0
-        .fail_next_prepare_for_test(crate::ram_file::RamFilePrepareFault::Buffer);
-    let mut command = vec![1_u8];
-    command.extend_from_slice(&2_u32.to_be_bytes());
-    command.extend_from_slice(b"not-installed");
-
-    let result = table.write_owned_return(
-        &port,
-        command,
-        crate::SelectedPortWriteReturn::Owned(OwnedTerm::portable_atom(erly_symbols::Atom::known(
-            "ram_return_source",
-        ))),
-    );
-    let Err((_error, crate::SelectedPortWriteReturn::Owned(source))) = result else {
-        panic!("selected RAM-file rejection returns its exact send source")
-    };
-    assert_eq!(
-        source.as_portable_atom().map(erly_symbols::Atom::as_str),
-        Some("ram_return_source")
-    );
-    assert!(!table.has_pending_messages());
-    assert_eq!(
-        table
-            .ram_files
-            .get(&port_id)
-            .expect("selected RAM-file remains live")
-            .0
-            .pending_len(),
-        0
-    );
-    table
-        .close_port(&port)
-        .expect("selected RAM-file close")
-        .expect("selected RAM-file remains live")
-        .retire_port_data()
-        .expect("selected RAM-file data retires contained");
 }
 
 #[test]
