@@ -293,12 +293,18 @@ fn is_erlang_module_name(s: &str) -> bool {
 /// not part of the operator-facing BEAM compatibility surface:
 ///
 /// - `dreamvm_internal`: DREAM-private logging / event plumbing.
+/// - `dreamvm_boot_driver`: private boot and child initialization plumbing.
 /// - `erts_internal`: OTP-internal BIF surface; routes `atomics:*` and other
 ///   VM-primitive calls through thin wrappers; `erts_internal` itself is not
 ///   a documented public OTP API.
 /// - `erts_debug`: OTP debug/introspection utilities; not a supported public
 ///   API for application code.
-const INTERNAL_MODULES: &[&str] = &["dreamvm_internal", "erts_internal", "erts_debug"];
+const INTERNAL_MODULES: &[&str] = &[
+    "dreamvm_internal",
+    "dreamvm_boot_driver",
+    "erts_internal",
+    "erts_debug",
+];
 
 /// Scan workspace source files and return the set of module names that have
 /// at least one registered BIF.
