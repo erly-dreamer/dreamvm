@@ -565,7 +565,7 @@ fn build_dense_int_select_val_index(cases: &[(ModuleValue, Label)]) -> Option<Se
         max = max.max(n);
     }
 
-    let span = (i128::from(max) - i128::from(min) + 1) as usize;
+    let span = usize::try_from(i128::from(max) - i128::from(min) + 1).ok()?;
     let max_span = cases.len().saturating_mul(4).min(4096);
     if span > max_span {
         return None;

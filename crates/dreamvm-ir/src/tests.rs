@@ -250,6 +250,33 @@ fn dense_select_val_lookup_accepts_only_a_scalar_small() {
     assert_eq!(module.select_val_index_lookup(1, 3), None);
 }
 
+/// The relocatable decoder accepts any `i64` Small, so a case range spanning
+/// every `i64` must decline the dense index (span 2^64) rather than wrap to an
+/// empty table.
+#[test]
+fn dense_select_val_index_declines_a_full_i64_span() {
+    let module_atom: Atom = "select_index_span".parse().expect("valid atom");
+    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone()]).unwrap();
+    let module_name = atom_image.locus_of(&module_atom).unwrap();
+    let mut cases = vec![(ModuleValue::Small(i64::MIN), Label(2))];
+    cases.extend((0_i64..14).map(|value| (ModuleValue::Small(value), Label(1))));
+    cases.push((ModuleValue::Small(i64::MAX), Label(3)));
+    assert!(cases.len() >= DreamModule::SELECT_VAL_INDEX_MIN_CASES);
+    let module = DreamModule::with_defaults(
+        atom_image,
+        module_name,
+        vec![],
+        vec![Instruction::SelectVal {
+            src: Operand::Register(Register::X(0)),
+            fail: Label(100),
+            cases,
+        }],
+        LabelOffsets::new(),
+    );
+
+    assert_eq!(module.select_val_index_lookup(0, i64::MIN), None);
+}
+
 fn cache_test_module(name: &str, index: u32) -> Arc<DreamModule> {
     let _ = index;
     let atom: Atom = name.parse().expect("valid atom");
