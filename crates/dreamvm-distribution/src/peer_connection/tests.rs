@@ -875,7 +875,7 @@ async fn scheduler_inbox_unlink_retires_pair_and_emits_one_ack() {
 
     let (mut peer, mut server_connection) = connected_test_peer().await;
     let atom_table = Arc::new(AtomTable::default());
-    let domain = distributed_identity("unlink-target-client@127.0.0.1", 1);
+    let domain = distributed_identity("unlink-ack-once-client@127.0.0.1", 1);
     let local = domain.mint_pid(11, 0).unwrap();
     let remote = ErlPid::new(Atom::known("server@127.0.0.1"), 22, 0, 2);
     peer.dist_links.insert(local.clone(), remote.clone());
@@ -1496,10 +1496,10 @@ fn dynamic_client_requests_a_hidden_peer_assigned_name() {
 async fn monitor_exit_requires_the_recorded_watcher_before_retiring_channel() {
     // The VM owns its current incarnation before distribution peers and
     // external identities can retain leases for that visible pair.
-    let domain = distributed_identity("client@127.0.0.1", 1);
+    let domain = distributed_identity("monitor-exit-client@127.0.0.1", 1);
     let (mut peer, _server_connection) = connected_test_peer().await;
     let atom_table = Arc::new(AtomTable::default());
-    let local_node: Atom = "client@127.0.0.1".parse().unwrap();
+    let local_node: Atom = "monitor-exit-client@127.0.0.1".parse().unwrap();
     let remote_node: Atom = "server@127.0.0.1".parse().unwrap();
     let expected_watcher = ErlPid::new(local_node.clone(), 41, 0, 1);
     let wrong_watcher = ErlPid::new(local_node.clone(), 42, 0, 1);
