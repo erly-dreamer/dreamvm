@@ -44,7 +44,7 @@ fn main() {
             &[atom(row_atom), atom("f19_invalid_abs")],
         )
         .expect_ok();
-    let Term::Tuple(fields) =
+    let Term::Tuple(ref fields) =
         dreamvm_etf::owned_to_etf(value).expect("stacktrace result must be representable as ETF")
     else {
         panic!("expected stacktrace fixed-work result tuple");
