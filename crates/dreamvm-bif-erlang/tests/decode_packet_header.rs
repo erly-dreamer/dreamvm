@@ -140,5 +140,5 @@ fn raw_sized_pending_and_rejected_packets_keep_their_direct_bif_results() {
         .into_parts();
     assert_eq!(class, dreamvm_error::Class::Error);
     let reason = dreamvm_etf::owned_to_etf(reason).expect("project badarg reason");
-    assert!(matches!(reason, Term::Atom(atom) if atom.as_str() == "badarg"));
+    assert!(matches!(&reason, Term::Atom(atom) if atom.as_str() == "badarg"));
 }
