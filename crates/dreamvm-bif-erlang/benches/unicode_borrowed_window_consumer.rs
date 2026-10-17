@@ -117,23 +117,16 @@ fn main() {
     let expected_result_digest = digest_bytes(DIGEST_OFFSET, &expected);
 
     let mut harness = Harness::new();
-    for fixture in [
-        "otp/binary",
-        "otp/unicode_util",
-        "otp/unicode",
-        MODULE,
-    ] {
+    for fixture in ["otp/binary", "otp/unicode_util", "otp/unicode", MODULE] {
         harness
             .load_fixture(fixture)
             .unwrap_or_else(|error| panic!("{fixture}.beam must load: {error}"));
     }
 
-    let mut result_digest = 0;
+    let mut result_digest = 0_u64;
     let mut completed = 0;
     for _ in 0..ITERATIONS {
-        let result = black_box(&harness)
-            .call(MODULE, ENTRY, &args)
-            .expect_ok();
+        let result = black_box(&harness).call(MODULE, ENTRY, &args).expect_ok();
         let result = dreamvm_etf::owned_to_etf(result)
             .unwrap_or_else(|error| panic!("project Unicode result: {error}"));
         let Term::Binary(result) = &result else {
