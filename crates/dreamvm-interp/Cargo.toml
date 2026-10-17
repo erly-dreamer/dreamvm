@@ -9,6 +9,8 @@ description = "DREAM's BEAM bytecode interpreter and scheduler handoff layer"
 [features]
 # Owning Interp consumer for fixed real-BEAM binary-match rows; no forwarding.
 binary-match-admission-consumer = []
+# Fixed real-BEAM map-update consumer, independent of the measured candidate.
+map-update-effective-operands-consumer = []
 # Private Bif0 consumer of original lowered table hints; no forwarding.
 bif0-dispatch-hints = []
 # Private consumer wiring for the owning backend's scoped term component.
@@ -183,6 +185,11 @@ harness = false
 name = "binary_match_admission"
 harness = false
 required-features = ["binary-match-admission-consumer"]
+
+[[bench]]
+name = "map_update_effective_operands"
+harness = false
+required-features = ["map-update-effective-operands-consumer"]
 
 [lints.rust]
 # dreamvm-interp is safe Rust. The ADR 0009 unsafe deviation (the

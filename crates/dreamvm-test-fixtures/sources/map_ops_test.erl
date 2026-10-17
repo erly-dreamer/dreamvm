@@ -18,6 +18,8 @@
     assoc_guarded/3,
     flat_update_matrix/0,
     literal_compound_update/0,
+    literal_compound_update/1,
+    map_update_effective_operands_fixed_work/1,
     flat_promote/3,
     flat_gc_replace/2,
     gc_overlay/2,
@@ -1568,6 +1570,88 @@ literal_compound_update() ->
     Updated = id(Base#{{literal_key, [17, 23]} => {literal_value, [31, 47]}}),
     {Tag, [First, Second]} = maps:get({literal_key, [17, 23]}, Updated),
     {Tag, First, Second}.
+
+%% Keep the source map unknown to the compiler and every pair value distinct.
+literal_compound_update(Base0) ->
+    Base = id(Base0),
+    Updated = id(Base#{
+        cursor_key_00 => {cursor_value_00, 0},
+        cursor_key_01 => {cursor_value_01, 1},
+        cursor_key_02 => {cursor_value_02, 2},
+        cursor_key_03 => {cursor_value_03, 3},
+        cursor_key_04 => {cursor_value_04, 4},
+        cursor_key_05 => {cursor_value_05, 5},
+        cursor_key_06 => {cursor_value_06, 6},
+        cursor_key_07 => {cursor_value_07, 7},
+        cursor_key_08 => {cursor_value_08, 8},
+        cursor_key_09 => {cursor_value_09, 9},
+        cursor_key_10 => {cursor_value_10, 10},
+        cursor_key_11 => {cursor_value_11, 11},
+        cursor_key_12 => {cursor_value_12, 12},
+        cursor_key_13 => {cursor_value_13, 13},
+        cursor_key_14 => {cursor_value_14, 14},
+        cursor_key_15 => {cursor_value_15, 15}
+    }),
+    Updated.
+
+%% Both runtimes use this fixture entry for the same checked fixed-work rows.
+-define(MAP_UPDATE_EFFECTIVE_OPERANDS_ITERATIONS, 8192).
+
+map_update_effective_operands_fixed_work(Row) ->
+    {Run, Expected, BaseEntries, ResultMapSize} =
+        map_update_effective_operands_workload(Row),
+    Completed = map_update_effective_operands_repeat(
+        ?MAP_UPDATE_EFFECTIVE_OPERANDS_ITERATIONS, Run, Expected, 0
+    ),
+    ?MAP_UPDATE_EFFECTIVE_OPERANDS_ITERATIONS = Completed,
+    Digest = erlang:phash2({atom_to_list(Row), Completed, Expected}),
+    {Completed, Digest, BaseEntries, ResultMapSize}.
+
+map_update_effective_operands_workload('literal-control') ->
+    Expected = {literal_value, 31, 47},
+    {fun map_ops_test:literal_compound_update/0, Expected, not_returned,
+     not_returned};
+map_update_effective_operands_workload('literal-values-16') ->
+    Base = map_update_effective_operands_fixed_base(),
+    2 = maps:size(Base),
+    Expected = Base#{
+        cursor_key_00 => {cursor_value_00, 0},
+        cursor_key_01 => {cursor_value_01, 1},
+        cursor_key_02 => {cursor_value_02, 2},
+        cursor_key_03 => {cursor_value_03, 3},
+        cursor_key_04 => {cursor_value_04, 4},
+        cursor_key_05 => {cursor_value_05, 5},
+        cursor_key_06 => {cursor_value_06, 6},
+        cursor_key_07 => {cursor_value_07, 7},
+        cursor_key_08 => {cursor_value_08, 8},
+        cursor_key_09 => {cursor_value_09, 9},
+        cursor_key_10 => {cursor_value_10, 10},
+        cursor_key_11 => {cursor_value_11, 11},
+        cursor_key_12 => {cursor_value_12, 12},
+        cursor_key_13 => {cursor_value_13, 13},
+        cursor_key_14 => {cursor_value_14, 14},
+        cursor_key_15 => {cursor_value_15, 15}
+    },
+    {fun() -> map_ops_test:literal_compound_update(Base) end, Expected, 2,
+     maps:size(Expected)};
+map_update_effective_operands_workload('runtime-smallint') ->
+    Base = map_update_effective_operands_fixed_base(),
+    2 = maps:size(Base),
+    Key = 42,
+    Value = 99,
+    Expected = Base#{Key => Value},
+    {fun() -> map_ops_test:assoc_key(Base, Key, Value) end, Expected, 2,
+     maps:size(Expected)}.
+
+map_update_effective_operands_repeat(0, _Run, _Expected, Completed) ->
+    Completed;
+map_update_effective_operands_repeat(Remaining, Run, Expected, Completed) ->
+    Expected = Run(),
+    map_update_effective_operands_repeat(Remaining - 1, Run, Expected,
+                                         Completed + 1).
+
+map_update_effective_operands_fixed_base() ->
+    #{fixed_base_a => 11, fixed_base_b => 22}.
 
 %% Untyped tails retain the map BIF call rather than a put_map opcode.
 

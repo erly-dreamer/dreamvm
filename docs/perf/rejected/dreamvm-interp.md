@@ -256,3 +256,115 @@
   change reducing CPU or cycles without moving cost to other common rows.
   There is no fixed percentage threshold; compare the complete baseline and
   candidate with the same fixed inputs and A/A controls.
+
+## Effective activated map-update scan cursor
+
+- **Idea:** Cache the position of the first unresolved activated source, key,
+  or value while an ordinary map update is resumed. The candidate stored this
+  position in both the resident map-update holder and its owner-flight form;
+  the baseline rescanned the effective source and selected key/value order on
+  each attempt.
+- **Verdict:** `inconclusive`. The measured rows did not establish a faster
+  complete interpreter invocation. One row reduced instructions consistently,
+  but its CPU and cycle results were mixed; the runtime-value control used more
+  instructions in every pair. Keep the fixed real-BEAM consumer for future
+  comparisons, but do not retain the cursor on this evidence.
+- **Evidence:** Measured 2026-10-17 against the same captured source and fixed
+  inputs, with the candidate feature disabled and enabled. Both peers were
+  ordinary optimized `dreamvm-interp` benchmark executables. The normalized
+  Cargo compiler-artifact graphs each contained 407 records and matched after
+  removing only `dreamvm-interp/map-update-effective-operand-cursor`. The
+  owning interpreter library was opt-level 3, with `test=false`, debug
+  assertions off and no test-observability or fault-injection feature.
+  The frozen benchmark ELF SHA-256 values were:
+
+  | Peer | ELF SHA-256 |
+  | --- | --- |
+  | Feature off | `516bc9e2d38d7541f70d45d365c90faab91665a6a535df7c76d248d126493f72` |
+  | Feature on | `cedb0bc75091dde33d0deb502358b605c72e0a66647f9d505666f8f9baebdc03` |
+
+  ```sh
+  cargo bench -p dreamvm-interp --bench map_update_effective_operands \
+    --features map-update-effective-operands-consumer --no-run \
+    --message-format=json-render-diagnostics -j 2
+  cargo bench -p dreamvm-interp --bench map_update_effective_operands \
+    --features map-update-effective-operands-consumer,map-update-effective-operand-cursor \
+    --no-run --message-format=json-render-diagnostics -j 2
+  python3 scripts/perf-fixed-compare.py \
+    --baseline <frozen-feature-off-ELF> --candidate <frozen-feature-on-ELF> \
+    --cpu 1 --output <row.json> --reps 7 --peak-rss \
+    --task-cpu wait4-total --env RUST_LOG=warn \
+    --env TMPDIR=/home/dhedlund/dream-slot-4-disk/tmp -- <row>
+  ```
+
+  The owning `map_update_effective_operands` consumer starts a complete
+  `Harness`, loads the committed `map_ops_test` fixture, and makes one module
+  entry for the selected row. The BEAM function performs 8,192 updates and
+  checks every complete result before returning a count and digest. Each timed
+  process therefore includes VM and scheduler setup, fixture loading, the
+  checked BEAM loop, result validation and process shutdown. The rows are
+  `literal-control` (a compound literal update), `literal-values-16` (sixteen
+  distinct compound values added to a two-entry map, with the full 18-entry
+  result checked), and `runtime-smallint` (a runtime key/value control, with
+  the full three-entry result checked). The pinned-OTP escript uses the same
+  fixture runner. All three rows on both frozen peers matched fresh OTP 29.0.5
+  output; the timed executions exited successfully.
+
+  Each row was measured in two blocks. Every block had seven same-peer A/A
+  pairs and seven interleaved feature-off/feature-on A/B pairs; the table
+  reports all fourteen A/B pairs pooled per row. No samples were excluded.
+  Percentages are paired medians of `(on / off - 1) * 100`; signs count
+  feature-on pairs that were lower/higher, with no ties. CPU is the measured
+  child's wait4 user-plus-system CPU total. Instructions and cycles came from
+  the fixed comparison runner, and peak RSS is the measured child maximum.
+  Values are not wall time or throughput.
+
+  | Row | Child CPU | Instructions | Cycles | Peak RSS |
+  | --- | ---: | ---: | ---: | ---: |
+  | `literal-control` | +0.023235% (6/8) | +0.035639% (1/13) | -0.055420% (8/6) | -0.203089% (9/5) |
+  | `literal-values-16` | -0.160872% (8/6) | -0.164287% (14/0) | -0.014476% (7/7) | -0.234975% (10/4) |
+  | `runtime-smallint` | -0.342620% (9/5) | +0.042185% (0/14) | -0.229473% (11/3) | -0.037836% (7/7) |
+
+  The separate same-peer A/A controls, pooled over fourteen pairs per row,
+  were:
+
+  | Row | Child CPU | Instructions | Cycles | Peak RSS |
+  | --- | ---: | ---: | ---: | ---: |
+  | `literal-control` | +0.048985% (6/8) | +0.010645% (5/9) | +0.108655% (4/10) | -0.476678% (12/2) |
+  | `literal-values-16` | -0.030168% (7/7) | +0.001491% (5/9) | +0.066060% (7/7) | +0.393484% (2/12) |
+  | `runtime-smallint` | -0.035202% (7/7) | +0.000464% (5/9) | -0.030344% (7/7) | +0.127500% (5/9) |
+
+  The host was Linux 7.2.2 x86_64 with glibc 2.44 and an Intel Core Ultra 9
+  285HX. Runs were pinned to CPU 1, whose only sibling was CPU 1, under the
+  `powersave` governor. The initial two-second CPU sample showed 2.45% busy;
+  the later block had a one-second host monitor on CPU 0. Frequency and load
+  varied, and one-second samples cannot rule out brief per-run contention.
+  All children used `RUST_LOG=warn` and the same on-disk `TMPDIR`. No
+  user/system split or wall-time result was collected.
+
+  An earlier layout probe covered eight types. In its unit-test composition,
+  `ResidentMapUpdateHolder`, its `Option`, the owner-flight type and its
+  `Option` each measured 2,768 bytes off and 2,776 bytes on; the test-composed
+  `ProcessImpl<LatencyPolicy>` measured 34,384/34,392 bytes and its owner flight
+  34,344/34,352 bytes. A separate ordinary-library integration probe measured
+  `ProcessImpl` at 34,376/34,384 bytes and
+  `ProcessImplOwnerTransfer<LatencyPolicy>` at 34,336/34,344 bytes. All had
+  eight-byte alignment. The unit figures include test-only state, and these
+  historical type sizes are not RSS or allocator measurements.
+
+  The complete measured candidate range remains available in the verified
+  external bundle
+  `/home/dhedlund/audrey/dreamvm/orchestration/slot-4-f5-source-preservation-2026-10-17/agent-slot-4-f5-full.bundle`
+  (SHA-256
+  `e198ec06d15d5dc663556d51437a76a8dbe039025bf2b295a5d57c83fbf038a7`).
+  The source change added a scalar position to the resident holder and its
+  owner-flight carrier. Starting at the source operand, the scan follows the
+  existing selected key/value order, advances over resident or already
+  resolved roles, and remains parked on the first unresolved activated role
+  until its existing publication path resolves it. This does not change
+  operand order or map-update effects; the added field also changes process
+  owner layout.
+- **Reopen when:** A lower-noise comparison of the complete VM-entry consumer
+  shows a repeatable CPU or cycle reduction without moving cost to the control
+  or other populated rows. There is no fixed percentage threshold; include
+  same-peer controls and the layout cost in any new comparison.

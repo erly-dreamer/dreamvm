@@ -3562,6 +3562,15 @@ and reduction budget also escape as produced progress. Nonfitting point roots
 stay inventoried with their original receipt. Other map BIF completion modes
 retain their original settlement.
 
+The private `map-update-effective-operands-consumer` feature enables the
+`map_update_effective_operands` fixed-work bench. Each row enters the committed
+`map_ops_test` fixture through the owning `Harness` and runs 8,192 checked
+map-update calls in BEAM. The literal-values row inserts sixteen distinct
+compound values into a two-entry base and checks the complete 18-entry result;
+the runtime-smallint row checks its complete three-entry result. A literal
+compound-update row provides the control. The pinned-OTP escript invokes the
+same fixture runner, so both consumers share the same fixed inputs and checks.
+
 The scoped term-control consumer lends the original ProcessImpl and current
 ProcessTermScope through ProcessTermContext. Its typed site selects only the
 original instruction's primitive family; operands come from the retained
