@@ -20,6 +20,13 @@ use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 const DEFAULT_BYTES_PER_RED: u32 = 10;
 const REDUCTIONS_PER_SLICE: usize = 4_000;
 
+/// Write a float in jiffy's bundled Ryu layout: shortest round-trip digits
+/// that always carry a decimal point or exponent, with `-0.0` written as `0.0`.
+fn write_float(out: &mut Vec<u8>, value: f64) -> std::io::Result<()> {
+    let value = if value == 0.0 { 0.0 } else { value };
+    out.write_all(dreamvm_term::format_float(value).as_bytes())
+}
+
 fn try_clone_bytes(bytes: &[u8]) -> Result<Vec<u8>, YieldingResumeFailure> {
     let mut retained = Vec::new();
     retained
@@ -504,7 +511,7 @@ impl EncodeContinuation {
             match number {
                 RegionSetNumber::Small(value) => write!(self.out, "{value}"),
                 RegionSetNumber::BigInt(value) => write!(self.out, "{value}"),
-                RegionSetNumber::Float(value) => write!(self.out, "{value}"),
+                RegionSetNumber::Float(value) => write_float(&mut self.out, value),
             }
             .expect("writing to Vec cannot fail");
             self.out.push(b'"');
@@ -549,7 +556,7 @@ impl EncodeContinuation {
                         RegionSetNumber::Small(value) => write!(self.out, "{value}"),
                         RegionSetNumber::BigInt(value) => write!(self.out, "{value}"),
                         RegionSetNumber::Float(value) if value.is_finite() => {
-                            write!(self.out, "{value}")
+                            write_float(&mut self.out, value)
                         }
                         RegionSetNumber::Float(_) => {
                             return Self::raise_invalid(context, "invalid_ejson", root).map(Some);

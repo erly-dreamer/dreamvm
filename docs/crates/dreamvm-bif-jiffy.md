@@ -122,10 +122,9 @@ is one `O(k)` operation for `k` key bytes. Removing these remaining indivisible
 steps requires resumable numeric and map builders, plus incremental key
 hashing, rather than a second JSON value tree here.
 
-The one known value-level formatting difference is finite floats: DREAM uses
-`serde_json`'s ryu formatter, while jiffy uses its own variant. Some equivalent
-numbers therefore have different JSON spellings, such as exponent notation
-versus a full decimal form.
+Finite floats are written with the same shortest round-trip layout as jiffy's
+bundled Ryu (`dreamvm_term::format_float`): `1.0`, `1.0e300`, `1.0e-5`, with
+`-0.0` written as `0.0`. The same spelling is used for float object keys.
 
 The provider registers the four MFAs through the canonical `#[bif]` inventory.
 These exports are runtime integration seams, not part of the application-facing

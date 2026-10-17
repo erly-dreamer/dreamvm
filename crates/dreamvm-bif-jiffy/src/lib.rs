@@ -10,9 +10,8 @@
 //! The selected provider registers these functions through the BIF inventory.
 //! It retains process values as opaque roots while encoding and decoding in
 //! bounded continuation slices. Unknown options raise `badarg`; malformed JSON
-//! raises jiffy's position and fault-atom reason. Finite float output uses
-//! serde_json's formatter, so some equivalent values have a different decimal
-//! spelling from jiffy.
+//! raises jiffy's position and fault-atom reason. Floats are written in jiffy's
+//! shortest round-trip layout.
 
 mod selected;
 
