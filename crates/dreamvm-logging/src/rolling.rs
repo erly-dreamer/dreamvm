@@ -79,11 +79,17 @@ impl Inner {
     /// Roll the active file aside and open a fresh one.
     ///
     /// `vm.log` -> `vm.log.1`, shifting existing archives up and dropping any
-    /// beyond `max_no_files - 1` archives. Best-effort on the rename/remove
-    /// syscalls: a failure to shift one archive must not lose the active
-    /// write, so errors on the housekeeping renames are swallowed (the worst
-    /// case is one extra/old archive lingering, never a dropped log line).
-    fn roll(&mut self) -> io::Result<()> {
+    /// beyond `max_no_files - 1` archives. A roll that fails (EMFILE, ENOSPC,
+    /// EACCES) must not mute logging or keep eating archives on every later
+    /// line: the current handle stays in use and the byte count restarts, so
+    /// the next attempt is one cap away.
+    fn roll(&mut self) {
+        if self.try_roll().is_err() {
+            self.written = 0;
+        }
+    }
+
+    fn try_roll(&mut self) -> io::Result<()> {
         let archives = self.max_no_files.saturating_sub(1);
         if archives == 0 {
             // Only the active file is kept: truncate-by-reopen (drop the old
@@ -112,9 +118,12 @@ impl Inner {
             let _ = fs::rename(&from, &to);
         }
 
-        // Active file -> vm.log.1, then reopen a fresh active file.
-        let first = archive_path(&self.path, 1);
-        fs::rename(&self.path, &first)?;
+        // Active file -> vm.log.1, then reopen a fresh active file. An active
+        // file that an operator already moved away has nothing to archive.
+        match fs::rename(&self.path, archive_path(&self.path, 1)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
         self.file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -138,7 +147,7 @@ impl Write for Inner {
         // or below max_no_bytes (except a single line larger than the cap,
         // which is always written whole -- we never split a log record).
         if self.written > 0 && self.written + buf.len() as u64 > self.max_no_bytes {
-            self.roll()?;
+            self.roll();
         }
         let n = self.file.write(buf)?;
         self.written += n as u64;
@@ -210,6 +219,41 @@ mod tests {
         assert!(
             !archive_path(&path, 3).exists(),
             "vm.log.3 must NOT exist (capped at max_no_files=3)"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_vanished_active_file_is_recreated_without_burning_archives() {
+        let dir = temp_dir("vanished");
+        let path = dir.join("vm.log");
+        let roller = RollingFile::new(&path, 10, 5).expect("open");
+        let line = b"aaaaa\n";
+        for _ in 0..3 {
+            roller.make_writer().write_all(line).expect("write");
+        }
+        let history = fs::read(archive_path(&path, 1)).expect("vm.log.1 exists");
+
+        // An operator (or `logrotate nocreate`) moves the active file away.
+        fs::remove_file(&path).expect("remove active");
+        for _ in 0..4 {
+            roller
+                .make_writer()
+                .write_all(line)
+                .expect("a missing active file must not mute logging");
+        }
+
+        assert!(path.exists(), "active file must be recreated");
+        let archived: Vec<_> = (1..5)
+            .filter(|n| archive_path(&path, *n).exists())
+            .collect();
+        assert!(
+            archived.len() >= 2,
+            "archived history must survive the missing active file; found {archived:?}"
+        );
+        assert!(
+            (1..5).any(|n| fs::read(archive_path(&path, n)).is_ok_and(|b| b == history)),
+            "pre-existing archive content must not be destroyed"
         );
         let _ = fs::remove_dir_all(&dir);
     }
