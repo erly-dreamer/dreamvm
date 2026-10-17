@@ -7,6 +7,7 @@ fn selected_derives_choose_the_dependency_owned_backend() {
     let cases = trybuild::TestCases::new();
     cases.pass("tests/ui-selected/selected_nested.rs");
     cases.pass("tests/ui-selected/selected_named_variant.rs");
+    cases.compile_fail("tests/ui-selected/term_untagged_removed.rs");
 }
 
 #[derive(Debug, PartialEq, dreamvm_nif::Encode, dreamvm_nif::Decode)]

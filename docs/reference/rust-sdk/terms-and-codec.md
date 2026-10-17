@@ -99,23 +99,6 @@ not from every type parameter. This matters when a field wrapper owns a wire
 format that is independent of its marker type. Recursive generic protocols
 remain supported.
 
-An untagged enum is available for a decode-only union of newtype variants:
-
-```rust
-#[derive(Decode)]
-#[term(untagged)]
-enum Inbound {
-    User(User),
-    Sequence(u64),
-}
-```
-
-Variants are tried in declaration order. Keep their shapes distinct: if two
-variants accept the same term, the first wins. Every variant must contain
-exactly one unnamed field. Deriving `Encode` is rejected because an untagged
-outgoing representation would be ambiguous. If nothing matches, decoding
-returns `ConvErrorKind::UnknownVariant`.
-
 ## Built-in shapes
 
 | Rust value | BEAM term |

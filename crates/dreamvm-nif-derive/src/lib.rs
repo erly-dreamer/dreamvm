@@ -43,8 +43,6 @@
 //! - An enum unit variant encodes to an atom. A variant with fields encodes to
 //!   a tagged tuple `{tag, ...}`; a named variant defaults to `{tag, #{...}}`
 //!   unless `#[term(tuple)]` makes its fields positional.
-//! - `#[term(untagged)]` on an enum yields a decode-only union of newtype
-//!   variants, tried in declaration order. Their wire shapes must be distinct.
 //!
 //! Field and variant names follow canonical snake case: acronym runs stay
 //! together (`TCPReady` becomes `tcp_ready`) and raw-identifier prefixes are
@@ -185,20 +183,8 @@ struct TermAttrs {
     rename: Option<String>,
     tag: Option<String>,
     tuple: bool,
-    untagged: bool,
     default: bool,
     byte_list: bool,
-}
-
-impl TermAttrs {
-    fn is_empty(&self) -> bool {
-        self.rename.is_none()
-            && self.tag.is_none()
-            && !self.tuple
-            && !self.untagged
-            && !self.default
-            && !self.byte_list
-    }
 }
 
 fn parse_term_attrs(attrs: &[syn::Attribute]) -> syn::Result<TermAttrs> {
@@ -213,11 +199,6 @@ fn parse_term_attrs(attrs: &[syn::Attribute]) -> syn::Result<TermAttrs> {
                     return Err(meta.error("duplicate `tuple` option"));
                 }
                 out.tuple = true;
-            } else if meta.path.is_ident("untagged") {
-                if out.untagged {
-                    return Err(meta.error("duplicate `untagged` option"));
-                }
-                out.untagged = true;
             } else if meta.path.is_ident("default") {
                 if out.default {
                     return Err(meta.error("duplicate `default` option"));
@@ -241,7 +222,7 @@ fn parse_term_attrs(attrs: &[syn::Attribute]) -> syn::Result<TermAttrs> {
             } else {
                 return Err(meta.error(
                     "unknown `#[term(...)]` option; expected one of: `tuple`, \
-                     `tag = \"...\"`, `untagged`, `rename = \"...\"`, `default`, \
+                     `tag = \"...\"`, `rename = \"...\"`, `default`, \
                      `byte_list`",
                 ));
             }
@@ -307,14 +288,10 @@ fn validate_term_attribute_locations(input: &DeriveInput) -> syn::Result<()> {
     let container = parse_term_attrs(&input.attrs)?;
     match &input.data {
         Data::Struct(data) => {
-            if container.rename.is_some()
-                || container.default
-                || container.untagged
-                || container.byte_list
-            {
+            if container.rename.is_some() || container.default || container.byte_list {
                 return Err(syn::Error::new_spanned(
                     input,
-                    "a struct supports `#[term(tuple)]` or `#[term(tag = \"...\")]`; `rename`, `default`, and `byte_list` belong on fields, and `untagged` belongs on an enum",
+                    "a struct supports `#[term(tuple)]` or `#[term(tag = \"...\")]`; `rename`, `default`, and `byte_list` belong on fields",
                 ));
             }
             validate_field_attribute_locations(
@@ -331,18 +308,12 @@ fn validate_term_attribute_locations(input: &DeriveInput) -> syn::Result<()> {
             {
                 return Err(syn::Error::new_spanned(
                     input,
-                    "an enum container supports only `#[term(untagged)]`; put `rename` or `tuple` on individual variants",
+                    "an enum container takes no `#[term(...)]` options; put `rename` or `tuple` on individual variants",
                 ));
             }
             for variant in &data.variants {
                 let attrs = parse_term_attrs(&variant.attrs)?;
-                if container.untagged && !attrs.is_empty() {
-                    return Err(syn::Error::new_spanned(
-                        variant,
-                        "variants inside an untagged enum do not have tags or field-layout options",
-                    ));
-                }
-                if attrs.tag.is_some() || attrs.default || attrs.untagged || attrs.byte_list {
+                if attrs.tag.is_some() || attrs.default || attrs.byte_list {
                     return Err(syn::Error::new_spanned(
                         variant,
                         "an enum variant supports `#[term(rename = \"...\")]` and, for a named variant, `#[term(tuple)]`",
@@ -382,18 +353,13 @@ fn validate_field_attribute_locations(fields: &Fields, tuple_shaped: bool) -> sy
             ));
         }
         if tuple_shaped {
-            if attrs.rename.is_some()
-                || attrs.tag.is_some()
-                || attrs.tuple
-                || attrs.untagged
-                || attrs.default
-            {
+            if attrs.rename.is_some() || attrs.tag.is_some() || attrs.tuple || attrs.default {
                 return Err(syn::Error::new_spanned(
                     field,
                     "`rename` and `default` apply only to map fields; tuple fields are positional",
                 ));
             }
-        } else if attrs.tuple || attrs.tag.is_some() || attrs.untagged {
+        } else if attrs.tuple || attrs.tag.is_some() {
             return Err(syn::Error::new_spanned(
                 field,
                 "a map field supports `#[term(rename = \"...\")]` or `#[term(default)]`",
@@ -715,15 +681,6 @@ fn expand_encode(input: DeriveInput, target: ExpansionTarget) -> syn::Result<Tok
     let ident = &input.ident;
     let container = parse_term_attrs(&input.attrs)?;
     let nif_path = sdk_component_path(SdkComponent::Nif, target);
-
-    if container.untagged {
-        return Err(syn::Error::new_spanned(
-            ident,
-            "`#[term(untagged)]` supports decoding only because its output shape \
-             would be ambiguous. Remove `Encode` from the derive list, or use a \
-             tagged enum when values also need to be encoded.",
-        ));
-    }
 
     let mut generics = input.generics.clone();
     bound_codec_fields(

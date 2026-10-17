@@ -1,0 +1,5 @@
+error: unknown `#[term(...)]` option; expected one of: `tuple`, `tag = "..."`, `rename = "..."`, `default`, `byte_list`
+ --> tests/ui-selected/term_untagged_removed.rs:4:8
+  |
+4 | #[term(untagged)]
+  |        ^^^^^^^^
