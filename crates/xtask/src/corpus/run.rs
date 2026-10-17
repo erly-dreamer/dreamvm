@@ -541,9 +541,10 @@ fn split_at_test_root(corpus: &Path, file: &Path) -> Option<(PathBuf, String)> {
 /// `lib/kernel/test` suite, so scanning siblings too would start a node for 33
 /// suites whose cases never ask for one, on the back of code they never call.
 fn suite_needs_distribution(source: &str) -> bool {
-    const MARKERS: [&str; 5] = [
+    const MARKERS: [&str; 6] = [
         "?CT_PEER",
         "peer:start",
+        "slave:start",
         "test_server:start_node",
         "?START_NODE",
         "ct_slave:",
