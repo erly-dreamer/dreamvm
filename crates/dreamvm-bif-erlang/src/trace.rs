@@ -3794,16 +3794,18 @@ fn selected_trace_info_sessions(
         sessions.push((name, (id != SESSION_DEFAULT).then_some(id)));
     }
     sessions.sort_unstable_by_key(|(_, id)| (id.is_none(), id.unwrap_or_default()));
-    for (_, id) in &mut sessions {
-        if let Some(canonical_id) = *id {
-            *id = Some(
-                map.selected_session_handle(canonical_id)
-                    .ok_or(ExceptionSpec::Badarg)?
-                    .identity()
-                    .weak_id(),
-            );
-        }
-    }
+    // A row whose last strong handle was dropped awaits retirement by the run
+    // loop; like OTP, which unlists a session at destruction, report it absent.
+    sessions.retain_mut(|(_, id)| {
+        let Some(canonical_id) = *id else {
+            return true;
+        };
+        let Some(handle) = map.selected_session_handle(canonical_id) else {
+            return false;
+        };
+        *id = Some(handle.identity().weak_id());
+        true
+    });
     Ok(sessions)
 }
 
@@ -6856,6 +6858,23 @@ mod selected_profile_tests {
             snapshot.tracer,
             Some(dreamvm_resources::ResidentTraceInfoTracer::Process(ref pid)) if *pid == tracer
         ));
+    }
+
+    /// A session whose last strong handle is gone stays in the map until the
+    /// run loop drains its retirement; a listing must treat it as absent.
+    #[test]
+    fn session_listing_skips_a_row_awaiting_retirement() {
+        let mut map = SessionMap::default();
+        map.get_or_default_mut(SESSION_DEFAULT);
+        map.sessions.insert(
+            7,
+            TraceRegistry {
+                selected_session_handle: Some(std::sync::Weak::new()),
+                ..TraceRegistry::default()
+            },
+        );
+        let sessions = selected_trace_info_sessions(&map, |_, _| true).expect("listing succeeds");
+        assert_eq!(sessions, [(Atom::known("legacy"), None)]);
     }
 
     #[test]
