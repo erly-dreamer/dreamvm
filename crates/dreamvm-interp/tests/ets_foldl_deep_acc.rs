@@ -64,13 +64,12 @@ fn run_with_dict(function: &str) -> erly_etf::Term {
 /// with the same result checked by the pinned C BEAM.
 #[test]
 fn ets_basic_fixture_matches_pinned_otp() {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
-        .expect("pinned OTP installation");
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP installation");
     otp.require_pinned_version().expect("workspace OTP pin");
     otp.require_canonical_beam().expect("canonical C BEAM");
 
-    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../dreamvm-test-fixtures/fixtures");
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-test-fixtures/fixtures");
     #[cfg(unix)]
     let mut oracle = {
         let mut command = std::process::Command::new("timeout");
