@@ -124,6 +124,13 @@ retired owning-term callback and have been removed. The generated
 `tests/oracles/maps_oracle.toml` remains pinned OTP data for future
 selected-runtime oracle wiring, not an active Rust BIF-table test.
 
+The real `maps_yielding` fixture supplies the original million-entry map
+argument from pinned OTP's `maps_SUITE` to the direct large-map ETF decode
+regression. OTP prepares and exports that argument to test scratch; DREAM
+decodes the same bytes and reports its actual cardinality under the same
+one-minute cap. No large input data is committed. This qualifies valid-input
+acceptance, not map constructor or enumeration completion and fairness.
+
 Full-VM real BEAM probes in `crates/dreamvm/tests` cover point updates,
 enumeration order, and sustained map churn. Keep differential
 assertions on observable values and exception reasons, since OTP does

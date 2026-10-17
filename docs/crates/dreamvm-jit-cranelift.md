@@ -422,9 +422,17 @@ For other shortfalls, a leaf spills its activation at the exact `TestHeap` or
 distinct frame. Recursive regions use their existing per-activation unwind;
 process-aware regions return their precise process exit. Native prefixes are
 never replayed, and `AllocateHeap` does not open its Y frame until the
-reservation succeeds. The specialized list-filter shim fuses several
-reservation points, so it preflights the complete output and deopts without
-mutation when it does not fit.
+reservation succeeds.
+
+The legacy object-inspection recipe can emit a specialized list-filter
+helper call, but that helper has no selected runtime implementation or binding.
+The default execution-word integer producer rejects list read and construction
+instructions before admission; the process continues through ordinary bytecode.
+Optional scoped-term and prepared-effect products are independently default
+off and do not select that legacy helper. The real unsupported-head regression
+keeps an unsupported wrapper interpreted even when its module owns a valid
+scalar artifact. Object inspection does not establish runtime execution of the
+specialized recipe or a fused native filter fairness obligation.
 
 A native cross-module call uses whole-region replay for this boundary instead.
 An unwind record contains a module-relative instruction offset but no module
