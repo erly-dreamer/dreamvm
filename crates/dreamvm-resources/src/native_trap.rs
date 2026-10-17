@@ -77,28 +77,59 @@ impl<F> Drop for AccountedFuture<F> {
     }
 }
 
-/// Run `future` to completion on its own task, even if the caller is dropped.
+/// Whether a committed operation should outlive the process that admitted it.
 ///
 /// A host trap aborts its producer when the parked process dies. That is right
 /// for a wait with no effect yet (accept, recv, a command parked on a busy
 /// port), but wrong for a write that has been admitted: OTP hands such bytes to
 /// the driver queue before the caller waits, so a dying caller cannot truncate
-/// them. Wrapping the admitted part keeps the write whole; the caller sees
-/// `None` only if the detached task panicked or its runtime shut down.
+/// them. [`DetachPolicy::start`] runs the committed part on its own task, which
+/// the abort does not reach.
 ///
-/// The task starts when the returned future is first polled, which must happen
-/// inside a Tokio runtime (every host trap producer is).
+/// Decide at admission, on the scheduler thread: a call with no attributed
+/// process is driven to completion by `block_on` on the caller's own thread,
+/// nothing can retire it, and spawning there could deadlock a current-thread
+/// runtime whose only thread is blocked on that drive. Such a call runs inline.
 #[doc(hidden)]
-pub async fn run_detached<F>(future: F) -> Option<F::Output>
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    let future = AccountedFuture {
-        future: Some(Box::pin(future)),
-        context: dreamvm_alloc::capture_context(),
-    };
-    tokio::spawn(future).await.ok()
+#[derive(Clone, Copy)]
+pub struct DetachPolicy {
+    detach: bool,
+}
+
+impl DetachPolicy {
+    /// Capture whether the current call is a process-owned trap admission.
+    #[must_use]
+    pub fn at_admission() -> Self {
+        Self {
+            detach: async_bif::owning_pid_attribution().is_some(),
+        }
+    }
+
+    /// Run `future` to completion even if the returned future is dropped.
+    ///
+    /// The task starts immediately, on the current Tokio runtime, so a caller
+    /// retired before its producer is first polled still completes the work.
+    /// The result is `None` only if the task panicked or its runtime shut down.
+    /// Without a detaching policy or a current runtime the work runs inline.
+    pub fn start<F>(
+        self,
+        future: F,
+    ) -> Pin<Box<dyn Future<Output = Option<F::Output>> + Send + 'static>>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if self.detach => {
+                let task = handle.spawn(AccountedFuture {
+                    future: Some(Box::pin(future)),
+                    context: dreamvm_alloc::capture_context(),
+                });
+                Box::pin(async move { task.await.ok() })
+            }
+            _ => Box::pin(async move { Some(future.await) }),
+        }
+    }
 }
 
 /// Selected admission of one host-valued asynchronous operation.
@@ -161,7 +192,14 @@ impl ProducerExit {
 impl Drop for ProducerExit {
     fn drop(&mut self) {
         self.ended.store(true, Ordering::Release);
-        self.wake.wake();
+        if std::thread::panicking() {
+            // A wake callback that panics inside an unwind would abort the
+            // process. Contain it: the flag above is what the trap polls.
+            let wake = &self.wake;
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake.wake()));
+        } else {
+            self.wake.wake();
+        }
     }
 }
 
@@ -1153,32 +1191,19 @@ mod resume_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn detached_work_survives_the_death_of_its_trap_owner() {
-        let (started_tx, started) = tokio::sync::oneshot::channel();
         let (finished_tx, finished) = tokio::sync::oneshot::channel();
         async_bif::set_current_pid(test_pid());
-        let admitted = trap_future_resume_host(
-            async move {
-                run_detached(async move {
-                    started_tx.send(()).expect("observe committed write");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    finished_tx.send(()).expect("observe committed write");
-                })
-                .await
-            },
-            || None,
-            |_| return_ok(),
-            return_ok,
-        )
-        .expect("host trap admission");
+        let work = DetachPolicy::at_admission().start(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            finished_tx.send(()).expect("observe committed write");
+        });
+        let admitted = trap_future_resume_host(work, || None, |_| return_ok(), return_ok)
+            .expect("host trap admission");
         async_bif::clear_current_pid();
         let SelectedTrapAdmission::Trap(trap) = admitted else {
             panic!("attributed caller owns the trap");
         };
-        tokio::time::timeout(Duration::from_secs(2), started)
-            .await
-            .expect("committed work starts")
-            .expect("start signal");
-        // The caller dies while the committed work is still waiting.
+        // The caller dies before its producer has polled even once.
         drop(trap);
         tokio::time::timeout(Duration::from_secs(2), finished)
             .await

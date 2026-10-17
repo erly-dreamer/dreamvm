@@ -234,6 +234,18 @@ impl OwnedWriteHalf {
     }
 }
 
+impl OwnedWriteHalf {
+    /// Write without waiting. Variants without a non-blocking write report
+    /// `WouldBlock`, which sends the caller down the waiting path.
+    fn try_write(&self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.0.as_ref() {
+            Some(WriteHalfKind::Tcp(s)) => s.try_write(buf),
+            Some(WriteHalfKind::Unix(s)) => s.try_write(buf),
+            _ => Err(std::io::ErrorKind::WouldBlock.into()),
+        }
+    }
+}
+
 impl Drop for OwnedWriteHalf {
     fn drop(&mut self) {
         let Some(kind) = self.0.take() else {
@@ -1643,6 +1655,11 @@ pub(crate) struct SocketInner {
     /// connected socket cannot, because its halves live behind async mutexes a
     /// synchronous `gen_tcp:close/1` must not take.
     pub(crate) closed: Arc<std::sync::atomic::AtomicBool>,
+    /// Set (before [`Self::closed`]) when the close drops queued output: a
+    /// `send_timeout_close` expiry or an abortive `{linger, {true, 0}}` close.
+    /// A committed write blocked on a silent peer ends on seeing both flags;
+    /// an ordinary close lets it finish, as OTP flushes the queue first.
+    pub(crate) discard_output: Arc<std::sync::atomic::AtomicBool>,
     /// Dup of the underlying TCP socket fd, captured before `into_split`.
     /// Used by `inet:setopts/2` and `inet:getopts/2` to apply and read kernel
     /// socket options synchronously via `socket2::SockRef` without needing to
@@ -2734,6 +2751,7 @@ impl SocketState {
                 read_handoff: Arc::new(tokio::sync::Notify::new()),
                 write_half: Arc::new(TokioMutex::new(Some(write_half))),
                 shutdown: Arc::new(tokio::sync::Notify::new()),
+                discard_output: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 closed,
                 socket_fd,
                 peer_addr,
@@ -4203,8 +4221,8 @@ fn socket_send_command(
     command_bytes: Option<usize>,
 ) -> impl std::future::Future<Output = Result<(), std::io::Error>> + Send + 'static + use<> {
     let inner = inner.clone();
+    let policy = dreamvm_resources::native_trap::DetachPolicy::at_admission();
     async move {
-        use tokio::io::AsyncWriteExt;
         // Host trap admission completes before this future can be polled.
         // Admit output once, before waiting for the existing writer lock.
         inner.preflight_io(IoDirection::Write)?;
@@ -4212,57 +4230,107 @@ fn socket_send_command(
         if let (Some(source), Some(bytes)) = (inner.port_activity.as_ref(), command_bytes) {
             source.record_driver_output(bytes);
         }
-        // A close ends the wait whether the writer lock or the kernel buffer
-        // is what it is parked on; the descriptor then drops with this future.
-        let sending = async {
-            let mut wh = inner.write_half.lock().await;
-            inner.preflight_io(IoDirection::Write)?;
-            match &mut *wh {
-                Some(s) => {
-                    let n = data.len();
-                    let mut written = 0;
-                    while written < n {
-                        match s.write(&data[written..]).await {
-                            Ok(0) => {
-                                return Err(inner
-                                    .finish_io_error(
-                                        IoDirection::Write,
-                                        std::io::Error::new(
-                                            std::io::ErrorKind::WriteZero,
-                                            "socket write returned zero",
-                                        ),
-                                        IoErrorDelivery::PassiveCurrent,
-                                    )
-                                    .0);
-                            }
-                            Ok(bytes) => {
-                                written += bytes;
-                                pending.written(bytes);
-                            }
-                            Err(error) => {
-                                return Err(inner
-                                    .finish_io_error(
-                                        IoDirection::Write,
-                                        error,
-                                        IoErrorDelivery::PassiveCurrent,
-                                    )
-                                    .0);
-                            }
-                        }
-                    }
-                    Ok(())
-                }
-                None => Err(std::io::Error::new(
-                    std::io::ErrorKind::NotConnected,
-                    "socket is closed",
-                )),
-            }
+        // A close ends the wait for the writer lock. It also ends the caller's
+        // wait for the write itself, but not the write: see `write_committed`.
+        let mut wh = tokio::select! {
+            wh = Arc::clone(&inner.write_half).lock_owned() => wh,
+            () = socket_closed_signal(&inner) => return Err(socket_closed_error()),
         };
+        inner.preflight_io(IoDirection::Write)?;
+        let Some(half) = wh.as_ref() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "socket is closed",
+            ));
+        };
+        // Most sends fit the kernel buffer: finish them here with no task.
+        let mut written = 0;
+        while written < data.len() {
+            match half.try_write(&data[written..]) {
+                Ok(0) => return Err(write_zero(&inner)),
+                Ok(bytes) => {
+                    written += bytes;
+                    pending.written(bytes);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(write_failed(&inner, error)),
+            }
+        }
+        if written == data.len() {
+            return Ok(());
+        }
+        // The kernel buffer is full and some or none of the bytes went out.
+        // Like OTP's driver queue the remainder outlives a sender that dies,
+        // so it runs on its own task (see `DetachPolicy`); a close ends only
+        // this caller's wait for it.
+        let task = policy.start(write_committed(inner.clone(), wh, data, written, pending));
         tokio::select! {
-            result = sending => result,
+            result = task => result.unwrap_or_else(|| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "send task ended",
+                ))
+            }),
             () = socket_closed_signal(&inner) => Err(socket_closed_error()),
         }
     }
+}
+
+fn write_zero(inner: &SocketInner) -> std::io::Error {
+    write_failed(
+        inner,
+        std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            "socket write returned zero",
+        ),
+    )
+}
+
+fn write_failed(inner: &SocketInner, error: std::io::Error) -> std::io::Error {
+    inner
+        .finish_io_error(IoDirection::Write, error, IoErrorDelivery::PassiveCurrent)
+        .0
+}
+
+/// Finish an accepted send once the kernel buffer filled, holding the writer.
+///
+/// Ends early only when a close has asked for queued output to be dropped, in
+/// which case the write half is released so the peer sees the close. An
+/// ordinary close lets it finish, as OTP flushes the queue first.
+async fn write_committed(
+    inner: SocketInner,
+    mut wh: tokio::sync::OwnedMutexGuard<Option<OwnedWriteHalf>>,
+    data: Vec<u8>,
+    mut written: usize,
+    mut pending: PendingSocketSend,
+) -> Result<(), std::io::Error> {
+    use tokio::io::AsyncWriteExt;
+    let Some(s) = wh.as_mut() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "socket is closed",
+        ));
+    };
+    while written < data.len() {
+        let step = tokio::select! {
+            result = s.write(&data[written..]) => Some(result),
+            () = output_discarded(&inner) => None,
+        };
+        match step {
+            None => {
+                wh.take();
+                return Err(socket_closed_error());
+            }
+            Some(Ok(0)) => return Err(write_zero(&inner)),
+            Some(Ok(bytes)) => {
+                written += bytes;
+                pending.written(bytes);
+            }
+            Some(Err(error)) => return Err(write_failed(&inner, error)),
+        }
+    }
+    Ok(())
 }
 
 // tcp_reply_data tests deliver=port before its passive async-term branch.
@@ -5208,6 +5276,21 @@ pub(crate) async fn socket_recv_http(
 ///
 /// OTP: `gen_tcp:close/1`.
 pub fn socket_close(inner: &SocketInner) {
+    // OTP: a close with `{linger, {true, 0}}` resets the connection and drops
+    // the queue (`inet_drv.c` `tcp_inet_close`/`inet_stop`), so it too must
+    // reach a writer parked on a silent peer.
+    let abortive = inner.socket_fd.owned_fd().is_some_and(|fd| {
+        socket2::SockRef::from(&fd)
+            .linger()
+            .ok()
+            .flatten()
+            .is_some_and(|duration| duration.is_zero())
+    });
+    if abortive {
+        inner
+            .discard_output
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     // Set the durable state BEFORE broadcasting: a waiter that registers after
     // the notification reads the flag instead, so no order of the two loses the
     // close. See `SocketInner::closed`.
@@ -5220,6 +5303,34 @@ pub fn socket_close(inner: &SocketInner) {
     inner.shutdown.notify_waiters();
     // The halves drop when the last Arc clone of SocketInner releases after
     // the resource table entry is removed by the caller.
+}
+
+/// Close a socket and discard any output still queued behind a stalled peer.
+///
+/// OTP: `tcp_inet_send_timeout` with `send_timeout_close` calls
+/// `tcp_desc_close`, which closes the descriptor and drops the queue.
+pub fn socket_close_discarding(inner: &SocketInner) {
+    inner
+        .discard_output
+        .store(true, std::sync::atomic::Ordering::Release);
+    socket_close(inner);
+}
+
+/// Resolve once a close has asked for queued output to be dropped.
+async fn output_discarded(inner: &SocketInner) {
+    loop {
+        let closed = inner.shutdown.notified();
+        tokio::pin!(closed);
+        closed.as_mut().enable();
+        if inner.closed.load(std::sync::atomic::Ordering::Acquire)
+            && inner
+                .discard_output
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        closed.await;
+    }
 }
 
 /// The error a closed socket reports to a receive, in flight or not.
@@ -6407,6 +6518,75 @@ mod tests {
             normalized_terminal(IoDirection::Read, ConnectionAborted, false, false),
             None
         );
+    }
+
+    /// Build a send future the way a trap admits it: attributed to a process.
+    fn attributed_send(
+        inner: &SocketInner,
+        data: Vec<u8>,
+    ) -> impl Future<Output = std::io::Result<()>> + Send + 'static + use<> {
+        let pid = dreamvm_term::VmIdentityDomain::new()
+            .mint_pid(1, 0)
+            .expect("pid");
+        dreamvm_resources::async_bif::set_current_pid(pid);
+        let sending = socket_send(inner, data);
+        dreamvm_resources::async_bif::clear_current_pid();
+        sending
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_timeout_close_ends_a_write_blocked_on_a_silent_peer() {
+        use tokio::io::AsyncReadExt;
+        let (inner, mut peer) = loopback_pair_inner().await;
+        let total = 256 * 1024 * 1024;
+        let sending = attributed_send(&inner, vec![0xAA; total]);
+        let timed_out = tokio::time::timeout(std::time::Duration::from_millis(200), sending).await;
+        assert!(timed_out.is_err(), "the peer is not reading");
+        socket_close_discarding(&inner);
+
+        // `inner` stays alive, as a registry entry would: only the abort can
+        // hand the peer its EOF, and it must do so without the whole payload.
+        let mut received = 0usize;
+        let mut chunk = vec![0u8; 1 << 20];
+        let eof = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match peer.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => received += n,
+                }
+            }
+        })
+        .await;
+        assert!(eof.is_ok(), "the peer never saw the close");
+        assert!(received < total, "the discarded output was still delivered");
+        drop(inner);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sender_that_dies_waiting_for_the_writer_lock_sends_nothing() {
+        use tokio::io::AsyncReadExt;
+        let (inner, mut peer) = loopback_pair_inner().await;
+        let first = tokio::spawn(attributed_send(&inner, vec![0xAA; 16 * 1024 * 1024]));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let second = tokio::spawn(attributed_send(&inner, vec![0xBB; 16]));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // The second sender's process dies while queued behind the first.
+        second.abort();
+        let _ = second.await;
+
+        let mut seen = Vec::new();
+        let mut chunk = vec![0u8; 1 << 20];
+        while let Ok(Ok(n)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), peer.read(&mut chunk)).await
+        {
+            if n == 0 {
+                break;
+            }
+            seen.extend_from_slice(&chunk[..n]);
+        }
+        first.await.expect("first sender").expect("first send");
+        assert_eq!(seen.len(), 16 * 1024 * 1024, "only the first write is sent");
+        assert!(!seen.contains(&0xBB));
     }
 
     async fn loopback_pair_inner() -> (SocketInner, tokio::net::TcpStream) {

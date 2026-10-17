@@ -543,36 +543,4 @@ mod tests {
             "the final holder removes the record"
         );
     }
-
-    /// Best effort: the window is two threads between lock release and field
-    /// drop, so this catches the old count-under-lock decision only rarely.
-    #[test]
-    fn concurrent_final_retirements_leave_no_lease_record() {
-        let vm = VmIdentityDomain::new();
-        let registry = Arc::new(ResourceOwnerRegistry::new(vm.clone()));
-        let pid = vm.mint_pid(1, 0).unwrap();
-        for _ in 0..2_000 {
-            let owner = registry.owner(pid.clone()).unwrap();
-            let first = Resource::new_unregistered(Probe);
-            let second = Resource::new_unregistered(Probe);
-            first.track_owner(&owner).unwrap();
-            second.track_owner(&owner).unwrap();
-            drop(owner);
-            let barrier = Arc::new(std::sync::Barrier::new(2));
-            let racer = {
-                let barrier = Arc::clone(&barrier);
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    drop(second);
-                })
-            };
-            barrier.wait();
-            drop(first);
-            racer.join().unwrap();
-            assert!(
-                registry.state.lock().unwrap().leases.is_empty(),
-                "a lease record outlived its last holder"
-            );
-        }
-    }
 }

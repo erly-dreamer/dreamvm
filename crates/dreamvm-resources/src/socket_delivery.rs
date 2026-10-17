@@ -1993,10 +1993,19 @@ impl SocketDeliveryRegistry {
 
         drop(reg);
         // Settle outside the registry lock: completion runs the scheduler wake.
+        // Every receipt settles even if one wake panics; the first panic is
+        // re-raised once all are done.
+        let mut first_panic = None;
         for pending in discarded {
-            if let PreparedSocketNoticeKind::Closed { receipt } = pending.notice {
-                receipt.complete();
+            if let PreparedSocketNoticeKind::Closed { receipt } = pending.notice
+                && let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| receipt.complete()))
+            {
+                first_panic.get_or_insert(incident);
             }
+        }
+        if let Some(incident) = first_panic {
+            std::panic::resume_unwind(incident);
         }
         out
     }
@@ -4152,6 +4161,36 @@ mod tests {
         );
         assert_eq!(reg.pending_passive_count.load(Ordering::Relaxed), 0);
         assert!(receipt.is_published(), "a discarded Closed receipt settles");
+    }
+
+    #[test]
+    fn a_panicking_wake_does_not_strand_the_other_discarded_receipts() {
+        let reg = Arc::new(test_registry());
+        let owner = test_pid(&reg, 42);
+        let receipts: Vec<_> = (1..=2)
+            .map(|n| {
+                let port = reg.identity_domain.mint_port(n).expect("local port");
+                let (closed, receipt) =
+                    SocketDeliveryRegistry::prepare_tcp_closed_notice(&reg, owner.clone(), port)
+                        .unwrap();
+                closed.commit();
+                receipt
+            })
+            .collect();
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&wakes);
+        reg.register_waker(Arc::new(move || {
+            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("deliberate wake panic");
+            }
+        }));
+        let drained = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            reg.drain_where_with_driver_home(|_| DrainDisposition::Discard, None)
+        }));
+
+        assert!(drained.is_err(), "the first wake panic is re-raised");
+        assert!(receipts.iter().all(ClosedSocketNoticeReceipt::is_published));
     }
 
     #[test]

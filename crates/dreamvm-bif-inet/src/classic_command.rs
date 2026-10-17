@@ -1,6 +1,8 @@
 //! Original classic driver command source, dormant until Home admission.
 
-use crate::resource::{FrameMode, PacketMode, SocketInner, socket_close, socket_send_port_command};
+use crate::resource::{
+    FrameMode, PacketMode, SocketInner, socket_close_discarding, socket_send_port_command,
+};
 use dreamvm_resources::port_profile::PortActivitySource;
 use dreamvm_term::ResourceRef;
 
@@ -230,7 +232,7 @@ impl PreparedClassicTcpCommand {
                                         .exit_on_close
                                         .load(std::sync::atomic::Ordering::Relaxed)
                                         != 0;
-                                    socket_close(&inner);
+                                    socket_close_discarding(&inner);
                                     return Disposition::Reply {
                                         result: Err(erly_symbols::Atom::known("timeout")),
                                         close: (active && exit)

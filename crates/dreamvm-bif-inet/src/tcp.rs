@@ -71,14 +71,14 @@ use crate::http_parser::{HttpUri, HttpVersion};
 
 use crate::resource::{
     AcceptedStream, Endpoint, FrameMode, ListenerCell, ListenerKind, ListenerState, PacketMode,
-    SocketInner, SocketState, listener_accept, listener_close, socket_close, socket_local_addr,
-    socket_peer_addr, socket_recv, socket_recv_framed, socket_recv_http, socket_set_broadcast,
-    socket_set_dontroute, socket_set_ipv6_v6only, socket_set_keepalive, socket_set_keepcnt,
-    socket_set_keepidle, socket_set_keepintvl, socket_set_linger, socket_set_nodelay,
-    socket_set_nopush, socket_set_priority, socket_set_recbuf, socket_set_recvtclass,
-    socket_set_recvtos, socket_set_recvttl, socket_set_reuseaddr, socket_set_sndbuf,
-    socket_set_tclass, socket_set_tos, socket_set_ttl, socket_set_user_timeout, socket_shutdown,
-    spawn_socket_reader,
+    SocketInner, SocketState, listener_accept, listener_close, socket_close,
+    socket_close_discarding, socket_local_addr, socket_peer_addr, socket_recv, socket_recv_framed,
+    socket_recv_http, socket_set_broadcast, socket_set_dontroute, socket_set_ipv6_v6only,
+    socket_set_keepalive, socket_set_keepcnt, socket_set_keepidle, socket_set_keepintvl,
+    socket_set_linger, socket_set_nodelay, socket_set_nopush, socket_set_priority,
+    socket_set_recbuf, socket_set_recvtclass, socket_set_recvtos, socket_set_recvttl,
+    socket_set_reuseaddr, socket_set_sndbuf, socket_set_tclass, socket_set_tos, socket_set_ttl,
+    socket_set_user_timeout, socket_shutdown, spawn_socket_reader,
 };
 
 use crate::trap::{InetTrapAdmission, InetTrapAdmissionError, trap_io_build};
@@ -3320,20 +3320,7 @@ pub fn bif_send_2_selected<'call>(
     } else {
         data
     };
-    // The write is committed once admitted: like OTP's driver queue it finishes
-    // even if the sender dies or times out while the peer is slow. Cancelling it
-    // mid-frame would splice the next sender's bytes onto a truncated packet.
-    let sending = dreamvm_resources::native_trap::run_detached(
-        crate::resource::socket_send_port_command(&inner, data, command_bytes),
-    );
-    let sending = async move {
-        sending.await.unwrap_or_else(|| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "send task ended",
-            ))
-        })
-    };
+    let sending = crate::resource::socket_send_port_command(&inner, data, command_bytes);
     match trap_io_build(
         async move {
             let result = match send_timeout_ms {
@@ -3343,7 +3330,7 @@ pub fn bif_send_2_selected<'call>(
                         Ok(result) => result,
                         Err(_) => {
                             if send_timeout_close {
-                                socket_close(&inner);
+                                socket_close_discarding(&inner);
                             }
                             return TcpTrapReply::Error(atom_timeout());
                         }

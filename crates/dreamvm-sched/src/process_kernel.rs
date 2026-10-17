@@ -78506,8 +78506,8 @@ impl ProcessKernel {
             .expect("a contained selected terminal remains on its Store home");
         let mut lease = residents.lease_selected_closing(&closing, &owner_exit);
         let owner_down = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            resource_owner_registry.fire_owner_down(&pid);
             state.remove_signal_subscriber(&pid);
+            resource_owner_registry.fire_owner_down(&pid);
         }));
         retain_first_panic(owner_down, &mut first);
         #[cfg(feature = "beam")]
@@ -78619,8 +78619,8 @@ impl ProcessKernel {
             .expect("a prepared selected terminal remains on its Store home");
         let mut lease = residents.lease_selected_closing(&closing, &owner_exit);
         let owner_down = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            resource_owner_registry.fire_owner_down(&pid);
             state.remove_signal_subscriber(&pid);
+            resource_owner_registry.fire_owner_down(&pid);
         }));
         retain_first_panic(owner_down, &mut first);
         #[cfg(feature = "beam")]

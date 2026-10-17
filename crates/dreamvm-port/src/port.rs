@@ -2395,76 +2395,98 @@ impl Port {
             .map_err(|()| SelectedPortWriteError::SystemLimit)?;
         let worker_profile_activity = profile_activity.clone();
         let (start, ready) = oneshot::channel::<SelectedPortWriteStart>();
-        let future = async move {
-            // The admitted event slots remain owned until this worker either
-            // completes or is cancelled, including busy-port waiting.
-            let profile_activity = worker_profile_activity;
-            let Ok(turn) = ready.await else {
-                return PortWriteCompletion::Error;
-            };
-            if already_busy {
-                loop {
-                    let notified = busy_notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if command_closed.load(Ordering::Acquire) {
-                        return PortWriteCompletion::Error;
-                    }
-                    if !busy.load(Ordering::Acquire) {
-                        break;
-                    }
-                    notified.await;
-                }
-                if command_closed.load(Ordering::Acquire) {
-                    return PortWriteCompletion::Error;
-                }
-                let queued = out_queue_bytes.fetch_add(queued_len, Ordering::AcqRel) + queued_len;
-                if !limits.is_disabled() && queued > limits.high {
-                    busy.store(true, Ordering::Release);
-                }
-            }
-
-            // The command is now queued. Like OTP's driver queue, it outlives a
-            // caller that dies while the write waits on a full pipe: cancelling
-            // here would truncate the stream and strand the queue accounting.
-            dreamvm_resources::native_trap::run_detached(async move {
-                let _profile_activity = profile_activity;
-                let mut turn = turn.after_busy();
-                turn.wait().await;
-                let mut guard = stdin.lock().await;
-                let result = match guard.as_mut() {
-                    None => PortWriteCompletion::Error,
-                    Some(stdin) => match stdin.write_all(&framed).await {
-                        Ok(()) => match stdin.flush().await {
-                            Ok(()) => {
-                                bytes_out.fetch_add(payload_len as u64, Ordering::Relaxed);
-                                PortWriteCompletion::Success
-                            }
-                            Err(_) => {
-                                *guard = None;
-                                PortWriteCompletion::Error
-                            }
-                        },
+        let wait_busy = Arc::clone(&busy);
+        let wait_notify = Arc::clone(&busy_notify);
+        let wait_queue = Arc::clone(&out_queue_bytes);
+        // The part of a write that has reached the pipe. Like OTP's driver queue
+        // it outlives a caller that dies while the write waits on a full pipe:
+        // cancelling it would truncate the stream and strand the queue
+        // accounting. Only the wait on a busy port stays cancellable, since a
+        // command that was never queued is never sent.
+        let write_to_pipe = move |turn: SelectedPortWriteStart,
+                                  profile_activity: Option<
+            Arc<dreamvm_resources::port_profile::PortActivityToken>,
+        >| async move {
+            let _profile_activity = profile_activity;
+            let mut turn = turn.after_busy();
+            turn.wait().await;
+            let mut guard = stdin.lock().await;
+            let result = match guard.as_mut() {
+                None => PortWriteCompletion::Error,
+                Some(stdin) => match stdin.write_all(&framed).await {
+                    Ok(()) => match stdin.flush().await {
+                        Ok(()) => {
+                            bytes_out.fetch_add(payload_len as u64, Ordering::Relaxed);
+                            PortWriteCompletion::Success
+                        }
                         Err(_) => {
                             *guard = None;
                             PortWriteCompletion::Error
                         }
                     },
-                };
-                let remaining = out_queue_bytes
-                    .fetch_sub(queued_len, Ordering::AcqRel)
-                    .saturating_sub(queued_len);
-                if !limits.is_disabled()
-                    && remaining <= limits.low
-                    && busy.swap(false, Ordering::AcqRel)
-                {
-                    busy_notify.notify_waiters();
-                }
-                result
-            })
-            .await
-            .unwrap_or(PortWriteCompletion::Error)
+                    Err(_) => {
+                        *guard = None;
+                        PortWriteCompletion::Error
+                    }
+                },
+            };
+            let remaining = out_queue_bytes
+                .fetch_sub(queued_len, Ordering::AcqRel)
+                .saturating_sub(queued_len);
+            if !limits.is_disabled()
+                && remaining <= limits.low
+                && busy.swap(false, Ordering::AcqRel)
+            {
+                busy_notify.notify_waiters();
+            }
+            result
         };
+        let policy = dreamvm_resources::native_trap::DetachPolicy::at_admission();
+        let future: std::pin::Pin<Box<dyn Future<Output = PortWriteCompletion> + Send>> =
+            if already_busy {
+                Box::pin(async move {
+                    // The admitted event slots remain owned until this worker
+                    // either completes or is cancelled, including busy waiting.
+                    let profile_activity = worker_profile_activity;
+                    let Ok(turn) = ready.await else {
+                        return PortWriteCompletion::Error;
+                    };
+                    loop {
+                        let notified = wait_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if command_closed.load(Ordering::Acquire) {
+                            return PortWriteCompletion::Error;
+                        }
+                        if !wait_busy.load(Ordering::Acquire) {
+                            break;
+                        }
+                        notified.await;
+                    }
+                    if command_closed.load(Ordering::Acquire) {
+                        return PortWriteCompletion::Error;
+                    }
+                    let queued = wait_queue.fetch_add(queued_len, Ordering::AcqRel) + queued_len;
+                    if !limits.is_disabled() && queued > limits.high {
+                        wait_busy.store(true, Ordering::Release);
+                    }
+                    policy
+                        .start(write_to_pipe(turn, profile_activity))
+                        .await
+                        .unwrap_or(PortWriteCompletion::Error)
+                })
+            } else {
+                // Start at admission, not at the producer's first poll: a
+                // caller retired in between must still finish what commit
+                // queued.
+                let task = policy.start(async move {
+                    let Ok(turn) = ready.await else {
+                        return PortWriteCompletion::Error;
+                    };
+                    write_to_pipe(turn, worker_profile_activity).await
+                });
+                Box::pin(async move { task.await.unwrap_or(PortWriteCompletion::Error) })
+            };
         let admission = dreamvm_resources::native_trap::trap_future_resume_host(
             future,
             || PortWriteCompletion::Error,
@@ -2603,14 +2625,17 @@ impl Port {
         //
         // `already_busy` is the single `Self::read_busy_flag` value taken before
         // this command's iodata was framed; it is NOT re-read here.
-        if !already_busy {
-            let q_after = self.out_queue_bytes.fetch_add(queued_len, Ordering::AcqRel) + queued_len;
-            // Crossing the high watermark marks the port busy (`set_busy_port(1)`,
-            // `io.c:5199`); the future clears it on drain.
-            if !limits.is_disabled() && q_after > limits.high {
-                self.busy.store(true, Ordering::Release);
-            }
-        }
+        let admitted_queue = (!already_busy).then(|| {
+            // Crossing the high watermark marks the port busy; the write
+            // clears it on drain.
+            QueuedBytes::enqueue(
+                Arc::clone(&self.out_queue_bytes),
+                Arc::clone(&self.busy),
+                Arc::clone(&self.busy_notify),
+                limits,
+                queued_len,
+            )
+        });
 
         let stdin_arc = Arc::clone(&self.stdin);
         let bytes_out = Arc::clone(&self.bytes_out);
@@ -2618,111 +2643,114 @@ impl Port {
         let busy = Arc::clone(&self.busy);
         let busy_notify = Arc::clone(&self.busy_notify);
         let command_closed = Arc::clone(&self.command_closed);
-        let fut = async move {
-            // Chunk 2 -- suspend the sender on a busy port. This is DREAM's
-            // analogue of OTP's `erts_suspend(BIF_P, .., prt)`: the process parks
-            // (as an async trap) until the port drains below the low watermark
-            // and `busy_notify` fires, then re-checks and enqueues its command.
-            // The `notified()` waiter is `enable()`d BEFORE the busy re-check so
-            // a drain landing in the gap between the check and the await is not
-            // lost (Tokio's documented race-free wait pattern).
-            if already_busy {
-                loop {
-                    let notified = busy_notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if command_closed.load(Ordering::Acquire) {
-                        return PortWriteCompletion::Error;
-                    }
-                    if !busy.load(Ordering::Acquire) {
-                        break;
-                    }
-                    notified.await;
-                }
-                if command_closed.load(Ordering::Acquire) {
-                    return PortWriteCompletion::Error;
-                }
-                // Un-busied: enqueue the retried command now (case (b) tail).
-                let q_after = out_queue_bytes.fetch_add(queued_len, Ordering::AcqRel) + queued_len;
-                if !limits.is_disabled() && q_after > limits.high {
-                    busy.store(true, Ordering::Release);
-                }
-            }
+        let wait_busy = Arc::clone(&busy);
+        let wait_notify = Arc::clone(&busy_notify);
+        let wait_queue = Arc::clone(&out_queue_bytes);
+        // The part of a write that has reached the pipe. Like OTP's driver queue
+        // it outlives a caller that dies while the write waits on a full pipe:
+        // cancelling it would truncate the stream and strand the queue
+        // accounting. Only the wait on a busy port stays cancellable, since a
+        // command that was never queued is never sent.
+        let write_to_pipe = move |queued: QueuedBytes| async move {
+            let mut turn = admitted_turn.take().unwrap_or_else(|| {
+                deferred_turn
+                    .expect("a busy selected command retains its turn")
+                    .commit(&order)
+            });
 
-            // The command is now queued. Like OTP's driver queue, it outlives a
-            // caller that dies while the write waits on a full pipe: cancelling
-            // here would truncate the stream and strand the queue accounting.
-            dreamvm_resources::native_trap::run_detached(async move {
-                let mut turn = admitted_turn.take().unwrap_or_else(|| {
-                    deferred_turn
-                        .expect("a busy selected command retains its turn")
-                        .commit(&order)
-                });
-
-                turn.wait().await;
-                let mut guard = stdin_arc.lock().await;
-                let result = match guard.as_mut() {
-                    None => {
-                        // Stdin was already closed (port closed or prior write error).
-                        // Return the error atom; the caller raises `badarg`.
-                        PortWriteCompletion::Error
-                    }
-                    Some(stdin) => match stdin.write_all(&framed).await {
-                        Ok(()) => match stdin.flush().await {
-                            Ok(()) => {
-                                // Count only the command *payload* bytes, not the
-                                // packet header. OTP increments `prt->bytes_out` by
-                                // the command size in `erts_port_output` before
-                                // `outputv` prepends the header (`io.c` lines
-                                // 1402 / 1514).
-                                //
-                                // The explicit flush matters for the `{fd, 0, 1}`
-                                // port over `tokio::io::stdout()`, which carries an
-                                // internal buffer: without it a single quiet
-                                // `port_command` (e.g. peer's `{started, node()}`
-                                // handshake) can sit unflushed until the process
-                                // exits or another write pushes it out, so a reader
-                                // on the other end (the peer origin) blocks. For a
-                                // spawned-child stdin pipe the flush is a no-op.
-                                bytes_out.fetch_add(payload_len as u64, Ordering::Relaxed);
-                                PortWriteCompletion::Success
-                            }
-                            Err(_) => {
-                                *guard = None;
-                                PortWriteCompletion::Error
-                            }
-                        },
+            turn.wait().await;
+            let mut guard = stdin_arc.lock().await;
+            let result = match guard.as_mut() {
+                None => {
+                    // Stdin was already closed (port closed or prior write error).
+                    // Return the error atom; the caller raises `badarg`.
+                    PortWriteCompletion::Error
+                }
+                Some(stdin) => match stdin.write_all(&framed).await {
+                    Ok(()) => match stdin.flush().await {
+                        Ok(()) => {
+                            // Count only the command *payload* bytes, not the
+                            // packet header. OTP increments `prt->bytes_out` by
+                            // the command size in `erts_port_output` before
+                            // `outputv` prepends the header (`io.c` lines
+                            // 1402 / 1514).
+                            //
+                            // The explicit flush matters for the `{fd, 0, 1}`
+                            // port over `tokio::io::stdout()`, which carries an
+                            // internal buffer: without it a single quiet
+                            // `port_command` (e.g. peer's `{started, node()}`
+                            // handshake) can sit unflushed until the process
+                            // exits or another write pushes it out, so a reader
+                            // on the other end (the peer origin) blocks. For a
+                            // spawned-child stdin pipe the flush is a no-op.
+                            bytes_out.fetch_add(payload_len as u64, Ordering::Relaxed);
+                            PortWriteCompletion::Success
+                        }
                         Err(_) => {
-                            // Broken pipe: clear the handle so subsequent writes
-                            // immediately fail rather than hanging on a closed pipe.
                             *guard = None;
                             PortWriteCompletion::Error
                         }
                     },
-                };
-                // Chunk 1 -- drain the output queue once the write has flushed (or
-                // failed: OTP drops a failed command's bytes rather than leaving
-                // them queued). Draining to `<= low` clears the busy flag
-                // (`set_busy_port(0)` + `erts_port_resume_procs`, `io.c:5230-5252`)
-                // and wakes any sender parked on the busy port -- but only on the
-                // busy -> non-busy edge (`swap` returning the previous `true`), so
-                // the resume fires exactly once per drain, as OTP's flag test does.
-                let remaining = out_queue_bytes
-                    .fetch_sub(queued_len, Ordering::AcqRel)
-                    .saturating_sub(queued_len);
-                if !limits.is_disabled()
-                    && remaining <= limits.low
-                    && busy.swap(false, Ordering::AcqRel)
-                {
-                    busy_notify.notify_waiters();
-                }
+                    Err(_) => {
+                        // Broken pipe: clear the handle so subsequent writes
+                        // immediately fail rather than hanging on a closed pipe.
+                        *guard = None;
+                        PortWriteCompletion::Error
+                    }
+                },
+            };
+            queued.release();
 
-                drop(turn);
-                result
-            })
-            .await
-            .unwrap_or(PortWriteCompletion::Error)
+            drop(turn);
+            result
         };
+        let policy = dreamvm_resources::native_trap::DetachPolicy::at_admission();
+        let fut: std::pin::Pin<Box<dyn Future<Output = PortWriteCompletion> + Send>> =
+            if already_busy {
+                Box::pin(async move {
+                    // Chunk 2 -- suspend the sender on a busy port. This is DREAM's
+                    // analogue of OTP's `erts_suspend(BIF_P, .., prt)`: the process parks
+                    // (as an async trap) until the port drains below the low watermark
+                    // and `busy_notify` fires, then re-checks and enqueues its command.
+                    // The `notified()` waiter is `enable()`d BEFORE the busy re-check so
+                    // a drain landing in the gap between the check and the await is not
+                    // lost (Tokio's documented race-free wait pattern).
+                    loop {
+                        let notified = wait_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if command_closed.load(Ordering::Acquire) {
+                            return PortWriteCompletion::Error;
+                        }
+                        if !wait_busy.load(Ordering::Acquire) {
+                            break;
+                        }
+                        notified.await;
+                    }
+                    if command_closed.load(Ordering::Acquire) {
+                        return PortWriteCompletion::Error;
+                    }
+                    // Un-busied: enqueue the retried command now (case (b) tail).
+                    let queued = QueuedBytes::enqueue(
+                        wait_queue,
+                        wait_busy,
+                        wait_notify,
+                        limits,
+                        queued_len,
+                    );
+                    policy
+                        .start(write_to_pipe(queued))
+                        .await
+                        .unwrap_or(PortWriteCompletion::Error)
+                })
+            } else {
+                // The command is already queued above. Start its write now, not
+                // at the producer's first poll: a caller retired in between
+                // must still drain the queue it filled.
+                let queued = admitted_queue.expect("an unbusy command was queued at admission");
+                let task = policy.start(write_to_pipe(queued));
+                Box::pin(async move { task.await.unwrap_or(PortWriteCompletion::Error) })
+            };
 
         let outcome = SelectedPortWriteOutcome::Command(
             dreamvm_resources::native_trap::trap_future_resume_host(
@@ -3179,6 +3207,78 @@ fn port_exit_status(status: std::process::ExitStatus) -> i32 {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// Bytes one accepted command holds in the port's output queue.
+///
+/// The bytes come back exactly once: on [`Self::release`] after the write
+/// settles, or on drop if the write never runs (a refused trap admission, a
+/// runtime shutdown). Without that a lost command would leave the queue
+/// counted and the port busy forever, parking every later sender.
+struct QueuedBytes {
+    queue: Arc<AtomicU64>,
+    busy: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    limits: BusyLimits,
+    len: u64,
+    returned: bool,
+}
+
+impl QueuedBytes {
+    /// Enqueue `len` bytes; crossing the high watermark marks the port busy
+    /// for the next sender (`set_busy_port(1)`, `io.c:5199`).
+    fn enqueue(
+        queue: Arc<AtomicU64>,
+        busy: Arc<AtomicBool>,
+        notify: Arc<Notify>,
+        limits: BusyLimits,
+        len: u64,
+    ) -> Self {
+        let queued = queue.fetch_add(len, Ordering::AcqRel) + len;
+        if !limits.is_disabled() && queued > limits.high {
+            busy.store(true, Ordering::Release);
+        }
+        Self {
+            queue,
+            busy,
+            notify,
+            limits,
+            len,
+            returned: false,
+        }
+    }
+
+    /// Return the bytes once the write has flushed (or failed: OTP drops a
+    /// failed command's bytes rather than leaving them queued). Draining to
+    /// `<= low` clears the busy flag (`set_busy_port(0)` +
+    /// `erts_port_resume_procs`, `io.c:5230-5252`) and wakes any sender parked
+    /// on the busy port, but only on the busy -> non-busy edge (`swap`
+    /// returning the previous `true`), so the resume fires once per drain.
+    fn release(mut self) {
+        self.return_bytes();
+    }
+
+    fn return_bytes(&mut self) {
+        if std::mem::replace(&mut self.returned, true) {
+            return;
+        }
+        let remaining = self
+            .queue
+            .fetch_sub(self.len, Ordering::AcqRel)
+            .saturating_sub(self.len);
+        if !self.limits.is_disabled()
+            && remaining <= self.limits.low
+            && self.busy.swap(false, Ordering::AcqRel)
+        {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+impl Drop for QueuedBytes {
+    fn drop(&mut self) {
+        self.return_bytes();
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -4684,6 +4784,56 @@ mod tests {
         port.out_queue_bytes.store(100, Ordering::Release);
         port.busy.store(true, Ordering::Release);
         (handle, port)
+    }
+
+    #[test]
+    fn queued_write_completes_when_its_caller_dies_before_the_producer_runs() {
+        // A current-thread runtime runs nothing until driven, so the caller's
+        // trap is dropped before the producer task is ever polled.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let handle = runtime.handle().clone();
+        let _entered = handle.enter();
+        let cfg = PortConfig {
+            binary_mode: true,
+            busy_limits_port: BusyLimits { low: 1, high: 2 },
+            ..Default::default()
+        };
+        let mut port = Port::open_fd_streams(
+            tokio::io::empty(),
+            Box::new(tokio::io::sink()),
+            &cfg,
+            make_port_id(61),
+            test_owner(),
+            &handle,
+            Arc::new(Notify::new()),
+        );
+        dreamvm_resources::async_bif::set_current_pid(test_owner());
+        let write = {
+            let _guard = handle.enter();
+            port.write(&[7_u8; 64])
+        };
+        dreamvm_resources::async_bif::clear_current_pid();
+        let Ok(PortWrite {
+            outcome:
+                SelectedPortWriteOutcome::Command(
+                    dreamvm_resources::native_trap::SelectedTrapAdmission::Trap(future),
+                ),
+            ..
+        }) = write
+        else {
+            panic!("an attributed write traps");
+        };
+        assert_eq!(port.queue_size(), 64);
+        assert!(port.is_busy());
+
+        drop(future);
+        runtime.block_on(tokio::time::sleep(std::time::Duration::from_millis(100)));
+
+        assert_eq!(port.queue_size(), 0, "the accepted command drains");
+        assert!(!port.is_busy(), "the busy edge clears");
     }
 
     #[test]
