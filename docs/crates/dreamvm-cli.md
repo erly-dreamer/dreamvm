@@ -495,6 +495,13 @@ to the original child, not directly to the public caller. No second root host
 or replacement supervisor is created. The actual supervisor releases its
 public startup result only after the child completes original ready admission.
 
+The child's already-normalized tick time and intensity reach both listening
+and dialing options. A statically configured transport can bind before that
+child starts; its original claim applies the selected values to existing
+peers, and every later completed handshake receives the current configuration
+before pool publication. Listener construction options do not remain a second
+wire-tick authority. Live ticktime changes retain the selected divisor.
+
 Ordinary `net_kernel:stop/0` follows the loaded supervisor terminate/delete
 path. The child first stops its original drive and reply producers, then asks
 the existing transport owner to retire the incarnation. The CLI joins the same

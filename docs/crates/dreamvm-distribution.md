@@ -64,7 +64,11 @@ peer name is known and before its challenge, retaining it for reply and ack.
   performs the receiver side of the handshake.
 - `DistClient::with_net_ticktime` and `DistServer::with_net_ticktime` apply the
   same maximum-silence interval to future outbound and inbound connections.
-  Both default to OTP's 60-second interval.
+  Both default to OTP's 60-second interval. Their `with_tick_intensity`
+  builders pass the selected divisor into every TCP and TLS option set.
+- `PeerConnection::set_tick_configuration` applies the coordinator's admitted
+  time and divisor together, preserving the original deadline fraction and
+  refusing invalid values before mutation.
 - `PeerConnection::set_net_ticktime` changes that interval on an established
   plaintext or TLS connection while preserving its configured tick intensity;
   the matching getters expose the live deadline and cadence.
@@ -306,9 +310,12 @@ state. A prepared segmented frame records its complete wire length once at
 admission. Its output-queue watermark remains owned by the explicit prepared
 send transaction, so accounting does not double-drive backpressure state.
 
-The client and server pass their configured net tick time into every plain or
-TLS transport they create, including direct-address and EPMD-free paths. The
-node coordinator stamps newly folded peers with its current value and drives
+The client and server pass their configured net tick time and intensity into
+every plain or TLS transport they create, including direct-address and
+EPMD-free paths. The node coordinator stamps newly folded peers with both
+current values before pool publication, including a handshake whose listener
+captured earlier construction options. The admitted kernel claim also updates
+existing peers. The coordinator drives
 the live per-connection setters when `net_kernel:set_net_ticktime/1,2` changes
 the fleet. It owns OTP's rounding and transition protocol; this crate owns the
 transport-blind plaintext/TLS mutation primitive and non-blocking auxiliary

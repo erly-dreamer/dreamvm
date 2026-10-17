@@ -80,6 +80,25 @@ specific arrangement.
 Connections are established lazily, when one node first tries to reach another
 — by sending to a remote process, or explicitly with `net_adm:ping/1`.
 
+## Configure keepalive ticks
+
+On an unnamed node, choose the tick time and intensity when starting
+distribution:
+
+```erlang
+net_kernel:start('worker@host',
+                 #{name_domain => longnames,
+                   net_ticktime => 60, net_tickintensity => 10}).
+```
+
+The intensity divides the tick time into keepalive intervals, so these values
+select six-second intervals. For a named CLI launch, use
+`-kernel net_ticktime 60 net_tickintensity 10`. The selected values apply to
+incoming and outgoing TCP or TLS connections. Later
+`net_kernel:set_net_ticktime/1,2` changes preserve the selected intensity and
+round the internal millisecond tick time upward to a whole multiple of the
+intensity.
+
 ## Choose a remote process scheduler
 
 `spawn_request/5` can bind a child to a one-based scheduler on the destination

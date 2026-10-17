@@ -169,8 +169,12 @@ the challenge and stays fixed for that handshake's reply and ack.
 Builders select a different EPMD strategy/address, listener address,
 visibility, long-name mode, or tick time. The tick time controls both inbound
 and outbound distribution deadlines and the value reported by
-`net_kernel:get_net_ticktime/0`. Runtime changes preserve OTP's intensity-four
-rounding, report an in-progress target, lengthen live plaintext and TLS peers
+`net_kernel:get_net_ticktime/0`. The original supervised kernel's selected
+intensity also controls the wire divisor. Its configured-node claim applies
+both values to the same node, dialer, and existing pool before readiness.
+Every completed handshake receives that current configuration before pool
+publication, including a detached preboot listener's result. Runtime changes
+preserve the selected divisor for rounding, report an in-progress target, lengthen live plaintext and TLS peers
 immediately, defer shortening until the transition ends, and send auxiliary
 ticks to idle visible peers and every hidden peer at the faster old/new cadence
 during that transition. Auxiliary ticks join each peer's normal output queue
@@ -417,6 +421,7 @@ Configure the node before listening or connecting:
 - `with_visibility` selects visible or hidden distribution;
 - `with_tls` selects TLS distribution for both inbound and outbound peers;
 - `with_net_ticktime` sets the maximum silence interval for both directions;
+- `with_tick_intensity` selects its validated keepalive divisor;
 - `with_dist_buf_busy_limit` sets the distribution queue watermark;
 - `with_io_accounting` installs the VM-owned wire accounting handle;
 - `with_erl_dist_port` selects DREAM's fixed-port EPMD bypass;
