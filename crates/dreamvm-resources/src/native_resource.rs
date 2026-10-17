@@ -20,11 +20,11 @@ use std::ops::Deref;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-use crate::native_panic::CaughtDispatch;
-use crate::native_registration::{
+use crate::native_domain::{
     NativeResourceFinalizer, NativeResourceFinalizerAdmissionError, NativeResourceFinalizerPermit,
-    NativeResourceMonitor, NativeResourceTypeLease,
 };
+use crate::native_panic::CaughtDispatch;
+use crate::native_registration::{NativeResourceMonitor, NativeResourceTypeLease};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct NativeResourceAllocationKey(usize);
@@ -322,7 +322,7 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
     ) -> Result<Self, NativeResourceAllocationError> {
         if lease.type_id() != TypeId::of::<T>() {
             let mismatch = NativeResourceTypeMismatch::new::<T>(lease.type_id());
-            crate::native_registration::drop_native_value(Box::new(value));
+            crate::native_domain::drop_native_value(Box::new(value));
             return Err(NativeResourceAllocationError::TypeMismatch(mismatch));
         }
         let finalizer_permit = if lease.requires_finalization() {
@@ -332,7 +332,7 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
             {
                 Ok(permit) => Some(permit),
                 Err(error) => {
-                    crate::native_registration::drop_native_value(Box::new(value));
+                    crate::native_domain::drop_native_value(Box::new(value));
                     return Err(match error {
                         NativeResourceFinalizerAdmissionError::NotRunning => {
                             NativeResourceAllocationError::FinalizerDomainNotRunning
@@ -375,7 +375,7 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
     ) -> Result<Self, NativeResourceAllocationError> {
         if lease.type_id() != TypeId::of::<T>() {
             let mismatch = NativeResourceTypeMismatch::new::<T>(lease.type_id());
-            crate::native_registration::drop_native_value(Box::new(value));
+            crate::native_domain::drop_native_value(Box::new(value));
             return Err(NativeResourceAllocationError::TypeMismatch(mismatch));
         }
         let finalizer_permit = match callback_gate
@@ -384,7 +384,7 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
         {
             Ok(permit) => permit,
             Err(error) => {
-                crate::native_registration::drop_native_value(Box::new(value));
+                crate::native_domain::drop_native_value(Box::new(value));
                 return Err(match error {
                     NativeResourceFinalizerAdmissionError::NotRunning => {
                         NativeResourceAllocationError::FinalizerDomainNotRunning

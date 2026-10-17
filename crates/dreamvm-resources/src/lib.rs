@@ -122,6 +122,7 @@ pub mod inet_control;
 pub mod io_accounting;
 #[doc(hidden)]
 pub mod loaded_resource_call;
+mod native_domain;
 pub mod native_message_inbox;
 pub mod native_panic;
 #[doc(hidden)]

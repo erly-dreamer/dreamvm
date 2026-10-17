@@ -372,7 +372,10 @@ an exact native implementation, BEAM module, Rust `TypeId`, and registered
 name. A load attempt filters that inventory to its exact module and native
 owner, stages registrations locally, and publishes an immutable
 `NativeResourceSet` only when its caller commits the surrounding generation.
-There is deliberately no process-global `TypeId` registry.
+There is deliberately no process-global `TypeId` registry. The per-VM runtime
+state (magic-reference table, finalizer queue, monitors, scheduler leases) lives
+in the sibling `native_domain` module and is re-exported from
+`native_registration`.
 
 Repeating the same Rust type and name in one attempt is idempotent, matching
 Rustler's generated auto-registration followed by an explicit registration in
