@@ -1804,23 +1804,19 @@ impl<'build> TermBuilder<'build> {
         if comparison_bound > budget.maximum_comparisons {
             return Err(RegionSetTermBuildRejection::Capacity);
         }
-        let semantic_source_work = canonical_map_semantic_source_work(
+        let source_work = canonical_map_semantic_source_work(
             &self.values,
             &self.nodes,
             pairs.iter().map(|(key, _value)| key.value),
             budget.maximum_semantic_work,
         )?;
-        Self::check_canonical_map_budget_after_source_work(
-            pairs.len(),
-            budget,
-            semantic_source_work,
-        )
+        Self::check_canonical_map_budget_after_source_work(pairs.len(), budget, source_work)
     }
 
     fn check_canonical_map_budget_after_source_work(
         pair_count: usize,
         budget: CanonicalMapBuildBudget,
-        semantic_source_work: usize,
+        source_work: CanonicalMapSourceWork,
     ) -> Result<(), RegionSetTermBuildRejection> {
         if pair_count > budget.maximum_pairs {
             return Err(RegionSetTermBuildRejection::Capacity);
@@ -1829,8 +1825,11 @@ impl<'build> TermBuilder<'build> {
         if comparison_bound > budget.maximum_comparisons {
             return Err(RegionSetTermBuildRejection::Capacity);
         }
-        let per_comparison_work = semantic_source_work
-            .checked_mul(semantic_source_work)
+        // One comparison pairs objects of two keys, memoized by pair, so it
+        // visits at most the product of those keys' own source work.
+        let per_comparison_work = source_work
+            .largest_key
+            .checked_mul(source_work.largest_key)
             .map(|work| work.max(1))
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let ordering_moves = pair_count
@@ -1843,7 +1842,7 @@ impl<'build> TermBuilder<'build> {
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let required_semantic_work = comparison_bound
             .checked_mul(per_comparison_work)
-            .and_then(|work| work.checked_add(semantic_source_work))
+            .and_then(|work| work.checked_add(source_work.total))
             .and_then(|work| work.checked_add(ordering_moves))
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         if required_semantic_work > budget.maximum_semantic_work {
@@ -2818,11 +2817,14 @@ pub(super) struct SelectedTermBuildMapCensus {
     start: usize,
     budget: CanonicalMapBuildBudget,
     pairs: BuildVec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
-    seen_values: BuildVec<bool>,
-    seen_nodes: BuildVec<bool>,
+    /// One-based ordinal of the key that last reached each entry.
+    seen_values: BuildVec<usize>,
+    seen_nodes: BuildVec<usize>,
     stack: BuildVec<SelectedTermBuildCensusTask>,
     next_root: usize,
-    semantic_work: usize,
+    /// Work of the key being walked; folded into `source_work` when it ends.
+    key_work: usize,
+    source_work: CanonicalMapSourceWork,
 }
 
 enum SelectedTermBuildCensusTask {
@@ -2860,16 +2862,20 @@ impl SelectedTermBuildMapCensus {
             seen_nodes,
             stack,
             next_root: 0,
-            semantic_work: 0,
+            key_work: 0,
+            source_work: CanonicalMapSourceWork {
+                total: 0,
+                largest_key: 0,
+            },
         })
     }
 
     fn charge(&mut self, additional: usize) -> Result<(), RegionSetTermBuildRejection> {
-        self.semantic_work = self
-            .semantic_work
+        self.key_work = self
+            .key_work
             .checked_add(additional)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        if self.semantic_work > self.budget.maximum_semantic_work {
+        if self.key_work > self.budget.maximum_semantic_work {
             return Err(RegionSetTermBuildRejection::Capacity);
         }
         Ok(())
@@ -2879,7 +2885,7 @@ impl SelectedTermBuildMapCensus {
         &mut self,
         builder: &TermBuilder<'static>,
         budget: usize,
-    ) -> Result<(Option<usize>, usize), RegionSetTermBuildRejection> {
+    ) -> Result<(Option<CanonicalMapSourceWork>, usize), RegionSetTermBuildRejection> {
         if builder.values.len() > self.seen_values.capacity()
             || builder.nodes.len() > self.seen_nodes.capacity()
         {
@@ -2888,16 +2894,26 @@ impl SelectedTermBuildMapCensus {
         let mut work = 0usize;
         while work < budget {
             if self.seen_values.len() < builder.values.len() {
-                self.seen_values.push(false);
+                self.seen_values.push(0);
                 work += 1;
                 continue;
             }
             if self.seen_nodes.len() < builder.nodes.len() {
-                self.seen_nodes.push(false);
+                self.seen_nodes.push(0);
                 work += 1;
                 continue;
             }
             if self.stack.is_empty() {
+                self.source_work.total = self
+                    .source_work
+                    .total
+                    .checked_add(self.key_work)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                if self.source_work.total > self.budget.maximum_semantic_work {
+                    return Err(RegionSetTermBuildRejection::Capacity);
+                }
+                self.source_work.largest_key = self.source_work.largest_key.max(self.key_work);
+                self.key_work = 0;
                 if let Some((key, _value)) = self.pairs.get(self.next_root) {
                     self.stack
                         .try_reserve(1)
@@ -2908,15 +2924,16 @@ impl SelectedTermBuildMapCensus {
                     work += 1;
                     continue;
                 }
-                return Ok((Some(self.semantic_work), work.max(1)));
+                return Ok((Some(self.source_work), work.max(1)));
             }
             match self.stack.pop().expect("nonempty census stack") {
                 SelectedTermBuildCensusTask::Value(value) => {
+                    let stamp = self.next_root;
                     let visited = self
                         .seen_values
                         .get_mut(value)
                         .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                    if !core::mem::replace(visited, true) {
+                    if core::mem::replace(visited, stamp) != stamp {
                         self.charge(1)?;
                         match builder
                             .values
@@ -2934,7 +2951,7 @@ impl SelectedTermBuildMapCensus {
                                     .seen_nodes
                                     .get_mut(node_index)
                                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                                if !core::mem::replace(visited, true) {
+                                if core::mem::replace(visited, stamp) != stamp {
                                     self.charge(1)?;
                                     let node = builder
                                         .nodes

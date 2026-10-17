@@ -27248,6 +27248,48 @@ fn canonical_map_orders_exact_numeric_keys_and_collapses_last_duplicate() {
     assert_eq!(semantic_work_limit, RegionSetTermBuildRejection::Capacity);
 }
 
+/// 15 distinct 30-byte keys need about 500 units of source census, so a
+/// million-unit budget must admit them: one comparison inspects two keys, not
+/// the whole map twice over.
+#[test]
+fn canonical_map_budget_charges_comparisons_by_key_not_by_map() {
+    let budget = CanonicalMapBuildBudget::new(15, 128, 1_000_000, 1 << 20);
+    let _plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+        let value = builder.nil()?;
+        let mut pairs = Vec::new();
+        for key in 0..15u8 {
+            pairs.push((
+                builder.binary(OwnedBinaryBytes::from_vec(vec![key; 30]))?,
+                value,
+            ));
+        }
+        let map = builder.canonical_map(&pairs, budget)?;
+        builder.select_result(map)
+    })
+    .expect("a small map must fit a million-unit semantic budget");
+
+    let bytes: Vec<Vec<u8>> = (0..15u8).map(|key| vec![key; 30]).collect();
+    let mut session = SelectedTermBuildSession::new();
+    for key in &bytes {
+        session
+            .apply_bounded(SelectedTermBuildStep::Binary(key), 1_000)
+            .unwrap();
+        session
+            .apply_bounded(SelectedTermBuildStep::Nil, 1_000)
+            .unwrap();
+    }
+    while let SelectedTermBuildProgress::Pending { .. } = session
+        .apply_bounded(
+            SelectedTermBuildStep::Map {
+                pair_count: 15,
+                budget,
+            },
+            64,
+        )
+        .expect("the yielding builder must admit the same map")
+    {}
+}
+
 #[test]
 fn selected_term_build_session_yields_inside_canonical_map_comparisons() {
     let budget =
