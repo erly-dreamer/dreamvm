@@ -60874,7 +60874,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                     }
                     start = end;
                 }
-                indices.copy_from_slice(&scratch);
+                std::mem::swap(&mut indices, &mut scratch);
                 width = stride;
             }
             let mut read = 0usize;
