@@ -2384,8 +2384,10 @@ async fn serve_one_facade_owned<G: RawGenServer>(
             .await
         }
         OpenGenServerDelivery::Cast(msg) => {
-            let msg = dreamvm_etf::owned_to_etf(msg)
-                .expect("a classified selected cast payload is valid ETF");
+            let msg = match dreamvm_etf::owned_to_etf(msg) {
+                Ok(msg) => msg,
+                Err(error) => return skip_unreadable("cast", &error, state),
+            };
             let action = {
                 let mut context = raw::Context::new(&state.reply_router);
                 G::handle_cast(state.inner, msg, &mut context)
@@ -2393,8 +2395,10 @@ async fn serve_one_facade_owned<G: RawGenServer>(
             apply_selected_facade_action::<G>(tx, timer, pid, state.reply_router, action).await
         }
         OpenGenServerDelivery::Info(msg) => {
-            let msg = dreamvm_etf::owned_to_etf(msg)
-                .expect("a classified selected info payload is valid ETF");
+            let msg = match dreamvm_etf::owned_to_etf(msg) {
+                Ok(msg) => msg,
+                Err(error) => return skip_unreadable("info", &error, state),
+            };
             let action = {
                 let mut context = raw::Context::new(&state.reply_router);
                 G::handle_info(state.inner, msg, &mut context)
@@ -2406,8 +2410,14 @@ async fn serve_one_facade_owned<G: RawGenServer>(
             from,
             source,
         } => {
-            let request = dreamvm_etf::owned_to_etf(request)
-                .expect("a classified selected system payload is valid ETF");
+            let request = match dreamvm_etf::owned_to_etf(request) {
+                Ok(request) => request,
+                Err(error) => {
+                    drop(source);
+                    crate::process_tier::retire_native_home_value(from);
+                    return skip_unreadable("system", &error, state);
+                }
+            };
             let message = classify_system_message(request);
             drop(source);
             let reply = {
@@ -2760,6 +2770,20 @@ fn queue_facade_reply(
             reason: "selected raw reply preparation failed",
         }),
     }
+}
+
+/// Drop one delivery the raw callback API cannot represent.
+///
+/// A payload holding a native resource has no ETF form. Any process can send
+/// one, so it must not stop the service or skip its `terminate`; the service
+/// simply never sees the message.
+fn skip_unreadable<G: RawGenServer>(
+    kind: &str,
+    error: &dreamvm_etf::EtfError,
+    state: FacadeState<G>,
+) -> Served<FacadeState<G>> {
+    tracing::warn!(%error, "dropped a {kind} message the raw gen_server API cannot represent");
+    Served::Continue(state)
 }
 
 async fn stop_for_term_conversion<G: RawGenServer>(

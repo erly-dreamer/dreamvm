@@ -1571,6 +1571,9 @@ pub trait GenServer: Send + 'static {
     ) -> CallReply<Self::State>;
 
     /// Handle a cast after DREAM removes its `$gen_cast` envelope.
+    ///
+    /// A cast holding a native resource has no [`EtfTerm`] form; it is
+    /// dropped and never reaches this callback.
     fn handle_cast(
         state: Self::State,
         msg: EtfTerm,
@@ -1578,6 +1581,9 @@ pub trait GenServer: Send + 'static {
     ) -> Action<Self::State>;
 
     /// Handle any other mailbox message.
+    ///
+    /// A message holding a native resource has no [`EtfTerm`] form; it is
+    /// dropped and never reaches this callback.
     fn handle_info(
         state: Self::State,
         msg: EtfTerm,
