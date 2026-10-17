@@ -94745,10 +94745,12 @@ impl ProcessKernel {
                 let min_heap_size = process.flags.min_heap_size;
                 let message_queue_data_off_heap = process.flags.message_queue_data_off_heap;
                 let kind = match mode {
-                    dreamvm_process::GcRequest::Minor => {
+                    dreamvm_process::GcRequest::Minor
+                        if !heap_scope.observation().minor_escalates =>
+                    {
                         dreamvm_term::RegionSetCollectionKind::Minor
                     }
-                    dreamvm_process::GcRequest::Major => {
+                    dreamvm_process::GcRequest::Minor | dreamvm_process::GcRequest::Major => {
                         dreamvm_term::RegionSetCollectionKind::Full
                     }
                 };

@@ -911,6 +911,37 @@ fn taskless_process_serves_system_tasks_on_its_owner_scheduler() {
     assert_system_task_reply(&messages[1], "check_process_code", 102, "false");
 }
 
+/// OTP routes a minor system-task GC through `scheduler_gc_proc`, which runs a
+/// major when `GEN_GCS(p) < MAX_GEN_GCS(p)` fails (`erl_gc.c`). With
+/// `fullsweep_after` 0 a requested minor is therefore a fullsweep and leaves
+/// no minor collection counted.
+#[cfg(feature = "test-observability")]
+#[test]
+fn taskless_minor_system_gc_escalates_at_the_fullsweep_limit() {
+    let mut sched = make_scheduler();
+    let requester = sched.test_admit_resident(SpawnOpts::default());
+    let target = sched.test_admit_resident(SpawnOpts::default());
+    sched.test_with_resident_ops(|ops| ops.set_fullsweep_after(&target, 0));
+    submit_system_task(
+        &mut sched,
+        &requester,
+        &target,
+        (104, "garbage_collect", "minor"),
+        false,
+    );
+
+    let messages = await_messages(&mut sched, &requester, 1);
+
+    assert_system_task_reply(&messages[0], "garbage_collect", 104, "true");
+    let observation = sched
+        .test_selected_process_heap_observation(&target)
+        .expect("taskless target remains alive");
+    assert_eq!(
+        observation.minor_gcs, 0,
+        "a minor request past fullsweep_after must run as a major collection"
+    );
+}
+
 #[test]
 fn slot_local_signal_wake_serves_a_taskless_targets_system_task() {
     for (request_id, tag, payload, expected) in [
