@@ -134,7 +134,7 @@ fn main() {
     let result = black_box(&harness).call(MODULE, ENTRY, &args).expect_ok();
     let result = dreamvm_etf::owned_to_etf(result)
         .unwrap_or_else(|error| panic!("project Unicode result: {error}"));
-    let Term::Tuple(result) = result else {
+    let Term::Tuple(result) = &result else {
         panic!("Unicode loop must return a two-element tuple");
     };
     assert_eq!(result.len(), 2, "Unicode loop result arity");
