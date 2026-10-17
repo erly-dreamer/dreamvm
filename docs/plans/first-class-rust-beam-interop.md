@@ -106,6 +106,10 @@ struct Job {
     payload: OwnedTerm,
     session: Resource<Session>,
 }
+
+let target: Mfa = "jobs:next/0".parse()?;
+let job: Job = process.apply_typed_caught(&target, ()).await?;
+worker.send(job).await?; // Forward the payload and local handle together.
 ```
 
 [`Decode::decode_owned_root`](../../crates/dreamvm-nif/src/selected.rs) has a
@@ -174,30 +178,56 @@ the decoded result, and a fresh context. Further calls nest more continuations.
 Async initialization already borrows `ServiceInitContext`, whereas ordinary
 callbacks return actions. These are real capabilities worth preserving.
 
-A proposed optional serialized async adapter could run this complete handler
-method under the existing callback action owner:
+A proposed optional serialized async adapter could bind a handler through the
+same typed router and callback action owner. This example deliberately turns a
+failed import into an application reply; stopping is a different explicit
+handler outcome:
 
 ```rust
-// Proposed handler shape, with Quote, QuoteRequest and ImportError as protocol
-// and boundary types. Registration must choose how an error stops or replies.
-async fn quote(
-    &mut self,
-    request: QuoteRequest,
-    cx: &mut SerializedServiceContext<'_>,
-) -> Result<Quote, ImportError> {
-    let quote = rules::apply::quote(cx, request.sku, request.quantity).await?;
-    self.last_quote = Some(quote.clone());
-    Ok(quote)
+// Proposed binding; QuoteRequest declares QuoteReply as its Request::Reply.
+#[derive(Encode, Decode)]
+enum QuoteReply {
+    Ok(Quote),
+    Unavailable,
 }
+
+impl AsyncHandleCall<QuoteRequest> for Quotes {
+    async fn handle_call(
+        &mut self,
+        request: QuoteRequest,
+        cx: &mut SerializedServiceContext<'_>,
+    ) -> TypedCallReply<QuoteReply, Self> {
+        let reply = match rules::apply::quote(cx, request.sku, request.quantity).await {
+            Ok(quote) => {
+                self.last_quote = Some(quote.clone());
+                QuoteReply::Ok(quote)
+            }
+            Err(error) => {
+                report_import_failure(&error);
+                QuoteReply::Unavailable
+            }
+        };
+        TypedCallReply::Reply(reply)
+    }
+}
+
+let service = node.spawn_service(
+    ServiceSpec::typed_serialized_async(|| Quotes { last_quote: None })
+).await?;
 ```
 
 This is a new lending callback context, not today's borrowed `ServiceContext`
 escaping into a `'static` future. The driver owns the exclusive state borrow,
 reply capability, pending effects, and terminal. Other callbacks wait until
 this handler settles, just as with an action continuation. The adapter must
-require an explicit error-to-stop or error-to-reply policy; an application
-error remains a typed reply value, not an implicit process crash. Preserve raw
-consuming-state actions and existing synchronous traits when they fit better.
+select `AsyncHandleCall` dispatch without overlapping the synchronous
+`HandleCall` implementation; common protocol declarations can stay shared while
+handler bounds move to the selected adapter. Constructor and trait spelling
+need a compile proof. This constructor is distinct from today's `typed_async`,
+which selects an async initializer. A handler can explicitly return a stop
+outcome instead of the reply above; expected application errors remain protocol
+values. Preserve raw consuming-state actions and existing synchronous traits
+when they fit better.
 
 [`TypedCallReply::defer`](../../crates/dreamvm-host-runtime/src/typed_gen_server.rs)
 has a different useful meaning: the service keeps handling messages while an
@@ -211,7 +241,8 @@ Service requests also need a clearer cross-home contract. Current
 [`AsyncCtx::call` and `ThreadCtx::call`](../../crates/dreamvm-host-runtime/src/process_tier.rs)
 apply `gen_server:call/3`, require BEAM execution, and expose timeout/server
 failures as caught exceptions under `CallError::Apply`. The existing native-only
-tests intentionally qualify `Unavailable`. In contrast,
+[tests](../../crates/dreamvm-host-runtime/tests/process_owned_call_native_only.rs)
+intentionally qualify `Unavailable`. In contrast,
 [`Fiber::call`](../../crates/dreamvm-fiber/src/handle.rs) and `Node::call` use
 monitored request owners and work without BEAM. This is an implementation
 choice, not a limit of same-pid native messaging.
@@ -224,6 +255,22 @@ Retain an explicit ordinary OTP `gen_server:call` import when that exact
 exception/timeout behavior is required. A cutover needs complete request,
 monitor, reply, cancellation, and resource ownership; adding another helper pid
 or unread queue would defeat the reason to use a process context.
+
+The proposed direct request rejects the resolved caller's own pid with a typed
+`CallingSelf` outcome before delivery, leaving its context usable. While waiting
+only for the monitored reply, timeout or future drop deactivates the reply alias
+and monitor; it does not kill the caller or cancel accepted server work. A
+serialized service continues its state update and effects after a client
+timeout unless the service itself stops. BEAM `global`/`via` resolution is a
+different phase: dropping an active arbitrary registry application retains the
+existing process-terminal apply policy. Context and Fiber reply timeouts start
+after resolution; Node's external call has an overall deadline. Preserve and
+document these phase distinctions rather than promising one timeout window or
+cancellation policy for all destinations. These are deliberate changes to the
+apply-backed request path, not claims about the current implementation.
+The [current process-call tests](../../crates/dreamvm-host-runtime/tests/process_owned_call.rs)
+already prove self-call context survival and late-reply suppression; retain
+those outcomes when changing their error mapping.
 
 ### Native functions and real module presence
 
@@ -326,8 +373,16 @@ dependency solver, toolchain discovery policy, or runtime compiler requirement.
 
 ## Shared implementation slices and migration
 
-First make one `Job` protocol round trip through a real typed service and a
-dynamic BEAM function, retaining its opaque body and nested resource. Extend
+Typed heterogeneous calls on already-supported scalar, list, and map values
+can ship first: migrate the checked `Enum.join/2` call and remove manual decode
+loops using the existing codec driver. Qualify outer-cohort arity and single
+tuple/list arguments, caught/uncaught behavior, retained results on decode
+failure, and cooperative versus synchronous driving. This small adapter does
+not depend on the larger nested-role change.
+
+For compositional values, make one `Job` protocol round trip through a real
+typed service and a dynamic BEAM function, retaining its opaque body and nested
+resource. Extend
 the exact-source role selector and derives together. Cover tuples, lists,
 small and large maps, persistent-map backing edges, legal key positions,
 duplicate aliases, and nested funs once those exist. Prove capacity refusal
@@ -337,22 +392,22 @@ Include wrong resource types and drop behavior after the envelope retires.
 Source-free documents remain their own explicit conversion; they are not the
 mandatory intermediate for an owned opaque leaf.
 
-Then expose heterogeneous typed eval/apply and result helpers through that
-same codec. Migrate the checked calling-BEAM and embedded-rules examples first;
-they must no longer author decoder capacity loops. Prove argument-cohort arity,
-single tuple/list arguments, caught/uncaught behavior, non-`Send` borrowed
-inputs where already supported, and typed decode failure retaining the exact
-effect result without replay. Verify async driving yields while synchronous
-host driving has an explicit execution contract. Improve structured error
-phase/path information in this consumer rather than inventing a new error
-hierarchy for every API.
+Extend those same typed eval/apply and result helpers to the newly composable
+values; the nested-value consumer must not open a second codec route. Preserve
+non-`Send` borrowed inputs where already supported and typed decode failure
+retaining the exact effect result without replay. Improve structured error
+phase/path information in these consumers rather than inventing a new error
+hierarchy for every API. Rust diagnostics can become richer without changing
+OTP or Rustler exception reason shapes.
 
 Qualify one serialized service handler across BEAM and service-request waits,
 alongside a responsive deferred reply control. Prove original pid, state,
 mailbox order, init readiness, cancellation, caller timeout, and VM shutdown.
 For direct service-request convergence, compare native-only and BEAM Async,
 Thread, and Fiber homes through the same monitored transaction and independent
-OTP protocol controls. Preserve explicit raw OTP-call behavior. A new async
+OTP protocol controls. Include self-call refusal, registry versus reply timeout
+phases, no late reply mail, caller exit, reply-wait abandonment, and accepted
+server work continuing after requester timeout. Preserve explicit raw OTP-call behavior. A new async
 adapter must demonstrate less application glue than the existing action form;
 do not replace working synchronous handlers or consuming-state APIs merely to
 make every signature look alike.
@@ -441,8 +496,8 @@ BEAM. Construction must be available through the canonical lexical `#[bif]`
 call owner. An optional typed adapter can reduce the decoding and return glue:
 
 ```rust
-// Proposed typed adapter; it emits the existing BIF inventory registration.
-#[beam_export(module = "rust_pricing")]
+// Proposed typed mode; it emits the existing BIF inventory registration.
+#[bif(module = "rust_pricing", typed)]
 fn adjuster(cx: &mut FunctionContext, delta: i64)
     -> CallbackResult<Fun<(i64,), i64>>
 {
@@ -889,9 +944,10 @@ simple answer when the code already calls a gen_server protocol.
 
 ## Recommendation and decisions to discuss
 
-Start with complete value composition and typed result recovery, because the
-service, native-function, and fun APIs all consume that boundary. Add the small
-typed call adapters around the existing owners. Use real multi-step service
+Ship small typed call adapters and result recovery on the existing supported
+codec while completing nested value composition for the service, native
+function, and fun consumers that need it. Generic opaque/resource/fun claims
+depend on that complete composition, not on a top-level success. Use real multi-step service
 logic to decide the lending async adapter and direct request convergence; do
 not redesign every process home to make a shared signature possible. Native
 typed authoring and real module presence can share the fun invocation work.
