@@ -188,6 +188,7 @@ original receiver remains withdrawn. Canonical front publication must succeed
 without a trace holder or retirement incident, and the original guarded suffix
 probe must atomically consume an empty ingress claim. Existing Action, Service,
 Trap, owner-exit and materialization obligations keep the original Action path.
+
 An already queued peer restores its exact position; a parked peer uses the
 existing checked queue disposition. Every finish refusal or postpublication
 unwind publishes the original prepared Action and never replays the send.
@@ -5108,6 +5109,18 @@ roles. The holder walk is charged before pinning. Fitting publication preserves
 all existing coordinates; a miss retains the same prepared receipt for complete
 root admission and the original moving installer. Cohort size does not select
 an inventory-first construction authority.
+
+The private default-off `canonical-map-sort-swap` experiment changes only the
+source-order merge-sort pass to swap its two fully populated index buffers; it
+does not change map comparisons, duplicate resolution, validation, or build
+publication. Its separate `canonical-map-sort-consumer` bench drives the real
+Jiffy `decode/2` `[return_maps]` path with complete returned-map checks at fixed
+2-, 64-, 1024-, and odd-pass 65-member object sizes. Both features are direct
+Scheduler features and are not forwarded by a facade. A separate untimed
+`duplicate-control` case checks last-write-wins through the same Jiffy
+destination. `DREAM_CANONICAL_MAP_SORT_CASE` selects one row and
+`DREAM_CANONICAL_MAP_SORT_REPEATS` bounds its identical per-row call count.
+This is maintainer-only measurement infrastructure, not a public runtime option.
 
 Collection prediction and execution use the same strict occupancy boundary
 predicate, together with allocation pressure, explicit requests, capacity

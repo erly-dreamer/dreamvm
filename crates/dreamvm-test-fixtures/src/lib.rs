@@ -54,6 +54,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "bif0_dispatch_perf",
     "bounded_document_perf",
     "bounded_document_perf_native",
+    // Real Jiffy decode/2 [return_maps] source-order map consumer. Source:
+    // sources/canonical_map_sort_consumer.erl.
+    "canonical_map_sort_consumer",
     "crypto_chacha_decrypt_perf",
     "ets_fixation_exit_perf",
     "ets_slot_rank_perf",

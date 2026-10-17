@@ -75,6 +75,8 @@ callback-ancestry-walk = ["beam"]
 native-caller-reverse = ["beam"]
 # Direct owning-crate experiment for canonical source-order map sorting.
 canonical-map-sort-swap = ["beam"]
+# Private real-BEAM Jiffy [return_maps] consumer for canonical map sorting.
+canonical-map-sort-consumer = ["beam", "dreamvm-test-harness/runtime"]
 # Private complete-consumer process-info collection policy; no forwarding.
 process-info-selected-fields = ["beam"]
 # Private ordinary-library real-BEAM process-info consumer.
@@ -517,6 +519,11 @@ harness = false
 [[bench]]
 name = "lists_seq_admission"
 required-features = ["lists-seq-admission-bench"]
+harness = false
+
+[[bench]]
+name = "canonical_map_sort"
+required-features = ["canonical-map-sort-consumer"]
 harness = false
 
 [[bench]]
