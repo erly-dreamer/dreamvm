@@ -44,7 +44,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const PROBE_SRC: &str = r#"-module(dream_boot_module_probe).
--export([main/0]).
+-export([main/0, tty_locale/0]).
 
 line(Label, Value) -> io:format("~s|~w~n", [Label, Value]).
 
@@ -65,6 +65,15 @@ probed_modules() ->
      erl_eval, erl_parse, erlang, error_handler, ets, file, filename, init, io,
      io_lib, lists, maps, math, orddict, ordsets, os, persistent_term,
      proplists, queue, rand, re, sets, sofs, string, timer, unicode].
+
+%% A real registered TTY owner is required by prim_tty's reader/writer names.
+tty_locale() ->
+    true = register(boot_locale_probe, self()),
+    ok = prim_tty:load(),
+    TTY = prim_tty:init(#{input => disabled, output => cooked, ofd => stderr}),
+    line("tty_unicode", prim_tty:unicode(TTY)),
+    line("done", ok),
+    halt(0).
 
 main() ->
     %% --- the boot module set ---------------------------------------------
@@ -102,7 +111,7 @@ fn compile(erlc: &Path, out_dir: &Path, name: &str, source: &str) {
     assert!(status.success(), "the pinned erlc must compile {name}.erl");
 }
 
-fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Command {
+fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path, entry: &str) -> Command {
     let mut command = Command::new(binary);
     if dream {
         command.arg("erl");
@@ -110,7 +119,7 @@ fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Com
     command
         .args(["-noshell", "-pa"])
         .arg(dir)
-        .args(["-eval", "dream_boot_module_probe:main()."])
+        .args(["-eval", &format!("dream_boot_module_probe:{entry}().")])
         .env("DREAM_OTP_ROOT", otp_root)
         .env("DREAM_LOG", "off")
         .env("RUST_LOG", "off");
@@ -162,6 +171,7 @@ fn a_natively_served_module_is_traceable_once_loaded_but_boots_unloaded() {
         false,
         &otp_root,
         &dir,
+        "main",
     ));
     let otp = rows(&oracle_text);
 
@@ -181,7 +191,13 @@ fn a_natively_served_module_is_traceable_once_loaded_but_boots_unloaded() {
     );
     assert_eq!(row(&otp, "done"), "ok", "OTP probe did not finish");
 
-    let dream_text = run(erl_command(support::dream_bin(), true, &otp_root, &dir));
+    let dream_text = run(erl_command(
+        support::dream_bin(),
+        true,
+        &otp_root,
+        &dir,
+        "main",
+    ));
     let dream = rows(&dream_text);
     assert_eq!(row(&dream, "done"), "ok", "DREAM probe did not finish");
 
@@ -229,5 +245,48 @@ fn a_natively_served_module_is_traceable_once_loaded_but_boots_unloaded() {
         row(&dream, "g_count_after_one_call"),
         "{call_count,1}",
         "the installed breakpoint must count the next call on both engines\n{dream_text}"
+    );
+}
+
+/// The selected NIF must report the actual locale lookup, rather than making
+/// prim_tty fall back to matching the environment variable's UTF-8 spelling.
+#[cfg(unix)]
+#[test]
+fn a_new_tty_rejects_a_named_but_uninstalled_utf8_locale() {
+    let otp_root = otp_root().expect("pinned OTP locale oracle");
+    let dir = tempdir("boot-tty-locale");
+    compile(
+        &otp_root.join("bin/erlc"),
+        &dir,
+        "dream_boot_module_probe",
+        PROBE_SRC,
+    );
+    let mut transcripts = Vec::new();
+    for dream in [false, true] {
+        let binary = if dream {
+            support::dream_bin()
+        } else {
+            otp_root.join("bin/erl")
+        };
+        let mut command = erl_command(binary, dream, &otp_root, &dir, "tty_locale");
+        command
+            .env("LC_ALL", "dream_missing.UTF-8")
+            .env("LANG", "dream_missing.UTF-8")
+            .env_remove("LC_CTYPE");
+        let text = run(command);
+        let transcript = rows(&text);
+        assert_eq!(row(&transcript, "done"), "ok", "dream={dream}: {text}");
+        transcripts.push((transcript, text));
+    }
+    assert_eq!(
+        row(&transcripts[0].0, "tty_unicode"),
+        "false",
+        "pinned OTP must reject the unavailable locale: {}",
+        transcripts[0].1
+    );
+    assert_eq!(
+        transcripts[1].0, transcripts[0].0,
+        "DREAM must use the actual locale result\n{}\n{}",
+        transcripts[1].1, transcripts[0].1
     );
 }
