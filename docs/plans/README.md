@@ -37,6 +37,12 @@ may proceed alongside it when measurements identify the cost.
 
 ## Conditional work and the wider queue
 
+[First-class Rust/BEAM interop](first-class-rust-beam-interop.md) compares typed
+captured funs on current owners with a direct callable design. It records the
+functional contracts that later optimization must preserve; its proposed
+constructors, execution modes, and transport choices are not current APIs or a
+replacement for the active shipping sequence.
+
 [Conditional runtime extensions](runtime-architecture-continuation.md) retains
 unselected heap, term-family, mailbox, native-engine, and deployment candidates.
 Promote one when a concrete consumer or attributed cost makes it useful. It is

@@ -1,0 +1,479 @@
+# First-class Rust closures in BEAM code
+
+Status: proposed design. This page describes future capability, not available
+API. It informs the functionality side of
+[runtime delivery](runtime-architecture-ceiling-removal.md); it neither
+reorders OTP parity work nor adds a performance campaign. Documentation effect:
+future design only. Implementation must add a public callback guide, checked
+mixed-language examples, SDK reference, and rustdoc with each usable slice.
+
+## Outcome and developer experience
+
+Rust should be able to create a captured closure, pass it to an ordinary BEAM
+higher-order function, and let BEAM retain it for later calls. Application
+authors should not write a resource type, trampoline module, callback registry,
+or message protocol to add an offset to every element of a list.
+
+A BEAM fun is a value with an arity, an identity, and callable code. A Rust
+closure adds typed captured state. It can therefore be exposed as a fun without
+making its Rust environment inspectable or portable. Being represented by an
+ordinary BEAM wrapper does not make the resulting value second-class.
+
+All Rust APIs below are proposals, including the typed `call` convenience.
+They show desired composition, not compiling examples of today's SDK:
+
+```rust
+let offset = 7_i64;
+let add = node.fun(move |x: i64| x + offset)?;
+
+let result = node.with_process(async |process| {
+    process.call::<Vec<i64>>("lists", "map", (&add, vec![1_i64, 2, 3])).await
+}).await??;
+assert_eq!(result, vec![8, 9, 10]);
+```
+
+`node.fun` infers the callable arity from the Rust arguments and produces a
+`Fun<(i64,), i64>`. That handle implements the ordinary selected codec traits
+and can be cloned, sent locally, and kept in BEAM state. Existing typed process
+imports should accept the same handle; the convenience method is not a second
+call mechanism. Incoming BEAM funs can also be decoded as `Fun<Args, Result>`:
+arity can be checked immediately, but argument and result types remain checked
+at invocation because BEAM funs have no Rust type signature.
+
+For a BEAM-first caller, retained callbacks should look ordinary:
+
+```erlang
+%% pricing.erl, loaded into DREAM
+install(Adjust) when is_function(Adjust, 1) ->
+    persistent_term:put({?MODULE, adjust}, Adjust),
+    true.
+
+quote(Price) ->
+    Adjust = persistent_term:get({?MODULE, adjust}),
+    Adjust(Price).
+
+clear() -> persistent_term:erase({?MODULE, adjust}).
+```
+
+```rust
+let adjust = node.fun(move |price: i64| price - 5)?;
+node.with_process(async |p| {
+    p.call::<bool>("pricing", "install", (&adjust,)).await
+}).await??;
+// The installing caller can finish. A later caller still uses this closure.
+let quote = node.with_process(async |p| {
+    p.call::<i64>("pricing", "quote", (100_i64,)).await
+}).await??;
+assert_eq!(quote, 95);
+```
+
+A linked Rust factory should also be able to return these funs directly to
+BEAM. A small typed export adapter over canonical `#[bif]` declarations is a
+useful companion, with the existing lexical body remaining the escape hatch:
+
+```rust
+// Proposed typed adapter; it emits the existing BIF inventory registration.
+#[beam_export(module = "rust_pricing")]
+fn adjuster(cx: &mut FunctionContext, delta: i64)
+    -> CallbackResult<Fun<(i64,), i64>>
+{
+    cx.fun(move |price: i64| price + delta)
+}
+```
+
+```erlang
+Adjust = rust_pricing:adjuster(5),
+[15, 25] = lists:map(Adjust, [10, 20]).
+```
+
+The context supplies the current VM's construction authority. The adapter does
+not need a global `Node`, another native registration table, or a separate C
+NIF ABI. A typed factory is useful independently of test doubles.
+
+Async callbacks should support host I/O and repeated BEAM reentry naturally:
+
+```rust
+let lookup = node.fun_async(async move |cx, key: String| {
+    let normalized: String = cx.call("policy", "normalize", (&key,)).await?;
+    let record = cache.get(&normalized).await?;
+    cx.call::<bool>("policy", "authorize", (record,)).await
+})?;
+```
+
+When BEAM calls `Lookup(Key)`, all BEAM reentry uses that invoking process's
+pid, dictionary, group leader, and mailbox. Each invocation gets an exclusive
+context. Rust may borrow its owned arguments or captures inside the future;
+the lexical process-heap argument views cannot enter it. This is a useful
+target beyond today's one-child continuation API. A Rust compile proof must
+establish the higher-ranked async closure bounds and future ownership before
+these exact signatures become public.
+
+## What exists and what is missing
+
+Current source, rather than the testing design's status notes, establishes the
+starting point:
+
+| Current owner | Available behavior | Missing behavior |
+| --- | --- | --- |
+| [ProcessBifContext](../../crates/dreamvm-process/src/process_bif.rs) | One owned MFA or fun application, caught result, and one `Send + 'static` completion after restoring the original caller | Minting captured funs; a general repeated-await callback context |
+| [AsyncCtx and ThreadCtx](../../crates/dreamvm-host-runtime/src/process_tier.rs) | Same-pid application from native process homes with exclusive context and process-terminal cancellation | A general async invocation frame entered from an arbitrary BEAM fun call |
+| [Node::with_process](../../crates/dreamvm-host-runtime/src/node.rs) | An external caller body and results may borrow local non-`Send` state | Exporting a borrowed callback for other BEAM callers |
+| [NativeCallbackHandle](../../crates/dreamvm-node-substrate/src/native_callback.rs) | Separate VM evaluation and ETF-based callbacks | Same-pid reentry; its result-discard cancellation is a different contract |
+| [Fun metadata and builders](../../crates/dreamvm-term/src/execution_word/region_set/storage.rs) | Local and external funs, captured BEAM values, equality, ownership, and invocation admission | A native closure constructor |
+| [stub_server](../../crates/dreamvm-test/src/stub.rs) | A real registered typed gen_server with a `FnMut` handler | A fun callable by `lists:map/2` or arbitrary BEAM code |
+
+[`dreamvm_test.rs`](../../crates/dreamvm-bif-erlang/src/dreamvm_test.rs) ends
+at a Rust-double placeholder. Capability advertisement mentioning `rust/2`
+and optimistic testing-design prose do not establish an implemented double
+registry. Correct those claims when touching that surface; do not design on
+the assumption that this registry already exists.
+
+The existing [process contract](../design/process/rust-beam-process-convergence.md),
+[resource scope](../crates/dreamvm-resources.md),
+[codec scope](../crates/dreamvm-nif.md), and
+[callable-generation owner](../crates/dreamvm-code-server.md#callable-authority)
+remain the implementation boundaries. No change to pure-BEAM fun behavior is
+needed to add this capability.
+
+## Callable contracts independent of representation
+
+Prefer separate constructors over a builder with interacting flags:
+
+| Proposed mode | Useful captures and execution | Contract |
+| --- | --- | --- |
+| `fun` | `Fn`, owned `Send + Sync + 'static` captures; bounded synchronous body | Calls may run concurrently and recursively; each call owns its arguments |
+| `fun_async` | Shared owned closure, one future per call, transferable future for an unpinned executor | Concurrent and recursive calls get separate frames; context operations are serialized within each invoking pid |
+| `fun_mut` | `FnMut + Send + 'static`, including state that is not `Sync` | Exclusive state custody; concurrent callers park in an admitted bounded queue; recursive entry through the same callback ancestry raises `callback_busy` |
+| `fun_once` | `FnOnce + Send + 'static`, unique consumable captures | One successful start consumes the body; later invocations raise `callback_consumed` |
+| scoped executor callback | Borrowed or non-`Send` captures, executed on their owning executor | Escaped funs are revocable; the executor scope owns every borrowed invocation until cancellation or completion |
+
+`fun_mut` takes the body out of its short custody lock before user code runs.
+It returns state before serving the next waiter. It must never hold a standard
+mutex across BEAM reentry or an await. An async mutable variant needs the same
+owned busy frame and ancestry rejection; add it for a concrete consumer rather
+than claiming an ordinary `Mutex<F>` supplies it. Cross-process wait cycles
+remain possible, as with synchronous service calls; ancestry detection is not
+a distributed deadlock detector.
+
+`fun_once` is explicitly an additive one-shot callable, not ordinary Erlang
+fun semantics. Wrong arity and failed argument decoding do not consume it.
+Once admitted to start, panic, cancellation, or error consumes it; replaying
+the body would duplicate effects. Clones of the fun share the same claim.
+
+The default return encodes a typed Rust value. `CallbackResult<T>` carries an
+explicit BEAM return or exception, and an owned caught BEAM exception retains
+its class, reason, and stack. Conversion failures raise `badarg` with original
+arguments. Wrong arity and non-fun application use ordinary `badarity` and
+`badfun`. Resource admission and queue exhaustion have a defined `system_limit`
+terminal before executing user code. An unwind is caught at the native
+boundary; mutable state is poisoned or closed and is never resumed partially
+mutated. Aborts and arbitrary native side effects retain the existing
+[native trust model](../stewardship/trust-model.md#native-rust-boundary).
+
+Normal callbacks remain bounded cooperative work on a scheduler. Arbitrary
+Rust instructions do not acquire preemption or a truthful BEAM reduction count
+merely by becoming a fun. Long CPU work and blocking I/O use explicit dirty
+CPU/I/O or bounded worker execution; ordinary async uses suspension. The
+existing [`TrapFuture`](../../crates/dreamvm-error/src/lib.rs) is owned and
+`Send + 'static`; it does not grant process context or same-pid reentry.
+`block_on` inside a normal callback is not an async implementation.
+
+An executor-bound or thread-affine callback can keep the original pid while
+parking its BEAM caller and dispatching owned work to the declared executor.
+That is a real execution-mode extension with admission, wake, shutdown, and
+finalizer obligations. It need not impose `Send + Sync` on the captured body.
+An actor proxy is a separate useful option: it calls a named Rust process that
+owns mutable or thread-affine state. Its body observes the service pid, and its
+call timeout and failure contract come from that service. Neither option may
+silently substitute a helper process for a promised same-pid callback.
+
+## Context, roots, and lifetime
+
+Each invocation must have one owner joining the selected callback, original
+BEAM caller, typed input owners, pending child, future or completion, and return
+installation. The same pid may have nested BEAM and Rust frames; distinct pids
+may invoke the same shared closure simultaneously. A context is an exclusive
+borrow of one invocation, not a retained `ProcessBifContext` or a clonable
+process authority.
+
+Today's owned one-child BIF operation is sufficient for a continuation-shaped
+callback. Repeated async reentry requires a new invocation attachment that can
+poll to a selected effect, park under the existing caller ancestry inventory,
+restore the original process, and poll again. It reuses resident execution,
+mailbox, code admission, and terminal owners. A generic trap does not supply
+this attachment, and changing the process home for each callback would create
+another authority instead of extending the current one.
+
+Before any heap loan ends, retained BEAM inputs become admitted `OwnedTerm`
+roles or independent Rust values through existing bounded decoding. Parked
+roots include the target fun, its term captures, arguments, child results, and
+executing code generations. Arbitrary Rust captures are retained by their
+native holder. No raw execution word, borrowed argument, or source heap pointer
+is hidden in that holder. Returning a recipe or running a destructor happens
+outside resident and code-server locks and under panic containment.
+
+Caller exit, abandoned enclosing application, or VM close selects the existing
+process terminal, suppresses later continuations, and retires each invocation
+once. A canceled native async body can stop only at cooperative poll points.
+Already started dirty or blocking work may finish after caller death; it keeps
+its invocation lease until completion, suppresses result publication, and does
+not pretend external effects were rolled back. Closing a callback fences new
+starts; accepted calls use their original lease until canceled or finished.
+
+Ordinary fun lifetime follows its last retained value, including mailboxes,
+ETS, persistent_term, detached terms, and active invocations. Creator death
+does not revoke it by default. Offer explicit close/revocation through a
+control handle when applications need that behavior. Closing removes captured
+state while leaving a small callable tombstone that raises `callback_closed`.
+
+Opaque captures make a mixed Rust/BEAM cycle possible:
+`callback -> captured OwnedTerm -> callback`. An invocation capability retaining
+a strong VM owner could also form a VM cycle; audit its actual fields rather
+than assuming every `Node` capture creates one. Rust cannot discover
+the fields of an arbitrary closure, and tracing BEAM's visible environment does
+not discover these hidden edges. Preserve arbitrary owned captures, but state
+the Arc-cycle contract: final-reference destruction alone cannot collect such
+cycles. Provide explicit close, weak callback/VM capabilities, and VM teardown
+revocation through the existing resource owner where applicable. A private
+weak cleanup inventory may fence live callbacks at VM close; it must neither
+keep them alive nor become a second callable or process registry. Strong
+external lifecycle owners must close VM cycles explicitly. Structured BEAM
+captures can later make edges visible to the collector; that does not make
+arbitrary Rust graphs traceable.
+
+Borrowed callbacks are possible with a stricter, explicit scope:
+
+```rust
+node.with_callback_scope(async |scope| {
+    let borrowed = scope.fun(|x: i64| local_policy.adjust(x))?;
+    // Other BEAM processes may call this fun while this executor scope lives.
+    run_with_policy(&borrowed).await
+}).await?;
+```
+
+A Rust lifetime on the handle cannot stop BEAM copying it into ETS or a
+mailbox. Such copies remain legal terms; calls after scope exit raise
+`callback_closed`. Only a source-free token and owned call requests cross to
+the scheduler. The borrowed closure and all its futures stay inside the
+scope's executor-owned future, with no detached borrowing task. Scope return,
+drop, or unwind first closes admission, then drops or drains every accepted
+borrowed invocation before releasing captured borrows. If that cannot be
+proven in safe Rust for a mode, that mode is unavailable. An async `Drop` that
+returns while another thread still uses the borrow is not a solution. This
+executor protocol is additional work, not supplied automatically by
+`Node::with_process`.
+
+## Minimal architecture on current production owners
+
+Use a private family of real BEAM wrappers, one per supported arity. Each
+wrapper captures one identity-bearing native holder and tail-calls a linked
+process-aware callback entry with its evaluated arguments. The typed factory
+chooses the wrapper; callers never pass a duplicate arity or author glue.
+No module, atom, or export is minted per closure. A dynamic raw constructor can
+take an explicit arity and owned argument cohort; that is the exception.
+
+The support module is admitted by the existing code server from committed,
+validated bytes. Minimal embedded runtimes need this small module, not a
+runtime Erlang compiler or the entire OTP installation. The current
+[native apply support](../../crates/dreamvm-sched/src/controllers/fixtures.rs) provides precedent
+for embedded executable support; choose the precise wrapper construction path
+after tracing its validated catalog. Do not manufacture fun-table indices or
+cache a raw `Arc` as callable authority.
+
+The bridge validates VM, holder type, open state, and arity, acquires an owned
+invocation capability, ends its lexical term/resource borrow, and dispatches
+user code. `Resource::with_value` currently holds its mutex through the user
+visitor, so calling a closure inside that visitor would be incorrect even for
+a recursive shared `Fn`. Clone or claim the invocation before running it.
+
+There are two existing resource routes worth distinguishing:
+
+| Carrier | Fit and cost |
+| --- | --- |
+| [ResourceRef](../../crates/dreamvm-term/src/resource.rs) | Public DREAM-native carrier, allocation-identity equality and close machinery; the ETF visitor rejects it, including local encoding. Smallest constructor spike, narrower transport behavior |
+| [NativeResourceAllocationLease and MagicPayload](../../crates/dreamvm-resources/src/native_resource.rs) | Existing immutable allocation and canonical reference identity, exact type/module lease, and weak same-VM reference recovery; currently wired for Rustler compatibility. A narrow DREAM callback consumer needs its own registration and close custody through these owners |
+
+Prefer the latter owner model for the intended product, with explicit callback
+state custody for mutable, once, and close. This needs a small safe Rust
+resource-registration generalization for the private linked callback provider;
+do not fake `load_nif`, expose the Rustler ABI, or invent another allocation
+registry. A legacy-resource spike is useful only if it answers a construction
+question cheaply; its ETF rejection should not become the public definition of
+Rust funs.
+
+The resulting value is an ordinary local fun. `is_function/1,2`, `apply`,
+ordering, hashing, and equality use existing fun and environment semantics.
+Clones retain one identity; independent constructions differ even with equal
+captured integers because their holder references differ. `fun_info` reports
+the actual private wrapper module, local type, callable arity, and opaque
+environment holder. Rust labels can be separate diagnostics; do not forge a
+user module, expose opaque Rust fields as an invented environment, or introduce
+a third `fun_info(type)` into pure-BEAM behavior.
+
+Wrapper generation admission and purge remain real. Dormant funs do not
+automatically retain executable code. Executing calls retain the selected
+generation through the existing callable lease. Treat the private support
+module as a VM runtime component with an explicit ordinary loading policy,
+or support its upgrades and purge through the code-server contract. Do not
+promise survival across arbitrary wrapper purge. Linked Rust implementation
+lifetime is presently the executable's lifetime; a retained wrapper generation
+does not load, replace, or keep an arbitrary dynamic Rust library alive.
+
+This route can deliver excellent syntax and ordinary BEAM semantics. Its costs
+are wrapper construction/frames, argument adaptation, and resource dispatch;
+async invocation still requires the attachment described above. These are
+attributable implementation costs, not proof that the design must be replaced.
+
+## Clean-sheet architecture and the gap
+
+If designing afresh, make a callable entry independent of its execution engine:
+local bytecode, a named current export, or a native body. Give every call one
+invocation frame containing explicit argument/result roots, code or native
+implementation leases, suspension, and its exclusive process capability.
+Typed `Fun` handles and typed imports then refer to the same callable value.
+
+A native entry can live behind the existing fun category and ordinary local
+metadata, with an explicit stable module/entry identity and environment. It
+does not need a new raw term tag or a new unsafe exception. Represent structured
+BEAM captures as visible environment roots; retain arbitrary Rust state as a
+native resource. A directly dispatched native entry can remove the BEAM wrapper
+and repeated adaptations while retaining these semantic choices.
+
+Build shared, exclusive, one-shot, and scoped invocation as distinct custody
+adapters over that frame. Model process effects as owned operations or
+exclusive async methods, rather than exposing a heap and expecting user code
+to arrange roots. Blocking and executor-bound bodies hand off the frame through
+an explicit execution class. The callback frame, not a helper process or
+callback-specific scheduler, remains the process continuation owner.
+
+This would make typed arguments, async reentry, visible term captures, and
+native execution composable from the start. It does not solve opaque capture
+serialization, hidden Arc cycles, arbitrary native preemption, or remote
+same-pid execution. It also requires coordinated changes to local fun
+descriptor admission, reflection, equality/hash visitors, code purge, ETF,
+interpreter call sites, native callouts, and root inventory. A new descriptor
+without those consumers would be an inactive precursor, not a completed slice.
+
+| Concern | Existing-owner bridge | Clean-sheet direct callable | Recommendation |
+| --- | --- | --- | --- |
+| Ordinary map/filter and retained callbacks | Typed factory hides complete glue | Same developer syntax | Deliver without waiting for a new fun representation |
+| Repeated async same-pid reentry | Extend current parked ancestry with one invocation attachment | Uniform resumable frame from the outset | Specify the shared frame contract now; add a complete async consumer |
+| Typed captures | Rust closure holder; term owners explicit when retained | Structured environment plus opaque host holder | Preserve arbitrary owned Rust capture ergonomics; avoid claiming invisible tracing |
+| Mutable/once/executor state | Explicit custody adapters | Same semantic adapters | These limits are not caused by wrappers |
+| Reflection and code lifecycle | Existing wrapper metadata and code admission | New native callable identity/lifecycle joined to all visitors | Prefer ordinary metadata initially; retain room for private direct dispatch |
+| Common-call cost | Wrapper, argument adaptation, resource lookup | Can remove intermediates and retain lexical fast paths | Measure a real callback consumer before changing the representation |
+| Implementation risk | Mostly additive producer plus existing complete consumers | Cross-cutting callable/continuation redesign and deletion | Adopt the useful frame model incrementally, not a parallel runtime |
+
+Keep the typed API independent of the private carrier, but do not maintain both
+dispatch authorities after a cutover. A direct callable should replace the
+bridge only when a complete consumer demonstrates a useful capability or
+attributed cost that justifies its larger correctness surface.
+
+## Local transfer, encoding, and distribution
+
+These are different capabilities, not one portable-closure boolean:
+
+| Operation or representation | Meaning and useful guarantee |
+| --- | --- |
+| Local BEAM send, ETS, persistent_term | Share retained holder identity within its VM; owned fun survives creator death |
+| Generic ETF of a wrapper capturing ResourceRef | Rejected by today's resource visitor, including `LOCAL_EXT`; this is an implementation restriction |
+| Wrapper capturing a native MagicRef | Ordinary fun/code identity plus reference bytes; existing weak recovery can reattach payload in the originating VM while a live owner survives |
+| Serialized bytes after last native owner retires | Bytes are not a strong resource lease. Decoding cannot resurrect a destroyed closure; invocation must fail with a defined closed/unavailable result |
+| Ordinary distribution to another VM | A reference identifies originating state; it does not transfer that state. A generic wrapper cannot become a live local native closure on the destination by decoding it |
+| Explicit callback address | A process/address plus protocol invokes the original service remotely; code and captures stay there, with monitor, timeout, cancellation, and connection failure semantics |
+| Explicit registered recipe | A deployed named factory and versioned serializable data construct a new closure on the destination; identity, state sharing, and external dependencies are explicit |
+
+Choose local invocation as the default guarantee. If a MagicRef wrapper can be
+encoded by existing ETF, document the resulting token behavior rather than
+adding a broad serializer ban. On another node the holder is an ordinary
+reference with no local payload; invoking the bridge must fail explicitly.
+Whether wrapper code is present there is a separate deployment requirement.
+No network call occurs merely because a local fun was sent remotely.
+
+Useful opt-in transport can be richer. A recipe such as
+`{pricing_adjuster, Version, Delta}` can reconstruct a pure captured policy on
+another VM with that registered factory. A callback address can expose a
+long-lived Rust service through ordinary BEAM protocols, including stock OTP
+peers. Neither ships an arbitrary Rust stack, file handle, `Arc`, trait object,
+borrow, or future. Recipes need shape/version validation and destination
+admission before construction; addresses need an explicit remote-call contract.
+Do not build a generic reconstruction framework before either has a consumer.
+
+OTP authority is the pinned OTP 29.0.5 source:
+[`fun_info_2`](https://github.com/erlang/otp/blob/OTP-29.0.5/erts/emulator/beam/erl_bif_info.c),
+[`NEW_FUN_EXT`, `LOCAL_EXT`, and environment encoding](https://github.com/erlang/otp/blob/OTP-29.0.5/erts/emulator/beam/external.c),
+and [fun equality/order](https://github.com/erlang/otp/blob/OTP-29.0.5/erts/emulator/beam/utils.c).
+Those encodings carry code identity and term environments; they do not contain
+an arbitrary native implementation. DREAM's
+[selected encoder](../../crates/dreamvm-etf/src/selected_encode.rs) and
+[native-resource weak recovery](../../crates/dreamvm-resources/src/native_registration.rs)
+establish the narrower current behavior above. Validate actual round trips
+before advertising any new callback transport guarantee.
+
+## Functional slices and acceptance
+
+1. **Mint and use a shared owned fun.** Add typed construction and codec
+   composition through one private wrapper/provider and the chosen existing
+   resource owner. Prove an external Rust consumer using real `lists:map/2`,
+   filter, arbitrary local send, and retained callback after creator death.
+   Prove independent/clone equality, arity/reflection, wrong input errors,
+   collection, exact VM qualification, module retirement, final-owner drop,
+   explicit close, and panic containment. Add the callback guide, checked
+   Rust-first/BEAM-first example, `Fun` rustdoc, and reference contracts.
+2. **A callback with process context.** First exercise owned one-child BEAM
+   reentry and completion from a minted closure, including nested closure
+   calls. Then add the invocation attachment for the async example's repeated
+   awaits, without changing the original pid or its home. Prove dictionary,
+   group leader, unread ordering, roots across GC, generation/purge behavior,
+   concurrent distinct-pid calls, caller death, future drop, and VM close.
+   Document exception/cancellation and the difference from isolated callbacks.
+3. **Explicit state custody.** Add mutable and one-shot constructors when
+   demanded by examples or real consumers. Prove queue admission, exclusive
+   execution, ancestry rejection, no lock held during user code, failed decode
+   before one-shot claim, cancellation after claim, poisoning, and destructor
+   retirement. Use the existing typed service as the reference alternative.
+4. **Borrowed or executor-bound callbacks.** Add a scoped executor consumer
+   only with a safe Rust lifetime/drop proof and an external compile test using
+   borrowed non-`Send` state. Prove escaped terms, drop during pending calls,
+   admission races, nested reentry, owner-thread finalization, and bounded
+   pending requests. Public docs must explain scope closure at the call site.
+5. **Select one actual transport consumer.** Qualify MagicRef same-VM recovery
+   and stale/foreign failures, or add one recipe/address use case. Cover real
+   distribution and restart outcomes; do not infer remote execution from an
+   ETF round trip. Publish only the transport contract actually implemented.
+
+Each slice updates owning crate scopes and uses focused semantic/resource
+checks while iterating. Pure-BEAM observations retain independent pinned-OTP
+oracles and real committed fixtures. Native-only semantics need real runtime
+consumers and precise assertions; C BEAM cannot run arbitrary linked Rust
+closures as an oracle. Integrated runtime changes retain gate, workspace
+nextest, and final serialized preflight requirements from the working loop.
+
+Per-VM test overrides can consume this substrate later. A named Rust double is
+a name-to-callable mapping with explicit VM/scope lifetime. MFA interception is
+a distinct dispatch policy: it must define local/external calls, fun captures,
+code generations, restoration, and calls already in flight. Reuse invocation
+custody; do not turn all callbacks into a global test registry or use the
+unimplemented `rust/2` design as the foundation. `stub_server` remains the
+simple answer when the code already calls a gen_server protocol.
+
+## Recommendation and decisions to discuss
+
+Deliver the typed owned shared fun on an ordinary BEAM wrapper, preferably
+using the existing canonical native-allocation/MagicRef owner with a narrow
+callback consumer. Specify the invocation-frame contract before asynchronous
+reentry so the first simple constructor does not lock in a synchronous-only
+ABI. Implement the complete shared and process-aware workflows before adding
+the optional state, executor, or transport modes.
+
+The decisions that need agreement are the public error vocabulary for closed,
+busy and consumed callbacks; the private wrapper loading/purge policy; the
+minimal native resource-registration generalization; and whether the first
+transport consumer needs weak local recovery, an address, or a recipe.
+Exact constructor spelling and wrapper layout remain reversible.
+
+Universal closure serialization, automatic collection of opaque Rust cycles,
+preempting arbitrary Rust, transparent cross-node same-pid execution, dynamic
+Rust-library hot swapping, C NIF ABI support, new unsafe exceptions, hostile
+process sandboxing, and a universal callback/test framework are outside this
+plan. They are not prerequisites for useful first-class Rust funs.
