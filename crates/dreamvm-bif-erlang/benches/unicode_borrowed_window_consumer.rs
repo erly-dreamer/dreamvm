@@ -128,7 +128,7 @@ fn main() {
             .unwrap_or_else(|error| panic!("{fixture}.beam must load: {error}"));
     }
 
-    let mut result_digest = DIGEST_OFFSET;
+    let mut result_digest = 0;
     let mut completed = 0;
     for _ in 0..ITERATIONS {
         let result = black_box(&harness)
@@ -136,10 +136,11 @@ fn main() {
             .expect_ok();
         let result = dreamvm_etf::owned_to_etf(result)
             .unwrap_or_else(|error| panic!("project Unicode result: {error}"));
-        let Term::Binary(result) = result else {
+        let Term::Binary(result) = &result else {
             panic!("unicode:characters_to_binary/2 must return a binary");
         };
-        let actual_result_digest = digest_bytes(DIGEST_OFFSET, &result);
+        assert_eq!(result.as_slice(), expected.as_slice(), "full output bytes");
+        let actual_result_digest = digest_bytes(DIGEST_OFFSET, result);
         assert_eq!(
             actual_result_digest, expected_result_digest,
             "full output byte digest"
@@ -153,14 +154,9 @@ fn main() {
     assert_eq!(result_digest, expected_digest, "all result digests");
 
     println!(
-        "schema=dreamvm-perf-v1 workload=unicode-borrowed-window row={row} iterations={ITERATIONS} completed={completed} input_bytes={} output_bytes={} full_result_digests_checked=true expected_result_digest={expected_result_digest} result_digest={result_digest} candidate_feature={}",
+        "schema=dreamvm-perf-v1 workload=unicode-borrowed-window row={row} iterations={ITERATIONS} completed={completed} input_bytes={} output_bytes={} full_results_checked=true expected_result_digest={expected_result_digest} result_digest={result_digest}",
         input_bytes,
-        expected.len(),
-        if cfg!(feature = "unicode-borrowed-window") {
-            "on"
-        } else {
-            "off"
-        }
+        expected.len()
     );
     println!(
         "work_digest=unicode-borrowed-window:{row}:{ITERATIONS}:{}:{result_digest}",
