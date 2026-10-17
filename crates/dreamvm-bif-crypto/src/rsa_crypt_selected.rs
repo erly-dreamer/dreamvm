@@ -1100,8 +1100,20 @@ E3D1000ACCBF0F7FD7523C0D04959B85FAC86DA465AA6E796E38271C84CD";
             wrong.resize(length, component(1));
             assert!(private_key(&wrong).is_err());
         }
+        // A corrupt CRT field must never yield a wrong answer. With a modulus
+        // this small a random blinding factor can still land on the right
+        // plaintext, so require only "correct or error", and that the
+        // corruption is caught for at least one of many blinding draws.
+        let expected = private_key(&bare).unwrap().transform(&input).unwrap();
         crt[5] = component(54);
-        assert!(private_key(&crt).unwrap().transform(&input).is_err());
+        let corrupt = private_key(&crt).unwrap();
+        let outcomes: Vec<_> = (0..64).map(|_| corrupt.transform(&input)).collect();
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| outcome.as_ref().map_or(true, |bytes| *bytes == expected))
+        );
+        assert!(outcomes.iter().any(Result::is_err));
     }
 
     #[test]
