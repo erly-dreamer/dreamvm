@@ -43,12 +43,11 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, selected_normal_completion};
 use dreamvm_nif::Bytes;
 use dreamvm_node::DreamNode;
-use dreamvm_node::PendingDistSendBatch;
 use dreamvm_resources::DistEvent as DreamDistEvent;
 use dreamvm_resources::DistInbox;
 use dreamvm_rust_process::RustProcess;
 use dreamvm_sched::fiber::spawn_fiber;
-use dreamvm_sched::{RootRustHostConfig, Scheduler};
+use dreamvm_sched::{RootRustHostConfig, RunResult, Scheduler};
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::Pid as DreamPid;
 use erly_erldist_tokio::{
@@ -76,12 +75,6 @@ fn selected_stuck_peer_route_uses_the_owned_prepared_fifo() {
     let fiber_send = source
         .rfind(".send(stuck_for_fiber, Bytes::from")
         .expect("the selected producer is Fiber::send");
-    let owned_batch = source
-        .rfind("PendingDistSendBatch::take_from(&mut scheduler)")
-        .expect("the scheduler batch is claimed by value");
-    let prepared_fifo = source
-        .rfind("node.flush_dist_send_batch(batch).await")
-        .expect("the owned batch enters the node's prepared FIFO");
     let transport_drive = source
         .rfind("node.drive_scheduler_boot_once(&mut scheduler)")
         .expect("the prepared FIFO is driven onto the real connection");
@@ -89,9 +82,7 @@ fn selected_stuck_peer_route_uses_the_owned_prepared_fifo() {
         .rfind("DreamDistEvent::Send { to, message }")
         .expect("the healthy peer remains a typed inbound FIFO event");
 
-    assert!(fiber_send < owned_batch);
-    assert!(owned_batch < prepared_fifo);
-    assert!(prepared_fifo < transport_drive);
+    assert!(fiber_send < transport_drive);
     assert!(transport_drive < typed_inbound);
 }
 
@@ -174,20 +165,13 @@ async fn stuck_peer_does_not_wedge_healthy_peer_delivery() {
         .expect("selected send fiber stack must allocate");
         let _sender = spawn_fiber(&mut scheduler, fiber);
 
-        let mut installed = false;
+        // Fiber::send parks on the scheduler's distribution outbox; the drive
+        // below claims it.
         for _ in 0..200 {
-            let _ = scheduler.run_one();
-            let batch = PendingDistSendBatch::take_from(&mut scheduler);
-            if !batch.is_empty() {
-                node.flush_dist_send_batch(batch).await;
-                installed = true;
+            if matches!(scheduler.run_one(), RunResult::Drained) {
                 break;
             }
         }
-        assert!(
-            installed,
-            "Fiber::send must publish one owned distribution batch"
-        );
 
         for _ in 0..50 {
             node.drive_scheduler_boot_once(&mut scheduler)

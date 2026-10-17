@@ -88,7 +88,6 @@ mod worker_bridge;
 pub use cluster::{
     LocalCluster, LocalClusterConfig, LocalClusterMemberError, LocalClusterStartError,
 };
-pub use driver::PendingDistSendBatch;
 pub use embed::{BeamBootErrorNodeExt, NamedNodeBootError, NamedNodeConfig, VmConfigNodeExt};
 pub use epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
 pub use error::NodeCoordError;

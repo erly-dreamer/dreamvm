@@ -52,11 +52,11 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, selected_normal_completion};
 use dreamvm_nif::Bytes;
-use dreamvm_node::{DreamNode, PendingDistSendBatch};
+use dreamvm_node::DreamNode;
 use dreamvm_resources::DistInbox;
 use dreamvm_rust_process::RustProcess;
 use dreamvm_sched::fiber::spawn_fiber;
-use dreamvm_sched::{RootRustHostConfig, Scheduler};
+use dreamvm_sched::{RootRustHostConfig, RunResult, Scheduler};
 use dreamvm_term::{
     OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Pid as DreamPid, Port as DreamPort,
     VmIdentityDomain,
@@ -248,20 +248,13 @@ async fn send_binary(
     .expect("the send fiber stack must allocate");
     let sender = spawn_fiber(scheduler, fiber);
 
-    let mut installed = false;
+    // Fiber::send parks on the scheduler's distribution outbox; the drive
+    // below claims it.
     for _ in 0..200 {
-        let _ = scheduler.run_one();
-        let batch = PendingDistSendBatch::take_from(scheduler);
-        if !batch.is_empty() {
-            node.flush_dist_send_batch(batch).await;
-            installed = true;
+        if matches!(scheduler.run_one(), RunResult::Drained) {
             break;
         }
     }
-    assert!(
-        installed,
-        "Fiber::send must publish an owned distribution batch"
-    );
 
     for _ in 0..500 {
         node.drive_scheduler_boot_once(scheduler)

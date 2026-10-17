@@ -33,7 +33,6 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_node::PendingDistSendBatch;
 use dreamvm_node::{DreamNode, PeerDirection};
 use dreamvm_node_substrate::DreamSubstrateTx;
 use dreamvm_resources::DistEvent as DreamDistEvent;
@@ -281,23 +280,13 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
             )
             .expect("resident substrate must retain the selected host send source");
 
-        let mut installed = false;
+        // The host send parks on the scheduler's distribution outbox; the
+        // drive below claims it.
         for _ in 0..50 {
-            let result = scheduler.run_one();
-            let batch = PendingDistSendBatch::take_from(&mut scheduler);
-            if !batch.is_empty() {
-                node.flush_dist_send_batch(batch).await;
-                installed = true;
+            if matches!(scheduler.run_one(), RunResult::Drained) {
                 break;
             }
-            if matches!(result, RunResult::Drained) {
-                std::thread::yield_now();
-            }
         }
-        assert!(
-            installed,
-            "selected resident host source must reach the owned distribution outbox"
-        );
     }
 
     let mut got_outbound = false;

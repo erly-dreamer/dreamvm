@@ -97,10 +97,7 @@ The root module is the supported import path:
 - `InboundAcceptor`: an owned listener that can complete one handshake on a
   caller-managed task when a lower-level integration needs it;
 - `PeerDirection`: whether DREAM accepted or dialed a peer;
-- `SeedDialOutcome`: newly connected and failed peers from a dial sweep;
-- `PendingDistSendBatch`: one scheduler's outbound distribution sends, claimed
-  from its `ProcessState` and detached from it, for a caller that drives the
-  wire by hand instead of calling a whole drive cycle; and
+- `SeedDialOutcome`: newly connected and failed peers from a dial sweep; and
 - `NodeCoordError`: configuration, lifecycle, callback, and transport errors.
 
 `DreamNode::drive_scheduler_once` is the reusable scheduler-facing drive step.
@@ -665,35 +662,20 @@ own a distribution inbox directly. Such callers must drain the inbox
 themselves. Keeping only the socket poll alive produces a connected peer that
 does not deliver process messages.
 
-`PendingDistSendBatch::take_from` and `DreamNode::flush_dist_send_batch` are
-the outbound half of that same arrangement: one step of `drive_scheduler_once`
-exposed on its own, moving the scheduler's parked `pending_dist_sends` through
-this node's peer pool. A caller that polls the wire by hand owes this step too,
-because that queue is where every remote-target send lands: a BEAM `!` to a
-remote pid, and equally a Rust host's `HostOp::Send` with a remote `SendDest`.
-A pg scope's `discover` / `local_data` / `update` protocol traffic reaches
-distribution this way and no other. The cross-node pg harness exercises the
-complete production `drive_scheduler_boot_once` path rather than claiming and
-flushing the batch itself. The standalone batch API remains for transport
-harnesses that own their polling loop, so they do not re-derive the
-`DistSendTarget` routing arm. The opcode selection is protocol logic that must
-have exactly one implementation, and `drive_scheduler_once` reaches the wire
-through the same pair.
-
-The claim and the flush are separate calls because the batch is detached from
-the scheduler that produced it: a caller whose scheduler state sits behind a
-lock another thread also drives claims under that lock and releases it before
-awaiting the transport. That is the same split the multi-worker runtime
-already makes when a sibling scheduler publishes its sends to the peer-pool
-owner.
-`PendingDistSendBatch` is opaque, because the routing decision belongs to the
-node rather than to whoever claimed the batch. Claiming empties the queue, so a
-claimed batch that is never flushed is a batch of dropped sends. Selected
-batches install synchronously into one durable coordinator FIFO. Its head
-remains the cross-operation cutoff through bounded ETF conversion, frame
-publication, and the adapter's residual segmented write. Later control and
-message operations resume only after the prepared head has drained, while
-ordinary bytes already in the transport buffer retain their wire order.
+The scheduler's parked `pending_dist_sends` queue is where every remote-target
+send lands: a BEAM `!` to a remote pid, and equally a Rust host's
+`HostOp::Send` with a remote `SendDest`. A pg scope's `discover` /
+`local_data` / `update` protocol traffic reaches distribution this way and no
+other. A drive cycle claims that queue as a `PendingDistSendBatch` and installs
+it into one durable coordinator FIFO. The opcode selection is protocol logic
+that has exactly one implementation, and the batch stays crate-private because
+installing a batch never transmits by itself: only the cycle's selected send
+head advances the FIFO onto the wire, so a caller must use a whole
+`drive_scheduler_once` / `drive_scheduler_boot_once` cycle. Its head remains
+the cross-operation cutoff through bounded ETF conversion, frame publication,
+and the adapter's residual segmented write. Later control and message
+operations resume only after the prepared head has drained, while ordinary
+bytes already in the transport buffer retain their wire order.
 
 Registered process names live in `dreamvm-process::ProcessState`, alongside
 the `register/2`, `whereis/1`, `unregister/1`, and `registered/0` behavior. The

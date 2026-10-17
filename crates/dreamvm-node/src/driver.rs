@@ -2143,15 +2143,12 @@ fn selected_dist_token_envelope(
 /// One scheduler's outbound distribution sends, claimed off its distribution
 /// outbox and detached from the scheduler.
 ///
-/// Produced by [`PendingDistSendBatch::take_from`] and consumed by
-/// [`DreamNode::flush_dist_send_batch`]. Opaque: the routing decision belongs
-/// to the node, not to whoever claimed the batch.
-///
-/// The two halves are separate so a caller can claim under whatever lock
-/// guards its scheduler and release it before awaiting the transport. That is
-/// the same split the multi-worker runtime makes when a sibling scheduler
-/// publishes its sends to the peer-pool owner.
-pub struct PendingDistSendBatch {
+/// Produced by [`PendingDistSendBatch::take_from`] and installed by
+/// [`DreamNode::flush_dist_send_batch`] as the first step of a drive cycle; the
+/// cycle's selected send head then advances it onto the wire. The two halves
+/// are separate so a caller can claim under whatever lock guards its scheduler
+/// and release it before awaiting the transport.
+pub(crate) struct PendingDistSendBatch {
     sends: Vec<DetachedOwnedDistSend>,
 }
 
@@ -2161,14 +2158,15 @@ impl PendingDistSendBatch {
     ///
     /// Claiming empties the queue, so a claimed batch that is never flushed is
     /// a batch of dropped sends.
-    pub fn take_from(scheduler: &mut Scheduler) -> Self {
+    pub(crate) fn take_from(scheduler: &mut Scheduler) -> Self {
         let sends = detach_owned_dist_sends(scheduler.dist_outbox().take_sends());
         Self { sends }
     }
 
     /// Whether the claim found nothing to send.
+    #[cfg(test)]
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.sends.is_empty()
     }
 }
@@ -2493,7 +2491,10 @@ impl DreamNode {
     ///
     /// Installation occurs before this method returns. The ready future keeps
     /// the common caller shape without retaining the batch across a yield.
-    pub fn flush_dist_send_batch(&mut self, batch: PendingDistSendBatch) -> std::future::Ready<()> {
+    pub(crate) fn flush_dist_send_batch(
+        &mut self,
+        batch: PendingDistSendBatch,
+    ) -> std::future::Ready<()> {
         flush_dist_sends(self, batch.sends)
     }
 

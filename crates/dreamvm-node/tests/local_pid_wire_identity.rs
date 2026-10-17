@@ -44,7 +44,6 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_node::DreamNode;
-use dreamvm_node::PendingDistSendBatch;
 use dreamvm_node_substrate::DreamSubstrateTx;
 use dreamvm_resources::DistInbox;
 use dreamvm_rust_process::RustProcess;
@@ -177,23 +176,13 @@ async fn send_selected_reg(
         )
         .expect("resident substrate retains the selected registered-name send source");
 
-    let mut installed = false;
+    // The registered-name send parks on the scheduler's distribution outbox;
+    // the drive below claims it.
     for _ in 0..50 {
-        let result = scheduler.run_one();
-        let batch = PendingDistSendBatch::take_from(scheduler);
-        if !batch.is_empty() {
-            node.flush_dist_send_batch(batch).await;
-            installed = true;
+        if matches!(scheduler.run_one(), RunResult::Drained) {
             break;
         }
-        if matches!(result, RunResult::Drained) {
-            std::thread::yield_now();
-        }
     }
-    assert!(
-        installed,
-        "selected resident host source must reach the registered-name send outbox"
-    );
 
     for _ in 0..50 {
         node.drive_scheduler_boot_once(scheduler)

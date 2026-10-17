@@ -33,10 +33,10 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, selected_normal_completion};
 use dreamvm_nif::Bytes;
-use dreamvm_node::{DreamNode, PendingDistSendBatch};
+use dreamvm_node::DreamNode;
 use dreamvm_resources::{DistEvent, DistInbox};
-use dreamvm_sched::Scheduler;
 use dreamvm_sched::fiber::spawn_fiber;
+use dreamvm_sched::{RunResult, Scheduler};
 use dreamvm_term::{Pid as DreamPid, Port as DreamPort, VmIdentityDomain};
 use erly_erldist_tokio::{ConnectOptions, DistConnection, DistMessage, connect};
 use erly_etf::Term as EtfTerm;
@@ -136,16 +136,16 @@ fn spawn_sender(
     (spawn_fiber(scheduler, fiber), completed)
 }
 
-async fn install_next_send(node: &mut DreamNode, scheduler: &mut Scheduler) {
+/// Run the scheduler until the sender fiber has parked its next send on the
+/// distribution outbox and waits for the acknowledgement; the next drive of the
+/// node claims it.
+fn run_until_send_parked(scheduler: &mut Scheduler) {
     for _ in 0..200 {
-        let batch = PendingDistSendBatch::take_from(scheduler);
-        if !batch.is_empty() {
-            node.flush_dist_send_batch(batch).await;
+        if matches!(scheduler.run_one(), RunResult::Drained) {
             return;
         }
-        let _ = scheduler.run_one();
     }
-    panic!("the resident fiber must publish its next owned distribution batch");
+    panic!("the resident fiber must park its next send on the distribution outbox");
 }
 
 fn busy_ports(scheduler: &Scheduler, sender: &DreamPid) -> Vec<DreamPort> {
@@ -211,7 +211,7 @@ async fn fast_peer_never_parks_and_stays_fast() {
 
     let start = Instant::now();
     for expected in 1..=N {
-        install_next_send(&mut node, &mut scheduler).await;
+        run_until_send_parked(&mut scheduler);
         let mut delivered = false;
         for _ in 0..100 {
             node.drive_scheduler_boot_once(&mut scheduler)
@@ -300,7 +300,7 @@ async fn slow_peer_parks_then_resumes_end_to_end() {
     let (sender, completed) =
         spawn_sender(&mut scheduler, target, vec![0xC3u8; 8 * 1024 * 1024], 1);
     let send_start = Instant::now();
-    install_next_send(&mut node, &mut scheduler).await;
+    run_until_send_parked(&mut scheduler);
     assert_eq!(
         completed.load(Ordering::Relaxed),
         0,
