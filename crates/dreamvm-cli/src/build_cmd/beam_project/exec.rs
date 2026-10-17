@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use super::supervisor::{PRODUCER_PID_PATH_ENV, PRODUCER_STATUS_PATH_ENV, PRODUCER_SUPERVISOR_ENV};
 use super::{
     BuildError, MixProducerWorkspace, ProducerPackageCache, ProducerPackageManager, ResolvedMixTool,
 };
-#[cfg(unix)]
-use super::{PRODUCER_PID_PATH_ENV, PRODUCER_STATUS_PATH_ENV, PRODUCER_SUPERVISOR_ENV};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ProducerCommand {
