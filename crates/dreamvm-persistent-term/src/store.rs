@@ -36,13 +36,15 @@ impl PersistentTermTable {
     }
 
     fn read(&self) -> RwLockReadGuard<'_, ResidentPersistentTermStoreVersion> {
-        self.current.read().expect("persistent-term table poisoned")
+        self.current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn write(&self) -> RwLockWriteGuard<'_, ResidentPersistentTermStoreVersion> {
         self.current
             .write()
-            .expect("persistent-term table poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Borrow the exact VM identity domain owned by this table.
@@ -87,8 +89,8 @@ impl PersistentTermTable {
     ///
     /// # Panics
     ///
-    /// Panics if the publication lock is poisoned or a successful put has no
-    /// replacement version, violating the Store mutation invariant.
+    /// Panics if a successful put has no replacement version, violating the
+    /// Store mutation invariant.
     pub fn put(
         &self,
         key: OwnedTerm,
@@ -118,7 +120,8 @@ impl PersistentTermTable {
     ///
     /// # Panics
     ///
-    /// Panics if the selected Store publication lock is poisoned.
+    /// Panics if a successful mutation has no replacement version, violating
+    /// the Store mutation invariant.
     pub fn put_cohort(
         &self,
         cohort: OwnedTermCohort,
@@ -150,7 +153,8 @@ impl PersistentTermTable {
     ///
     /// # Panics
     ///
-    /// Panics if the selected Store publication lock is poisoned.
+    /// Panics if a successful mutation has no replacement version, violating
+    /// the Store mutation invariant.
     pub fn put_if_changed(
         &self,
         key: OwnedTerm,
@@ -184,8 +188,8 @@ impl PersistentTermTable {
     ///
     /// # Panics
     ///
-    /// Panics if the publication lock is poisoned or an inserted entry has no
-    /// replacement version, violating the Store mutation invariant.
+    /// Panics if an inserted entry has no replacement version, violating the
+    /// Store mutation invariant.
     pub fn put_new(
         &self,
         key: OwnedTerm,
@@ -221,7 +225,8 @@ impl PersistentTermTable {
     ///
     /// # Panics
     ///
-    /// Panics if the selected Store publication lock is poisoned.
+    /// Panics if a successful mutation has no replacement version, violating
+    /// the Store mutation invariant.
     pub fn put_new_cohort(
         &self,
         cohort: OwnedTermCohort,
@@ -364,5 +369,25 @@ mod tests {
             table.lookup(small(7)).unwrap().unwrap().as_portable_small(),
             Some(11)
         );
+    }
+
+    #[test]
+    fn a_panic_under_the_publication_lock_does_not_poison_later_operations() {
+        let table = Arc::new(PersistentTermTable::new_in_domain(VmIdentityDomain::new()));
+        table.put(small(1), small(10)).unwrap();
+        let panicking = Arc::clone(&table);
+        let outcome = std::thread::spawn(move || {
+            let _held = panicking.write();
+            panic!("simulated Store invariant failure under the write claim");
+        })
+        .join();
+        assert!(outcome.is_err());
+
+        assert_eq!(
+            table.lookup(small(1)).unwrap().unwrap().as_portable_small(),
+            Some(10)
+        );
+        table.put(small(2), small(20)).unwrap();
+        assert_eq!(table.info().unwrap().0, 2);
     }
 }
