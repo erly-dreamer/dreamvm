@@ -551,6 +551,13 @@ fn suite_needs_distribution(source: &str) -> bool {
     MARKERS.iter().any(|marker| source.contains(marker))
 }
 
+#[cfg(test)]
+#[test]
+fn direct_slave_launches_require_distribution() {
+    let source = include_str!("../../../dreamvm-test-fixtures/sources/corpus_cookie_SUITE.erl");
+    assert!(suite_needs_distribution(source));
+}
+
 /// Whether this suite drives its cases through a property-based testing tool.
 ///
 /// `ct_property_test:init_tool/1` searches the code path for `eqc`, `proper`
