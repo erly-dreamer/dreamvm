@@ -1130,6 +1130,65 @@ fn timer_refusal_preserves_identity_and_payload_error_precedence_without_publica
 }
 
 #[test]
+fn a_retired_resident_rejects_timer_effects_as_owner_gone() {
+    use crate::{SubstrateTimerAck, SubstrateTimerOutcome};
+
+    let (arm_ack, arm_reply) = SubstrateTimerAck::channel();
+    ResidentHostOp::ArmSubstrateTimer {
+        dest: dreamvm_term::Pid::external(test_pid(7)),
+        after_ms: 1,
+        msg: OwnedTerm::portable_nil(),
+        wrapped: false,
+        ack: arm_ack,
+    }
+    .reject_process_gone();
+    assert_eq!(arm_reply.recv(), Ok(SubstrateTimerOutcome::OwnerGone));
+
+    let (cancel_ack, cancel_reply) = SubstrateTimerAck::channel();
+    ResidentHostOp::CancelSubstrateTimer {
+        ref_: dreamvm_term::Ref::external(test_ref(1)),
+        ack: cancel_ack,
+    }
+    .reject_process_gone();
+    assert_eq!(cancel_reply.recv(), Ok(SubstrateTimerOutcome::OwnerGone));
+}
+
+#[test]
+fn timer_calls_report_an_owner_gone_ack_as_a_closed_channel() {
+    use crate::SubstrateTimerOutcome;
+    use erly_node_substrate::TimerError;
+
+    let (mut sub, rx) = substrate();
+    let (owner, _mailbox) = sub
+        .spawn_local(SpawnOptions::default())
+        .expect("host spawns its self-pid");
+    let reference = test_ref(1);
+
+    // The scheduler completes each queued effect as owner-gone once the
+    // resident's directory generation has retired.
+    let retired = std::thread::spawn(move || {
+        for _ in 0..2 {
+            match rx.recv().expect("queued timer effect") {
+                HostOp::CancelSubstrateTimer { ack, .. }
+                | HostOp::ArmSubstrateTimer { ack, .. } => {
+                    ack.complete(SubstrateTimerOutcome::OwnerGone)
+                }
+                other => panic!("expected a timer effect, got {other:?}"),
+            }
+        }
+    });
+    assert!(matches!(
+        sub.cancel_timer(owner.clone(), &reference),
+        Err(TimerError::Substrate(SubstrateError::ChannelClosed))
+    ));
+    assert!(matches!(
+        sub.start_timer(owner.clone(), owner, 1, EtfTerm::Atom(atom("tick")), true),
+        Err(TimerError::Substrate(SubstrateError::ChannelClosed))
+    ));
+    retired.join().expect("drain thread");
+}
+
+#[test]
 fn typed_and_mref_send_destinations_preserve_classification_and_external_fallback() {
     let (mut sub, rx) = substrate();
     let local = test_pid(7);

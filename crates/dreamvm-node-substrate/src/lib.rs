@@ -1529,6 +1529,9 @@ impl NodeSubstrate for DreamSubstrateTx {
             SubstrateTimerOutcome::Rejected => Err(TimerError::Substrate(
                 SubstrateError::InvalidTimerDestination,
             )),
+            SubstrateTimerOutcome::OwnerGone => {
+                Err(TimerError::Substrate(SubstrateError::ChannelClosed))
+            }
         }
     }
 
@@ -1555,8 +1558,11 @@ impl NodeSubstrate for DreamSubstrateTx {
             SubstrateTimerOutcome::Armed(_) => {
                 unreachable!("timer cancellation acknowledgement carried armed ref")
             }
+            SubstrateTimerOutcome::OwnerGone => {
+                Err(TimerError::Substrate(SubstrateError::ChannelClosed))
+            }
             SubstrateTimerOutcome::Rejected => {
-                unreachable!("timer cancellation acknowledgement was rejected")
+                unreachable!("timer cancellation acknowledgement carried a destination rejection")
             }
         }
     }

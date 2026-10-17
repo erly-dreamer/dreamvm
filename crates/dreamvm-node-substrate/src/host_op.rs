@@ -1761,6 +1761,9 @@ pub enum SubstrateTimerOutcome {
     Cancelled(Option<u64>),
     /// The scheduler rejected the destination before arming a timer.
     Rejected,
+    /// The resident that issued the operation retired before the scheduler
+    /// drained it, so the operation was never applied.
+    OwnerGone,
 }
 
 type SubstrateTimerSender = std::sync::mpsc::Sender<SubstrateTimerOutcome>;
@@ -3049,7 +3052,7 @@ impl ResidentHostOp {
             | Self::TrapSignal { ack, .. }
             | Self::ReadNativeTimer { ack, .. } => reject(ack),
             Self::ArmSubstrateTimer { ack, .. } | Self::CancelSubstrateTimer { ack, .. } => {
-                ack.complete(SubstrateTimerOutcome::Rejected);
+                ack.complete(SubstrateTimerOutcome::OwnerGone);
             }
 
             Self::TerminateSelfSource { envelope } => {
