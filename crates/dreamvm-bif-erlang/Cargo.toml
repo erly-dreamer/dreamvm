@@ -9,8 +9,6 @@ description = "DREAM's Erlang, zlib, re, binary, and runtime-support BIF impleme
 [features]
 default = []
 
-# Private measured peer for the existing Unicode continuation byte window.
-unicode-borrowed-window = []
 # Private owning-crate consumer for the selected Unicode conversion window.
 unicode-borrowed-window-consumer = []
 
