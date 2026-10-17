@@ -91,10 +91,27 @@ pub fn encode_per_complete_selected<'call>(
 ///
 /// `out` always has at least one byte; `out.last()` is the byte currently
 /// being filled. `unused` is how many of that byte's rightmost bits are still
-/// unassigned (`1..=8`). Bits fill from the MSB downward.
+/// unassigned (`1..=8` for well-formed streams). Bits fill from the MSB
+/// downward.
+///
+/// `unused` is a signed `int` in the C NIF and operands from the instruction
+/// stream can drive it outside `1..=8`; the C then shifts by that amount. The
+/// pinned OTP build masks a shift count to its low five bits (the x86 `shl`
+/// behaviour) and stores the low byte of the result, which `shl`/`shr`
+/// reproduce so such streams encode to the same bytes as OTP.
 struct PerWriter {
     out: Vec<u8>,
-    unused: u8,
+    unused: i32,
+}
+
+/// C `val << n` on a promoted `int`, stored back into a byte.
+fn shl(val: u8, n: i32) -> u8 {
+    u32::from(val).wrapping_shl(n as u32) as u8
+}
+
+/// C `val >> n` on a promoted `int`.
+fn shr(val: u8, n: i32) -> u8 {
+    u32::from(val).wrapping_shr(n as u32) as u8
 }
 
 impl PerWriter {
@@ -126,7 +143,7 @@ impl PerWriter {
             self.next_byte();
         } else {
             if one {
-                self.or_cur(1 << (self.unused - 1));
+                self.or_cur(shl(1, self.unused - 1));
             }
             self.unused -= 1;
         }
@@ -142,19 +159,19 @@ impl PerWriter {
 
     /// Insert the `no_bits` least-significant bits of `val`.
     /// C source: `per_insert_least_sign_bits`.
-    fn insert_least_sign_bits(&mut self, no_bits: u8, val: u8) {
+    fn insert_least_sign_bits(&mut self, no_bits: i32, val: u8) {
         let unused = self.unused;
         if no_bits < unused {
-            self.or_cur(val << (unused - no_bits));
+            self.or_cur(shl(val, unused - no_bits));
             self.unused = unused - no_bits;
         } else if no_bits == unused {
             self.or_cur(val);
             self.unused = 8;
             self.next_byte();
         } else {
-            self.or_cur(val >> (no_bits - unused));
+            self.or_cur(shr(val, no_bits - unused));
             self.next_byte();
-            self.or_cur(val << (8 - (no_bits - unused)));
+            self.or_cur(shl(val, 8 - (no_bits - unused)));
             self.unused = 8 - (no_bits - unused);
         }
     }
@@ -175,18 +192,19 @@ impl PerWriter {
     /// Insert the most-significant `no_bits` bits of `val`.
     /// C source: `per_insert_most_sign_bits`.
     fn insert_most_sign_bits(&mut self, no_bits: u8, val: u8) {
+        let no_bits = i32::from(no_bits);
         let unused = self.unused;
         if no_bits < unused {
-            self.or_cur(val >> (8 - unused));
+            self.or_cur(shr(val, 8 - unused));
             self.unused = unused - no_bits;
         } else if no_bits == unused {
-            self.or_cur(val >> (8 - unused));
+            self.or_cur(shr(val, 8 - unused));
             self.unused = 8;
             self.next_byte();
         } else {
-            self.or_cur(val >> (8 - unused));
+            self.or_cur(shr(val, 8 - unused));
             self.next_byte();
-            self.or_cur(val << unused);
+            self.or_cur(shl(val, unused));
             self.unused = 8 - (no_bits - unused);
         }
     }
@@ -215,9 +233,9 @@ impl PerWriter {
                 self.or_cur(val);
                 self.next_byte();
             } else {
-                self.or_cur(val >> (8 - unused));
+                self.or_cur(shr(val, 8 - unused));
                 self.next_byte();
-                self.or_cur(val << unused);
+                self.or_cur(shl(val, unused));
             }
         }
         // unused is unchanged by an unaligned octet run (each byte consumes
@@ -235,19 +253,19 @@ impl PerWriter {
         // most-significant (8 - in_unused) bits via the inlined tail logic.
         self.insert_octets_unaligned(no_bytes - 1, &input[..no_bytes - 1]);
         let val = input[no_bytes - 1];
-        let no_bits = 8 - in_unused;
+        let no_bits = 8 - i32::from(in_unused);
         let unused = self.unused;
         if no_bits < unused {
-            self.or_cur(val >> (8 - unused));
+            self.or_cur(shr(val, 8 - unused));
             self.unused = unused - no_bits;
         } else if no_bits == unused {
-            self.or_cur(val >> (8 - unused));
+            self.or_cur(shr(val, 8 - unused));
             self.next_byte();
             self.unused = 8;
         } else {
-            self.or_cur(val >> (8 - unused));
+            self.or_cur(shr(val, 8 - unused));
             self.next_byte();
-            self.or_cur(val << unused);
+            self.or_cur(shl(val, unused));
             self.unused = 8 - (no_bits - unused);
         }
     }
@@ -369,7 +387,7 @@ fn per_complete(input: &[u8]) -> Result<Vec<u8>, ()> {
                 need!(2);
                 let no_bits = input[i + 1];
                 let val = input[i + 2];
-                w.insert_least_sign_bits(no_bits, val);
+                w.insert_least_sign_bits(i32::from(no_bits), val);
                 i += 2;
             }
             20 => {

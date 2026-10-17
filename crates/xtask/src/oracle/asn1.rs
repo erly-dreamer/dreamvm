@@ -196,6 +196,42 @@ fn build_asn1_oracle_toml() -> Result<Asn1OracleBuild, String> {
             input: "10,8,255",
         },
         PerCase {
+            name: "per_op10_zero_bits",
+            input: "10,0,5",
+        },
+        PerCase {
+            name: "per_op10_zero_bits_then_bit",
+            input: "10,0,5,1",
+        },
+        PerCase {
+            name: "per_op10_overflowing_count",
+            input: "10,15,255",
+        },
+        PerCase {
+            name: "per_op10_count_fills_to_zero_unused",
+            input: "10,16,255",
+        },
+        PerCase {
+            name: "per_op10_count_one_past_that",
+            input: "10,17,255",
+        },
+        PerCase {
+            name: "per_op10_count_wider_than_shift",
+            input: "10,40,1",
+        },
+        PerCase {
+            name: "per_op10_count_255",
+            input: "10,255,255",
+        },
+        PerCase {
+            name: "per_op30_unused_over_8",
+            input: "30,9,1,255",
+        },
+        PerCase {
+            name: "per_op30_unused_255",
+            input: "30,255,1,255",
+        },
+        PerCase {
             name: "per_op20_1byte_count",
             input: "20,2,171,205",
         },

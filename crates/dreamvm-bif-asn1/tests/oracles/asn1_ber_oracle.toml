@@ -61,6 +61,60 @@ input_hex = "0a08ff"
 expected_output_hex = "ff"
 
 [[entries]]
+name = "per_op10_zero_bits"
+bif = "encode_per_complete"
+input_hex = "0a0005"
+expected_output_hex = "00"
+
+[[entries]]
+name = "per_op10_zero_bits_then_bit"
+bif = "encode_per_complete"
+input_hex = "0a000501"
+expected_output_hex = "80"
+
+[[entries]]
+name = "per_op10_overflowing_count"
+bif = "encode_per_complete"
+input_hex = "0a0fff"
+expected_output_hex = "01fe"
+
+[[entries]]
+name = "per_op10_count_fills_to_zero_unused"
+bif = "encode_per_complete"
+input_hex = "0a10ff"
+expected_output_hex = "00ff"
+
+[[entries]]
+name = "per_op10_count_one_past_that"
+bif = "encode_per_complete"
+input_hex = "0a11ff"
+expected_output_hex = "0000"
+
+[[entries]]
+name = "per_op10_count_wider_than_shift"
+bif = "encode_per_complete"
+input_hex = "0a2801"
+expected_output_hex = "0100"
+
+[[entries]]
+name = "per_op10_count_255"
+bif = "encode_per_complete"
+input_hex = "0affff"
+expected_output_hex = "0000"
+
+[[entries]]
+name = "per_op30_unused_over_8"
+bif = "encode_per_complete"
+input_hex = "1e0901ff"
+expected_output_hex = "ff"
+
+[[entries]]
+name = "per_op30_unused_255"
+bif = "encode_per_complete"
+input_hex = "1eff01ff"
+expected_output_hex = "ff"
+
+[[entries]]
 name = "per_op20_1byte_count"
 bif = "encode_per_complete"
 input_hex = "1402abcd"
