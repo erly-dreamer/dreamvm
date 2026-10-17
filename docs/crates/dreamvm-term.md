@@ -1706,7 +1706,6 @@ sharing across map versions. The existing semantic field producer preserves
 values and exact-key order, without providing that node-identity observation.
 Binary header identity and literal copying need the same qualification.
 Field-count formulas and blanket zero for literal-derived values do not
-establish compatibility. The real
-`size_shared_semantics` fixture keeps runtime aliases, distinct equal graphs,
-literal exclusion, map key shapes and descriptor families observable while
-this provider remains unfinished.
+establish compatibility. Qualification must observe runtime aliases,
+distinct equal graphs, literal exclusion, map key shapes and descriptor
+families while this provider remains unfinished.
