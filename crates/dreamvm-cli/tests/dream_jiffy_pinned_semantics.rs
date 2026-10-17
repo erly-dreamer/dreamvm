@@ -59,3 +59,32 @@ fn encode_formats_floats_like_jiffy() {
     ];
     assert_eq!(lines, expected);
 }
+
+const USE_NIL: &str = r##"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    show("use_nil", jiffy:decode(<<"[null]">>, [use_nil])),
+    show("use_nil_then_null_term", jiffy:decode(<<"[null]">>, [use_nil, {null_term, foo}])),
+    show("null_term_then_use_nil", jiffy:decode(<<"[null]">>, [{null_term, foo}, use_nil])),
+    show("encode_nil", iolist_to_binary(jiffy:encode([nil], [use_nil]))),
+    ok.
+
+show(Tag, Value) -> io:format("~s|~0p~n", [Tag, Value]).
+"##;
+
+/// `use_nil` is `{null_term, nil}`: the last of the two options wins, and it
+/// decodes `null` as the atom `nil` rather than the empty list.
+#[test]
+fn use_nil_decodes_null_as_the_atom_nil() {
+    let lines = run_battery("jiffy_use_nil", USE_NIL);
+    if lines.is_empty() {
+        return;
+    }
+    let expected = [
+        "use_nil|[nil]",
+        "use_nil_then_null_term|[foo]",
+        "null_term_then_use_nil|[nil]",
+        "encode_nil|<<\"[null]\">>",
+    ];
+    assert_eq!(lines, expected);
+}

@@ -182,7 +182,6 @@ impl Default for EncodeOptions {
 
 struct DecodeOptions {
     return_maps: bool,
-    use_nil: bool,
     return_trailer: bool,
     dedupe_keys: bool,
     bytes_per_red: u32,
@@ -192,7 +191,6 @@ impl Default for DecodeOptions {
     fn default() -> Self {
         Self {
             return_maps: false,
-            use_nil: false,
             return_trailer: false,
             dedupe_keys: false,
             bytes_per_red: DEFAULT_BYTES_PER_RED,
@@ -228,7 +226,7 @@ fn parse_options(
         }
     };
     let parsed = if let Some(atom) = context.atom_identity(head)? {
-        parse_atom_option(atom.as_str(), target)
+        parse_atom_option(context, atom.as_str(), target)?
     } else if context.tuple_arity(head)? == Some(2) {
         let name = context.retain_tuple_element(head, 0)?;
         let value = context.retain_tuple_element(head, 1)?;
@@ -251,7 +249,11 @@ fn parse_options(
     Ok(OptionProgress::Continue)
 }
 
-fn parse_atom_option(name: &str, target: OptionTarget<'_>) -> bool {
+fn parse_atom_option(
+    context: &mut YieldingResumeContext<'_>,
+    name: &str,
+    target: OptionTarget<'_>,
+) -> Result<bool, YieldingResumeFailure> {
     match target {
         OptionTarget::Encode(options) => match name {
             "uescape" => options.uescape = true,
@@ -259,18 +261,24 @@ fn parse_atom_option(name: &str, target: OptionTarget<'_>) -> bool {
             "force_utf8" => options.force_utf8 = true,
             "use_nil" => options.use_nil = true,
             "escape_forward_slashes" => options.escape_forward_slashes = true,
-            _ => return false,
+            _ => return Ok(false),
         },
-        OptionTarget::Decode(options, _) => match name {
+        OptionTarget::Decode(options, null_term) => match name {
             "return_maps" => options.return_maps = true,
-            "use_nil" => options.use_nil = true,
+            // Like jiffy, `use_nil` is `{null_term, nil}`: the last of the two
+            // options to appear wins.
+            "use_nil" => context.replace_root(*null_term, &[], |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let value = builder.atom(erly_symbols::Atom::known("nil"))?;
+                builder.select_result(value)
+            })?,
             "return_trailer" => options.return_trailer = true,
             "dedupe_keys" => options.dedupe_keys = true,
             "copy_strings" => {}
-            _ => return false,
+            _ => return Ok(false),
         },
     }
-    true
+    Ok(true)
 }
 
 /// Parses one more option while a cursor remains. `Some(step)` ends the
@@ -1201,11 +1209,7 @@ impl DecodeContinuation {
     ) -> Result<(), YieldingResumeFailure> {
         match value {
             HostJson::Null => {
-                self.results.push(if self.options.use_nil {
-                    context.retain_root(self.nil_factory)?
-                } else {
-                    context.retain_root(self.null_term)?
-                });
+                self.results.push(context.retain_root(self.null_term)?);
             }
             HostJson::Bool(value) => {
                 let target = self.new_target(context)?;
