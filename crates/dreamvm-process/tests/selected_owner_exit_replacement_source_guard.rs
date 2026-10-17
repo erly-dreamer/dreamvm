@@ -89,7 +89,6 @@ fn containment_releases_metadata_and_publishes_peer_retirement() {
     for required in [
         "owner.commit_prepared_fiber_apply_cancels(fiber_apply_cancel)",
         "inbound_dist_name_monitors",
-        "process.remove_incoming_monitor(reference)",
         "cancel_pending_dist_monitor(pid, &target, reference)",
         "commit_selected_owner_exit_suspend_release(owner, pid, release)",
         "state.dist_port_suspends.get_mut(&port)",
@@ -100,6 +99,11 @@ fn containment_releases_metadata_and_publishes_peer_retirement() {
             "missing cleanup law: {required}"
         );
     }
+
+    // Local monitor targets may live on another scheduler, so their incoming
+    // half is retired by a published demonitor, never a direct resident write.
+    assert!(!cleanup.contains("remove_incoming_monitor"));
+    assert!(table.contains("each local origin monitor retains one prepared route"));
 
     let commit = declaration_body(&table, "pub fn commit_selected_owner_exit(");
     let contain = declaration_body(&table, "pub fn contain_prepared_selected_owner_exit(");

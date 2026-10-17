@@ -5738,6 +5738,16 @@ pub fn prepare_selected_owner_exit<DetachError>(
     introspect_retirements
         .try_reserve_exact(introspect_retirement_count)
         .map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
+    // Origin monitors on a local target are retired by publishing a demonitor
+    // to the target, which may be homed on another scheduler.
+    let local_monitor_targets: Vec<&Pid> = snapshot
+        .monitors_out
+        .iter()
+        .filter_map(|(_, target)| target.process_pid())
+        .filter(|target| {
+            **target != exact_pid && target.local_parts(&owner.state().identity_domain).is_some()
+        })
+        .collect();
     let local_relationship_publications =
         snapshot
             .queued_relationships
@@ -5756,6 +5766,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
         .links
         .len()
         .checked_add(snapshot.monitors_in.len())
+        .and_then(|count| count.checked_add(local_monitor_targets.len()))
         .and_then(|count| {
             count.checked_add(
                 snapshot
@@ -5780,6 +5791,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
     for target in local_relationship_publications
         .chain(snapshot.links.iter())
         .chain(snapshot.monitors_in.iter().map(|(_, observer, _)| observer))
+        .chain(local_monitor_targets.iter().copied())
     {
         publication_routes.push(
             owner
@@ -6529,6 +6541,23 @@ pub fn prepare_selected_owner_exit<DetachError>(
                     ));
                 }
             }
+            for (reference, target) in &snapshot.monitors_out {
+                let Some(target) = target.process_pid() else {
+                    continue;
+                };
+                if *target == exact_pid || target.local_parts(&identity_domain).is_none() {
+                    continue;
+                }
+                publications.push(SelectedOwnerExitPublication::Identity(
+                    publication_routes
+                        .next()
+                        .expect("each local origin monitor retains one prepared route"),
+                    crate::inbox::PreparedResidentSignalBatch::try_identity(Signal::Demonitor {
+                        ref_id: reference.clone(),
+                    })
+                    .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
+                ));
+            }
             assert!(
                 publication_routes.next().is_none(),
                 "every local owner-exit destination consumes one prepared route"
@@ -7240,11 +7269,6 @@ fn cleanup_prepared_selected_owner_exit_metadata(
             continue;
         }
 
-        if let Some(target_pid) = target.process_pid() {
-            owner.with_resident_mut(target_pid, |process| {
-                process.remove_incoming_monitor(reference);
-            });
-        }
         if target
             .process_pid()
             .is_some_and(|target| target.local_parts(&owner.state().identity_domain).is_some())
@@ -16601,6 +16625,78 @@ mod selected_tests {
         assert!(matches!(
             signal.into_resident_signal(),
             crate::inbox::ResidentStagedSignal::Recipe(_)
+        ));
+    }
+
+    #[test]
+    fn owner_exit_publishes_a_demonitor_to_each_local_monitor_target() {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let spawn = |table: &mut ProcessTable| {
+            let reserved = table
+                .reserve_direct_process(SpawnOpts::default())
+                .expect("the process reserves one resident seat");
+            let pid = reserved.pid().clone();
+            assert_eq!(reserved.publish(table), pid);
+            pid
+        };
+        let watcher = spawn(&mut table);
+        let target = spawn(&mut table);
+        let monitor = table
+            .identity_domain()
+            .mint_ref([75, 0, 0])
+            .expect("the monitor reference is local");
+        table
+            .monitor(&watcher, &target, monitor.clone())
+            .expect("the watcher records one monitor");
+
+        let generation = table
+            .pid_directory
+            .directory_generation(&watcher)
+            .expect("the watcher retains one live directory generation");
+        let mut exit_traces = Vec::new();
+        let mut replacement = None;
+        let mut prepared = None;
+        assert!(
+            prepare_selected_owner_exit(
+                &mut table,
+                &watcher,
+                &ExitReason::Normal,
+                generation,
+                SelectedOwnerExitSupplementalRoles::default(),
+                &mut None,
+                &mut exit_traces,
+                &mut replacement,
+                None,
+                |_, _| -> Result<SelectedOwnerExitDetachedTerms, core::convert::Infallible> {
+                    unreachable!("a scalar untraced owner exit has no detach roles")
+                },
+                |exit| prepared = Some(exit),
+            )
+            .expect("the watcher exit prepares"),
+            "the exact resident remains present"
+        );
+        let mut prepared = prepared.expect("preparation hands off one terminal");
+        commit_prepared_selected_owner_exit_lifecycle(&mut table, &mut prepared)
+            .expect("the lifecycle commit completes");
+        let (retirement, publication) = commit_selected_owner_exit(&mut table, prepared);
+        publication.expect("the demonitor publishes");
+        table.complete_resident_retirement(retirement);
+
+        // A target homed on another scheduler is unreachable by a direct write,
+        // so the retirement must travel as a signal the target folds itself.
+        let claim = table
+            .get_mut(&target)
+            .expect("the target remains resident")
+            .take_arrival_owner_claim()
+            .expect("the target receives the demonitor as an arrival");
+        let staged = ArrivalIngress::begin_guarded_resident_drain(claim).seal_and_take_staged();
+        let Some(crate::StagedEntry::Signal(signal)) = staged.into_iter().next() else {
+            panic!("the sole arrival is the demonitor signal")
+        };
+        assert!(matches!(
+            signal.into_resident_signal(),
+            crate::inbox::ResidentStagedSignal::Identity(Signal::Demonitor { ref_id })
+                if ref_id == monitor
         ));
     }
 
