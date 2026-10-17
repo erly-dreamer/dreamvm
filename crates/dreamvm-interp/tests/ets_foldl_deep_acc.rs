@@ -60,6 +60,69 @@ fn run_with_dict(function: &str) -> erly_etf::Term {
         .unwrap_or_else(|e| panic!("{function} raised: {e}"))
 }
 
+/// Exercise the committed ETS fixture through this crate's owning Harness,
+/// with the same result checked by the pinned C BEAM.
+#[test]
+fn ets_basic_fixture_matches_pinned_otp() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("pinned OTP installation");
+    otp.require_pinned_version().expect("workspace OTP pin");
+    otp.require_canonical_beam().expect("canonical C BEAM");
+
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../dreamvm-test-fixtures/fixtures");
+    #[cfg(unix)]
+    let mut oracle = {
+        let mut command = std::process::Command::new("timeout");
+        command
+            .arg("5s")
+            .arg(otp.executable("erl").expect("pinned erl"));
+        command
+    };
+    #[cfg(not(unix))]
+    let mut oracle = std::process::Command::new(otp.executable("erl").expect("pinned erl"));
+    let output = oracle
+        .args(["-noshell", "-boot", "no_dot_erlang", "-pz"])
+        .arg(fixtures)
+        .args([
+            "-eval",
+            "42 = ets_basic_test:run(), io:format(\"ETS-EXACT:42~n\"), halt().",
+        ])
+        .output()
+        .expect("run committed ETS fixture on pinned OTP");
+    assert!(
+        output.status.success(),
+        "OTP ETS fixture failed: {} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line == "ETS-EXACT:42"),
+        "OTP ETS fixture emitted no completion: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture("otp/ets")
+        .expect("otp/ets fixture must load");
+    harness
+        .load_fixture("ets_basic_test")
+        .expect("ets_basic_test fixture must load");
+    let result = harness
+        .run_scheduled_etf("ets_basic_test", "run", &[])
+        .result
+        .map(portable)
+        .unwrap_or_else(|error| panic!("ets_basic_test:run/0 raised: {error}"));
+    assert_eq!(
+        small_integer(&result),
+        Some(42),
+        "ets_basic_test:run/0 must match pinned OTP's exact result"
+    );
+}
+
 /// The bug: `ets:foldl` deep-callback record-accumulator threading must equal
 /// OTP byte-for-byte. Fails pre-fix with `{badrecord, ...}` / `ok`.
 #[test]
