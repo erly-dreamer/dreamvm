@@ -1118,6 +1118,13 @@ impl PeerConnection {
                 Err(DistError::AtomCapExceeded) => {
                     return Ok((false, Some(NodeDownCause::ConnectionClosed)));
                 }
+                Err(DistError::InboundTermUnbuildable) => {
+                    tracing::warn!(
+                        peer = %peer_node,
+                        "dist: inbound term exceeds receiver representation limits; closing connection"
+                    );
+                    return Ok((false, Some(NodeDownCause::ConnectionClosed)));
+                }
                 other => other?,
             };
             if let Some(prepared) = prepared {

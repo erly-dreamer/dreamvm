@@ -300,15 +300,17 @@ fn parse_selected_dist_spawn_options(
     Ok(selected)
 }
 
-const SELECTED_INBOUND_MAX_TERMS: usize = 65_536;
-
-const SELECTED_INBOUND_MAX_SCALAR_BYTES: usize = 32 * 1024 * 1024;
-
+/// Compile one decoded payload into a recipe.
+///
+/// Distribution imposes no term-count or byte ceiling beyond the frame the
+/// transport already admitted, as in OTP. A payload the receiver cannot
+/// represent is a typed error for the carrying connection, never a message
+/// consumed without delivery.
 fn compile_selected_etf_recipe(
     source: &erly_etf::Term,
     atom_table: &Arc<AtomTable>,
     domain: &dreamvm_term::VmIdentityDomain,
-) -> Result<Option<dreamvm_etf::SelectedEtfTermBuildRecipe>, DistError> {
+) -> Result<dreamvm_etf::SelectedEtfTermBuildRecipe, DistError> {
     use dreamvm_atom_table::AtomTableError;
     use dreamvm_etf::{
         SelectedEtfTermBuildLimits, SelectedEtfTermBuildRecipe, SelectedEtfTermBuildRecipeFailure,
@@ -317,23 +319,26 @@ fn compile_selected_etf_recipe(
     let recipe = match SelectedEtfTermBuildRecipe::from_structurally_validated(
         source,
         domain,
-        SelectedEtfTermBuildLimits::new(
-            SELECTED_INBOUND_MAX_TERMS,
-            SELECTED_INBOUND_MAX_SCALAR_BYTES,
-        ),
+        SelectedEtfTermBuildLimits::unlimited(),
     ) {
         Ok(recipe) => recipe,
-        Err(SelectedEtfTermBuildRecipeFailure::Allocation)
-        | Err(SelectedEtfTermBuildRecipeFailure::Capacity)
-        | Err(SelectedEtfTermBuildRecipeFailure::LocalIdentity(_)) => return Ok(None),
+        Err(SelectedEtfTermBuildRecipeFailure::Allocation) => {
+            return Err(DistError::InboundStorageCapacity);
+        }
+        Err(SelectedEtfTermBuildRecipeFailure::Capacity)
+        | Err(SelectedEtfTermBuildRecipeFailure::LocalIdentity(_)) => {
+            return Err(DistError::InboundTermUnbuildable);
+        }
         Err(SelectedEtfTermBuildRecipeFailure::Identity(error)) => return Err(error.into()),
     };
     let admission = recipe.try_for_each_atom(|atom| atom_table.intern(atom.as_str()).map(|_| ()));
     match admission {
-        Ok(()) => Ok(Some(recipe)),
+        Ok(()) => Ok(recipe),
         Err(AtomTableError::CapExceeded { .. })
         | Err(AtomTableError::ProcessCapacityExceeded { .. }) => Err(DistError::AtomCapExceeded),
-        Err(_) => Ok(None),
+        Err(AtomTableError::NameTooLong { .. }) => Err(DistError::UnsupportedTermShape {
+            reason: "atom name rejected by the atom table",
+        }),
     }
 }
 
@@ -367,9 +372,7 @@ fn decode_selected_trace_token(
     if fields.len() != 5 {
         return Ok(None);
     }
-    let Some(label) = compile_selected_etf_recipe(&fields[1], atom_table, domain)? else {
-        return Ok(None);
-    };
+    let label = compile_selected_etf_recipe(&fields[1], atom_table, domain)?;
     let sender = match &fields[3] {
         erly_etf::Term::Pid(pid) => {
             match atom_table.intern(pid.node().as_str()) {
@@ -418,18 +421,7 @@ fn compile_selected_exit_reason(
             _ => {}
         }
     }
-    if let Some(recipe) = compile_selected_etf_recipe(reason, atom_table, domain)? {
-        return Ok(SelectedEtfExitReason::abnormal(recipe));
-    }
-
-    let malformed = erly_etf::Term::Tuple(vec![
-        erly_etf::Term::Atom(erly_symbols::Atom::known("error")),
-        erly_etf::Term::Atom(erly_symbols::Atom::known("malformed_reason")),
-    ]);
-    let Some(recipe) = compile_selected_etf_recipe(&malformed, atom_table, domain)? else {
-        unreachable!("the bounded canonical malformed-reason recipe must compile")
-    };
-    Ok(SelectedEtfExitReason::abnormal(recipe))
+    compile_selected_etf_recipe(reason, atom_table, domain).map(SelectedEtfExitReason::abnormal)
 }
 
 fn compile_selected_exit_envelope(
@@ -450,18 +442,16 @@ fn compile_selected_message(
     domain: &dreamvm_term::VmIdentityDomain,
     priority: bool,
     peer_node: &NodeName,
-) -> Result<Option<OwnedMessageEnvelope>, DistError> {
+) -> Result<OwnedMessageEnvelope, DistError> {
     let token = decode_selected_trace_token(trace_token, atom_table, domain)?
         .map_or(StagedToken::Reset, StagedToken::InstallEtf);
-    let Some(payload) = compile_selected_etf_recipe(payload, atom_table, domain)? else {
-        return Ok(None);
-    };
-    Ok(Some(OwnedMessageEnvelope::from_etf_recipe(
+    let payload = compile_selected_etf_recipe(payload, atom_table, domain)?;
+    Ok(OwnedMessageEnvelope::from_etf_recipe(
         payload,
         token,
         priority,
         SelectedMessageFrom::Atom(peer_node.as_atom().clone()),
-    )))
+    ))
 }
 
 /// Structured trace for pg / data_publisher protocol payloads at the router
@@ -847,17 +837,14 @@ pub(crate) fn prepare_dist_event_for_recipient(
             };
 
             {
-                let Some(message) = compile_selected_message(
+                let message = compile_selected_message(
                     message,
                     trace_token.as_ref(),
                     atom_table,
                     identity_domain,
                     false,
                     peer_node,
-                )?
-                else {
-                    return Ok(None);
-                };
+                )?;
                 Ok(Some(DistEvent::Send {
                     to: normalized_to,
                     message,
@@ -886,17 +873,14 @@ pub(crate) fn prepare_dist_event_for_recipient(
             };
 
             {
-                let Some(message) = compile_selected_message(
+                let message = compile_selected_message(
                     message,
                     trace_token.as_ref(),
                     atom_table,
                     identity_domain,
                     false,
                     peer_node,
-                )?
-                else {
-                    return Ok(None);
-                };
+                )?;
                 Ok(Some(DistEvent::Send {
                     to: normalized_to,
                     message,
@@ -942,32 +926,23 @@ pub(crate) fn prepare_dist_event_for_recipient(
             // `token = tuple[5]`, then passed to `erts_queue_dist_message`.
 
             {
-                match compile_selected_message(
+                let message = compile_selected_message(
                     message,
                     trace_token.as_ref(),
                     atom_table,
                     identity_domain,
                     false,
                     peer_node,
-                ) {
-                    Ok(Some(message)) => Ok(Some(DistEvent::RegSend {
-                        to_name: to_name.as_str().to_owned(),
-                        message,
-                    })),
-                    Ok(None) => Ok(None),
-                    Err(error) => Err(error),
-                }
+                )?;
+                Ok(Some(DistEvent::RegSend {
+                    to_name: to_name.as_str().to_owned(),
+                    message,
+                }))
             }
         }
 
         // -------------------------------------------------------------------
         // EXIT (link-propagated) -- DOP_EXIT (op 3) / DOP_EXIT_TT (op 13).
-        //
-        // Exit-reason validation: if the ETF reason cannot be decoded,
-        // substitute {error, malformed_reason} rather than silently
-        // dropping the exit signal.  A trapping receiver observes the
-        // substituted term; a non-trapping receiver exits abnormally --
-        // both are better than silently losing a cross-node exit.
         //
         // `trace_token` is `Some` when the erly decoder decoded op 13
         // (`DOP_EXIT_TT`): `{13, From, To, TraceToken, Reason}` (5-tuple).
@@ -1354,18 +1329,15 @@ pub(crate) fn prepare_dist_event_for_recipient(
             let alias = admitted_local_ref(alias.clone(), identity_domain)?;
 
             {
-                match compile_selected_message(
+                let message = compile_selected_message(
                     message,
                     trace_token.as_ref(),
                     atom_table,
                     identity_domain,
                     false,
                     peer_node,
-                ) {
-                    Ok(Some(message)) => Ok(Some(DistEvent::AliasSend { alias, message })),
-                    Ok(None) => Ok(None),
-                    Err(error) => Err(error),
-                }
+                )?;
+                Ok(Some(DistEvent::AliasSend { alias, message }))
             }
         }
 
@@ -1463,8 +1435,10 @@ pub(crate) fn prepare_dist_event_for_recipient(
                             atom_table,
                             identity_domain,
                         ) {
-                            Ok(Some(arguments)) => Some(arguments),
-                            Ok(None) | Err(DistError::AtomCapExceeded) => None,
+                            Ok(arguments) => Some(arguments),
+                            Err(DistError::AtomCapExceeded | DistError::InboundTermUnbuildable) => {
+                                None
+                            }
                             Err(error) => return Err(error),
                         };
                         match arguments {
@@ -1592,17 +1566,14 @@ pub(crate) fn prepare_dist_event_for_recipient(
                     // and forward in `DistEvent::Send::trace_token`.
 
                     {
-                        let Some(message) = compile_selected_message(
+                        let message = compile_selected_message(
                             payload,
                             altact_trace_token.as_ref(),
                             atom_table,
                             identity_domain,
                             *prio,
                             peer_node,
-                        )?
-                        else {
-                            return Ok(None);
-                        };
+                        )?;
                         Ok(Some(DistEvent::Send {
                             to: normalized_to,
                             message,
@@ -1620,17 +1591,14 @@ pub(crate) fn prepare_dist_event_for_recipient(
                     // was set -- same pattern as the `DOP_REG_SEND_TT` path above.
 
                     {
-                        let Some(message) = compile_selected_message(
+                        let message = compile_selected_message(
                             payload,
                             altact_trace_token.as_ref(),
                             atom_table,
                             identity_domain,
                             *prio,
                             peer_node,
-                        )?
-                        else {
-                            return Ok(None);
-                        };
+                        )?;
                         Ok(Some(DistEvent::RegSend {
                             to_name: name.as_str().to_owned(),
                             message,
@@ -1652,17 +1620,14 @@ pub(crate) fn prepare_dist_event_for_recipient(
                     let alias = admitted_local_ref(alias.clone(), identity_domain)?;
 
                     {
-                        let Some(message) = compile_selected_message(
+                        let message = compile_selected_message(
                             payload,
                             altact_trace_token.as_ref(),
                             atom_table,
                             identity_domain,
                             *prio,
                             peer_node,
-                        )?
-                        else {
-                            return Ok(None);
-                        };
+                        )?;
                         Ok(Some(DistEvent::AliasSend { alias, message }))
                     }
                 }

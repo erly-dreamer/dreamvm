@@ -154,3 +154,39 @@ fn altact_alias_preserves_priority_and_compiled_payload() {
     assert_compiled_message(message, true);
     assert!(receiver.take_front().is_none());
 }
+
+#[test]
+fn send_larger_than_sixty_five_thousand_terms_is_delivered() {
+    let atoms = Arc::new(AtomTable::default());
+    let (sender, receiver) = distributed_inbox("dream-big-send@host");
+    let destination = local_pid("dream-big-send@host", 4);
+    let message = DistMessage::Send {
+        to: destination.clone(),
+        message: Term::List {
+            elements: vec![Term::SmallInteger(1); 70_000],
+            tail: Box::new(Term::Nil),
+        },
+        trace_token: None,
+    };
+
+    assert!(
+        collect_dist_events(
+            &message,
+            &atoms,
+            &sender,
+            &NodeName::parse("peer@host").unwrap(),
+        )
+        .expect("a list of 70,000 terms is an ordinary message")
+    );
+
+    let DistEvent::Send { to, message } = receiver.take_front().expect("one FIFO head") else {
+        panic!("expected a pid send event")
+    };
+    assert_eq!(to.to_erly(), destination);
+    let (payload, ..) = message.into_parts();
+    let OwnedMessagePayload::Etf(payload) = payload else {
+        panic!("selected inbound payload must remain a compiled ETF recipe")
+    };
+    drop(payload.prepare_plan().expect("the large payload compiles"));
+    assert!(receiver.take_front().is_none());
+}

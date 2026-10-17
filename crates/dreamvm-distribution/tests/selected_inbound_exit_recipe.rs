@@ -178,9 +178,9 @@ fn direct_kill_exit_stays_a_rootless_sentinel_without_token() {
 }
 
 #[test]
-fn over_limit_exit_reason_retains_canonical_malformed_recipe() {
+fn exit_reason_larger_than_sixty_five_thousand_terms_arrives_intact() {
     let atoms = Arc::new(AtomTable::default());
-    let node = "dream-malformed-exit@host";
+    let node = "dream-large-exit@host";
     let (sender, receiver) = distributed_inbox(node);
     let reason = Term::List {
         elements: vec![Term::SmallInteger(0); 65_536],
@@ -200,7 +200,7 @@ fn over_limit_exit_reason_retains_canonical_malformed_recipe() {
             &sender,
             &NodeName::parse("peer@host").unwrap(),
         )
-        .expect("over-limit exit retains its observable fallback")
+        .expect("a large exit reason is delivered")
     );
     let DistEvent::Exit { envelope, .. } = receiver.take_front().expect("one FIFO head") else {
         panic!("expected an exit event")
@@ -209,7 +209,7 @@ fn over_limit_exit_reason_retains_canonical_malformed_recipe() {
     assert!(token.is_none());
     let recipe = reason
         .into_recipe()
-        .expect("the malformed fallback is an abnormal reason recipe");
+        .expect("the large reason is an abnormal reason recipe");
     let mut recipe_atoms = Vec::new();
     recipe
         .try_for_each_atom::<core::convert::Infallible>(|atom| {
@@ -217,11 +217,14 @@ fn over_limit_exit_reason_retains_canonical_malformed_recipe() {
             Ok(())
         })
         .unwrap();
-    assert_eq!(recipe_atoms, ["error", "malformed_reason"]);
+    assert!(
+        recipe_atoms.is_empty(),
+        "the reason is the sender's list, not the malformed_reason fallback"
+    );
     drop(
         recipe
             .prepare_plan()
-            .expect("the canonical malformed fallback remains buildable"),
+            .expect("the large reason is buildable"),
     );
     assert!(receiver.take_front().is_none());
 }

@@ -132,6 +132,14 @@ pub enum DistError {
     #[error("atom table cap exceeded during distribution frame decoding")]
     AtomCapExceeded,
 
+    /// An inbound term is outside what the receiver can represent.
+    ///
+    /// Raised when a decoded payload exhausts a representation bound or the
+    /// node-entry quota. The carrying connection is closed rather than
+    /// consuming the message without delivering it.
+    #[error("inbound distribution term exceeds the receiver's representation limits")]
+    InboundTermUnbuildable,
+
     /// Inbound event or relationship storage refused before publication.
     #[error("inbound distribution storage capacity exhausted")]
     InboundStorageCapacity,
