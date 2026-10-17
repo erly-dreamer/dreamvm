@@ -44,12 +44,14 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-The parent PM's isolated executable BEAM consumer is adding structural
-validation for module-digest queries. Keep tooling parsing and disassembly
-unchanged; validate selected raw index tables, headers and DbgB through existing
-readers without constructing an executable module or debugger metadata owner.
-Owning tests and real DREAM/OTP query controls qualify the boundary before
-shared dependency selection. The shared selected checkout remains unchanged.
+DREAM's actual managed auth process needs asynchronous cookie selection from
+its original mailbox. Keep the sans-io Handshake as the sole continuation
+owner: a validated name pauses before challenge publication, the existing
+TCP/TLS adapter awaits the cookie source, and a typed result resumes that
+exact pending state once. Outbound callers await the same actual source.
+Preserve fail-closed errors, empty-cookie authentication, dynamic and alive
+sequencing, timeout and cancellation. The shared selected checkout remains
+unchanged while this isolated source and its current consumers qualify.
 
 ## Up next
 

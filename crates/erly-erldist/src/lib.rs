@@ -139,8 +139,9 @@ pub use dflags::{DFlag, DFlags};
 pub use erly_etf::EncodedEtfChunk;
 pub use error::{AuthStage, CloseReason, CookieResolverError, DistError, IdentityKind};
 pub use handshake::{
-    AcceptCookieResolver, DFLAG_DIST_MANDATORY, Framing, Handshake, HandshakeEvent, HandshakeState,
-    MAX_HANDSHAKE_FRAME_LEN, NAMED_MANDATORY_FLAGS, expand_mandatory_25_flag, gen_challenge,
+    AcceptCookieFuture, AcceptCookieResolver, DFLAG_DIST_MANDATORY, Framing, Handshake,
+    HandshakeEvent, HandshakeState, MAX_HANDSHAKE_FRAME_LEN, NAMED_MANDATORY_FLAGS,
+    expand_mandatory_25_flag, gen_challenge,
 };
 pub use identity::{HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use message::{

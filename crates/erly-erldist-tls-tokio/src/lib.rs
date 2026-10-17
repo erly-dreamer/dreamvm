@@ -123,9 +123,9 @@ mod verifier;
 // Re-export erly-erldist public types so callers do not need it as a direct
 // dependency.
 pub use erly_erldist::{
-    AcceptCookieResolver, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection,
-    CookieResolverError, DFlag, DFlags, DistError, DistEvent, DistMessage, EnqueueError,
-    HandshakeIdentity, HandshakeRole, LocalAsyncAdapter, MonitorTarget, PeerInfo,
+    AcceptCookieFuture, AcceptCookieResolver, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason,
+    Connection, CookieResolverError, DFlag, DFlags, DistError, DistEvent, DistMessage,
+    EnqueueError, HandshakeIdentity, HandshakeRole, LocalAsyncAdapter, MonitorTarget, PeerInfo,
     PreencodedEtfTerm, PreencodedEtfTermRejection, PreencodedEtfTermRejectionKind,
     PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure, PreparedDistSendFailureKind,
     PreparedDistSendTarget, PreparedDistSpawnReply, PreparedDistSpawnReplyFailure,

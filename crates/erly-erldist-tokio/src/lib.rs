@@ -128,15 +128,16 @@ mod transport;
 // Re-export erly-erldist public types so callers do not need it as a direct
 // dependency.
 pub use erly_erldist::{
-    AcceptCookieResolver, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection,
-    CookieResolverError, DFlag, DFlags, DistError, DistEvent, DistMessage, EnqueueError,
-    HandshakeIdentity, HandshakeRole, LocalAsyncAdapter, MonitorTarget, NodeDownReason, PeerInfo,
-    PreencodedEtfTerm, PreencodedEtfTermRejection, PreencodedEtfTermRejectionKind,
-    PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure, PreparedDistSendFailureKind,
-    PreparedDistSendTarget, PreparedDistSpawnReply, PreparedDistSpawnReplyFailure,
-    PreparedDistSpawnReplyFailureKind, PreparedDistSpawnRequest, PreparedDistSpawnRequestFailure,
-    PreparedDistSpawnRequestFailureKind, PreparedFrameAdmissionFailure,
-    PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure, TrafficObserver,
+    AcceptCookieFuture, AcceptCookieResolver, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason,
+    Connection, CookieResolverError, DFlag, DFlags, DistError, DistEvent, DistMessage,
+    EnqueueError, HandshakeIdentity, HandshakeRole, LocalAsyncAdapter, MonitorTarget,
+    NodeDownReason, PeerInfo, PreencodedEtfTerm, PreencodedEtfTermRejection,
+    PreencodedEtfTermRejectionKind, PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure,
+    PreparedDistSendFailureKind, PreparedDistSendTarget, PreparedDistSpawnReply,
+    PreparedDistSpawnReplyFailure, PreparedDistSpawnReplyFailureKind, PreparedDistSpawnRequest,
+    PreparedDistSpawnRequestFailure, PreparedDistSpawnRequestFailureKind,
+    PreparedFrameAdmissionFailure, PreparedFrameAdmissionFailureKind, PreparedFrameCommitFailure,
+    TrafficObserver,
 };
 
 // Re-export epmd types useful for configuration, plus the EPMD error
