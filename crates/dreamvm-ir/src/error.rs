@@ -49,6 +49,13 @@ pub enum IrError {
         label: u32,
     },
 
+    /// The decoded module defines one label more than once.
+    #[error("decoded label {label} is defined more than once")]
+    DuplicateLabel {
+        /// Label defined by two `label` instructions.
+        label: u32,
+    },
+
     /// A decoded label operand cannot fit DREAM's label representation.
     #[error("decoded label {label} exceeds u32")]
     LabelNumberOutOfRange {

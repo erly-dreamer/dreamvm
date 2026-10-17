@@ -180,6 +180,28 @@ mod fun_old_index_failure_order_tests {
         });
     }
 
+    /// OTP's loader rejects a label defined twice ("label %d defined more than
+    /// once", `asm_load.c`); keeping the later offset would retarget every
+    /// earlier branch and call.
+    #[test]
+    fn a_label_defined_twice_is_rejected() {
+        let mut module = module_with(base_lambda());
+        let duplicate = DisasmInstruction {
+            op: Opcode {
+                num: 1,
+                name: "label",
+                arity: 1,
+                deprecated: false,
+            },
+            args: vec![DisasmOperand::U(1)],
+            location: None,
+        };
+        module.functions[0].instructions.insert(3, duplicate);
+        rejects_before_publication(&module, |error| {
+            matches!(error, IrError::DuplicateLabel { label: 1 })
+        });
+    }
+
     #[test]
     fn duplicate_funt_target_rejects_the_second_row_before_atoms() {
         let mut module = module_with(base_lambda());
@@ -207,6 +229,60 @@ mod fun_old_index_failure_order_tests {
             0,
             "the validated ordinal is retained"
         );
+    }
+}
+
+mod alloc_list_tests {
+    use erly_beam_disasm::{Alloc, AllocKind};
+
+    use super::super::operand::require_u_or_alloc_words;
+    use super::*;
+
+    const TEST_HEAP: Opcode = Opcode {
+        num: 16,
+        name: "test_heap",
+        arity: 2,
+        deprecated: false,
+    };
+
+    fn words(value: u64) -> Alloc {
+        Alloc {
+            kind: AllocKind::Words,
+            value,
+        }
+    }
+
+    fn heap_need(allocs: Vec<Alloc>) -> Result<u32, IrError> {
+        require_u_or_alloc_words(
+            TEST_HEAP,
+            &[DisasmOperand::AllocList(allocs)],
+            0,
+            "heap_need",
+        )
+    }
+
+    #[test]
+    fn sums_the_entries_of_a_valid_list() {
+        assert_eq!(heap_need(vec![words(4), words(6)]).unwrap(), 10);
+    }
+
+    /// OTP's `marshal_allocation_list` keeps the running sum within
+    /// `ERTS_SINT32_MAX` and rejects a list longer than three entries
+    /// (`beam_file.c`); a wrapped or truncated sum would be a meaningless hint.
+    #[test]
+    fn rejects_sums_past_the_i32_range_instead_of_wrapping() {
+        for allocs in [
+            vec![words(u64::from(u32::MAX))],
+            vec![words(u64::from(i32::MAX as u32)), words(1)],
+            vec![words(u64::MAX), words(2)],
+            vec![words(1); 4],
+        ] {
+            let error = heap_need(allocs.clone()).expect_err("OTP rejects this list as a bad file");
+            assert!(
+                matches!(error, IrError::OperandMismatch { .. }),
+                "{allocs:?} reported {error:?}"
+            );
+        }
     }
 }
 

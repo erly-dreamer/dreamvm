@@ -239,7 +239,8 @@ pub(super) fn require_u(
 
 /// Accept either a plain `U(n)` or an `AllocList` at `pos`; for the AllocList
 /// case the entry values are summed (OTP's `get_alloc` semantics: each entry
-/// contributes its word/float/fun count to the heap hint). `test_heap` and
+/// contributes its word/float/fun count to the heap hint) within OTP's loader
+/// limits. `test_heap` and
 /// `bs_create_bin` both encounter this shape.
 pub(super) fn require_u_or_alloc_words(
     op: Opcode,
@@ -251,7 +252,19 @@ pub(super) fn require_u_or_alloc_words(
         DisasmOperand::U(n) => {
             u32::try_from(*n).map_err(|_| mismatch(op, name, "U value exceeds u32"))
         }
-        DisasmOperand::AllocList(allocs) => Ok(allocs.iter().map(|a| a.value as u32).sum()),
+        DisasmOperand::AllocList(allocs) => {
+            // OTP's `marshal_allocation_list` accepts at most three entries
+            // whose running sum stays within `ERTS_SINT32_MAX`.
+            if allocs.len() > 3 {
+                return Err(mismatch(op, name, "AllocList has more than 3 entries"));
+            }
+            allocs
+                .iter()
+                .try_fold(0u64, |sum, alloc| sum.checked_add(alloc.value))
+                .and_then(|sum| i32::try_from(sum).ok())
+                .and_then(|sum| u32::try_from(sum).ok())
+                .ok_or_else(|| mismatch(op, name, "AllocList sum exceeds the i32 range"))
+        }
         other => Err(mismatch(
             op,
             name,

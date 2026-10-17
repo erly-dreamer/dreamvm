@@ -169,6 +169,9 @@ pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<Dre
             // one Label, but we walk the range defensively.
             for (i, ir) in instructions.iter().enumerate().skip(before) {
                 if let Instruction::Label { n } = ir {
+                    if label_offsets.contains_key(&Label(*n)) {
+                        return Err(IrError::DuplicateLabel { label: *n });
+                    }
                     label_offsets.insert(Label(*n), i);
                 }
             }
