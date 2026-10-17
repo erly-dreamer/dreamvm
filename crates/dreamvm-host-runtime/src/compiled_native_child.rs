@@ -11,6 +11,7 @@ use dreamvm_sched::{
 };
 use dreamvm_term::OwnedTerm;
 use erly_symbols::Atom;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::runtime::Handle;
 
@@ -123,9 +124,41 @@ fn retain_registration_retirement<T>(value: T, first: &mut Option<Box<dyn std::a
     }
 }
 
+/// Registered by the runtime itself rather than through the inventory.
+const NET_KERNEL_TYPE: &str = "dreamvm_net_kernel";
+
 struct CompiledFactories {
     runtime: Handle,
     net_kernel: crate::net_kernel_host::NetKernelChildFactory,
+    registrations: HashMap<&'static str, &'static CompiledNativeChildRegistration>,
+}
+
+/// Two linked registrations, or a registration and the runtime, claim one type.
+#[derive(Debug, PartialEq, Eq)]
+struct RegistrationConflict(&'static str);
+
+impl std::fmt::Display for RegistrationConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "native service type `{}` is registered more than once in this executable",
+            self.0
+        )
+    }
+}
+
+/// Index registrations by type name so link order can never pick between them.
+fn index_registrations(
+    registrations: impl IntoIterator<Item = &'static CompiledNativeChildRegistration>,
+) -> Result<HashMap<&'static str, &'static CompiledNativeChildRegistration>, RegistrationConflict> {
+    let mut index = HashMap::new();
+    for registration in registrations {
+        let reserved = registration.name == NET_KERNEL_TYPE;
+        if reserved || index.insert(registration.name, registration).is_some() {
+            return Err(RegistrationConflict(registration.name));
+        }
+    }
+    Ok(index)
 }
 
 impl SelectedNativeChildFactories for CompiledFactories {
@@ -152,29 +185,23 @@ impl SelectedNativeChildFactories for CompiledFactories {
         name: Atom,
         arguments: OwnedTerm,
     ) -> Result<SelectedNativeChildPlan, SelectedNativeChildFactoryRefusal> {
-        if type_name.as_str() == "dreamvm_net_kernel" {
+        if type_name.as_str() == NET_KERNEL_TYPE {
             return self
                 .net_kernel
                 .prepare(arguments, name, &self.runtime)
                 .map(selected_native_child_plan);
         }
-        let Some(factory) = inventory::iter::<CompiledNativeChildRegistration>
-            .into_iter()
-            .find(|factory| factory.name == type_name.as_str())
-        else {
+        let Some(factory) = self.registrations.get(type_name.as_str()) else {
             let mut known = Vec::new();
-            let count = inventory::iter::<CompiledNativeChildRegistration>
-                .into_iter()
-                .count();
-            if known.try_reserve_exact(count).is_err() {
+            if known.try_reserve_exact(self.registrations.len()).is_err() {
                 return Err(SelectedNativeChildFactoryRefusal {
                     arguments,
                     kind: SelectedNativeChildFactoryRefusalKind::Storage,
                 });
             }
-            for factory in inventory::iter::<CompiledNativeChildRegistration> {
-                known.push(Atom::known(factory.name));
-            }
+            let mut names: Vec<&str> = self.registrations.keys().copied().collect();
+            names.sort_unstable();
+            known.extend(names.into_iter().map(Atom::known));
             return Err(SelectedNativeChildFactoryRefusal {
                 arguments,
                 kind: SelectedNativeChildFactoryRefusalKind::UnknownType { known },
@@ -185,14 +212,23 @@ impl SelectedNativeChildFactories for CompiledFactories {
 }
 
 /// Install the original runtime handle and immutable compiled factory inventory.
+///
+/// # Panics
+///
+/// Panics when two linked registrations, or a registration and the runtime's
+/// own `dreamvm_net_kernel`, claim one type name: which service BEAM code
+/// would start under that atom would otherwise depend on link order.
 #[doc(hidden)]
 pub fn install_compiled_native_child_factories(
     scheduler: &dreamvm_sched::Scheduler,
     runtime: &Handle,
 ) {
+    let registrations = index_registrations(inventory::iter::<CompiledNativeChildRegistration>)
+        .unwrap_or_else(|conflict| panic!("{conflict}"));
     let factories: Arc<dyn SelectedNativeChildFactories> = Arc::new(CompiledFactories {
         runtime: runtime.clone(),
         net_kernel: crate::net_kernel_host::NetKernelChildFactory::new(scheduler),
+        registrations,
     });
     assert!(
         scheduler

@@ -204,3 +204,58 @@ fn registration_retirement_preserves_the_first_incident_and_all_owners() {
         );
     }
 }
+
+fn never_prepared(
+    _: OwnedTerm,
+    _: Atom,
+    _: &Handle,
+) -> Result<PlannedChild, SelectedNativeChildFactoryRefusal> {
+    unreachable!("registration indexing never prepares a service")
+}
+
+static WORKER_A: CompiledNativeChildRegistration = CompiledNativeChildRegistration {
+    name: "worker",
+    prepare: never_prepared,
+};
+static WORKER_B: CompiledNativeChildRegistration = CompiledNativeChildRegistration {
+    name: "worker",
+    prepare: never_prepared,
+};
+static OTHER: CompiledNativeChildRegistration = CompiledNativeChildRegistration {
+    name: "other",
+    prepare: never_prepared,
+};
+static SHADOW_NET_KERNEL: CompiledNativeChildRegistration = CompiledNativeChildRegistration {
+    name: NET_KERNEL_TYPE,
+    prepare: never_prepared,
+};
+
+#[test]
+fn distinct_registrations_are_indexed_by_type_name() {
+    let index = index_registrations([&WORKER_A, &OTHER]).unwrap();
+    assert!(std::ptr::eq(index["worker"], &WORKER_A));
+    assert!(std::ptr::eq(index["other"], &OTHER));
+}
+
+#[test]
+fn a_type_registered_twice_is_a_conflict_whatever_the_link_order() {
+    for order in [
+        [&WORKER_A, &OTHER, &WORKER_B],
+        [&WORKER_B, &OTHER, &WORKER_A],
+    ] {
+        assert_eq!(
+            index_registrations(order).err().expect("duplicate type"),
+            RegistrationConflict("worker")
+        );
+    }
+}
+
+#[test]
+fn a_registration_cannot_shadow_the_runtime_net_kernel() {
+    assert_eq!(
+        index_registrations([&SHADOW_NET_KERNEL])
+            .err()
+            .expect("reserved type"),
+        RegistrationConflict(NET_KERNEL_TYPE)
+    );
+}
