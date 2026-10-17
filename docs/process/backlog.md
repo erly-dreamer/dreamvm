@@ -764,6 +764,18 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   delete the `#[cfg(test)]` branch in `observe` so tests see the production
   answer, and audit the other `ResidentOps` read/write sites that `expect` on the
   same `Err` (`visit_any_process*` and about 115 callers).
+
+- **`os:set_signal(Sig, default)` after the signal was armed.** OTP restores
+  `SIG_DFL` through `sigaction`. DREAM stops forwarding and disarms its watcher,
+  but Tokio keeps the libc handler it installed for the life of the process
+  (`tokio/src/signal/unix.rs`), so a signal that was ever `handle`d or `ignore`d
+  stays swallowed instead of regaining its default action (for example SIGTERM
+  or SIGQUIT terminating the VM). A signal never armed already has its OS
+  default. Closing it needs a safe `sigaction` binding or ownership of signal
+  registration outside Tokio; confirm against `erts_set_signal` in
+  `erts/emulator/sys/unix/sys.c` with a probe that `kill`s the VM after
+  `handle` then `default`.
+
 - **`dreamvm-cli` flag-source and AOT-leg consolidation.**
   (a) The effective flag source (`vm.args` plus inline `erl_flags`) is re-read
   and re-parsed at eleven `daemon_cmd.rs` sites (`read_vm_args` then

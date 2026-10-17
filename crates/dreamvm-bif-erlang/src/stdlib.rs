@@ -9559,17 +9559,11 @@ pub fn bif_os_set_signal_2_selected<'call>(
             #[cfg(unix)]
             {
                 let vm = crate::vm_registries::current_or_fallback();
-                let inbox = Arc::clone(&vm.os_signal_inbox);
-                let signal = signal.as_str();
-                if handler.as_str() == "handle" {
-                    inbox.set_server_delivery(signal, true);
-                    vm.os_signal_watchers.arm(signal, inbox);
-                } else {
-                    inbox.set_server_delivery(signal, false);
-                    if !inbox.has_native_subscribers(signal) {
-                        vm.os_signal_watchers.disarm(signal);
-                    }
-                }
+                vm.os_signal_watchers.set_handler(
+                    &vm.os_signal_inbox,
+                    signal.as_str(),
+                    handler.as_str(),
+                );
             }
             #[cfg(not(unix))]
             let _ = (signal, handler);
@@ -9650,6 +9644,29 @@ impl OsSignalWatchers {
     pub(crate) fn new() -> Self {
         Self {
             tasks: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Apply `os:set_signal(Signal, Handler)` to this VM.
+    ///
+    /// `handle` forwards the signal to `erl_signal_server`. `ignore` arms the
+    /// same watcher with server delivery off, so the process owns the signal
+    /// and drops it instead of letting the default action kill or stop the VM
+    /// (OTP installs `SIG_IGN`). `default` stops forwarding and disarms the
+    /// watcher when nothing else subscribed. Tokio never unregisters a libc
+    /// handler it installed, so a signal that was armed once cannot return to
+    /// its OS default action.
+    fn set_handler(
+        &self,
+        inbox: &Arc<dreamvm_resources::os_signal_inbox::OsSignalInbox>,
+        signal_name: &str,
+        handler: &str,
+    ) {
+        inbox.set_server_delivery(signal_name, handler == "handle");
+        match handler {
+            "handle" | "ignore" => self.arm(signal_name, Arc::clone(inbox)),
+            _ if !inbox.has_native_subscribers(signal_name) => self.disarm(signal_name),
+            _ => {}
         }
     }
 
@@ -9809,12 +9826,25 @@ mod os_signal_watcher_tests {
         watchers.arm("sigwinch", inbox);
     }
 
-    fn raise_sigwinch() {
+    fn raise(signal: &str) {
         let status = std::process::Command::new("kill")
-            .args(["-WINCH", &std::process::id().to_string()])
+            .args([signal, &std::process::id().to_string()])
             .status()
-            .expect("run kill -WINCH");
+            .expect("run kill");
         assert!(status.success());
+    }
+
+    fn raise_sigwinch() {
+        raise("-WINCH");
+    }
+
+    /// Signal tests share one process, so they take turns.
+    fn serialized() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+        SERIAL
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .expect("signal test lock")
     }
 
     fn drive(runtime: &tokio::runtime::Runtime) {
@@ -9823,11 +9853,7 @@ mod os_signal_watcher_tests {
 
     #[test]
     fn dropping_one_vm_runtime_leaves_the_other_signal_stream_live() {
-        static SERIAL: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
-        let _serial = SERIAL
-            .get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .expect("signal test lock");
+        let _serial = serialized();
 
         let runtime_a = runtime();
         let runtime_b = runtime();
@@ -9856,6 +9882,32 @@ mod os_signal_watcher_tests {
         drive(&runtime_b);
         assert!(inbox_b.has_pending());
         inbox_b.claim_front(None).unwrap().unwrap().commit();
+    }
+
+    /// SIGUSR2 terminates the process unless something handles it, so merely
+    /// surviving `kill -USR2` proves `ignore` took ownership of the signal.
+    #[test]
+    fn ignore_takes_ownership_of_the_signal_instead_of_leaving_its_default_action() {
+        let _serial = serialized();
+
+        let runtime = runtime();
+        let watchers = OsSignalWatchers::new();
+        let inbox = Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
+        {
+            let _entered = runtime.enter();
+            watchers.set_handler(&inbox, "sigusr2", "ignore");
+        }
+
+        raise("-USR2");
+        drive(&runtime);
+
+        assert!(!inbox.has_native_subscribers("sigusr2"));
+        assert!(inbox.has_pending(), "the watcher observed and queued it");
+        let claim = inbox.claim_front(None).unwrap().unwrap();
+        assert!(claim.current().is_none(), "ignored: nobody receives it");
+        claim.commit();
     }
 }
 
