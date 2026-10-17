@@ -1,11 +1,12 @@
 //! Fixed-work owning-Harness consumer for the selected Unicode byte window.
 //!
-//! `unicode_conv_wrapper:ctb2/2` calls `unicode:characters_to_binary/2` through
-//! the committed CallExt fixture. Its source explains why entering `unicode`
-//! directly would hit the loaded module's `nif_error` stub instead of the
-//! native BIF. The ASCII cases wrap the binary with a following codepoint, so
-//! the input is not eligible for the BIF's whole-binary return shortcut. The
-//! large Latin-1 case expands each high byte to two UTF-8 bytes.
+//! `unicode_conv_wrapper:ctb2_loop/4` makes 1,024 `unicode:characters_to_binary/2`
+//! calls through the committed CallExt fixture and compares each full result
+//! with the supplied golden in BEAM. Its source explains why entering
+//! `unicode` directly would hit the loaded module's `nif_error` stub instead
+//! of the native BIF. The ASCII cases wrap the binary with a following
+//! codepoint, so the input is not eligible for the BIF's whole-binary return
+//! shortcut. The large Latin-1 case expands each high byte to two UTF-8 bytes.
 
 #![allow(missing_docs)]
 
@@ -21,7 +22,7 @@ const ITERATIONS: usize = 1_024;
 const LARGE_BINARY_BYTES: usize = 8_193;
 const ROW_NAMES: &str = "small-ascii,large-ascii,large-latin1,fragmented-utf8";
 const MODULE: &str = "unicode_conv_wrapper";
-const ENTRY: &str = "ctb2";
+const ENTRY: &str = "ctb2_loop";
 const DIGEST_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const DIGEST_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -113,7 +114,14 @@ fn main() {
         expected,
         input_bytes,
     } = case(&row);
-    let args = [input, Term::Atom(Atom::known(encoding))];
+    let args = [
+        input,
+        Term::Atom(Atom::known(encoding)),
+        binary(expected.clone()),
+        Term::SmallInteger(
+            i32::try_from(ITERATIONS).expect("consumer call count fits a small integer"),
+        ),
+    ];
     let expected_result_digest = digest_bytes(DIGEST_OFFSET, &expected);
 
     let mut harness = Harness::new();
@@ -123,31 +131,35 @@ fn main() {
             .unwrap_or_else(|error| panic!("{fixture}.beam must load: {error}"));
     }
 
-    let mut result_digest = 0_u64;
-    let mut completed = 0;
-    for _ in 0..ITERATIONS {
-        let result = black_box(&harness).call(MODULE, ENTRY, &args).expect_ok();
-        let result = dreamvm_etf::owned_to_etf(result)
-            .unwrap_or_else(|error| panic!("project Unicode result: {error}"));
-        let Term::Binary(result) = &result else {
-            panic!("unicode:characters_to_binary/2 must return a binary");
-        };
-        assert_eq!(result.as_slice(), expected.as_slice(), "full output bytes");
-        let actual_result_digest = digest_bytes(DIGEST_OFFSET, result);
-        assert_eq!(
-            actual_result_digest, expected_result_digest,
-            "full output byte digest"
-        );
-        result_digest = result_digest.wrapping_add(actual_result_digest);
-        completed += 1;
-    }
-
-    let expected_digest = expected_result_digest.wrapping_mul(ITERATIONS as u64);
-    assert_eq!(completed, ITERATIONS);
-    assert_eq!(result_digest, expected_digest, "all result digests");
+    let result = black_box(&harness).call(MODULE, ENTRY, &args).expect_ok();
+    let result = dreamvm_etf::owned_to_etf(result)
+        .unwrap_or_else(|error| panic!("project Unicode result: {error}"));
+    let Term::Tuple(result) = result else {
+        panic!("Unicode loop must return a two-element tuple");
+    };
+    assert_eq!(result.len(), 2, "Unicode loop result arity");
+    let completed = match &result[0] {
+        Term::SmallInteger(completed) => usize::try_from(*completed)
+            .unwrap_or_else(|_| panic!("Unicode loop returned negative count {completed}")),
+        other => panic!("Unicode loop count must be a small integer, got {other:?}"),
+    };
+    assert_eq!(completed, ITERATIONS, "every native conversion completed");
+    let Term::Binary(result) = &result[1] else {
+        panic!("Unicode loop must return its last actual result as a binary");
+    };
+    assert_eq!(
+        result.as_slice(),
+        expected.as_slice(),
+        "full final output bytes"
+    );
+    let result_digest = digest_bytes(DIGEST_OFFSET, result);
+    assert_eq!(
+        result_digest, expected_result_digest,
+        "full final output byte digest"
+    );
 
     println!(
-        "schema=dreamvm-perf-v1 workload=unicode-borrowed-window row={row} iterations={ITERATIONS} completed={completed} input_bytes={} output_bytes={} full_results_checked=true expected_result_digest={expected_result_digest} result_digest={result_digest}",
+        "schema=dreamvm-perf-v1 workload=unicode-borrowed-window row={row} iterations={ITERATIONS} completed={completed} conversion_calls={completed} harness_entries=1 input_bytes={} output_bytes={} full_results_checked=true expected_result_digest={expected_result_digest} result_digest={result_digest}",
         input_bytes,
         expected.len()
     );
