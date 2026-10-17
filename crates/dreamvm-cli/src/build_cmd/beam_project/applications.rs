@@ -5,10 +5,13 @@
 
 use std::path::Path;
 
+use super::exec::{
+    PRODUCER_OUTPUT_LIMIT_BYTES, ProducerCommand, ProducerExecution, execute_producer_command,
+    producer_command_failure,
+};
 use super::{
-    ApplicationSection, BuildError, MixProducerWorkspace, PRODUCER_OUTPUT_LIMIT_BYTES,
-    ProducerCommand, ProducerExecution, ProducerPackageCache, ProducerPackageManager,
-    ResolvedMixTool, execute_producer_command, producer_command_failure, read_bounded_file,
+    ApplicationSection, BuildError, MixProducerWorkspace, ProducerPackageCache,
+    ProducerPackageManager, ResolvedMixTool, read_bounded_file,
 };
 
 pub(super) fn mix_project_has_dependencies(

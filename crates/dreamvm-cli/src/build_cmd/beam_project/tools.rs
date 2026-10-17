@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-use super::{BuildError, hex_digest, render_command, sha256_hex};
+use super::exec::render_command;
+use super::{BuildError, hex_digest, sha256_hex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ResolvedMixTool {
