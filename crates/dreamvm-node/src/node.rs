@@ -4210,6 +4210,13 @@ impl DreamNode {
         self.drain_pending_restart_fanouts(inbox)?;
         self.retry_peer_teardowns(inbox)?;
 
+        // A quiet read must return before the original periodic or auxiliary
+        // tick becomes due, including deferred shortening transitions whose
+        // peers still retain the old interval.
+        let read_window = self.next_tick_deadline().map_or(read_window, |deadline| {
+            read_window.min(deadline.saturating_duration_since(Instant::now()))
+        });
+
         // --- Phase 1: gather wire events from every peer CONCURRENTLY. ---
         // Each future borrows one peer's connection mutably and only touches the
         // socket (never the ProcessTable), so the borrows are disjoint and the
@@ -5103,9 +5110,6 @@ mod tests {
 
     #[tokio::test]
     async fn due_aux_tick_prevents_a_quiet_peer_read_park() {
-        use std::future::{Future, poll_fn};
-        use std::task::Poll;
-
         let mut node = dream_node(&atom_table());
         node.apply_kernel_tick_configuration(Duration::from_secs(5), 100)
             .unwrap();
@@ -5122,21 +5126,15 @@ mod tests {
         assert!(node.next_tick_deadline().unwrap() <= Instant::now());
         let (inbox, _receiver) =
             dreamvm_resources::DistInbox::new_in_domain(node.identity_domain.clone());
-        let poll = node.poll_all_with_read_window(&inbox, Duration::from_millis(50));
-        let mut poll = std::pin::pin!(poll);
-        let first = poll_fn(|cx| Poll::Ready(poll.as_mut().poll(cx))).await;
-        let ready = match first {
-            Poll::Ready(result) => {
-                result.unwrap();
-                true
-            }
-            Poll::Pending => {
-                // Settle the same original read rather than canceling it.
-                poll.await.unwrap();
-                false
-            }
-        };
-        assert!(ready, "a due auxiliary tick must not park on a quiet peer");
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        node.poll_all_with_read_window(&inbox, Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(10),
+            "a due auxiliary tick must not park on a quiet peer"
+        );
     }
 
     #[tokio::test]

@@ -85,7 +85,7 @@ dreamvm-nif = { path = "../dreamvm-nif" }
 erly-etf = { workspace = true }
 erly-genserver-core = { workspace = true }
 erly-node-substrate = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 tempfile = { workspace = true }
 
 [lints]

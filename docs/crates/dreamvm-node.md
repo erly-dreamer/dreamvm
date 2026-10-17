@@ -176,8 +176,8 @@ Every completed handshake receives that current configuration before pool
 publication, including a detached preboot listener's result. Runtime changes
 preserve the selected divisor for rounding, report an in-progress target,
 lengthen live plaintext and TLS peers immediately, defer shortening until the
-transition ends, and send auxiliary
-ticks to idle visible peers and every hidden peer at the faster old/new cadence
+transition ends, and send auxiliary ticks to idle visible peers and every
+hidden peer at the faster old/new cadence
 during that transition. Auxiliary ticks join each peer's normal output queue
 and are flushed non-blockingly, so a backpressured connection cannot freeze
 the node coordinator.
@@ -186,7 +186,9 @@ The next tick query borrows each transport's actual last-write phase and
 traffic eligibility, then joins the retained fleet transition's auxiliary and
 completion deadlines. It stores no timer or copied phase. Static serving and
 on-demand scheduler parks bound their existing idle waits by that absolute
-deadline; the ordinary peer poll remains the periodic tick producer.
+deadline. The peer gather also caps its quiet read window by the same deadline,
+including a shortening transition that retains the old peer interval. The
+ordinary peer poll remains the periodic tick producer.
 
 Named distribution supports multi-worker `SchedulerTopology` values. The
 primary scheduler owns the peer pool; sibling schedulers publish ordered sends,
