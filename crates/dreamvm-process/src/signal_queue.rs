@@ -1003,6 +1003,24 @@ impl Signal {
 // Priority helper
 // ---------------------------------------------------------------------------
 
+/// Whether the ordered fold will discard this exit without effect, so a
+/// prediction must not count it. OTP's `handle_exit_signal` ignores a linked
+/// exit whose link is no longer active (absent, or unlinking) and an alias exit
+/// whose alias no longer resolves to the owner. An alias is qualified only at
+/// the ordered fold, so every alias-origin exit is treated as inert here.
+fn exit_is_inert_for_prediction(
+    from: &Pid,
+    origin: &ResidentSignalExitOrigin,
+    link_exit: bool,
+    link_is_active: &impl Fn(&Pid) -> bool,
+) -> bool {
+    matches!(
+        origin,
+        ResidentSignalExitOrigin::LocalAlias(_)
+            | ResidentSignalExitOrigin::ValidatedInboundAlias(_)
+    ) || (link_exit && !link_is_active(from))
+}
+
 /// Scan `signals` (in drain order) for the first exit signal that would
 /// *terminate* the owner, given its `trap_exit` flag.
 ///
@@ -1029,6 +1047,7 @@ impl Signal {
 pub(crate) fn pending_fatal_exit_over<'a>(
     signals: impl Iterator<Item = &'a Signal>,
     trap_exit: bool,
+    link_is_active: impl Fn(&Pid) -> bool,
 ) -> bool {
     for sig in signals {
         if let Signal::PortExit { reason, .. } = sig {
@@ -1046,12 +1065,17 @@ pub(crate) fn pending_fatal_exit_over<'a>(
             continue;
         }
         if let Signal::Exit {
+            from,
+            origin,
             reason,
             link_exit,
             normal_kills,
             ..
         } = sig
         {
+            if exit_is_inert_for_prediction(from, origin, *link_exit, &link_is_active) {
+                continue;
+            }
             match reason {
                 // Normal exit: only fatal via the `exit(self, normal)`
                 // suicide quirk (`normal_kills`) against a non-trapping
@@ -1152,6 +1176,7 @@ pub(crate) fn has_pending_observable_exit_over<'a>(
 pub(crate) fn has_pending_trap_interrupt_exit_over<'a>(
     signals: impl Iterator<Item = &'a Signal>,
     trap_exit: bool,
+    link_is_active: impl Fn(&Pid) -> bool,
 ) -> bool {
     for signal in signals {
         if let Signal::PortExit { reason, .. } = signal {
@@ -1161,6 +1186,8 @@ pub(crate) fn has_pending_trap_interrupt_exit_over<'a>(
             continue;
         }
         let Signal::Exit {
+            from,
+            origin,
             reason,
             link_exit,
             normal_kills,
@@ -1169,6 +1196,10 @@ pub(crate) fn has_pending_trap_interrupt_exit_over<'a>(
         else {
             continue;
         };
+
+        if exit_is_inert_for_prediction(from, origin, *link_exit, &link_is_active) {
+            continue;
+        }
 
         if !link_exit {
             return true;

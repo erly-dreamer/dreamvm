@@ -15209,7 +15209,7 @@ impl ProcessTable {
         if !self.is_alive(pid) {
             return false;
         }
-        !proc.inbox.pending_fatal_exit(proc.flags.trap_exit)
+        !proc.has_pending_fatal_exit()
     }
 
     /// Number of live processes.

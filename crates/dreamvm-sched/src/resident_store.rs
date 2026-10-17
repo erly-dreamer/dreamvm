@@ -5595,10 +5595,10 @@ impl ResidentStore {
             | ProcessStatus::Suspended => true,
             ProcessStatus::Exiting(_) | ProcessStatus::Exited => false,
         };
-        Ok((alive
-            && (!observe_pending_fatal_exit
-                || !process.inbox.pending_fatal_exit(process.flags.trap_exit)))
-        .then_some(&process.pid))
+        Ok(
+            (alive && (!observe_pending_fatal_exit || !process.has_pending_fatal_exit()))
+                .then_some(&process.pid),
+        )
     }
 
     /// Read one resident in place.

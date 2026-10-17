@@ -6187,7 +6187,7 @@ impl ResidentCallbackContext<'_, '_> {
                         | ProcessStatus::TrapWaiting
                         | ProcessStatus::Hibernated
                         | ProcessStatus::Suspended
-                ) && !process.inbox.pending_fatal_exit(process.flags.trap_exit)
+                ) && !process.has_pending_fatal_exit()
             }
             None => self.state.live_set_handle().contains(pid),
         })
@@ -98889,7 +98889,7 @@ impl ProcessKernel {
                         | ProcessStatus::TrapWaiting
                         | ProcessStatus::Hibernated
                         | ProcessStatus::Suspended
-                ) && !process.inbox.pending_fatal_exit(process.flags.trap_exit)
+                ) && !process.has_pending_fatal_exit()
             })
             .ok()
             .flatten()

@@ -10317,7 +10317,7 @@ impl Process {
     /// between a child's last message, its linked EXIT, and the parent's I/O.
     pub fn has_pending_trap_interrupt_exit(&self) -> bool {
         self.inbox
-            .has_pending_trap_interrupt_exit(self.flags.trap_exit)
+            .has_pending_trap_interrupt_exit(self.flags.trap_exit, |from| self.link_is_active(from))
     }
 
     /// Whether owner-served signal work owes an ordered liveness answer.
@@ -10368,7 +10368,16 @@ impl Process {
     /// trap-parked process taking a fatal signal must DIE, never resume into
     /// its continuation. See [`crate::inbox::Inbox::pending_fatal_exit`].
     pub fn has_pending_fatal_exit(&self) -> bool {
-        self.inbox.pending_fatal_exit(self.flags.trap_exit)
+        self.inbox
+            .pending_fatal_exit(self.flags.trap_exit, |from| self.link_is_active(from))
+    }
+
+    /// Whether a linked exit from `from` still has an effect: the link is held
+    /// and not mid-unlink, the same test the ordered signal fold applies.
+    fn link_is_active(&self, from: &Pid) -> bool {
+        self.rare_opt().is_some_and(|rare| {
+            rare.links.contains(from) && !rare.links_unlinking.contains_key(from)
+        })
     }
 
     /// Push an external call entry onto the `last_calls` ring buffer.
@@ -11571,6 +11580,69 @@ mod migration_tests {
                 .unwrap()
                 .suspending_remote
                 .contains(&target)
+        );
+    }
+
+    fn queue_linked_abnormal_exit(process: &mut Process, from: &Pid) {
+        let reason = dreamvm_term::execution_word_proof()
+            .small(73)
+            .expect("one abnormal reason word");
+        process.push_signal(Signal::Exit {
+            from: from.clone(),
+            origin: ResidentSignalExitOrigin::LocalSource,
+            reason: ExitReason::Abnormal(ResidentSignalRoot::unpublished(reason)),
+            link_exit: true,
+            normal_kills: false,
+            trace_token: None,
+            priority: false,
+        });
+    }
+
+    #[test]
+    fn a_linked_exit_is_predicted_fatal_only_while_its_link_is_active() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        let peer = process.pid.clone();
+
+        queue_linked_abnormal_exit(process, &peer);
+        assert!(
+            !process.has_pending_fatal_exit() && !process.has_pending_trap_interrupt_exit(),
+            "an exit over a link this process never held is ignored by the fold"
+        );
+
+        process.rare_mut().links.insert(peer.clone());
+        assert!(process.has_pending_fatal_exit());
+        assert!(process.has_pending_trap_interrupt_exit());
+
+        process.rare_mut().links_unlinking.insert(peer, 1);
+        assert!(
+            !process.has_pending_fatal_exit() && !process.has_pending_trap_interrupt_exit(),
+            "an unlinking link no longer delivers its exit, so a parked trap must survive"
+        );
+    }
+
+    #[test]
+    fn an_alias_exit_is_never_predicted_fatal() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        let from = process.pid.clone();
+        let alias = process
+            .identity_domain
+            .clone()
+            .mint_ref([76, 0, 0])
+            .expect("the alias reference is local");
+        process.push_signal(Signal::Exit {
+            from,
+            origin: ResidentSignalExitOrigin::LocalAlias(alias),
+            reason: ExitReason::Kill,
+            link_exit: false,
+            normal_kills: false,
+            trace_token: None,
+            priority: false,
+        });
+        assert!(
+            !process.has_pending_fatal_exit() && !process.has_pending_trap_interrupt_exit(),
+            "an alias is qualified only at the ordered fold"
         );
     }
 

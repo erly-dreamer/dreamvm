@@ -926,6 +926,11 @@ single typed `monitors_out` entry retains either the watched pid or the original
 at setup so cleanup can remove the target half without splitting routing and
 semantic identity across parallel maps.
 
+A watcher's exit retires each local target's half by publishing a
+`Signal::Demonitor` through the target's delivery route, never by writing the
+target directly: the target may be homed on another scheduler, where a direct
+write would silently miss and leave the entry for the target's lifetime.
+
 The target half publishes `monitors_in` and its optional registered-name claim
 in one owner operation. Demonitor removes both in the matching operation. On
 exit, pid and registered-name monitors both become ordinary `Signal::Down`

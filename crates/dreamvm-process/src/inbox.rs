@@ -16145,11 +16145,15 @@ impl Inbox {
     /// Whether a queued exit signal would terminate the owner at its next
     /// drain, given `trap_exit`. See
     /// `signal_queue::pending_fatal_exit_over` for the decision table.
-    pub fn pending_fatal_exit(&self, trap_exit: bool) -> bool {
+    pub fn pending_fatal_exit(
+        &self,
+        trap_exit: bool,
+        link_is_active: impl Fn(&dreamvm_term::Pid) -> bool,
+    ) -> bool {
         if self.signal_count == 0 {
             return false;
         }
-        pending_fatal_exit_over(self.signal_iter(), trap_exit)
+        pending_fatal_exit_over(self.signal_iter(), trap_exit, link_is_active)
     }
 
     /// Whether a queued exit signal would be *observed* by the owner at its
@@ -16162,11 +16166,15 @@ impl Inbox {
     }
 
     /// Whether a queued exit should interrupt an ordinary I/O trap.
-    pub fn has_pending_trap_interrupt_exit(&self, trap_exit: bool) -> bool {
+    pub fn has_pending_trap_interrupt_exit(
+        &self,
+        trap_exit: bool,
+        link_is_active: impl Fn(&dreamvm_term::Pid) -> bool,
+    ) -> bool {
         if self.signal_count == 0 {
             return false;
         }
-        has_pending_trap_interrupt_exit_over(self.signal_iter(), trap_exit)
+        has_pending_trap_interrupt_exit_over(self.signal_iter(), trap_exit, link_is_active)
     }
 
     /// Whether the ingested signal FIFO contains ordered liveness work.
