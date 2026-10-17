@@ -990,6 +990,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "trim_test",
     "try_catch_test",
     "update_record_test",
+    "y_slot_exception_reason",
     "wait_timeout_test",
     // gen_event verification probe.
     "gen_event_probe",

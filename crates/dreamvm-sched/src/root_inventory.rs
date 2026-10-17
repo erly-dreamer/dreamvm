@@ -1103,13 +1103,15 @@ impl RootCountPlan {
 
     /// Derive the exact build roots retained by one exception request.
     ///
-    /// Logical Y registers are stored from the top of the physical Y stack,
-    /// while root enumeration visits the backing slice from bottom to top.
-    /// Translate that coordinate here, under the immutable complete plan, so
+    /// Logical Y registers are stored from the active frame top
+    /// (`active_y_top`, which latent storage may leave below the physical Y
+    /// length), while root enumeration visits the backing slice from bottom to
+    /// top. Translate that coordinate here, under the immutable complete plan, so
     /// neither a raw word nor a physical stack index leaves the interpreter.
     pub(crate) fn resident_exception_term_build_root_map(
         self,
         selection: &dreamvm_interp::ResidentExceptionRootSelection,
+        active_y_top: usize,
     ) -> Result<TermBuildRootMap, ResidentExceptionTermBuildRootMapRejection> {
         let register_ordinal = |register| {
             let (category, local) = match register {
@@ -1122,10 +1124,10 @@ impl RootCountPlan {
                 }
                 dreamvm_ir::Register::Y(index) => {
                     let logical = usize::from(index);
-                    if logical >= self.y_extent {
+                    if logical >= active_y_top || active_y_top > self.y_extent {
                         return Err(ResidentExceptionTermBuildRootMapRejection::RegisterOutOfRange);
                     }
-                    (RootCategory::YStack, self.y_extent - 1 - logical)
+                    (RootCategory::YStack, active_y_top - 1 - logical)
                 }
             };
             self.category_start(category)

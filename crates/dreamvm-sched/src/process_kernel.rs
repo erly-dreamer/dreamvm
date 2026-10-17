@@ -56774,6 +56774,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 ));
             }
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let active_y_top = task.interp.initialized_y_root_extent();
             let root_plan = RootCountPlan::running(
                 self.process(),
                 &task.interp,
@@ -56793,7 +56794,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     {
                         Some(
                             root_plan
-                                .resident_exception_term_build_root_map(&root_selection)
+                                .resident_exception_term_build_root_map(&root_selection, active_y_top)
                                 .map_err(|failure| match failure {
                                     crate::root_inventory::ResidentExceptionTermBuildRootMapRejection::Allocation => {
                                         AttemptFailure::Retry(
@@ -56913,7 +56914,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         built
                     } else {
                         let root_map = root_plan
-                            .resident_exception_term_build_root_map(&root_selection)
+                            .resident_exception_term_build_root_map(&root_selection, active_y_top)
                             .map_err(|failure| match failure {
                                 crate::root_inventory::ResidentExceptionTermBuildRootMapRejection::Allocation => {
                                     AttemptFailure::Retry(
