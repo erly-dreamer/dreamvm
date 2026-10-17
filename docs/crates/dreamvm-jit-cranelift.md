@@ -3,7 +3,8 @@
 One uninterrupted native reader can reuse its original integer entry adapter.
 The adapter borrows the same fixed X/Y, parent and metadata banks until that
 invocation ends. Temporary safe bank borrows end before each machine call;
-reentry refreshes reduction, selector and parent-count fields only. The sealed
+reentry refreshes reduction, selector and parent-count fields and re-derives
+the bank pointers from the stored borrows. The sealed
 entry, generated header checks, epoch and packet validation, refusal snapshots
 and publication path remain unchanged. No adapter survives suspension or GC.
 

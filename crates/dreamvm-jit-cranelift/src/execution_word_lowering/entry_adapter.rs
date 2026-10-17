@@ -357,6 +357,11 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
             &mut *self.metadata,
         )
     }
+    /// Prepare the frame for the next machine call.
+    ///
+    /// The bank pointers are re-derived last, from the stored borrows, so no
+    /// safe reborrow (`banks_mut`, the metadata reads above) is newer than the
+    /// pointers the generated body writes through.
     pub(crate) fn refresh(&mut self) -> bool {
         let Ok(reductions) = i32::try_from(self.metadata[0] as i64) else {
             return false;
@@ -367,6 +372,10 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
         self.frame.reductions = i64::from(reductions) as u64;
         self.frame.resume = self.metadata[2];
         self.frame.parent_count = self.metadata[3];
+        self.frame.x = self.x.as_mut_ptr();
+        self.frame.y = self.y.as_mut_ptr();
+        self.frame.parents = self.parents.as_mut_ptr();
+        self.frame.metadata = core::ptr::from_mut(&mut *self.metadata);
         true
     }
     pub(crate) fn contexts(&mut self) -> (*const u8, *const u8, *mut u8) {
@@ -375,5 +384,47 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
             core::ptr::from_ref(&self.code).cast(),
             core::ptr::from_mut(&mut self.frame).cast(),
         )
+    }
+}
+
+#[cfg(all(test, feature = "execution-word-jit"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_rederives_every_bank_pointer_after_a_safe_reborrow() {
+        let epoch = AtomicU64::new(0);
+        let mut x = [0; INTEGER_RUNNING_X_WORDS];
+        let mut y = [0; INTEGER_CURRENT_Y_WORDS];
+        let mut parents = [0; 4];
+        let mut metadata = [0; 4];
+        let mut inputs = IntegerEntryInputs::new(
+            &epoch,
+            &mut x,
+            &mut y,
+            &mut parents,
+            &mut metadata,
+            0,
+            0,
+            0,
+            0,
+        )
+        .expect("a well-formed parent bank");
+
+        // A safe reborrow supersedes the raw pointers derived at construction.
+        let _ = inputs.banks_mut();
+        inputs.frame.x = core::ptr::null_mut();
+        inputs.frame.y = core::ptr::null_mut();
+        inputs.frame.parents = core::ptr::null_mut();
+        inputs.frame.metadata = core::ptr::null_mut();
+        assert!(inputs.refresh());
+
+        assert_eq!(inputs.frame.x, inputs.x.as_mut_ptr());
+        assert_eq!(inputs.frame.y, inputs.y.as_mut_ptr());
+        assert_eq!(inputs.frame.parents, inputs.parents.as_mut_ptr());
+        assert_eq!(
+            inputs.frame.metadata,
+            core::ptr::from_mut(&mut *inputs.metadata)
+        );
     }
 }
