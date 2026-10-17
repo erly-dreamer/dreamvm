@@ -2190,8 +2190,9 @@ applies the pinned raw-mode mask or restores that original mode on a blocking
 worker, then retries only destination installation of the saved reply. A
 nonterminal raw init returns `{error,enotsup}`; a cooked init succeeds. The
 selected `setlocale/1` refreshes libc LC_CTYPE on the existing VM-accounted
-bounded blocking worker path and returns OTP's
-`primitive` sentinel. The width and printability NIFs serialize their libc
+bounded blocking worker path. A successful UTF-8 codeset lookup returns
+`true`; failed locale selection or another codeset returns `false`, matching
+OTP's Unix locale-query branch. The width and printability NIFs serialize their libc
 reads with that refresh, so a later locale change cannot race them.
 Selected `write_nif/2` projects the flat binary iovec in bounded slices,
 then writes from source-free bytes on one blocking worker. It validates the

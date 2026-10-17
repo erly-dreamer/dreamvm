@@ -1029,11 +1029,12 @@ pub fn bif_prim_tty_tty_encoding_selected<'call>(
 // setlocale/1
 // ---------------------------------------------------------------------------
 
-/// Refresh libc LC_CTYPE and return the pinned primitive-check sentinel.
+/// Refresh libc LC_CTYPE and return whether it selects the UTF-8 codeset.
 ///
-/// `prim_tty_nif.c` defines `PRIMITIVE_UTF8_CHECK`, so its Unix NIF calls
-/// `setlocale(LC_CTYPE, "")` and returns `primitive` without inspecting the
-/// argument. OTP's BEAM body then checks LC_ALL/LC_CTYPE/LANG itself.
+/// Pinned `prim_tty_nif.c::setlocale_nif` uses this boolean on Unix hosts
+/// with locale and codeset queries. Its `primitive` environment-string
+/// fallback is selected only when those facilities are unavailable. The
+/// Unix NIF ignores its argument.
 /// Host work uses the VM's bounded blocking workers, including when the
 /// calling scheduler is driven without an entered Tokio runtime.
 
@@ -1044,11 +1045,13 @@ pub fn bif_prim_tty_setlocale_selected<'call>(
 ) -> NativeOutcome<'call> {
     match dreamvm_resources::native_trap::trap_blocking_resume_future_with(
         |_| crate::wcwidth_ffi::refresh_locale(),
-        |_| -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
-            Box::new(TtySetLocaleResumeRecipe { completed: true })
+        |unicode| -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
+            Box::new(TtySetLocaleResumeRecipe {
+                unicode: Some(unicode),
+            })
         },
         || -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
-            Box::new(TtySetLocaleResumeRecipe { completed: false })
+            Box::new(TtySetLocaleResumeRecipe { unicode: None })
         },
     ) {
         Ok(future) => NativeOutcome::TrapFuture(future),
@@ -1057,7 +1060,7 @@ pub fn bif_prim_tty_setlocale_selected<'call>(
 }
 
 struct TtySetLocaleResumeRecipe {
-    completed: bool,
+    unicode: Option<bool>,
 }
 
 impl dreamvm_error::ResumeRecipe for TtySetLocaleResumeRecipe {
@@ -1065,11 +1068,15 @@ impl dreamvm_error::ResumeRecipe for TtySetLocaleResumeRecipe {
         self: Box<Self>,
         context: &mut dreamvm_error::ResumeContext<'_>,
     ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
-        if self.completed {
+        if let Some(unicode) = self.unicode {
             context.return_term_or_retry(self, |builder, roots| {
                 debug_assert!(roots.is_empty());
-                let primitive = builder.atom(erly_symbols::Atom::known("primitive"))?;
-                builder.select_result(primitive)
+                let result = builder.atom(erly_symbols::Atom::known(if unicode {
+                    "true"
+                } else {
+                    "false"
+                }))?;
+                builder.select_result(result)
             })
         } else {
             context.raise_term_or_retry(dreamvm_error::Class::Error, self, |builder, roots| {

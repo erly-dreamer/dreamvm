@@ -63,17 +63,16 @@ fn ensure_locale() {
     });
 }
 
-/// Re-read the environment's LC_CTYPE as pinned `setlocale_nif` does.
-pub fn refresh_locale() {
+/// Re-read LC_CTYPE and report the successful UTF-8 locale selection.
+pub fn refresh_locale() -> bool {
     ensure_locale();
     let _guard = LOCALE_GATE
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     // SAFETY: the category and empty environment selection are valid, and
     // the locale gate excludes this crate's concurrent libc width readers.
-    unsafe {
-        libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
-    }
+    let locale = unsafe { libc::setlocale(libc::LC_CTYPE, c"".as_ptr()) };
+    !locale.is_null() && locale_codeset_is_utf8()
 }
 
 /// Host libc `wcwidth(cp)` after the OTP-mirroring locale setup.
@@ -127,7 +126,7 @@ pub fn isprint_byte(value: i32) -> bool {
 /// Whether the active `LC_CTYPE` codeset is UTF-8 (after [`ensure_locale`]).
 ///
 /// Mirrors OTP `setlocale_nif`'s `strcmp(nl_langinfo(CODESET), "UTF-8") == 0`
-/// check. Used only by tests to pick the host-matching expected widths: a host
+/// check. Tests use it to pick the host-matching expected widths: a host
 /// with a generated UTF-8 locale yields the wide and combining tables; a
 /// "C"-locale host yields not_printable for non-ASCII. Both regimes match the
 /// host's own C BEAM, which is the property under test.
@@ -137,6 +136,11 @@ pub fn locale_is_utf8() -> bool {
     let _guard = LOCALE_GATE
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
+    locale_codeset_is_utf8()
+}
+
+// Both callers retain LOCALE_GATE while inspecting the locale-owned string.
+fn locale_codeset_is_utf8() -> bool {
     // SAFETY: `nl_langinfo(CODESET)` returns a pointer to a static, NUL-
     // terminated, locale-owned string valid while the gate prevents a change.
     let codeset = unsafe { libc::nl_langinfo(libc::CODESET) };
@@ -145,5 +149,5 @@ pub fn locale_is_utf8() -> bool {
     }
     // SAFETY: non-null locale-owned C string per the contract above.
     let cs = unsafe { std::ffi::CStr::from_ptr(codeset) };
-    cs.to_bytes().eq_ignore_ascii_case(b"UTF-8")
+    cs.to_bytes() == b"UTF-8"
 }
