@@ -2208,7 +2208,11 @@ async fn inbound_cookie_resolver_reaches_tls_challenge() {
         let peers = Arc::clone(&peers);
         options.cookie_resolver = Some(Arc::new(move |peer| {
             peers.lock().unwrap().push(peer.clone());
-            Ok(selected.lock().unwrap().clone())
+            let selected = selected.lock().unwrap().clone();
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                Ok(selected)
+            })
         }));
         options
     })
@@ -2228,4 +2232,57 @@ async fn inbound_cookie_resolver_reaches_tls_challenge() {
     assert_eq!(client.peer().name, acceptor.node_name);
     assert_eq!(server.peer().name, local.node_name);
     assert_eq!(*peers.lock().unwrap(), [local.node_name]);
+}
+
+#[tokio::test]
+async fn inbound_cookie_selection_preserves_typed_failure_and_timeout() {
+    use erly_erldist::CookieResolverError;
+    use erly_erldist_tls_tokio::TimeoutStage;
+
+    for pending in [false, true] {
+        let certs = generate_test_certs();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let acceptor = acceptor_identity("server@127.0.0.1");
+        let (addr, mut listener) = bind_test_listener_retry(&acceptor, |_addr| {
+            let mut options = accept_opts(server_auth_server_config(&certs));
+            options.handshake_timeout = Duration::from_millis(100);
+            let calls = Arc::clone(&calls);
+            options.cookie_resolver = Some(Arc::new(move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if pending {
+                        std::future::pending::<()>().await;
+                    }
+                    Err(CookieResolverError::Unavailable)
+                })
+            }));
+            options
+        })
+        .await;
+        let server = tokio::spawn(async move { listener.accept().await });
+        let local = local_identity("client@127.0.0.1");
+        let options = erly_erldist_tls_tokio::TlsConnectOptions {
+            tls: server_auth_tls_config(&certs),
+            ..Default::default()
+        };
+        let client = connect_at(addr, &local, &acceptor.node_name, COOKIE, &options).await;
+        let result = server.await.unwrap();
+        if pending {
+            assert!(matches!(
+                result,
+                Err(TlsDistTokioError::Timeout {
+                    stage: TimeoutStage::AcceptCookieResolution
+                })
+            ));
+        } else {
+            assert!(matches!(
+                result,
+                Err(TlsDistTokioError::CookieResolution {
+                    source: CookieResolverError::Unavailable
+                })
+            ));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(client.is_err());
+    }
 }

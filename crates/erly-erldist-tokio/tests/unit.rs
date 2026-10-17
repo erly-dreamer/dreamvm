@@ -1447,7 +1447,11 @@ async fn accepted_handshake_resolves_cookie_after_tcp_accept() {
     let options = AcceptOptions {
         cookie_resolver: Some(Arc::new(move |peer| {
             callback_peers.lock().unwrap().push(peer.clone());
-            Ok(callback_selected.lock().unwrap().clone())
+            let selected = callback_selected.lock().unwrap().clone();
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                Ok(selected)
+            })
         })),
         ..Default::default()
     };
@@ -1487,4 +1491,132 @@ async fn accepted_handshake_resolves_cookie_after_tcp_accept() {
         *peers.lock().unwrap(),
         [NodeName::parse("client@127.0.0.1").unwrap()]
     );
+}
+
+#[tokio::test]
+async fn accepted_cookie_resolution_preserves_typed_failure_and_timeout() {
+    use erly_erldist_tokio::{CookieResolverError, TimeoutStage};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    for pending in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback_calls = Arc::clone(&calls);
+        let acceptor = HandshakeIdentity::new(
+            NodeName::parse("server@127.0.0.1").unwrap(),
+            1,
+            HandshakeRole::Acceptor,
+            DFlags::default(),
+        );
+        let options = AcceptOptions {
+            handshake_timeout: Duration::from_millis(100),
+            cookie_resolver: Some(Arc::new(move |_| {
+                callback_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if pending {
+                        std::future::pending::<()>().await;
+                    }
+                    Err(CookieResolverError::InvalidCookie)
+                })
+            })),
+            ..Default::default()
+        };
+        let mut listener =
+            bind_without_epmd(&acceptor, COOKIE, "127.0.0.1:0".parse().unwrap(), options)
+                .await
+                .unwrap();
+        let addr = listener.local_addr();
+        let peer = acceptor.node_name.clone();
+        let client = tokio::spawn(async move {
+            let local = HandshakeIdentity::new(
+                NodeName::parse("client@127.0.0.1").unwrap(),
+                1,
+                HandshakeRole::Initiator,
+                DFlags::default(),
+            );
+            connect_at(addr, &local, &peer, COOKIE, &ConnectOptions::default()).await
+        });
+        let result = listener.accept_handshake().await.unwrap().complete().await;
+        if pending {
+            assert!(matches!(
+                result,
+                Err(DistTokioError::Timeout {
+                    stage: TimeoutStage::AcceptCookieResolution
+                })
+            ));
+        } else {
+            assert!(matches!(
+                result,
+                Err(DistTokioError::CookieResolution {
+                    source: CookieResolverError::InvalidCookie
+                })
+            ));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(client.await.unwrap().is_err());
+    }
+}
+
+#[tokio::test]
+async fn dropping_cookie_selection_drops_its_original_pending_future() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Retire(Arc<AtomicUsize>);
+    impl Drop for Retire {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let retired = Arc::new(AtomicUsize::new(0));
+    let callback_retired = Arc::clone(&retired);
+    let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let acceptor = HandshakeIdentity::new(
+        NodeName::parse("server@127.0.0.1").unwrap(),
+        1,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let options = AcceptOptions {
+        cookie_resolver: Some(Arc::new(move |_| {
+            let guard = Retire(Arc::clone(&callback_retired));
+            let entered = entered.clone();
+            Box::pin(async move {
+                let _guard = guard;
+                entered.send(()).unwrap();
+                std::future::pending().await
+            })
+        })),
+        ..Default::default()
+    };
+    let mut listener =
+        bind_without_epmd(&acceptor, COOKIE, "127.0.0.1:0".parse().unwrap(), options)
+            .await
+            .unwrap();
+    let addr = listener.local_addr();
+    let peer = acceptor.node_name;
+    let client = tokio::spawn(async move {
+        let local = HandshakeIdentity::new(
+            NodeName::parse("client@127.0.0.1").unwrap(),
+            1,
+            HandshakeRole::Initiator,
+            DFlags::default(),
+        );
+        connect_at(addr, &local, &peer, COOKIE, &ConnectOptions::default()).await
+    });
+    let accepted = listener.accept_handshake().await.unwrap();
+    let server = tokio::spawn(async move { accepted.complete().await });
+    tokio::time::timeout(Duration::from_secs(1), entered_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retired.load(Ordering::SeqCst), 0);
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    assert_eq!(retired.load(Ordering::SeqCst), 1);
+    assert!(client.await.unwrap().is_err());
 }
