@@ -315,9 +315,10 @@
   reports all fourteen A/B pairs pooled per row. No samples were excluded.
   Percentages are paired medians of `(on / off - 1) * 100`; signs count
   feature-on pairs that were lower/higher, with no ties. CPU is the measured
-  child's wait4 user-plus-system CPU total. Instructions and cycles came from
-  the fixed comparison runner, and peak RSS is the measured child maximum.
-  Values are not wall time or throughput.
+  child's wait4 user-plus-system CPU total, and peak RSS is that child's
+  maximum. The runner places `perf stat` around `perf-peak-rss.py`; its
+  instructions and cycles include the Python wrapper and inherited benchmark
+  child. Values are not wall time or throughput.
 
   | Row | Child CPU | Instructions | Cycles | Peak RSS |
   | --- | ---: | ---: | ---: | ---: |
@@ -333,6 +334,14 @@
   | `literal-control` | +0.048985% (6/8) | +0.010645% (5/9) | +0.108655% (4/10) | -0.476678% (12/2) |
   | `literal-values-16` | -0.030168% (7/7) | +0.001491% (5/9) | +0.066060% (7/7) | +0.393484% (2/12) |
   | `runtime-smallint` | -0.035202% (7/7) | +0.000464% (5/9) | -0.030344% (7/7) | +0.127500% (5/9) |
+
+  The initial `literal-values-16` A/A block contained one large same-peer
+  outlier: child CPU -8.6081% and cycles -8.7558%. It remains in the pooled
+  fourteen-pair control and was not excluded. For `runtime-smallint`, the
+  paired-median child CPU change is -0.342620%, while the ratio of the
+  feature-on and feature-off per-leg medians is +0.217944%. These different
+  summaries point in opposite directions and reinforce the inconclusive
+  result.
 
   The host was Linux 7.2.2 x86_64 with glibc 2.44 and an Intel Core Ultra 9
   285HX. Runs were pinned to CPU 1, whose only sibling was CPU 1, under the
