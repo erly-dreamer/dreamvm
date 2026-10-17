@@ -1053,79 +1053,90 @@ fn stem_drops_the_suite_extension() {
 /// different cookie, so inheriting the operator's cookie cannot pass.
 #[cfg(unix)]
 #[test]
-fn corpus_driver_authenticates_slave_children_from_its_run_home() {
+fn corpus_driver_authenticates_slave_children_on_otp() {
+    run_corpus_slave_cookie_control(Engine::CBeam);
+}
+
+#[cfg(unix)]
+#[test]
+fn corpus_driver_authenticates_slave_children_on_dream() {
+    run_corpus_slave_cookie_control(Engine::Dream);
+}
+
+#[cfg(unix)]
+fn run_corpus_slave_cookie_control(engine: Engine) {
     use std::fs;
     use std::process::Command;
 
-    let root = crate::workspace::workspace_root();
+    let root = crate::workspace::workspace_root().unwrap();
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().unwrap();
     otp.require_canonical_beam().unwrap();
     let dream = super::run::dream_binary(&root).unwrap();
     let (epmd, port) = dreamvm_test_toolchain::SpawnedEpmd::start_on_free_port(&otp, 8)
         .expect("start the corpus control's retained private epmd");
     let _epmd = epmd;
-    for engine in [Engine::CBeam, Engine::Dream] {
-        let label = super::run::engine_label(engine);
-        let work = tempfile::tempdir().unwrap();
-        let home = work.path().join("home");
-        fs::create_dir(&home).unwrap();
-        fs::write(home.join(".erlang.cookie"), "different_inherited_cookie").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            home.join(".erlang.cookie"),
-            fs::Permissions::from_mode(0o600),
+    let label = super::run::engine_label(engine);
+    let work = tempfile::tempdir().unwrap();
+    let home = work.path().join("home");
+    fs::create_dir(&home).unwrap();
+    fs::write(home.join(".erlang.cookie"), "different_inherited_cookie").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(
+        home.join(".erlang.cookie"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let home = super::run::prepare_distribution_home(work.path()).unwrap();
+    let logs = work.path().join("logs");
+    fs::create_dir(&logs).unwrap();
+    fs::write(work.path().join("run.escript"), DRIVER).unwrap();
+    fs::write(
+        work.path().join("corpus_cookie_SUITE.beam"),
+        dreamvm_test_fixtures::fixture_bytes("corpus_cookie_SUITE"),
+    )
+    .unwrap();
+    let mut command = match engine {
+        Engine::CBeam => Command::new(otp.executable("escript").unwrap()),
+        Engine::Dream => {
+            let mut command = Command::new(&dream);
+            command.arg("escript");
+            command
+        }
+    };
+    let name = format!(
+        "corpus_cookie_{}_{}",
+        super::run::engine_label(engine),
+        std::process::id()
+    );
+    command
+        .arg(work.path().join("run.escript"))
+        .arg(work.path())
+        .arg("corpus_cookie_SUITE")
+        .arg(&logs)
+        .arg(name)
+        .arg(super::run::CORPUS_COOKIE)
+        .arg("-")
+        .env("HOME", home)
+        .env(
+            "ERL_FLAGS",
+            format!("-setcookie {}", super::run::CORPUS_COOKIE),
         )
-        .unwrap();
-        let home = super::run::prepare_distribution_home(work.path()).unwrap();
-        let logs = work.path().join("logs");
-        fs::create_dir(&logs).unwrap();
-        fs::write(work.path().join("run.escript"), DRIVER).unwrap();
-        fs::write(
-            work.path().join("corpus_cookie_SUITE.beam"),
-            dreamvm_test_fixtures::fixture_bytes("corpus_cookie_SUITE"),
-        )
-        .unwrap();
-        let mut command = match engine {
-            Engine::CBeam => Command::new(otp.executable("escript").unwrap()),
-            Engine::Dream => {
-                let mut command = Command::new(&dream);
-                command.arg("escript");
-                command
-            }
-        };
-        let name = format!(
-            "corpus_cookie_{}_{}",
-            super::run::engine_label(engine),
-            std::process::id()
-        );
-        command
-            .arg(work.path().join("run.escript"))
-            .arg(work.path())
-            .arg("corpus_cookie_SUITE")
-            .arg(&logs)
-            .arg(name)
-            .arg(super::run::CORPUS_COOKIE)
-            .arg("-")
-            .env("HOME", home)
-            .env(
-                "ERL_FLAGS",
-                format!("-setcookie {}", super::run::CORPUS_COOKIE),
-            )
-            .env("ERL_EPMD_PORT", port.to_string())
-            .env("DREAM_OTP_ROOT", otp.root())
-            .env("PROGNAME", "erl")
-            .env("RUST_LOG", "off")
-            .env_remove("DREAM_COOKIE")
-            .env_remove("ERL_COOKIE")
-            .current_dir(work.path());
-        let output = crate::run_command_bounded(&mut command, Duration::from_secs(60))
-            .unwrap_or_else(|error| panic!("{label} corpus child control: {error}"));
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{label}: {stdout}\n{stderr}");
-        assert!(
-            stdout.contains("ct_result|complete|{1,0,{0,0}}"),
-            "{label}: {stdout}\n{stderr}"
-        );
-    }
+        .env("ERL_EPMD_PORT", port.to_string())
+        .env("DREAM_OTP_ROOT", otp.root())
+        .env("PROGNAME", "erl")
+        .env("RUST_LOG", "off")
+        .env_remove("DREAM_COOKIE")
+        .env_remove("ERL_COOKIE")
+        .current_dir(work.path());
+    let output = crate::run_command_bounded(&mut command, Duration::from_secs(60));
+    // Detached children retain the run directory even if authentication fails.
+    crate::reaper::reap_orphans_under(work.path());
+    let output = output.unwrap_or_else(|error| panic!("{label} corpus child control: {error}"));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{label}: {stdout}\n{stderr}");
+    assert!(
+        stdout.contains("ct_result|complete|{1,0,{0,0}}"),
+        "{label}: {stdout}\n{stderr}"
+    );
 }
