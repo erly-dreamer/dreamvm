@@ -13,6 +13,7 @@
 //! raises jiffy's position and fault-atom reason. Floats are written in jiffy's
 //! shortest round-trip layout.
 
+mod parser;
 mod selected;
 
 /// Retain the selected Jiffy lexical provider in the final binary.

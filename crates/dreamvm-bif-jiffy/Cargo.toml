@@ -17,8 +17,6 @@ dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 num-bigint = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
 
 [lints]
 workspace = true

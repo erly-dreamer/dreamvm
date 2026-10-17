@@ -110,17 +110,23 @@ exit drops the continuation, snapshots, and process-owned root slab together;
 no raw term or detached heap owner crosses a slice boundary. The raw owning-term
 encoder, decoder, callbacks, and registry have been deleted.
 
-`return_maps` preserves every object member until the object closes, then calls
-the term layer's canonical sorted-map constructor so duplicate keys retain
-last-write-wins behavior. Parsing that object is sliced, but this final map
-construction is one operation with `O(m log m)` sorting work for `m` members.
-Likewise, scanning a numeric token is sliced, while converting its completed
-digits to a bignum or float is one `O(d)` operation for `d` digits. With
-`dedupe_keys`, each completed key is hashed from its borrowed binary bytes and
-only its first occurrence is copied into the seen-key set. That first insertion
-is one `O(k)` operation for `k` key bytes. Removing these remaining indivisible
-steps requires resumable numeric and map builders, plus incremental key
-hashing, rather than a second JSON value tree here.
+Decoding is a port of the state machine in jiffy 2.0.1's `decoder.c`
+(`parser.rs`), so accepted documents, error kinds, and error positions match the
+NIF. It keeps container nesting on a heap stack, so depth is bounded only by
+memory, and emits one event per scalar, member name, or closed container. The
+continuation folds each event into a stack of built values, which means a
+document is never held as a second value tree. A slice ends after
+`bytes_per_red * 4000` bytes or 4,000 events, whichever comes first; a single
+string or number token is scanned in one step.
+
+`return_maps` keeps every object member on that stack until the object closes,
+then calls the term layer's canonical sorted-map constructor so duplicate keys
+retain last-write-wins behavior. That construction is one operation with
+`O(m log m)` sorting work for `m` members. With `dedupe_keys`, the parser keeps
+each open object's member names to drop all but the last occurrence of a
+repeated name when the object closes. A number beyond a finite double does not
+stop the parse; the call raises `{range, Text}` after the whole document proved
+valid, as jiffy's wrapper does.
 
 Finite floats are written with the same shortest round-trip layout as jiffy's
 bundled Ryu (`dreamvm_term::format_float`): `1.0`, `1.0e300`, `1.0e-5`, with

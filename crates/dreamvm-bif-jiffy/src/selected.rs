@@ -6,6 +6,7 @@
 
 use std::io::Write as _;
 
+use crate::parser::{Event, Failure, Parser, Scalar, Step};
 use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
@@ -15,7 +16,6 @@ use dreamvm_error::{
 };
 use dreamvm_term::{OwnedBinaryBytes, RegionSetNumber};
 use num_bigint::BigInt as NumBigInt;
-use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 
 const DEFAULT_BYTES_PER_RED: u32 = 10;
 const REDUCTIONS_PER_SLICE: usize = 4_000;
@@ -881,107 +881,6 @@ impl YieldingBifContinuation for EncodeContinuation {
     }
 }
 
-#[derive(Clone, Debug)]
-enum HostJson {
-    Null,
-    Bool(bool),
-    String(Vec<u8>),
-    Number(String),
-    Array(Vec<HostJson>),
-    Object(Vec<(Vec<u8>, HostJson)>),
-}
-
-impl<'de> Deserialize<'de> for HostJson {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct HostJsonVisitor;
-
-        impl<'de> Visitor<'de> for HostJsonVisitor {
-            type Value = HostJson;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("one JSON value")
-            }
-
-            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
-                Ok(HostJson::Bool(value))
-            }
-
-            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
-                Ok(HostJson::Number(value.to_string()))
-            }
-
-            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(HostJson::Number(value.to_string()))
-            }
-
-            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
-                Ok(HostJson::Number(value.to_string()))
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(HostJson::String(value.as_bytes().to_vec()))
-            }
-
-            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
-                Ok(HostJson::String(value.into_bytes()))
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(HostJson::Null)
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(HostJson::Null)
-            }
-
-            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let mut values = Vec::new();
-                while let Some(value) = sequence.next_element()? {
-                    values.push(value);
-                }
-                Ok(HostJson::Array(values))
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut values = Vec::new();
-                while let Some((key, value)) = map.next_entry::<String, HostJson>()? {
-                    values.push((key.into_bytes(), value));
-                }
-                if values.len() == 1
-                    && values[0].0 == b"$serde_json::private::Number"
-                    && let HostJson::String(number) = &values[0].1
-                {
-                    return String::from_utf8(number.clone())
-                        .map(HostJson::Number)
-                        .map_err(serde::de::Error::custom);
-                }
-                Ok(HostJson::Object(values))
-            }
-        }
-
-        deserializer.deserialize_any(HostJsonVisitor)
-    }
-}
-
-enum MaterializeTask {
-    Value(HostJson),
-    Array(usize),
-    Object(usize),
-    Map(usize),
-}
-
 struct DecodeContinuation {
     options_cursor: Option<YieldingRootId>,
     options: DecodeOptions,
@@ -990,9 +889,13 @@ struct DecodeContinuation {
     input: Option<YieldingRootId>,
     flatten: Vec<IodataPiece>,
     bytes: Vec<u8>,
-    scanned: usize,
+    parser: Option<Parser>,
+    /// The parser event whose roots could not be installed yet.
+    pending: Option<Event>,
+    /// First number that is not a finite double; jiffy raises it after the
+    /// whole document parsed.
+    range_fault: Option<Vec<u8>>,
     trailer: Vec<u8>,
-    materialize: Vec<MaterializeTask>,
     results: Vec<YieldingRootId>,
     parsed: bool,
     initialized_null: bool,
@@ -1013,9 +916,10 @@ impl DecodeContinuation {
             input: Some(input),
             flatten: Vec::new(),
             bytes: Vec::new(),
-            scanned: 0,
+            parser: None,
+            pending: None,
+            range_fault: None,
             trailer: Vec::new(),
-            materialize: Vec::new(),
             results: Vec::new(),
             parsed: false,
             initialized_null: false,
@@ -1115,83 +1019,32 @@ impl DecodeContinuation {
         }))
     }
 
-    // Jiffy reports a malformed literal at its first byte, including an
-    // incomplete literal at EOF. Serde reports the byte where recognition
-    // fails, so recover only this fixed-size token from that exact location.
-    fn literal_fault_position(bytes: &[u8], error: &serde_json::Error) -> Option<usize> {
-        let message = error.to_string();
-        if !message.starts_with("expected ident")
-            && !message.starts_with("EOF while parsing a value")
-        {
-            return None;
-        }
-        let mut line = 1;
-        let mut line_start = 0;
-        for (index, byte) in bytes.iter().enumerate() {
-            if line == error.line() {
-                break;
-            }
-            if *byte == b'\n' {
-                line += 1;
-                line_start = index + 1;
-            }
-        }
-        let consumed = line_start.checked_add(error.column())?.min(bytes.len());
-        let fault = if error.is_eof() {
-            consumed
-        } else {
-            consumed.checked_sub(1)?
-        };
-        for start in (fault.saturating_sub(4)..fault).rev() {
-            let expected: &[u8] = match bytes[start] {
-                b't' => b"true",
-                b'f' => b"false",
-                b'n' => b"null",
-                _ => continue,
-            };
-            let prefix = &bytes[start..fault];
-            if prefix.len() < expected.len()
-                && expected.starts_with(prefix)
-                && (error.is_eof() || bytes.get(fault) != expected.get(prefix.len()))
-            {
-                return Some(start + 1);
-            }
-        }
-        None
+    /// Release every value built so far, then raise jiffy's `{Position, Kind}`.
+    fn fail(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        position: usize,
+        kind: &'static str,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        self.release_results(context)?;
+        Self::raise_fault(context, position, kind)
     }
 
-    fn parse(&mut self) -> Result<(), (usize, &'static str)> {
-        let mut stream = serde_json::Deserializer::from_slice(&self.bytes).into_iter::<HostJson>();
-        let value = match stream.next() {
-            Some(Ok(value)) => value,
-            Some(Err(error)) => {
-                if let Some(position) = Self::literal_fault_position(&self.bytes, &error) {
-                    return Err((position, "invalid_literal"));
-                }
-                let kind = if error.is_eof() {
-                    "truncated_json"
-                } else if error.to_string().contains("string") {
-                    "invalid_string"
-                } else if error.to_string().contains("number") {
-                    "invalid_number"
-                } else {
-                    "invalid_json"
-                };
-                return Err((stream.byte_offset().saturating_add(1), kind));
-            }
-            None => return Err((1, "truncated_json")),
-        };
-        let offset = stream.byte_offset();
-        if self.options.return_trailer {
-            self.trailer.extend_from_slice(&self.bytes[offset..]);
-        } else if self.bytes[offset..]
-            .iter()
-            .any(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
-        {
-            return Err((offset.saturating_add(1), "invalid_trailing_data"));
+    fn release_results(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<(), YieldingResumeFailure> {
+        while let Some(root) = self.results.pop() {
+            context.release_root(root)?;
         }
-        self.materialize.push(MaterializeTask::Value(value));
-        self.parsed = true;
+        Ok(())
+    }
+
+    fn push_result(&mut self, root: YieldingRootId) -> Result<(), YieldingResumeFailure> {
+        self.results
+            .try_reserve(1)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        self.results.push(root);
         Ok(())
     }
 
@@ -1202,112 +1055,101 @@ impl DecodeContinuation {
         context.retain_root(self.nil_factory)
     }
 
+    /// Build one value into a fresh root and push it on the result stack.
+    fn build_value(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        build: impl for<'build> FnOnce(
+            &mut dreamvm_term::TermBuilder<'build>,
+            dreamvm_term::TermBuildRootCohort<'build>,
+        ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<(), YieldingResumeFailure> {
+        let target = self.new_target(context)?;
+        let installed = context
+            .replace_root(target, &[], build)
+            .and_then(|()| self.push_result(target));
+        if let Err(error) = installed {
+            context.release_root(target)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn build_binary(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        bytes: &[u8],
+    ) -> Result<(), YieldingResumeFailure> {
+        let retained = try_clone_bytes(bytes)?;
+        self.build_value(context, move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let value = builder.binary(OwnedBinaryBytes::from_vec(retained))?;
+            builder.select_result(value)
+        })
+    }
+
     fn build_scalar(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
-        value: &HostJson,
+        scalar: &Scalar,
     ) -> Result<(), YieldingResumeFailure> {
-        match value {
-            HostJson::Null => {
-                self.results.push(context.retain_root(self.null_term)?);
+        match scalar {
+            Scalar::Null => {
+                let root = context.retain_root(self.null_term)?;
+                self.push_result(root).inspect_err(|_| {
+                    let _ = context.release_root(root);
+                })
             }
-            HostJson::Bool(value) => {
-                let target = self.new_target(context)?;
-                let result = context.replace_root(target, &[], move |builder, roots| {
-                    debug_assert!(roots.is_empty());
-                    let value = builder.atom(erly_symbols::Atom::known(if *value {
-                        "true"
-                    } else {
-                        "false"
-                    }))?;
-                    builder.select_result(value)
-                });
-                if let Err(error) = result {
-                    context.release_root(target)?;
-                    return Err(error);
-                }
-                self.results.push(target);
-            }
-            HostJson::String(bytes) => {
-                let mut retained = Vec::new();
-                retained
-                    .try_reserve_exact(bytes.len())
-                    .map_err(|_| YieldingResumeFailure::Allocation)?;
-                retained.extend_from_slice(bytes);
-                let target = self.new_target(context)?;
-                let result = context.replace_root(target, &[], move |builder, roots| {
-                    debug_assert!(roots.is_empty());
-                    let value = builder.binary(OwnedBinaryBytes::from_vec(retained))?;
-                    builder.select_result(value)
-                });
-                if let Err(error) = result {
-                    context.release_root(target)?;
-                    return Err(error);
-                }
-                self.results.push(target);
-            }
-            HostJson::Number(number) => {
-                let target = self.new_target(context)?;
-                if number.contains(['.', 'e', 'E']) {
-                    let value = number
-                        .parse::<f64>()
-                        .map_err(|_| YieldingResumeFailure::Projection)?;
-                    let result = context.replace_root(target, &[], move |builder, roots| {
-                        debug_assert!(roots.is_empty());
-                        let value = builder.float(value)?;
-                        builder.select_result(value)
-                    });
-                    if let Err(error) = result {
-                        context.release_root(target)?;
-                        return Err(error);
-                    }
+            Scalar::True | Scalar::False => {
+                let name = if matches!(scalar, Scalar::True) {
+                    "true"
                 } else {
-                    let value = number
-                        .parse::<NumBigInt>()
-                        .map_err(|_| YieldingResumeFailure::Projection)?;
-                    let result = context.replace_root(target, &[], move |builder, roots| {
-                        debug_assert!(roots.is_empty());
-                        let value = builder.bigint(value)?;
-                        builder.select_result(value)
-                    });
-                    if let Err(error) = result {
-                        context.release_root(target)?;
-                        return Err(error);
-                    }
-                }
-                self.results.push(target);
+                    "false"
+                };
+                self.build_value(context, move |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let value = builder.atom(erly_symbols::Atom::known(name))?;
+                    builder.select_result(value)
+                })
             }
-            HostJson::Array(values) => {
-                let count = values.len();
-                self.materialize.push(MaterializeTask::Array(count));
-                self.materialize
-                    .extend(values.iter().rev().cloned().map(MaterializeTask::Value));
+            Scalar::String(bytes) => self.build_binary(context, bytes),
+            Scalar::Int(value) => {
+                let value = *value;
+                self.build_value(context, move |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let value = builder.signed_integer(value)?;
+                    builder.select_result(value)
+                })
             }
-            HostJson::Object(pairs) => {
-                let mut pairs = pairs.clone();
-                if self.options.dedupe_keys {
-                    let mut seen = std::collections::HashSet::new();
-                    pairs = pairs
-                        .into_iter()
-                        .rev()
-                        .filter(|(key, _)| seen.insert(key.clone()))
-                        .collect();
-                    pairs.reverse();
+            Scalar::BigInt(text) => {
+                let value =
+                    NumBigInt::parse_bytes(text, 10).ok_or(YieldingResumeFailure::Projection)?;
+                self.build_value(context, move |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let value = builder.bigint(value)?;
+                    builder.select_result(value)
+                })
+            }
+            Scalar::Float(value) => {
+                let value = *value;
+                self.build_value(context, move |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let value = builder.float(value)?;
+                    builder.select_result(value)
+                })
+            }
+            Scalar::OutOfRange(text) => {
+                if self.range_fault.is_none() {
+                    self.range_fault = Some(try_clone_bytes(text)?);
                 }
-                let count = pairs.len();
-                self.materialize.push(if self.options.return_maps {
-                    MaterializeTask::Map(count)
-                } else {
-                    MaterializeTask::Object(count)
-                });
-                for (key, value) in pairs.into_iter().rev() {
-                    self.materialize.push(MaterializeTask::Value(value));
-                    self.materialize
-                        .push(MaterializeTask::Value(HostJson::String(key)));
-                }
+                // A placeholder keeps the stack shape; the call raises
+                // `{range, Text}` once the document is known to be valid.
+                let root = self.new_target(context)?;
+                self.push_result(root).inspect_err(|_| {
+                    let _ = context.release_root(root);
+                })
             }
         }
-        Ok(())
     }
 
     fn copy_results(&self, count: usize) -> Result<Vec<YieldingRootId>, YieldingResumeFailure> {
@@ -1322,83 +1164,232 @@ impl DecodeContinuation {
         Ok(roots)
     }
 
-    fn materialize_task(
+    /// Replace the `consumed` topmost results with the container `target`
+    /// and release the roots the container no longer needs.
+    fn finish_container(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
-        task: &MaterializeTask,
+        target: YieldingRootId,
+        consumed: usize,
+        release: impl IntoIterator<Item = YieldingRootId>,
     ) -> Result<(), YieldingResumeFailure> {
-        match task {
-            MaterializeTask::Value(value) => self.build_scalar(context, value),
-            MaterializeTask::Array(count) => {
-                let roots = self.copy_results(*count)?;
-                let target = self.new_target(context)?;
-                let result = context.replace_root(target, &roots, |builder, local| {
-                    let mut tail = builder.nil()?;
-                    for index in (0..local.len()).rev() {
-                        let value = builder.existing(local.get(index).ok_or(
-                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
-                        )?)?;
-                        tail = builder.cons(value, tail)?;
-                    }
-                    builder.select_result(tail)
-                });
-                if let Err(error) = result {
-                    context.release_root(target)?;
-                    return Err(error);
-                }
-                self.results.truncate(self.results.len() - roots.len());
-                for root in &roots {
-                    context.release_root(*root)?;
-                }
-                self.results.push(target);
-                Ok(())
+        self.results.truncate(self.results.len() - consumed);
+        for root in release {
+            context.release_root(root)?;
+        }
+        self.push_result(target)
+    }
+
+    fn close_array(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        len: usize,
+    ) -> Result<(), YieldingResumeFailure> {
+        let roots = self.copy_results(len)?;
+        let target = self.new_target(context)?;
+        let result = context.replace_root(target, &roots, |builder, local| {
+            let mut tail = builder.nil()?;
+            for index in (0..local.len()).rev() {
+                let value = builder.existing(
+                    local
+                        .get(index)
+                        .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                tail = builder.cons(value, tail)?;
             }
-            MaterializeTask::Object(count) => {
-                let roots = self.copy_results(count.saturating_mul(2))?;
-                let target = self.new_target(context)?;
-                let count = *count;
-                let result = context.replace_root(target, &roots, move |builder, local| {
-                    let mut tail = builder.nil()?;
-                    for pair in (0..count).rev() {
-                        let key = builder.existing(local.get(pair * 2).ok_or(
-                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
-                        )?)?;
-                        let value = builder.existing(local.get(pair * 2 + 1).ok_or(
-                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
-                        )?)?;
-                        let member = builder.tuple(&[key, value])?;
-                        tail = builder.cons(member, tail)?;
+            builder.select_result(tail)
+        });
+        if let Err(error) = result {
+            context.release_root(target)?;
+            return Err(error);
+        }
+        self.finish_container(context, target, roots.len(), roots.iter().copied())
+    }
+
+    fn close_object(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        pairs: usize,
+        keep: Option<&[bool]>,
+    ) -> Result<(), YieldingResumeFailure> {
+        let consumed = pairs.saturating_mul(2);
+        let all = self.copy_results(consumed)?;
+        // Duplicate members stay on the stack until the object is installed,
+        // so a retried close sees the same roots.
+        let (roots, dropped) = match keep {
+            None => (all, Vec::new()),
+            Some(keep) => {
+                let mut kept = Vec::new();
+                let mut dropped = Vec::new();
+                kept.try_reserve_exact(all.len())
+                    .and_then(|()| dropped.try_reserve_exact(all.len()))
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
+                for (index, pair) in all.chunks_exact(2).enumerate() {
+                    if keep.get(index).copied().unwrap_or(true) {
+                        kept.extend_from_slice(pair);
+                    } else {
+                        dropped.extend_from_slice(pair);
                     }
-                    let object = builder.tuple(&[tail])?;
-                    builder.select_result(object)
-                });
-                if let Err(error) = result {
-                    context.release_root(target)?;
-                    return Err(error);
                 }
-                self.results.truncate(self.results.len() - roots.len());
-                for root in &roots {
-                    context.release_root(*root)?;
-                }
-                self.results.push(target);
-                Ok(())
+                (kept, dropped)
             }
-            MaterializeTask::Map(count) => {
-                let roots = self.copy_results(count.saturating_mul(2))?;
-                let target = self.new_target(context)?;
-                let pairs: Vec<_> = roots
-                    .chunks_exact(2)
-                    .map(|pair| (pair[0], pair[1]))
-                    .collect();
-                if let Err(error) = context.replace_root_with_canonical_map(target, &pairs) {
-                    context.release_root(target)?;
-                    return Err(error);
+        };
+        let count = roots.len() / 2;
+        let target = self.new_target(context)?;
+        if self.options.return_maps {
+            let members: Vec<_> = roots
+                .chunks_exact(2)
+                .map(|pair| (pair[0], pair[1]))
+                .collect();
+            if let Err(error) = context.replace_root_with_canonical_map(target, &members) {
+                context.release_root(target)?;
+                return Err(error);
+            }
+            // The map transaction consumed the kept members' seats.
+            return self.finish_container(context, target, consumed, dropped);
+        }
+        let result =
+            context.replace_root(target, &roots, move |builder, local| {
+                let mut tail = builder.nil()?;
+                for pair in (0..count).rev() {
+                    let key =
+                        builder.existing(local.get(pair * 2).ok_or(
+                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                        )?)?;
+                    let value =
+                        builder.existing(local.get(pair * 2 + 1).ok_or(
+                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                        )?)?;
+                    let member = builder.tuple(&[key, value])?;
+                    tail = builder.cons(member, tail)?;
                 }
-                self.results.truncate(self.results.len() - roots.len());
-                self.results.push(target);
-                Ok(())
+                let object = builder.tuple(&[tail])?;
+                builder.select_result(object)
+            });
+        if let Err(error) = result {
+            context.release_root(target)?;
+            return Err(error);
+        }
+        self.finish_container(
+            context,
+            target,
+            consumed,
+            roots.iter().chain(&dropped).copied(),
+        )
+    }
+
+    fn apply(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        event: &Event,
+    ) -> Result<(), YieldingResumeFailure> {
+        match event {
+            Event::Scalar(scalar) => self.build_scalar(context, scalar),
+            Event::Key(name) => self.build_binary(context, name),
+            Event::CloseArray { len } => self.close_array(context, *len),
+            Event::CloseObject { pairs, keep } => {
+                self.close_object(context, *pairs, keep.as_deref())
             }
         }
+    }
+
+    /// Consume parser events until the slice budget is spent or the document
+    /// ends. Returns `None` once the document is complete.
+    fn drive_parser(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        parser: &mut Parser,
+    ) -> Result<Option<YieldingBifStep>, YieldingResumeFailure> {
+        let start = parser.position();
+        let yield_at = start.saturating_add(
+            (self.options.bytes_per_red as usize).saturating_mul(REDUCTIONS_PER_SLICE),
+        );
+        let mut events = 0;
+        loop {
+            let event = match self.pending.take() {
+                Some(event) => event,
+                None => match parser.step(&self.bytes, yield_at) {
+                    Ok(Step::Event(event)) => event,
+                    Ok(Step::Yield) => break,
+                    Ok(Step::Finished) => {
+                        return match parser.finish(&self.bytes, self.options.return_trailer) {
+                            Ok(trailer) => {
+                                if let Some(at) = trailer {
+                                    self.trailer = try_clone_bytes(&self.bytes[at..])?;
+                                }
+                                self.parsed = true;
+                                Ok(None)
+                            }
+                            Err(failure) => self.syntax_failure(context, failure).map(Some),
+                        };
+                    }
+                    Err(failure) => return self.syntax_failure(context, failure).map(Some),
+                },
+            };
+            if let Err(error) = self.apply(context, &event) {
+                self.pending = Some(event);
+                return Err(error);
+            }
+            events += 1;
+            if events >= REDUCTIONS_PER_SLICE {
+                break;
+            }
+        }
+        let work = self.reductions(parser.position() - start);
+        Ok(Some(YieldingBifStep::Yielded {
+            reductions: work.max(u32::try_from(events).unwrap_or(u32::MAX)).max(1),
+        }))
+    }
+
+    fn syntax_failure(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        failure: Failure,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match failure {
+            Failure::Syntax { position, kind } => self.fail(context, position, kind),
+            Failure::Allocation => Err(YieldingResumeFailure::Allocation),
+        }
+    }
+
+    fn complete(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if let Some(text) = &self.range_fault {
+            let text = try_clone_bytes(text)?;
+            self.release_results(context)?;
+            context.raise_error(&[], move |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let tag = builder.atom(erly_symbols::Atom::known("range"))?;
+                let text = builder.binary(OwnedBinaryBytes::from_vec(text))?;
+                let reason = builder.tuple(&[tag, text])?;
+                builder.select_result(reason)
+            })?;
+            return Ok(YieldingBifStep::Complete { reductions: 1 });
+        }
+        let [result] = self.results.as_slice() else {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        };
+        let result = *result;
+        if self.options.return_trailer && !self.trailer.is_empty() {
+            let trailer = try_clone_bytes(&self.trailer)?;
+            context.return_term(&[result], move |builder, roots| {
+                let tag = builder.atom(erly_symbols::Atom::known("has_trailer"))?;
+                let result = builder.existing(
+                    roots
+                        .get(0)
+                        .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let trailer = builder.binary(OwnedBinaryBytes::from_vec(trailer))?;
+                let tuple = builder.tuple(&[tag, result, trailer])?;
+                builder.select_result(tuple)
+            })?;
+            self.trailer.clear();
+        } else {
+            context.return_root(result)?;
+        }
+        Ok(YieldingBifStep::Complete { reductions: 1 })
     }
 }
 
@@ -1429,53 +1420,17 @@ impl YieldingBifContinuation for DecodeContinuation {
             }
         }
         if !self.parsed {
-            if self.scanned < self.bytes.len() {
-                let limit =
-                    (self.options.bytes_per_red as usize).saturating_mul(REDUCTIONS_PER_SLICE);
-                let scanned = (self.bytes.len() - self.scanned).min(limit);
-                self.scanned += scanned;
-                if self.scanned < self.bytes.len() {
-                    return Ok(YieldingBifStep::Yielded {
-                        reductions: self.reductions(scanned),
-                    });
-                }
-            }
-            if let Err((position, kind)) = self.parse() {
-                return Self::raise_fault(context, position, kind);
+            let mut parser = self
+                .parser
+                .take()
+                .unwrap_or_else(|| Parser::new(self.options.dedupe_keys));
+            let driven = self.drive_parser(context, &mut parser);
+            self.parser = Some(parser);
+            if let Some(step) = driven? {
+                return Ok(step);
             }
         }
-        for completed in 0..REDUCTIONS_PER_SLICE {
-            let Some(task) = self.materialize.pop() else {
-                let [result] = self.results.as_slice() else {
-                    return Err(YieldingResumeFailure::BackendInvariant);
-                };
-                let result = *result;
-                if self.options.return_trailer {
-                    let trailer = try_clone_bytes(&self.trailer)?;
-                    context.return_term(&[result], move |builder, roots| {
-                        let result = builder.existing(roots.get(0).ok_or(
-                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
-                        )?)?;
-                        let trailer = builder.binary(OwnedBinaryBytes::from_vec(trailer))?;
-                        let tuple = builder.tuple(&[result, trailer])?;
-                        builder.select_result(tuple)
-                    })?;
-                    self.trailer.clear();
-                } else {
-                    context.return_root(result)?;
-                }
-                return Ok(YieldingBifStep::Complete {
-                    reductions: u32::try_from(completed).unwrap_or(u32::MAX),
-                });
-            };
-            if let Err(error) = self.materialize_task(context, &task) {
-                self.materialize.push(task);
-                return Err(error);
-            }
-        }
-        Ok(YieldingBifStep::Yielded {
-            reductions: REDUCTIONS_PER_SLICE as u32,
-        })
+        self.complete(context)
     }
 }
 
@@ -1893,39 +1848,6 @@ mod tests {
         assert!(destination.badarg);
         assert!(!destination.returned);
         assert_eq!(destination.install_attempts, 0);
-    }
-
-    #[test]
-    fn host_parser_preserves_duplicate_object_members_in_source_order() {
-        let mut stream =
-            serde_json::Deserializer::from_slice(br#"{"a":1,"a":2}"#).into_iter::<HostJson>();
-        let HostJson::Object(pairs) = stream.next().unwrap().unwrap() else {
-            panic!("object input must remain an object")
-        };
-        assert_eq!(pairs.len(), 2);
-        assert_eq!(pairs[0].0, b"a");
-        assert_eq!(pairs[1].0, b"a");
-        assert!(matches!(pairs[0].1, HostJson::Number(ref value) if value == "1"));
-        assert!(matches!(pairs[1].1, HostJson::Number(ref value) if value == "2"));
-
-        // These token-start positions are pinned by the jiffy 2.0.1 oracle.
-        for (bytes, position) in [
-            (b"tru".as_slice(), 1),
-            (b"falze".as_slice(), 1),
-            (b"nulx".as_slice(), 1),
-            (b"[ tru ]".as_slice(), 3),
-            (br#"{"a":[1,tru]}"#.as_slice(), 9),
-        ] {
-            let error = serde_json::Deserializer::from_slice(bytes)
-                .into_iter::<HostJson>()
-                .next()
-                .unwrap()
-                .unwrap_err();
-            assert_eq!(
-                DecodeContinuation::literal_fault_position(bytes, &error),
-                Some(position)
-            );
-        }
     }
 
     #[test]

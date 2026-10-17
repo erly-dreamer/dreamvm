@@ -88,3 +88,51 @@ fn use_nil_decodes_null_as_the_atom_nil() {
     ];
     assert_eq!(lines, expected);
 }
+
+const DECODE_SEMANTICS: &str = r##"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    show("trailer", jiffy:decode(<<"1 2">>, [return_trailer])),
+    show("no_trailer", jiffy:decode(<<"[1] ">>, [return_trailer])),
+    show("range", catch_error(<<"[1, 1e400]">>)),
+    show("bad_literal", catch_error(<<"[1, tru]">>)),
+    show("syntax_beats_range", catch_error(<<"[1e400, ]">>)),
+    show("trailing", catch_error(<<"[1]x">>)),
+    show("truncated", catch_error(<<"[1,2">>)),
+    show("bad_number", catch_error(<<"[01]">>)),
+    show("bad_escape", catch_error(<<"\"a\\x\"">>)),
+    show("big", jiffy:decode(<<"[123456789012345678901234567890, 9223372036854775807, -0]">>)),
+    Deep = lists:foldl(fun(_, Acc) -> [Acc] end, [], lists:seq(1, 20000)),
+    show("deep_roundtrip", jiffy:decode(jiffy:encode(Deep)) =:= Deep),
+    ok.
+
+catch_error(Bin) ->
+    try jiffy:decode(Bin) catch error:Reason -> {error, Reason} end.
+
+show(Tag, Value) -> io:format("~s|~0p~n", [Tag, Value]).
+"##;
+
+/// `return_trailer` wraps in `has_trailer`, out-of-range numbers raise
+/// `{range, Text}` only for an otherwise valid document, error positions match
+/// the NIF, and nesting depth is not capped.
+#[test]
+fn decode_follows_jiffy_for_options_errors_and_depth() {
+    let lines = run_battery("jiffy_decode", DECODE_SEMANTICS);
+    if lines.is_empty() {
+        return;
+    }
+    let expected = [
+        "trailer|{has_trailer,1,<<\"2\">>}",
+        "no_trailer|[1]",
+        "range|{error,{range,<<\"1e400\">>}}",
+        "bad_literal|{error,{5,invalid_literal}}",
+        "syntax_beats_range|{error,{9,invalid_json}}",
+        "trailing|{error,{4,invalid_trailing_data}}",
+        "truncated|{error,{5,truncated_json}}",
+        "bad_number|{error,{2,invalid_number}}",
+        "bad_escape|{error,{4,invalid_string}}",
+        "big|[123456789012345678901234567890,9223372036854775807,0]",
+        "deep_roundtrip|true",
+    ];
+    assert_eq!(lines, expected);
+}
