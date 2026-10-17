@@ -392,6 +392,12 @@ must match OTP's delivery, ordering, link/monitor, error, and stale-identity
 behavior. An unknown or malformed peer message must produce a typed error or a
 documented protocol close; it must not leave partially applied process state.
 
+A `SPAWN_REQUEST` takes its argument count from the argument list, as OTP's
+`dist_spawn_init/1` does with `erlang:apply/3`; the MFA arity field is ignored.
+A frame OTP cannot emit, an argument list that is not a proper list, is an
+intentional deviation: OTP spawns a child that exits `badarg`, and DREAM closes
+the carrying connection as a bad frame (recorded in `otp-parity-gaps.md`).
+
 Focused generic-conversion tests exercise resource send, byte encoding,
 same-VM return, context-free and foreign isolation, expiration, distribution
 restart, and terminal teardown through the same wrappers used by the router

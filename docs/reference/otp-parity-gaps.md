@@ -245,6 +245,16 @@ actually returns.
   allocation retry; `dream_binary_append_growth_diff` pins bounded hint and
   OTP-small fallback behavior on both engines.
 
+- A `SPAWN_REQUEST` whose argument list is not a proper list. OTP accepts the
+  frame, sends the spawn reply, and the child then exits `badarg` from
+  `erlang:apply(M, F, Args)` in `erts_internal:dist_spawn_init/1`. DREAM closes
+  the carrying connection as a bad frame instead. The scheduler's inbound
+  spawn path builds exactly one argument per list element, so carrying a
+  non-list needs a new spawn shape in `dreamvm-resources` and `dreamvm-sched`
+  for a frame no released VM emits. A conforming peer is unaffected; an
+  argument-count versus MFA-arity mismatch is not a deviation, because OTP
+  ignores the arity field and DREAM does too.
+
 ### Open work and follow-ons
 
 The detailed rows above are authoritative for what each deviation is. Sequencing
