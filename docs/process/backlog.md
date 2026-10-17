@@ -1148,9 +1148,9 @@ must identify the actual build profile and workload.
 
 - **Attribute the intermittent custom-monitor-tag timeout.** A workspace
   nextest run observed `my_tag timeout 'DOWN'` instead of `my_tag {c,1} 'DOWN'` in
-  `integration::dream_monitor_custom_tag_drives_down_first_element`. The same
+  `dream_erl_eval_noshell::dream_monitor_custom_tag_drives_down_first_element`. The same
   compiled test passes its exact filter in 1.28 seconds. Reproduce with
-  `cargo test -p dreamvm-cli --test integration
+  `cargo test -p dreamvm-cli --test dream_erl_eval_noshell
   dream_monitor_custom_tag_drives_down_first_element -- --exact --nocapture`.
   Both immediate-death and live-target paths retain the observer's tag before
   monitor publication; the source audit does not establish a cause. Locate

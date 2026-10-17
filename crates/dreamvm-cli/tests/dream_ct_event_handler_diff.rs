@@ -3,7 +3,7 @@
 //!
 //! `dream_common_test_suite_diff` proves
 //! the core `ct:run_test/1` path, and the `ct_run_*_matches_c_beam_oracle`
-//! acceptance tests in `integration.rs` prove hooks, nested parallel groups,
+//! acceptance tests in `dream_ct_run_oracle.rs` prove hooks, nested parallel groups,
 //! `save_config`, and the user-skip/auto-skip split. None of them observes CT's
 //! *event* surface: the `#event{}` stream `ct_event` publishes to user handlers
 //! installed with `{event_handler, _}`.

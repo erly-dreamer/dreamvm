@@ -72,7 +72,7 @@ fn pinned_rebar3() -> Result<Option<std::path::PathBuf>, String> {
 /// `list_to_integer/1`) and `rebar3 eunit` never reached the test run.
 ///
 /// This test runs by default. Run it directly with `cargo test -p dreamvm-cli
-/// --test integration dream_rebar3_compile_and_eunit_matches_otp -- --nocapture
+/// --test dream_rebar3_compile dream_rebar3_compile_and_eunit_matches_otp -- --nocapture
 /// --test-threads=1`.
 #[cfg(unix)]
 #[test]
