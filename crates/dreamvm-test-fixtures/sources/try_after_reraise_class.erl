@@ -26,8 +26,13 @@
     error_reason/0,
     nested_try/1,
     nested_try_shallow_control/0,
-    repeat_nested_try/2
+    repeat_nested_try/2,
+    stacktrace_capture_fixed_work/2,
+    stacktrace_capture_worker/5,
+    stacktrace_capture_chain/2
 ]).
+
+-define(STACKTRACE_CAPTURE_REPEATS, 1024).
 
 %% Each variant runs `raise_X/0` inside a `try ... after Side end` whose
 %% `after` body has a real side effect (a self-send), forcing the compiler
@@ -77,6 +82,117 @@ repeat_nested_try(Requested, 0, Depth) ->
 repeat_nested_try(Requested, Remaining, Depth) when Remaining > 0 ->
     Depth = nested_try(Depth),
     repeat_nested_try(Requested, Remaining - 1, Depth).
+
+%% Fixed real-BEAM consumer for the private interpreter stacktrace-cap peer.
+%% A child worker keeps the captured trace independent of its Harness/escript
+%% caller frames; each row performs the same number of locally caught BIF
+%% failures while retaining the selected non-tail caller chain.
+stacktrace_capture_fixed_work(Row, BadArg) ->
+    {ChainDepth, BacktraceDepth} = stacktrace_capture_row(Row),
+    Previous = erlang:system_flag(backtrace_depth, BacktraceDepth),
+    try
+        {Pid, Monitor} = spawn_monitor(
+            ?MODULE,
+            stacktrace_capture_worker,
+            [self(), Row, ChainDepth, BacktraceDepth, BadArg]
+        ),
+        receive
+            {f19_stacktrace_capture_result, Pid, Result} ->
+                erlang:demonitor(Monitor, [flush]),
+                Result;
+            {'DOWN', Monitor, process, Pid, Reason} ->
+                erlang:error({f19_stacktrace_capture_worker_failed, Reason})
+        after 120000 ->
+            exit(Pid, kill),
+            erlang:error(f19_stacktrace_capture_timeout)
+        end
+    after
+        erlang:system_flag(backtrace_depth, Previous)
+    end.
+
+stacktrace_capture_row(deep_default) ->
+    {256, 8};
+stacktrace_capture_row(deep_cap_one) ->
+    {256, 1};
+stacktrace_capture_row(full_depth) ->
+    {64, 128};
+stacktrace_capture_row(shallow_default) ->
+    {1, 8}.
+
+stacktrace_capture_worker(Parent, Row, ChainDepth, BacktraceDepth, BadArg) ->
+    {Completed, Sample} = stacktrace_capture_repeat(
+        ?STACKTRACE_CAPTURE_REPEATS,
+        ChainDepth,
+        BadArg,
+        0,
+        undefined
+    ),
+    SampleFrames = length(Sample),
+    true = SampleFrames > 0,
+    true = SampleFrames =< BacktraceDepth,
+    ok = stacktrace_capture_check_row(Row, ChainDepth, BacktraceDepth, SampleFrames),
+    SampleEtf = term_to_binary(Sample),
+    Parent ! {
+        f19_stacktrace_capture_result,
+        self(),
+        {
+            f19_stacktrace_capture,
+            Row,
+            ChainDepth,
+            BacktraceDepth,
+            ?STACKTRACE_CAPTURE_REPEATS,
+            Completed,
+            SampleFrames,
+            SampleEtf
+        }
+    }.
+
+stacktrace_capture_check_row(deep_default, 256, 8, 8) ->
+    ok;
+stacktrace_capture_check_row(deep_cap_one, 256, 1, 1) ->
+    ok;
+stacktrace_capture_check_row(full_depth, ChainDepth, 128, SampleFrames)
+  when ChainDepth =:= 64, SampleFrames > ChainDepth ->
+    ok;
+stacktrace_capture_check_row(shallow_default, 1, 8, SampleFrames)
+  when SampleFrames < 8 ->
+    ok.
+
+stacktrace_capture_repeat(0, _ChainDepth, _BadArg, Completed, Sample) ->
+    {Completed, Sample};
+stacktrace_capture_repeat(Remaining, ChainDepth, BadArg, Completed, Sample) ->
+    {badarg, Stack} = stacktrace_capture_chain(ChainDepth, BadArg),
+    [{erlang, abs, [BadArg], _} | _] = Stack,
+    FirstSample = case Sample of
+        undefined -> Stack;
+        _ -> Sample
+    end,
+    stacktrace_capture_repeat(
+        Remaining - 1,
+        ChainDepth,
+        BadArg,
+        Completed + 1,
+        FirstSample
+    ).
+
+%% The remote self-call retains a real return frame at every level. Matching
+%% the child's result after the call prevents the compiler from tail-collapsing
+%% the caller chain before the innermost BIF is caught.
+stacktrace_capture_chain(0, BadArg) ->
+    stacktrace_capture_leaf(BadArg);
+stacktrace_capture_chain(Depth, BadArg) when Depth > 0 ->
+    Result = ?MODULE:stacktrace_capture_chain(Depth - 1, BadArg),
+    {badarg, _} = Result,
+    Result.
+
+stacktrace_capture_leaf(BadArg) ->
+    try erlang:abs(BadArg) of
+        _ -> erlang:error(f19_abs_unexpectedly_succeeded)
+    catch
+        error:badarg:Stack ->
+            [{erlang, abs, [BadArg], _} | _] = Stack,
+            {badarg, Stack}
+    end.
 
 catch_class(Fun) ->
     try guard(Fun)
