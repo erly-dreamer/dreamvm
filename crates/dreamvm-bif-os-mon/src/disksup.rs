@@ -27,8 +27,8 @@ use dreamvm_resources::cancel::CancelToken;
 ///
 /// - **Network filesystems** are excluded by `df -l` (local-only) and skipped
 ///   here primarily so a hung NFS/CIFS mount cannot stall the `statvfs`
-///   enumeration. Remote mounts of any type are also recognized by their
-///   device name (see [`is_remote_device`]).
+///   enumeration. A mount of any other type whose device is `host:path` is
+///   remote too (see [`is_remote_device`]).
 /// - **`autofs`** trigger points are dummy mounts for `df`. A `statvfs` on one
 ///   triggers the automount and blocks while an unreachable share is mounted.
 /// - **`squashfs`** is OTP's explicit `-x squashfs`.
@@ -69,13 +69,14 @@ fn is_skipped_fstype(fstype: &str) -> bool {
     )
 }
 
-/// Whether a mount's device names a remote filesystem the way `df -l` decides:
-/// an `NFS`-style `host:/path`, or a `//host/share` SMB path.
+/// Whether a mount's device names a remote filesystem, as gnulib's
+/// `ME_REMOTE` (which `df -l` uses) decides: an NFS-style `host:path`.
 ///
 /// Remote FUSE filesystems such as `rclone` or `gcsfuse` have no distinctive
-/// type, but their device is `remote:path`.
+/// type, but their device is `remote:path`. A `//host/share` device counts only
+/// for `smbfs`, `smb3` and `cifs`, which the type list already skips.
 fn is_remote_device(device: &str) -> bool {
-    device.contains(':') || device.starts_with("//")
+    device.contains(':')
 }
 
 /// One enumerated local mount before statvfs.
@@ -342,12 +343,14 @@ remote:bucket /mnt/s3 fuse.s3fs rw 0 0
 systemd-1 /mnt/nas autofs rw,relatime,pipe_ino=1,direct 0 0
 nas:/export /mnt/nfs-as-ext ext4 rw 0 0
 rclone:remote /mnt/rclone fuse.rclone rw 0 0
-//server/share /mnt/smb ext4 rw 0 0
+//server/share /mnt/smb cifs rw 0 0
+//local/path /mnt/two-slashes ext4 rw 0 0
 /dev/sdb1 /srv ext4 rw 0 0
 ",
         );
         let points: Vec<&str> = mounts.iter().map(|m| m.mount_point.as_str()).collect();
-        assert_eq!(points, ["/", "/srv"]);
+        // A leading `//` is remote only for the SMB types the list skips.
+        assert_eq!(points, ["/", "/mnt/two-slashes", "/srv"]);
     }
 
     #[test]
