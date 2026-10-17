@@ -320,8 +320,9 @@ through `io:setopts/2` after the kernel starts `standard_error`. It applies the
 kernel encoding override or the resolved host locale before registering `user`.
 The postboot `ensure_kernel_io/0` fallback uses a private minimal constructor
 when no user process exists, preserving bundles without OTP `io` or application
-modules. The initial common-module sample and later loaded-module trace behavior
-are compared with pinned OTP before the probe prints its first output.
+modules. The probe captures its initial common-module sample before printing
+its first output, then compares that sample and the later loaded-module trace
+behavior with pinned OTP.
 
 The daemon path is the executable's long-lived composition root. In broad
 order it:
