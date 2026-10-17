@@ -717,6 +717,61 @@ pub enum NifCallTermDocument {
     },
 }
 
+/// Dropping owned children recursively would overflow the native stack on a
+/// long `Cons` chain or deep nesting, so a node hands its composite children
+/// to a heap worklist and leaves placeholders behind. Each node then drops
+/// with at most one level of recursion.
+impl Drop for NifCallTermDocument {
+    fn drop(&mut self) {
+        let mut pending = Vec::new();
+        let mut placeholder = None;
+        self.detach_composite_children(&mut pending, &mut placeholder);
+        while let Some(mut node) = pending.pop() {
+            if let Some(owned) = Arc::get_mut(&mut node) {
+                owned.detach_composite_children(&mut pending, &mut placeholder);
+            }
+        }
+    }
+}
+
+impl NifCallTermDocument {
+    fn detach_composite_children(
+        &mut self,
+        pending: &mut Vec<Arc<Self>>,
+        placeholder: &mut Option<Arc<Self>>,
+    ) {
+        let mut detach = |child: &mut Arc<Self>| {
+            if matches!(
+                **child,
+                Self::Tuple(_) | Self::Cons(..) | Self::FlatList(_) | Self::Map(_)
+            ) {
+                let nil = placeholder.get_or_insert_with(|| Arc::new(Self::Nil));
+                pending.push(std::mem::replace(child, Arc::clone(nil)));
+            }
+        };
+        match self {
+            Self::Tuple(fields) => fields.iter_mut().for_each(&mut detach),
+            Self::Cons(head, tail) => {
+                detach(head);
+                detach(tail);
+            }
+            Self::FlatList(list) => {
+                detach(&mut list.tail);
+                if let Some(heads) = Arc::get_mut(&mut list.heads) {
+                    heads.iter_mut().for_each(&mut detach);
+                }
+            }
+            Self::Map(pairs) => {
+                for (key, value) in pairs {
+                    detach(key);
+                    detach(value);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// One opaque flat list view; only document constructors choose its offset.
 #[derive(Clone)]
 #[doc(hidden)]
@@ -2393,6 +2448,47 @@ mod call_document_tests {
             node: document.root(),
             document,
         }
+    }
+
+    /// Run `build_and_drop` on a thread whose stack is far too small for a
+    /// recursive drop of the chain it builds.
+    fn on_small_stack(build_and_drop: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(build_and_drop)
+            .expect("spawn")
+            .join()
+            .expect("drop must not overflow the stack");
+    }
+
+    #[test]
+    fn dropping_a_long_cons_chain_does_not_recurse() {
+        on_small_stack(|| {
+            let mut list = Arc::new(NifCallTermDocument::Nil);
+            for _ in 0..1_000_000 {
+                let head = Arc::new(NifCallTermDocument::Float(0));
+                list = Arc::new(NifCallTermDocument::cons(head, list));
+            }
+            drop(list);
+        });
+    }
+
+    #[test]
+    fn dropping_deeply_nested_tuples_and_heads_does_not_recurse() {
+        on_small_stack(|| {
+            let mut nested = Arc::new(NifCallTermDocument::Nil);
+            for round in 0..300_000 {
+                nested = Arc::new(match round % 3 {
+                    0 => NifCallTermDocument::Tuple(vec![nested]),
+                    1 => NifCallTermDocument::cons(nested, Arc::new(NifCallTermDocument::Nil)),
+                    _ => NifCallTermDocument::map(vec![(
+                        Arc::new(NifCallTermDocument::Atom(Atom::known("k"))),
+                        nested,
+                    )]),
+                });
+            }
+            drop(nested);
+        });
     }
 
     fn bounded_map(entries: &[(&str, i64)]) -> NifCallTermDocument {
