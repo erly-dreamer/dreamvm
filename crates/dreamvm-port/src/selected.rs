@@ -869,6 +869,44 @@ enum OwnedPortOpenValue {
     Tuple(Vec<OwnedPortOpenValue>),
 }
 
+impl OwnedPortOpenValue {
+    fn is_leaf(&self) -> bool {
+        !matches!(self, Self::Cons(_) | Self::Tuple(_))
+    }
+}
+
+/// Dropping the compiler-generated way recurses once per cons cell, and the
+/// tree is as long as the Erlang list it came from. Detach children onto a
+/// worklist instead so the depth of the drop is constant.
+impl Drop for OwnedPortOpenValue {
+    fn drop(&mut self) {
+        let has_nested_children = match self {
+            Self::Cons(pair) => !(pair[0].is_leaf() && pair[1].is_leaf()),
+            Self::Tuple(fields) => !fields.iter().all(Self::is_leaf),
+            _ => false,
+        };
+        if !has_nested_children {
+            return;
+        }
+        let mut pending = vec![std::mem::replace(self, Self::Nil)];
+        while let Some(mut value) = pending.pop() {
+            match &mut value {
+                Self::Cons(pair) => {
+                    for child in pair.iter_mut().filter(|child| !child.is_leaf()) {
+                        pending.push(std::mem::replace(child, Self::Nil));
+                    }
+                }
+                Self::Tuple(fields) => {
+                    for child in fields.iter_mut().filter(|child| !child.is_leaf()) {
+                        pending.push(std::mem::replace(child, Self::Nil));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 enum OwnedPortOpenFrame {
     Cons(Vec<OwnedPortOpenValue>),
     Tuple {
@@ -1457,7 +1495,30 @@ pub fn decode_owned_port_open(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_trace_ip_drv_command;
+    use super::{OwnedPortOpenValue, parse_trace_ip_drv_command};
+
+    /// A list as long as the Erlang list it was decoded from must drop without
+    /// recursing once per cell: scheduler stacks are finite and an overflow
+    /// aborts the whole VM.
+    #[test]
+    fn dropping_a_very_long_or_deeply_nested_open_value_does_not_recurse() {
+        const CELLS: usize = 1_000_000;
+        let mut long = OwnedPortOpenValue::Nil;
+        let mut deep = OwnedPortOpenValue::Nil;
+        for _ in 0..CELLS {
+            long = OwnedPortOpenValue::Cons(Box::new([OwnedPortOpenValue::Small(1), long]));
+            deep = OwnedPortOpenValue::Cons(Box::new([deep, OwnedPortOpenValue::Nil]));
+        }
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                drop(long);
+                drop(deep);
+            })
+            .expect("the small-stack thread starts")
+            .join()
+            .expect("both values drop on a small stack");
+    }
 
     #[test]
     fn selected_ip_tracer_recognition_matches_the_default_driver_parser() {
