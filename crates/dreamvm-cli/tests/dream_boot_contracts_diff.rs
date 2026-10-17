@@ -550,6 +550,49 @@ fn auth_handles_original_legacy_reply_envelopes() {
 }
 
 #[test]
+fn auth_legacy_failure_retains_its_real_state_and_error_spine() {
+    let Some(otp) = otp_root() else { return };
+    let name = format!("dream_auth_state_{}", std::process::id());
+    // OTP 29.0.5 auth:handle_info/2 passes its actual state record into
+    // lists:member/2 for this recognized legacy envelope. Keep the complete
+    // resulting reason and frames, including the original live table identity.
+    let expression = concat!(
+        "ok=logger:set_primary_config(level,none),P=whereis(auth),",
+        "State=sys:get_state(P),{state,initial_cookie,T}=State,",
+        "true=is_reference(T),P=ets:info(T,owner),M=monitor(process,P),",
+        "P!{self(),badcookie,unhandled_name,unhandled_message},",
+        "Expected={badarg,[{lists,member,[unhandled_name,State],",
+        "[{error_info,#{module=>erl_stdlib_errors}}]},",
+        "{auth,handle_info,2,[{file,\"auth.erl\"},{line,306}]},",
+        "{gen_server,try_handle_info,3,[{file,\"gen_server.erl\"},{line,2434}]},",
+        "{gen_server,handle_msg,3,[{file,\"gen_server.erl\"},{line,2420}]},",
+        "{proc_lib,init_p_do_apply,3,[{file,\"proc_lib.erl\"},{line,333}]}]},",
+        "receive {'DOWN',M,process,P,Reason}->Expected=Reason ",
+        "after 5000->erlang:error(missing_auth_legacy_failure) end,",
+        "undefined=ets:info(T),erlang:display({auth_legacy_state,true}),halt()."
+    );
+    for dream in [false, true] {
+        let output = run(launcher(&otp, dream)
+            .args([
+                "-sname",
+                &name,
+                "-setcookie",
+                "initial_cookie",
+                "-noshell",
+                "-boot",
+                "no_dot_erlang",
+                "-eval",
+                expression,
+            ])
+            .env("DREAM_OTP_ROOT", &otp));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "{auth_legacy_state,true}"
+        );
+    }
+}
+
+#[test]
 fn embedded_installation_root_survives_code_path_prepend() {
     let Some(otp) = otp_root() else { return };
     let scratch = tempdir("boot-root-stability");
