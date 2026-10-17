@@ -227,7 +227,7 @@ fn bare_init_argument_queries_keep_canonical_metadata_without_a_relay() {
                 .prepare_selected_direct_entry(function, &[])
                 .unwrap();
             let entry = scheduler.spawn_activated_module(owner, arguments, SpawnOpts::default());
-            let Term::Tuple(pair) = expected_term() else {
+            let Term::Tuple(ref pair) = expected_term() else {
                 unreachable!()
             };
             let expected = Term::Tuple(vec![
