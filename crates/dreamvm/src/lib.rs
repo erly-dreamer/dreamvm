@@ -370,10 +370,17 @@ impl<T> std::ops::DerefMut for Accounted<T> {
     }
 }
 
-impl<T> Drop for Accounted<T> {
-    fn drop(&mut self) {
+impl<T> Accounted<T> {
+    /// Drop the value now, under its accounting scope. A later drop is a no-op.
+    fn release(&mut self) {
         let _scope = self.context.enter();
         drop(self.value.take());
+    }
+}
+
+impl<T> Drop for Accounted<T> {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -704,6 +711,22 @@ pub struct Vm {
     /// enter its handle on the dedicated BEAM execution thread. Scheduler work
     /// stays outside Tokio worker tasks while asynchronous host work progresses.
     runtime: Accounted<tokio::runtime::Runtime>,
+}
+
+impl Drop for Vm {
+    /// Tokio panics when a runtime drops on a thread that has entered another
+    /// runtime, so a `Vm` dropped from async code would panic at scope exit.
+    /// A helper thread has no ambient runtime and may block.
+    fn drop(&mut self) {
+        std::thread::scope(|scope| {
+            let runtime = &mut self.runtime;
+            // If the helper cannot start, the drop below stays on this thread.
+            let _ = std::thread::Builder::new()
+                .name("dreamvm-runtime-drop".to_owned())
+                .spawn_scoped(scope, || runtime.release());
+        });
+        self.runtime.release();
+    }
 }
 
 impl Vm {
@@ -1459,6 +1482,18 @@ mod tests {
                 AtomLimit::default().get()
             );
             drop(scheduler);
+        });
+    }
+
+    #[test]
+    fn vm_drops_inside_an_async_runtime() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let vm = Vm::new();
+            drop(vm);
         });
     }
 
