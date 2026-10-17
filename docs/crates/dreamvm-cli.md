@@ -500,7 +500,11 @@ and dialing options. A statically configured transport can bind before that
 child starts; its original claim applies the selected values to existing
 peers, and every later completed handshake receives the current configuration
 before pool publication. Listener construction options do not remain a second
-wire-tick authority. Live ticktime changes retain the selected divisor.
+wire-tick authority. Live ticktime changes retain the selected divisor. Both
+the configured serve wait and the on-demand scheduler's bounded parks use the
+current periodic or transition deadline, retaining their original shutdown,
+listener, scheduler and I/O wake arms. A completed peer poll does not pay an
+additional interval or fixed backstop before its next eligible tick.
 
 Ordinary `net_kernel:stop/0` follows the loaded supervisor terminate/delete
 path. The child first stops its original drive and reply producers, then asks
