@@ -585,8 +585,21 @@ enum NifCallBuildWork<'a> {
 
 const NIF_CALL_MAP_MAX_PAIRS: usize = 4_096;
 const NIF_CALL_MAP_MAX_COMPARISONS: usize = 131_072;
-const NIF_CALL_MAP_MAX_SEMANTIC_WORK: usize = 16 * 1024 * 1024;
-const NIF_CALL_MAP_SEMANTIC_WORKSPACE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Bound a call-document map by its pair and comparison counts only.
+///
+/// The builder's semantic-work estimate is quadratic in the summed key size,
+/// so any fixed ceiling refuses ordinary maps (15 thirty-byte binary keys, 129
+/// integer keys). The document is already bounded where it was admitted, and
+/// map encoding takes the same stance for typed values.
+const fn nif_call_map_budget() -> CanonicalMapBuildBudget {
+    CanonicalMapBuildBudget::new(
+        NIF_CALL_MAP_MAX_PAIRS,
+        NIF_CALL_MAP_MAX_COMPARISONS,
+        usize::MAX,
+        usize::MAX,
+    )
+}
 
 fn encode_nif_call_term<'build>(
     source: &dreamvm_bif_traits::NifCallTermDocument,
@@ -737,15 +750,7 @@ fn encode_nif_call_term<'build>(
                         .chunks_exact(2)
                         .map(|pair| (pair[0], pair[1]))
                         .collect();
-                    context.canonical_map(
-                        &pairs,
-                        CanonicalMapBuildBudget::new(
-                            NIF_CALL_MAP_MAX_PAIRS,
-                            NIF_CALL_MAP_MAX_COMPARISONS,
-                            NIF_CALL_MAP_MAX_SEMANTIC_WORK,
-                            NIF_CALL_MAP_SEMANTIC_WORKSPACE_BYTES,
-                        ),
-                    )?
+                    context.canonical_map(&pairs, nif_call_map_budget())?
                 } else {
                     let (document, node) = source
                         .bounded()
@@ -767,15 +772,7 @@ fn encode_nif_call_term<'build>(
                                 .chunks_exact(2)
                                 .map(|pair| (pair[0], pair[1]))
                                 .collect();
-                            context.canonical_map(
-                                &pairs,
-                                CanonicalMapBuildBudget::new(
-                                    NIF_CALL_MAP_MAX_PAIRS,
-                                    NIF_CALL_MAP_MAX_COMPARISONS,
-                                    NIF_CALL_MAP_MAX_SEMANTIC_WORK,
-                                    NIF_CALL_MAP_SEMANTIC_WORKSPACE_BYTES,
-                                ),
-                            )?
+                            context.canonical_map(&pairs, nif_call_map_budget())?
                         }
                         Kind::Fun(header) => match header.kind {
                             FunKind::External if children.is_empty() => context.external_fun(
@@ -4457,5 +4454,27 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn rustler_call_maps_with_ordinary_keys_are_not_refused_by_a_fixed_work_budget() {
+        let binary_keys = (0..15_u8)
+            .map(|index| NifCallTermDocument::Binary(Arc::from(vec![b'a' + index; 30])))
+            .collect::<Vec<_>>();
+        let integer_keys = (0..129_i64)
+            .map(|index| NifCallTermDocument::Integer(index.into()))
+            .collect::<Vec<_>>();
+        for keys in [binary_keys, integer_keys] {
+            let pairs = keys
+                .into_iter()
+                .map(|key| (Arc::new(key), Arc::new(NifCallTermDocument::Nil)))
+                .collect();
+            let document = Arc::new(NifCallTermDocument::Map(pairs));
+            let recipe = SelectedEncodeRecipe::try_from_borrowed(&document);
+            assert!(
+                recipe.is_ok(),
+                "an ordinary map is within the call-document map budget"
+            );
+        }
     }
 }
