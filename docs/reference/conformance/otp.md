@@ -1656,9 +1656,9 @@ rather than a new divergence.
 
 - **`df`** — OUT-OF-DOMAIN. erts_debug:df/1 disassembles a loaded module to a file in C BEAM's own BEAM assembly listing format. DREAM lowers to its own IR and has no C BEAM instruction stream to print; reproducing the listing is C-BEAM internal observability under ADR 0016.
 - **`stack_check`** — OUT-OF-DOMAIN. Probes C BEAM's stack layout through erts_debug internal state (ADR 0016).
-- **`t_copy_shared`** — ADDRESS. erts_debug:copy_shared/2 must preserve sharing; DREAM has no structural sharing and copies flat, so the shared-structure assertions differ. Recorded in the register alongside the lists:merge term-sharing row — both are the same absent-sharing question seen from different sides.
+- **`t_copy_shared`** — ADDRESS. The copy_shared/2 provider is absent. Its real copying and copy_literals behavior remain open independently of canonical runtime graph sharing, which current focused list and literal-identity controls already observe. The recorded original-case failure remains unchanged; a general absence of structural sharing is not the current source boundary.
 - **`term_type`** — ADDRESS. erts_debug:term_type/1 reports DREAM's own term classification where the suite expects C BEAM's. Some answers are reproducible from DREAM's representation and some name C BEAM layouts that do not exist here; needs a per-answer comparison before it is split between ADDRESS and OUT-OF-DOMAIN.
-- **`test_size`** — DEFERRED. erts_debug:size/1 counts C BEAM Eterm words. DREAM's representation does not match that layout, which the crate's own scope doc already records as a documented approximation: the BEAM-compatible contract is a finite non-negative word count, not an exact match.
+- **`test_size`** — DEFERRED. The recorded original case remains failed until rerun. Current flat_size/1 and size_shared/1 providers are absent. Exact semantic BEAM word counts remain required; physical C1 extents and a finite non-negative approximation do not establish compatibility. A complete observer needs source-owned object identity and literal exclusion, including flat-map key-tuple provenance and merged HAMT node sharing across versions.
 
 ### `estone_SUITE.erl`
 
@@ -10929,8 +10929,8 @@ formatting: the case has no verdict about `io_lib:write` at all.
 
 `lib/stdlib/test/lists_SUITE.erl`
 
-- **`merge`** — ADDRESS. lists:merge/2 copies where OTP returns the argument itself. erts_debug:same/2 is correct here (pointer identity, matching erts_debug_same_2); DREAM simply does not share. Two causes, both open: the merge fast path copies even for a runtime-built list, and module literals are not pooled, so two occurrences of [a,b,c] are physically distinct.
-- **`umerge`** — ADDRESS. Same defect as merge; the suite asserts erts_debug:same(S, lists:umerge([], S)) at lists_SUITE.erl:825.
+- **`merge`** — ADDRESS. The recorded original case remains failed until rerun. Current focused real-bytecode controls match pinned OTP for merge([], S), merge(S, []) and merge([[], S, []]) with a runtime-built list. Repeated equal module literals share identity, while rebuilding the runtime list produces a distinct term. The former copying and unpooled-literal explanation is stale; these focused controls do not establish a complete original-case pass.
+- **`umerge`** — ADDRESS. The recorded original case remains failed until rerun. Current focused real-bytecode controls match pinned OTP for umerge([], S), umerge(S, []) and umerge([[], S, []]) with a runtime-built list. The former absent-sharing explanation is stale; this does not establish a complete original-case pass.
 
 ### `maps_SUITE.erl`
 

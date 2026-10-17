@@ -155,7 +155,7 @@ failed:{function_clause,[{lists,last,[[]],[]},{erts_debug_SUITE,rand_term,1,[{fi
 """
 classification = "ADDRESS"
 note = """
-erts_debug:copy_shared/2 must preserve sharing; DREAM has no structural sharing and copies flat, so the shared-structure assertions differ. Recorded in the register alongside the lists:merge term-sharing row -- both are the same absent-sharing question seen from different sides.
+The copy_shared/2 provider is absent. Its real copying and copy_literals behavior remain open independently of canonical runtime graph sharing, which current focused list and literal-identity controls already observe. The recorded original-case failure remains unchanged; a general absence of structural sharing is not the current source boundary.
 """
 
 [[suite.divergence]]
@@ -185,5 +185,5 @@ failed:{{badmatch,2},[{erts_debug_SUITE,do_test_size,1,[{file,"erts_debug_SUITE.
 """
 classification = "DEFERRED"
 note = """
-erts_debug:size/1 counts C BEAM Eterm words. DREAM's representation does not match that layout, which the crate's own scope doc already records as a documented approximation: the BEAM-compatible contract is a finite non-negative word count, not an exact match.
+The recorded original case remains failed until rerun. Current flat_size/1 and size_shared/1 providers are absent. Exact semantic BEAM word counts remain required; physical C1 extents and a finite non-negative approximation do not establish compatibility. A complete observer needs source-owned object identity and literal exclusion, including flat-map key-tuple provenance and merged HAMT node sharing across versions.
 """

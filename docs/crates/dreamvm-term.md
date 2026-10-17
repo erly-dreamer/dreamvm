@@ -1683,3 +1683,30 @@ ordinal, retaining both in their bounded resume state. Equal-index values keep
 ordinal order on the qualified pinned OTP build; its C `qsort` comparator does
 not specify equal-key ordering across libc implementations. Per-slot charges,
 capacity refusal, roots, cancellation and owner qualification stay unchanged.
+
+## Unique semantic size observation
+
+`erts_debug:size_shared/1` needs a source-owned observation of unique BEAM
+heap objects, excluding literal subgraphs. The current resident object and
+descriptor identities and weak literal-origin metadata provide the starting
+authority. The selected tuple/list walker tracks the active path and revisits
+shared descendants; construction allocation charges intentionally omit cold
+classes. Neither is a complete unique-size observation. Physical C1 allocation
+extents are a separate quantity.
+
+Flat maps currently retain alternating key/value children and pair count,
+without a separately shared key-tuple identity or literal origin. OTP can
+count an equivalent runtime-built flat map differently from a compiled map
+whose key tuple is literal. A complete producer-to-observer implementation
+must preserve that original semantic contract through map construction,
+updates, copying and collection. A resident HAMT can combine a pruned
+immutable Store with a disjoint resident-origin overlay. A census of those
+physical kernels is not an observation of OTP's merged persistent-node
+sharing across map versions. The existing semantic field producer preserves
+values and exact-key order, without providing that node-identity observation.
+Binary header identity and literal copying need the same qualification.
+Field-count formulas and blanket zero for literal-derived values do not
+establish compatibility. The real
+`size_shared_semantics` fixture keeps runtime aliases, distinct equal graphs,
+literal exclusion, map key shapes and descriptor families observable while
+this provider remains unfinished.

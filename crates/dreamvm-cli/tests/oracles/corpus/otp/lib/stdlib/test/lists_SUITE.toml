@@ -260,7 +260,7 @@ failed:{{badmatch,false},[{lists_SUITE,merge,1,[{file,"lists_SUITE.erl"},{line,5
 """
 classification = "ADDRESS"
 note = """
-lists:merge/2 copies where OTP returns the argument itself. erts_debug:same/2 is correct here (pointer identity, matching erts_debug_same_2); DREAM simply does not share. Two causes, both open: the merge fast path copies even for a runtime-built list, and module literals are not pooled, so two occurrences of [a,b,c] are physically distinct.
+The recorded original case remains failed until rerun. Current focused real-bytecode controls match pinned OTP for merge([], S), merge(S, []) and merge([[], S, []]) with a runtime-built list. Repeated equal module literals share identity, while rebuilding the runtime list produces a distinct term. The former copying and unpooled-literal explanation is stale; these focused controls do not establish a complete original-case pass.
 """
 
 [[suite.divergence]]
@@ -275,5 +275,5 @@ failed:{{badmatch,false},[{lists_SUITE,umerge,1,[{file,"lists_SUITE.erl"},{line,
 """
 classification = "ADDRESS"
 note = """
-Same defect as merge; the suite asserts erts_debug:same(S, lists:umerge([], S)) at lists_SUITE.erl:825.
+The recorded original case remains failed until rerun. Current focused real-bytecode controls match pinned OTP for umerge([], S), umerge(S, []) and umerge([[], S, []]) with a runtime-built list. The former absent-sharing explanation is stale; this does not establish a complete original-case pass.
 """
