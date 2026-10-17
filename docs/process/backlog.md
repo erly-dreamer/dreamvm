@@ -1656,6 +1656,22 @@ trigger.
     timeout presumed-aborts, retries, or commits the survivors -- the same
     partition-recovery axis already deferred at `on_nodedown`. Pre-consumer:
     this lands with the driver wiring, not before.
+  - Settle the in-doubt participant before the driver lands. A participant that
+    voted `prepared` may not discard its staging on its own: `tick` past
+    `prepare_timeout` and `on_nodedown` of its coordinator both roll back and
+    return to `Idle`, so a `Commit` that the coordinator already broadcast (it
+    goes `Idle` at the moment it broadcasts) is dropped by `take_prepared_for`
+    and the cluster silently splits across versions. Presumed abort is safe only
+    on the coordinator side, before any `Commit` exists. Proposed shape: replace
+    the unilateral `Rollback` with an in-doubt phase that asks the coordinator
+    (or the peers) for the decision on reconnect, aborting only when some
+    participant is known not to have prepared. If slot-hostage concerns keep the
+    unilateral abort, the minimum is to remember the self-aborted
+    `(update_id, coordinator)` so a later matching `Commit` becomes a loud
+    divergence action, and to have the coordinator collect commit acks. The unit
+    test `same_id_prepare_replay_is_idempotent_and_does_not_reset_the_deadline`
+    and the integration test `commit_after_self_abort_is_ignored` currently
+    enshrine the silent drop and change with this work.
 
 ## Permanent non-goals
 
