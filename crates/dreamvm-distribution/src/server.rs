@@ -120,6 +120,8 @@ pub struct DistServer {
     epmd_addr: SocketAddr,
     /// How long an accepted peer may remain silent before the connection times out.
     net_ticktime: std::time::Duration,
+    /// Tick divisor retained by each new transport for live ticktime changes.
+    tick_intensity: u32,
     /// TLS material for the acceptor side. `None` selects plaintext;
     /// `Some` makes `bind` produce a TLS listener that requires the
     /// TLS handshake (mutual-TLS node auth) before the dist acceptor handshake.
@@ -232,6 +234,7 @@ impl DistServer {
             cookie_resolver: None,
             epmd_addr,
             net_ticktime: std::time::Duration::from_secs(60),
+            tick_intensity: 4,
             tls: None,
             dist_buf_busy_limit: crate::dist_out_queue::DEFAULT_DIST_BUF_BUSY_LIMIT,
             io_accounting: Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
@@ -269,6 +272,15 @@ impl DistServer {
     #[must_use]
     pub fn with_net_ticktime(mut self, net_ticktime: std::time::Duration) -> Self {
         self.net_ticktime = net_ticktime;
+        self
+    }
+
+    /// Select the tick divisor for future connections.
+    ///
+    /// The transport validates the divisor and tick interval when it opens.
+    #[must_use]
+    pub fn with_tick_intensity(mut self, tick_intensity: u32) -> Self {
+        self.tick_intensity = tick_intensity;
         self
     }
 
@@ -327,6 +339,7 @@ impl DistServer {
                     cookie_resolver: self.cookie_resolver.clone(),
                     epmd_address: self.epmd_addr,
                     net_ticktime: self.net_ticktime,
+                    tick_intensity: self.tick_intensity,
                     ..AcceptOptions::default()
                 };
                 let listener = bind(&self.identity, &self.cookie, listen_addr, options).await?;
@@ -337,6 +350,7 @@ impl DistServer {
                     cookie_resolver: self.cookie_resolver.clone(),
                     epmd_address: self.epmd_addr,
                     net_ticktime: self.net_ticktime,
+                    tick_intensity: self.tick_intensity,
                     tls: tls.build_server()?,
                     ..TlsAcceptOptions::default()
                 };
@@ -379,6 +393,7 @@ impl DistServer {
                     // coherent value in case AcceptOptions is inspected.
                     epmd_address: self.epmd_addr,
                     net_ticktime: self.net_ticktime,
+                    tick_intensity: self.tick_intensity,
                     ..AcceptOptions::default()
                 };
                 let listener =
@@ -390,6 +405,7 @@ impl DistServer {
                     cookie_resolver: self.cookie_resolver.clone(),
                     epmd_address: self.epmd_addr,
                     net_ticktime: self.net_ticktime,
+                    tick_intensity: self.tick_intensity,
                     tls: tls.build_server()?,
                     ..TlsAcceptOptions::default()
                 };
@@ -565,7 +581,9 @@ mod tests {
         assert_eq!(server.net_ticktime, std::time::Duration::from_secs(60));
 
         let server = server.with_net_ticktime(std::time::Duration::from_secs(7));
+        let server = server.with_tick_intensity(100);
         assert_eq!(server.net_ticktime, std::time::Duration::from_secs(7));
+        assert_eq!(server.tick_intensity, 100);
     }
 
     #[tokio::test]

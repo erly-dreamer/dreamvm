@@ -545,6 +545,8 @@ pub struct DreamNode {
     /// inbound and outbound peers agree with the value exposed by
     /// `net_kernel:get_net_ticktime/0`.
     net_ticktime: std::time::Duration,
+    /// Original net-kernel tick divisor, preserved across ticktime changes.
+    tick_intensity: u32,
     /// In-progress OTP `set_net_ticktime/2` fleet transition.
     net_ticktime_transition: Option<NetTicktimeTransition>,
     /// The `+zdbbl` distribution buffer busy limit (bytes) stamped onto every
@@ -1144,6 +1146,7 @@ impl DreamNode {
             dialer,
             acceptor: None,
             net_ticktime: std::time::Duration::from_secs(60),
+            tick_intensity: 4,
             net_ticktime_transition: None,
             dist_buf_busy_limit: DEFAULT_DIST_BUF_BUSY_LIMIT,
             listener: None,
@@ -1211,7 +1214,8 @@ impl DreamNode {
                 reason: e.to_string(),
             })?
             .with_io_accounting(Arc::clone(&node.io_accounting))
-            .with_net_ticktime(node.net_ticktime);
+            .with_net_ticktime(node.net_ticktime)
+            .with_tick_intensity(node.tick_intensity);
         node.dynamic_name = true;
         node.published = false;
         Ok(node)
@@ -1243,7 +1247,8 @@ impl DreamNode {
                 reason: e.to_string(),
             })?
             .with_io_accounting(Arc::clone(&node.io_accounting))
-            .with_net_ticktime(node.net_ticktime);
+            .with_net_ticktime(node.net_ticktime)
+            .with_tick_intensity(node.tick_intensity);
         node.dynamic_name = true;
         node.published = false;
         Ok(node)
@@ -1336,6 +1341,28 @@ impl DreamNode {
         self
     }
 
+    /// Select the original net-kernel tick divisor before opening transports.
+    ///
+    /// Future inbound and outbound connections retain this divisor when their
+    /// ticktime changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport configuration error outside OTP's range 4..=1000.
+    pub fn with_tick_intensity(mut self, tick_intensity: u32) -> Result<Self, NodeCoordError> {
+        if !(4..=1000).contains(&tick_intensity) {
+            return Err(
+                DistError::from(erly_erldist_tokio::DistTokioError::InvalidConfig {
+                    reason: "tick_intensity must be in the range 4..=1000 per dist_util.erl",
+                })
+                .into(),
+            );
+        }
+        self.tick_intensity = tick_intensity;
+        self.dialer = self.dialer.with_tick_intensity(tick_intensity);
+        Ok(self)
+    }
+
     fn apply_live_net_ticktime(&mut self, net_ticktime: Duration) {
         self.net_ticktime = net_ticktime;
         for peer in self.pool.values_mut() {
@@ -1358,14 +1385,14 @@ impl DreamNode {
         }
 
         // OTP preserves intensity and rounds upward to its next multiple.
-        const INTENSITY: u64 = 4;
-        let target_ms = if requested_ms < INTENSITY {
-            INTENSITY
+        let intensity = u64::from(self.tick_intensity);
+        let target_ms = if requested_ms < intensity {
+            intensity
         } else {
             requested_ms
-                .saturating_add(INTENSITY - 1)
-                .saturating_div(INTENSITY)
-                .saturating_mul(INTENSITY)
+                .saturating_add(intensity - 1)
+                .saturating_div(intensity)
+                .saturating_mul(intensity)
         };
         let current_ms = self.net_ticktime.as_millis() as u64;
         if target_ms == current_ms {
@@ -1373,8 +1400,8 @@ impl DreamNode {
         }
 
         let target = Duration::from_millis(target_ms);
-        let target_interval = Duration::from_millis(target_ms / INTENSITY);
-        let old_interval = self.net_ticktime / INTENSITY as u32;
+        let target_interval = Duration::from_millis(target_ms / intensity);
+        let old_interval = self.net_ticktime / self.tick_intensity;
         let aux_interval = target_interval.min(old_interval);
         let transition_duration = if transition_period_ms == 0 {
             Duration::ZERO
@@ -1797,7 +1824,8 @@ impl DreamNode {
             self.epmd_addr,
         )?
         .with_io_accounting(Arc::clone(&self.io_accounting))
-        .with_net_ticktime(self.net_ticktime);
+        .with_net_ticktime(self.net_ticktime)
+        .with_tick_intensity(self.tick_intensity);
         if let Some(resolver) = &self.cookie_resolver {
             server = server.with_cookie_resolver(Arc::clone(resolver));
         }
@@ -1986,7 +2014,8 @@ impl DreamNode {
             self.epmd_addr,
         )?
         .with_io_accounting(Arc::clone(&self.io_accounting))
-        .with_net_ticktime(self.net_ticktime);
+        .with_net_ticktime(self.net_ticktime)
+        .with_tick_intensity(self.tick_intensity);
         if let Some(resolver) = &self.cookie_resolver {
             server = server.with_cookie_resolver(Arc::clone(resolver));
         }
@@ -5712,6 +5741,31 @@ mod tests {
             dreamvm_resources::net_ticktime::NetTicktimeReply::ChangeInitiated
         );
         assert_eq!(node.net_ticktime, Duration::from_millis(60_004));
+    }
+
+    #[test]
+    fn ticktime_change_preserves_the_selected_divisor() {
+        let mut node = dream_node(&atom_table())
+            .with_tick_intensity(600)
+            .expect("OTP admits this tick intensity");
+        let state = dreamvm_resources::net_ticktime::NetTicktimeState::new(60_000);
+        assert_eq!(
+            node.begin_net_ticktime_change(1_000, 1_001, &state),
+            dreamvm_resources::net_ticktime::NetTicktimeReply::ChangeInitiated
+        );
+        let change = node.net_ticktime_transition.expect("retained transition");
+        assert_eq!(change.target, Duration::from_millis(1_200));
+        assert_eq!(change.aux_interval, Duration::from_millis(2));
+        assert_eq!(
+            state.snapshot(),
+            dreamvm_resources::net_ticktime::NetTicktimeSnapshot::ChangingTo(1_200)
+        );
+        assert!(dream_node(&atom_table()).with_tick_intensity(0).is_err());
+        assert!(
+            dream_node(&atom_table())
+                .with_tick_intensity(1_001)
+                .is_err()
+        );
     }
 
     #[test]

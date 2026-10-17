@@ -117,6 +117,8 @@ pub struct DistClient {
     epmd_addr: SocketAddr,
     /// How long a peer may remain silent before the connection times out.
     pub(crate) net_ticktime: std::time::Duration,
+    /// Tick divisor retained by each new transport for live ticktime changes.
+    pub(crate) tick_intensity: u32,
     /// TLS material for node-to-node distribution. `None` selects plaintext;
     /// `Some` dials peers over TLS with mutual-TLS node
     /// auth, the `-proto_dist inet_tls` equivalent. Set via
@@ -183,6 +185,7 @@ impl DistClient {
             cookie_resolver: None,
             epmd_addr,
             net_ticktime: std::time::Duration::from_secs(60),
+            tick_intensity: 4,
             tls: None,
             dist_buf_busy_limit: crate::dist_out_queue::DEFAULT_DIST_BUF_BUSY_LIMIT,
             io_accounting: Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
@@ -293,6 +296,15 @@ impl DistClient {
     #[must_use]
     pub fn with_net_ticktime(mut self, net_ticktime: std::time::Duration) -> Self {
         self.net_ticktime = net_ticktime;
+        self
+    }
+
+    /// Select the tick divisor for future connections.
+    ///
+    /// The transport validates the divisor and tick interval when it opens.
+    #[must_use]
+    pub fn with_tick_intensity(mut self, tick_intensity: u32) -> Self {
+        self.tick_intensity = tick_intensity;
         self
     }
 
@@ -514,6 +526,7 @@ impl DistClient {
                 let options = ConnectOptions {
                     epmd_address: self.epmd_addr,
                     net_ticktime: self.net_ticktime,
+                    tick_intensity: self.tick_intensity,
                     dynamic_name_admission: dynamic_name_admission.clone(),
                     ..ConnectOptions::default()
                 };
@@ -526,6 +539,7 @@ impl DistClient {
                 let options = TlsConnectOptions {
                     epmd_address: self.epmd_addr,
                     net_ticktime: self.net_ticktime,
+                    tick_intensity: self.tick_intensity,
                     tls: tls.build_client()?,
                     dynamic_name_admission: dynamic_name_admission.clone(),
                     ..TlsConnectOptions::default()
@@ -597,6 +611,7 @@ impl DistClient {
         let options_no_epmd = ConnectOptions {
             epmd_address: self.epmd_addr,
             net_ticktime: self.net_ticktime,
+            tick_intensity: self.tick_intensity,
             dynamic_name_admission: dynamic_name_admission.clone(),
             ..ConnectOptions::default()
         };
@@ -617,6 +632,7 @@ impl DistClient {
                 let tls_options = TlsConnectOptions {
                     epmd_address: self.epmd_addr,
                     net_ticktime: self.net_ticktime,
+                    tick_intensity: self.tick_intensity,
                     tls: tls.build_client()?,
                     dynamic_name_admission: dynamic_name_admission.clone(),
                     ..TlsConnectOptions::default()

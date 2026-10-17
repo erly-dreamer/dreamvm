@@ -165,13 +165,15 @@ async fn plaintext_live_ticktime_setter_mutates_both_established_peers() {
     let (_daemon, epmd_addr) = start_epmd();
     let mut server =
         DistServer::with_epmd("dream_tick_plain_acc@127.0.0.1", COOKIE, false, epmd_addr)
-            .expect("valid acceptor node name");
+            .expect("valid acceptor node name")
+            .with_tick_intensity(100);
     let mut listener = server
         .bind("127.0.0.1:0".parse().unwrap())
         .await
         .expect("plaintext bind");
     let client = DistClient::with_epmd("dream_tick_plain_init@127.0.0.1", COOKIE, epmd_addr)
-        .expect("valid initiator node name");
+        .expect("valid initiator node name")
+        .with_tick_intensity(100);
     let dialer = tokio::spawn(async move {
         client
             .connect_peer(&erly_symbols::NodeName::parse("dream_tick_plain_acc@127.0.0.1").unwrap())
@@ -186,11 +188,11 @@ async fn plaintext_live_ticktime_setter_mutates_both_established_peers() {
 
     for peer in [&mut initiated, &mut accepted] {
         assert_eq!(peer.net_ticktime(), Duration::from_secs(60));
-        assert_eq!(peer.tick_interval(), Duration::from_secs(15));
+        assert_eq!(peer.tick_interval(), Duration::from_millis(600));
         peer.set_net_ticktime(Duration::from_secs(20))
             .expect("live plaintext cadence change reaches erly");
         assert_eq!(peer.net_ticktime(), Duration::from_secs(20));
-        assert_eq!(peer.tick_interval(), Duration::from_secs(5));
+        assert_eq!(peer.tick_interval(), Duration::from_millis(200));
         let pending_before = peer.pending_write_bytes();
         assert!(
             peer.enqueue_aux_tick()
@@ -237,6 +239,7 @@ async fn tls_mutual_auth_roundtrip() {
 
     let mut server = DistServer::with_epmd(local_node, COOKIE, false, epmd_addr)
         .expect("valid acceptor node name")
+        .with_tick_intensity(100)
         .with_tls(tls.clone());
     let mut listener = server
         .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
@@ -262,6 +265,7 @@ async fn tls_mutual_auth_roundtrip() {
 
     let client = DistClient::with_epmd("dream_tls_init@127.0.0.1", COOKIE, epmd_addr)
         .expect("valid initiator node name")
+        .with_tick_intensity(100)
         .with_tls(tls);
     let dialer = tokio::spawn(async move {
         client
@@ -280,9 +284,11 @@ async fn tls_mutual_auth_roundtrip() {
 
     assert_eq!(peer.peer_creation, FINAL_CREATION);
     assert!(peer.is_tls());
+    assert_eq!(peer.tick_interval(), Duration::from_millis(600));
+    assert_eq!(accepted.tick_interval(), Duration::from_millis(600));
     peer.set_net_ticktime(Duration::from_secs(20))
         .expect("live TLS cadence change reaches the transport");
-    assert_eq!(peer.tick_interval(), Duration::from_secs(5));
+    assert_eq!(peer.tick_interval(), Duration::from_millis(200));
 
     let from = ErlPid::new("dream_tls_init@127.0.0.1".parse().unwrap(), 1, 0, 1);
     let frame = peer

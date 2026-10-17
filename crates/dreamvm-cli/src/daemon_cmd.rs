@@ -12121,6 +12121,8 @@ async fn bring_up_on_demand_dist(
     // seconds: OTP's tick time is already rounded to a whole multiple of the
     // tick intensity by this point and need not be a whole number of seconds.
     .with_net_ticktime(std::time::Duration::from_millis(req.opts.net_ticktime_ms))
+    .with_tick_intensity(req.opts.net_tickintensity)
+    .map_err(|error| format!("invalid tick intensity: {error}"))?
     // Outgoing handshakes read the VM cookie store at dial time, so
     // `erlang:set_cookie/{1,2}` reaches the wire.
     .with_cookie_resolver(Arc::new(dreamvm_node::VmCookieResolver::new(

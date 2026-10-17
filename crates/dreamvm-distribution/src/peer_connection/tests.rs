@@ -48,7 +48,9 @@ fn net_ticktime_builder_changes_future_connection_configuration() {
     assert_eq!(client.net_ticktime, std::time::Duration::from_secs(60));
 
     let client = client.with_net_ticktime(std::time::Duration::from_secs(7));
+    let client = client.with_tick_intensity(100);
     assert_eq!(client.net_ticktime, std::time::Duration::from_secs(7));
+    assert_eq!(client.tick_intensity, 100);
 }
 
 /// A peer that connects and then stops reading must not be able to stop
