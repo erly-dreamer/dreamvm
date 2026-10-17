@@ -315,6 +315,14 @@ without an OTP source retains its configured-only path. The shipped I/O
 servers use ordinary BEAM lists, proplists, and Unicode code. Broader OTP application paths
 retain their shell, boot, flag, and application-bundle admission rules.
 
+The selected headless OTP user module sends the standard-error encoding request
+through `io:setopts/2` after the kernel starts `standard_error`. It applies the
+kernel encoding override or the resolved host locale before registering `user`.
+The postboot `ensure_kernel_io/0` fallback uses a private minimal constructor
+when no user process exists, preserving bundles without OTP `io` or application
+modules. The initial common-module sample and later loaded-module trace behavior
+are compared with pinned OTP before the probe prints its first output.
+
 The daemon path is the executable's long-lived composition root. In broad
 order it:
 

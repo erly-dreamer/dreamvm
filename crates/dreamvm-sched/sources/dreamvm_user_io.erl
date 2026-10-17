@@ -42,12 +42,10 @@
 %% instead of the `noproc` crash a missing `user_drv` would cause. It does NOT
 %% implement the full tty / line-editor shell stack -- see `start_user_drv/0`.
 %%
-%% Boot wiring: started by DREAM's daemon boot (`daemon_cmd.rs::
-%% register_kernel_io_processes`) for the `-noinput`/`-noshell` compat modes,
-%% which spawns `dreamvm_user_io:start_standard_error/0` and (when no `user` is
-%% already registered) `dreamvm_user_io:start/0`. `ensure_kernel_io/0`
-%% additionally installs the `user_drv` responder when no `user_drv` is yet
-%% registered.
+%% Boot wiring: OTP user_sup selects start/0 for headless startup after the
+%% kernel starts standard_error. The daemon's postboot ensure_kernel_io/0
+%% guard supplies missing minimal servers through private constructors and
+%% installs the user_drv responder when that name is absent.
 -module(dreamvm_user_io).
 
 -export([start/0, start_link/0,

@@ -70,6 +70,10 @@ It starts the non-interactive kernel I/O servers and assigns the registered
 `user` process as the entry's group leader before publication. Ordinary I/O
 requests and spawned children use those same servers.
 
+A headless OTP boot initializes the standard-error encoding through the ordinary
+`io` request path before user startup completes. Native-only I/O bootstrap does
+not require the OTP `io` module.
+
 ```console
 $ dreamvm run factorial.beam factorial:fact/1 20
 2432902008176640000

@@ -1008,8 +1008,8 @@ pub fn bif_prim_tty_tty_window_size_selected<'call>(
 /// OTP source: `prim_tty_nif.c::tty_encoding_nif`.
 ///
 /// DREAM is UTF-8 internally; we report `utf8` unconditionally. The
-/// `setlocale/1` NIF additionally validates the host's LC_CTYPE -- if
-/// it disagrees, the `prim_tty.erl` code falls back via its own logic.
+/// `setlocale/1` NIF separately validates the host's LC_CTYPE and supplies
+/// the Unicode mode selected by `prim_tty.erl`.
 /// The pinned Unix NIF returns `utf8` without inspecting its argument.
 
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_encoding", arity = 1, cost = 1)]

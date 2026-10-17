@@ -23,8 +23,8 @@
 //! refreshes it on each selected `prim_tty:setlocale/1`, as OTP does. One
 //! mutex serializes locale changes with width and printability reads. On a
 //! host whose env points at an ungenerated UTF-8 locale,
-//! `setlocale("")` falls back to "C"; both DREAM and C BEAM then return
-//! not_printable for non-ASCII, so they still agree byte for byte.
+//! `setlocale("")` leaves the previous locale unchanged. On first initialization
+//! that is "C", so both DREAM and C BEAM return not_printable for non-ASCII.
 #![allow(unsafe_code)]
 
 use std::sync::{Mutex, Once};

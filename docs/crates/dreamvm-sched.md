@@ -3574,6 +3574,12 @@ registries route delivery by actual residency, while a process with an
 in-flight trap is pinned by its `TrapWaiting` state. Process exit closes owned
 ports and sockets, releases native resources, and removes owned ETS tables.
 
+The selected headless OTP user entry initializes the already-started
+`standard_error` encoding through `io:setopts/2`, using the kernel override or
+boot-resolved locale. Its private minimal constructor remains the fallback for
+`ensure_kernel_io/0` without an OTP user supervisor; `start_link/0` retains its
+minimal server contract.
+
 The embedded noninteractive `user_io` server preserves OTP's formatter/device
 boundary for function-form `put_chars` requests. It applies `io_lib`, validates
 the complete returned Unicode chardata, and only then writes to the host sink;
