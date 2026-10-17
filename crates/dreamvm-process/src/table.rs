@@ -16605,6 +16605,81 @@ mod selected_tests {
     }
 
     #[test]
+    fn owner_exit_answers_a_queued_group_leader_request() {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let spawn = |table: &mut ProcessTable| {
+            let reserved = table
+                .reserve_direct_process(SpawnOpts::default())
+                .expect("the process reserves one resident seat");
+            let pid = reserved.pid().clone();
+            assert_eq!(reserved.publish(table), pid);
+            pid
+        };
+        let caller = spawn(&mut table);
+        let target = spawn(&mut table);
+        let reference = table
+            .identity_domain()
+            .mint_ref([74, 0, 0])
+            .expect("the request reference is local");
+        let reply = table
+            .state
+            .prepare_resident_delivery_route(&caller)
+            .expect("the caller route resolves")
+            .expect("the caller remains live")
+            .prepare_process_flag_reply(reference)
+            .expect("the caller reply prepares");
+        table
+            .get_mut(&target)
+            .expect("the target is resident")
+            .inbox
+            .push_signal(Signal::GroupLeaderRequest {
+                new_leader: caller.clone(),
+                reply,
+            });
+
+        let generation = table
+            .pid_directory
+            .directory_generation(&target)
+            .expect("the target retains one live directory generation");
+        let mut exit_traces = Vec::new();
+        let mut replacement = None;
+        let mut prepared = None;
+        assert!(
+            prepare_selected_owner_exit(
+                &mut table,
+                &target,
+                &ExitReason::Normal,
+                generation,
+                SelectedOwnerExitSupplementalRoles::default(),
+                &mut None,
+                &mut exit_traces,
+                &mut replacement,
+                None,
+                |_, _| -> Result<SelectedOwnerExitDetachedTerms, core::convert::Infallible> {
+                    unreachable!("a scalar untraced owner exit has no detach roles")
+                },
+                |exit| prepared = Some(exit),
+            )
+            .expect("the owner exit prepares with a queued group-leader request"),
+            "the exact resident remains present"
+        );
+        let mut prepared = prepared.expect("preparation hands off one terminal");
+        commit_prepared_selected_owner_exit_lifecycle(&mut table, &mut prepared)
+            .expect("the lifecycle commit completes");
+        let (retirement, publication) = commit_selected_owner_exit(&mut table, prepared);
+        publication.expect("the retired request's reply publishes");
+        table.complete_resident_retirement(retirement);
+
+        assert!(
+            table
+                .get(&caller)
+                .expect("the caller remains resident")
+                .has_staged_arrival(),
+            "the exiting target answers the group_leader/2 caller instead of dropping its reply"
+        );
+    }
+
+    #[test]
     fn selected_resident_close_retries_before_directory_retirement() {
         let mut state = process_state();
         let directory = state.pid_directory_handle();

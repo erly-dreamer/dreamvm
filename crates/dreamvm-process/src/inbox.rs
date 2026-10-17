@@ -14372,16 +14372,8 @@ impl Inbox {
             .signal_iter()
             .try_fold(0usize, |count, signal| {
                 count.checked_add(match signal {
-                    Signal::SystemTask { .. }
-                    | Signal::ProcessBooleanQuery { .. }
-                    | Signal::ProcessFlagRequest { .. }
-                    | Signal::ResetSeqTrace { .. }
-                    | Signal::NativeInfoRequest { .. }
-                    | Signal::InternalSystemTask { .. } => 1,
-                    Signal::ProcessSuspensionRequest { tag_reply, .. } => {
-                        1 + usize::from(tag_reply.is_some())
-                    }
-                    _ => 0,
+                    Signal::SystemTask { .. } => 1,
+                    _ => liveness_reply_slots(signal),
                 })
             })
             .unwrap_or(usize::MAX);
@@ -14413,20 +14405,7 @@ impl Inbox {
 
     /// Count queued ordered-liveness requests before owner exit mutates state.
     pub(crate) fn prepare_selected_exit_process_liveness_count(&self) -> usize {
-        self.signal_iter()
-            .map(|signal| match signal {
-                Signal::GroupLeaderRequest { .. }
-                | Signal::ProcessBooleanQuery { .. }
-                | Signal::ProcessFlagRequest { .. }
-                | Signal::ResetSeqTrace { .. }
-                | Signal::NativeInfoRequest { .. }
-                | Signal::InternalSystemTask { .. } => 1,
-                Signal::ProcessSuspensionRequest { tag_reply, .. } => {
-                    1 + usize::from(tag_reply.is_some())
-                }
-                _ => 0,
-            })
-            .sum()
+        self.signal_iter().map(liveness_reply_slots).sum()
     }
 
     pub(crate) fn prepare_selected_exit_trace_change_count(&self) -> usize {
@@ -14565,18 +14544,7 @@ impl Inbox {
             "selected exit preallocates the exact liveness reply capacity"
         );
         self.remove_signals_where(
-            |signal| {
-                matches!(
-                    signal,
-                    Signal::GroupLeaderRequest { .. }
-                        | Signal::ProcessBooleanQuery { .. }
-                        | Signal::ProcessFlagRequest { .. }
-                        | Signal::ResetSeqTrace { .. }
-                        | Signal::NativeInfoRequest { .. }
-                        | Signal::InternalSystemTask { .. }
-                        | Signal::ProcessSuspensionRequest { .. }
-                )
-            },
+            |signal| liveness_reply_slots(signal) != 0,
             |signal| {
                 let reply = match signal {
                     Signal::ProcessSuspensionRequest {
@@ -14587,12 +14555,13 @@ impl Inbox {
                         }
                         reply
                     }
-                    Signal::ProcessBooleanQuery { reply, .. }
+                    Signal::GroupLeaderRequest { reply, .. }
+                    | Signal::ProcessBooleanQuery { reply, .. }
                     | Signal::ProcessFlagRequest { reply, .. }
                     | Signal::ResetSeqTrace { reply }
                     | Signal::NativeInfoRequest { reply }
                     | Signal::InternalSystemTask { reply, .. } => reply,
-                    _ => unreachable!("boolean request preflight selected its exact request"),
+                    _ => unreachable!("liveness_reply_slots selected only reply-carrying requests"),
                 };
                 replies.push(reply);
             },
@@ -16437,6 +16406,22 @@ impl Inbox {
             #[cfg(test)]
             reject_postcommit: false,
         })
+    }
+}
+
+/// Prepared caller replies a queued request hands to owner exit; zero for every
+/// signal that carries none. The reply census, the reply order and the commit
+/// all read this, so they cannot disagree about which requests are retired.
+fn liveness_reply_slots(signal: &Signal) -> usize {
+    match signal {
+        Signal::GroupLeaderRequest { .. }
+        | Signal::ProcessBooleanQuery { .. }
+        | Signal::ProcessFlagRequest { .. }
+        | Signal::ResetSeqTrace { .. }
+        | Signal::NativeInfoRequest { .. }
+        | Signal::InternalSystemTask { .. } => 1,
+        Signal::ProcessSuspensionRequest { tag_reply, .. } => 1 + usize::from(tag_reply.is_some()),
+        _ => 0,
     }
 }
 
