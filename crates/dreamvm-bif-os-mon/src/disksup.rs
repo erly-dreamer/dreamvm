@@ -255,19 +255,25 @@ pub fn enumerate_local_disks_cancellable(cancel: &CancelToken) -> Vec<DiskUsage>
     if cancel.is_cancelled() {
         return Vec::new();
     }
-    let Ok(contents) = std::fs::read_to_string("/proc/mounts") else {
+    let Ok(contents) = std::fs::read("/proc/mounts") else {
         return Vec::new();
     };
     enumerate_mounts_with(cancel, &contents, statvfs_usage)
 }
 
+/// Stat every parsed mount in the raw `/proc/mounts` bytes.
+///
+/// The kernel writes mount paths as raw bytes, so one non-UTF-8 name must not
+/// invalidate the whole file. Decoding is lossy: the odd mount's path gains a
+/// replacement character, its `statvfs` fails, and only that row is dropped.
 fn enumerate_mounts_with(
     cancel: &CancelToken,
-    contents: &str,
+    contents: &[u8],
     mut stat: impl FnMut(&str) -> io::Result<DiskUsage>,
 ) -> Vec<DiskUsage> {
+    let contents = String::from_utf8_lossy(contents);
     let mut disks = Vec::new();
-    for mount in parse_mounts(contents) {
+    for mount in parse_mounts(&contents) {
         if cancel.is_cancelled() {
             break;
         }
@@ -388,7 +394,7 @@ remote:bucket /mnt/s3 fuse.s3fs rw 0 0
         let cancel = CancelToken::new();
         let mut guard = Some(CancelOnDrop::new(cancel.clone()));
         let mut calls = 0;
-        let disks = enumerate_mounts_with(&cancel, MOUNTS_SNAPSHOT, |mount| {
+        let disks = enumerate_mounts_with(&cancel, MOUNTS_SNAPSHOT.as_bytes(), |mount| {
             calls += 1;
             if calls == 1 {
                 drop(guard.take());
@@ -398,6 +404,21 @@ remote:bucket /mnt/s3 fuse.s3fs rw 0 0
 
         assert_eq!(calls, 1);
         assert_eq!(disks.len(), 1);
+    }
+
+    #[test]
+    fn a_non_utf8_mount_path_drops_only_its_own_row() {
+        let mut mounts = b"/dev/sda1 / ext4 rw 0 0\n".to_vec();
+        mounts.extend_from_slice(b"none /mnt/\xe9t\xe9 tmpfs rw 0 0\n");
+        mounts.extend_from_slice(b"/dev/sda2 /home ext4 rw 0 0\n");
+        let disks = enumerate_mounts_with(&CancelToken::never(), &mounts, |mount| {
+            if mount.contains('\u{fffd}') {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
+            Ok(usage_from_statvfs(mount.to_owned(), 1, 0, 1, 1024))
+        });
+        let ids: Vec<&str> = disks.iter().map(|disk| disk.id.as_str()).collect();
+        assert_eq!(ids, ["/", "/home"]);
     }
 
     #[cfg(target_os = "linux")]
