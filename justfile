@@ -290,7 +290,7 @@ compat-cli: _guard-cargo-target
     #!/usr/bin/env bash
     set -uo pipefail
     source scripts/sweep.sh
-    sweep_step "launcher compatibility" 'cargo test -p dreamvm-cli --test integration compatibility_ --no-fail-fast -- --ignored --nocapture --test-threads=1'
+    sweep_step "launcher compatibility" 'cargo test -p dreamvm-cli --test dream_compat_pinned_launchers --test dream_run_erl_pipe_to compatibility_ --no-fail-fast -- --ignored --nocapture --test-threads=1'
     sweep_step "interactive IEx Ctrl+C" 'cargo test -p dreamvm-cli --test dream_iex_ctrlc_break_diff iex_ctrlc_raises_break_menu_and_a_halts --no-fail-fast -- --ignored --exact --nocapture --test-threads=1'
     sweep_report "compat-cli"
 
