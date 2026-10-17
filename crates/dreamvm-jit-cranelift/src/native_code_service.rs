@@ -1575,6 +1575,31 @@ impl StoreState {
         products
     }
 
+    /// Move every binding whose callable generation has ended out of the
+    /// directory. The caller retires the returned views outside the lock.
+    fn take_expired_bindings(&mut self) -> Vec<Arc<SelectedBinding>> {
+        let mut expired = Vec::new();
+        for slot in &mut self.bindings {
+            let BindingSlot::Owned(binding) = slot else {
+                continue;
+            };
+            let alive = binding
+                .generation
+                .as_ref()
+                .and_then(|owner| owner.admission.as_ref())
+                .is_none_or(dreamvm_code_server::NativeGenerationAdmissionLease::callable_is_alive);
+            if alive {
+                continue;
+            }
+            let BindingSlot::Owned(binding) = std::mem::replace(slot, BindingSlot::Retiring) else {
+                unreachable!("the slot was just observed owned");
+            };
+            self.retiring_bindings += 1;
+            expired.push(binding);
+        }
+        expired
+    }
+
     fn release_binding_slot(&mut self, slot: usize, bytes: u64) {
         let previous = std::mem::replace(&mut self.bindings[slot], BindingSlot::Free);
         match previous {
@@ -1789,6 +1814,19 @@ impl ServiceInner {
         NativeTextRequest::Bypass(NativeTextTerminal::InvalidSourceIdentity)
     }
 
+    /// Arm an extracted directory view to release its slot and metadata when
+    /// the last holder drops it. An activation still holding the view keeps it
+    /// alive until it finishes.
+    fn retire_binding(self: &Arc<Self>, binding: Arc<SelectedBinding>) {
+        binding
+            .generation
+            .as_ref()
+            .expect("admitted view retains its generation owner")
+            .arm_retirement(Arc::clone(self));
+        binding.arm_retirement(Arc::clone(self));
+        drop(binding);
+    }
+
     fn close(self: &Arc<Self>) {
         let (bindings, products) = {
             let mut state = lock(&self.state);
@@ -1811,13 +1849,7 @@ impl ServiceInner {
             (bindings, state.begin_close())
         };
         for binding in bindings {
-            binding
-                .generation
-                .as_ref()
-                .expect("admitted view retains its generation owner")
-                .arm_retirement(Arc::clone(self));
-            binding.arm_retirement(Arc::clone(self));
-            drop(binding);
+            self.retire_binding(binding);
         }
         for product in products {
             if let Some(StoredArtifact::Production(owner)) = &product.artifact {
@@ -3076,11 +3108,24 @@ impl NativeCodeService {
                     generation = Some(Arc::clone(owner));
                 }
             }
-            let slot = state
+            let Some(slot) = state
                 .bindings
                 .iter()
                 .position(|slot| matches!(slot, BindingSlot::Free))
-                .ok_or(Error::Capacity)?;
+            else {
+                // A purged generation never binds again, so its views are the
+                // only slots that can be recovered. Retire them outside the
+                // lock and retry once.
+                let expired = state.take_expired_bindings();
+                drop(state);
+                if expired.is_empty() {
+                    return Err(Error::Capacity);
+                }
+                for binding in expired {
+                    self.inner.retire_binding(binding);
+                }
+                return self.bind_callable_product_head(code_server, callable, head, product);
+            };
             let owner_bytes = if generation.is_some() {
                 0
             } else {
@@ -7808,6 +7853,56 @@ mod tests {
             }
         }
         panic!("collected native ancestor did not finish within bounded slots");
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[test]
+    fn purged_generations_release_their_binding_slots_instead_of_exhausting_the_directory() {
+        use dreamvm_code_server::{
+            CodePermissionAdmission, CodePermissionPurpose, PrepareCallablePurge,
+        };
+        let bifs = Arc::new(BifTable::new());
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("fib", &bifs);
+        let name = module.module_name().clone();
+        let mut harness = real_binding_harness(&plan);
+        let service = harness
+            .provider
+            .upgrade()
+            .expect("sole owner keeps provider live");
+        let waiter = pending(service.request_module(&module, &bifs, declaration(plan.limits())));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        drop(waiter);
+        let capacity = plan.limits().capacity().max_entries().get();
+        for reload in 0..capacity + 8 {
+            publish_real_binding_module(&mut harness, Arc::clone(&module));
+            let CodePermissionAdmission::Acquired(permission) = harness
+                .server
+                .try_code_permission(CodePermissionPurpose::Mutation)
+            else {
+                panic!("isolated purge")
+            };
+            match harness
+                .server
+                .prepare_old_callable_purge(&permission, &name)
+                .expect("exact purge permission")
+            {
+                PrepareCallablePurge::Prepared(token) => harness
+                    .server
+                    .complete_old_callable_purge(&permission, &mut Some(token))
+                    .expect("exact purge completes"),
+                PrepareCallablePurge::NoOldGeneration => {}
+                other => panic!("an idle old generation purges directly: {other:?}"),
+            }
+            permission.release().expect("release purge authority");
+            let callable = harness
+                .server
+                .admit_current_module(&name)
+                .expect("ordinary callable activation");
+            service
+                .bind_callable(&mut harness.server, &callable)
+                .unwrap_or_else(|error| panic!("reload {reload} of {capacity} binds: {error:?}"));
+        }
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]

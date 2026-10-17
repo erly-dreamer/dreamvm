@@ -1930,7 +1930,10 @@ retirement outside that lock. A view retains its exact text and generation
 owner across active or suspended execution. The owner's callable reference
 stays weak, so an idle view does not delay soft purge. Revalidation is required
 before attaching another view; identity matching alone does not reopen a
-purging route.
+purging route. A bind that finds the directory full extracts the views whose
+callable generation has no strong owner left, retires them the same way, and
+retries once, so reloading and purging a module does not pin its old images or
+exhaust the directory.
 
 Rejection and failed final insertion drop unadmitted owners with retirement
 unarmed, including rejection under the store lock. Building-entry rejection

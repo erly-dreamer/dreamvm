@@ -93,6 +93,14 @@ impl NativeGenerationAdmissionLease {
     pub fn matches_callable_activation(&self, callable: &CallableGenerationLease) -> bool {
         Weak::ptr_eq(&self.callable, &Arc::downgrade(&callable.record))
     }
+
+    /// Whether the original callable generation still has a strong owner.
+    ///
+    /// Purge and the last activation end it. The result may become stale
+    /// immediately and grants no admission.
+    pub fn callable_is_alive(&self) -> bool {
+        self.callable.strong_count() != 0
+    }
 }
 impl std::fmt::Debug for NativeGenerationAdmissionLease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
