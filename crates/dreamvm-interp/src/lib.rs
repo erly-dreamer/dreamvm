@@ -61670,7 +61670,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             module_owner
                 .activated_module()
                 .atom(*name)
-                .is_some_and(|name| name == &handler_name)
+                .is_some_and(|name| name == handler_name)
                 && *arity == 2
         }) {
             return Ok(false);
@@ -61682,7 +61682,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 module_owner
                     .activated_module()
                     .atom(f.name)
-                    .is_some_and(|name| name == &handler_name)
+                    .is_some_and(|name| name == handler_name)
                     && f.arity == 2
             })
             .and_then(|f| module_ir.label_offsets.get(&f.entry))
@@ -76984,8 +76984,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let mt = ctx.module_table.as_ref()?;
         let eh_idx = error_handler_atom_index();
         let bp_idx = breakpoint_func_atom_index();
-        let handler_mod = mt.get(&eh_idx).cloned()?;
-        let entry_ip = find_function_entry_ip(&handler_mod, &bp_idx, 3)?;
+        let handler_mod = mt.get(eh_idx).cloned()?;
+        let entry_ip = find_function_entry_ip(&handler_mod, bp_idx, 3)?;
 
         let (target_module, target_function) = (
             ctx.atom_table
@@ -86487,33 +86487,31 @@ enum UndefinedFunctionHandlerDisposition {
 /// Cached `AtomIndex` for the `error_handler` module name (the breakpoint
 /// reroute target). `AtomIndex` equality + hashing key on the canonical atom
 /// only (the canonical atom), so a `pack(atom, 0, 0)` value is a valid module-table key.
-fn error_handler_atom_index() -> dreamvm_term::AtomIndex {
+fn error_handler_atom_index() -> &'static dreamvm_term::AtomIndex {
     use std::sync::OnceLock;
     static IDX: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
     IDX.get_or_init(|| {
         let atom = erly_symbols::Atom::from_utf8(b"error_handler").expect("static atom");
         dreamvm_term::AtomIndex::pack(atom, 0, 0)
     })
-    .clone()
 }
 
 /// Cached `AtomIndex` for the `undefined_function` function name -- the
 /// `<ErrorHandlerModule>:undefined_function/3` reroute entry
 /// (`try_dispatch_error_handler`).
-fn undefined_function_atom_index() -> dreamvm_term::AtomIndex {
+fn undefined_function_atom_index() -> &'static dreamvm_term::AtomIndex {
     use std::sync::OnceLock;
     static IDX: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
     IDX.get_or_init(|| {
         let atom = erly_symbols::Atom::from_utf8(b"undefined_function").expect("static atom");
         dreamvm_term::AtomIndex::pack(atom, 0, 0)
     })
-    .clone()
 }
 
 /// Cached `AtomIndex` for `'$handle_undefined_function'` -- the per-module
 /// undefined-call hook OTP's default `error_handler` consults
 /// (`try_dispatch_module_undefined_handler`).
-fn handle_undefined_function_atom_index() -> dreamvm_term::AtomIndex {
+fn handle_undefined_function_atom_index() -> &'static dreamvm_term::AtomIndex {
     use std::sync::OnceLock;
     static IDX: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
     IDX.get_or_init(|| {
@@ -86521,19 +86519,17 @@ fn handle_undefined_function_atom_index() -> dreamvm_term::AtomIndex {
             erly_symbols::Atom::from_utf8(b"$handle_undefined_function").expect("static atom");
         dreamvm_term::AtomIndex::pack(atom, 0, 0)
     })
-    .clone()
 }
 
 /// Cached `AtomIndex` for the `breakpoint` function name -- the
 /// `error_handler:breakpoint/3` reroute entry.
-fn breakpoint_func_atom_index() -> dreamvm_term::AtomIndex {
+fn breakpoint_func_atom_index() -> &'static dreamvm_term::AtomIndex {
     use std::sync::OnceLock;
     static IDX: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
     IDX.get_or_init(|| {
         let atom = erly_symbols::Atom::from_utf8(b"breakpoint").expect("static atom");
         dreamvm_term::AtomIndex::pack(atom, 0, 0)
     })
-    .clone()
 }
 
 fn find_function_entry_ip(
