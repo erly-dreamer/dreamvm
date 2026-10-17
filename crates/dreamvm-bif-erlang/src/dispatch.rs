@@ -1314,7 +1314,12 @@ impl BifTable {
 
     fn compute_abi_fingerprint(&self) -> Result<BifAbiFingerprint, BifAbiFingerprintError> {
         let mut hasher = Sha256::new();
-        hasher.update(b"DREAM_STATIC_BIF_ABI_V2");
+        // Declaring Rust module paths (`BifRegistration::origin`) are not part of
+        // the identity: a row's meaning is its BEAM MFA, owning package,
+        // capability, visibility, lookup role, and trap/wrapper flags. Duplicate
+        // registrations are rejected, so origin never distinguishes two rows, and
+        // moving a BIF between Rust modules must not invalidate artifacts.
+        hasher.update(b"DREAM_STATIC_BIF_ABI_V3");
         hasher.update((self.total_len() as u64).to_le_bytes());
         for index in 0..self.total_len() {
             let bif = BifRef::new(index as u32);
@@ -1331,7 +1336,6 @@ impl BifTable {
                 BifVisibility::PrivateNif => 1,
             }]);
             hash_bif_abi_string(&mut hasher, entry.native_impl);
-            hash_bif_abi_string(&mut hasher, entry.origin);
             hasher.update([u8::from(
                 self.lookup(entry.module, entry.function, entry.arity) == Some(bif),
             )]);
@@ -1875,6 +1879,21 @@ mod selected_tests {
             .unwrap();
         assert!(disabled.bif_may_trap(connect));
         assert!(!disabled.bif_may_trap(plus));
+    }
+
+    #[test]
+    fn moving_a_bif_to_another_rust_module_keeps_the_abi_fingerprint() {
+        let fingerprint = |origin: &'static str| {
+            let mut table = BifTable::new();
+            let mut row = registration("moved", raises_badarg, BifCostModel::Constant(1));
+            row.origin = origin;
+            table.extend_entries([row]);
+            table.abi_fingerprint().unwrap()
+        };
+        assert_eq!(
+            fingerprint("dispatch::selected_tests"),
+            fingerprint("dispatch::selected_tests::moved_module")
+        );
     }
 
     #[test]
