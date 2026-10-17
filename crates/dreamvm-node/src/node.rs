@@ -1363,6 +1363,47 @@ impl DreamNode {
         Ok(self)
     }
 
+    /// Apply the original supervised kernel's admitted tick configuration.
+    ///
+    /// Construction options may already be captured by an in-flight listener.
+    /// Every completed handshake is configured again by `fold_peer` before it
+    /// can enter this node's pool or perform its first polling tick decision.
+    pub(crate) fn apply_kernel_tick_configuration(
+        &mut self,
+        net_ticktime: Duration,
+        tick_intensity: u32,
+    ) -> Result<(), NodeCoordError> {
+        if !(4..=1000).contains(&tick_intensity) {
+            return Err(
+                DistError::from(erly_erldist_tokio::DistTokioError::InvalidConfig {
+                    reason: "tick_intensity must be in the range 4..=1000 per dist_util.erl",
+                })
+                .into(),
+            );
+        }
+        if net_ticktime / tick_intensity < Duration::from_millis(1) {
+            return Err(
+                DistError::from(erly_erldist_tokio::DistTokioError::InvalidConfig {
+                    reason: "net_ticktime / tick_intensity must be at least 1ms; \
+                             increase net_ticktime or decrease tick_intensity",
+                })
+                .into(),
+            );
+        }
+        // Both transports use these same admission predicates. No fallible
+        // operation remains after the selected configuration begins to change.
+        self.net_ticktime = net_ticktime;
+        self.tick_intensity = tick_intensity;
+        self.dialer
+            .set_tick_configuration(net_ticktime, tick_intensity);
+        for peer in self.pool.values_mut() {
+            peer.conn
+                .set_tick_configuration(net_ticktime, tick_intensity)
+                .expect("validated kernel configuration is valid for every live transport");
+        }
+        Ok(())
+    }
+
     fn apply_live_net_ticktime(&mut self, net_ticktime: Duration) {
         self.net_ticktime = net_ticktime;
         for peer in self.pool.values_mut() {
@@ -2724,7 +2765,7 @@ impl DreamNode {
             self.pending_restart_fanouts.push_back(restart);
         }
         self.peer_creations.insert(node.clone(), conn.peer_creation);
-        conn.set_net_ticktime(self.net_ticktime)
+        conn.set_tick_configuration(self.net_ticktime, self.tick_intensity)
             .expect("node-rounded ticktime is valid for a newly established transport");
 
         self.pool.insert(
@@ -5043,6 +5084,53 @@ mod tests {
                 .unwrap()
         );
         (peer, accepted.expect("accept selected node test peer"))
+    }
+
+    #[tokio::test]
+    async fn kernel_tick_admission_updates_existing_and_future_peers() {
+        let mut node = dream_node(&atom_table());
+        let (first, _first_remote) =
+            attach_test_peer(&mut node, "tick-existing@localhost", 1).await;
+        assert_eq!(
+            node.pool[&first].conn.tick_interval(),
+            Duration::from_secs(15)
+        );
+
+        node.apply_kernel_tick_configuration(Duration::from_secs(1), 100)
+            .expect("admit the original kernel's validated options");
+        assert_eq!(
+            node.pool[&first].conn.net_ticktime(),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            node.pool[&first].conn.tick_interval(),
+            Duration::from_millis(10)
+        );
+        assert!(
+            node.apply_kernel_tick_configuration(Duration::from_millis(99), 100)
+                .is_err()
+        );
+        assert_eq!(node.net_ticktime, Duration::from_secs(1));
+        assert_eq!(node.tick_intensity, 100);
+        assert_eq!(
+            node.pool[&first].conn.tick_interval(),
+            Duration::from_millis(10)
+        );
+
+        let (second, _second_remote) =
+            attach_test_peer(&mut node, "tick-future@localhost", 2).await;
+        assert_eq!(
+            node.pool[&second].conn.net_ticktime(),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            node.pool[&second].conn.tick_interval(),
+            Duration::from_millis(10)
+        );
+        node.apply_live_net_ticktime(Duration::from_secs(2));
+        for peer in node.pool.values() {
+            assert_eq!(peer.conn.tick_interval(), Duration::from_millis(20));
+        }
     }
 
     #[tokio::test]

@@ -479,6 +479,20 @@ impl PeerConnection {
         self.conn.set_net_ticktime(net_ticktime)
     }
 
+    /// Apply the admitted coordinator's time and divisor between polls.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original transport configuration refusal without mutation.
+    pub fn set_tick_configuration(
+        &mut self,
+        net_ticktime: std::time::Duration,
+        tick_intensity: u32,
+    ) -> Result<(), DistError> {
+        self.conn
+            .set_tick_configuration(net_ticktime, tick_intensity)
+    }
+
     /// Current dead-peer timeout used by this live peer connection.
     pub fn net_ticktime(&self) -> std::time::Duration {
         self.conn.net_ticktime()

@@ -308,6 +308,18 @@ impl DistClient {
         self
     }
 
+    /// Apply the coordinator's admitted configuration to future outbound peers.
+    ///
+    /// The transport validates these values when each connection opens.
+    pub fn set_tick_configuration(
+        &mut self,
+        net_ticktime: std::time::Duration,
+        tick_intensity: u32,
+    ) {
+        self.net_ticktime = net_ticktime;
+        self.tick_intensity = tick_intensity;
+    }
+
     /// Set the `+zdbbl` distribution buffer busy limit (bytes) for connections
     /// this client dials from now on.
     pub fn set_dist_buf_busy_limit(&mut self, limit: u64) {

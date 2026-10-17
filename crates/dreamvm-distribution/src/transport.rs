@@ -319,6 +319,26 @@ impl DistTransport {
         }
     }
 
+    /// Apply the admitted coordinator tick configuration between polls.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original transport configuration refusal without mutation.
+    pub fn set_tick_configuration(
+        &mut self,
+        net_ticktime: Duration,
+        tick_intensity: u32,
+    ) -> Result<(), DistError> {
+        match self {
+            DistTransport::Plain(c, _) => c
+                .set_tick_configuration(net_ticktime, tick_intensity)
+                .map_err(DistError::from),
+            DistTransport::Tls(c, _) => c
+                .set_tick_configuration(net_ticktime, tick_intensity)
+                .map_err(DistError::from),
+        }
+    }
+
     /// Queue one OTP ticktime-transition auxiliary tick without socket I/O.
     ///
     /// The transport applies OTP's visibility rule: a visible peer with

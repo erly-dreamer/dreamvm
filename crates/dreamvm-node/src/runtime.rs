@@ -383,6 +383,11 @@ impl DistributionRuntime {
                 Err(NetKernelStartError::Failure("nodistribution".to_owned()))
             } else if let Some((pid, _)) = &self.configured_kernel {
                 Err(NetKernelStartError::AlreadyStarted(pid.clone()))
+            } else if let Err(error) = self.node.apply_kernel_tick_configuration(
+                Duration::from_millis(request.opts.net_ticktime_ms),
+                request.opts.net_tickintensity,
+            ) {
+                Err(NetKernelStartError::Failure(error.to_string()))
             } else {
                 scheduler
                     .net_ticktime_state()
