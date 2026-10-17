@@ -14917,6 +14917,31 @@ struct ResidentYieldingBif {
 }
 
 impl ResidentYieldingBif {
+    /// Refuse a root that open map-snapshot or semantic-pair work still names.
+    ///
+    /// Collection resolves those roots by id, so releasing or consuming one
+    /// before its owner retires would leave the next root visit with a vacant
+    /// slot. Retirement of the owning snapshot releases its root itself.
+    fn ensure_root_unpinned(
+        &self,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        let pinned = self
+            .map_snapshots
+            .slots
+            .iter()
+            .any(|snapshot| snapshot.map == Some(root))
+            || self
+                .semantic_pair
+                .identity
+                .is_some_and(|(left, right, _)| left == root || right == root);
+        if pinned {
+            Err(dreamvm_error::YieldingResumeFailure::InvalidRoot)
+        } else {
+            Ok(())
+        }
+    }
+
     fn prepare(
         wrapper_generation: core::num::NonZeroU64,
         start: dreamvm_error::YieldingBifStart,
@@ -16215,23 +16240,25 @@ impl InitStartedGate {
         }
     }
 
+    // A panic under this lock stays with the panicking caller. The notification
+    // callback runs before any state mutation, so the recovered state is
+    // coherent.
+    fn lock(&self) -> std::sync::MutexGuard<'_, InitStartedState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Qualify notifications against an admitted system boot's original relay.
     ///
     /// This records only the boot admission purpose, not another status value.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the original gate mutex is poisoned.
     #[doc(hidden)]
     pub fn admit_relay_lifecycle(&self) {
-        self.state
-            .lock()
-            .expect("init-started gate poisoned")
-            .relay_lifecycle = true;
+        self.lock().relay_lifecycle = true;
     }
 
     fn uses_relay_notifications(&self) -> bool {
-        let state = self.state.lock().expect("init-started gate poisoned");
+        let state = self.lock();
         state.relay_lifecycle && (!state.gating || state.started)
     }
 
@@ -16241,14 +16268,9 @@ impl InitStartedGate {
     ///
     /// Returns the first target retirement panic after all stale targets have
     /// retired. Later retirement incidents are contained.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the gate's mutex is poisoned, which only happens if a
-    /// prior holder of that lock panicked while it was held.
     pub fn arm(&self) -> std::thread::Result<()> {
         let retired = {
-            let mut state = self.state.lock().expect("init-started gate poisoned");
+            let mut state = self.lock();
             state.gating = true;
             state.started = false;
             std::mem::take(&mut state.subscribers)
@@ -16263,7 +16285,7 @@ impl InitStartedGate {
         target: Option<&dreamvm_term::OwnedTerm>,
         prepare: impl FnOnce(bool) -> Result<R, ResidentStatelessBifFailure>,
     ) -> Result<Option<R>, ResidentStatelessBifFailure> {
-        let mut state = self.state.lock().expect("init-started gate poisoned");
+        let mut state = self.lock();
         let started = !state.gating || state.started;
         if !started && target.is_none() {
             return Ok(None);
@@ -16288,13 +16310,8 @@ impl InitStartedGate {
     /// A caller arriving after this transition observes `started` under the
     /// same lock, so there is no lost-wakeup window. A disarmed gate returns an
     /// empty list and remains in the default immediate-answer mode.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the gate's mutex is poisoned, which only happens if a
-    /// prior holder of that lock panicked while it was held.
     pub fn mark_started(&self) -> Vec<dreamvm_term::OwnedTerm> {
-        let mut state = self.state.lock().expect("init-started gate poisoned");
+        let mut state = self.lock();
         if !state.gating {
             return Vec::new();
         }
@@ -53003,6 +53020,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .try_reserve_exact(roots.len())
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
         for root in roots {
+            wrapper.ensure_root_unpinned(*root)?;
             words.push(wrapper.roots.word(*root)?);
         }
         let cohort = scope
@@ -54034,6 +54052,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             if wrapper.portable_hash.identity.is_some() {
                 return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
             }
+            wrapper.ensure_root_unpinned(source)?;
             let source_word = wrapper.roots.take(source)?;
             let lower_algorithm = match algorithm {
                 dreamvm_error::YieldingPortableHashAlgorithm::Hash2 => {
@@ -54582,11 +54601,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         root: dreamvm_error::YieldingRootId,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
-        self.yielding_bif
+        let wrapper = self
+            .yielding_bif
             .as_mut()
-            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
-            .roots
-            .release(root)
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        wrapper.ensure_root_unpinned(root)?;
+        wrapper.roots.release(root)
     }
 
     /// Capture a selected cohort as opaque transaction-local pins.
@@ -57447,7 +57467,7 @@ fn resolve_dynamic_mfa_target(
     let owner = if let Some(server) = code_server {
         let current = server
             .lock()
-            .expect("code server lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .admit_current_module(target_module.atom());
         let Some(current) = current else {
             return DirectMfaTargetResolution::Absent;
@@ -57484,7 +57504,7 @@ fn resolve_direct_mfa_target(
     if let Some(server) = code_server {
         let current = server
             .lock()
-            .expect("code server lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .admit_current_module(target_module.atom());
         return match current {
             Some(callable) => {
@@ -57635,7 +57655,9 @@ fn selected_local_fun_info_name(
     code_server: Option<&Mutex<dreamvm_code_server::CodeServer>>,
 ) -> Option<erly_symbols::Atom> {
     let digest = metadata.new_uniq().copied()?;
-    let server = code_server?.lock().expect("code server lock poisoned");
+    let server = code_server?
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let entry = server.entry(metadata.module().atom())?;
     let resolve = |module: &ActivatedExecutionModule| {
         let resolution =
@@ -57713,7 +57735,9 @@ fn acquire_selected_local_fun_generation(
     let Some(server) = code_server else {
         return LocalFunGeneration::Unloaded;
     };
-    let guard = server.lock().expect("code server lock poisoned");
+    let guard = server
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     match guard.admit_local_fun_identity(metadata.module.atom(), metadata.new_uniq.as_ref()) {
         CallableGenerationAdmission::Callable(lease) => {
             LocalFunGeneration::Callable(ExecutionModuleOwner::callable(lease))
@@ -57734,19 +57758,17 @@ fn acquire_selected_local_fun_generation(
 /// closed; activated snapshots are never converted into execution authority.
 ///
 /// `None` means no generation of the module is current, which leaves the
-/// caller's existing autoload or `undef` handling in charge.
-///
-/// # Panics
-///
-/// Panics when the code-server mutex is poisoned, for the same reason
-/// other callable-generation acquisitions do.
+/// caller's existing autoload or `undef` handling in charge. A poisoned lock is
+/// recovered: a panic under the guard must not fail every later call.
 #[inline]
 fn acquire_external_fun_generation(
     module: &AtomIndex,
     code_server: Option<&Mutex<dreamvm_code_server::CodeServer>>,
 ) -> Option<ExecutionModuleOwner> {
     let server = code_server?;
-    let guard = server.lock().expect("code server lock poisoned");
+    let guard = server
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard
         .admit_current_module(module.atom())
         .map(ExecutionModuleOwner::callable)
@@ -67953,7 +67975,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Some(PurgeStart::Busy);
         }
         let prepared = {
-            let mut guard = server_arc.lock().expect("code server lock poisoned");
+            let mut guard = server_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let permission = match guard
                 .try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
             {
@@ -68143,7 +68167,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(server) = server_arc.as_ref() {
             let admission = server
                 .lock()
-                .expect("code server lock poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation);
             match admission {
                 dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => {
@@ -68213,7 +68237,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         let old_scan = match &server_arc {
             Some(server) => {
-                let guard = server.lock().expect("code server lock poisoned");
+                let guard = server
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard.old_code_scan_identity(&name)
             }
             None => None,
@@ -68300,7 +68326,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.callable_purge_token.take();
             return;
         };
-        let mut guard = server.lock().expect("code server lock poisoned");
+        let mut guard = server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(ResidentCodeMutationRetirement::Permission(permission)) =
             self.process.resident_code_mutation_retirement.as_ref()
         else {
@@ -68320,7 +68348,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.callable_purge_token.take();
             return false;
         };
-        let mut guard = server.lock().expect("code server lock poisoned");
+        let mut guard = server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(ResidentCodeMutationRetirement::Permission(permission)) =
             self.process.resident_code_mutation_retirement.as_ref()
         else {
@@ -68345,7 +68375,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let Some(server) = server else {
             return false;
         };
-        let guard = server.lock().expect("code server lock poisoned");
+        let guard = server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.validate_pending_callable_purge(token).is_ok()
     }
 
@@ -68363,7 +68395,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let Some(server) = server else {
             return false;
         };
-        let mut guard = server.lock().expect("code server lock poisoned");
+        let mut guard = server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(ResidentCodeMutationRetirement::Permission(permission)) =
             self.process.resident_code_mutation_retirement.as_ref()
         else {
@@ -68398,7 +68432,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let Some(server) = server else {
             return false;
         };
-        let guard = server.lock().expect("code server lock poisoned");
+        let guard = server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.validate_killing_callable_purge(token).is_ok()
     }
 
@@ -68972,7 +69008,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let root = ctx
                         .code_path
                         .as_deref()
-                        .map(|path| path.read().expect("code path lock poisoned"))
+                        .map(|path| {
+                            path.read()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        })
                         .as_deref()
                         .and_then(derive_otp_root_from_code_path);
                     init_get_arguments_entries(root.as_deref(), ctx.init_args.as_deref())
@@ -69008,7 +69047,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let root = ctx
                     .code_path
                     .as_deref()
-                    .map(|path| path.read().expect("code path lock poisoned"))
+                    .map(|path| {
+                        path.read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    })
                     .as_deref()
                     .and_then(derive_otp_root_from_code_path);
                 resolve_init_get_argument_answer(
@@ -69890,7 +69932,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let ctx = self.proc_ctx.as_deref()?;
         let path_arc = ctx.code_path.clone();
         let root = {
-            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
+            let path_guard = path_arc
+                .as_deref()
+                .map(|rw| rw.read().unwrap_or_else(std::sync::PoisonError::into_inner));
             resolve_dream_root(path_guard.as_deref())
         };
         let (service, caller) = self.proc_ctx.as_ref().and_then(|ctx| {
@@ -76557,9 +76601,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return Some(Arc::clone(module));
         }
-        ctx.code_server
-            .as_deref()
-            .and_then(|server| server.lock().unwrap().acquire_current_for_dispatch(name))
+        ctx.code_server.as_deref().and_then(|server| {
+            server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .acquire_current_for_dispatch(name)
+        })
     }
 
     /// Prepare the debugger breakpoint verdict through the original holder.
@@ -78046,7 +78093,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Callback admission checks binding separately; a present wrapper must
         // retain its own fallback instead of being autoloaded repeatedly.
         let module_present = if let Some(server) = ctx.code_server.as_ref() {
-            let server = server.lock().unwrap();
+            let server = server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             server.is_preloaded(module.atom()) || server.current_module(module.atom()).is_some()
         } else {
             modules.contains_key(&module)
@@ -92917,6 +92966,116 @@ mod tests {
     //
     // OTP rule: `is_loaded(M) == false -> not_loaded`
     // (code.erl:2094).
+    /// A panic under the VM-wide code-server lock must stay with the panicking
+    /// process: later calls and fun applications on every scheduler still
+    /// resolve through the same server.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn call_resolution_survives_a_poisoned_code_server() {
+        let atoms = Arc::new(make_atom_table());
+        let activation = TestCodeActivation::new(Arc::clone(&atoms));
+        let server = Arc::clone(&activation.server);
+        let poisoned = std::thread::spawn(move || {
+            let _guard = server.lock().expect("fresh lock");
+            panic!("simulated panic under the code-server guard");
+        })
+        .join();
+        assert!(poisoned.is_err());
+        assert!(activation.server.is_poisoned());
+
+        let module = atoms.intern("never_loaded").expect("atom");
+        assert!(acquire_external_fun_generation(&module, Some(&activation.server)).is_none());
+    }
+
+    #[test]
+    fn init_started_gate_survives_a_panicking_notification_callback() {
+        let gate = InitStartedGate::new();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<Option<()>, _> =
+                gate.prepare_notification(None, |_| panic!("callback panics under the gate lock"));
+        }));
+        assert!(unwound.is_err());
+
+        assert!(!gate.uses_relay_notifications());
+        assert!(gate.mark_started().is_empty());
+    }
+
+    /// Open snapshot and semantic-pair work pins its roots: releasing or
+    /// consuming one would leave the next collection's root visit with a
+    /// vacant slot.
+    #[test]
+    fn yielding_roots_named_by_open_work_cannot_be_released_or_taken() {
+        let proof = dreamvm_term::execution_word_proof();
+        let wrapper_generation = core::num::NonZeroU64::new(7).unwrap();
+        let root = |slot| {
+            dreamvm_error::YieldingRootId::from_resident_parts(
+                wrapper_generation,
+                slot,
+                core::num::NonZeroU64::MIN,
+            )
+        };
+        let slot = |value: i64| ResidentYieldingRootSlot {
+            generation: core::num::NonZeroU64::MIN,
+            value: Some(proof.small(value).unwrap()),
+            previous_free: None,
+            next_free: None,
+        };
+        let mut process = make_process();
+        process.yielding_bif = Some(ResidentYieldingBif {
+            continuation: None,
+            roots: ResidentYieldingRootSlab::from_slots(
+                wrapper_generation,
+                vec![slot(1), slot(2), slot(3), slot(4)],
+            )
+            .unwrap(),
+            origin: None,
+            trace_origin: None,
+            match_spec_origin: None,
+            match_spec_diagnostic_origin: None,
+            map_snapshots: ResidentYieldingMapSnapshotSlab {
+                wrapper_generation,
+                slots: vec![ResidentYieldingMapSnapshotSlot {
+                    generation: core::num::NonZeroU64::MIN,
+                    map: Some(root(0)),
+                    direction: dreamvm_error::YieldingMapSnapshotDirection::Forward,
+                    role: dreamvm_error::YieldingMapSnapshotRole::Association,
+                    checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint::initial(),
+                    position: 0,
+                    order: dreamvm_term::PreparedResidentMapSnapshotOrder::ExactKey,
+                    semantic_roots: Vec::new(),
+                    semantic_root_admission: None,
+                    semantics: dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace::new(),
+                    ready_entry: None,
+                    ready_has_more: None,
+                    postcollection_source_category_ordinal: None,
+                }],
+            },
+            semantic_pair: ResidentYieldingSemanticPair {
+                identity: Some((
+                    root(1),
+                    root(2),
+                    dreamvm_error::YieldingSemanticPurpose::ExactEquality,
+                )),
+                ..ResidentYieldingSemanticPair::new()
+            },
+            portable_hash: ResidentYieldingPortableHash::new(),
+            trace_change: None,
+            trace_admission: None,
+            trace_admission_retry: None,
+            parked_purpose: None,
+            _thread_bound: core::marker::PhantomData,
+        });
+
+        for pinned in [root(0), root(1), root(2)] {
+            assert_eq!(
+                process.release_resident_yielding_root(pinned),
+                Err(dreamvm_error::YieldingResumeFailure::InvalidRoot),
+                "{pinned:?} is named by open work"
+            );
+        }
+        assert_eq!(process.release_resident_yielding_root(root(3)), Ok(()));
+    }
+
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn code_module_status_not_loaded_for_unknown_module() {

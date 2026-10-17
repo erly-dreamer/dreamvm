@@ -55,6 +55,34 @@ oracles. Confirm temporary allocation removal with populated builders and
 multiple queued messages; any nontrivial performance trade needs matched
 release A/A and interleaved A/B evidence.
 
+### Bound the label table by the Code header's label count
+
+`dreamvm-ir`'s `LabelOffsets::insert` grows a dense `Vec<usize>` to
+`label + 1` slots for whatever label number lowering or the relocatable decoder
+hands it. A corrupted `label` operand (for example `label 4294967280`) asks for
+about 34 GiB: the allocation aborts the process or faults the VM into the OOM
+killer, where OTP returns `{error, badfile}`. OTP bounds every label by the
+`Code` chunk header's label count (`beam/jit/asm_load.c` and `emu/emu_load.c`:
+"invalid label num").
+
+Carry the header count end to end, then reject `n == 0 || n >= label_count`
+before inserting:
+
+- `dreamvm-loader` reads `NumLabels` (bytes 12..16 of the `Code` chunk, the
+  value `erly-beam-disasm`'s `executable_code_header` already validates and
+  returns) into a new `ModuleRepr` field. About twenty test and fixture
+  constructors build `ModuleRepr` literals.
+- `dreamvm-ir::lower` rejects out-of-range definitions with a typed `IrError`.
+- The relocatable schema persists the count (a schema-version bump), and
+  `Decoder::module` applies the same bound before building `LabelOffsets`
+  with a `RelocatableCodecError`, so a checksum-valid foreign payload cannot
+  abort the process either.
+
+The bound must come from the header. The decoded instruction count is not a
+sound substitute: compiler passes leave label numbering sparse, and a stricter
+rule than OTP's would reject modules OTP loads. Duplicate definitions are
+already rejected at lowering (`IrError::DuplicateLabel`).
+
 ### xtask and test-support consolidation
 
 Verified duplication that survives the shared `workspace_root`, `toml_escape`,
