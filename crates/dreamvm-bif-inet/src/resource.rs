@@ -3475,7 +3475,7 @@ pub fn spawn_socket_reader(
                 // parked. Re-frame any raw remainder now, before waiting for
                 // fresh network bytes, preserving the established ssh-critical
                 // active reactivation behavior.
-                let outcome = drain_active_frames(&inner, &[], &tx);
+                let outcome = drain_active_frames_locked(&inner, &[], &tx).await;
                 if outcome.packet_error {
                     inner.finish_packet_too_large(IoErrorDelivery::ActiveReader);
                     let _ = publish_active_terminal(&inner, &tx);
@@ -3550,7 +3550,7 @@ pub fn spawn_socket_reader(
                 },
                 _ = rearm.notified() => {
                     let Some(_activity) = admit_active_reader_work(&inner).await else { break; };
-                    let outcome = drain_active_frames(&inner, &[], &tx);
+                    let outcome = drain_active_frames_locked(&inner, &[], &tx).await;
                     if outcome.packet_error {
                         inner.finish_packet_too_large(IoErrorDelivery::ActiveReader);
                         let _ = publish_active_terminal(&inner, &tx);
@@ -3612,7 +3612,7 @@ pub fn spawn_socket_reader(
                     // live (a mid-stream `setopts({packet, _})` takes effect on
                     // the next frame), and framing stops at the active-mode
                     // budget so any remainder is held raw for a later re-frame.
-                    let outcome = drain_active_frames(&inner, &buf[..n], &tx);
+                    let outcome = drain_active_frames_locked(&inner, &buf[..n], &tx).await;
                     if outcome.packet_error {
                         inner.finish_packet_too_large(IoErrorDelivery::ActiveReader);
                         let _ = publish_active_terminal(&inner, &tx);
@@ -3697,6 +3697,16 @@ fn observe_active_frame_publication() {
     }
 }
 
+/// Lock the socket's buffer, waiting for any holder, and drain one pass.
+async fn drain_active_frames_locked(
+    inner: &SocketInner,
+    new_bytes: &[u8],
+    tx: &std::sync::mpsc::Sender<dreamvm_resources::socket_delivery::SocketMessage>,
+) -> DrainOutcome {
+    let mut leftover = inner.recv_buf.lock().await;
+    drain_active_frames(inner, &mut leftover, new_bytes, tx)
+}
+
 /// Frame the socket's buffered stream (any `recv_buf` remainder plus
 /// `new_bytes`) under its *current* packet / mode options, pushing one
 /// [`SocketMessage`] per complete frame, but only up to the current
@@ -3732,10 +3742,18 @@ fn observe_active_frame_publication() {
 /// [`SocketInner::active_budget`]). A budget of `0` (passive / exhausted)
 /// buffers `new_bytes` raw and delivers nothing.
 ///
+/// `leftover` is the socket's locked [`SocketInner::recv_buf`]. The caller
+/// awaits that lock, so this pass never loses or misframes bytes to a
+/// contended buffer. The wait is bounded because every holder either also
+/// holds the read half (which the reader owns here, so it is not running) or
+/// keeps the lock for a synchronous span with no `.await` (the buffered-frame
+/// fast path and the passive receives' pre-read extraction).
+///
 /// OTP: `tcp_deliver` frames each complete packet out of the driver's
 /// accumulation buffer in active mode exactly as the passive path does.
 fn drain_active_frames(
     inner: &SocketInner,
+    leftover: &mut Vec<u8>,
     new_bytes: &[u8],
     tx: &std::sync::mpsc::Sender<dreamvm_resources::socket_delivery::SocketMessage>,
 ) -> DrainOutcome {
@@ -3772,57 +3790,6 @@ fn drain_active_frames(
     let budget = inner.active_budget.load(Ordering::SeqCst);
     let unlimited = budget < 0;
 
-    // The reader owns the read half exclusively in active mode, so no passive
-    // `recv` (the only other `recv_buf` user) runs concurrently; `try_lock`
-    // therefore normally succeeds. The callback gate above can briefly wait
-    // for synchronous SETOPTS; neither guard crosses an await. Buffer access
-    // itself remains nonblocking.
-    // The only other holder is the scheduler's synchronous buffered-frame
-    // fast path, which keeps the lock for a few instructions; wait it out
-    // rather than stranding bytes this pass has already read.
-    let locked = (0..64).find_map(|_| {
-        inner.recv_buf.try_lock().ok().or_else(|| {
-            std::thread::yield_now();
-            None
-        })
-    });
-    let mut leftover = match locked {
-        Some(g) => g,
-        None => {
-            // Every passive receive takes the read half before `recv_buf`, so a
-            // reader with bytes to drain finds the buffer uncontended and this
-            // arm is reached only if the wait above gives out. Never block the
-            // reactor, and never drop bytes already read: ship them raw.
-            if budget == 0 && new_bytes.is_empty() {
-                return DrainOutcome {
-                    alive: true,
-                    delivered: false,
-                    packet_error: false,
-                };
-            }
-            let message = if deliver_term {
-                SocketMessage::Data(dreamvm_alloc::with_current_category(
-                    dreamvm_alloc::AllocationCategory::Binary,
-                    || new_bytes.to_vec(),
-                ))
-            } else {
-                port_data_message(
-                    dreamvm_alloc::with_current_category(
-                        dreamvm_alloc::AllocationCategory::Binary,
-                        || new_bytes.to_vec(),
-                    ),
-                    binary_mode,
-                    header,
-                )
-            };
-            consume_active_frame_credit(inner);
-            return DrainOutcome {
-                alive: send_active_message(inner, tx, message).is_ok(),
-                delivered: true,
-                packet_error: false,
-            };
-        }
-    };
     dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Binary, || {
         leftover.extend_from_slice(new_bytes)
     });
@@ -3847,7 +3814,7 @@ fn drain_active_frames(
     // is byte-identical to the historical `Data(new_bytes)` shape; when a prior
     // framing mode left a raw remainder, this flushes it under the new options.
     let Some(mode) = frame_mode else {
-        let data: Vec<u8> = std::mem::take(&mut leftover);
+        let data: Vec<u8> = std::mem::take(leftover);
         if data.is_empty() {
             // A re-arm with nothing buffered: nothing to deliver.
             return DrainOutcome {
@@ -3897,7 +3864,7 @@ fn drain_active_frames(
                     dreamvm_alloc::AllocationCategory::Binary,
                     || {
                         try_extract_frame_limited(
-                            &mut leftover,
+                            leftover,
                             &FrameMode::Http { binary },
                             b'\n',
                             packet_size,
@@ -3972,7 +3939,7 @@ fn drain_active_frames(
                 }
                 let frame = match dreamvm_alloc::with_current_category(
                     dreamvm_alloc::AllocationCategory::Binary,
-                    || try_extract_frame_limited(&mut leftover, &other, line_delim, packet_size),
+                    || try_extract_frame_limited(leftover, &other, line_delim, packet_size),
                 ) {
                     Ok(Some(frame)) => frame,
                     Ok(None) => break,
@@ -7093,7 +7060,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
         let (tx, _rx) = std::sync::mpsc::channel();
-        drain_active_frames(&inner, b"ab", &tx);
+        drain_active_frames_locked(&inner, b"ab", &tx).await;
         assert_eq!(
             &*inner
                 .recv_buf
@@ -7105,6 +7072,31 @@ mod tests {
 
         waiting.abort();
         drop(half);
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_a_contended_buffer_and_keeps_the_framing() {
+        use dreamvm_resources::socket_delivery::ActiveMode;
+
+        let inner = loopback_inner().await;
+        *inner.packet_mode.lock().expect("packet mode") = PacketMode::Named("line".to_string());
+        inner.arm_budget(ActiveMode::True);
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        // The buffered-frame fast path holds the lock for a synchronous span.
+        let held = inner.recv_buf.lock().await;
+        let mut drain = Box::pin(drain_active_frames_locked(&inner, b"one\ntwo\n", &tx));
+        let pending = tokio::time::timeout(std::time::Duration::from_millis(50), &mut drain).await;
+        assert!(pending.is_err(), "the drain waits instead of giving up");
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing is shipped unframed meanwhile"
+        );
+
+        drop(held);
+        let outcome = drain.await;
+        assert!(outcome.alive && outcome.delivered);
+        assert_eq!(rx.try_iter().count(), 2, "both lines arrive as two frames");
     }
 
     #[tokio::test]
@@ -7824,7 +7816,11 @@ mod tests {
             // byte-output messages count their body, not a packet prefix.
             let (tx, rx) = std::sync::mpsc::channel();
             server.arm_budget(dreamvm_resources::socket_delivery::ActiveMode::True);
-            assert!(drain_active_frames(&server, b"term", &tx).alive);
+            assert!(
+                drain_active_frames_locked(&server, b"term", &tx)
+                    .await
+                    .alive
+            );
             assert!(matches!(
                 rx.recv().expect("term event"),
                 dreamvm_resources::socket_delivery::SocketMessage::FramedList(_)
@@ -7833,7 +7829,11 @@ mod tests {
             server
                 .deliver_term
                 .store(0, std::sync::atomic::Ordering::Relaxed);
-            assert!(drain_active_frames(&server, b"port", &tx).alive);
+            assert!(
+                drain_active_frames_locked(&server, b"port", &tx)
+                    .await
+                    .alive
+            );
             assert!(matches!(
                 rx.recv().expect("port event"),
                 dreamvm_resources::socket_delivery::SocketMessage::PortData { .. }
@@ -7876,7 +7876,7 @@ mod tests {
                 "line" => b"request\nnext\n",
                 _ => b"GET / HTTP/1.1\r\nHost: localhost\r\n",
             };
-            let outcome = drain_active_frames(&inner, bytes, &tx);
+            let outcome = drain_active_frames_locked(&inner, bytes, &tx).await;
             assert!(outcome.alive && outcome.delivered);
             assert_eq!(
                 inner.active_budget.load(Ordering::SeqCst),
@@ -7911,7 +7911,11 @@ mod tests {
                     original.arm_budget(mode);
                 }));
             });
-            assert!(drain_active_frames(&inner, b"first\nsecond\n", &tx).alive);
+            assert!(
+                drain_active_frames_locked(&inner, b"first\nsecond\n", &tx)
+                    .await
+                    .alive
+            );
             let expected = if mode == ActiveMode::Once {
                 0
             } else {
@@ -7928,7 +7932,7 @@ mod tests {
                 assert!(rx.try_recv().is_err());
                 assert_eq!(&*inner.recv_buf.lock().await, b"second\n");
                 if mode != ActiveMode::Passive {
-                    assert!(drain_active_frames(&inner, &[], &tx).delivered);
+                    assert!(drain_active_frames_locked(&inner, &[], &tx).await.delivered);
                     assert!(rx.try_recv().is_ok());
                     assert_eq!(
                         inner.active_budget.load(Ordering::SeqCst),
@@ -7955,7 +7959,7 @@ mod tests {
                 "line" => b"request\n",
                 _ => b"GET / HTTP/1.1\r\n",
             };
-            assert!(!drain_active_frames(&inner, bytes, &tx).alive);
+            assert!(!drain_active_frames_locked(&inner, bytes, &tx).await.alive);
             assert_eq!(inner.active_budget.load(Ordering::SeqCst), 0);
             assert!(inner.recv_buf.lock().await.is_empty());
         }
