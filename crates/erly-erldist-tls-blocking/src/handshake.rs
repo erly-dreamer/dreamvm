@@ -357,6 +357,9 @@ fn run_initiator_dist_handshake(
                     assigned_identity = Some((name, creation));
                     events.extend(handshake.resolve_dynamic_name(true));
                 }
+                HandshakeEvent::CookieSelection { .. } => {
+                    unreachable!("blocking adapter does not defer accept-cookie selection")
+                }
                 HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch { .. }
                 | HandshakeEvent::CookieEncodingError { .. }
@@ -669,6 +672,9 @@ fn run_acceptor_dist_handshake(
             // Call the handler to derive and assign the name, or reject with
             // not_allowed if no assigner is configured.
             // Reference: dist_util.erl recv_name/1, DFLAG_NAME_ME handling.
+            HandshakeEvent::CookieSelection { .. } => {
+                unreachable!("blocking adapter does not defer accept-cookie selection")
+            }
             HandshakeEvent::DynamicPeerName { host, .. } => {
                 handle_dynamic_peer_name_tls(&mut stream, &mut handshake, options, host)?;
             }
@@ -746,6 +752,9 @@ fn run_acceptor_dist_handshake(
                 // here in the main read loop the state machine has already
                 // advanced past AwaitingDynamicNameAssignment, so this arm
                 // is unreachable in practice.
+                HandshakeEvent::CookieSelection { .. } => {
+                    unreachable!("blocking adapter does not defer accept-cookie selection")
+                }
                 HandshakeEvent::DynamicPeerName { host, .. } => {
                     handle_dynamic_peer_name_tls(&mut stream, &mut handshake, options, host)?;
                 }

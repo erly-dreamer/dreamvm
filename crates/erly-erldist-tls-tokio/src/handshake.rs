@@ -358,6 +358,9 @@ where
                     assigned_identity = Some((name, creation));
                     events.extend(handshake.resolve_dynamic_name(true));
                 }
+                HandshakeEvent::CookieSelection { .. } => {
+                    unreachable!("initiator does not request accept-cookie selection")
+                }
                 HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch { .. }
                 | HandshakeEvent::CookieEncodingError { .. }
@@ -438,13 +441,14 @@ where
     full_frame.extend_from_slice(&frame_body);
 
     let mut handshake = Handshake::accept(local.clone(), cookie, framing);
-    if let Some(resolver) = &accept_options.cookie_resolver {
-        handshake = handshake.with_accept_cookie_resolver(resolver.clone());
+    if accept_options.cookie_resolver.is_some() {
+        handshake = handshake.with_deferred_accept_cookie();
     }
 
     // Feed the initial send_name frame.
     let events = handshake.feed_bytes(&full_frame);
-    for event in events {
+    let mut pending = VecDeque::from(events);
+    while let Some(event) = pending.pop_front() {
         match event {
             HandshakeEvent::WriteBytes(bytes) => {
                 time::timeout(hs_timeout, stream.write_all(&bytes))
@@ -493,20 +497,37 @@ where
                 "WaitPending cannot fire from AwaitingName; \
                  only emitted after challenge_reply on the up_pending path"
             ),
+            HandshakeEvent::CookieSelection { peer } => {
+                let resolver = accept_options
+                    .cookie_resolver
+                    .as_ref()
+                    .expect("deferred cookie selection requires its admitted resolver");
+                let result = time::timeout(hs_timeout, resolver(peer))
+                    .await
+                    .map_err(|_| TlsDistTokioError::Timeout {
+                        stage: TimeoutStage::AcceptCookieResolution,
+                    })?;
+                let failure = result.as_ref().err().copied();
+                pending.extend(handshake.resolve_accept_cookie(result));
+                if let Some(source) = failure {
+                    return Err(TlsDistTokioError::CookieResolution { source });
+                }
+            }
             // F-0001: DynamicPeerName fires from AwaitingName when the
             // initiator sets DFLAG_NAME_ME. The SM pauses in
             // AwaitingDynamicNameAssignment until assign_dynamic_peer is
             // called. Silently discarding the event leaves the SM permanently
             // paused and the stream.read() below blocks forever.
             HandshakeEvent::DynamicPeerName { host, .. } => {
-                handle_dynamic_peer_name_tls(
-                    &mut stream,
-                    &mut handshake,
-                    hs_timeout,
-                    dynamic_name_assigner,
-                    host,
-                )
-                .await?;
+                pending.extend(
+                    handle_dynamic_peer_name_tls(
+                        &mut stream,
+                        &mut handshake,
+                        dynamic_name_assigner,
+                        host,
+                    )
+                    .await?,
+                );
             }
         }
     }
@@ -528,7 +549,8 @@ where
         }
 
         let events = handshake.feed_bytes(&read_buf[..n]);
-        for event in events {
+        let mut pending = VecDeque::from(events);
+        while let Some(event) = pending.pop_front() {
             match event {
                 HandshakeEvent::WriteBytes(bytes) => {
                     time::timeout(hs_timeout, stream.write_all(&bytes))
@@ -578,17 +600,32 @@ where
                                  needs to be implemented (see erly-erldist-tokio for the pattern).",
                     });
                 }
-                // F-0001: same as above -- assign_dynamic_peer must be called
-                // or the SM stays paused and the next read blocks forever.
+                HandshakeEvent::CookieSelection { peer } => {
+                    let resolver = accept_options
+                        .cookie_resolver
+                        .as_ref()
+                        .expect("deferred cookie selection requires its admitted resolver");
+                    let result = time::timeout(hs_timeout, resolver(peer))
+                        .await
+                        .map_err(|_| TlsDistTokioError::Timeout {
+                            stage: TimeoutStage::AcceptCookieResolution,
+                        })?;
+                    let failure = result.as_ref().err().copied();
+                    pending.extend(handshake.resolve_accept_cookie(result));
+                    if let Some(source) = failure {
+                        return Err(TlsDistTokioError::CookieResolution { source });
+                    }
+                }
                 HandshakeEvent::DynamicPeerName { host, .. } => {
-                    handle_dynamic_peer_name_tls(
-                        &mut stream,
-                        &mut handshake,
-                        hs_timeout,
-                        dynamic_name_assigner,
-                        host,
-                    )
-                    .await?;
+                    pending.extend(
+                        handle_dynamic_peer_name_tls(
+                            &mut stream,
+                            &mut handshake,
+                            dynamic_name_assigner,
+                            host,
+                        )
+                        .await?,
+                    );
                 }
             }
         }
@@ -800,10 +837,9 @@ pub(crate) fn accept_opts_as_connect_opts(
 async fn handle_dynamic_peer_name_tls<S>(
     stream: &mut TlsStream<S>,
     handshake: &mut erly_erldist::Handshake,
-    hs_timeout: std::time::Duration,
     assigner: Option<&DynamicNameAssigner>,
     host: String,
-) -> Result<(), TlsDistTokioError>
+) -> Result<Vec<HandshakeEvent>, TlsDistTokioError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
@@ -819,41 +855,7 @@ where
         return Err(TlsDistTokioError::DynamicPeerNameNotAllowed);
     };
 
-    // Feed the assignment back into the SM. assign_dynamic_peer transitions
-    // from AwaitingDynamicNameAssignment and emits the WriteBytes frames the
-    // acceptor must send to the initiator.
-    for event in handshake.assign_dynamic_peer(name, creation) {
-        match event {
-            HandshakeEvent::WriteBytes(bytes) => {
-                time::timeout(hs_timeout, stream.write_all(&bytes))
-                    .await
-                    .map_err(|_| TlsDistTokioError::Timeout {
-                        stage: TimeoutStage::AcceptHandshakeWrite,
-                    })?
-                    .map_err(TlsDistTokioError::Write)?;
-            }
-            HandshakeEvent::Closed { reason } => {
-                return Err(map_close_reason(reason));
-            }
-            HandshakeEvent::AuthFailed { stage } => {
-                return Err(TlsDistTokioError::AuthFailed { stage });
-            }
-            HandshakeEvent::MissingMandatoryFlag { flag } => {
-                return Err(TlsDistTokioError::MissingMandatoryFlags {
-                    missing: DFlags::from_bits(flag.bits()),
-                });
-            }
-            HandshakeEvent::UnsupportedVersion { peer_supports } => {
-                return Err(TlsDistTokioError::PeerVersionTooOld { peer_supports });
-            }
-            HandshakeEvent::FlagNegotiationFailed { .. } => {}
-            other => unreachable!(
-                "assign_dynamic_peer cannot emit {other:?}; \
-                 sans-io contract: WriteBytes or terminal errors only"
-            ),
-        }
-    }
-    Ok(())
+    Ok(handshake.assign_dynamic_peer(name, creation))
 }
 
 /// Encode a dist-handshake `not_allowed` status frame using Packet4

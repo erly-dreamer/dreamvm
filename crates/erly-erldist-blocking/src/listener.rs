@@ -357,6 +357,9 @@ impl DistListener {
                     // WaitPending: only emitted on the up_pending path; not
                     // expected in the DistListener acceptor loop.
                     HandshakeEvent::WaitPending { .. } => {}
+                    HandshakeEvent::CookieSelection { .. } => {
+                        unreachable!("blocking adapter does not defer accept-cookie selection")
+                    }
                     HandshakeEvent::DynamicPeerName { host, .. } => {
                         handle_dynamic_peer_name(
                             &mut stream,
@@ -479,6 +482,9 @@ impl DistListener {
                     "WaitPending cannot fire from AwaitingName; \
                      only emitted after challenge_reply on the up_pending path"
                 ),
+                HandshakeEvent::CookieSelection { .. } => {
+                    unreachable!("blocking adapter does not defer accept-cookie selection")
+                }
                 HandshakeEvent::DynamicPeerName { host, .. } => {
                     handle_dynamic_peer_name(
                         stream,

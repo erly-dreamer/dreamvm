@@ -156,6 +156,14 @@ pub enum TlsDistTokioError {
         reason: CloseReason,
     },
 
+    /// The original cookie source rejected selection before the challenge.
+    #[error("distribution cookie selection failed: {source}")]
+    CookieResolution {
+        /// Typed failure without cookie data or construction-cookie fallback.
+        #[source]
+        source: erly_erldist::CookieResolverError,
+    },
+
     /// Cookie digest mismatch; the peer used a different cookie.
     #[error("authentication failed at {stage} stage (bad cookie)")]
     AuthFailed {

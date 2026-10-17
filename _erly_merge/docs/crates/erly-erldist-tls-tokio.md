@@ -30,7 +30,7 @@ the same sans-io distribution codec and rustls chain validation.
 
 ```rust
 pub use erly_erldist::{
-    AcceptCookieResolver, DistMessage, DistEvent, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason,
+    AcceptCookieFuture, AcceptCookieResolver, DistMessage, DistEvent, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason,
     Connection, DFlag, DFlags, DistError, HandshakeIdentity, HandshakeRole,
     LocalAsyncAdapter, MonitorTarget, PeerInfo,
 };
@@ -311,6 +311,7 @@ pub enum TlsDistTokioError {
     Write(#[source] io::Error),
     Read(#[source] io::Error),
     Timeout { stage: TimeoutStage },
+    CookieResolution { source: CookieResolverError },
     TlsHandshakeIo(#[source] io::Error),
     InvalidSni { hostname: String },
     TlsCertVerification(#[source] VerifyError),
@@ -352,8 +353,12 @@ transports pattern-match on identical stage names.
 ### What's in v0.1
 
 Inbound options accept the same `AcceptCookieResolver` as the plaintext Tokio
-adapter. The canonical distribution handshake resolves it once at its
-name-known challenge boundary, after dynamic-name assignment when needed.
+adapter. The canonical distribution handshake pauses at its name-known
+challenge boundary, after dynamic-name assignment when needed. The TLS adapter
+awaits selection once under the handshake timeout and resumes that same machine.
+Typed rejection exposes `CookieResolution` without challenge publication or
+bind-time fallback. Dropping this future cannot resume a retired handshake;
+already admitted resolver work follows its own cancellation contract.
 An absent answer retains the configured cookie, while an explicit empty answer
 still performs challenge authentication. The selected cookie remains fixed for
 reply and ack. TLS certificate policy and verification order are unchanged;

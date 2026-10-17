@@ -33,7 +33,8 @@ use crate::handshake::run_acceptor_dist_handshake;
 
 /// Options for [`bind`] and [`TlsDistListener::accept`].
 pub struct TlsAcceptOptions {
-    /// Resolve the inbound peer's cookie immediately before its challenge.
+    /// Await the inbound peer's cookie immediately before its challenge.
+    /// Dropping the handshake drops this future without resuming its core.
     /// `None` keeps the construction cookie; a resolver returning `Some("")`
     /// selects ordinary authentication with the empty cookie.
     pub cookie_resolver: Option<erly_erldist::AcceptCookieResolver>,

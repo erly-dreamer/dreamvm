@@ -340,6 +340,9 @@ fn run_handshake(
                 // DynamicPeerName: only emitted on the acceptor path when the
                 // peer sends a DFLAG_NAME_ME send_name; not expected on the
                 // initiator path.
+                HandshakeEvent::CookieSelection { .. } => {
+                    unreachable!("blocking adapter does not defer accept-cookie selection")
+                }
                 HandshakeEvent::DynamicPeerName { .. } => {}
             }
         }
@@ -609,6 +612,9 @@ pub(crate) fn run_acceptor_state_machine_inner(
                 "WaitPending cannot fire from AwaitingName; \
                  only emitted after challenge_reply on the up_pending path"
             ),
+            HandshakeEvent::CookieSelection { .. } => {
+                unreachable!("blocking adapter does not defer accept-cookie selection")
+            }
             HandshakeEvent::DynamicPeerName { host, .. } => {
                 handle_dynamic_peer_name(
                     &mut stream,
@@ -688,6 +694,9 @@ pub(crate) fn run_acceptor_state_machine_inner(
                 // WaitPending: only emitted on the up_pending path; not
                 // expected on the normal acceptor path.
                 HandshakeEvent::WaitPending { .. } => {}
+                HandshakeEvent::CookieSelection { .. } => {
+                    unreachable!("blocking adapter does not defer accept-cookie selection")
+                }
                 HandshakeEvent::DynamicPeerName { host, .. } => {
                     handle_dynamic_peer_name(
                         &mut stream,
@@ -866,6 +875,9 @@ fn run_up_pending_state_machine_inner(
                 "WaitPending cannot fire from AwaitingName; \
                  only emitted after challenge_reply on the up_pending path"
             ),
+            HandshakeEvent::CookieSelection { .. } => {
+                unreachable!("blocking adapter does not defer accept-cookie selection")
+            }
             HandshakeEvent::DynamicPeerName { host, .. } => {
                 handle_dynamic_peer_name(
                     &mut stream,
@@ -953,6 +965,9 @@ fn run_up_pending_state_machine_inner(
                     return Err(DistBlockingError::MissingMandatoryFlags {
                         missing: missing_flags,
                     });
+                }
+                HandshakeEvent::CookieSelection { .. } => {
+                    unreachable!("blocking adapter does not defer accept-cookie selection")
                 }
                 HandshakeEvent::DynamicPeerName { host, .. } => {
                     handle_dynamic_peer_name(

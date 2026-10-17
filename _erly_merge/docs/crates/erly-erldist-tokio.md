@@ -28,7 +28,7 @@ I/O driver.
 ```rust
 // Re-exports from erly-erldist.
 pub use erly_erldist::{
-    AcceptCookieResolver, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection,
+    AcceptCookieFuture, AcceptCookieResolver, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection,
     DFlag, DFlags, DistError, DistEvent, DistMessage, EnqueueError,
     HandshakeIdentity, HandshakeRole, LocalAsyncAdapter, MonitorTarget,
     NodeDownReason, PeerInfo, TrafficObserver,
@@ -274,7 +274,7 @@ pub enum AcceptDecision { Accept, AllowSimultaneous, Refuse, NotAllowed, UpPendi
 pub enum TimeoutStage {
     Connect, Write, Read,
     HandshakeWrite, HandshakeRead,
-    AcceptHandshakeWrite, AcceptHandshakeRead,
+    AcceptHandshakeWrite, AcceptHandshakeRead, AcceptCookieResolution,
     HealthCheck,
 }
 
@@ -337,6 +337,7 @@ pub enum DistTokioError {
     Write(io::Error),
     Read(io::Error),
     Timeout { stage: TimeoutStage },
+    CookieResolution { source: CookieResolverError },
     ClosedDuringHandshake { reason: CloseReason },
     AuthFailed { stage: AuthStage },
     PeerVersionTooOld { peer_supports: Option<u16> },
@@ -364,22 +365,23 @@ pub enum DistTokioError {
 }
 ```
 
-`TimeoutStage` mirrors `erly_erldist_blocking::TimeoutStage`
-variant-for-variant: `Connect`, `Write`, `Read`, `HandshakeWrite`,
-`HandshakeRead`, `AcceptHandshakeWrite`, `AcceptHandshakeRead`,
-`HealthCheck`. The two enums live in separate crates
-(`erly-erldist-tokio` has no runtime dep on the blocking sibling),
-so the type is defined locally rather than re-exported.
+`TimeoutStage` retains the blocking adapter's transport stages and adds
+`AcceptCookieResolution` for awaiting a name-qualified cookie owner. The enums
+remain local because the async crate has no runtime dependency on its blocking
+sibling.
 
 ### What's in v0.1
 
-Inbound options can supply a cookie resolver. The original sans-io handshake
-calls it once with the final validated or assigned peer name immediately before
-its challenge, including simultaneous and accepted `alive` paths. `None` keeps
+Inbound options can supply an async cookie resolver. The original sans-io
+handshake pauses before its challenge and emits the final validated or assigned
+peer name, including simultaneous and accepted `alive` paths. The adapter awaits
+that resolver once under the handshake timeout and resumes the same machine. `None` keeps
 the bind-time cookie; an explicit empty result retains ordinary authentication.
 A typed `CookieResolverError` rejects that handshake before challenge
 publication and never selects the bind-time cookie as a substitute.
-All TCP listener and generic stream paths pass through that same owner. Debug
+Dropping the adapter future drops the pending handshake and cannot resume it
+later; cancellation of work admitted by the resolver follows that owner's
+contract. All TCP listener and generic stream paths use this same boundary. Debug
 output reports only whether a resolver is configured.
 
 - Async TCP connect with optional timeout.

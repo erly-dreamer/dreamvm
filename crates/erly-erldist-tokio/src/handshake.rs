@@ -391,6 +391,9 @@ where
                 HandshakeEvent::AcceptorUpPending { .. } => {}
                 HandshakeEvent::WaitPending { .. } => {}
                 HandshakeEvent::DynamicPeerName { .. } => {}
+                HandshakeEvent::CookieSelection { .. } => {
+                    unreachable!("the initiator never requests an acceptor cookie selection")
+                }
             }
         }
     };
@@ -555,8 +558,8 @@ where
 {
     let hs_timeout = options.handshake_timeout;
     let mut handshake = Handshake::accept(local.clone(), cookie, Framing::Packet2);
-    if let Some(resolver) = &options.cookie_resolver {
-        handshake = handshake.with_accept_cookie_resolver(resolver.clone());
+    if options.cookie_resolver.is_some() {
+        handshake = handshake.with_deferred_accept_cookie();
     }
     match mode {
         AcceptorMode::Normal => {}
@@ -661,6 +664,22 @@ where
                 *missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
             }
             HandshakeEvent::Closed { reason } => return Err(map_close_reason(reason)),
+            HandshakeEvent::CookieSelection { peer } => {
+                let resolver = options
+                    .cookie_resolver
+                    .as_ref()
+                    .expect("deferred cookie selection requires its admitted resolver");
+                let result = time::timeout(hs_timeout, resolver(peer))
+                    .await
+                    .map_err(|_| DistTokioError::Timeout {
+                        stage: TimeoutStage::AcceptCookieResolution,
+                    })?;
+                let failure = result.as_ref().err().copied();
+                pending.extend(handshake.resolve_accept_cookie(result));
+                if let Some(source) = failure {
+                    return Err(DistTokioError::CookieResolution { source });
+                }
+            }
             HandshakeEvent::DynamicPeerName { host, .. } => {
                 let Some(assigner) = options.dynamic_name_assigner.as_ref() else {
                     let status_frame = encode_status_frame(b"not_allowed");
