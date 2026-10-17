@@ -73,8 +73,6 @@ classic-accept-poll-bench = ["beam"]
 callback-ancestry-bench = ["beam"]
 callback-ancestry-walk = ["beam"]
 native-caller-reverse = ["beam"]
-# Direct owning-crate experiment for canonical source-order map sorting.
-canonical-map-sort-swap = ["beam"]
 # Private real-BEAM Jiffy [return_maps] consumer for canonical map sorting.
 canonical-map-sort-consumer = ["beam", "dreamvm-test-harness/runtime"]
 # Private complete-consumer process-info collection policy; no forwarding.

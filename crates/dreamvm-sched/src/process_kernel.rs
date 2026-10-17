@@ -60874,10 +60874,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                     }
                     start = end;
                 }
-                #[cfg(feature = "canonical-map-sort-swap")]
                 std::mem::swap(&mut indices, &mut scratch);
-                #[cfg(not(feature = "canonical-map-sort-swap"))]
-                indices.copy_from_slice(&scratch);
                 width = stride;
             }
             let mut read = 0usize;
