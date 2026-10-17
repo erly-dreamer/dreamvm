@@ -697,6 +697,10 @@ impl SelectedUnicodeContinuation {
                 binary.offset += take;
                 self.stack[index].binary = Some(binary);
                 *work += take;
+            })
+            .map_err(|failure| match failure {
+                YieldingResumeFailure::Allocation => YieldingResumeFailure::Projection,
+                other => other,
             })?
             .ok_or(YieldingResumeFailure::Projection)?;
         Ok(())
