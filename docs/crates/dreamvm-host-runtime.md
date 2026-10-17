@@ -1290,6 +1290,15 @@ private auth protocol. Recognized non-atom raw call payloads, legacy
 The current legacy branch stops with `not_supported`; this is a remaining
 compatibility gap rather than a supported replacement policy.
 
+The full raw-cookie round-trip control also requires successful external GC
+of the auth process. Its current native holder refuses that system task with
+`false`, unlike the original BEAM auth owner. Compound peer updates hit the
+persistent Store's exclusive cohort-retention check while the request still
+retains the same source backing. These are actual compatibility failures,
+not an allowance to return a synthetic GC success or weaken Store ownership.
+The managed boundary must move to the original loaded auth/gen_server state
+and its real child-owned cookie table; unmanaged native hosts remain separate.
+
 Custom registrar callbacks require their own original-caller qualification;
 supervising `start_link/0` alone does not qualify `register_node/3` execution.
 
