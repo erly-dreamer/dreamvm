@@ -213,18 +213,12 @@ impl SystemFlagState {
     ///
     /// Returns the render callback's error without changing the destination.
     ///
-    /// # Panics
-    ///
-    /// Panics if the system-logger lock is poisoned.
     pub fn commit_system_logger_after<R, E>(
         &self,
         next: SystemLoggerDestination,
         render: impl FnOnce(&SystemLoggerDestination) -> Result<R, E>,
     ) -> Result<R, E> {
-        let mut current = self
-            .system_logger
-            .lock()
-            .expect("system_logger lock poisoned");
+        let mut current = self.lock_system_logger();
         let result = render(&current)?;
         *current = next;
         Ok(result)
@@ -232,33 +226,28 @@ impl SystemFlagState {
 
     /// Atomically replace the destination for the emulator's dead-PID reset.
     ///
-    /// # Panics
-    ///
-    /// Panics if the system-logger lock is poisoned.
     pub fn swap_system_logger_destination(
         &self,
         next: SystemLoggerDestination,
     ) -> SystemLoggerDestination {
-        std::mem::replace(
-            &mut *self
-                .system_logger
-                .lock()
-                .expect("system_logger lock poisoned"),
-            next,
-        )
+        std::mem::replace(&mut *self.lock_system_logger(), next)
     }
 
     /// Capture the exact rootless destination selected for a report or BIF.
     ///
-    /// # Panics
-    ///
-    /// Panics if the system-logger lock is poisoned.
     #[must_use]
     pub fn system_logger_destination(&self) -> SystemLoggerDestination {
+        self.lock_system_logger().clone()
+    }
+
+    /// The destination is a plain value replaced only after its result is
+    /// rendered, so a panic under the guard cannot leave it half-written.
+    /// Recover a poisoned lock instead of spreading one contained panic to
+    /// every scheduler that reports an uncaught exception.
+    fn lock_system_logger(&self) -> std::sync::MutexGuard<'_, SystemLoggerDestination> {
         self.system_logger
             .lock()
-            .expect("system_logger lock poisoned")
-            .clone()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Borrow the revision of this VM's scalar flag publication order.
@@ -1891,7 +1880,26 @@ mod tests {
 #[cfg(test)]
 mod selected_system_flag_tests {
     use super::SystemFlagState;
+    use super::SystemLoggerDestination;
     use dreamvm_term::{OwnedTerm, VmIdentityDomain};
+
+    #[test]
+    fn a_panic_during_the_system_logger_swap_does_not_poison_later_readers() {
+        let flags = SystemFlagState::new(VmIdentityDomain::new());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = flags.commit_system_logger_after(
+                SystemLoggerDestination::Disabled,
+                |_| -> Result<(), ()> { panic!("result build failed under the guard") },
+            );
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            flags.system_logger_destination(),
+            SystemLoggerDestination::Registered
+        );
+        let previous = flags.swap_system_logger_destination(SystemLoggerDestination::Disabled);
+        assert_eq!(previous, SystemLoggerDestination::Registered);
+    }
 
     #[test]
     fn trace_control_word_preparation_reenters_and_refusal_preserves_each_vm() {
