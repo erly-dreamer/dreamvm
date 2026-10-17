@@ -5102,6 +5102,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn due_aux_tick_prevents_a_quiet_peer_read_park() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        let mut node = dream_node(&atom_table());
+        node.apply_kernel_tick_configuration(Duration::from_secs(5), 100)
+            .unwrap();
+        let (peer, _remote) = attach_test_peer(&mut node, "tick-shortening@localhost", 1).await;
+        let state = dreamvm_resources::net_ticktime::NetTicktimeState::new(5_000);
+        assert_eq!(
+            node.begin_net_ticktime_change(1_000, 1_000, &state),
+            dreamvm_resources::net_ticktime::NetTicktimeReply::ChangeInitiated
+        );
+        assert_eq!(
+            node.pool[&peer].conn.tick_interval(),
+            Duration::from_millis(50)
+        );
+        assert!(node.next_tick_deadline().unwrap() <= Instant::now());
+        let (inbox, _receiver) = DistInbox::new_in_domain(node.identity_domain.clone());
+        let poll = node.poll_all_with_read_window(&inbox, Duration::from_millis(50));
+        let mut poll = std::pin::pin!(poll);
+        let first = poll_fn(|cx| Poll::Ready(poll.as_mut().poll(cx))).await;
+        let ready = match first {
+            Poll::Ready(result) => {
+                result.unwrap();
+                true
+            }
+            Poll::Pending => {
+                // Settle the same original read rather than canceling it.
+                poll.await.unwrap();
+                false
+            }
+        };
+        assert!(ready, "a due auxiliary tick must not park on a quiet peer");
+    }
+
+    #[tokio::test]
     async fn kernel_tick_admission_updates_existing_and_future_peers() {
         let mut node = dream_node(&atom_table());
         assert_eq!(node.next_tick_deadline(), None);
