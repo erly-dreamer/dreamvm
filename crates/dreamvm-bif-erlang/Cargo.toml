@@ -11,6 +11,8 @@ default = []
 
 # Private measured peer for the existing Unicode continuation byte window.
 unicode-borrowed-window = []
+# Private owning-crate consumer for the selected Unicode conversion window.
+unicode-borrowed-window-consumer = []
 
 # Private normal-library workload; the scheduler support is a dev dependency.
 prim-buffer-write-bench = ["dreamvm-sched/prim-buffer-write-bench"]
@@ -126,6 +128,11 @@ harness = false
 name = "prim_buffer_write"
 harness = false
 required-features = ["prim-buffer-write-bench"]
+
+[[bench]]
+name = "unicode_borrowed_window_consumer"
+harness = false
+required-features = ["unicode-borrowed-window-consumer"]
 
 # The workspace default is `unsafe_code = "forbid"`. This crate needs narrow
 # necessary-FFI blocks for live zlib state, host wcwidth, and host math erf/erfc

@@ -438,6 +438,17 @@ against independent IEEE-754 bits; the Float and boxed modes retain
 the full non-Small fallback paths. This is private measurement
 tooling, not a public API or behavior change.
 
+The private owning-crate bench at
+`crates/dreamvm-bif-erlang/benches/unicode_borrowed_window_consumer.rs`
+reuses `unicode_conv_wrapper:ctb2/2` from the committed fixture to reach the
+native `unicode:characters_to_binary/2` row through CallExt. Its fixed-work
+rows cover small ASCII, large list-wrapped ASCII, large Latin-1 high bytes,
+and UTF-8 carry across binary leaves. Every full result byte digest is checked
+against the expected output and included in the printed digest. The ASCII rows
+are list-wrapped with a following codepoint to bypass the whole-binary identity
+return; the Latin-1 row expands its high bytes. It uses ordinary aligned
+fixture binaries and does not exercise refused destination admission.
+
 The selected `math` NIF family projects numeric arguments from execution
 words, performs the operation on detached `f64` values, and builds the float
 result in the destination transaction. Big integers outside the finite double
