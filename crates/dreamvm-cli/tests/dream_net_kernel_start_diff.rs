@@ -1361,11 +1361,9 @@ fn failed_registration_rolls_back_the_original_supervisor_and_can_restart() {
     }
 }
 
-/// Observe real inbound tick frames from the requested node, not its BIF
-/// readback. The wide cadence separation distinguishes intensity 100 from the
-/// default 4 without requiring exact clock-phase or tick-count equality.
-#[test]
-fn net_kernel_start_intensity_reaches_inbound_wire_ticks() {
+/// Observe actual inbound frames with a wide separation from the default
+/// divisor, without requiring exact clock-phase or tick-count equality.
+fn assert_tick_intensity_reaches_wire(launch_args: &[&str], program: &str) {
     use erly_erldist_tokio::{ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
     use erly_symbols::NodeName;
     use std::io::{BufRead, BufReader};
@@ -1373,10 +1371,6 @@ fn net_kernel_start_intensity_reaches_inbound_wire_ticks() {
 
     let Some(otp) = mise_otp_root() else { return };
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let program = "{ok,_}=net_kernel:start('tick_subject@127.0.0.1', \
-        #{name_domain=>longnames,net_ticktime=>1,net_tickintensity=>100}), \
-        io:format(\"TICK_READY=~w~n\",[{node(),net_kernel:get_net_ticktime()}]), \
-        timer:sleep(20000),halt().";
     for dream in [false, true] {
         let epmd_port = free_port();
         let _epmd = SpawnedEpmd::start(&otp, epmd_port).expect("private EPMD");
@@ -1388,6 +1382,7 @@ fn net_kernel_start_intensity_reaches_inbound_wire_ticks() {
             Command::new(otp.join("bin/erl"))
         };
         let mut child = command
+            .args(launch_args)
             .args([
                 "+S",
                 "2:2",
@@ -1479,4 +1474,32 @@ fn net_kernel_start_intensity_reaches_inbound_wire_ticks() {
              ticks_received={count} in the two-second window\n{transcript}"
         );
     }
+}
+
+#[test]
+fn net_kernel_start_intensity_reaches_inbound_wire_ticks() {
+    assert_tick_intensity_reaches_wire(
+        &[],
+        "{ok,_}=net_kernel:start('tick_subject@127.0.0.1', \
+         #{name_domain=>longnames,net_ticktime=>1,net_tickintensity=>100}), \
+         io:format(\"TICK_READY=~w~n\",[{node(),net_kernel:get_net_ticktime()}]), \
+         timer:sleep(20000),halt().",
+    );
+}
+
+#[test]
+fn configured_kernel_intensity_reaches_inbound_wire_ticks() {
+    assert_tick_intensity_reaches_wire(
+        &[
+            "-name",
+            "tick_subject@127.0.0.1",
+            "-kernel",
+            "net_ticktime",
+            "1",
+            "net_tickintensity",
+            "100",
+        ],
+        "io:format(\"TICK_READY=~w~n\",[{node(),net_kernel:get_net_ticktime()}]), \
+         timer:sleep(20000),halt().",
+    );
 }
