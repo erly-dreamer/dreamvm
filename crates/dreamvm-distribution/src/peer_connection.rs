@@ -1260,6 +1260,20 @@ impl PeerConnection {
                     remote: from.clone(),
                 }
             }
+            // A link-propagated exit ends the link on this connection too, as
+            // OTP deletes the dist-entry link when the receiver handles it.
+            // EXIT2 (`link_exit: false`) is a plain signal and removes nothing.
+            (
+                DistMessage::Exit { from, .. } | DistMessage::PayloadExit { from, .. },
+                Some(Inbound::Exit {
+                    to,
+                    link_exit: true,
+                    ..
+                }),
+            ) => InboundRelationship::Unlink {
+                local: to.clone(),
+                remote: from.clone(),
+            },
             (
                 DistMessage::MonitorP {
                     from,

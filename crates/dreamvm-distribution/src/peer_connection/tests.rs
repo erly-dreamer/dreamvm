@@ -936,6 +936,66 @@ async fn scheduler_inbox_unlink_retires_pair_and_emits_one_ack() {
     );
 }
 
+// A link-propagated exit from the remote end is the last signal of that link:
+// OTP deletes the distribution-entry link when the receiver handles it, so a
+// trapping local process must not leave a dead pair behind for the lifetime of
+// the connection. A direct exit/2 is not a link signal and removes nothing.
+#[tokio::test]
+async fn inbound_link_exit_retires_the_pair_but_exit2_does_not() {
+    let (mut peer, _server_connection) = connected_test_peer().await;
+    let atom_table = Arc::new(AtomTable::default());
+    let domain = distributed_identity("link-exit-client@127.0.0.1", 1);
+    let local = domain.mint_pid(11, 0).unwrap();
+    let linked = ErlPid::new(Atom::known("server@127.0.0.1"), 22, 0, 2);
+    let direct = ErlPid::new(Atom::known("server@127.0.0.1"), 23, 0, 2);
+    let (inbox, receiver) = DistInbox::new_in_domain(domain);
+    peer.bind_inbound_domain(inbox.identity_domain()).unwrap();
+    let reason = EtfTerm::Atom(Atom::known("boom"));
+
+    let link = |from: &ErlPid| {
+        DistEvent::Message(Box::new(DistMessage::Link {
+            from: from.clone(),
+            to: local.to_erly(),
+        }))
+    };
+    peer.route_events_to_inbox(vec![link(&linked), link(&direct)], &inbox, &atom_table)
+        .await
+        .expect("route two inbound links");
+    assert!(peer.dist_links.contains(&local, &linked));
+    assert!(peer.dist_links.contains(&local, &direct));
+
+    peer.route_events_to_inbox(
+        vec![
+            DistEvent::Message(Box::new(DistMessage::Exit2 {
+                from: direct.clone(),
+                to: local.to_erly(),
+                reason: reason.clone(),
+                trace_token: None,
+            })),
+            DistEvent::Message(Box::new(DistMessage::Exit {
+                from: linked.clone(),
+                to: local.to_erly(),
+                reason,
+                trace_token: None,
+            })),
+        ],
+        &inbox,
+        &atom_table,
+    )
+    .await
+    .expect("route one exit2 and one link exit");
+
+    assert!(
+        !peer.dist_links.contains(&local, &linked),
+        "the link exit retires its pair"
+    );
+    assert!(
+        peer.dist_links.contains(&local, &direct),
+        "exit/2 leaves the link alone"
+    );
+    assert_eq!(receiver.drain().len(), 4);
+}
+
 // A peer that sends UNLINK_ID and immediately closes produces a poll batch
 // carrying both the message and a `Closed` event. Routing the message tries
 // to write the optimistic UNLINK_ID_ACK to the now-dead socket; that write
