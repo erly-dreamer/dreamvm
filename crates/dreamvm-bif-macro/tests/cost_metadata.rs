@@ -120,6 +120,20 @@ fn dynamic<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeO
 
 #[bif(
     module = "cost_metadata_test",
+    name = "constant_arithmetic",
+    arity = 0,
+    cost = "2 * 4"
+)]
+fn constant_arithmetic<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    call.return_small(args, 11)
+        .expect("callback build reservation")
+}
+
+#[bif(
+    module = "cost_metadata_test",
     name = "private_helper",
     arity = 0,
     visibility = "private_nif"
@@ -227,6 +241,10 @@ fn plain_registrations_preserve_defaults_owners_schedules_and_costs() {
         DeclaredBifCostKind::DynamicDsl
     );
     assert_eq!(dynamic.cost_metadata.declared_cost, None);
+
+    let arithmetic = registration("constant_arithmetic");
+    assert_eq!(arithmetic.cost_model.constant(), None);
+    assert_eq!(arithmetic.cost_model.expression(), Some("2 * 4"));
 
     let private = registration("private_helper");
     assert_eq!(private.visibility, BifVisibility::PrivateNif);

@@ -16,11 +16,12 @@
 //! counts its key-value pairs; any other term returns 1 (a non-zero base cost
 //! rather than a panic).
 //!
-//! A `cost = "..."` expression that references `len(argN)` is *dynamic*: the
-//! `#[bif]` macro emits a `BifCostFn` (`fn(BifArgs) -> u32`) registered
-//! alongside the BIF so the dispatch path charges reductions proportional to
-//! the live input size. A constant expression (`Literal`/`Path` and arithmetic
-//! over them) stays a compile-time `cost` constant with no cost function.
+//! A `cost = "..."` expression is *dynamic* unless it is a bare literal or
+//! const path: the `#[bif]` macro emits a `BifCostFn` (`fn(BifArgs) -> u32`)
+//! registered alongside the BIF so the dispatch path evaluates the expression,
+//! charging reductions proportional to the live input size when it references
+//! `len(argN)`. A bare literal or const path stays a compile-time `cost`
+//! constant with no cost function.
 
 use proc_macro2::{Literal, Span, TokenStream as TokenStream2};
 use quote::quote;
@@ -81,9 +82,9 @@ impl CostExpr {
     ///
     /// For `Literal(n)` returns the integer literal; for `Path(p)` returns the
     /// path (must resolve to a `u32` const in the consumer crate's scope).
-    /// For dynamic DSL expressions (`Len`, `Add`, etc.) returns `0u32`. The
-    /// registration pairs that placeholder with the generated runtime callback;
-    /// dispatch uses the callback rather than the placeholder.
+    /// Any other expression is dynamic and returns the `0u32` placeholder; the
+    /// registration pairs it with the generated runtime callback, and dispatch
+    /// uses the callback rather than the placeholder.
     pub(crate) fn to_static_cost_token(&self) -> TokenStream2 {
         match self {
             CostExpr::Literal(n) => {
@@ -91,25 +92,17 @@ impl CostExpr {
                 quote! { #lit }
             }
             CostExpr::Path(path) => quote! { #path },
-            // Dynamic expressions use the registration's runtime callback.
             _ => quote! { 0u32 },
         }
     }
 
-    /// Whether this expression references any `len(argN)` term, i.e. its value
-    /// depends on the live arguments and cannot be folded to a compile-time
-    /// constant. Such expressions need a runtime `BifCostFn` so the dispatch
-    /// path can charge in proportion to input size; constant expressions
-    /// (`Literal`/`Path` and arithmetic over them) do not.
+    /// Whether this expression needs the generated `BifCostFn` callback.
+    ///
+    /// Only a bare literal or const path is a compile-time constant. Every
+    /// other expression (including arithmetic over constants) is lowered
+    /// through the callback, which evaluates it with saturating arithmetic.
     pub(crate) fn is_dynamic(&self) -> bool {
-        match self {
-            CostExpr::Literal(_) | CostExpr::Path(_) => false,
-            CostExpr::Len(_) => true,
-            CostExpr::Add(l, r)
-            | CostExpr::Sub(l, r)
-            | CostExpr::Mul(l, r)
-            | CostExpr::Div(l, r) => l.is_dynamic() || r.is_dynamic(),
-        }
+        !matches!(self, CostExpr::Literal(_) | CostExpr::Path(_))
     }
 
     fn lower_selected(&self, arity: usize) -> syn::Result<TokenStream2> {
