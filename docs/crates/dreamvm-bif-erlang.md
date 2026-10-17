@@ -1452,13 +1452,13 @@ OTP's file layout exactly:
   The pinned `erlang:is_alive/0` BEAM body reads `node/0` and the preloaded
   dynamic-name body. The separate host liveness flag gates actual distribution
   ingress and does not mirror the BEAM-visible dynamic-name key.
-  Selected `erlang:get_cookie/{0,1}` reads the same per-VM cookie store; before
-  distribution starts it returns `nocookie`, including when boot has seeded
-  a cookie for later use. The node-specific form checks its atom argument
-  first, then uses the default cookie for the local node and any unlisted peer.
-  Selected `erlang:set_cookie/{1,2}` validates its arguments, installs its
-  return before changing that store, and preserves OTP's `auth:set_cookie`
-  frame when distribution has not started.
+  Selected `erlang:get_cookie/{0,1}` and `erlang:set_cookie/{1,2}` use the
+  actual registered auth process through the original caller's apply engine.
+  Its loaded callbacks own the managed state and protected peer table, retain
+  accepted mutation after caller death, and preserve original exceptions.
+  Registration during initialization retains the normal mailbox barrier.
+  Absent managed auth reads `nocookie`; genuinely unmanaged native hosts keep
+  the original per-VM cookie capability and argument/error behavior.
   DREAM's selected `erlang:get_node_flag/1` reads the per-VM hidden/listen
   mirror. Its `set_node_flag/2` extension returns the previous boolean only
   after the destination accepts it, then publishes the mirror and reserved

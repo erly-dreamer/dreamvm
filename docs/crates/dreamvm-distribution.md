@@ -41,6 +41,10 @@ the existing digest handshake, including for empty cookies. `DistServer` passes
 the configured source into every plaintext and TLS listener, with or without
 EPMD. The original handshake selects the inbound cookie once after the final
 peer name is known and before its challenge, retaining it for reply and ack.
+Selection may await the original cookie owner within that same handshake
+deadline. A typed selection failure closes the handshake without a challenge
+or construction-cookie fallback. Cancellation drops the selection future;
+it does not retract an auth request already admitted by the VM callback.
 
 ## Responsibilities
 

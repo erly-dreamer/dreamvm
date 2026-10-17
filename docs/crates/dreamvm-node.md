@@ -153,19 +153,22 @@ handshakes. Its defaults are
 visible distribution, an ephemeral listener, a 60-second tick time, and
 `EpmdStrategy::Auto` at `127.0.0.1:4369`.
 
-The construction cookie is the node's default, not its only one. `DreamNode`
-resolves the cookie for each incoming or outgoing handshake through an optional
-`DistCookieResolver`; `VmCookieResolver` implements it over the VM's cookie
-store, so `erlang:set_cookie/{1,2}` reaches the next handshake the way OTP's
-distribution driver calls `auth:get_cookie(Node)` per handshake. The
-resolver answers with the peer's override if one was set, then the VM-wide
-default. A native-only runtime with neither value defers to the construction
-cookie. A retired supervised auth generation instead selects literal
-`nocookie`, matching the public auth query while its process is absent.
-Configure the resolver before
-listening or connecting. Each new listener retains that same live source;
-inbound selection uses the validated or assigned peer name immediately before
-the challenge and stays fixed for that handshake's reply and ack.
+The construction cookie is the node's default. `DreamNode` resolves each
+incoming or outgoing handshake through an optional asynchronous
+`DistCookieResolver`. With VM auth queries installed, `VmCookieResolver`
+queries the actual registered OTP auth process, including its initialization
+mailbox barrier. The runtime drives the same VM while that query waits.
+Only an atom cookie crosses the callback boundary; a non-atom or failed query
+fails closed. An absent managed auth process selects literal `nocookie`.
+An unmanaged native runtime reads its original default and peer capability,
+with absence deferring to the construction cookie and an empty atom preserved.
+Configure the resolver before listening or connecting.
+
+Each handshake selects once after the final peer name is known and before its
+challenge, then retains that value for reply and ack. Selection consumes the
+original handshake deadline. Dropping its waiter prevents later handshake
+resumption; an already accepted auth request may still complete under the
+existing VM callback contract.
 Builders select a different EPMD strategy/address, listener address,
 visibility, long-name mode, or tick time. The tick time controls both inbound
 and outbound distribution deadlines and the value reported by

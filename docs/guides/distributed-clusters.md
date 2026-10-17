@@ -65,6 +65,11 @@ reloads its original launch selection, so runtime changes are reset. While
 that child is absent, cookie queries and new handshakes select `nocookie`;
 existing authenticated connections remain established.
 
+The loaded OTP auth process owns its cookie table and serializes these
+requests, including during initialization. A handshake waits within its
+existing setup deadline. If private raw auth calls install a non-atom cookie,
+the next handshake fails instead of falling back to the construction cookie.
+
 The cookie is authentication, not authorization. A node that connects is a peer
 with full access, so distribution belongs on a trusted network or behind mutual
 TLS — not exposed to the internet with a strong cookie and nothing else.

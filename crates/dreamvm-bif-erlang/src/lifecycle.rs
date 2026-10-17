@@ -1,8 +1,8 @@
 //! Lifecycle BIFs: `erlang:halt/{0,1,2}`, `erlang:disconnect_node/1`,
 //! `erlang:set_cookie/{1,2}`, `erlang:get_cookie/{0,1}`.
 //!
-//! Also hosts the per-VM cookie registry consulted by `get_cookie` and
-//! written by `set_cookie`.
+//! Also hosts the cookie capability for unmanaged native runtimes. Managed
+//! cookie calls use the actual registered OTP auth process.
 //!
 //! ## halt semantics
 //!
@@ -34,8 +34,8 @@
 //! caller death. Native-only hosts without a supervised auth generation use
 //! the same canonical VM store directly.
 //!
-//! Raw auth values are owned terms, and arbitrary peer keys use the original
-//! immutable term-store version. Only distribution projects a selected cookie
+//! Loaded auth owns raw values and arbitrary peer keys in its actual table.
+//! Only distribution projects a selected cookie
 //! to atom text; a present non-atom is an error, never an absent seed. An
 //! explicitly empty atom and literal `nocookie` remain distinct.
 //!

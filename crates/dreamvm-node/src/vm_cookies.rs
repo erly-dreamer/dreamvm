@@ -22,7 +22,7 @@ use erly_symbols::NodeName;
 ///
 /// Install with [`DreamNode::with_cookie_resolver`](crate::DreamNode::with_cookie_resolver).
 pub struct VmCookieResolver {
-    /// The VM whose cookie store `erlang:set_cookie/{1,2}` writes to.
+    /// The original unmanaged capability and immutable launch metadata.
     registries: Arc<VmRegistries>,
     callback: Option<(
         dreamvm_sched::NativeCallbackHandle,

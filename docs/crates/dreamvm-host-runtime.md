@@ -1272,32 +1272,23 @@ The factory retains the immutable command-line or runtime startup origin for
 `get_state().started`, separately from node-name type. Startup uses
 the child's original mailbox apply to synchronize auth before its ready reply.
 
-The actual `net_sup` auth child uses the existing typed asynchronous factory
-and gen-server driver. Its public atom-cookie requests and native cookie BIFs
-share one canonical cookie store with the transport resolver. Immutable
-factory initialization data records the selected launch cookie and peers;
-when that data is absent, each birth runs the original OTP initializer under
-the child PID and deletes its temporary ETS table before readiness. Each birth
-replaces the same mutable store. The exact process identity owns retirement,
-so failed initialization, cancellation and death clear only that generation,
-never a successor. Absent auth reads and new handshakes select `nocookie`.
-The child preserves OTP's trapped-exit policy. Restart repeats the original
-launch selection, including cookie-file loading and validation.
+The actual `net_sup` auth child runs loaded OTP `auth` callbacks under the
+original `gen_server` and `proc_lib` owners. Cookie-file startup uses the
+original `auth:init/1`. Explicit configuration supplies immutable atom-cookie
+initialization data through the private boot helper, which creates the real
+protected cookie table under that child before acknowledging startup and
+entering the loaded callback loop. Restart repeats the selected initialization.
+The table and state are the sole managed cookie authority; no native auth
+factory or managed cookie mirror remains.
 
-These public atom-cookie and lifecycle controls do not qualify the complete
-private auth protocol. Recognized non-atom raw call payloads, legacy
-`badcookie` messages, and native calls racing initialization remain unfinished.
-The current legacy branch stops with `not_supported`; this is a remaining
-compatibility gap rather than a supported replacement policy.
-
-The full raw-cookie round-trip control also requires successful external GC
-of the auth process. Its current native holder refuses that system task with
-`false`, unlike the original BEAM auth owner. Compound peer updates hit the
-persistent Store's exclusive cohort-retention check while the request still
-retains the same source backing. These are actual compatibility failures,
-not an allowance to return a synthetic GC success or weaken Store ownership.
-The managed boundary must move to the original loaded auth/gen_server state
-and its real child-owned cookie table; unmanaged native hosts remain separate.
+Public cookie BIFs call that same process through the original caller's apply
+engine, including while initialization is pending. Accepted requests survive
+waiting-caller death. Raw term graphs, arbitrary peer keys, external GC and
+legacy callbacks use the actual BEAM state, table and exception spine.
+Distribution queries classify the selected value in BEAM before exporting an
+atom cookie through the existing callback path. Non-atoms fail the handshake
+with a typed error. An absent managed process selects `nocookie`; unmanaged
+native hosts retain their separate original cookie capability.
 
 Custom registrar callbacks require their own original-caller qualification;
 supervising `start_link/0` alone does not qualify `register_node/3` execution.
