@@ -1212,19 +1212,6 @@ mod tests {
     // Live net-ticktime changes (`set_net_ticktime`)
     // -----------------------------------------------------------------------
 
-    /// A ticktime change is honoured by the very next tick decision: a gap
-    /// that was under the old interval is over the new one, and lengthening
-    /// puts the same connection back under its interval.
-    ///
-    /// This is the whole point of the setter -- the interval used to be
-    /// stamped at connect time and immutable for the life of the connection,
-    /// so OTP's `set_net_ticktime` could not be implemented on top of it at
-    /// all. Asserting on `should_send_tick` rather than on an observed tick
-    /// keeps the test free of any wall-clock race: the decision function is
-    /// what `poll_inner` consults.
-    ///
-    /// Fail-when-reverted: leave `tick_interval` untouched in
-    /// `set_net_ticktime` and the middle assertion fires.
     #[test]
     fn selected_tick_configuration_is_atomic_and_preserves_later_divisor() {
         let mut state = make_state_with_flags(DFlags::default().set(DFlag::Published));
@@ -1274,6 +1261,19 @@ mod tests {
         assert_eq!(state.tick_interval, Duration::from_millis(100));
     }
 
+    /// A ticktime change is honoured by the very next tick decision: a gap
+    /// that was under the old interval is over the new one, and lengthening
+    /// puts the same connection back under its interval.
+    ///
+    /// This is the whole point of the setter -- the interval used to be
+    /// stamped at connect time and immutable for the life of the connection,
+    /// so OTP's `set_net_ticktime` could not be implemented on top of it at
+    /// all. Asserting on `should_send_tick` rather than on an observed tick
+    /// keeps the test free of any wall-clock race: the decision function is
+    /// what `poll_inner` consults.
+    ///
+    /// Fail-when-reverted: leave `tick_interval` untouched in
+    /// `set_net_ticktime` and the middle assertion fires.
     #[test]
     fn set_net_ticktime_moves_the_tick_decision_onto_the_new_cadence() {
         let mut state = make_state_with_flags(DFlags::default().set(DFlag::Published));
