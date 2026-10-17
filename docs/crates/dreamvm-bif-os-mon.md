@@ -70,11 +70,15 @@ used = blocks - free
 capacity = ceil(100 * used / (used + available))
 ```
 
-Known network filesystems and `squashfs` are skipped. Local filesystems with a
-non-zero block count are retained. The mount parser preserves UTF-8 path bytes
-while decoding the four escapes emitted by `/proc/mounts` for spaces, tabs,
-newlines, and backslashes. The cancellable reader checks its owner between
-mounts, bounding abandoned work to the current kernel call.
+Known network filesystems, `squashfs`, `autofs` trigger points (a `statvfs` on
+one mounts the share and blocks while it is unreachable), and any mount whose
+device looks remote (`host:path` or `//host/share`, as `df -l` decides) are
+skipped. Local filesystems with a non-zero block count are retained. The mount
+parser preserves UTF-8 path bytes while decoding the four escapes emitted by
+`/proc/mounts` for spaces, tabs, newlines, and backslashes. A mount path that is
+not valid UTF-8 is dropped on its own; it does not hide the other filesystems.
+The cancellable reader checks its owner between mounts, bounding abandoned work
+to the current kernel call.
 
 ### Metric shaping
 

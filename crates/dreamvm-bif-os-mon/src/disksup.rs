@@ -15,8 +15,8 @@
 //! excludes root-reserved blocks from the denominator.
 //!
 //! `statvfs` is a single fast syscall through the workspace `rustix`
-//! crate (safe, no `unsafe`). Network filesystem types are skipped so a
-//! hung NFS mount cannot stall the enumeration.
+//! crate (safe, no `unsafe`). Network filesystems are skipped, as `df -l`
+//! skips them, so a hung remote mount cannot stall the enumeration.
 
 use std::io;
 
@@ -27,7 +27,10 @@ use dreamvm_resources::cancel::CancelToken;
 ///
 /// - **Network filesystems** are excluded by `df -l` (local-only) and skipped
 ///   here primarily so a hung NFS/CIFS mount cannot stall the `statvfs`
-///   enumeration.
+///   enumeration. Remote mounts of any type are also recognized by their
+///   device name (see [`is_remote_device`]).
+/// - **`autofs`** trigger points are dummy mounts for `df`. A `statvfs` on one
+///   triggers the automount and blocks while an unreachable share is mounted.
 /// - **`squashfs`** is OTP's explicit `-x squashfs`.
 ///
 /// Crucially we do *NOT* exclude pseudo/in-memory types like `tmpfs`,
@@ -55,7 +58,7 @@ fn is_skipped_fstype(fstype: &str) -> bool {
         "ocfs2",
         "gfs2",
     ];
-    if NETWORK.contains(&fstype) || fstype == "squashfs" {
+    if NETWORK.contains(&fstype) || matches!(fstype, "squashfs" | "autofs") {
         return true;
     }
     // fuse network backends (e.g. fuse.sshfs, fuse.s3fs) -- a hung remote fuse
@@ -64,6 +67,15 @@ fn is_skipped_fstype(fstype: &str) -> bool {
         fstype,
         "fuse.sshfs" | "fuse.s3fs" | "fuse.curlftpfs" | "fuse.glusterfs"
     )
+}
+
+/// Whether a mount's device names a remote filesystem the way `df -l` decides:
+/// an `NFS`-style `host:/path`, or a `//host/share` SMB path.
+///
+/// Remote FUSE filesystems such as `rclone` or `gcsfuse` have no distinctive
+/// type, but their device is `remote:path`.
+fn is_remote_device(device: &str) -> bool {
+    device.contains(':') || device.starts_with("//")
 }
 
 /// One enumerated local mount before statvfs.
@@ -88,10 +100,10 @@ pub fn parse_mounts(contents: &str) -> Vec<Mount> {
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
-            let _device = fields.next()?;
+            let device = fields.next()?;
             let mount_point = unescape_mount(fields.next()?);
             let fstype = fields.next()?.to_string();
-            if is_skipped_fstype(&fstype) {
+            if is_skipped_fstype(&fstype) || is_remote_device(device) {
                 return None;
             }
             Some(Mount {
@@ -320,6 +332,22 @@ remote:bucket /mnt/s3 fuse.s3fs rw 0 0
         // Network filesystems are skipped (hung-mount safety / df -l).
         assert!(!points.contains(&"/mnt/nfs"), "nfs4 skipped");
         assert!(!points.contains(&"/mnt/s3"), "fuse.s3fs (network) skipped");
+    }
+
+    #[test]
+    fn parse_mounts_skips_automount_triggers_and_remote_devices_of_any_type() {
+        let mounts = parse_mounts(
+            "\
+/dev/sda1 / ext4 rw 0 0
+systemd-1 /mnt/nas autofs rw,relatime,pipe_ino=1,direct 0 0
+nas:/export /mnt/nfs-as-ext ext4 rw 0 0
+rclone:remote /mnt/rclone fuse.rclone rw 0 0
+//server/share /mnt/smb ext4 rw 0 0
+/dev/sdb1 /srv ext4 rw 0 0
+",
+        );
+        let points: Vec<&str> = mounts.iter().map(|m| m.mount_point.as_str()).collect();
+        assert_eq!(points, ["/", "/srv"]);
     }
 
     #[test]
