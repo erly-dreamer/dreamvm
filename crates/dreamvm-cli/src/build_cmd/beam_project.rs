@@ -3,6 +3,11 @@
 //! Adapters compile and normalize project output into ordinary OTP application
 //! trees. The parent build command passes those trees to the canonical packer,
 //! which owns archive validation, limits, hashing, and encoding.
+//!
+//! This module orchestrates the producers. `exec` runs producer commands under
+//! a deadline with bounded output capture, `supervisor` is the re-executed
+//! process-group owner, `tools` resolves and caches the pinned producer tools,
+//! and `applications` discovers and normalizes the application graph.
 
 use std::path::{Path, PathBuf};
 
