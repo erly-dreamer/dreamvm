@@ -2291,8 +2291,9 @@ impl<'call> NativeCall<'call> {
     /// Install one signed small integer as the synchronous result.
     ///
     /// A value in the canonical [`dreamvm_term::fixnum`] range uses the optional
-    /// owner-local immediate terminal. Decline or an out-of-range value retains
-    /// the ordinary build path.
+    /// owner-local immediate terminal. Decline or an out-of-range value takes the
+    /// ordinary build path, where a value beyond the fixnum range becomes a
+    /// canonical bignum.
     ///
     /// # Errors
     ///
@@ -2316,7 +2317,7 @@ impl<'call> NativeCall<'call> {
             }));
         }
         self.return_built(args, &[], move |builder| {
-            let value = builder.small(value)?;
+            let value = builder.signed_integer(value)?;
             builder.select(value)
         })
     }

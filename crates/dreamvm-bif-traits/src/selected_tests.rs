@@ -1069,17 +1069,15 @@ fn immediate_small_and_nil_returns_preserve_brand_latch_and_invalid_value() {
         let mut call = NativeCall::from_backend(&brand, &mut recording);
         assert!(matches!(
             call.return_small(args, i64::MAX),
-            Err(NativeCallInstallRejection::Build(
-                RegionSetTermBuildRejection::Capacity
-            ))
+            Ok(NativeOutcome::Return(_))
         ));
         assert!(matches!(
             call.return_nil(args),
-            Ok(NativeOutcome::Return(_))
+            Err(NativeCallInstallRejection::TerminalAlreadyInstalled)
         ));
     }
     assert!(recording.returned_small.is_none());
-    assert!(!recording.built);
+    assert!(recording.built);
 }
 
 #[test]
