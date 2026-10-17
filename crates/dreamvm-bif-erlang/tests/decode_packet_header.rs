@@ -133,9 +133,8 @@ fn raw_sized_pending_and_rejected_packets_keep_their_direct_bif_results() {
     )
     .expect_value(Term::Tuple(vec![atom("error"), atom("invalid")]));
 
-    let partial = Term::BitBinary(
-        BitBinary::new(vec![0b1010_0000], 3).expect("valid partial byte"),
-    );
+    let partial =
+        Term::BitBinary(BitBinary::new(vec![0b1010_0000], 3).expect("valid partial byte"));
     let (class, _, reason, _) = call_decode_packet(&harness, atom("raw"), partial, Term::Nil)
         .expect_exception()
         .into_parts();
