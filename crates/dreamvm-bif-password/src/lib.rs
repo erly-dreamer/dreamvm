@@ -84,6 +84,22 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
     core::hint::black_box(providers).len()
 }
 
+/// Fail with `HashFailed` unless `bytes` of working memory can be reserved.
+///
+/// The argon2 and scrypt crates allocate their work buffers infallibly, so an
+/// unreservable cost parameter would abort the whole process instead of
+/// returning an error. The reservation is released immediately; it only
+/// proves the allocator can satisfy the request.
+pub(crate) fn ensure_reservable(bytes: Option<usize>) -> Result<(), PasswordError> {
+    let mut probe: Vec<u8> = Vec::new();
+    match bytes {
+        Some(bytes) if probe.try_reserve_exact(bytes).is_ok() => Ok(()),
+        _ => Err(PasswordError::HashFailed(
+            "memory cost cannot be allocated".to_owned(),
+        )),
+    }
+}
+
 /// Errors from password hashing/verification.
 ///
 /// Returned as values; callers map to `Exception` as needed.

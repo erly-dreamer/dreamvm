@@ -26,7 +26,7 @@ use argon2::password_hash::{
 };
 use argon2::{Algorithm, Argon2, Version};
 
-use crate::PasswordError;
+use crate::{PasswordError, ensure_reservable};
 
 /// Parameters for Argon2id hashing.
 ///
@@ -67,8 +67,9 @@ impl Default for Argon2idParams {
 /// # Errors
 ///
 /// - `PasswordError::InvalidParams`: params out of range for the argon2 crate.
-/// - `PasswordError::HashFailed`: internal hash error (should not occur with
-///   valid params and a working OS entropy source).
+/// - `PasswordError::HashFailed`: `m_cost` cannot be allocated, or an internal
+///   hash error (should not occur with valid params and a working OS entropy
+///   source).
 pub fn hash_argon2id(password: &[u8], params: &Argon2idParams) -> Result<String, PasswordError> {
     let argon2_params = argon2::Params::new(
         params.m_cost,
@@ -78,6 +79,7 @@ pub fn hash_argon2id(password: &[u8], params: &Argon2idParams) -> Result<String,
     )
     .map_err(|e| PasswordError::InvalidParams(format!("argon2 params: {e}")))?;
 
+    ensure_reservable(argon2_memory_bytes(&argon2_params))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon2_params);
     let salt = SaltString::generate(&mut OsRng);
     let hash = argon2
@@ -99,16 +101,47 @@ pub fn hash_argon2id(password: &[u8], params: &Argon2idParams) -> Result<String,
 ///
 /// - `PasswordError::InvalidHash`: `hash_str` is not a valid PHC string or
 ///   does not contain a valid `$argon2*$` header.
+/// - `PasswordError::HashFailed`: the stored memory cost cannot be allocated.
 pub fn verify_argon2id(password: &[u8], hash_str: &str) -> Result<bool, PasswordError> {
     let parsed = PasswordHash::new(hash_str)
         .map_err(|e| PasswordError::InvalidHash(format!("argon2id parse: {e}")))?;
+    if let Ok(stored_params) = argon2::Params::try_from(&parsed) {
+        ensure_reservable(argon2_memory_bytes(&stored_params))?;
+    }
     let ok = Argon2::default().verify_password(password, &parsed).is_ok();
     Ok(ok)
+}
+
+fn argon2_memory_bytes(params: &argon2::Params) -> Option<usize> {
+    params
+        .block_count()
+        .checked_mul(std::mem::size_of::<argon2::Block>())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_reports_an_unreservable_memory_cost_instead_of_aborting() {
+        let hash = "$argon2id$v=19$m=4294967295,t=1,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaA";
+        assert!(matches!(
+            verify_argon2id(b"pw", hash),
+            Err(PasswordError::HashFailed(_))
+        ));
+    }
+
+    #[test]
+    fn hash_reports_an_unreservable_memory_cost_instead_of_aborting() {
+        let params = Argon2idParams {
+            m_cost: u32::MAX,
+            ..Argon2idParams::default()
+        };
+        assert!(matches!(
+            hash_argon2id(b"pw", &params),
+            Err(PasswordError::HashFailed(_))
+        ));
+    }
 
     // -------------------------------------------------------------------------
     // Round-trip tests
