@@ -5120,7 +5120,8 @@ mod tests {
             Duration::from_millis(50)
         );
         assert!(node.next_tick_deadline().unwrap() <= Instant::now());
-        let (inbox, _receiver) = DistInbox::new_in_domain(node.identity_domain.clone());
+        let (inbox, _receiver) =
+            dreamvm_resources::DistInbox::new_in_domain(node.identity_domain.clone());
         let poll = node.poll_all_with_read_window(&inbox, Duration::from_millis(50));
         let mut poll = std::pin::pin!(poll);
         let first = poll_fn(|cx| Poll::Ready(poll.as_mut().poll(cx))).await;
