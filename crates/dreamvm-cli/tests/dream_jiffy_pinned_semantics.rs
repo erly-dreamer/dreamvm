@@ -5,16 +5,38 @@
 //! it. Each battery prints `tag|value` lines that must match byte for byte.
 
 mod support;
-use support::{otp_root, result_lines, run_dream_escript, tempdir};
+use std::process::Command;
+use support::{dream_bin, otp_root, result_lines, tempdir};
 
-fn run_battery(name: &str, source: &str) -> Vec<String> {
-    let Some(otp_root) = otp_root() else {
-        return Vec::new();
-    };
+/// Run one escript battery under DREAM and return its `tag|value` lines.
+///
+/// Only a missing OTP installation skips (`None`). A crashed or failing DREAM
+/// fails the test, so silence can never pass.
+fn run_battery(name: &str, source: &str) -> Option<Vec<String>> {
+    let otp_root = otp_root()?;
     let dir = tempdir(name);
     let script = dir.join(format!("{name}.escript"));
     std::fs::write(&script, source).expect("write battery");
-    result_lines(&run_dream_escript(&otp_root, &script, &[]))
+    let output = Command::new(dream_bin())
+        .arg("escript")
+        .arg(&script)
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("RUST_LOG", "off")
+        .output()
+        .expect("spawn dreamvm escript");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "dreamvm escript {name} exited with {}:\n{stdout}{stderr}",
+        output.status
+    );
+    let lines = result_lines(&stdout);
+    assert!(
+        !lines.is_empty(),
+        "battery {name} printed nothing:\n{stderr}"
+    );
+    Some(lines)
 }
 
 const FLOAT_ENCODING: &str = r##"#!/usr/bin/env escript
@@ -32,10 +54,9 @@ main(_) ->
 /// and `-0.0` encodes as `0.0`, as jiffy's bundled Ryu does.
 #[test]
 fn encode_formats_floats_like_jiffy() {
-    let lines = run_battery("jiffy_float", FLOAT_ENCODING);
-    if lines.is_empty() {
+    let Some(lines) = run_battery("jiffy_float", FLOAT_ENCODING) else {
         return;
-    }
+    };
     let expected = [
         "float|1.0",
         "float|100.0",
@@ -76,10 +97,9 @@ show(Tag, Value) -> io:format("~s|~0p~n", [Tag, Value]).
 /// decodes `null` as the atom `nil` rather than the empty list.
 #[test]
 fn use_nil_decodes_null_as_the_atom_nil() {
-    let lines = run_battery("jiffy_use_nil", USE_NIL);
-    if lines.is_empty() {
+    let Some(lines) = run_battery("jiffy_use_nil", USE_NIL) else {
         return;
-    }
+    };
     let expected = [
         "use_nil|[nil]",
         "use_nil_then_null_term|[foo]",
@@ -117,10 +137,9 @@ show(Tag, Value) -> io:format("~s|~0p~n", [Tag, Value]).
 /// the NIF, and nesting depth is not capped.
 #[test]
 fn decode_follows_jiffy_for_options_errors_and_depth() {
-    let lines = run_battery("jiffy_decode", DECODE_SEMANTICS);
-    if lines.is_empty() {
+    let Some(lines) = run_battery("jiffy_decode", DECODE_SEMANTICS) else {
         return;
-    }
+    };
     let expected = [
         "trailer|{has_trailer,1,<<\"2\">>}",
         "no_trailer|[1]",
