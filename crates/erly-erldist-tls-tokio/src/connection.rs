@@ -797,8 +797,9 @@ where
 
     /// The original next periodic tick deadline when current traffic permits it.
     ///
-    /// `None` means the connection is closed or its current output/read state
-    /// suppresses a periodic tick under OTP's visible/hidden traffic rules.
+    /// `None` means the connection is closed, its output/read state suppresses
+    /// a periodic tick under OTP's visible/hidden traffic rules, or the
+    /// configured deadline cannot be represented by the host clock.
     /// This query neither queues a tick nor changes its phase. Drive the next
     /// poll by this deadline while retaining ordinary I/O and shutdown wakes.
     pub fn next_tick_deadline(&self) -> Option<Instant> {
