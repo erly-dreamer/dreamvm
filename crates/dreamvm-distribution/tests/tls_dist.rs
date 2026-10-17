@@ -193,6 +193,12 @@ async fn plaintext_live_ticktime_setter_mutates_both_established_peers() {
             .expect("live plaintext cadence change reaches erly");
         assert_eq!(peer.net_ticktime(), Duration::from_secs(20));
         assert_eq!(peer.tick_interval(), Duration::from_millis(200));
+        peer.set_tick_configuration(Duration::from_secs(40), 200)
+            .expect("apply the admitted plaintext kernel configuration");
+        assert_eq!(peer.net_ticktime(), Duration::from_secs(40));
+        peer.set_net_ticktime(Duration::from_secs(20))
+            .expect("retain the newly admitted plaintext divisor");
+        assert_eq!(peer.tick_interval(), Duration::from_millis(100));
         let pending_before = peer.pending_write_bytes();
         assert!(
             peer.enqueue_aux_tick()
@@ -289,6 +295,14 @@ async fn tls_mutual_auth_roundtrip() {
     peer.set_net_ticktime(Duration::from_secs(20))
         .expect("live TLS cadence change reaches the transport");
     assert_eq!(peer.tick_interval(), Duration::from_millis(200));
+    accepted
+        .set_tick_configuration(Duration::from_secs(40), 200)
+        .expect("apply the admitted TLS kernel configuration");
+    assert_eq!(accepted.net_ticktime(), Duration::from_secs(40));
+    accepted
+        .set_net_ticktime(Duration::from_secs(20))
+        .expect("retain the newly admitted TLS divisor");
+    assert_eq!(accepted.tick_interval(), Duration::from_millis(100));
 
     let from = ErlPid::new("dream_tls_init@127.0.0.1".parse().unwrap(), 1, 0, 1);
     let frame = peer
