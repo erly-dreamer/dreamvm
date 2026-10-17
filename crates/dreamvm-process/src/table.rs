@@ -16353,6 +16353,80 @@ mod selected_tests {
     }
 
     #[test]
+    fn selected_route_preparation_retries_pending_spawn_activation_once() {
+        use dreamvm_resources::cross_sched::Channel;
+
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let raw_pairs: Vec<_> = (0..2).map(|_| Channel::<CrossSchedSignal>::new()).collect();
+        table.install_cross_sched_outbox(
+            0,
+            raw_pairs.iter().map(|(sender, _)| sender.clone()).collect(),
+            Box::new(|_| 0),
+        );
+        let directory = table.pid_directory_handle().enable_inbox_routes();
+        table.install_inbox_directory(directory);
+        let arrival_pairs: Vec<_> = (0..2)
+            .map(|_| Channel::<crate::ArrivalWakeNotice>::new())
+            .collect();
+        table.install_arrival_cross_sched_outbox(
+            arrival_pairs
+                .iter()
+                .map(|(sender, _)| sender.clone())
+                .collect(),
+        );
+
+        let target = {
+            let reserved = table
+                .reserve_child_process(SpawnOpts::default())
+                .expect("one real pending child seat");
+            let pid = reserved.pid().clone();
+            assert_eq!(reserved.publish(&mut table), pid);
+            pid
+        };
+        let observed = table
+            .pid_directory
+            .resolve_route(&target)
+            .expect("the published child has a route");
+        assert_eq!(
+            observed.state(),
+            ResolvedPidRouteState::PendingSpawn { home: 0 }
+        );
+        let generation = table
+            .pid_directory
+            .directory_generation(&target)
+            .expect("the pending child retains its generation");
+        table
+            .activate_child_process(&target, generation, ProcessStatus::Runnable)
+            .expect("the same pending child activates");
+
+        let relation = table.re_resolve_pid_route(&observed);
+        let crate::PidRouteRelation::Superseded { current } = relation else {
+            panic!("activation must supersede the exact pending-spawn route");
+        };
+        assert_eq!(current.key(), observed.key());
+        assert!(current.same_arrival_cell(&observed));
+        assert_eq!(current.state(), ResolvedPidRouteState::Active { home: 0 });
+        assert!(matches!(
+            observed.open_arrival_ingress(),
+            Err(crate::PidMigrationError::NotActive)
+        ));
+
+        let prepared = table
+            .state
+            .prepare_selected_resolved_publication_route(observed, false)
+            .unwrap_or_else(|_| {
+                panic!("the activated route prepares after one bounded refresh")
+            })
+            .expect("the exact active child remains live");
+        let SelectedOwnerExitWake::Local { route, .. } = &prepared.wake else {
+            panic!("the same-home active route stays local to this outbox");
+        };
+        assert_eq!(route.key(), current.key());
+        assert!(route.same_arrival_cell(&current));
+        assert_eq!(route.state(), ResolvedPidRouteState::Active { home: 0 });
+    }
+
+    #[test]
     fn transferable_response_routes_reserve_a_notice_even_to_the_preparation_home() {
         use dreamvm_resources::cross_sched::Channel;
 
