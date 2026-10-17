@@ -60825,16 +60825,16 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         self.task.interp.validate_resident_yielding_roots(&roots)?;
 
         let mut indices = Vec::new();
-        let mut scratch = Vec::new();
         indices
             .try_reserve_exact(pairs.len())
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
-        scratch
-            .try_reserve_exact(pairs.len())
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
-        indices.extend(0..pairs.len());
-        scratch.resize(pairs.len(), 0);
         if order == dreamvm_error::YieldingCanonicalMapOrder::SourceOrder {
+            let mut scratch = Vec::new();
+            scratch
+                .try_reserve_exact(pairs.len())
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+            indices.extend(0..pairs.len());
+            scratch.resize(pairs.len(), 0);
             let mut width = 1usize;
             while width < indices.len() {
                 let stride = width
@@ -60895,6 +60895,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 read = last + 1;
             }
             indices.truncate(write);
+        } else {
+            indices.extend(0..pairs.len());
         }
 
         let plan = PreparedTermBuildPlan::build(roots.len(), move |builder, local| {
