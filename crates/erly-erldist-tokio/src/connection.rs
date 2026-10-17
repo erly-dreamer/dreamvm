@@ -155,6 +155,16 @@ where
         self.state.tick_interval
     }
 
+    /// The original next periodic tick deadline when current traffic permits it.
+    ///
+    /// `None` means the connection is closed or its current output/read state
+    /// suppresses a periodic tick under OTP's visible/hidden traffic rules.
+    /// This query neither queues a tick nor changes its phase. Drive the next
+    /// poll by this deadline while retaining ordinary I/O and shutdown wakes.
+    pub fn next_tick_deadline(&self) -> Option<std::time::Instant> {
+        self.state.next_tick_deadline()
+    }
+
     /// Change the net tick time on this live connection.
     ///
     /// `tick_intensity` is preserved and the tick interval is re-derived from

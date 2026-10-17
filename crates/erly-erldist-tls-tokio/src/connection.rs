@@ -524,18 +524,24 @@ impl TlsDistState {
     ///   when it receives one, so skipping the tick while our writes are in
     ///   flight risks it declaring us dead before they land.
     pub(crate) fn should_send_tick(&self) -> bool {
-        if self.last_write_at.elapsed() < self.tick_interval {
-            return false;
+        self.next_tick_deadline()
+            .is_some_and(|deadline| deadline <= Instant::now())
+    }
+
+    /// Original periodic deadline when current traffic permits a tick.
+    pub(crate) fn next_tick_deadline(&self) -> Option<Instant> {
+        if self.connection.is_none() {
+            return None;
         }
-        // Clauses 1 and 2: nothing pending -> tick unconditionally.
-        if !self.has_pending_writes() {
-            return true;
+        // OTP's first clauses permit a tick on an empty output queue. Its
+        // hidden-peer clause permits it with queued output only while no new
+        // bytes have arrived since the previous tick.
+        if self.has_pending_writes()
+            && !(self.peer_is_hidden() && self.bytes_received == self.bytes_received_at_last_tick)
+        {
+            return None;
         }
-        // Clause 3: hidden peer with no new data read since the last tick.
-        if self.peer_is_hidden() && self.bytes_received == self.bytes_received_at_last_tick {
-            return true;
-        }
-        false
+        self.last_write_at.checked_add(self.tick_interval)
     }
 
     /// Encode a tick frame and queue it.
@@ -787,6 +793,16 @@ where
     /// The keepalive cadence, `net_ticktime / tick_intensity`.
     pub fn tick_interval(&self) -> Duration {
         self.state.tick_interval
+    }
+
+    /// The original next periodic tick deadline when current traffic permits it.
+    ///
+    /// `None` means the connection is closed or its current output/read state
+    /// suppresses a periodic tick under OTP's visible/hidden traffic rules.
+    /// This query neither queues a tick nor changes its phase. Drive the next
+    /// poll by this deadline while retaining ordinary I/O and shutdown wakes.
+    pub fn next_tick_deadline(&self) -> Option<Instant> {
+        self.state.next_tick_deadline()
     }
 
     /// Change the net tick time on this live TLS connection.
@@ -1883,6 +1899,56 @@ mod tests {
         hidden.write_buf.extend_from_slice(&[0xff]);
         assert!(hidden.enqueue_aux_tick().expect("busy hidden aux tick"));
         assert_eq!(hidden.write_buf.len(), 5);
+    }
+
+    #[test]
+    fn periodic_tick_deadline_retains_phase_and_actual_traffic_eligibility() {
+        let (conn, _) = make_connection_pair();
+        let mut state =
+            make_state_with_flags(conn, DFlags::default().set(erly_erldist::DFlag::Published));
+        state
+            .set_tick_configuration(Duration::from_secs(20), 100)
+            .unwrap();
+        let last_write = Instant::now() - Duration::from_millis(250);
+        state.last_write_at = last_write;
+        assert_eq!(
+            state.next_tick_deadline(),
+            Some(last_write + Duration::from_millis(200))
+        );
+        assert!(state.should_send_tick());
+        state.set_net_ticktime(Duration::from_secs(40)).unwrap();
+        assert_eq!(state.last_write_at, last_write);
+        assert_eq!(
+            state.next_tick_deadline(),
+            Some(last_write + Duration::from_millis(400))
+        );
+
+        state.write_buf.extend_from_slice(&[1]);
+        assert_eq!(
+            state.next_tick_deadline(),
+            None,
+            "visible queued output suppresses periodic ticks"
+        );
+        state.negotiated_flags = DFlags::default();
+        assert_eq!(
+            state.next_tick_deadline(),
+            Some(last_write + Duration::from_millis(400)),
+            "hidden unread peer still needs its periodic tick"
+        );
+        state.bytes_received += 1;
+        assert_eq!(
+            state.next_tick_deadline(),
+            None,
+            "new hidden input withdraws the queued-output clause"
+        );
+        state.write_buf.clear();
+        assert_eq!(
+            state.next_tick_deadline(),
+            Some(last_write + Duration::from_millis(400))
+        );
+        drop(state.connection.take());
+        assert_eq!(state.next_tick_deadline(), None);
+        assert!(!state.should_send_tick());
     }
 
     #[test]

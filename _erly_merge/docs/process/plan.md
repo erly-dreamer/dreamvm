@@ -44,13 +44,24 @@ See `loop.md` for how to update this file.
 
 ## Now
 
+DREAM's actual managed auth process needs asynchronous cookie selection from
+its original mailbox. Keep the sans-io Handshake as the sole continuation
+owner: a validated name pauses before challenge publication, the existing
+TCP/TLS adapter awaits the cookie source, and a typed result resumes that
+exact pending state once. Outbound callers await the same actual source.
+Preserve fail-closed errors, empty-cookie authentication, dynamic and alive
+sequencing, timeout and cancellation. The shared selected checkout remains
+unchanged while this isolated source and its current consumers qualify.
+
 The parent PM's isolated DREAM distribution consumer needs to apply its
 original kernel tick configuration after preboot transport construction.
 Expose atomic validated time-and-intensity configuration on the existing
 Tokio TCP and TLS connection owners, preserving deadline fractions and later
-time-only mutation. Qualify original state refusal/cadence controls and the
-real DREAM/OTP static and dynamic wire consumers before selecting the shared
-dependency checkout. No listener policy or alternate ticker is introduced.
+time-only mutation. Project the actual periodic deadline through the same
+traffic eligibility predicate so original static and dynamic idle parks do
+not add another interval after polling. Qualify exact state/refusal/deadline
+laws and the real DREAM/OTP wire consumers before shared dependency selection.
+No listener policy or alternate ticker is introduced.
 
 ## Up next
 

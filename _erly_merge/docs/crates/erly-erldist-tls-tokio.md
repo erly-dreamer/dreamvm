@@ -542,6 +542,14 @@ divisor retained by later `set_net_ticktime` calls. It does not alter socket,
 handshake, write-buffer, or connection ownership. Divisors outside 4..=1000
 and intervals below one millisecond are refused without state changes.
 
+`next_tick_deadline` projects the original last-write time plus the current
+tick interval through the same live-connection and visible/hidden traffic
+predicate as the periodic tick decision. An outer idle wait can use that
+absolute deadline without adding another interval after a bounded read.
+Ineligible visible backpressured output has no periodic deadline, so this
+query does not turn its already-due tick into a busy loop. Ordinary socket
+wakes and connection polling remain owned by the caller.
+
 
 The live connection exposes the same `net_ticktime`, `tick_interval`, and
 `set_net_ticktime` primitives as the plaintext tokio adapter. A successful
