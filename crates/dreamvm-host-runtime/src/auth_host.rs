@@ -401,10 +401,6 @@ impl TypedGenServer for Auth {
         }
     }
 
-    fn trap_exit() -> bool {
-        true
-    }
-
     fn handle_foreign_cast(
         &mut self,
         message: OwnedTerm,
