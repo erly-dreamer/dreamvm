@@ -203,7 +203,7 @@ fn main() {
     let mode = env_value("DREAM_TRACE_CURSOR_MODE");
     assert!(matches!(
         mode.as_str(),
-        "untraced" | "process" | "port" | "mixed"
+        "untraced" | "process" | "receive" | "port" | "mixed"
     ));
     let sends = read_usize("DREAM_TRACE_CURSOR_SENDS");
     let payload_bytes = read_usize("DREAM_TRACE_CURSOR_PAYLOAD_BYTES");
@@ -216,6 +216,7 @@ fn main() {
         "declared payload population exceeds the fixed-work cap"
     );
     let process_trace = matches!(mode.as_str(), "process" | "mixed");
+    let receive_trace = mode == "receive";
     let port_trace = matches!(mode.as_str(), "port" | "mixed");
     let trace_path = port_trace.then(TracePath::new);
     let path_term = trace_path
@@ -260,10 +261,28 @@ fn main() {
     let expected = expected_digest(sends);
     let ack_digest = integer(&summary[1], "ack digest");
     assert_eq!(ack_digest, expected, "receiver acknowledgment digest");
-    let process_count = integer(&summary[2], "process trace count") as usize;
-    let process_digest = integer(&summary[3], "process trace digest");
-    assert_eq!(process_count, if process_trace { sends } else { 0 });
-    assert_eq!(process_digest, if process_trace { expected } else { 0 });
+    let trace_count = integer(&summary[2], "selected trace count") as usize;
+    let trace_digest = integer(&summary[3], "selected trace digest");
+    assert_eq!(
+        trace_count,
+        if process_trace || receive_trace {
+            sends
+        } else {
+            0
+        }
+    );
+    assert_eq!(
+        trace_digest,
+        if process_trace || receive_trace {
+            expected
+        } else {
+            0
+        }
+    );
+    let process_count = if process_trace { trace_count } else { 0 };
+    let process_digest = if process_trace { trace_digest } else { 0 };
+    let receive_count = if receive_trace { trace_count } else { 0 };
+    let receive_digest = if receive_trace { trace_digest } else { 0 };
     let sender = &summary[4];
     let sink = &summary[5];
     assert!(matches!(sender, Term::Pid(_)));
@@ -278,11 +297,18 @@ fn main() {
     if let Some(path) = &trace_path {
         path.remove();
     }
-    let work_digest = ack_digest as u64 + process_digest as u64 + port_digest as u64;
+    let work_digest =
+        ack_digest as u64 + process_digest as u64 + receive_digest as u64 + port_digest as u64;
 
-    println!(
-        "mode={mode} sends={sends} payload_bytes={payload_bytes} process_events={process_count} port_frames={port_count} ack_digest={ack_digest} process_digest={process_digest} port_digest={port_digest}"
-    );
+    if receive_trace {
+        println!(
+            "mode={mode} sends={sends} payload_bytes={payload_bytes} receive_events={receive_count} port_frames={port_count} ack_digest={ack_digest} receive_digest={receive_digest} port_digest={port_digest}"
+        );
+    } else {
+        println!(
+            "mode={mode} sends={sends} payload_bytes={payload_bytes} process_events={process_count} port_frames={port_count} ack_digest={ack_digest} process_digest={process_digest} port_digest={port_digest}"
+        );
+    }
     println!("work_digest={work_digest}");
 }
 

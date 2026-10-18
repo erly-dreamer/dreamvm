@@ -6163,12 +6163,15 @@ prepared-send-trace-cursor-bench`. The fixture entry accepts a mode, send
 count, complete binary payload size, and trace-file path. Its payload size
 includes the eight-byte sequence header. N=8 with 8192-byte payloads is for
 functional controls; the fixed timed workload is N=2048 with the same payload
-size in all four modes. Process tracing uses the default Process route, Port
+size in all five modes. Process tracing uses the default Process route, the
+`receive` mode traces each sink receive through a separate process tracer, Port
 tracing uses the explicit session route, and mixed tracing checks the Process
 prefix followed by the Port suffix. Every payload is checked at the receiver
-and in each enabled trace stream. Port output is flushed, closed, decoded one
-frame at a time, and required to end exactly at EOF. The workload retains only
-bounded counts and digests for comparison. It runs through the standard
+and in each enabled trace stream. The receive and process modes validate the
+exact event count, order, and payload digest after a trace-delivery barrier.
+Port output is flushed, closed, decoded one frame at a time, and required to
+end exactly at EOF. The workload retains only bounded counts and digests for
+comparison. It runs through the standard
 `dreamvm-test-harness::Harness` and public `Vm` composition, including
 preloads, fixture loading, runtime setup, validation, and teardown; it does
 not measure isolated retry latency or application throughput. Regenerate the
