@@ -706,9 +706,13 @@ fn prepared_traced_spawn_frames_preserve_segment_order_and_rejection() {
         }
         assert_eq!(actual, expected);
         let mut receiver = Connection::establish(flags, 1, 1);
+        let events = receiver.feed_bytes(&actual);
+        let [DistEvent::Message(decoded)] = events.as_slice() else {
+            panic!("expected one traced spawn request: {events:?}");
+        };
         assert_eq!(
-            receiver.feed_bytes(&actual),
-            vec![DistEvent::Message(Box::new(DistMessage::SpawnRequest {
+            decoded.as_ref(),
+            &DistMessage::SpawnRequest {
                 request_id: request_id.clone(),
                 from: from.clone(),
                 group_leader: from.clone(),
@@ -718,7 +722,7 @@ fn prepared_traced_spawn_frames_preserve_segment_order_and_rejection() {
                 options: vec![SpawnOption::Monitor].into(),
                 arg_list: arguments.clone(),
                 trace_token: Some(token.clone()),
-            }))]
+            }
         );
         for result in [
             SpawnResult::Spawned(child.clone()),
@@ -743,15 +747,19 @@ fn prepared_traced_spawn_frames_preserve_segment_order_and_rejection() {
                 .prepare_preencoded_spawn_reply(reply)
                 .expect("recovered traced reply frames");
             let mut receiver = Connection::establish(flags, 1, 1);
+            let events = receiver.feed_bytes(&frame_bytes(&frame));
+            let [DistEvent::Message(decoded)] = events.as_slice() else {
+                panic!("expected one traced spawn reply: {events:?}");
+            };
             assert_eq!(
-                receiver.feed_bytes(&frame_bytes(&frame)),
-                vec![DistEvent::Message(Box::new(DistMessage::SpawnReply {
+                decoded.as_ref(),
+                &DistMessage::SpawnReply {
                     request_id: request_id.clone(),
                     to: from.clone(),
                     flags: SpawnReplyFlags::from_raw(0),
                     result,
                     trace_token: Some(token.clone()),
-                }))]
+                }
             );
         }
     }

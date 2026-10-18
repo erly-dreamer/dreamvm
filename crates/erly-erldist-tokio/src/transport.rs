@@ -993,6 +993,104 @@ mod tests {
     }
 
     #[test]
+    fn prepared_spawn_token_alone_crosses_the_original_frame_limit() {
+        use erly_erldist::{
+            PreparedDistSpawnReply, PreparedDistSpawnRequest, SpawnReplyFlags, SpawnResult,
+        };
+        use erly_symbols::Ref;
+
+        let node = Atom::known("initiator@127.0.0.1");
+        let from = Pid::new(node.clone(), 7, 0, 1);
+        let reference = Ref::new(node, 1, &[41]).expect("request ref");
+        let flags = DFlags::default().set(DFlag::Spawn);
+        let token = Term::Tuple(vec![
+            Term::SmallInteger(3),
+            Term::SmallInteger(37),
+            Term::SmallInteger(43),
+            Term::Pid(from.clone()),
+            Term::SmallInteger(7),
+        ]);
+        let encode = |term: &Term| {
+            let mut bytes = Vec::new();
+            encode_term(term, &mut bytes);
+            PreencodedEtfTerm::try_from_chunks(vec![bytes.into_boxed_slice()])
+                .expect("non-empty encoded term")
+        };
+        for reply in [false, true] {
+            let mut state = make_state_with_flags(flags);
+            state.connection = Some(erly_erldist::Connection::establish(flags, 1, 1));
+            let connection = state.connection.as_ref().expect("original connection");
+            let make_frame = |traced: bool| {
+                if reply {
+                    let source = PreparedDistSpawnReply::new(
+                        reference.clone(),
+                        from.clone(),
+                        SpawnReplyFlags::from_raw(0),
+                        SpawnResult::Error(Atom::known("badopt")),
+                    );
+                    connection
+                        .prepare_preencoded_spawn_reply(if traced {
+                            source.with_trace_token(encode(&token))
+                        } else {
+                            source
+                        })
+                        .expect("prepared reply")
+                } else {
+                    let source = PreparedDistSpawnRequest::new(
+                        reference.clone(),
+                        from.clone(),
+                        from.clone(),
+                        Atom::known("worker"),
+                        Atom::known("start"),
+                        0,
+                        encode(&Term::Nil),
+                        encode(&Term::Nil),
+                    );
+                    connection
+                        .prepare_preencoded_spawn_request(if traced {
+                            source.with_trace_token(encode(&token))
+                        } else {
+                            source
+                        })
+                        .expect("prepared request")
+                }
+            };
+            let untraced = make_frame(false);
+            let traced = make_frame(true);
+            let expected = traced
+                .chunks()
+                .flat_map(|chunk| chunk.iter().copied())
+                .collect::<Vec<_>>();
+            state.max_pending_writes_bytes = untraced.remaining_len();
+            assert!(traced.remaining_len() > state.max_pending_writes_bytes);
+            let (kind, returned) = state
+                .admit_prepared_frame(traced)
+                .expect_err("only the trace token exceeds the original cap")
+                .into_parts();
+            assert_eq!(
+                kind,
+                PreparedFrameAdmissionFailureKind::FrameExceedsLimit {
+                    frame_bytes: returned.remaining_len(),
+                    limit: state.max_pending_writes_bytes,
+                }
+            );
+            assert_eq!(
+                returned
+                    .chunks()
+                    .flat_map(|chunk| chunk.iter().copied())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert!(state.prepared_write.is_none());
+            state.max_pending_writes_bytes = returned.remaining_len();
+            state
+                .admit_prepared_frame(returned)
+                .expect("exact returned frame admits at cap");
+            assert_eq!(state.pending_write_bytes(), expected.len());
+        }
+    }
+
+    #[test]
     fn prepared_admission_rejects_foreign_connection_and_returns_exact_frame() {
         let mut owner = make_state_with_flags(DFlags::default());
         let mut foreign = make_state_with_flags(DFlags::default());
