@@ -12,6 +12,7 @@ pub(crate) mod nif_init;
 pub(crate) mod operand_targets;
 pub(crate) mod persistent_term;
 pub(crate) mod port;
+pub(crate) mod process_dictionary;
 pub(crate) mod replay;
 pub(crate) mod send;
 pub(crate) mod writable;
