@@ -21,7 +21,7 @@ const EXPECTED_OTP: &str =
 const EXPECTED_IDENTITY_CASES_OTP: &str =
     "{not_a_list,1,2,31,32,8193,{error,badarg,{erlang,'++',[[1|tail],[]]}}}\n";
 const EXPECTED_NAMED_CASE_OTP: &str =
-    "{[1,2,3,4],tail,[1,2|tail],{error,badarg,{erlang,append,[[1|tail],[2]]}},8193}";
+    "{[1,2,3,4],tail,[1,2|tail],{error,badarg,{erlang,append,[[1|tail],[2]]}},8193,{8194,last}}";
 
 fn atom(name: &str) -> Term {
     Term::Atom(Atom::from_utf8(name.as_bytes()).expect("fixture atoms are valid"))
@@ -64,6 +64,7 @@ fn append_results(function: &str) -> Vec<Term> {
 fn expected_named_cases_term() -> Term {
     let mut results = append_results("append");
     results.push(Term::Integer(8_193));
+    results.push(Term::Tuple(vec![Term::Integer(8_194), atom("last")]));
     let case = Term::Tuple(results);
     Term::Tuple(vec![case.clone(), case.clone(), case])
 }

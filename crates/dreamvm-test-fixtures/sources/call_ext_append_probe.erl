@@ -44,11 +44,16 @@ run_named_cases() ->
                  end)}.
 
 named_cases(Fun) ->
+    Long = Fun(sequence(8193), [last]),
     {Fun([1, 2], [3, 4]),
      Fun([], tail),
      Fun([1, 2], tail),
      named_error(Fun),
-     length(Fun(sequence(8193), []))}.
+     length(Fun(sequence(8193), [])),
+     {length(Long), last(Long)}}.
+
+last([Value]) -> Value;
+last([_ | Tail]) -> last(Tail).
 
 named_error(Fun) ->
     try Fun([1 | tail], [2]) of
