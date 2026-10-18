@@ -1030,18 +1030,18 @@ pub(crate) fn selected_gc_trace_info(
     wordsize: usize,
 ) -> dreamvm_process::inbox::ResidentGcTraceInfo {
     // OTP erl_gc.c::erts_process_gc_info, preceded by erl_trace.c::trace_gc's
-    // requested/reclaimed word count. Selected inbox fragments are installed
-    // in the canonical process heap, so no separate mbuf allocation is counted.
+    // requested/reclaimed word count. Original placement separates installed
+    // message fragments from contiguous direct words until actual collection.
     dreamvm_process::inbox::ResidentGcTraceInfo {
         values: [
             wordsize,
             heap.old_limit,
             heap.young_limit,
-            0,
+            heap.young_len - heap.young_contiguous_len,
             heap.young_survivor_len,
             stack_words,
             heap.old_len,
-            heap.young_len,
+            heap.young_contiguous_len,
             heap.bin_vheap,
             heap.bin_vheap_size,
             heap.bin_old_vheap,

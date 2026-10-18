@@ -266,6 +266,95 @@ fn full_collection_sizes_running_capacity_from_the_original_generations() {
 }
 
 #[test]
+fn message_fragment_observation_stays_coherent_through_minor_and_full() {
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut sender = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let item = builder.small(17)?;
+        let mut list = builder.nil()?;
+        for _ in 0..100 {
+            list = builder.cons(item, list)?;
+        }
+        builder.select_result(list)
+    })
+    .unwrap();
+    let payload = build(&mut sender, &lease, plan);
+    let tag = AtomIndex::pack(erly_symbols::Atom::known("io_reply"), 0, 0);
+    let mut receiver = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let mut messages = Vec::with_capacity(2);
+    for _ in 0..2 {
+        let cohort = sender.with_term_scope(|mut scope| {
+            scope
+                .detach_message_root_batch(&lease, payload, None, &tag)
+                .unwrap()
+                .into_mailbox()
+        });
+        let mut result = receiver.with_term_scope(|scope| scope.nil());
+        receiver.with_term_scope(|mut scope| {
+            scope
+                .prepare_fragment_root_install(&lease, |admission| {
+                    let mut roots = Rootset::with_capacity(messages.len());
+                    for message in &mut messages {
+                        admission.admit(*message).unwrap();
+                        roots.push(message);
+                    }
+                    Ok::<_, Infallible>(roots)
+                })
+                .unwrap()
+                .install_prepared_mailbox_cohort(cohort, &mut result, None)
+                .unwrap();
+        });
+        messages.push(result);
+    }
+    assert_eq!(receiver.young_len(), 400, "B5 owns both complete copies");
+    assert_eq!(
+        receiver.with_term_scope(|scope| scope.young_allocation_pressure_base()),
+        (INITIAL_HEAP_SIZE, 200),
+        "the second message stays fragmented when its copy cannot fit the original heap"
+    );
+
+    let before = receiver.observation();
+    assert_eq!(
+        (
+            before.young_len,
+            before.young_contiguous_len,
+            before.young_survivor_len,
+            before.old_len
+        ),
+        (400, 200, 0, 0),
+    );
+    for kind in [
+        RegionSetCollectionKind::Minor,
+        RegionSetCollectionKind::Full,
+    ] {
+        receiver.with_term_scope(|mut scope| {
+            scope
+                .collect_with_region_root_inventory(&lease, kind, |admission| {
+                    let mut roots = Rootset::with_capacity(messages.len());
+                    for message in &mut messages {
+                        admission.admit(*message).unwrap();
+                        roots.push(message);
+                    }
+                    Ok::<_, Infallible>((roots, ProcessRegionPostCollection::none()))
+                })
+                .unwrap();
+        });
+        let after = receiver.observation();
+        assert_eq!(
+            (
+                after.young_len,
+                after.young_contiguous_len,
+                after.young_survivor_len,
+                after.old_len
+            ),
+            (400, 400, 400, 0),
+            "actual collection incorporates fragments before publishing the mature prefix",
+        );
+    }
+}
+
+#[test]
 fn incoming_mailbox_fragment_waits_for_the_original_collection() {
     let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();

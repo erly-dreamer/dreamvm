@@ -899,7 +899,7 @@ pub(crate) fn prepare_selected_introspect_plan(
                             for (name, value) in [
                                 ("old_heap_block_size", gc.old_heap_block_size),
                                 ("heap_block_size", gc.heap_block_size),
-                                ("mbuf_size", 0),
+                                ("mbuf_size", gc.mbuf_size),
                                 ("recent_size", gc.recent_size),
                                 ("stack_size", execution.stack_size),
                                 ("old_heap_size", gc.old_heap_size),

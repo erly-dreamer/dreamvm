@@ -1283,20 +1283,23 @@ impl PurgeReturnShape {
 /// served through one owner-routed introspection snapshot for a consistent
 /// point-in-time view. This struct carries the heap-derived values gathered at
 /// the serve point, where the `Process` is in hand; the interpreter
-/// threads `y_top` alongside for the `stack_size` element.
+/// threads its logical stack words, including continuations, alongside for
+/// the `stack_size` element.
 ///
 /// # Heap-word projection
 ///
-/// `heap_size` and `old_heap_size` observe occupied direct words. In those
+/// `heap_size` and `old_heap_size` observe occupied contiguous direct words. In those
 /// same units, `recent_size` is the original mature young prefix, corresponding
 /// to OTP's `HIGH_WATER - HEAP_START`. Fresh appends leave that prefix unchanged;
 /// collection replaces it with surviving young words. It is not a fresh-word
 /// count or total young occupancy.
 ///
-/// These fields do not establish complete boxed-cold or message-fragment
-/// geometry parity. Semantic max-heap admission uses its separate qualified
-/// stopped occupancy. `mbuf_size` remains zero in this direct-word projection;
-/// installed message fragments still belong to the original process owner.
+/// `mbuf_size` observes direct words in installed message fragments, which
+/// remain outside the contiguous heap until collection incorporates them.
+/// Fragment placement belongs only to the fresh suffix, so it never overlaps
+/// `recent_size`. These fields do not establish complete boxed-cold geometry
+/// parity. Semantic max-heap admission uses its separate qualified stopped
+/// occupancy.
 /// `heap_block_size` and `old_heap_block_size` report the current generation
 /// capacities, and the interpreter supplies `stack_size`.
 ///
@@ -1317,6 +1320,8 @@ pub struct GcInfoSnapshot {
     pub old_heap_block_size: usize,
     /// Young-generation capacity (OTP `HEAP_SIZE`): `heap.young_limit()`.
     pub heap_block_size: usize,
+    /// Installed message-fragment direct words outside the contiguous heap.
+    pub mbuf_size: usize,
     /// Original mature prefix in young direct words (OTP
     /// `HIGH_WATER - HEAP_START`), excluding the fresh suffix.
     pub recent_size: usize,
@@ -1324,7 +1329,7 @@ pub struct GcInfoSnapshot {
     /// `heap.old_len()`.
     pub old_heap_size: usize,
     /// Young-generation live word count (OTP `HEAP_TOP - HEAP_START`):
-    /// `heap.young_len()`.
+    /// `heap.young_contiguous_len`.
     pub heap_size: usize,
     /// Young off-heap binary payload in BEAM words (OTP `MSO(p).overhead`):
     /// `heap.bin_vheap()`.
@@ -1346,9 +1351,10 @@ impl GcInfoSnapshot {
         Self {
             old_heap_block_size: heap.old_limit,
             heap_block_size: heap.young_limit,
+            mbuf_size: heap.young_len - heap.young_contiguous_len,
             recent_size: heap.young_survivor_len,
             old_heap_size: heap.old_len,
-            heap_size: heap.young_len,
+            heap_size: heap.young_contiguous_len,
             bin_vheap_size: heap.bin_vheap,
             bin_vheap_block_size: heap.bin_vheap_size,
             bin_old_vheap_size: heap.bin_old_vheap,
@@ -1533,9 +1539,10 @@ impl ProcessHeapObservation {
             gc_info: GcInfoSnapshot {
                 old_heap_block_size: heap.old_limit,
                 heap_block_size: heap.young_limit,
+                mbuf_size: heap.young_len - heap.young_contiguous_len,
                 recent_size: heap.young_survivor_len,
                 old_heap_size: heap.old_len,
-                heap_size: heap.young_len,
+                heap_size: heap.young_contiguous_len,
                 bin_vheap_size: heap.bin_vheap,
                 bin_vheap_block_size: heap.bin_vheap_size,
                 bin_old_vheap_size: heap.bin_old_vheap,

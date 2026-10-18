@@ -999,7 +999,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             current,
             frames,
             backtrace,
-            stack_size: self.y_top,
+            stack_size: self.stack_words,
             catch_level: self.catch_stack.len(),
             dictionary: dictionary.dictionary,
             label_pin: dictionary.label_pin,
