@@ -3040,15 +3040,7 @@ impl DreamNode {
         flush_pending_dist_name_monitor_binds(self, scheduler);
 
         if !self.selected_dist_outbound_pending() {
-            // Ask for the connections this cycle's parked sends need before
-            // the dial drain runs, so a send to a cold node rides the link it
-            // just brought up instead of waiting a cycle for it.
-            request_autoconnect_for_pending_dist_sends(self, scheduler);
-            drain_beam_connect_requests(self, scheduler).await;
-
-            // A new claim is taken only when the previous one has fully
-            // drained, so every stamp in it is later than all that went before.
-            self.install_outbound_claim(claim_detached_outbox(scheduler));
+            self.claim_next_outbox_batch(scheduler).await;
         }
 
         self.advance_outbound_controls(scheduler).await;
@@ -3063,7 +3055,7 @@ impl DreamNode {
                 // wait for the next call, and the read window below would see
                 // an idle node and block a full quiet-peer window on it.
                 if !self.selected_dist_outbound_pending() {
-                    self.install_outbound_claim(claim_detached_outbox(scheduler));
+                    self.claim_next_outbox_batch(scheduler).await;
                     self.advance_outbound_controls(scheduler).await;
                 }
             }
@@ -3418,6 +3410,21 @@ const SELECTED_DIST_ETF_WORK_BUDGET: usize = 64;
 const SELECTED_DIST_SEND_TURNS_PER_DRIVE: usize = 8;
 
 impl DreamNode {
+    /// Take the scheduler's next outbox batch, dialing first for the nodes its
+    /// sends address.
+    ///
+    /// Asking for connections before the dial drain lets a send to a cold node
+    /// ride the link it just brought up instead of waiting a cycle for it.
+    /// Every claim goes through here: one taken without the dial is claimed
+    /// without a link and completes as noconnection. A new claim is taken only
+    /// when the previous one has fully drained, so every stamp in it is later
+    /// than all that went before.
+    async fn claim_next_outbox_batch(&mut self, scheduler: &mut Scheduler) {
+        request_autoconnect_for_pending_dist_sends(self, scheduler);
+        drain_beam_connect_requests(self, scheduler).await;
+        self.install_outbound_claim(claim_detached_outbox(scheduler));
+    }
+
     /// Whether an original outbound head or suffix needs another driver turn.
     ///
     /// A parked process can leave bounded encoding or receipt work here. Retry
