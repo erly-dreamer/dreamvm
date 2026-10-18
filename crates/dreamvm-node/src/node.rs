@@ -3238,7 +3238,19 @@ impl DreamNode {
         ref_: DreamRef,
     ) -> Result<bool, NodeCoordError> {
         let target_node = parse_node_name(target.node_atom().as_str())?;
-        if let Some(peer) = self.pool.get_mut(&target_node) {
+        self.send_monitor_p_to_node(&target_node, watcher, target, ref_)
+            .await
+    }
+
+    /// Send a monitor using a node name validated by the caller.
+    pub(crate) async fn send_monitor_p_to_node(
+        &mut self,
+        target_node: &NodeName,
+        watcher: &DreamPid,
+        target: &DistMonitorTarget,
+        ref_: DreamRef,
+    ) -> Result<bool, NodeCoordError> {
+        if let Some(peer) = self.pool.get_mut(target_node) {
             peer.conn
                 .send_monitor_p(watcher, target, ref_)
                 .await
@@ -3263,7 +3275,19 @@ impl DreamNode {
         ref_: DreamRef,
     ) -> Result<bool, NodeCoordError> {
         let target_node = parse_node_name(target.node_atom().as_str())?;
-        let Some(peer) = self.pool.get_mut(&target_node) else {
+        self.send_channel_monitor_p_to_node(&target_node, wire_watcher, target, ref_)
+            .await
+    }
+
+    /// Send a channel monitor using a node name validated by the caller.
+    pub(crate) async fn send_channel_monitor_p_to_node(
+        &mut self,
+        target_node: &NodeName,
+        wire_watcher: &DreamPid,
+        target: &OffVmRemoteChannelTarget,
+        ref_: DreamRef,
+    ) -> Result<bool, NodeCoordError> {
+        let Some(peer) = self.pool.get_mut(target_node) else {
             return Ok(false);
         };
         peer.conn

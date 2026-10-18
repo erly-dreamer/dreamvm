@@ -3251,7 +3251,8 @@ async fn flush_dist_off_vm_channel_monitor(
         return;
     };
     let monitor = node
-        .send_channel_monitor_p(
+        .send_channel_monitor_p_to_node(
+            &target_node,
             &pending_monitor.wire_watcher,
             &pending_monitor.target,
             pending_monitor.ref_.clone(),
@@ -3754,7 +3755,10 @@ pub(crate) async fn flush_dist_monitor(
         entry.connection_epoch = current_epoch.clone();
     }
     let result = if current_epoch.is_some() && entry.connection_epoch == current_epoch {
-        node.send_monitor_p(&entry.watcher, &entry.target, entry.ref_.clone())
+        let peer_node = peer_node
+            .as_ref()
+            .expect("a selected connection epoch follows successful node-name parsing");
+        node.send_monitor_p_to_node(peer_node, &entry.watcher, &entry.target, entry.ref_.clone())
             .await
     } else {
         Ok(false)
