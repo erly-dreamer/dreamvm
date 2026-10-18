@@ -92564,11 +92564,11 @@ mod tests {
                 core::num::NonZeroU64::MIN,
             )
         };
-        let slot = |value: i64| ResidentYieldingRootSlot {
-            generation: core::num::NonZeroU64::MIN,
-            value: Some(proof.small(value).unwrap()),
-            previous_free: None,
-            next_free: None,
+        let slot = |value: i64| {
+            ResidentYieldingRootSlot::new(
+                core::num::NonZeroU64::MIN,
+                Some(proof.small(value).unwrap()),
+            )
         };
         let mut process = make_process();
         process.yielding_bif = Some(ResidentYieldingBif {
