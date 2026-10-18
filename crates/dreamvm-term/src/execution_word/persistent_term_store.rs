@@ -1088,6 +1088,73 @@ mod tests {
         assert_eq!(found.as_portable_small(), Some(10));
     }
 
+    fn assert_equal_compound_put_keeps_original(cohort: bool) {
+        let vm = VmIdentityDomain::new();
+        let original = tuple_fixture(vm.clone(), 19);
+        let candidate = tuple_fixture(vm.clone(), 19);
+        let original_probe = original.backing.clone();
+        let candidate_probe = candidate.backing.clone();
+        let one = ResidentPersistentTermStoreVersion::new(vm)
+            .put(OwnedTerm::portable_small(7).unwrap(), original.owned)
+            .unwrap()
+            .into_version()
+            .unwrap();
+        let before = one
+            .lookup(OwnedTerm::portable_small(7).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(!before.has_same_retained_root(&candidate.owned));
+
+        let mutation = if cohort {
+            one.put_cohort(
+                OwnedTermCohort::new(vec![OwnedTerm::portable_small(7).unwrap(), candidate.owned])
+                    .unwrap(),
+            )
+            .unwrap_or_else(|_| panic!("a valid same-VM pair admits semantic comparison"))
+        } else {
+            one.put(OwnedTerm::portable_small(7).unwrap(), candidate.owned)
+                .unwrap()
+        };
+        let replacement = mutation.into_version();
+        let after = replacement
+            .as_ref()
+            .unwrap_or(&one)
+            .lookup(OwnedTerm::portable_small(7).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(
+            before.has_same_retained_root(&after),
+            "an exactly equal put preserves the original immutable value source"
+        );
+        assert!(replacement.is_none());
+        drop((
+            candidate._manifest_owner,
+            candidate._manifest_domain,
+            candidate._fragment_owner,
+            candidate.fragment_domain,
+        ));
+        assert!(candidate_probe.upgrade().is_none());
+        assert!(original_probe.upgrade().is_some());
+        drop((before, after, one));
+        drop((
+            original._manifest_owner,
+            original._manifest_domain,
+            original._fragment_owner,
+            original.fragment_domain,
+        ));
+        assert!(original_probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn equal_compound_put_retains_original_source() {
+        assert_equal_compound_put_keeps_original(false);
+    }
+
+    #[test]
+    fn equal_compound_cohort_put_retains_original_source() {
+        assert_equal_compound_put_keeps_original(true);
+    }
+
     #[test]
     fn put_if_changed_fault_recovers_exact_candidate_owners_without_publication() {
         let vm = VmIdentityDomain::new();
