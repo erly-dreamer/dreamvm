@@ -15233,16 +15233,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // custom provider's descriptor authoritative, and inspect the target
         // only when the existing native-entry intercept owns this call.
         let apply_export = match instruction {
-            Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. }
-                if self
-                    .bif_table
-                    .resolve_bif(
-                        owner.atom(dest.module).atom(),
-                        owner.atom(dest.function).atom(),
-                        dest.arity,
-                    )
-                    .is_none() =>
-            {
+            Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => {
                 native_entry_intercept_kind(
                     owner.atom(dest.module).atom().as_str(),
                     owner.atom(dest.function).atom().as_str(),
@@ -15253,6 +15244,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         kind,
                         NativeEntryInterceptKind::Apply2 | NativeEntryInterceptKind::Apply3
                     )
+                })
+                .filter(|_| {
+                    self.bif_table
+                        .resolve_bif(
+                            owner.atom(dest.module).atom(),
+                            owner.atom(dest.function).atom(),
+                            dest.arity,
+                        )
+                        .is_none()
                 })
             }
             _ => None,

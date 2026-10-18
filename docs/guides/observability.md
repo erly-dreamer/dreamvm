@@ -19,7 +19,9 @@ work. Successful sends also consume a virtual scheduling debit that is
 excluded from public process and statistics counters. Enabling `save_calls`
 changes the entry path, so reduction totals need not remain identical when
 recording is enabled. Garbage collection and ordinary body work retain their
-own charges.
+own charges. Direct `erlang:apply/2,3` calls to canonical BIFs use the
+exported target's call-entry accounting. `os:timestamp/0` adds no fixed body
+surcharge; its call entry and allocation work retain their own charges.
 
 ## Logging and tracing
 
