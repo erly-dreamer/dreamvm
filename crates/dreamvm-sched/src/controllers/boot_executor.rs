@@ -1783,6 +1783,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// OTP's `init` answers every public query. A sink that is not the admitted
+    /// boot init identity cannot project the launch arguments, and must say so
+    /// to the caller rather than drop the request and leave it waiting forever.
+    #[test]
+    fn unadmitted_init_sink_fails_the_caller_instead_of_hanging_it() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("I/O test runtime");
+        let _runtime_context = runtime.enter();
+        let Some(erlc) = erlc_path() else {
+            eprintln!("skipping: mise OTP 29.0.5 not installed");
+            return;
+        };
+        let dir = unique_tmpdir("init-unadmitted");
+
+        compile(
+            &erlc,
+            &dir,
+            "init_unadmitted",
+            "-module(init_unadmitted).\n\
+             -export([go/0]).\n\
+             go() ->\n\
+                 {Pid, Ref} = spawn_monitor(fun() -> init:get_arguments() end),\n\
+                 receive\n\
+                     {'DOWN', Ref, process, Pid, {init_identity_not_admitted, get_arguments}} -> ok;\n\
+                     {'DOWN', Ref, process, Pid, Other} -> exit({wrong_reason, Other})\n\
+                 after 5000 -> exit(init_query_hung)\n\
+                 end.\n",
+        );
+
+        let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+        let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+        let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let mut sched =
+            Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
+        let _user_pid = bring_up_user_io(&mut sched);
+        seed_otp_stdlib_code_path(&sched);
+
+        load_beam(&mut sched, &dir, "init_unadmitted");
+
+        BootExecutor::new(&mut sched)
+            .with_apply_slot_budget(2_000_000)
+            .run(&apply_script("init_unadmitted", "go"))
+            .unwrap_or_else(|error| panic!("an unadmitted init sink must fail its caller: {error}"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The boot process observes `whereis(user)` as its group leader, matching
     /// OTP's `-run` and `-s` processes.
     ///

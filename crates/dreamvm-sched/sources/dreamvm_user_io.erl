@@ -355,7 +355,9 @@ start_init_sink() ->
 %% Relay io_requests to `user` and deliver admitted startup notifications.
 %% Ordinary sends validate each startup target in this init owner, including
 %% normal terminal errors for invalid destinations. Serve argument queries
-%% from the canonical launch input and discard unrelated messages.
+%% from the canonical launch input and discard unrelated messages. OTP's init
+%% answers every query, so a sink that cannot project (it is not the admitted
+%% boot init identity) exits the caller instead of leaving it waiting forever.
 %% A `{'EXIT', _, _}` from a linked process is discarded with the rest (no
 %% `trap_exit`, and we never link from this process, so none will arrive).
 -spec init_sink_loop() -> no_return().
@@ -367,17 +369,17 @@ init_sink_loop(Heart) ->
 
 init_sink_loop(Heart, {Internal, Provided} = Status, Boot, Subscribed) ->
     receive
-        {From, {get_argument, Flag}} ->
+        {From, {get_argument, Flag}} when is_pid(From) ->
             try From ! {init, ?MODULE:project_init_argument(Flag)}
-            catch _:_ -> ok end,
+            catch _:_ -> exit(From, {init_identity_not_admitted, get_argument}) end,
             init_sink_loop(Heart, Status, Boot, Subscribed);
-        {From, get_arguments} ->
+        {From, get_arguments} when is_pid(From) ->
             try From ! {init, ?MODULE:project_init_arguments()}
-            catch _:_ -> ok end,
+            catch _:_ -> exit(From, {init_identity_not_admitted, get_arguments}) end,
             init_sink_loop(Heart, Status, Boot, Subscribed);
-        {From, get_plain_arguments} ->
+        {From, get_plain_arguments} when is_pid(From) ->
             try From ! {init, ?MODULE:project_plain_init_arguments()}
-            catch _:_ -> ok end,
+            catch _:_ -> exit(From, {init_identity_not_admitted, get_plain_arguments}) end,
             init_sink_loop(Heart, Status, Boot, Subscribed);
         {From, {notify_when_started, Target}} when is_pid(From) ->
             case Internal =:= started orelse Provided =:= started of
@@ -469,17 +471,17 @@ reboot_sink(Provided, Boot, Subscribed) ->
 %% last arbitrary provided progress remains rooted in this same init process.
 shutdown_sink_loop(Provided, Boot, Subscribed) ->
     receive
-        {From, {get_argument, Flag}} ->
+        {From, {get_argument, Flag}} when is_pid(From) ->
             try From ! {init, ?MODULE:project_init_argument(Flag)}
-            catch _:_ -> ok end,
+            catch _:_ -> exit(From, {init_identity_not_admitted, get_argument}) end,
             shutdown_sink_loop(Provided, Boot, Subscribed);
-        {From, get_arguments} ->
+        {From, get_arguments} when is_pid(From) ->
             try From ! {init, ?MODULE:project_init_arguments()}
-            catch _:_ -> ok end,
+            catch _:_ -> exit(From, {init_identity_not_admitted, get_arguments}) end,
             shutdown_sink_loop(Provided, Boot, Subscribed);
-        {From, get_plain_arguments} ->
+        {From, get_plain_arguments} when is_pid(From) ->
             try From ! {init, ?MODULE:project_plain_init_arguments()}
-            catch _:_ -> ok end,
+            catch _:_ -> exit(From, {init_identity_not_admitted, get_plain_arguments}) end,
             shutdown_sink_loop(Provided, Boot, Subscribed);
         {From, {notify_when_started, Target}} when is_pid(From) ->
             case Provided =:= started of
