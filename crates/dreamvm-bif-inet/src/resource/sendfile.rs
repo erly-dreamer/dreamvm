@@ -38,7 +38,6 @@ where
 {
     use dreamvm_resources::native_trap::submit_pre_admitted_blocking_with;
     use std::os::unix::fs::FileExt;
-    use tokio::io::AsyncWriteExt;
     let (accounting, mut admission) = workers;
     let (cancel, guard) = cancellation;
     let mut guard = Some(guard);
@@ -60,7 +59,7 @@ where
     if writer.is_none() || cancel.is_cancelled() {
         return Err(failure());
     }
-    let _selection = NativeWriteSelection::new(&inner);
+    let selection = NativeWriteSelection::new(&inner);
     // The worker owns its duplicated input until publication or cancellation.
     let job = submit_pre_admitted_blocking_with(
         Arc::clone(&accounting),
@@ -160,7 +159,7 @@ where
             let written = tokio::select! {
                 biased;
                 _ = &mut shutdown => { drop(guard.take()); break 'transfer Err(failure()); }
-                result = half.write(&bytes[consumed..read]) => result,
+                result = std::future::poll_fn(|cx| selection.poll_write(half, cx, &bytes[consumed..read])) => result,
             };
             match written {
                 Ok(0) => break 'transfer Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),

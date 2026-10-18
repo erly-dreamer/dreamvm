@@ -902,6 +902,7 @@ impl ClassicPortResource {
                         .inner()
                         .closed
                         .load(std::sync::atomic::Ordering::SeqCst)
+                        || !state.inner().socket_fd.has_descriptor()
                     {
                         0
                     } else {

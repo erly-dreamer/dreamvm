@@ -1155,16 +1155,30 @@ fn socket_send_command(
 // The native provider borrows the original writer after serialization. Its
 // selection retires or rejoins the admitted ordinary backlog before unlock.
 struct NativeWriteSelection {
+    source: crate::socket_descriptor::NativeWriteSource,
     socket: Arc<SocketDescriptor>,
     stats: Arc<SocketStats>,
 }
 impl NativeWriteSelection {
     fn new(inner: &SocketInner) -> Self {
-        inner.socket_fd.begin_native_write();
+        let source = inner.socket_fd.begin_native_write();
         Self {
+            source,
             socket: Arc::clone(&inner.socket_fd),
             stats: Arc::clone(&inner.stats),
         }
+    }
+}
+impl NativeWriteSelection {
+    fn poll_write(
+        &self,
+        half: &OwnedWriteHalf,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let role = half.role.lock().expect("TCP role mutex poisoned");
+        self.socket
+            .poll_native_write(cx, bytes, *role == TcpRole::Connected, &self.source)
     }
 }
 impl Drop for NativeWriteSelection {
@@ -1175,7 +1189,7 @@ impl Drop for NativeWriteSelection {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.socket
-            .finish_native_write(self.stats.pending_output_bytes() != 0);
+            .finish_native_write(self.stats.pending_output_bytes() != 0, &self.source);
     }
 }
 
@@ -1702,7 +1716,10 @@ pub fn socket_close(inner: &SocketInner) {
     // the resource table entry is removed by the caller.
 }
 
-fn retain_output_incidents(first: std::thread::Result<()>, second: std::thread::Result<()>) {
+pub(crate) fn retain_output_incidents(
+    first: std::thread::Result<()>,
+    second: std::thread::Result<()>,
+) {
     match (first, second) {
         (Ok(()), Ok(())) => {}
         (Err(incident), Ok(())) | (Ok(()), Err(incident)) => std::panic::resume_unwind(incident),
@@ -1723,7 +1740,7 @@ pub struct ClassicTcpSendTimeoutCompletion {
     cleared_input: bool,
     drain: Option<PendingOutputDrain>,
     buffered: Option<tokio::sync::OwnedMutexGuard<Vec<u8>>>,
-    terminal: Option<SocketInner>,
+    terminal: Option<crate::socket_descriptor::OwnedDescriptorRetirement>,
     failure: Option<(
         dreamvm_resources::socket_delivery::PreparedSocketNotice,
         bool,
@@ -1760,8 +1777,8 @@ impl ClassicTcpSendTimeoutCompletion {
             }
         }));
         let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Some(inner) = terminal {
-                socket_close_discarding(&inner);
+            if let Some(terminal) = terminal {
+                terminal.finish();
             }
         }));
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1842,7 +1859,7 @@ pub(crate) fn prepare_send_timeout(
             .exit_on_close
             .load(std::sync::atomic::Ordering::Relaxed)
             != 0;
-        let terminal = (!inner.socket_fd.prebound()).then(|| inner.clone());
+        let terminal = inner.socket_fd.retire_owned();
         drop(role);
         let emit_closed = active && inner.tcp_callback.claim_closed_notice();
         (

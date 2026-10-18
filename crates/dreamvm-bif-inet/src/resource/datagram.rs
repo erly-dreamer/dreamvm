@@ -56,7 +56,9 @@ impl DatagramSocket {
         option: &crate::tcp::ConnectKernelOpt,
     ) -> std::io::Result<()> {
         match self {
-            Self::External(io) => option.apply_external(io.descriptor()),
+            Self::External(io) => {
+                io.with_descriptor(|descriptor| option.apply_external(descriptor))
+            }
             _ => option.apply(self.owned_fd().expect("owned datagram variant")),
         }
     }
@@ -73,11 +75,13 @@ impl DatagramSocket {
     #[cfg(not(feature = "getopts-requested-kernel"))]
     pub(crate) fn kernel_opts(&self) -> KernelOptSnapshot {
         match self {
-            Self::External(io) => read_external_kernel_opts(
-                io.descriptor(),
-                #[cfg(feature = "getopts-requested-kernel")]
-                KernelOptMask(u32::MAX),
-            ),
+            Self::External(io) => io.with_descriptor(|descriptor| {
+                read_external_kernel_opts(
+                    descriptor,
+                    #[cfg(feature = "getopts-requested-kernel")]
+                    KernelOptMask(u32::MAX),
+                )
+            }),
             _ => read_kernel_opts(self.owned_fd().expect("owned datagram variant")),
         }
     }
@@ -85,7 +89,9 @@ impl DatagramSocket {
     #[cfg(feature = "getopts-requested-kernel")]
     pub(crate) fn requested_kernel_opts(&self, mask: KernelOptMask) -> KernelOptSnapshot {
         match self {
-            Self::External(io) => read_external_kernel_opts(io.descriptor(), mask),
+            Self::External(io) => {
+                io.with_descriptor(|descriptor| read_external_kernel_opts(descriptor, mask))
+            }
             _ => read_requested_kernel_opts(self.owned_fd().expect("owned datagram variant"), mask),
         }
     }
@@ -101,8 +107,7 @@ impl DatagramSocket {
     pub(crate) fn is_inet(&self) -> bool {
         match self {
             Self::External(io) => io
-                .descriptor()
-                .address(false)
+                .with_descriptor(|descriptor| descriptor.address(false))
                 .is_ok_and(|address| address.as_socket().is_some()),
             Self::Inet(_) => true,
             Self::Unix(_) | Self::Sctp(_) => false,
@@ -112,12 +117,15 @@ impl DatagramSocket {
     pub(crate) async fn async_io<T>(
         &self,
         interest: tokio::io::Interest,
-        operation: impl FnMut() -> std::io::Result<T>,
+        mut operation: impl FnMut(std::os::fd::RawFd) -> std::io::Result<T>,
     ) -> std::io::Result<T> {
         match self {
-            Self::External(io) => io.async_io(interest, operation).await,
-            Self::Inet(io) => io.async_io(interest, operation).await,
-            Self::Unix(io) => io.async_io(interest, operation).await,
+            Self::External(io) => {
+                io.async_io(interest, |descriptor| operation(descriptor.0))
+                    .await
+            }
+            Self::Inet(io) => io.async_io(interest, || operation(io.as_raw_fd())).await,
+            Self::Unix(io) => io.async_io(interest, || operation(io.as_raw_fd())).await,
             Self::Sctp(_) => Err(unsupported_for_sctp()),
         }
     }
@@ -131,8 +139,14 @@ impl DatagramSocket {
         if matches!(self, Self::Sctp(_)) {
             return Err(unsupported_for_sctp());
         }
-        nix::sys::socket::send(self.as_raw_fd(), bytes, nix::sys::socket::MsgFlags::empty())
-            .map_err(std::io::Error::from)
+        let send = |descriptor| {
+            nix::sys::socket::send(descriptor, bytes, nix::sys::socket::MsgFlags::empty())
+                .map_err(std::io::Error::from)
+        };
+        match self {
+            Self::External(io) => io.with_descriptor(|descriptor| send(descriptor.0)),
+            _ => send(self.as_raw_fd()),
+        }
     }
 
     /// The bound local address, in `inet:sockname` shape. `None` when the
@@ -140,8 +154,7 @@ impl DatagramSocket {
     pub(crate) fn local_endpoint(&self) -> Option<Endpoint> {
         match self {
             DatagramSocket::External(s) => s
-                .descriptor()
-                .address(false)
+                .with_descriptor(|descriptor| descriptor.address(false))
                 .ok()
                 .and_then(socket2_endpoint),
             DatagramSocket::Inet(s) => s.local_addr().ok().map(Endpoint::Inet),
@@ -162,9 +175,10 @@ impl DatagramSocket {
     /// (`getpeername` -> `ENOTCONN`).
     pub(crate) fn peer_endpoint(&self) -> Option<Endpoint> {
         match self {
-            DatagramSocket::External(s) => {
-                s.descriptor().address(true).ok().and_then(socket2_endpoint)
-            }
+            DatagramSocket::External(s) => s
+                .with_descriptor(|descriptor| descriptor.address(true))
+                .ok()
+                .and_then(socket2_endpoint),
             DatagramSocket::Inet(s) => s.peer_addr().ok().map(Endpoint::Inet),
             DatagramSocket::Unix(s) => s
                 .peer_addr()
@@ -184,8 +198,8 @@ impl DatagramSocket {
     pub(crate) async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             DatagramSocket::External(s) => {
-                s.async_io(tokio::io::Interest::READABLE, || {
-                    nix::sys::socket::recv(s.as_raw_fd(), buf, nix::sys::socket::MsgFlags::empty())
+                s.async_io(tokio::io::Interest::READABLE, |descriptor| {
+                    nix::sys::socket::recv(descriptor.0, buf, nix::sys::socket::MsgFlags::empty())
                         .map_err(std::io::Error::from)
                 })
                 .await
@@ -204,8 +218,8 @@ impl DatagramSocket {
     pub(crate) async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, Endpoint)> {
         match self {
             DatagramSocket::External(s) => {
-                s.async_io(tokio::io::Interest::READABLE, || {
-                    recv_datagram_ordinal(s.as_raw_fd(), buf)
+                s.async_io(tokio::io::Interest::READABLE, |descriptor| {
+                    recv_datagram_ordinal(descriptor.0, buf)
                 })
                 .await
             }
@@ -264,7 +278,7 @@ impl DatagramSocket {
                     Endpoint::Unix(path) => crate::raw_sockopt::sendto_local_address(path)
                         .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?,
                 };
-                s.descriptor().connect(&address)
+                s.with_descriptor(|descriptor| descriptor.connect(&address))
             }
 
             (DatagramSocket::Inet(s), Endpoint::Inet(addr)) => s.connect(*addr).await,

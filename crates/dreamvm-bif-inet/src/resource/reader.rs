@@ -769,8 +769,7 @@ pub(super) fn port_data_message(
 pub fn socket_peer_addr(inner: &SocketInner) -> Option<Endpoint> {
     inner
         .socket_fd
-        .descriptor()
-        .address(true)
+        .with_descriptor(|descriptor| descriptor.address(true))
         .ok()
         .and_then(socket2_endpoint)
 }
@@ -779,8 +778,7 @@ pub fn socket_peer_addr(inner: &SocketInner) -> Option<Endpoint> {
 pub fn socket_local_addr(inner: &SocketInner) -> Option<Endpoint> {
     inner
         .socket_fd
-        .descriptor()
-        .address(false)
+        .with_descriptor(|descriptor| descriptor.address(false))
         .ok()
         .and_then(socket2_endpoint)
 }

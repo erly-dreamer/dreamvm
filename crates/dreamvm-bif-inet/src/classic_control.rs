@@ -188,7 +188,8 @@ fn descriptor_fd(resource: &ClassicPortResource) -> Result<Vec<u8>, ClassicContr
         ClassicResource::Connected(socket) => socket
             .with_value(|state| {
                 let inner = state.inner();
-                (!inner.closed.load(Ordering::Acquire)).then(|| inner.socket_fd.as_raw_fd())
+                (!inner.closed.load(Ordering::Acquire) && inner.socket_fd.has_descriptor())
+                    .then(|| inner.socket_fd.as_raw_fd())
             })
             .ok()
             .flatten(),

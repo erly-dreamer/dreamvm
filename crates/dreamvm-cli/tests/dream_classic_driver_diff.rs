@@ -1028,5 +1028,8 @@ fn classic_tcp_owned_timeout_close_releases_fd_before_same_port_reuse() {
             "OWNED_DONOR=true",
         )
     );
-    assert_eq!(verdict(&run_descriptor_fixture("timeout_owned", true)), stock);
+    assert_eq!(
+        verdict(&run_descriptor_fixture("timeout_owned", true)),
+        stock
+    );
 }

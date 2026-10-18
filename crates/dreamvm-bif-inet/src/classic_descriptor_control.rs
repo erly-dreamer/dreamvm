@@ -104,14 +104,12 @@ impl PreparedClassicDescriptorControl {
                         .expect("TCP role mutex poisoned");
                     let socket = self.socket.as_ref().expect("admitted original descriptor");
                     socket
-                        .descriptor()
-                        .bind(&address)
+                        .with_descriptor(|descriptor| descriptor.bind(&address))
                         .map_err(|error| crate::classic_error::classic_error_name(&error))
                         .map(|()| {
                             bound_port = Some(if requested_port == 0 {
                                 socket
-                                    .descriptor()
-                                    .address(false)
+                                    .with_descriptor(|descriptor| descriptor.address(false))
                                     .ok()
                                     .and_then(|address| {
                                         address.as_socket().map(|address| address.port())
@@ -132,8 +130,7 @@ impl PreparedClassicDescriptorControl {
                     self.socket
                         .as_ref()
                         .expect("admitted original descriptor")
-                        .descriptor()
-                        .listen(i32::from(backlog))
+                        .with_descriptor(|descriptor| descriptor.listen(i32::from(backlog)))
                         .map_err(|error| crate::classic_error::classic_error_name(&error))
                         .map(|()| *role = crate::resource::TcpRole::Listening)
                 }
@@ -242,7 +239,10 @@ impl ClassicPortResource {
                     Ok(descriptor) => DescriptorAction::Replace(descriptor),
                     Err(error) => DescriptorAction::Error(error_name(error)),
                 }
-            } else if socket.descriptor().address(true).is_err() {
+            } else if socket
+                .with_descriptor(|descriptor| descriptor.address(true))
+                .is_err()
+            {
                 DescriptorAction::Error("enotconn")
             } else {
                 match data.first() {

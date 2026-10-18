@@ -2955,8 +2955,8 @@ async fn udp_recv_datagram(
         return Ok((peer, Vec::new(), copy_datagram_bytes(&scratch[..bytes])));
     }
     socket
-        .async_io(Interest::READABLE, || {
-            udp_recv_control_datagram(socket.as_raw_fd(), scratch)
+        .async_io(Interest::READABLE, |descriptor| {
+            udp_recv_control_datagram(descriptor, scratch)
         })
         .await
 }
@@ -4584,7 +4584,9 @@ pub(crate) fn apply_original_udp_setopt_with_passive(
                 return Err(atom_einval());
             }
             if let DatagramSocket::External(io) = inner.sock_handle.as_ref() {
-                return crate::classic_setopts::apply_multicast_external(io.descriptor(), option);
+                return io.with_descriptor(|descriptor| {
+                    crate::classic_setopts::apply_multicast_external(descriptor, option)
+                });
             }
             let original_fd = inner
                 .sock_handle

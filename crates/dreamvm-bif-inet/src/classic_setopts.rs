@@ -476,7 +476,9 @@ fn apply_stream_multicast(
         let inner = socket
             .with_value(|state| state.clone_inner())
             .map_err(|_| einval)?;
-        return apply_multicast_external(inner.socket_fd.descriptor(), option);
+        return inner
+            .socket_fd
+            .with_descriptor(|descriptor| apply_multicast_external(descriptor, option));
     }
     let crate::classic_port::ClassicResource::Listener(listener) = original else {
         return Err(einval);

@@ -18,7 +18,7 @@ use super::*;
 pub(crate) type SocketDescriptor = crate::socket_descriptor::ClassicSocket;
 impl SocketDescriptor {
     pub(crate) fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
-        self.descriptor().shutdown(how)
+        self.with_descriptor(|descriptor| descriptor.shutdown(how))
     }
     pub(super) fn shutdown_terminal(&self, how: std::net::Shutdown) -> std::io::Result<()> {
         if self.prebound() {
@@ -31,7 +31,7 @@ impl SocketDescriptor {
         &self,
         option: &crate::tcp::ConnectKernelOpt,
     ) -> std::io::Result<()> {
-        option.apply_external(self.descriptor())
+        self.with_descriptor(|descriptor| option.apply_external(descriptor))
     }
     pub(crate) fn raw_getopt_buffer(
         &self,
@@ -39,23 +39,29 @@ impl SocketDescriptor {
         name: i32,
         bytes: Vec<u8>,
     ) -> std::io::Result<Vec<u8>> {
-        crate::raw_sockopt::raw_getsockopt_buffer_ordinal(self.as_raw_fd(), level, name, bytes)
+        self.with_descriptor(|descriptor| {
+            crate::raw_sockopt::raw_getsockopt_buffer_ordinal(descriptor.0, level, name, bytes)
+        })
     }
     #[cfg(not(feature = "getopts-requested-kernel"))]
     pub(crate) fn kernel_opts(&self) -> KernelOptSnapshot {
-        read_external_kernel_opts(
-            self.descriptor(),
-            #[cfg(feature = "getopts-requested-kernel")]
-            KernelOptMask(u32::MAX),
-        )
+        self.with_descriptor(|descriptor| {
+            read_external_kernel_opts(
+                descriptor,
+                #[cfg(feature = "getopts-requested-kernel")]
+                KernelOptMask(u32::MAX),
+            )
+        })
     }
     #[cfg(feature = "getopts-requested-kernel")]
     pub(crate) fn requested_kernel_opts(&self, mask: KernelOptMask) -> KernelOptSnapshot {
-        read_external_kernel_opts(self.descriptor(), mask)
+        self.with_descriptor(|descriptor| read_external_kernel_opts(descriptor, mask))
     }
     pub(super) fn abortive(&self) -> bool {
-        crate::raw_sockopt::read_linger_ordinal(self.as_raw_fd())
-            .is_ok_and(|(enabled, seconds)| enabled && seconds == 0)
+        self.with_descriptor(|descriptor| {
+            crate::raw_sockopt::read_linger_ordinal(descriptor.0)
+                .is_ok_and(|(enabled, seconds)| enabled && seconds == 0)
+        })
     }
 }
 
@@ -201,9 +207,9 @@ pub(crate) enum AcceptedStream {
 impl AcceptedStream {
     pub(crate) fn apply_priority(&self, priority: i32) -> std::io::Result<()> {
         match self {
-            Self::External(io) => {
-                crate::tcp::ConnectKernelOpt::Priority(priority).apply_external(io.descriptor())
-            }
+            Self::External(io) => io.with_descriptor(|descriptor| {
+                crate::tcp::ConnectKernelOpt::Priority(priority).apply_external(descriptor)
+            }),
             _ => socket_set_priority(self.owned_fd().expect("owned stream variant"), priority),
         }
     }

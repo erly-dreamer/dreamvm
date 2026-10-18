@@ -380,8 +380,7 @@ impl SocketState {
     ) -> Self {
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let local_addr = stream
-            .descriptor()
-            .address(false)
+            .with_descriptor(|descriptor| descriptor.address(false))
             .ok()
             .and_then(socket2_endpoint);
         let role = Arc::new(std::sync::Mutex::new(role));

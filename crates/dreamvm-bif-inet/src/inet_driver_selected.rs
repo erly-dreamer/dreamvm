@@ -61,35 +61,35 @@ impl InetDriverSocket {
         match self {
             Self::Plain(s) => s.local_addr(),
             Self::Registered(s) => s.get_ref().local_addr(),
-            Self::External(s) => s.descriptor().address(false),
+            Self::External(s) => s.with_descriptor(|descriptor| descriptor.address(false)),
         }
     }
     fn bind(&self, address: &socket2::SockAddr) -> std::io::Result<()> {
         match self {
             Self::Plain(s) => s.bind(address),
             Self::Registered(s) => s.get_ref().bind(address),
-            Self::External(s) => s.descriptor().bind(address),
+            Self::External(s) => s.with_descriptor(|descriptor| descriptor.bind(address)),
         }
     }
     fn listen(&self, backlog: i32) -> std::io::Result<()> {
         match self {
             Self::Plain(s) => s.listen(backlog),
             Self::Registered(s) => s.get_ref().listen(backlog),
-            Self::External(s) => s.descriptor().listen(backlog),
+            Self::External(s) => s.with_descriptor(|descriptor| descriptor.listen(backlog)),
         }
     }
     fn connect(&self, address: &socket2::SockAddr) -> std::io::Result<()> {
         match self {
             Self::Plain(s) => s.connect(address),
             Self::Registered(s) => s.get_ref().connect(address),
-            Self::External(s) => s.descriptor().connect(address),
+            Self::External(s) => s.with_descriptor(|descriptor| descriptor.connect(address)),
         }
     }
     fn apply_option(&self, option: &crate::tcp::ConnectKernelOpt) -> std::io::Result<()> {
         match self {
             Self::Plain(s) => option.apply(s),
             Self::Registered(s) => option.apply(s.get_ref()),
-            Self::External(s) => option.apply_external(s.descriptor()),
+            Self::External(s) => s.with_descriptor(|descriptor| option.apply_external(descriptor)),
         }
     }
     fn kernel_opts(&self, request: &[u8]) -> crate::resource::KernelOptSnapshot {
@@ -98,9 +98,9 @@ impl InetDriverSocket {
             Self::Registered(s) => {
                 crate::inet_getopts::read_linked_kernel_opts(s.get_ref(), request)
             }
-            Self::External(s) => {
-                crate::inet_getopts::read_linked_external_kernel_opts(s.descriptor(), request)
-            }
+            Self::External(s) => s.with_descriptor(|descriptor| {
+                crate::inet_getopts::read_linked_external_kernel_opts(descriptor, request)
+            }),
         }
     }
 }
@@ -1276,14 +1276,12 @@ impl InetDriverPort {
                     + std::time::Duration::from_millis(u64::from(milliseconds))
             });
             let wait = Box::pin(async move {
-                let ready = waiting.async_io(tokio::io::Interest::WRITABLE, || {
-                    let error = waiting
-                        .descriptor()
-                        .read_integer_option(libc::SOL_SOCKET, libc::SO_ERROR)?;
+                let ready = waiting.async_io(tokio::io::Interest::WRITABLE, |descriptor| {
+                    let error = descriptor.read_integer_option(libc::SOL_SOCKET, libc::SO_ERROR)?;
                     if error != 0 {
                         return Err(std::io::Error::from_raw_os_error(error));
                     }
-                    match waiting.descriptor().address(true) {
+                    match descriptor.address(true) {
                         Ok(_) => Ok(()),
                         Err(error)
                             if matches!(
@@ -1308,7 +1306,7 @@ impl InetDriverPort {
                     Err(error) => InetDriverConnectOutcome::Failed(error),
                 }
             });
-            return match io.descriptor().connect(&request.address) {
+            return match io.with_descriptor(|descriptor| descriptor.connect(&request.address)) {
                 Ok(()) => {
                     self.state = InetDriverState::Connected;
                     Ok(InetDriverConnectStart::Immediate(
