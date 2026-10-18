@@ -1,11 +1,10 @@
 //! Source guards for selected delivered monitor-DOWN mailbox metadata.
 
-use std::fs;
-use std::path::Path;
+#[path = "support/module_source.rs"]
+mod module_source;
 
 fn process_source(name: &str) -> String {
-    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(name))
-        .unwrap_or_else(|error| panic!("failed to read process source {name}: {error}"))
+    module_source::module_source(name)
 }
 
 fn declaration_body<'source>(source: &'source str, declaration: &str) -> &'source str {
