@@ -61,6 +61,13 @@ when their `KernelMask` bit is enabled. Pg deliveries preserve the subscription
 ref, group owner, and member pids. Process-monitor `DOWN` preserves the
 original target form and exact fourth-element reason.
 
+The direct default-off `selected-envelope-role-scratch-reuse` feature is a
+private implementation comparison for reusing envelope role-path storage
+across incomplete header probes. It preserves the original header request and
+reference-publication order; candidate storage is admitted before a reference
+probe that can publish recovery edges. It does not change message vocabulary
+or source-retirement behavior and is not forwarded by a facade.
+
 ## OTP wire and reply routing
 
 The classifier accepts the three `gen:reply_tag()` forms used by OTP:

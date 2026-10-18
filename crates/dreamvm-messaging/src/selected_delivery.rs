@@ -325,6 +325,8 @@ enum EnvelopeHeader {
 
 struct EnvelopeProbe {
     headers: Vec<(OwnedTermRolePath, EnvelopeHeader)>,
+    #[cfg(feature = "selected-envelope-role-scratch-reuse")]
+    role_scratch: Vec<OwnedTermRolePath>,
 }
 
 enum EnvelopeProbeNext {
@@ -344,9 +346,72 @@ impl EnvelopeProbeNext {
     }
 }
 
+/// Owns the current attempt's role paths and returns its allocation to the
+/// probe on every incomplete attempt. The baseline owns a fresh local Vec;
+/// the candidate borrows the probe's reusable scratch allocation.
+#[cfg(feature = "selected-envelope-role-scratch-reuse")]
+struct EnvelopeRoleScratch<'a> {
+    reusable: &'a mut Vec<OwnedTermRolePath>,
+    paths: Vec<OwnedTermRolePath>,
+}
+
+#[cfg(feature = "selected-envelope-role-scratch-reuse")]
+impl<'a> EnvelopeRoleScratch<'a> {
+    fn reused(paths: &'a mut Vec<OwnedTermRolePath>) -> Self {
+        let mut scratch = std::mem::take(paths);
+        scratch.clear();
+        EnvelopeRoleScratch {
+            reusable: paths,
+            paths: scratch,
+        }
+    }
+
+    fn reserve_exact(&mut self, required: usize) -> Result<(), EnvelopeProbeNext> {
+        self.paths
+            .try_reserve_exact(required)
+            .map_err(|_| EnvelopeProbeNext::Storage)
+    }
+
+    fn push(&mut self, path: OwnedTermRolePath) {
+        self.paths.push(path);
+    }
+
+    fn take(&mut self) -> Vec<OwnedTermRolePath> {
+        std::mem::take(&mut self.paths)
+    }
+
+    fn recycle(&mut self, paths: Vec<OwnedTermRolePath>) {
+        self.paths = paths;
+    }
+}
+
+#[cfg(feature = "selected-envelope-role-scratch-reuse")]
+impl Drop for EnvelopeRoleScratch<'_> {
+    fn drop(&mut self) {
+        *self.reusable = std::mem::take(&mut self.paths);
+    }
+}
+
 impl EnvelopeProbe {
+    #[cfg(not(feature = "selected-envelope-role-scratch-reuse"))]
     fn get(&self, path: OwnedTermRolePath) -> Result<EnvelopeHeader, EnvelopeProbeNext> {
         self.headers
+            .iter()
+            .find(|(known, _)| *known == path)
+            .map(|(_, header)| match header {
+                EnvelopeHeader::MagicRef(reference) => EnvelopeHeader::Ref(reference.clone()),
+                header => header.clone(),
+            })
+            .ok_or(EnvelopeProbeNext::Header(path))
+    }
+
+
+    #[cfg(feature = "selected-envelope-role-scratch-reuse")]
+    fn get(
+        headers: &[(OwnedTermRolePath, EnvelopeHeader)],
+        path: OwnedTermRolePath,
+    ) -> Result<EnvelopeHeader, EnvelopeProbeNext> {
+        headers
             .iter()
             .find(|(known, _)| *known == path)
             .map(|(_, header)| match header {
@@ -380,6 +445,7 @@ impl EnvelopeProbe {
         Ok(())
     }
 
+    #[cfg(not(feature = "selected-envelope-role-scratch-reuse"))]
     fn get_reference(&self, path: OwnedTermRolePath) -> Result<EnvelopeHeader, EnvelopeProbeNext> {
         if self
             .headers
@@ -391,6 +457,22 @@ impl EnvelopeProbe {
         self.get(path)
     }
 
+
+    #[cfg(feature = "selected-envelope-role-scratch-reuse")]
+    fn get_reference(
+        headers: &[(OwnedTermRolePath, EnvelopeHeader)],
+        path: OwnedTermRolePath,
+    ) -> Result<EnvelopeHeader, EnvelopeProbeNext> {
+        if headers
+            .iter()
+            .any(|(known, header)| *known == path && matches!(header, EnvelopeHeader::MagicRef(_)))
+        {
+            return Err(EnvelopeProbeNext::ReferenceHeader(path));
+        }
+        Self::get(headers, path)
+    }
+
+    #[cfg(not(feature = "selected-envelope-role-scratch-reuse"))]
     fn draft(&self) -> Result<OpenGenServerDeliveryDraft, EnvelopeProbeNext> {
         let storage = |_| EnvelopeProbeNext::Storage;
         let root = OwnedTermRolePath::root();
@@ -488,6 +570,125 @@ impl EnvelopeProbe {
             _ => return Ok(OpenGenServerDeliveryDraft::info()),
         };
         Ok(OpenGenServerDeliveryDraft { roles, kind })
+    }
+
+    #[cfg(feature = "selected-envelope-role-scratch-reuse")]
+    fn draft(&mut self) -> Result<OpenGenServerDeliveryDraft, EnvelopeProbeNext> {
+        let headers = &self.headers;
+        let mut roles = EnvelopeRoleScratch::reused(&mut self.role_scratch);
+        Self::draft_with_roles(headers, &mut roles)
+    }
+
+    #[cfg(feature = "selected-envelope-role-scratch-reuse")]
+    fn draft_with_roles(
+        headers: &[(OwnedTermRolePath, EnvelopeHeader)],
+        roles: &mut EnvelopeRoleScratch<'_>,
+    ) -> Result<OpenGenServerDeliveryDraft, EnvelopeProbeNext> {
+        let storage = |_| EnvelopeProbeNext::Storage;
+        let root = OwnedTermRolePath::root();
+        let arity = match Self::get(headers, root.clone())? {
+            EnvelopeHeader::Tuple(arity) => arity,
+            _ => return Ok(OpenGenServerDeliveryDraft::info()),
+        };
+        if arity != 2 && arity != 3 {
+            return Ok(OpenGenServerDeliveryDraft::info());
+        }
+        let tag = match Self::get(headers, root.tuple_field(0).map_err(storage)?)? {
+            EnvelopeHeader::Atom(atom) => atom,
+            _ => return Ok(OpenGenServerDeliveryDraft::info()),
+        };
+        let kind = match (arity, tag.as_str()) {
+            (3, "$gen_call" | "system") => {
+                let from_path = root.tuple_field(1).map_err(storage)?;
+                if !matches!(Self::get(headers, from_path.clone())?, EnvelopeHeader::Tuple(2)) {
+                    return Ok(OpenGenServerDeliveryDraft::info());
+                }
+                let from_pid = match Self::get(headers, from_path.tuple_field(0).map_err(storage)?)? {
+                    EnvelopeHeader::Pid(pid) => pid,
+                    _ => return Ok(OpenGenServerDeliveryDraft::info()),
+                };
+                let tag_path = from_path.tuple_field(1).map_err(storage)?;
+                // Reserve before a reference probe can publish recovery edges.
+                roles.reserve_exact(3)?;
+                let (reply_ref, alias) = match Self::get_reference(headers, tag_path.clone())? {
+                    EnvelopeHeader::Ref(reference) => (reference, false),
+                    EnvelopeHeader::Cons => {
+                        let head_path = tag_path.cons_head().map_err(storage)?;
+                        let reference_path = match Self::get(headers, head_path.clone())? {
+                            EnvelopeHeader::Atom(atom) if atom.as_str() == "alias" => {
+                                tag_path.cons_tail().map_err(storage)?
+                            }
+                            EnvelopeHeader::Cons => {
+                                match Self::get(headers, head_path.cons_head().map_err(storage)?)? {
+                                    EnvelopeHeader::Atom(atom) if atom.as_str() == "alias" => {}
+                                    _ => return Ok(OpenGenServerDeliveryDraft::info()),
+                                }
+                                head_path.cons_tail().map_err(storage)?
+                            }
+                            _ => return Ok(OpenGenServerDeliveryDraft::info()),
+                        };
+                        match Self::get_reference(headers, reference_path)? {
+                            EnvelopeHeader::Ref(reference) => (reference, true),
+                            _ => return Ok(OpenGenServerDeliveryDraft::info()),
+                        }
+                    }
+                    _ => return Ok(OpenGenServerDeliveryDraft::info()),
+                };
+                let reply = ReplyDraft {
+                    from_pid,
+                    reply_ref,
+                    tag_role: 0,
+                    alias,
+                };
+                let payload_path = root.tuple_field(2).map_err(storage)?;
+                if tag.as_str() == "system" {
+                    roles.push(tag_path);
+                    roles.push(payload_path);
+                    roles.push(root);
+                    OpenGenServerDraftKind::System {
+                        reply,
+                        payload_role: 1,
+                        source_role: 2,
+                    }
+                } else {
+                    roles.push(tag_path);
+                    roles.push(payload_path);
+                    OpenGenServerDraftKind::Call {
+                        reply,
+                        payload_role: 1,
+                    }
+                }
+            }
+            (2, "$gen_cast") => {
+                let payload_path = root.tuple_field(1).map_err(storage)?;
+                roles.reserve_exact(1)?;
+                roles.push(payload_path);
+                OpenGenServerDraftKind::Cast { payload_role: 0 }
+            }
+            (3, "timeout") => {
+                match Self::get(headers, root.tuple_field(2).map_err(storage)?)? {
+                    EnvelopeHeader::Atom(atom) if atom.as_str() == "$gen_timeout" => {}
+                    _ => return Ok(OpenGenServerDeliveryDraft::info()),
+                }
+                let reference_path = root.tuple_field(1).map_err(storage)?;
+                let message_path = root.tuple_field(0).map_err(storage)?;
+                roles.reserve_exact(1)?;
+                let reference = match Self::get_reference(headers, reference_path)? {
+                    EnvelopeHeader::Ref(reference) => reference,
+                    _ => return Ok(OpenGenServerDeliveryDraft::info()),
+                };
+                roles.push(message_path);
+                OpenGenServerDraftKind::Timeout {
+                    reference,
+                    message_role: 0,
+                }
+            }
+            _ => return Ok(OpenGenServerDeliveryDraft::info()),
+        };
+        Ok(OpenGenServerDeliveryDraft {
+            roles: roles.take(),
+            kind,
+        })
     }
 }
 
@@ -598,6 +799,8 @@ pub fn classify_open_gen_server(msg: OwnedTerm) -> OpenGenServerDeliverySession 
         source: msg,
         probe: EnvelopeProbe {
             headers: Vec::new(),
+            #[cfg(feature = "selected-envelope-role-scratch-reuse")]
+            role_scratch: Vec::new(),
         },
     }
 }
@@ -803,6 +1006,7 @@ enum SelectedEnvelopePlan<T> {
 }
 
 impl EnvelopeProbe {
+    #[cfg(not(feature = "selected-envelope-role-scratch-reuse"))]
     fn selected_plan<T>(
         &self,
         mask: KernelMask,
@@ -951,6 +1155,8 @@ impl EnvelopeProbe {
             }
             let down = tag.as_ref().unwrap().as_str() == "nodedown";
             if arity == 3 {
+                // Node metadata can retain one arbitrary nodedown reason.
+                roles.reserve_exact(1)?;
                 return Ok(SelectedEnvelopePlan::Metadata(SelectedMetadata::new(
                     MetadataKind::Node {
                         node,
@@ -999,6 +1205,233 @@ impl EnvelopeProbe {
                 },
                 MetadataTask::PgList(root.tuple_field(3).map_err(storage)?),
                 roles,
+            )?));
+        }
+        Ok(info())
+    }
+
+    #[cfg(feature = "selected-envelope-role-scratch-reuse")]
+    fn selected_plan<T>(
+        &mut self,
+        mask: KernelMask,
+    ) -> Result<SelectedEnvelopePlan<T>, EnvelopeProbeNext> {
+        let headers = &self.headers;
+        let mut roles = EnvelopeRoleScratch::reused(&mut self.role_scratch);
+        Self::selected_plan_with_roles(headers, &mut roles, mask)
+    }
+
+    #[cfg(feature = "selected-envelope-role-scratch-reuse")]
+    fn selected_plan_with_roles<T>(
+        headers: &[(OwnedTermRolePath, EnvelopeHeader)],
+        roles: &mut EnvelopeRoleScratch<'_>,
+        mask: KernelMask,
+    ) -> Result<SelectedEnvelopePlan<T>, EnvelopeProbeNext> {
+        let storage = |_| EnvelopeProbeNext::Storage;
+        let root = OwnedTermRolePath::root();
+        let info = || SelectedEnvelopePlan::Typed {
+            payload: root.clone(),
+            finish: DecodeFinish::Info,
+            roles: Vec::new(),
+        };
+        let arity = match Self::get(headers, root.clone())? {
+            EnvelopeHeader::Tuple(arity) => arity,
+            _ => return Ok(info()),
+        };
+        if arity == 0 {
+            return Ok(info());
+        }
+        let tag = match Self::get(headers, root.tuple_field(0).map_err(storage)?)? {
+            EnvelopeHeader::Atom(atom) => Some(atom),
+            _ => None,
+        };
+        if arity == 5 && tag.as_ref().is_some_and(|tag| tag.as_str() == "DOWN") {
+            if !matches!(Self::get(headers, root.tuple_field(2).map_err(storage)?)?, EnvelopeHeader::Atom(atom) if atom.as_str() == "process")
+            {
+                return Ok(info());
+            }
+            let reference_path = root.tuple_field(1).map_err(storage)?;
+            roles.reserve_exact(1)?;
+            let mref = match Self::get_reference(headers, reference_path)? {
+                EnvelopeHeader::Ref(reference) => reference,
+                _ => return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::foreign())),
+            };
+            let object_path = root.tuple_field(3).map_err(storage)?;
+            let object = match Self::get(headers, object_path.clone())? {
+                EnvelopeHeader::Pid(pid) => DownObject::Pid(pid),
+                EnvelopeHeader::Tuple(2) => {
+                    let name = match Self::get(headers, object_path.tuple_field(0).map_err(storage)?)? {
+                        EnvelopeHeader::Atom(atom) => atom,
+                        _ => {
+                            return Ok(SelectedEnvelopePlan::Ready(
+                                SelectedDeliveryDraft::foreign(),
+                            ));
+                        }
+                    };
+                    let node = match Self::get(headers, object_path.tuple_field(1).map_err(storage)?)? {
+                        EnvelopeHeader::Atom(atom) => match NodeName::parse(atom.as_str()) {
+                            Ok(node) => node,
+                            Err(_) => {
+                                return Ok(SelectedEnvelopePlan::Ready(
+                                    SelectedDeliveryDraft::foreign(),
+                                ));
+                            }
+                        },
+                        _ => {
+                            return Ok(SelectedEnvelopePlan::Ready(
+                                SelectedDeliveryDraft::foreign(),
+                            ));
+                        }
+                    };
+                    DownObject::NameOnNode { name, node }
+                }
+                _ => return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::foreign())),
+            };
+            roles.push(root.tuple_field(4).map_err(storage)?);
+            return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft {
+                roles: roles.take(),
+                kind: DraftKind::Down {
+                    mref,
+                    object,
+                    reason_role: 0,
+                },
+            }));
+        }
+        if arity == 3 && tag.as_ref().is_some_and(|tag| tag.as_str() == "EXIT") {
+            let pid = match Self::get(headers, root.tuple_field(1).map_err(storage)?)? {
+                EnvelopeHeader::Pid(pid) => pid,
+                _ => return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::foreign())),
+            };
+            let reason_path = root.tuple_field(2).map_err(storage)?;
+            roles.reserve_exact(1)?;
+            roles.push(reason_path);
+            return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft {
+                roles: roles.take(),
+                kind: DraftKind::Exit {
+                    pid,
+                    reason_role: 0,
+                },
+            }));
+        }
+        // The existing call probe preserves all accepted alias-tag forms and
+        // never visits an arbitrary payload or tag suffix.
+        let is_call = arity == 3 && tag.as_ref().is_some_and(|tag| tag.as_str() == "$gen_call");
+        let is_cast = arity == 2 && tag.as_ref().is_some_and(|tag| tag.as_str() == "$gen_cast");
+        if is_call || is_cast {
+            // Calls retain their reply-tag role. Cast classification carries no
+            // selected role; the open-envelope helper keeps its own payload
+            // role for the separate public open-gen-server classifier.
+            let mut draft = Self::draft_with_roles(headers, roles)?;
+            let payload = match root.tuple_field(if is_call { 2 } else { 1 }) {
+                Ok(path) => path,
+                Err(_) => {
+                    roles.recycle(draft.roles);
+                    return Err(EnvelopeProbeNext::Storage);
+                }
+            };
+            if let Err(request) = Self::get(headers, payload.clone()) {
+                roles.recycle(draft.roles);
+                return Err(request);
+            }
+            return Ok(match draft.kind {
+                OpenGenServerDraftKind::Call { reply, .. } => SelectedEnvelopePlan::Typed {
+                    payload,
+                    finish: DecodeFinish::Call(reply),
+                    roles: {
+                        draft.roles.truncate(1);
+                        draft.roles
+                    },
+                },
+                OpenGenServerDraftKind::Cast { .. } => SelectedEnvelopePlan::Typed {
+                    payload,
+                    finish: DecodeFinish::Cast,
+                    roles: Vec::new(),
+                },
+                _ => SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::foreign()),
+            });
+        }
+        if arity == 2
+            && tag.as_ref().is_some_and(|tag| tag.as_str() == "notify")
+            && let EnvelopeHeader::Atom(atom) = Self::get(headers, root.tuple_field(1).map_err(storage)?)?
+            && let Some(signal) = Sig::from_atom_name(atom.as_str())
+        {
+            return Ok(if mask.contains(KernelMask::SIGNALS) {
+                SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::kernel(
+                    Vec::new(),
+                    DraftKind::Signal(signal),
+                ))
+            } else {
+                info()
+            });
+        }
+        if (arity == 2 || arity == 3)
+            && tag
+                .as_ref()
+                .is_some_and(|tag| matches!(tag.as_str(), "nodeup" | "nodedown"))
+        {
+            let node = match Self::get(headers, root.tuple_field(1).map_err(storage)?)? {
+                EnvelopeHeader::Atom(atom) => match NodeName::parse(atom.as_str()) {
+                    Ok(node) => node,
+                    Err(_) => return Ok(info()),
+                },
+                _ => return Ok(info()),
+            };
+            if !mask.contains(KernelMask::NODES) {
+                return Ok(info());
+            }
+            let down = tag.as_ref().unwrap().as_str() == "nodedown";
+            if arity == 3 {
+                return Ok(SelectedEnvelopePlan::Metadata(SelectedMetadata::new(
+                    MetadataKind::Node {
+                        node,
+                        down,
+                        info: NodeInfoDraft::default(),
+                    },
+                    MetadataTask::NodeStart(root.tuple_field(2).map_err(storage)?),
+                    roles.take(),
+                )?));
+            }
+            let kind = if down {
+                DraftKind::NodeDown {
+                    node,
+                    info: NodeInfoDraft::default(),
+                }
+            } else {
+                DraftKind::NodeUp {
+                    node,
+                    info: NodeInfoDraft::default(),
+                }
+            };
+            return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::kernel(
+                Vec::new(), kind,
+            )));
+        }
+
+        if arity == 4 {
+            let subscription_path = root.tuple_field(0).map_err(storage)?;
+            roles.reserve_exact(1)?;
+            let subscription = match Self::get_reference(headers, subscription_path)? {
+                EnvelopeHeader::Ref(reference) => reference,
+                _ => return Ok(info()),
+            };
+            let join = match Self::get(headers, root.tuple_field(1).map_err(storage)?)? {
+                EnvelopeHeader::Atom(atom) if atom.as_str() == "join" => true,
+                EnvelopeHeader::Atom(atom) if atom.as_str() == "leave" => false,
+                _ => return Ok(info()),
+            };
+            if !mask.contains(KernelMask::PG) {
+                return Ok(info());
+            }
+            return Ok(SelectedEnvelopePlan::Metadata(SelectedMetadata::new(
+                MetadataKind::Pg {
+                    subscription,
+                    join,
+                    pids: Vec::new(),
+                },
+                MetadataTask::PgList(root.tuple_field(3).map_err(storage)?),
+                {
+                    roles.push(root.tuple_field(2).map_err(storage)?);
+                    roles.take()
+                },
             )?));
         }
         Ok(info())
@@ -1853,6 +2286,8 @@ pub fn classify<T: Decode>(msg: OwnedTerm, mask: KernelMask) -> SelectedDelivery
             source: msg,
             probe: EnvelopeProbe {
                 headers: Vec::new(),
+                #[cfg(feature = "selected-envelope-role-scratch-reuse")]
+                role_scratch: Vec::new(),
             },
         },
         mask,
@@ -1872,6 +2307,8 @@ pub fn classify_scoped<T: Decode>(
             source: msg,
             probe: EnvelopeProbe {
                 headers: Vec::new(),
+                #[cfg(feature = "selected-envelope-role-scratch-reuse")]
+                role_scratch: Vec::new(),
             },
         },
         mask,
@@ -2228,6 +2665,71 @@ mod tests {
             panic!("expected an open gen-call")
         };
         assert_eq!(SAVES.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "selected-envelope-role-scratch-reuse")]
+    #[test]
+    fn selected_call_reuses_role_storage_after_reply_header_publication() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static SAVES: AtomicUsize = AtomicUsize::new(0);
+        fn count_save(
+            _payload: &Arc<dyn std::any::Any + Send + Sync>,
+            _reference: &Ref,
+        ) -> Result<(), dreamvm_term::MagicReferenceSaveError> {
+            SAVES.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        let domain = VmIdentityDomain::new();
+        let caller = domain.mint_pid(71, 0).unwrap();
+        let identity = domain
+            .mint_magic_ref(dreamvm_term::magic_ref_counter_words(9_004))
+            .unwrap();
+        let payload = dreamvm_term::MagicPayload::with_save_hook(Arc::new(0_u8), count_save);
+        let caller_for_term = caller.clone();
+        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+            assert!(roots.is_empty());
+            let gen_call = builder.atom(Atom::known("$gen_call"))?;
+            let caller = builder.pid(caller_for_term.clone())?;
+            let magic = builder.magic_reference(identity.clone(), payload.clone())?;
+            let from = builder.tuple(&[caller, magic])?;
+            let request = builder.small(101)?;
+            let call = builder.tuple(&[gen_call, from, request])?;
+            builder.select_result(call)
+        })
+        .unwrap();
+        let (call, _fixture) = materialize(domain, plan);
+        let payload_path = OwnedTermRolePath::root().tuple_field(2).unwrap();
+        let mut saw_published_ref_before_payload = false;
+        let mut saw_recycled_capacity_after_payload = false;
+
+        let delivery = drive_one_unit::<i64>(call, KernelMask::EMPTY, |pending| {
+            let SelectedDeliveryPhase::Probe { probe, .. } = &pending.phase else {
+                return;
+            };
+            let payload_recorded = probe
+                .headers
+                .iter()
+                .any(|(path, _)| path == &payload_path);
+            if SAVES.load(Ordering::SeqCst) == 1 && !payload_recorded {
+                saw_published_ref_before_payload = true;
+            }
+            if SAVES.load(Ordering::SeqCst) == 1 && payload_recorded {
+                assert!(probe.role_scratch.capacity() >= 3);
+                saw_recycled_capacity_after_payload = true;
+            }
+        });
+
+        assert!(saw_published_ref_before_payload);
+        assert!(saw_recycled_capacity_after_payload);
+        assert_eq!(SAVES.load(Ordering::SeqCst), 1);
+        let Delivery::Call { msg, from } = delivery else {
+            panic!("expected a selected gen-call")
+        };
+        assert_eq!(msg, 101);
+        assert_eq!(from.caller(), &caller);
     }
 
     #[test]
