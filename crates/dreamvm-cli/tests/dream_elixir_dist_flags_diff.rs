@@ -22,23 +22,11 @@
 //! no external Elixir install is required; the test self-skips (green) when the
 //! mise-pinned OTP 29.0.5 is absent.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// The `mise`-pinned OTP install root DREAM boots against. `None` when absent.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-/// The DREAM binary under test (built with the default embedded-Elixir feature).
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
+mod support;
 
 struct Run {
     stdout: String,
@@ -87,7 +75,7 @@ fn dist_line(stdout: &str) -> Option<&str> {
 }
 
 fn dream_elixir(otp_root: &Path, args: &[&str]) -> Run {
-    let mut cmd = Command::new(dream_bin());
+    let mut cmd = Command::new(support::dream_bin());
     cmd.arg("elixir")
         .args(args)
         .env("DREAM_OTP_ROOT", otp_root)
@@ -101,7 +89,7 @@ fn dream_elixir(otp_root: &Path, args: &[&str]) -> Run {
 
 #[test]
 fn elixir_name_flag_starts_distributed_node() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -137,7 +125,7 @@ fn elixir_name_flag_starts_distributed_node() {
 
 #[test]
 fn elixir_sname_flag_starts_distributed_node() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -178,7 +166,7 @@ fn elixir_sname_flag_starts_distributed_node() {
 
 #[test]
 fn elixir_cookie_only_stays_nonode_nohost() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -210,7 +198,7 @@ fn elixir_cookie_only_stays_nonode_nohost() {
 fn iex_sname_flag_starts_distributed_node() {
     use std::io::Write;
 
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -219,7 +207,7 @@ fn iex_sname_flag_starts_distributed_node() {
     // `System.halt(0)` line on stdin: IEx runs the `-e` eval first (printing the
     // DIST line) and then evaluates the halt and exits. This exercises the full
     // `iex` -> `elixir --no-halt --erl "-user elixir" +iex` expansion live.
-    let mut child = Command::new(dream_bin())
+    let mut child = Command::new(support::dream_bin())
         .arg("iex")
         .args([
             "--sname",
@@ -280,14 +268,14 @@ fn iex_sname_flag_starts_distributed_node() {
 
 #[test]
 fn elixir_erl_options_env_is_spliced_into_erl_flags() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
 
     // No `--name` on the CLI; the node name comes ONLY from $ELIXIR_ERL_OPTIONS.
     let node = "dreamelxenv@127.0.0.1";
-    let mut cmd = Command::new(dream_bin());
+    let mut cmd = Command::new(support::dream_bin());
     cmd.arg("elixir")
         .args(["--cookie", "dreamck", "-e", DIST_EVAL])
         .env("DREAM_OTP_ROOT", &otp_root)

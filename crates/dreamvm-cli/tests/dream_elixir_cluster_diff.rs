@@ -24,23 +24,11 @@
 //! Single-threaded (binds dist sockets + a shared epmd):
 //!   cargo test -p dreamvm-cli --test dream_elixir_cluster_diff -- --test-threads=1
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// The `mise`-pinned OTP install root DREAM boots against. `None` when absent.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-/// The DREAM binary under test (default embedded-Elixir feature).
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
+mod support;
 
 /// A child process killed on drop, so a panicking assertion never leaks a
 /// background node.
@@ -71,7 +59,7 @@ fn epmd_has(otp_root: &Path, node_short: &str, budget: Duration) -> bool {
 
 #[test]
 fn two_dream_elixir_nodes_form_a_cluster() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -93,7 +81,7 @@ fn two_dream_elixir_nodes_form_a_cluster() {
     // Reopen instead of cloning: the child writer has its own file offset.
     let peer_stderr = tempfile::NamedTempFile::new().expect("create peer stderr capture");
     let peer_stderr_writer = peer_stderr.reopen().expect("open peer stderr writer");
-    let b = Command::new(dream_bin())
+    let b = Command::new(support::dream_bin())
         .arg("elixir")
         .args([
             "--name",
@@ -133,7 +121,7 @@ fn two_dream_elixir_nodes_form_a_cluster() {
          rpc = try do :erpc.call(b, :erlang, :node, []) catch k, r -> {{:erpc_error, k, r}} end; \
          IO.puts(\"CLUSTER ping=#{{inspect(ping)}} list=#{{inspect(Node.list())}} rpc=#{{inspect(rpc)}}\")"
     );
-    let out = Command::new(dream_bin())
+    let out = Command::new(support::dream_bin())
         .arg("elixir")
         .args(["--name", &a_node, "--cookie", cookie, "-e", &eval])
         .env("DREAM_OTP_ROOT", &otp_root)

@@ -48,27 +48,9 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use support::{TempFile, executable_tempfile};
-
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// The dets-advanced driver escript. Each probe prints exactly one `<tag>|<term>`
 /// line via `p/2`; results that could carry a non-portable artifact are
@@ -324,7 +306,7 @@ fn run_driver(
 #[test]
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_dets_advanced_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_dets_advanced_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -336,7 +318,7 @@ fn dream_dets_advanced_matches_otp() {
     std::fs::create_dir(&dream_work).expect("create DREAM dets workspace");
 
     let otp_lines = run_driver(
-        &otp_bin(&otp_root, "escript"),
+        &support::tool_bin(&otp_root, "escript"),
         &[],
         &script,
         &otp_work,
@@ -350,7 +332,13 @@ fn dream_dets_advanced_matches_otp() {
         otp_lines.join("\n")
     );
 
-    let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &dream_work, &otp_root);
+    let dream_lines = run_driver(
+        &support::dream_bin(),
+        &["escript"],
+        &script,
+        &dream_work,
+        &otp_root,
+    );
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM dets advanced-op result diverged from OTP 29.0.5 \

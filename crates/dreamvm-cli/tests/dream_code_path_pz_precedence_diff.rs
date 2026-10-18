@@ -29,26 +29,10 @@
 
 #![cfg(unix)]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
+mod support;
 
 /// Compile a stub `<module>.beam` into `dir` via the pinned `erlc`. The stub
 /// body is irrelevant -- these tests only exercise code-PATH resolution, and a
@@ -60,7 +44,7 @@ fn compile_stub(otp_root: &Path, dir: &Path, module: &str) {
         format!("-module({module}).\n-export([stub/0]).\nstub() -> stub.\n"),
     )
     .expect("write stub source");
-    let out = Command::new(otp_bin(otp_root, "erlc"))
+    let out = Command::new(support::tool_bin(otp_root, "erlc"))
         .current_dir(dir)
         .arg(format!("{module}.erl"))
         .output()
@@ -80,7 +64,7 @@ fn compile_stub(otp_root: &Path, dir: &Path, module: &str) {
 fn otp_erl(otp_root: &Path, flags: &[&str], eval: &str) -> String {
     let mut args: Vec<String> = flags.iter().map(|s| s.to_string()).collect();
     args.extend(["-noshell".into(), "-eval".into(), eval.into()]);
-    let out = Command::new(otp_bin(otp_root, "erl"))
+    let out = Command::new(support::tool_bin(otp_root, "erl"))
         .args(&args)
         .stdin(Stdio::null())
         .output()
@@ -93,7 +77,7 @@ fn dream_erl(flags: &[&str], eval: &str) -> (String, i32) {
     let mut args: Vec<String> = vec!["erl".into()];
     args.extend(flags.iter().map(|s| s.to_string()));
     args.extend(["-noshell".into(), "-eval".into(), eval.into()]);
-    let out = Command::new(dream_bin())
+    let out = Command::new(support::dream_bin())
         .args(&args)
         .stdin(Stdio::null())
         .env("RUST_LOG", "off")
@@ -111,7 +95,7 @@ fn dream_erl(flags: &[&str], eval: &str) -> (String, i32) {
 /// kernel gen_server, exactly as under OTP.
 #[test]
 fn pz_dir_does_not_shadow_kernel_global() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: pz_dir_does_not_shadow_kernel_global requires mise OTP 29.0.5");
         return;
     };
@@ -156,7 +140,7 @@ fn pz_dir_does_not_shadow_kernel_global() {
 /// `code:which/1` resolves the path without loading the stub.
 #[test]
 fn pa_dir_shadows_otp_module_matching_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: pa_dir_shadows_otp_module_matching_otp requires mise OTP 29.0.5");
         return;
     };

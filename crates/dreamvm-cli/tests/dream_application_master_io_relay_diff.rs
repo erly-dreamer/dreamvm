@@ -19,18 +19,9 @@
 //! are compared, so the expectation is OTP's behaviour rather than a constant
 //! written into this file.
 
-use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.join("bin/erl").exists().then_some(root)
-}
-
-fn dream_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
-}
+mod support;
 
 /// Take the group leader of a process the `kernel` application started
 /// (`kernel_sup`), which is `kernel`'s `application_master`, then exercise both
@@ -81,7 +72,7 @@ fn observations(stdout: &str) -> (String, bool, bool) {
 
 #[test]
 fn application_master_io_relay_answers_on_both_otp_and_dream() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         panic!("requires the mise-pinned OTP 29.0.5 (run `mise install`)");
     };
 
@@ -89,7 +80,7 @@ fn application_master_io_relay_answers_on_both_otp_and_dream() {
         .args(["-noshell", "-eval", RELAY_PROBE])
         .output()
         .expect("run the pinned OTP probe");
-    let dream = Command::new(dream_bin())
+    let dream = Command::new(support::dream_bin())
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .args(["erl", "-noshell", "-eval", RELAY_PROBE])
@@ -169,7 +160,7 @@ const REREAD_PROBE: &str = concat!(
 
 #[test]
 fn application_master_rereads_user_per_request_on_both_otp_and_dream() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         panic!("requires the mise-pinned OTP 29.0.5 (run `mise install`)");
     };
 
@@ -177,7 +168,7 @@ fn application_master_rereads_user_per_request_on_both_otp_and_dream() {
         .args(["-noshell", "-eval", REREAD_PROBE])
         .output()
         .expect("run the pinned OTP probe");
-    let dream = Command::new(dream_bin())
+    let dream = Command::new(support::dream_bin())
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .args(["erl", "-noshell", "-eval", REREAD_PROBE])

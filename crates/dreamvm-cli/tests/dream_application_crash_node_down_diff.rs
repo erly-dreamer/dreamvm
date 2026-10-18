@@ -46,22 +46,6 @@ use support::TempDir;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 struct Run {
     stdout: String,
     stderr: String,
@@ -69,7 +53,7 @@ struct Run {
 }
 
 fn run_otp_escript(otp_root: &Path, script: &Path) -> Run {
-    let out = Command::new(otp_bin(otp_root, "escript"))
+    let out = Command::new(support::tool_bin(otp_root, "escript"))
         .arg(script)
         .output()
         .expect("spawn OTP escript");
@@ -81,7 +65,7 @@ fn run_otp_escript(otp_root: &Path, script: &Path) -> Run {
 }
 
 fn run_dream_escript(otp_root: &Path, script: &Path) -> Run {
-    let out = Command::new(dream_bin())
+    let out = Command::new(support::dream_bin())
         .arg("escript")
         .arg(script)
         .env("DREAM_OTP_ROOT", otp_root)
@@ -102,7 +86,7 @@ fn tempdir() -> TempDir {
 fn compile_erl(otp_root: &Path, dir: &Path, name: &str, src: &str) {
     let erl = dir.join(format!("{name}.erl"));
     std::fs::write(&erl, src).expect("write .erl source");
-    let status = Command::new(otp_bin(otp_root, "erlc"))
+    let status = Command::new(support::tool_bin(otp_root, "erlc"))
         .arg("-o")
         .arg(dir)
         .arg(&erl)
@@ -180,7 +164,7 @@ fn run_scenario(otp_root: &Path, start_type: &str, reason: &str) -> (Run, Run) {
 #[test]
 #[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_application_crash_node_down_exit_code_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_application_crash_node_down_exit_code_matches_otp requires mise OTP 29.0.5"
         );
@@ -245,7 +229,7 @@ fn dream_application_crash_node_down_exit_code_matches_otp() {
 #[test]
 #[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_application_crash_survivable_exit_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_application_crash_survivable_exit_matches_otp requires mise OTP 29.0.5"
         );

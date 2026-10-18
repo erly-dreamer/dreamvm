@@ -52,15 +52,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = std::path::Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, tool: &str) -> PathBuf {
-    otp_root.join("bin").join(tool)
-}
+mod support;
 
 /// A clean module: the spec and the body agree, so dialyzer finds nothing.
 const CLEAN_SRC: &str = "-module(dt_clean).\n\
@@ -80,7 +72,7 @@ f() -> {tuple, here}.\n";
 fn otp_compile(otp_root: &Path, dir: &Path, name: &str, src: &str) -> PathBuf {
     let erl = dir.join(format!("{name}.erl"));
     std::fs::write(&erl, src).expect("write .erl source");
-    let status = Command::new(otp_bin(otp_root, "erlc"))
+    let status = Command::new(support::tool_bin(otp_root, "erlc"))
         .arg("+debug_info")
         .arg(&erl)
         .current_dir(dir)
@@ -176,7 +168,7 @@ fn is_noise(line: &str) -> bool {
 
 #[test]
 fn dream_dialyzer_matches_otp_against_prebuilt_plt() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_dialyzer_matches_otp_against_prebuilt_plt requires the \
              mise-pinned OTP 29.0.5 (run `mise install`)"
@@ -200,7 +192,7 @@ fn dream_dialyzer_matches_otp_against_prebuilt_plt() {
     // pinned OTP `dialyzer.beam` bytes, so the PLT implementation-md5 matches
     // (dialyzer_cplt.erl:364-369). DT-4 (building the PLT on DREAM) is separate.
     let plt = dir.join("dt.plt");
-    let status = Command::new(otp_bin(&otp_root, "dialyzer"))
+    let status = Command::new(support::tool_bin(&otp_root, "dialyzer"))
         .args(["--build_plt", "--output_plt"])
         .arg(&plt)
         .args(["--apps", "erts"])
@@ -217,7 +209,7 @@ fn dream_dialyzer_matches_otp_against_prebuilt_plt() {
 
     // --- the differential: clean module -> exit 0, no warnings -------------
     let (otp_clean, otp_clean_code) = run_dialyzer(
-        Command::new(otp_bin(&otp_root, "dialyzer")),
+        Command::new(support::tool_bin(&otp_root, "dialyzer")),
         false,
         &clean,
         &plt,
@@ -241,7 +233,7 @@ fn dream_dialyzer_matches_otp_against_prebuilt_plt() {
 
     // --- the differential: bad module -> exit 2, matching warning ----------
     let (otp_bad, otp_bad_code) = run_dialyzer(
-        Command::new(otp_bin(&otp_root, "dialyzer")),
+        Command::new(support::tool_bin(&otp_root, "dialyzer")),
         false,
         &bad,
         &plt,
@@ -274,7 +266,7 @@ fn dream_dialyzer_matches_otp_against_prebuilt_plt() {
     // lines via `re:run` over an `erl_pp` deep iolist (the GAP-8 path). DREAM
     // must match OTP including the wrap and intra-tuple `{'tuple', 'here'}`.
     let (otp_bad_def, otp_bad_def_code) = run_dialyzer_indent(
-        Command::new(otp_bin(&otp_root, "dialyzer")),
+        Command::new(support::tool_bin(&otp_root, "dialyzer")),
         false,
         &bad,
         &plt,
@@ -342,7 +334,7 @@ fn build_erts_plt(
 #[test]
 #[ignore = "full DREAM-built PLT check is reserved for nightly/release runs"]
 fn dream_built_plt_matches_otp_analysis() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_built_plt_matches_otp_analysis requires OTP 29.0.5");
         return;
     };
@@ -369,7 +361,7 @@ fn dream_built_plt_matches_otp_analysis() {
 
     // The DREAM-built PLT must read back via plt_info on OTP -- proving it is a
     // genuine cross-VM-portable classic PLT, not a DREAM-only artifact.
-    let plt_info = Command::new(otp_bin(&otp_root, "dialyzer"))
+    let plt_info = Command::new(support::tool_bin(&otp_root, "dialyzer"))
         .arg("--plt")
         .arg(&dream_plt)
         .arg("--plt_info")
@@ -383,7 +375,7 @@ fn dream_built_plt_matches_otp_analysis() {
     // --- analyze with the DREAM-built PLT, on both VMs ---------------------
     // Oracle: OTP analyzing against the DREAM-built PLT.
     let (otp_bad, otp_bad_code) = run_dialyzer(
-        Command::new(otp_bin(&otp_root, "dialyzer")),
+        Command::new(support::tool_bin(&otp_root, "dialyzer")),
         false,
         &bad,
         &dream_plt,
@@ -406,7 +398,7 @@ fn dream_built_plt_matches_otp_analysis() {
 
     // Clean module against the DREAM-built PLT -> no warnings, exit 0 on both.
     let (otp_clean, otp_clean_code) = run_dialyzer(
-        Command::new(otp_bin(&otp_root, "dialyzer")),
+        Command::new(support::tool_bin(&otp_root, "dialyzer")),
         false,
         &clean,
         &dream_plt,

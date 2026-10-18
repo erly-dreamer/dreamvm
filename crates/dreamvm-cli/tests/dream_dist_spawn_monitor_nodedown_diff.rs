@@ -80,19 +80,11 @@
 //! epmd / peers cannot launch.
 
 use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.join("bin/erl").exists().then_some(root)
-}
-
-fn dream_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
-}
+mod support;
 
 /// An OTP peer node with a relay that halts on demand.
 ///
@@ -201,7 +193,7 @@ fn probes_of(out: &str, who: &str) -> Vec<(String, String)> {
 
 #[test]
 fn spawn_request_monitor_fires_noconnection_on_nodedown_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -263,7 +255,7 @@ fn spawn_request_monitor_fires_noconnection_on_nodedown_like_otp() {
                 c.args(["-noshell", "-setcookie", cookie, "-eval", &eval]);
                 c
             } else {
-                let mut c = Command::new(dream_bin());
+                let mut c = Command::new(support::dream_bin());
                 c.args(["erl", "-noshell", "-setcookie", cookie, "-eval", &eval]);
                 c
             };

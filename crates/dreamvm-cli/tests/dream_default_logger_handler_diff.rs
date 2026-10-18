@@ -55,12 +55,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The `mise`-pinned OTP install root, or `None` when not installed.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
+mod support;
 
 /// Enumerate every `lib/*/ebin` directory under the OTP install.
 fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
@@ -119,7 +114,7 @@ fn extract_observables(out: &str, who: &str) -> [String; 6] {
 /// Differential proof that DREAM's restored `default` handler matches OTP.
 #[test]
 fn dream_default_logger_handler_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_default_logger_handler_matches_otp requires mise-pinned \
              OTP 29.0.5 (run `mise install` to provision it)"

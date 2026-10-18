@@ -175,22 +175,6 @@ fn run_with_closed_reader(
     }
 }
 
-fn canonical_otp() -> Option<OtpInstallation> {
-    let otp = match OtpInstallation::discover() {
-        Ok(otp) => otp,
-        Err(error) if error.is_absent() => {
-            eprintln!("SKIP: broken-pipe differential requires pinned OTP: {error}");
-            return None;
-        }
-        Err(error) => panic!("pinned OTP discovery failed: {error}"),
-    };
-    otp.require_pinned_version()
-        .expect("broken-pipe oracle must use the workspace OTP pin");
-    otp.require_canonical_beam()
-        .expect("broken-pipe oracle must be C BEAM");
-    Some(otp)
-}
-
 fn otp_command(otp: &OtpInstallation, script: &Path) -> Command {
     let mut command = Command::new(otp.executable("escript").expect("pinned escript"));
     command.arg(script);
@@ -234,7 +218,7 @@ fn require_success(label: &str, run: &Run) {
 
 #[test]
 fn display_write_failures_match_canonical_otp() {
-    let Some(otp) = canonical_otp() else {
+    let Some(otp) = support::canonical_otp() else {
         return;
     };
     let script = support::executable_tempfile("display-broken-pipe", ".escript", DRIVER);
@@ -350,7 +334,7 @@ fn require_open_success(label: &str, run: &OpenRun) {
 
 #[test]
 fn display_string_validation_and_binary_bytes_match_canonical_otp() {
-    let Some(otp) = canonical_otp() else {
+    let Some(otp) = support::canonical_otp() else {
         return;
     };
     let script = support::executable_tempfile("display-string-validation", ".escript", DRIVER);
@@ -423,7 +407,7 @@ fn without_controlling_terminal(command: Command) -> Command {
 #[test]
 #[cfg(target_os = "linux")]
 fn display_string_opens_stdin_before_validating_string() {
-    let Some(otp) = canonical_otp() else {
+    let Some(otp) = support::canonical_otp() else {
         return;
     };
     let script = support::executable_tempfile("display-string-stdin", ".escript", DRIVER);

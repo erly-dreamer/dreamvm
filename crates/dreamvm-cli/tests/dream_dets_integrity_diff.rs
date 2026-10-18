@@ -44,24 +44,6 @@ mod support;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_escript(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin").join("escript")
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 /// Write `body` to an executable `.escript` in a test-owned workspace.
 fn write_escript(work: &Path, label: &str, body: &str) -> PathBuf {
     let p = work.join(label).with_extension("escript");
@@ -224,7 +206,7 @@ collect(T, {Cont, Data}, Acc) -> collect(T, dets:bchunk(T, Cont), [Data | Acc]).
 /// disc_copies: a DREAM node and a C-BEAM node share dets files transparently.
 #[test]
 fn dream_dets_file_format_round_trips_with_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -238,8 +220,20 @@ fn dream_dets_file_format_round_trips_with_otp() {
     let of = otp_file.to_string_lossy().into_owned();
 
     // Each VM writes the fixed dataset.
-    let dw = run(&dream_bin(), &["escript"], &writer, &[&df], &otp_root);
-    let ow = run(&otp_escript(&otp_root), &[], &writer, &[&of], &otp_root);
+    let dw = run(
+        &support::dream_bin(),
+        &["escript"],
+        &writer,
+        &[&df],
+        &otp_root,
+    );
+    let ow = run(
+        &support::tool_bin(&otp_root, "escript"),
+        &[],
+        &writer,
+        &[&of],
+        &otp_root,
+    );
     assert_eq!(dw, vec!["wrote_ok|true"], "DREAM writer failed: {dw:?}");
     assert_eq!(ow, vec!["wrote_ok|true"], "OTP writer failed: {ow:?}");
 
@@ -258,8 +252,20 @@ fn dream_dets_file_format_round_trips_with_otp() {
 
     // OTP reads the DREAM file; DREAM reads the OTP file; both reproduce the
     // same deterministic facts (content hash included).
-    let otp_reads_dream = run(&otp_escript(&otp_root), &[], &reader, &[&df], &otp_root);
-    let dream_reads_otp = run(&dream_bin(), &["escript"], &reader, &[&of], &otp_root);
+    let otp_reads_dream = run(
+        &support::tool_bin(&otp_root, "escript"),
+        &[],
+        &reader,
+        &[&df],
+        &otp_root,
+    );
+    let dream_reads_otp = run(
+        &support::dream_bin(),
+        &["escript"],
+        &reader,
+        &[&of],
+        &otp_root,
+    );
 
     assert!(
         otp_reads_dream.len() >= 8,
@@ -278,7 +284,7 @@ fn dream_dets_file_format_round_trips_with_otp() {
 #[test]
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_dets_dirty_recovery_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -289,8 +295,8 @@ fn dream_dets_dirty_recovery_matches_otp() {
     // For each producer VM, write a dirty file, then have BOTH VMs reopen a
     // private copy (open repairs in place) under default + false.
     for (producer_bin, producer_prefix, producer_tag) in [
-        (dream_bin(), &["escript"][..], "dream"),
-        (otp_escript(&otp_root), &[][..], "otp"),
+        (support::dream_bin(), &["escript"][..], "dream"),
+        (support::tool_bin(&otp_root, "escript"), &[][..], "otp"),
     ] {
         let dirty = work.join(format!("dirty-{producer_tag}.dets"));
         let dpath = dirty.to_string_lossy().into_owned();
@@ -310,13 +316,19 @@ fn dream_dets_dirty_recovery_matches_otp() {
             let dp = dream_copy.to_string_lossy().into_owned();
 
             let otp_out = run(
-                &otp_escript(&otp_root),
+                &support::tool_bin(&otp_root, "escript"),
                 &[],
                 &reopen,
                 &[&op, mode],
                 &otp_root,
             );
-            let dream_out = run(&dream_bin(), &["escript"], &reopen, &[&dp, mode], &otp_root);
+            let dream_out = run(
+                &support::dream_bin(),
+                &["escript"],
+                &reopen,
+                &[&dp, mode],
+                &otp_root,
+            );
 
             assert_eq!(
                 dream_out, otp_out,
@@ -332,7 +344,7 @@ fn dream_dets_dirty_recovery_matches_otp() {
 /// same surviving record for a probed key as OTP, under default + force repair.
 #[test]
 fn dream_dets_truncation_repair_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -343,7 +355,13 @@ fn dream_dets_truncation_repair_matches_otp() {
     // Build the clean file once (with OTP, the reference) and truncate to 70%.
     let base = work.join("clean-base.dets");
     let bp = base.to_string_lossy().into_owned();
-    let cw = run(&otp_escript(&otp_root), &[], &clean, &[&bp], &otp_root);
+    let cw = run(
+        &support::tool_bin(&otp_root, "escript"),
+        &[],
+        &clean,
+        &[&bp],
+        &otp_root,
+    );
     assert_eq!(cw, vec!["ok|true"], "clean writer failed: {cw:?}");
     let full = std::fs::metadata(&base).expect("stat clean base").len();
     let trunc = full * 70 / 100;
@@ -365,13 +383,19 @@ fn dream_dets_truncation_repair_matches_otp() {
         let dp = dream_copy.to_string_lossy().into_owned();
 
         let otp_out = run(
-            &otp_escript(&otp_root),
+            &support::tool_bin(&otp_root, "escript"),
             &[],
             &reopen,
             &[&op, mode],
             &otp_root,
         );
-        let dream_out = run(&dream_bin(), &["escript"], &reopen, &[&dp, mode], &otp_root);
+        let dream_out = run(
+            &support::dream_bin(),
+            &["escript"],
+            &reopen,
+            &[&dp, mode],
+            &otp_root,
+        );
 
         assert_eq!(
             dream_out, otp_out,
@@ -385,7 +409,7 @@ fn dream_dets_truncation_repair_matches_otp() {
 /// the on-disk layout is identical, the order (hashed) must match OTP exactly.
 #[test]
 fn dream_dets_traversal_order_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -399,8 +423,20 @@ fn dream_dets_traversal_order_matches_otp() {
     let od = otp_dir.to_string_lossy().into_owned();
     let dd = dream_dir.to_string_lossy().into_owned();
 
-    let otp_out = run(&otp_escript(&otp_root), &[], &order, &[&od], &otp_root);
-    let dream_out = run(&dream_bin(), &["escript"], &order, &[&dd], &otp_root);
+    let otp_out = run(
+        &support::tool_bin(&otp_root, "escript"),
+        &[],
+        &order,
+        &[&od],
+        &otp_root,
+    );
+    let dream_out = run(
+        &support::dream_bin(),
+        &["escript"],
+        &order,
+        &[&dd],
+        &otp_root,
+    );
 
     assert!(
         otp_out.len() >= 5,

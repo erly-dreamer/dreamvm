@@ -53,6 +53,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod support;
+
 /// Two passing cases and one failure, so the tally has a non-trivial shape that
 /// a partial or fabricated result cannot accidentally match. `tc_ok1` writes a
 /// probe file naming its own node, which is the proof that the cases ran on the
@@ -69,16 +71,6 @@ tc_ok1(_Config) ->
 tc_ok2(_) -> ok.
 tc_bad(_) -> ct:fail(deliberate).
 "#;
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.join("bin/erl").exists().then_some(root)
-}
-
-fn dream_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
-}
 
 /// A scratch directory under the worktree's on-disk target, retained on failure.
 ///
@@ -151,7 +143,7 @@ fn engine_command(engine: Engine, otp_root: &Path) -> Command {
     match engine {
         Engine::Otp => Command::new(otp_root.join("bin/erl")),
         Engine::Dream => {
-            let mut cmd = Command::new(dream_bin());
+            let mut cmd = Command::new(support::dream_bin());
             cmd.env("DREAM_OTP_ROOT", otp_root).env("RUST_LOG", "off");
             cmd.arg("erl");
             cmd
@@ -389,7 +381,7 @@ fn run_engine(
 fn ct_master_run_reaches_the_node_tally_like_otp() {
     // One budget covers both engines and cleanup before nextest's 180s cap.
     let deadline = Instant::now() + Duration::from_secs(170);
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };

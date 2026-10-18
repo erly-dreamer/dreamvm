@@ -14,16 +14,8 @@ mod support;
 use support::{elixir_root, otp_root};
 
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-/// The DREAM binary under test.
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 struct Run {
     stdout: String,
@@ -122,7 +114,7 @@ fn dream_elixir_eval_matches_system() {
     );
     assert_eq!(sys.code, 0, "system elixir stderr:\n{}", sys.stderr);
 
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .arg("elixir")
         .args(["-e", "IO.puts(:ok)"])
@@ -161,7 +153,7 @@ fn dream_elixir_reads_piped_standard_input_like_system() {
     assert!(!sys.timed_out, "system elixir timed out");
     assert_eq!(sys.code, 0, "system elixir stderr:\n{}", sys.stderr);
 
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .arg("elixir")
         .args(["-e", expression])
@@ -197,7 +189,7 @@ fn dream_erl_reads_a_piped_term_like_otp() {
     assert!(!otp.timed_out, "OTP erl timed out");
     assert_eq!(otp.code, 0, "OTP erl stderr:\n{}", otp.stderr);
 
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .arg("erl")
         .args(["-noshell", "-eval", expression])

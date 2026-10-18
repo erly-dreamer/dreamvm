@@ -39,23 +39,10 @@
 //! loop; run with
 //! `cargo test -p dreamvm-cli --test dream_code_sticky_diff -- --ignored`.
 
-use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod support;
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 struct Run {
     stdout: String,
@@ -202,7 +189,7 @@ pp(L, V) -> io:format("~s => ~p~n", [L, V]).
 
 #[test]
 fn code_sticky_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: code_sticky_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -222,7 +209,7 @@ fn code_sticky_matches_otp() {
     );
 
     // DREAM running the same escript through its own runtime.
-    let mut dream = Command::new(dream_bin());
+    let mut dream = Command::new(support::dream_bin());
     dream
         .arg("escript")
         .arg(&script_path)

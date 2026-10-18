@@ -82,16 +82,6 @@ use support::{otp_root, tempdir};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 /// The digraph / digraph_utils / sofs driver module. `main/0` prints exactly one
 /// `<tag>|<term>` line per probe; the harness compares DREAM's lines to OTP's.
 /// Every output whose order is not behaviourally guaranteed (ETS `set` vertex /
@@ -452,7 +442,7 @@ sofs_digraph_interop() ->
 fn otp_compile_driver(otp_root: &Path, dir: &Path) -> &'static str {
     let erl = dir.join("digraph_sofs_battery.erl");
     std::fs::write(&erl, DRIVER).expect("write driver .erl");
-    let status = Command::new(otp_bin(otp_root, "erlc"))
+    let status = Command::new(support::tool_bin(otp_root, "erlc"))
         .arg(&erl)
         .current_dir(dir)
         .status()
@@ -531,7 +521,12 @@ fn dream_digraph_sofs_matches_otp() {
 
     // Sanity gate: OTP 29.0.5 must run the whole battery and emit a non-trivial
     // set of result lines. An empty / short result means the driver broke.
-    let otp_lines = run_escript(&otp_bin(&otp_root, "escript"), &[], &runner, &otp_root);
+    let otp_lines = run_escript(
+        &support::tool_bin(&otp_root, "escript"),
+        &[],
+        &runner,
+        &otp_root,
+    );
     assert!(
         otp_lines.len() >= 80,
         "sanity: OTP 29.0.5 digraph/sofs battery emitted too few lines ({}); the \
@@ -541,7 +536,7 @@ fn dream_digraph_sofs_matches_otp() {
     );
 
     // The contract: DREAM matches OTP line-for-line across the whole battery.
-    let dream_lines = run_escript(&dream_bin(), &["escript"], &runner, &otp_root);
+    let dream_lines = run_escript(&support::dream_bin(), &["escript"], &runner, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM digraph/sofs result diverged from OTP 29.0.5 (a divergence routes \

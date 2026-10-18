@@ -13,16 +13,8 @@ mod support;
 
 use support::{elixir_root, otp_root};
 
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-/// The DREAM binary under test.
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 struct Run {
     stdout: String,
@@ -89,7 +81,7 @@ fn dream_elixir_eval_embedded_newline_matches_system() {
         "system elixir baseline must print both lines"
     );
 
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .arg("elixir")
         .args(["-e", EVAL_WITH_NEWLINE])

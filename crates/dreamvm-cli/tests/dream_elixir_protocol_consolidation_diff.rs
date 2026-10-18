@@ -69,12 +69,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 /// The committed dependency-free `proto_cons` fixture: defines the project-local
 /// `ProtoCons.Summable` protocol.
 fn fixture_root() -> PathBuf {
@@ -296,7 +290,7 @@ fn dream_protocol_consolidation_matches_otp() {
     copy_tree(&fixture_root(), &dream_dir);
     std::fs::write(dream_dir.join(probe_rel), PROBE).expect("write dream probe");
 
-    let mut d_run = Command::new(dream_bin());
+    let mut d_run = Command::new(support::dream_bin());
     d_run
         .args(["mix", "run", probe_rel])
         .current_dir(&dream_dir)

@@ -35,28 +35,8 @@ mod support;
 
 use support::{elixir_root, otp_root};
 
-use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-/// PATH front-loaded with the selected OTP and Elixir installations.
-///
-/// `bin/elixir` resolves `erl` from PATH, so the matching OTP bin directory
-/// must come first. Release preflight verifies both selected versions against
-/// `mise.toml`; this helper prevents the child process from switching to an
-/// unrelated ambient installation.
-fn oracle_path(otp_root: &Path, elixir_root: &Path) -> std::ffi::OsString {
-    let existing = std::env::var_os("PATH").unwrap_or_default();
-    let mut parts = vec![otp_root.join("bin"), elixir_root.join("bin")];
-    parts.extend(std::env::split_paths(&existing));
-    std::env::join_paths(parts).expect("join pinned PATH")
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 struct Run {
     stdout: String,
@@ -169,7 +149,7 @@ fn elixir_file_copy_battery_matches_otp() {
     let mut sys = Command::new(elixir_root.join("bin").join("elixir"));
     sys.arg(&script_path)
         .arg(&otp_scratch)
-        .env("PATH", oracle_path(&otp_root, &elixir_root))
+        .env("PATH", support::toolchains_path(&[&otp_root, &elixir_root]))
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
     let reference = run_bounded(sys, Duration::from_secs(20));
     assert!(!reference.timed_out, "system elixir timed out");
@@ -180,7 +160,7 @@ fn elixir_file_copy_battery_matches_otp() {
     );
 
     // DREAM consuming the same pinned Elixir ebins.
-    let mut dream = Command::new(dream_bin());
+    let mut dream = Command::new(support::dream_bin());
     dream
         .arg("elixir")
         .arg(&script_path)

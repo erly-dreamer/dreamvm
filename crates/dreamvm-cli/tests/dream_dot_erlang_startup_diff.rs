@@ -24,20 +24,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
 fn otp_erl(otp_root: &Path) -> PathBuf {
     otp_root.join("bin").join("erl")
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
 }
 
 /// Create an isolated `$HOME` containing a `.erlang` that records, in a
@@ -82,14 +70,14 @@ fn run_node(bin: &Path, prefix: &[&str], extra: &[&str], home: &Path, otp_root: 
 /// `-eval` MFA, exactly like OTP's default `erl`.
 #[test]
 fn dot_erlang_default_boot_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
     let home = make_home("default");
 
     let otp_out = run_node(&otp_erl(&otp_root), &[], &[], &home, &otp_root);
-    let dream_out = run_node(&dream_bin(), &["erl"], &[], &home, &otp_root);
+    let dream_out = run_node(&support::dream_bin(), &["erl"], &[], &home, &otp_root);
     assert_eq!(
         otp_out.trim(),
         "dot_erlang_ran=true",
@@ -105,7 +93,7 @@ fn dot_erlang_default_boot_matches_otp() {
 /// `-boot no_dot_erlang` must NOT evaluate `$HOME/.erlang`, on both runtimes.
 #[test]
 fn no_dot_erlang_boot_skips_startup_file_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -113,7 +101,7 @@ fn no_dot_erlang_boot_skips_startup_file_matches_otp() {
 
     let extra = ["-boot", "no_dot_erlang"];
     let otp_out = run_node(&otp_erl(&otp_root), &[], &extra, &home, &otp_root);
-    let dream_out = run_node(&dream_bin(), &["erl"], &extra, &home, &otp_root);
+    let dream_out = run_node(&support::dream_bin(), &["erl"], &extra, &home, &otp_root);
     assert_eq!(
         otp_out.trim(),
         "dot_erlang_ran=false",
@@ -190,14 +178,14 @@ fn run_interactive(bin: &Path, prefix: &[&str], home: &Path, otp_root: &Path) ->
 /// [`dot_erlang_default_boot_matches_otp`]; it is what closes #191/#120.
 #[test]
 fn dot_erlang_interactive_repl_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
     let home = make_home("interactive");
 
     let otp_out = run_interactive(&otp_erl(&otp_root), &[], &home, &otp_root);
-    let dream_out = run_interactive(&dream_bin(), &["erl"], &home, &otp_root);
+    let dream_out = run_interactive(&support::dream_bin(), &["erl"], &home, &otp_root);
     assert_eq!(
         otp_out.as_deref(),
         Some("true"),
@@ -217,7 +205,7 @@ fn dot_erlang_interactive_repl_matches_otp() {
 /// where the shell parks in `init:wait_until_started/0` forever.
 #[test]
 fn interactive_repl_without_dot_erlang_does_not_hang() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -226,7 +214,7 @@ fn interactive_repl_without_dot_erlang_does_not_hang() {
 
     // The probe reads the (never-set) key, so the marker must be `false` -- and
     // crucially, the REPL must reach the first eval at all (no hang).
-    let dream_out = run_interactive(&dream_bin(), &["erl"], &home, &otp_root);
+    let dream_out = run_interactive(&support::dream_bin(), &["erl"], &home, &otp_root);
     assert_eq!(
         dream_out.as_deref(),
         Some("false"),
@@ -255,7 +243,7 @@ fn make_erl_symlink() -> (support::TempDir, PathBuf) {
     use std::os::unix::fs::symlink;
     let dir = support::tempdir("erl-symlink");
     let link = dir.join("erl");
-    symlink(dream_bin(), &link).expect("symlink erl -> dreamvm");
+    symlink(support::dream_bin(), &link).expect("symlink erl -> dreamvm");
     (dir, link)
 }
 
@@ -302,7 +290,7 @@ fn erlrc_marker(stdout: &str) -> Option<String> {
 /// [`dot_erlang_interactive_repl_matches_otp`]; closes #139.
 #[test]
 fn erl_symlink_interactive_repl_runs_dot_erlang_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -351,7 +339,7 @@ fn erl_symlink_interactive_repl_runs_dot_erlang_matches_otp() {
 /// boot's erlangrc. No ordering gate is needed (no interactive input).
 #[test]
 fn erl_symlink_noshell_runs_dot_erlang_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -391,7 +379,7 @@ fn erl_symlink_noshell_runs_dot_erlang_matches_otp() {
 /// Guards the `!user_supplied_boot` half of the #139 gate.
 #[test]
 fn erl_symlink_explicit_no_dot_erlang_skips_startup_file_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -439,7 +427,7 @@ fn erl_symlink_explicit_no_dot_erlang_skips_startup_file_matches_otp() {
 /// is armed for the symlink path too and must release with no subscribers.
 #[test]
 fn erl_symlink_interactive_without_dot_erlang_does_not_hang() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };

@@ -63,23 +63,13 @@ mod support;
 
 use support::{TempFile, otp_root, tempfile};
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Harness helpers
 // ---------------------------------------------------------------------------
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 struct Run {
     stdout: String,
@@ -137,13 +127,13 @@ fn probe_lines(stdout: &str) -> String {
 }
 
 fn run_otp(otp_root: &Path, script: &Path) -> Run {
-    let mut cmd = Command::new(otp_bin(otp_root, "escript"));
+    let mut cmd = Command::new(support::tool_bin(otp_root, "escript"));
     cmd.arg(script);
     run_bounded(cmd, Duration::from_secs(30))
 }
 
 fn run_dream(otp_root: &Path, script: &Path) -> Run {
-    let mut cmd = Command::new(dream_bin());
+    let mut cmd = Command::new(support::dream_bin());
     cmd.arg("escript")
         .arg(script)
         .env("DREAM_OTP_ROOT", otp_root)

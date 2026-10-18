@@ -47,18 +47,9 @@
 //! epmd cannot start.
 
 use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
-use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.join("bin/erl").exists().then_some(root)
-}
-
-fn dream_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
-}
+mod support;
 
 /// A `PATH` whose first entry holds the `dreamvm` under test.
 ///
@@ -71,7 +62,8 @@ fn dream_bin() -> PathBuf {
 /// here would then be measuring some other binary, and would keep passing
 /// across a regression.
 fn dream_path_env() -> std::ffi::OsString {
-    let mut path = std::ffi::OsString::from(dream_bin().parent().expect("bin has a parent"));
+    let mut path =
+        std::ffi::OsString::from(support::dream_bin().parent().expect("bin has a parent"));
     if let Some(existing) = std::env::var_os("PATH") {
         path.push(":");
         path.push(existing);
@@ -130,7 +122,7 @@ const EXPECTED: &[&str] = &[
 
 #[test]
 fn peer_start_link_child_survives_its_origin_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -166,7 +158,7 @@ fn peer_start_link_child_survives_its_origin_like_otp() {
     );
 
     let dream_out = stdout_of(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("DREAM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
@@ -276,7 +268,7 @@ fn probe_field(out: &str, key: &str) -> Vec<String> {
 /// epmd cannot start.
 #[test]
 fn peer_registers_the_same_kernel_processes_as_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -330,7 +322,7 @@ fn peer_registers_the_same_kernel_processes_as_otp() {
     }
 
     let dream_out = stdout_of(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("DREAM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
@@ -358,7 +350,7 @@ fn peer_registers_the_same_kernel_processes_as_otp() {
         && start < end
         && let (Ok(reported), Ok(expected)) = (
             std::fs::canonicalize(&exe[start + 1..end]),
-            std::fs::canonicalize(dream_bin()),
+            std::fs::canonicalize(support::dream_bin()),
         )
     {
         assert_eq!(

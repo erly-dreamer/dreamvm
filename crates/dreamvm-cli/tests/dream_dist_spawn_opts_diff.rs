@@ -60,19 +60,11 @@
 //! epmd / peer cannot start.
 
 use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.join("bin/erl").exists().then_some(root)
-}
-
-fn dream_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
-}
+mod support;
 
 /// A plain OTP peer node (`erl -sname <node>`) on the private epmd.
 ///
@@ -194,7 +186,7 @@ fn probes_of(out: &str, who: &str) -> Vec<(String, String)> {
 
 #[test]
 fn dist_spawn_request_option_handling_matches_otp_in_both_directions() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -295,7 +287,7 @@ fn dist_spawn_request_option_handling_matches_otp_in_both_directions() {
 
     // --- DREAM under test, same peer. ---
     let dream_out = stdout_of(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("DREAM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
@@ -406,7 +398,7 @@ fn placement_output(mut command: Command, who: &str) -> String {
 
 #[test]
 fn inbound_spawn_scheduler_placement_and_offline_reply_match_otp() {
-    let otp = mise_otp_root().expect("requires pinned OTP 29.0.5");
+    let otp = support::otp_root().expect("requires pinned OTP 29.0.5");
     let fixtures = tempfile::tempdir().expect("placement fixture directory");
     std::fs::write(
         fixtures.path().join("dist_spawn_placement_probe.beam"),
@@ -431,7 +423,7 @@ fn inbound_spawn_scheduler_placement_and_offline_reply_match_otp() {
     );
     for (who, name, binary) in [
         ("OTP", "placementotp", otp.join("bin/erl")),
-        ("DREAM", "placementdream", dream_bin()),
+        ("DREAM", "placementdream", support::dream_bin()),
     ] {
         let eval = format!(
             "Result=try {{ok,_}}=net_kernel:start([{name},shortnames]), pong=net_adm:ping('{peer}'), dist_spawn_placement_probe:run('{peer}') catch C:R:S -> {{C,R,S}} end, io:format(\"PLACEMENT=~p~n\",[Result]),case Result of true -> halt(0); _ -> halt(1) end."

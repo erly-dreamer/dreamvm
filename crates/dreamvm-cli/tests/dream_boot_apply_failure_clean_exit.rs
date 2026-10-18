@@ -20,28 +20,13 @@
 //!   2. The boot-driver error surfaced as a raw `Tuple([Atom(...)...])` Debug
 //!      dump instead of OTP `~p` term notation.
 
-use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The `mise`-pinned OTP install root. `None` when not installed. The boot
-/// must reach the `-s no_such_module_xyz start` apply, which requires a real
-/// kernel boot (hence real OTP `.beam` modules on the code path).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-/// The DREAM binary under test.
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
+mod support;
 
 #[test]
 fn boot_apply_failure_exits_cleanly_without_tokio_panic_or_raw_tuple() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: boot_apply_failure_exits_cleanly_* requires mise OTP 29.0.5 \
              (a real kernel boot is needed to reach the no_such_module_xyz:start apply)"
@@ -57,7 +42,7 @@ fn boot_apply_failure_exits_cleanly_without_tokio_panic_or_raw_tuple() {
     // serves `elixir` regardless of DREAM_ELIXIR_ROOT/PATH, so the apply
     // succeeded and exited 0). The contract pinned here is generic to ANY fatal
     // boot-apply, so the trigger just has to be truly missing.
-    let mut cmd = Command::new(dream_bin());
+    let mut cmd = Command::new(support::dream_bin());
     cmd.arg("erl")
         .args([
             "-noshell",

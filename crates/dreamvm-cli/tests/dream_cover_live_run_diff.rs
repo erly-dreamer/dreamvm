@@ -57,26 +57,8 @@ mod support;
 
 use support::TempDir;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// A unique scratch dir; the `.erl` source + the escript + any cover output all
 /// live here, and the escript is run with this as the cwd so `cover:compile_
@@ -123,7 +105,7 @@ fn strip_cover_timestamp(s: &str) -> String {
 /// run it on both VMs from `dir`, and assert the script's stdout matches
 /// byte-for-byte after stripping the cover timestamp header line.
 fn assert_cover_run_matches(tag: &str, module: &str, src: &str, driver: &str) {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: {tag} requires the mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -133,13 +115,19 @@ fn assert_cover_run_matches(tag: &str, module: &str, src: &str, driver: &str) {
     std::fs::write(&script, driver).expect("write driver escript");
 
     let otp = strip_cover_timestamp(&run_escript(
-        &otp_bin(&otp_root, "escript"),
+        &support::tool_bin(&otp_root, "escript"),
         false,
         &otp_root,
         &dir,
         &script,
     ));
-    let dream = strip_cover_timestamp(&run_escript(&dream_bin(), true, &otp_root, &dir, &script));
+    let dream = strip_cover_timestamp(&run_escript(
+        &support::dream_bin(),
+        true,
+        &otp_root,
+        &dir,
+        &script,
+    ));
 
     // Sanity: the oracle produced real coverage data, not an empty/error run.
     assert!(

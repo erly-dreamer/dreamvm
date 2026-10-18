@@ -64,23 +64,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
+mod support;
 
 /// The probe modules. `lib_a` / `lib_b` are trivial clean libs the PLT is built
 /// over; `dt_disc` / `dt_match` carry the deliberate discrepancies. Each is
@@ -179,7 +163,7 @@ fn compile_probes(otp_root: &Path, dir: &Path) -> PathBuf {
         std::fs::write(&p, src).expect("write probe .erl");
         sources.push(p);
     }
-    let status = Command::new(otp_bin(otp_root, "erlc"))
+    let status = Command::new(support::tool_bin(otp_root, "erlc"))
         .arg("+debug_info")
         .args(&sources)
         .current_dir(dir)
@@ -249,7 +233,7 @@ fn run_driver(
 /// `#[ignore]`d at minutes.
 #[test]
 fn dream_dialyzer_live_analysis_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_dialyzer_live_analysis_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -259,7 +243,13 @@ fn dream_dialyzer_live_analysis_matches_otp() {
     let driver = compile_probes(&otp_root, dir);
 
     // Sanity gate: OTP 29.0.5 must build the PLT and find every discrepancy.
-    let otp_lines = run_driver(&otp_bin(&otp_root, "escript"), &[], &driver, dir, &otp_root);
+    let otp_lines = run_driver(
+        &support::tool_bin(&otp_root, "escript"),
+        &[],
+        &driver,
+        dir,
+        &otp_root,
+    );
     assert!(
         otp_lines.contains(&"plt_files|2".to_string()),
         "sanity: OTP 29.0.5 plt_build did not write a 2-module PLT -- output:\n{}",
@@ -274,7 +264,7 @@ fn dream_dialyzer_live_analysis_matches_otp() {
 
     // The contract: DREAM matches OTP line-for-line across the whole battery --
     // the PLT file count and the full warning set (tag + MFA file + location).
-    let dream_lines = run_driver(&dream_bin(), &["escript"], &driver, dir, &otp_root);
+    let dream_lines = run_driver(&support::dream_bin(), &["escript"], &driver, dir, &otp_root);
     assert_eq!(
         dream_lines,
         otp_lines,

@@ -67,22 +67,6 @@ use support::TempDir;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 /// `lib/diameter-*` (versioned) directory in the pinned tree.
 fn diameter_app_dir(otp_root: &Path) -> Option<PathBuf> {
     let lib = otp_root.join("lib");
@@ -320,7 +304,7 @@ fn normalize(stdout: &str) -> String {
             root cause is daemon/socket contention, not slowness."]
 #[test]
 fn dream_diameter_peer_session_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_diameter_peer_session_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -343,7 +327,7 @@ fn dream_diameter_peer_session_matches_otp() {
         let erl = d.join("diameter_peer_cb.erl");
         std::fs::write(&erl, CALLBACK_ERL).expect("write callback .erl");
         std::fs::write(d.join("diameter_peer.escript"), SESSION_ESCRIPT).expect("write escript");
-        let st = Command::new(otp_bin(&otp_root, "erlc"))
+        let st = Command::new(support::tool_bin(&otp_root, "erlc"))
             .arg(&erl)
             .current_dir(d)
             .status()
@@ -361,11 +345,11 @@ fn dream_diameter_peer_session_matches_otp() {
     let otp_port = base_port.to_string();
     let dream_port = (base_port + 1).to_string();
 
-    let mut otp_cmd = Command::new(otp_bin(&otp_root, "escript"));
+    let mut otp_cmd = Command::new(support::tool_bin(&otp_root, "escript"));
     otp_cmd.arg("diameter_peer.escript").arg(&otp_port);
     let otp = run(&mut otp_cmd, &otp_dir);
 
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .arg("escript")
         .arg("diameter_peer.escript")

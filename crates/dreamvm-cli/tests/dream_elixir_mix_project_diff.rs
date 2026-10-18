@@ -37,13 +37,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// The DREAM binary under test.
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 /// The committed fixture project root.
 fn fixture_root() -> PathBuf {
     fixture_root_named("otp_zoo")
@@ -188,7 +181,7 @@ fn dream_mix_test_otp_zoo_matches_oracle() {
     let dream_dir = scratch.join("dream");
     copy_tree(&fixture_root(), &dream_dir);
 
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .args(["mix", "test", "--seed", "0"])
         .current_dir(&dream_dir)
@@ -286,7 +279,7 @@ fn dream_mix_keeps_eex_on_code_path_matching_oracle() {
     let run_mix_run = |project: &std::path::Path, dream: bool| -> Run {
         copy_tree(&fixture, project);
         if dream {
-            let mut cmd = Command::new(dream_bin());
+            let mut cmd = Command::new(support::dream_bin());
             cmd.args(["mix", "run", "--no-compile", "--no-start", "-e", probe])
                 .current_dir(project)
                 .env("DREAM_OTP_ROOT", &otp_root)
@@ -489,7 +482,7 @@ fn assert_dep_mix_suite_matches_oracle(fixture_name: &str, scratch_prefix: &str)
         dream_deps.stderr
     );
 
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .args(["mix", "test", "--seed", "0"])
         .current_dir(&dream_dir)

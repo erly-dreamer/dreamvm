@@ -15,15 +15,6 @@ mod support;
 
 use support::{dream_bin, elixir_root, otp_root, tool_bin};
 
-/// PATH pinned to the explicit OTP + Elixir install bins (see the sibling
-/// `dream_code_reload_diff.rs` for why the explicit pin matters).
-fn oracle_path(otp_root: &Path, elixir_root: &Path) -> std::ffi::OsString {
-    let existing = std::env::var_os("PATH").unwrap_or_default();
-    let mut parts = vec![otp_root.join("bin"), elixir_root.join("bin")];
-    parts.extend(std::env::split_paths(&existing));
-    std::env::join_paths(parts).expect("join pinned PATH")
-}
-
 struct Run {
     stdout: String,
     stderr: String,
@@ -126,7 +117,7 @@ B.p("loaded.from_b", loaded_b)
     // Reference: pinned OTP + Elixir.
     let mut sys = Command::new(tool_bin(&elixir_root, "elixir"));
     sys.arg(&script_path)
-        .env("PATH", oracle_path(&otp_root, &elixir_root))
+        .env("PATH", support::toolchains_path(&[&otp_root, &elixir_root]))
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
     let reference = run_bounded(sys, Duration::from_secs(20));
     assert!(
