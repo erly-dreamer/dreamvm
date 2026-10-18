@@ -1642,6 +1642,12 @@ impl PortTable {
             }
             let (driver, port, owner, _) =
                 self.inet_drivers.get_mut(&key).expect("same original row");
+            if let Some(ClassicIoOutcome::Connect(result)) = operation.outcome.as_ref() {
+                // The completed original connect owns this transition. Publish
+                // its current role before lending that source to the backing;
+                // an allocation retry retains the same completed operation.
+                driver.finish_connect(result);
+            }
             let activity = driver
                 .activity_source()
                 .expect("linked Port birth source")

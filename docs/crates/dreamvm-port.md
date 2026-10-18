@@ -834,6 +834,12 @@ retirement then release the detached cohort independently of
 the same Resource close. Current-role input dispatch is not wired yet.
 
 
+A completed linked CONNECT applies its terminal state to the original driver
+before preparing the canonical backing. Pending CONNECT readiness therefore
+publishes Connected rather than preserving its former Connecting role. A
+backing allocation refusal retains the same completed host result and source;
+it does not reconnect or expose a caller result before publication.
+
 The original classic admission reserves an actual unpublished table row and
 the original activity token before host effects. Resource owner and activity
 source qualification occurs before the lifecycle publication loan. The
