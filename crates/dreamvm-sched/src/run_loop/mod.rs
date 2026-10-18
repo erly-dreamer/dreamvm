@@ -633,7 +633,9 @@ pub(crate) enum PendingSelectedGcPhase {
 impl PendingGc {
     pub(crate) fn freezes_source(&self) -> bool {
         match self {
-            Self::SystemTask(pending) => !matches!(pending.phase, Some(PendingSelectedGcPhase::Cancelled)),
+            Self::SystemTask(pending) => {
+                !matches!(pending.phase, Some(PendingSelectedGcPhase::Cancelled))
+            }
             Self::PostDispatch(pending) => matches!(pending.state.as_ref(),
                 Some(PendingPostDispatchGcState::BeforeCollection { phase: Some(phase), .. })
                     if !matches!(phase, PendingSelectedGcPhase::Cancelled)),
@@ -649,11 +651,18 @@ impl PendingGc {
         }
     }
 
-    pub(crate) fn trace_capture(&self) -> Option<(dreamvm_gc::ProcessRegionCollectionRequest, dreamvm_process::inbox::ResidentGcTraceInfo)> {
+    pub(crate) fn trace_capture(
+        &self,
+    ) -> Option<(
+        dreamvm_gc::ProcessRegionCollectionRequest,
+        dreamvm_process::inbox::ResidentGcTraceInfo,
+    )> {
         let (phase, info) = match self {
             Self::SystemTask(pending) => (&pending.phase, pending.start_info),
             Self::PostDispatch(pending) => match pending.state.as_ref()? {
-                PendingPostDispatchGcState::BeforeCollection { phase, start_info, .. } => (phase, *start_info),
+                PendingPostDispatchGcState::BeforeCollection {
+                    phase, start_info, ..
+                } => (phase, *start_info),
             },
         };
         match phase {
@@ -665,7 +674,9 @@ impl PendingGc {
     pub(crate) fn cancel_source_for_terminal(&mut self) {
         // A proven terminal owns retirement of the frozen trace. Its mark
         // plan must end before terminal service can mutate the old heap.
-        if self.freezes_source() && let Some(phase) = self.collection_phase_mut() {
+        if self.freezes_source()
+            && let Some(phase) = self.collection_phase_mut()
+        {
             *phase = Some(PendingSelectedGcPhase::Cancelled);
         }
     }
@@ -700,9 +711,15 @@ impl PendingGc {
     pub(crate) fn has_trace(&self) -> bool {
         match self {
             Self::PostDispatch(pending) => match pending.state.as_ref() {
-                Some(PendingPostDispatchGcState::BeforeCollection { phase: Some(PendingSelectedGcPhase::Cancelled), .. }) => false,
+                Some(PendingPostDispatchGcState::BeforeCollection {
+                    phase: Some(PendingSelectedGcPhase::Cancelled),
+                    ..
+                }) => false,
                 Some(PendingPostDispatchGcState::BeforeCollection { trace: Some(_), .. })
-                    | Some(PendingPostDispatchGcState::BeforeCollection { phase: Some(PendingSelectedGcPhase::CaptureStart(_)), .. }) => true,
+                | Some(PendingPostDispatchGcState::BeforeCollection {
+                    phase: Some(PendingSelectedGcPhase::CaptureStart(_)),
+                    ..
+                }) => true,
                 _ => false,
             },
             Self::SystemTask(pending) => {
@@ -10549,7 +10566,9 @@ impl Scheduler {
                                 kind,
                                 min_heap_size: gc_snapshot.min_heap_size,
                                 capacity: dreamvm_gc::ProcessRegionCollectionCapacity::new(
-                                    task.interp.stack_words.saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS),
+                                    task.interp
+                                        .stack_words
+                                        .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS),
                                     heap_capacity_request.map_or(0, |request| request.reserved_words()),
                                     heap_capacity_request.map_or(0, |request| request.additional_words()),
                                 ),
@@ -10560,32 +10579,44 @@ impl Scheduler {
                                     off_heap_mailbox: gc_snapshot.message_queue_data_off_heap,
                                     check_minor_before_full: kind == dreamvm_term::RegionSetCollectionKind::Full
                                         && !explicit_major
-                                        && selected_heap_observation.minor_gcs < selected_heap_observation.max_minor_gcs,
+                                        && selected_heap_observation.minor_gcs
+                                            < selected_heap_observation.max_minor_gcs,
                                 },
                             };
-                            gc_phase = Some(if gc_snapshot.trace_flags & dreamvm_trace::flags::TRACE_GC != 0 {
-                                Phase::CaptureStart(request)
-                            } else {
-                                Phase::Start(request)
-                            });
+                            gc_phase = Some(
+                                if gc_snapshot.trace_flags & dreamvm_trace::flags::TRACE_GC != 0 {
+                                    Phase::CaptureStart(request)
+                                } else {
+                                    Phase::Start(request)
+                                },
+                            );
                         }
                         loop {
-                            let phase = gc_phase.take().expect("the original running collection retains its phase");
+                            let phase = gc_phase
+                                .take()
+                                .expect("the original running collection retains its phase");
                             // Every edge is prepared and published after restoring
                             // the heap loan. The same empty accepted header proves
                             // that retry must not recapture or replay that edge.
                             let trace_pending = gc_trace.as_ref().is_some_and(|trace| {
-                                trace.prepared.as_ref().is_none_or(|prepared| prepared.cursor != prepared.events.len())
+                                trace
+                                    .prepared
+                                    .as_ref()
+                                    .is_none_or(|prepared| prepared.cursor != prepared.events.len())
                             });
                             if matches!(&phase, Phase::CaptureStart(_)) || trace_pending {
                                 gc_phase = Some(phase);
                                 retain_gc_before_collection!();
                             }
                             let admission = match phase {
-                                Phase::Start(request) => dreamvm_gc::ProcessRegionCollectionAdmission::Prepare(request),
+                                Phase::Start(request) => {
+                                    dreamvm_gc::ProcessRegionCollectionAdmission::Prepare(request)
+                                }
                                 Phase::Admission(admission) => admission,
                                 Phase::Max(deferred) => {
-                                    if deferred.admission.total_words > deferred.admission.limit && deferred.admission.kill {
+                                    if deferred.admission.total_words > deferred.admission.limit
+                                        && deferred.admission.kill
+                                    {
                                         // Discard only original marks before the
                                         // target's existing terminal owner runs.
                                         drop(deferred);
@@ -10597,7 +10628,9 @@ impl Scheduler {
                                         );
                                         break;
                                     }
-                                    if deferred.stage == dreamvm_gc::ProcessRegionCollectionAdmissionStage::MinorBeforeFull {
+                                    if deferred.stage
+                                        == dreamvm_gc::ProcessRegionCollectionAdmissionStage::MinorBeforeFull
+                                    {
                                         if let Some(trace) = &mut gc_trace {
                                             let mut minor_end = start_info;
                                             minor_end.values[0] = 0;
@@ -10609,56 +10642,100 @@ impl Scheduler {
                                     dreamvm_gc::ProcessRegionCollectionAdmission::Resume(deferred)
                                 }
                                 Phase::MinorEnd(deferred) => {
-                                    if let Some(trace) = &mut gc_trace { trace.start_major_collection(start_info); }
+                                    if let Some(trace) = &mut gc_trace {
+                                        trace.start_major_collection(start_info);
+                                    }
                                     gc_phase = Some(Phase::MajorStart(deferred));
                                     continue;
                                 }
-                                Phase::MajorStart(deferred) => dreamvm_gc::ProcessRegionCollectionAdmission::Resume(deferred),
+                                Phase::MajorStart(deferred) => {
+                                    dreamvm_gc::ProcessRegionCollectionAdmission::Resume(deferred)
+                                }
                                 Phase::CaptureStart(_) => unreachable!("capture advances off-loan"),
-                                Phase::Cancelled | Phase::Completed { .. } | Phase::Refused => unreachable!("a terminal collection cannot resume preparation"),
+                                Phase::Cancelled | Phase::Completed { .. } | Phase::Refused => {
+                                    unreachable!("a terminal collection cannot resume preparation")
+                                }
                             };
-                            let root_plan = plan_running_gc_roots(
-                                active_kernel.process(), task, x_root_extent, y_gc_extent,
-                            );
-                            let authority = task.interp.current_dispatch_literal_semantic_authority()
+                            let root_plan =
+                                plan_running_gc_roots(active_kernel.process(), task, x_root_extent, y_gc_extent);
+                            let authority = task
+                                .interp
+                                .current_dispatch_literal_semantic_authority()
                                 .expect("a running selected dispatch retains lexical authority");
-                            let mut retained_zero_roots = None;
                             #[cfg(feature = "test-observability")]
                             let mut committed_root_report = None;
-                            let outcome = authority.consume(|capability| active_kernel.with_running_root_inventory(
-                                task, x_root_extent, y_gc_extent, root_plan,
-                                |term_lease, inventory| heap_scope.collect_region_roots_with_admission_lexical(
-                                    term_lease, &capability, admission,
-                                    |admission| {
-                                        let inventory = inventory.admit(admission)?;
-                                        #[cfg(feature = "test-observability")]
-                                        { committed_root_report = Some(inventory.verified_report()); }
-                                        let excluded = gc_snapshot.message_queue_data_off_heap.then(|| inventory.selected_mailbox_root_range());
-                                        let (roots, zero_roots, post) = inventory.into_process_region_collection_parts();
-                                        retained_zero_roots = Some(zero_roots);
-                                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((roots, post, excluded))
-                                    },
-                                ),
-                            )).expect("an active BEAM resident cannot have a native execution owner");
-                            drop(retained_zero_roots);
+                            let outcome = authority
+                                .consume(|capability| {
+                                    active_kernel.with_running_root_inventory(
+                                        task,
+                                        x_root_extent,
+                                        y_gc_extent,
+                                        root_plan,
+                                        |term_lease, inventory| {
+                                            let mut retained_zero_roots = None;
+                                            let outcome = heap_scope.collect_region_roots_with_admission_lexical(
+                                                term_lease,
+                                                &capability,
+                                                admission,
+                                                |admission| {
+                                                    let inventory = inventory.admit(admission)?;
+                                                    #[cfg(feature = "test-observability")]
+                                                    {
+                                                        committed_root_report = Some(inventory.verified_report());
+                                                    }
+                                                    let excluded = gc_snapshot
+                                                        .message_queue_data_off_heap
+                                                        .then(|| inventory.selected_mailbox_root_range());
+                                                    let (roots, zero_roots, post) =
+                                                        inventory.into_process_region_collection_parts();
+                                                    retained_zero_roots = Some(zero_roots);
+                                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                                        roots, post, excluded,
+                                                    ))
+                                                },
+                                            );
+                                            drop(retained_zero_roots);
+                                            outcome
+                                        },
+                                    )
+                                })
+                                .expect("an active BEAM resident cannot have a native execution owner");
                             match outcome {
-                                Err((admission, dreamvm_gc::ProcessRegionCollectionFailure::Collection(
-                                    dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
-                                ))) | Err((admission, dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
-                                    crate::root_inventory::RootInventoryAdmissionError::Allocation,
-                                ))) => {
+                                Err((
+                                    admission,
+                                    dreamvm_gc::ProcessRegionCollectionFailure::Collection(
+                                        dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
+                                    ),
+                                ))
+                                | Err((
+                                    admission,
+                                    dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                                        crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                                    ),
+                                )) => {
                                     gc_phase = Some(Phase::Admission(admission));
                                     retain_gc_before_collection!();
                                 }
-                                Err((_, failure)) => panic!("the admitted running inventory must collect: {failure:?}"),
+                                Err((_, failure)) => {
+                                    panic!("the admitted running inventory must collect: {failure:?}")
+                                }
                                 Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Deferred(deferred)) => {
                                     if deferred.admission.total_words > deferred.admission.limit {
                                         let mut info = start_info;
-                                        info.values[1] = info.values[1].saturating_add(deferred.admission.extra_old_words);
-                                        info.values[2] = info.values[2].saturating_add(deferred.admission.extra_young_words);
-                                        if let Some(trace) = &mut gc_trace { trace.max_heap_size(info); }
+                                        info.values[1] =
+                                            info.values[1].saturating_add(deferred.admission.extra_old_words);
+                                        info.values[2] =
+                                            info.values[2].saturating_add(deferred.admission.extra_young_words);
+                                        if let Some(trace) = &mut gc_trace {
+                                            trace.max_heap_size(info);
+                                        }
                                         if gc_snapshot.max_heap_size_error_logger {
-                                            tracing::error!(total_heap_words = deferred.admission.total_words, limit_words = deferred.admission.limit, kill = deferred.admission.kill, "max_heap_size limit reached");
+                                            tracing::error!(
+                                                total_heap_words = deferred.admission.total_words,
+                                                limit_words = deferred.admission.limit,
+                                                kill = deferred.admission.kill,
+                                                "max_heap_size limit reached"
+                                            );
                                         }
                                     }
                                     gc_phase = Some(Phase::Max(deferred));
@@ -10666,9 +10743,12 @@ impl Scheduler {
                                 Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Completed(commit)) => {
                                     active_kernel.process_mut().take_gc_request();
                                     #[cfg(feature = "test-observability")]
-                                    committed_root_report.expect("a committed collection retains its verified report")
+                                    committed_root_report
+                                        .expect("a committed collection retains its verified report")
                                         .record_committed_running_collection(slot.gc_root_observation);
-                                    if commit.retirement_incident { panic!("running collection retired a contained destructor panic"); }
+                                    if commit.retirement_incident {
+                                        panic!("running collection retired a contained destructor panic");
+                                    }
                                     slot.env.vm_registries.gc_accounting.record(&commit.stats);
                                     gc_reds_cell.set(commit.stats.reduction_cost());
                                     did_gc_cell.set(true);
@@ -10676,7 +10756,9 @@ impl Scheduler {
                                 }
                             }
                         }
-                        if let Some(start) = gc_start { gc_elapsed = start.elapsed(); }
+                        if let Some(start) = gc_start {
+                            gc_elapsed = start.elapsed();
+                        }
                         gc_did_run = did_gc_cell.get();
                         msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Other);
                     }
