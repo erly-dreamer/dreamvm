@@ -13,6 +13,8 @@ mod process_bif;
 #[cfg(feature = "beam")]
 mod resident_bif;
 #[cfg(feature = "beam")]
+mod send;
+#[cfg(feature = "beam")]
 mod spawn;
 #[cfg(feature = "beam")]
 mod system;
