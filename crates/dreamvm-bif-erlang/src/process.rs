@@ -1306,7 +1306,7 @@ fn selected_spawn_option(
                         Some((selected_spawn_small_nonnegative(value)? as u16) as u32);
                 }
                 "max_heap_size" => {
-                    let parsed = selected_max_heap_size(value).map_err(|error| match error {
+                    let heap_plan = selected_max_heap_size(value).map_err(|error| match error {
                         SelectedProcessFlagParseFailure::Badarg
                         | SelectedProcessFlagParseFailure::BadOption => {
                             SelectedSpawnParseFailure::Badarg
@@ -1323,7 +1323,7 @@ fn selected_spawn_option(
                         kill,
                         error_logger,
                         include_shared_binaries,
-                    } = parsed
+                    } = heap_plan
                     else {
                         unreachable!("the max-heap parser only returns max-heap plans")
                     };
