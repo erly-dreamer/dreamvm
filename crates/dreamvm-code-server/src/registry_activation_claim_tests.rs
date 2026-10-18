@@ -1844,3 +1844,77 @@ fn callable_generation_observer_does_not_pin_old_generation() {
     assert!(!harness.server.has_old_code(&name));
     assert!(!observer.is_alive());
 }
+
+fn current_native_record(server: &CodeServer, name: &Atom) -> Arc<GenerationRecord> {
+    Arc::clone(
+        &server
+            .modules
+            .get(name)
+            .and_then(|entry| entry.native_generation.as_ref())
+            .expect("the current generation holds a native seal")
+            .record,
+    )
+}
+
+fn state_of(record: &GenerationRecord) -> Option<CommittedGenerationLifecycle> {
+    record.snapshot().state
+}
+
+#[test]
+fn delete_rollback_and_purge_drive_distinct_native_lifecycles() {
+    let (mut harness, _backend, _service) = native_binding_harness();
+    let permission = |server: &mut CodeServer| {
+        let crate::CodePermissionAdmission::Acquired(permission) =
+            server.try_code_permission(crate::CodePermissionPurpose::Mutation)
+        else {
+            panic!("isolated lifecycle mutation")
+        };
+        permission
+    };
+
+    let deleted = atom("native_lifecycle_delete");
+    publish_native_binding_fixture(&mut harness, deleted.as_str(), "only");
+    let server = &mut harness.server;
+    let deleted_record = current_native_record(server, &deleted);
+    let held = permission(server);
+    assert_eq!(
+        server.delete_current(&held, &deleted),
+        Ok(DeleteResult::Deleted)
+    );
+    held.release().expect("release delete permission");
+    assert_eq!(
+        state_of(&deleted_record),
+        Some(CommittedGenerationLifecycle::Old)
+    );
+    server.complete_old_callable_purge_for_test(&deleted);
+    assert_eq!(
+        state_of(&deleted_record),
+        Some(CommittedGenerationLifecycle::Retired)
+    );
+
+    let name = atom("native_lifecycle_rollback");
+    publish_native_binding_fixture(&mut harness, name.as_str(), "first");
+    let server = &mut harness.server;
+    let restored_record = current_native_record(server, &name);
+    publish_native_binding_fixture(&mut harness, name.as_str(), "second");
+    let server = &mut harness.server;
+    let replaced_record = current_native_record(server, &name);
+    assert_eq!(
+        state_of(&restored_record),
+        Some(CommittedGenerationLifecycle::Old)
+    );
+    let held = permission(server);
+    assert_eq!(
+        server.rollback_to_old(&held, &name),
+        Ok(RollbackResult::RolledBack)
+    );
+    held.release().expect("release rollback permission");
+    assert_eq!(
+        state_of(&replaced_record),
+        Some(CommittedGenerationLifecycle::Retired)
+    );
+    assert_eq!(
+        state_of(&restored_record),
+        Some(CommittedGenerationLifecycle::Current)
+    );
+}

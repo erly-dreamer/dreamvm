@@ -282,3 +282,179 @@ fn refused_completion_preserves_the_exact_purge_token() {
     assert!(token.is_none());
     assert!(!server.has_old_code(&name));
 }
+
+// ---------------------------------------------------------------------------
+// Failed on-load purge over a deleted old generation
+//
+// OTP's `erts_internal_purge_module_2` parks the ordinary old generation in
+// `purge_state.saved_old` while `prepare_on_load` moves the rejected candidate
+// into `Module::old`, and `complete` puts the saved one back. These tests pin
+// that the displaced generation returns whole (code, metadata, filename) on
+// every way out of the purge: completion, abort, and abandonment.
+// ---------------------------------------------------------------------------
+
+use dreamvm_code_server::{
+    CallableGenerationLifecycle, DeleteResult, LoadedFilename, ModuleGeneration,
+    PendingOnLoadState, RollbackResult,
+};
+
+const OLD_SOURCE: &str = "/old/on_load_test.beam";
+const NEW_SOURCE: &str = "/new/on_load_test.beam";
+
+fn is_path(filename: Option<&LoadedFilename>, expected: &str) -> bool {
+    matches!(filename, Some(LoadedFilename::Path(path)) if path.as_os_str() == expected)
+}
+
+/// The real `on_load_test.beam` (`-on_load(init/0)`), lowered fresh.
+fn load_on_load_fixture() -> (Arc<DreamModule>, LoadedModuleInfo) {
+    let bytes = include_bytes!("fixtures/on_load_test.beam");
+    let repr = dreamvm_loader::parse_beam(bytes).expect("on_load fixture parses");
+    let module = lower(&repr, &BifTable::new()).expect("on_load fixture lowers");
+    (Arc::new(module), repr.loaded_info())
+}
+
+struct DeletedOldWithFailedCandidate {
+    server: support::TestCodeServer,
+    name: Atom,
+    old_module: *const dreamvm_code_server::ActivatedExecutionModule,
+    old_generation: dreamvm_code_server::CallableGenerationSnapshot,
+}
+
+impl DeletedOldWithFailedCandidate {
+    /// v1 (no hook, `/old`) is published and deleted into the old lane; v2
+    /// (hook intact, `/new`) is staged and reported failed by `on_load`.
+    fn new() -> Self {
+        let mut server = support::code_server();
+        let (v1, mut v1_info) = load_on_load_fixture();
+        v1_info.on_load = None;
+        let name = v1_info.name.clone();
+        let token = support::stage_module(
+            &mut server,
+            v1,
+            v1_info,
+            Some(LoadedFilename::Path(OLD_SOURCE.into())),
+        )
+        .expect("v1 stages");
+        support::commit_fixture_module(&mut server, token).expect("v1 publishes");
+        let old_module = std::ptr::from_ref(support::current_module(&server, &name));
+        let old_generation = server
+            .callable_generation_snapshot(&name, ModuleGeneration::Current)
+            .expect("v1 is current");
+        assert_eq!(
+            support::delete_fixture_module(&mut server, &name),
+            DeleteResult::Deleted
+        );
+
+        let (v2, v2_info) = load_on_load_fixture();
+        let _staged = support::stage_module(
+            &mut server,
+            v2,
+            v2_info,
+            Some(LoadedFilename::Path(NEW_SOURCE.into())),
+        )
+        .expect("v2 stages over the deleted v1");
+        server
+            .mark_pending_on_load_failed(&name)
+            .expect("the hook failure is recorded");
+        Self {
+            server,
+            name,
+            old_module,
+            old_generation,
+        }
+    }
+
+    fn assert_old_lane_is_v1(&self) {
+        let entry = self.server.entry(&self.name).expect("entry remains");
+        let old = entry.old_module().expect("the deleted v1 is the old lane");
+        assert_eq!(std::ptr::from_ref(old), self.old_module);
+        let snapshot = self
+            .server
+            .callable_generation_snapshot(&self.name, ModuleGeneration::Old)
+            .expect("v1's callable authority is the old lane's");
+        assert_eq!(snapshot.generation, self.old_generation.generation);
+        assert_eq!(snapshot.lifecycle, CallableGenerationLifecycle::Old);
+    }
+
+    fn assert_rollback_restores_v1(&mut self) {
+        assert_eq!(
+            support::rollback_fixture_module(&mut self.server, &self.name),
+            RollbackResult::RolledBack
+        );
+        let current = support::current_module(&self.server, &self.name);
+        assert_eq!(std::ptr::from_ref(current), self.old_module);
+        assert!(is_path(self.server.source_path(&self.name), OLD_SOURCE));
+        let info = self.server.entry(&self.name).unwrap().info.as_ref();
+        assert!(
+            info.expect("rolled-back metadata").on_load.is_none(),
+            "v1's metadata, not the candidate's, returns with v1"
+        );
+    }
+}
+
+#[test]
+fn failed_on_load_purge_completion_restores_the_deleted_old_generation() {
+    let mut fixture = DeletedOldWithFailedCandidate::new();
+    let token = support::prepare_fixture_failed_purge(&mut fixture.server, &fixture.name)
+        .expect("the failed candidate moves into hard purge");
+    let entry = fixture.server.entry(&fixture.name).unwrap();
+    assert_ne!(
+        entry.old_module().map(std::ptr::from_ref),
+        Some(fixture.old_module),
+        "the candidate displaces v1 while it is purged"
+    );
+
+    support::complete_fixture_purge(&mut fixture.server, token).expect("the purge completes");
+
+    fixture.assert_old_lane_is_v1();
+    assert!(fixture.server.pending_module(&fixture.name).is_none());
+    assert!(!fixture.server.is_loaded(&fixture.name));
+    fixture.assert_rollback_restores_v1();
+}
+
+#[test]
+fn failed_on_load_purge_abort_restores_the_candidate_and_the_deleted_old_generation() {
+    let mut fixture = DeletedOldWithFailedCandidate::new();
+    let token = support::prepare_fixture_failed_purge(&mut fixture.server, &fixture.name)
+        .expect("the failed candidate moves into hard purge");
+
+    support::abort_fixture_purge(&mut fixture.server, token).expect("the purge aborts");
+
+    let pending = fixture
+        .server
+        .pending_module(&fixture.name)
+        .expect("the aborted candidate is pending again");
+    assert_eq!(
+        pending.on_load_state(),
+        Some(PendingOnLoadState::FailedAwaitingPurge)
+    );
+    assert!(is_path(pending.source_path(), NEW_SOURCE));
+    fixture.assert_old_lane_is_v1();
+
+    let retry = support::prepare_fixture_failed_purge(&mut fixture.server, &fixture.name)
+        .expect("the restored candidate purges again");
+    support::complete_fixture_purge(&mut fixture.server, retry).expect("the retry completes");
+    fixture.assert_old_lane_is_v1();
+    fixture.assert_rollback_restores_v1();
+}
+
+#[test]
+fn abandoned_failed_on_load_purge_restores_both_lanes_at_the_next_mutation() {
+    let mut fixture = DeletedOldWithFailedCandidate::new();
+    let token = support::prepare_fixture_failed_purge(&mut fixture.server, &fixture.name)
+        .expect("the failed candidate moves into hard purge");
+
+    drop(token);
+
+    assert!(fixture.server.has_old_code(&fixture.name));
+    fixture.assert_rollback_restores_v1();
+    let pending = fixture
+        .server
+        .pending_module(&fixture.name)
+        .expect("the abandoned candidate is pending again");
+    assert_eq!(
+        pending.on_load_state(),
+        Some(PendingOnLoadState::FailedAwaitingPurge)
+    );
+    assert!(is_path(pending.source_path(), NEW_SOURCE));
+}

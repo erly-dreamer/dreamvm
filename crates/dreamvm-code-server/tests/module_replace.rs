@@ -275,3 +275,54 @@ fn distinct_module_names_each_get_their_own_entry() {
         "module_beta must be present"
     );
 }
+
+/// Rolling back re-promotes the deleted-over generation whole: its code, its
+/// callable identity, and the filename it was loaded from.
+#[test]
+fn rollback_restores_the_old_generation_source_path_and_identity() {
+    use dreamvm_code_server::{LoadedFilename, ModuleGeneration, RollbackResult};
+
+    let mut cs = support::code_server();
+    let name = support::atom("factorial");
+    let source = dreamvm_test_fixtures::fixture_bytes("factorial");
+    let publish = |cs: &mut support::TestCodeServer, path: &str| {
+        let (module, info) = lower_fixture(source);
+        let token =
+            support::stage_module(cs, module, info, Some(LoadedFilename::Path(path.into())))
+                .expect("generation stages");
+        support::commit_fixture_module(cs, token).expect("generation publishes");
+    };
+
+    publish(&mut cs, "/old/factorial.beam");
+    let first = std::ptr::from_ref(support::current_module(&cs, &name));
+    let first_generation = cs
+        .callable_generation_snapshot(&name, ModuleGeneration::Current)
+        .expect("first generation is current")
+        .generation;
+    publish(&mut cs, "/new/factorial.beam");
+    assert!(matches!(
+        cs.source_path(&name),
+        Some(LoadedFilename::Path(path)) if path.as_os_str() == "/new/factorial.beam"
+    ));
+
+    assert_eq!(
+        support::rollback_fixture_module(&mut cs, &name),
+        RollbackResult::RolledBack
+    );
+
+    assert_eq!(
+        std::ptr::from_ref(support::current_module(&cs, &name)),
+        first
+    );
+    assert_eq!(
+        cs.callable_generation_snapshot(&name, ModuleGeneration::Current)
+            .expect("restored generation is current")
+            .generation,
+        first_generation
+    );
+    assert!(matches!(
+        cs.source_path(&name),
+        Some(LoadedFilename::Path(path)) if path.as_os_str() == "/old/factorial.beam"
+    ));
+    assert!(!cs.has_old_code(&name));
+}

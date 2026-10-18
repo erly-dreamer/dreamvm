@@ -189,6 +189,27 @@ pub fn rollback_fixture_module(
     result.expect("exact mutation permission admits rollback")
 }
 
+pub fn delete_fixture_module(
+    server: &mut CodeServer,
+    name: &Atom,
+) -> dreamvm_code_server::DeleteResult {
+    let permission =
+        match server.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation) {
+            dreamvm_code_server::CodePermissionAdmission::Acquired(permission) => permission,
+            dreamvm_code_server::CodePermissionAdmission::Busy(_) => {
+                panic!("isolated fixture deletion is uncontended")
+            }
+            dreamvm_code_server::CodePermissionAdmission::Closed => {
+                panic!("fixture code server remains open")
+            }
+        };
+    let result = server.delete_current(&permission, name);
+    permission
+        .release()
+        .unwrap_or_else(|_| panic!("fixture delete permission cleanup must not panic"));
+    result.expect("exact mutation permission admits deletion")
+}
+
 pub fn prepare_fixture_purge(
     server: &mut dreamvm_code_server::CodeServer,
     name: &Atom,
