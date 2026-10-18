@@ -357,7 +357,7 @@ impl Scheduler {
                         ..
                     } => {
                         assert!(stored.replace(completion).is_none());
-                        if self.kernel.resident_pid(pid).is_none() {
+                        if !self.kernel.resident_is_alive(pid) {
                             let key = pid
                                 .local_parts(self.kernel.state().identity_domain())
                                 .expect("a retained spawn intent belongs to this VM");
