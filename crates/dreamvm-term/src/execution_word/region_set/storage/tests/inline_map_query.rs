@@ -673,10 +673,10 @@ mod hamt {
             )
             .unwrap(),
         );
-        let mut owner =
+        let owner =
             RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1 + 64)).unwrap();
         let probes = probes(&base);
-        let inputs = probes.iter().map(|probe| to_etf(probe)).collect::<Vec<_>>();
+        let inputs = probes.iter().map(to_etf).collect::<Vec<_>>();
         let inputs = inputs
             .iter()
             .map(ModuleLiteralInput::etf)
