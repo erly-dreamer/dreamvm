@@ -135,9 +135,9 @@ ports, logging, crashdumps, and shell startup. See `dreamvm daemon --help` and
 the [`dream.toml` reference](dream-toml-schema.md).
 
 A named noninteractive daemon without `--boot` opens distribution before
-starting applications, so application startup can synchronize with peers. With
-a boot script, distribution waits for the original supervised `net_kernel`
-child to request startup.
+starting applications, so application startup can synchronize with peers. A
+boot script that starts kernel publishes distribution through the original
+supervised `net_kernel` child's startup request.
 
 A node name and its name domain have to agree. Short names cannot carry a
 dotted host, so `-sname n@127.0.0.1` is refused at startup with `Can't set short
