@@ -112,6 +112,9 @@ pub(super) fn normalized_terminal(
 
 impl SocketInner {
     pub(crate) fn preflight_current_input(&self) -> Result<(), std::io::Error> {
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(socket_closed_error());
+        }
         self.preflight_io(IoDirection::Read)
     }
 

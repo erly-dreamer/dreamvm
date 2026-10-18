@@ -268,4 +268,40 @@ mod tests {
         drop(source);
         drop((second_client, first_child, first_client));
     }
+
+    #[tokio::test]
+    async fn close_releases_original_input_before_and_after_selection() {
+        for phase in 0..3 {
+            let old = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let socket = ClassicSocket::new(old.as_raw_fd(), (1, 1)).unwrap();
+            let state = SocketState::new_with_role(
+                AcceptedStream::External(socket),
+                None,
+                Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+                TcpRole::Listening,
+            )
+            .unwrap();
+            let inner = state.clone_inner();
+            let loan = if phase == 1 {
+                Some(inner.read_half.clone().lock_owned().await)
+            } else {
+                None
+            };
+            let mut source = ClassicTcpInput::prepare(inner.clone()).unwrap();
+            if phase != 0 {
+                assert!(
+                    std::future::poll_fn(|cx| { Poll::Ready(source.poll_input(cx).is_pending()) })
+                        .await
+                );
+                assert_eq!(source.admission_pending(), phase == 1);
+            }
+            crate::resource::socket_close(&inner);
+            let ClassicTcpInputEvent::Error(error) = input(&mut source).await else {
+                panic!("close must complete the original input in phase {phase}");
+            };
+            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+            drop(source);
+            drop(loan);
+        }
+    }
 }
