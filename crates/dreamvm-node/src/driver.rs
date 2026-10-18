@@ -14,15 +14,16 @@ use dreamvm_distribution::term_conv::{
 };
 
 use dreamvm_process::{
-    OffVmRemoteAction, PendingDistDemonitor, PendingDistExit, PendingDistLink, PendingDistLinkExit,
-    PendingDistLinkExitDrain, PendingDistMonitor, PendingDistRelationshipNoproc,
-    PendingDistSpawnLink, PendingDistSpawnMonitor, PendingDistSpawnReply, PendingDistSpawnRequest,
-    PendingDistUnlink,
+    DistOutboxClaim, DistSignal, OffVmRemoteAction, PendingDistDemonitor, PendingDistExit,
+    PendingDistGroupLeader, PendingDistLink, PendingDistLinkExit, PendingDistMonitor,
+    PendingDistRelationshipNoproc, PendingDistSpawnLink, PendingDistSpawnMonitor,
+    PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
+    PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor,
 };
 use dreamvm_resources::{DistEvent, DistInboxSender, DistMonitorObject, DistMonitorRecipient};
 
-use dreamvm_resources::{OwnedBatchDrain, SelectedEtfExitEnvelope, SelectedEtfExitReason};
-use dreamvm_sched::{NoprocReply, RunResult, Scheduler};
+use dreamvm_resources::{SelectedEtfExitEnvelope, SelectedEtfExitReason};
+use dreamvm_sched::{RunResult, Scheduler};
 use dreamvm_term::Pid as DreamPid;
 
 use dreamvm_term::{DeferredMagicReferenceSave, OwnedTerm, Ref as DreamRef};
@@ -175,6 +176,32 @@ enum SelectedDistSendStage {
 }
 
 /// One durable selected distribution FIFO head.
+///
+/// A BIF cannot reach a peer connection, so a remote-pid, `{Name, Node}`, or
+/// remote-alias-ref target gets parked on the scheduler's outbound queue
+/// instead of dropped. The drive cycle routes each such send through the
+/// dist mesh, in the order its process produced it:
+///
+/// - `DistSendTarget::Pid { .. }` calls `DreamNode::send` with the frozen policy.
+/// - `DistSendTarget::RegName{name, node}` -> resolve the two
+///   `AtomIndex`es into `&str` and call `DreamNode::send_reg(&node_name,
+///   &reg_name, &msg, &from)`.
+/// - `DistSendTarget::AliasRef{alias, priority}` ->
+///   `DreamNode::send_alias(&alias, &msg, &from, priority)` (emits
+///   `DOP_ALIAS_SEND` op 33, or `DOP_ALTACT_SIG_SEND` op 37 with the PRIO
+///   flag for an EEP-76 `[priority]` send to a `DFLAG_ALTACT_SIG` peer; the
+///   peer resolves the alias in its local `alias_table`).
+///
+/// Every arm carries the sender's active seq_trace token, which `PendingDistSend`
+/// captured at send time. It selects the `_TT` opcode (`DOP_SEND_TT` /
+/// `DOP_SEND_SENDER_TT`, `DOP_REG_SEND_TT`, `DOP_ALIAS_SEND_TT`) or the op-37
+/// `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` bit, matching the single `send_token`
+/// decision `erts_dsig_send_msg` makes for all of them.
+///
+/// Routing failures are silenced per BEAM `!`-on-unreachable-peer
+/// semantics: a closed link silently drops the message. Atom-resolution
+/// failures are dropped for the same reason (a `{Name, Node}` target
+/// whose atoms are not in the table cannot identify a real peer).
 pub(crate) struct SelectedDistSendHead {
     token_generation: Option<dreamvm_process::SeqTraceGenerationStamp>,
     from: DreamPid,
@@ -251,37 +278,85 @@ pub(crate) struct SelectedDistSpawnHead {
     stage: Option<SelectedDistSpawnStage>,
 }
 
-/// Remaining selected spawn requests retained behind the sole active head.
-pub(crate) struct SelectedDistSpawnIngress {
-    pending: std::vec::IntoIter<PendingDistSpawnRequest>,
+/// A claimed outbox signal, its send and spawn-link payloads detached.
+pub(crate) type OutboundDistSignal = DistSignal<DetachedOwnedDistSend, DetachedDistSpawnLink>;
+
+/// One scheduler's claimed outbox, its send and spawn-link payloads detached.
+pub(crate) type DetachedDistOutboxClaim =
+    DistOutboxClaim<DetachedOwnedDistSend, DetachedDistSpawnLink>;
+
+/// The one durable, production-ordered ingress of outbound signals.
+///
+/// A claim is merged into the order its scheduler's processes committed the
+/// signals, so draining it replays that order onto the wire, as OTP's single
+/// per-connection queue does. A reverse-exit admission refusal parks the
+/// signal it could not start in `retained_front`, which is drained first on
+/// the next turn so nothing behind it overtakes.
+pub(crate) struct OutboundDistIngress {
+    claim: DetachedDistOutboxClaim,
+    retained_front: Option<OutboundDistSignal>,
 }
 
-impl SelectedDistSpawnIngress {
-    fn new(pending: Vec<PendingDistSpawnRequest>) -> Self {
+impl OutboundDistIngress {
+    pub(crate) fn new(claim: DetachedDistOutboxClaim) -> Self {
         Self {
-            pending: pending.into_iter(),
+            claim,
+            retained_front: None,
         }
     }
 
-    fn as_slice(&self) -> &[PendingDistSpawnRequest] {
-        self.pending.as_slice()
+    fn next(&mut self) -> Option<OutboundDistSignal> {
+        self.retained_front
+            .take()
+            .or_else(|| self.claim.next_signal())
+    }
+
+    fn retain_front(&mut self, signal: OutboundDistSignal) {
+        assert!(
+            self.retained_front.is_none(),
+            "only the signal just taken from the ingress can be retained"
+        );
+        self.retained_front = Some(signal);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.retained_front.is_none() && self.claim.is_empty()
+    }
+
+    /// Withdraw the unstarted spawn requests, leaving every other signal in
+    /// its place.
+    fn take_spawn_requests(&mut self) -> Vec<PendingDistSpawnRequest> {
+        self.claim
+            .take_spawn_requests()
+            .into_iter()
+            .map(dreamvm_process::Stamped::into_entry)
+            .collect()
     }
 }
 
-impl Iterator for SelectedDistSpawnIngress {
-    type Item = PendingDistSpawnRequest;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.pending.next()
-    }
-}
-
-impl Drop for SelectedDistSpawnIngress {
+impl Drop for OutboundDistIngress {
     fn drop(&mut self) {
-        for request in self.pending.by_ref() {
-            retire_selected_dist_spawn_request(request);
+        while let Some(signal) = self.next() {
+            if let DistSignal::SpawnRequest(request) = signal {
+                retire_selected_dist_spawn_request(request);
+            }
         }
     }
+}
+
+/// The one outbound signal being driven, across bounded turns.
+///
+/// Sends, group-leader controls, spawn requests and spawn replies hold a
+/// durable adapter write across turns; every other signal completes inline.
+/// While a head is present, nothing behind it in the ingress may start.
+// The sole in-flight head keeps its stage inline, so a retry cannot fail an
+// allocation after the head was withdrawn.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum SelectedDistHead {
+    Send(SelectedDistSendHead),
+    GroupLeader(PendingDistGroupLeader),
+    Spawn(SelectedDistSpawnHead),
+    SpawnReply(SelectedDistSpawnReplyHead),
 }
 
 enum SelectedDistSpawnReplyStage {
@@ -302,29 +377,6 @@ enum SelectedDistSpawnReplyStage {
 /// Sole selected spawn-reply FIFO head.
 pub(crate) struct SelectedDistSpawnReplyHead {
     stage: Option<SelectedDistSpawnReplyStage>,
-}
-
-/// Durable suffix behind the sole selected spawn-reply head.
-pub(crate) struct SelectedDistSpawnReplyIngress {
-    pending: OwnedBatchDrain<PendingDistSpawnReply>,
-}
-
-impl SelectedDistSpawnReplyIngress {
-    fn new(pending: OwnedBatchDrain<PendingDistSpawnReply>) -> Self {
-        Self { pending }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.pending.is_empty()
-    }
-}
-
-impl Iterator for SelectedDistSpawnReplyIngress {
-    type Item = PendingDistSpawnReply;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.pending.next()
-    }
 }
 
 impl SelectedDistSendHead {
@@ -2140,37 +2192,6 @@ fn selected_dist_token_envelope(
     })
 }
 
-/// One scheduler's outbound distribution sends, claimed off its distribution
-/// outbox and detached from the scheduler.
-///
-/// Produced by [`PendingDistSendBatch::take_from`] and installed by
-/// [`DreamNode::flush_dist_send_batch`] as the first step of a drive cycle; the
-/// cycle's selected send head then advances it onto the wire. The two halves
-/// are separate so a caller can claim under whatever lock guards its scheduler
-/// and release it before awaiting the transport.
-pub(crate) struct PendingDistSendBatch {
-    sends: Vec<DetachedOwnedDistSend>,
-}
-
-impl PendingDistSendBatch {
-    /// Claim everything `bif_send` / `apply_host_send` has parked on this
-    /// scheduler's `pending_dist_sends` queue.
-    ///
-    /// Claiming empties the queue, so a claimed batch that is never flushed is
-    /// a batch of dropped sends.
-    pub(crate) fn take_from(scheduler: &mut Scheduler) -> Self {
-        let sends = detach_owned_dist_sends(scheduler.dist_outbox().take_sends());
-        Self { sends }
-    }
-
-    /// Whether the claim found nothing to send.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.sends.is_empty()
-    }
-}
-
 /// Scheduler-independent form of distributed-spawn link reconciliation.
 ///
 /// The process-layer intent keeps an exit reason as a process-owned `Term` so
@@ -2193,69 +2214,35 @@ pub(crate) enum DetachedDistSpawnLinkOutcome {
 
 /// One scheduler-independent outbound operation from a sibling worker.
 ///
-/// The variants follow the same ordering as [`DreamNode::drive_scheduler_once`]:
-/// link and monitor setup precede ordinary sends, relationship teardown follows
-/// them, and link-death fanout precedes unlink. Keeping the operations on one
-/// FIFO prevents separate worker channels from reordering a same-cycle
-/// link/send/exit/unlink sequence at the coordinator. Scheduler-local monitor
-/// setup failures use the same FIFO so their wire replies are not stranded on
-/// a sibling worker.
+/// A worker publishes its whole claimed outbox as one operation, already merged
+/// into the order its processes produced the signals, so the coordinator
+/// replays it onto the wire in that order. Scheduler-local monitor setup
+/// failures use the same FIFO so their wire replies are not stranded on a
+/// sibling worker.
 pub(crate) enum WorkerDistOp {
-    Links(Vec<PendingDistLink>),
-    Monitors(Vec<PendingDistMonitor>),
+    Outbox(DetachedDistOutboxClaim),
+}
 
-    Sends(Vec<DetachedOwnedDistSend>),
-    Demonitors(Vec<PendingDistDemonitor>),
-
-    GroupLeaders(Vec<dreamvm_process::PendingDistGroupLeader>),
-    Exits(Vec<PendingDistExit>),
-    SpawnRequests(Vec<PendingDistSpawnRequest>),
-
-    SpawnReplies(OwnedBatchDrain<PendingDistSpawnReply>),
-    SpawnLinks(Vec<DetachedDistSpawnLink>),
-    SpawnMonitors(Vec<PendingDistSpawnMonitor>),
-    RelationshipNoprocs(Vec<PendingDistRelationshipNoproc>),
-    LinkExits(PendingDistLinkExitDrain),
-    Unlinks(Vec<PendingDistUnlink>),
-    NoprocReplies(Vec<NoprocReply>),
+/// Claim a scheduler's outbox for the coordinator.
+///
+/// Link and monitor setups from processes that already exited are dropped
+/// here, on the scheduler that can answer liveness, and the send and
+/// spawn-link payloads are detached so the claim can leave the thread.
+pub(crate) fn claim_detached_outbox(scheduler: &mut Scheduler) -> DetachedDistOutboxClaim {
+    let mut claim = scheduler.dist_outbox().claim();
+    claim.retain_live_setups(
+        |link| scheduler.is_alive(&link.local),
+        |monitor| scheduler.is_alive(&monitor.watcher),
+    );
+    claim.map_payloads(detach_owned_dist_send, detach_dist_spawn_link)
 }
 
 /// Retire a terminal worker batch without encoding, dialing or admitting terms.
-/// Sends move into the same original ingress so refused receipts retain its suffix.
+/// Its sends move into the same original ingress so refused receipts retain the
+/// suffix.
 pub(crate) fn retire_terminal_worker_op(node: &mut DreamNode, op: WorkerDistOp) {
-    match op {
-        WorkerDistOp::Sends(batch) => {
-            assert!(!node.selected_dist_outbound_pending());
-            node.selected_dist_send_ingress = Some(batch.into_iter());
-        }
-        WorkerDistOp::SpawnRequests(batch) => {
-            for request in batch {
-                retire_selected_dist_spawn_request(request);
-            }
-        }
-        WorkerDistOp::Exits(batch) => {
-            for entry in batch {
-                retire_terminal_exit(entry.reason, entry.trace_token);
-            }
-        }
-        WorkerDistOp::LinkExits(batch) => retire_terminal_link_exits(batch),
-        WorkerDistOp::SpawnLinks(batch) => {
-            for entry in batch {
-                if let DetachedDistSpawnLinkOutcome::Exit(reason) = entry.outcome {
-                    retire_selected_owned(reason);
-                }
-            }
-        }
-        WorkerDistOp::Links(batch) => drop(batch),
-        WorkerDistOp::Monitors(batch) => drop(batch),
-        WorkerDistOp::Demonitors(batch) => drop(batch),
-        WorkerDistOp::GroupLeaders(batch) => drop(batch),
-        WorkerDistOp::SpawnReplies(batch) => drop(batch),
-        WorkerDistOp::SpawnMonitors(batch) => drop(batch),
-        WorkerDistOp::RelationshipNoprocs(batch) => drop(batch),
-        WorkerDistOp::Unlinks(batch) => drop(batch),
-        WorkerDistOp::NoprocReplies(batch) => drop(batch),
-    }
+    let WorkerDistOp::Outbox(claim) = op;
+    node.install_outbound_claim(claim);
 }
 
 /// Retire the primary's original outbox after the worker FIFO prefix.
@@ -2266,68 +2253,8 @@ pub(crate) fn retire_terminal_primary_outbox(
     if !node.retire_selected_dist_terminal(scheduler) {
         return false;
     }
-    retire_terminal_worker_op(
-        node,
-        WorkerDistOp::Links(scheduler.dist_outbox().take_links()),
-    );
-    retire_terminal_worker_op(
-        node,
-        WorkerDistOp::Monitors(scheduler.dist_outbox().take_monitors()),
-    );
-    let sends = scheduler.dist_outbox().take_sends();
-    if !sends.is_empty() {
-        node.selected_dist_send_ingress = Some(detach_owned_dist_sends(sends).into_iter());
-        if !node.retire_selected_dist_terminal(scheduler) {
-            return false;
-        }
-    }
-    retire_terminal_worker_op(
-        node,
-        WorkerDistOp::Demonitors(scheduler.dist_outbox().take_demonitors()),
-    );
-    retire_terminal_worker_op(
-        node,
-        WorkerDistOp::GroupLeaders(scheduler.dist_outbox().take_group_leaders()),
-    );
-    retire_terminal_worker_op(
-        node,
-        WorkerDistOp::SpawnRequests(scheduler.dist_outbox().take_spawn_requests()),
-    );
-    retire_terminal_worker_op(
-        node,
-        WorkerDistOp::SpawnReplies(scheduler.dist_outbox().take_spawn_replies()),
-    );
-    retire_terminal_worker_op(
-        node,
-        WorkerDistOp::Exits(scheduler.dist_outbox().take_exits()),
-    );
-    retire_terminal_worker_op(
-        node,
-        WorkerDistOp::SpawnLinks(detach_dist_spawn_links(
-            scheduler.dist_outbox().take_spawn_links(),
-        )),
-    );
-    retire_terminal_worker_op(
-        node,
-        WorkerDistOp::SpawnMonitors(scheduler.dist_outbox().take_spawn_monitors()),
-    );
-    retire_terminal_worker_op(
-        node,
-        WorkerDistOp::RelationshipNoprocs(scheduler.dist_outbox().take_relationship_noprocs()),
-    );
-    retire_terminal_worker_op(
-        node,
-        WorkerDistOp::LinkExits(scheduler.dist_outbox().take_link_exits()),
-    );
-    retire_terminal_worker_op(
-        node,
-        WorkerDistOp::Unlinks(scheduler.dist_outbox().take_unlinks()),
-    );
-    retire_terminal_worker_op(
-        node,
-        WorkerDistOp::NoprocReplies(scheduler.take_pending_dist_replies()),
-    );
-    true
+    node.install_outbound_claim(claim_detached_outbox(scheduler));
+    node.retire_selected_dist_terminal(scheduler)
 }
 
 fn retire_terminal_source<T>(source: T) {
@@ -2344,54 +2271,42 @@ fn retire_terminal_exit(reason: OwnedTerm, token: Option<dreamvm_process::OwnedS
     }
 }
 
-pub(crate) fn retire_terminal_link_exits(batch: PendingDistLinkExitDrain) {
-    for entry in batch {
-        retire_terminal_exit(entry.reason, entry.trace_token);
+fn retire_terminal_link_exit(entry: PendingDistLinkExit) {
+    retire_terminal_exit(entry.reason, entry.trace_token);
+}
+
+pub(crate) fn detach_dist_spawn_link(entry: PendingDistSpawnLink) -> DetachedDistSpawnLink {
+    DetachedDistSpawnLink {
+        connection_epoch: entry.connection_epoch,
+        peer_node: entry.peer_node,
+        requester: entry.requester,
+        child: entry.child,
+        outcome: match entry.outcome {
+            dreamvm_process::DistSpawnLinkOutcome::Bind => DetachedDistSpawnLinkOutcome::Bind,
+            dreamvm_process::DistSpawnLinkOutcome::Exit(reason) => {
+                DetachedDistSpawnLinkOutcome::Exit(reason)
+            }
+        },
     }
 }
 
-pub(crate) fn detach_dist_spawn_links(
-    pending: Vec<PendingDistSpawnLink>,
-) -> Vec<DetachedDistSpawnLink> {
-    pending
-        .into_iter()
-        .map(|entry| DetachedDistSpawnLink {
-            connection_epoch: entry.connection_epoch,
-            peer_node: entry.peer_node,
-            requester: entry.requester,
-            child: entry.child,
-            outcome: match entry.outcome {
-                dreamvm_process::DistSpawnLinkOutcome::Bind => DetachedDistSpawnLinkOutcome::Bind,
-                dreamvm_process::DistSpawnLinkOutcome::Exit(reason) => {
-                    DetachedDistSpawnLinkOutcome::Exit(reason)
-                }
-            },
-        })
-        .collect()
-}
-
-pub(crate) fn detach_owned_dist_sends(
-    pending: Vec<dreamvm_process::PendingOwnedDistSend>,
-) -> Vec<DetachedOwnedDistSend> {
-    pending
-        .into_iter()
-        .map(|send| {
-            let off_vm_call_ref = send.off_vm_call_ref().cloned();
-            let native_fiber_receipt = send
-                .native_fiber_send_receipt()
-                .map(|(receipt, generation)| (receipt.clone(), generation));
-            let original_connection_id = send.original_connection_id();
-            let (target, from, payload) = send.into_parts();
-            DetachedOwnedDistSend {
-                target,
-                from,
-                original_connection_id,
-                payload,
-                off_vm_call_ref,
-                native_fiber_receipt,
-            }
-        })
-        .collect()
+pub(crate) fn detach_owned_dist_send(
+    send: dreamvm_process::PendingOwnedDistSend,
+) -> DetachedOwnedDistSend {
+    let off_vm_call_ref = send.off_vm_call_ref().cloned();
+    let native_fiber_receipt = send
+        .native_fiber_send_receipt()
+        .map(|(receipt, generation)| (receipt.clone(), generation));
+    let original_connection_id = send.original_connection_id();
+    let (target, from, payload) = send.into_parts();
+    DetachedOwnedDistSend {
+        target,
+        from,
+        original_connection_id,
+        payload,
+        off_vm_call_ref,
+        native_fiber_receipt,
+    }
 }
 
 /// Tear down peers whose next abandoned distributed-spawn relationship could
@@ -2417,7 +2332,7 @@ pub(crate) fn quarantine_dist_spawn_cleanup_overflows(node: &mut DreamNode, sche
 impl DreamNode {
     /// Drive one scheduler-facing distribution cycle.
     ///
-    /// This drains BEAM-triggered connects and outbound signals in wire-order,
+    /// This drains BEAM-triggered connects and outbound signals in production order,
     /// reconciles distribution backpressure, polls every peer into the
     /// scheduler inbox, applies requested disconnects and node flags, and
     /// refreshes the BIF-visible peer snapshot.
@@ -2487,17 +2402,6 @@ impl DreamNode {
         .await
     }
 
-    /// Install one selected batch into the durable distribution FIFO.
-    ///
-    /// Installation occurs before this method returns. The ready future keeps
-    /// the common caller shape without retaining the batch across a yield.
-    pub(crate) fn flush_dist_send_batch(
-        &mut self,
-        batch: PendingDistSendBatch,
-    ) -> std::future::Ready<()> {
-        flush_dist_sends(self, batch.sends)
-    }
-
     async fn drive_scheduler_once_with_read_policy(
         &mut self,
         scheduler: &mut Scheduler,
@@ -2529,58 +2433,28 @@ impl DreamNode {
         }
         self.advance_net_ticktime_change(&net_ticktime_state, &inbox)?;
 
-        let admit_new_outbound = !self.selected_dist_outbound_pending();
+        // Inbound name monitors carry no wire frame, so they stay out of the
+        // production-ordered ingress. Binding them first is never later than
+        // the local-exit fan-out that reads them.
+        flush_pending_dist_name_monitor_binds(self, scheduler);
 
-        if admit_new_outbound {
+        if !self.selected_dist_outbound_pending() {
             // Ask for the connections this cycle's parked sends need before
             // the dial drain runs, so a send to a cold node rides the link it
             // just brought up instead of waiting a cycle for it.
             request_autoconnect_for_pending_dist_sends(self, scheduler);
             drain_beam_connect_requests(self, scheduler).await;
 
-            // A link must reach the wire before a same-batch send or RPC reply.
-            // A spawn reply must install its link/monitor state before a
-            // same-batch child exit is propagated.
-            flush_pending_dist_links(self, scheduler).await;
-            flush_pending_off_vm_remote_channel_monitors(self, scheduler).await;
-            flush_pending_dist_monitors(self, scheduler).await;
-            flush_pending_dist_sends(self, scheduler).await;
-
-            if !self.selected_dist_outbound_pending() {
-                let pending = scheduler.dist_outbox().take_group_leaders();
-                flush_dist_group_leaders(self, pending, scheduler).await;
-            }
+            // A new claim is taken only when the previous one has fully
+            // drained, so every stamp in it is later than all that went before.
+            self.install_outbound_claim(claim_detached_outbox(scheduler));
         }
 
-        if self.selected_dist_send_pending() {
-            self.drive_selected_dist_send_once(scheduler);
-        } else if self.selected_dist_group_leader_pending() {
-            drain_beam_connect_requests(self, scheduler).await;
-            self.drive_selected_dist_group_leader_once(scheduler);
-        } else if self.selected_dist_spawn_pending() {
-            self.drive_selected_dist_spawn_once(scheduler);
-        } else if self.selected_dist_spawn_reply_pending() {
-            self.drive_selected_dist_spawn_reply_once(scheduler);
-        }
-
-        let admit_later_outbound = !self.selected_dist_outbound_pending();
-
-        if admit_later_outbound {
-            flush_pending_off_vm_remote_channel_demonitors(self, scheduler).await;
-            flush_pending_dist_demonitors(self, scheduler).await;
-            // Reply admission installs the connection's incoming monitor/link
-            // before an already completed child can emit its reverse terminal.
-            flush_pending_dist_spawn_req_replies(self, scheduler).await;
-            if !self.selected_dist_outbound_pending() {
-                flush_pending_dist_exits(self, scheduler).await;
-                flush_pending_dist_spawn_requests(self, scheduler).await;
-                flush_pending_dist_spawn_links(self, scheduler).await;
-                flush_pending_dist_spawn_monitors(self, scheduler).await;
-                flush_pending_dist_name_monitor_binds(self, scheduler);
-                flush_pending_dist_relationship_noprocs(self, scheduler).await;
-                flush_pending_dist_link_exits(self, scheduler).await;
-                flush_pending_dist_unlinks(self, scheduler).await;
-                flush_pending_dist_noproc_replies(self, scheduler).await;
+        self.advance_outbound_controls(scheduler).await;
+        if self.selected_dist_head.is_some() {
+            self.drive_selected_dist_head_once(scheduler).await;
+            if self.selected_dist_head.is_none() {
+                self.advance_outbound_controls(scheduler).await;
             }
         }
 
@@ -2754,136 +2628,95 @@ pub(crate) async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler:
     }
 }
 
-/// Establish each off-VM channel monitor, then perform its optional action.
-async fn flush_pending_off_vm_remote_channel_monitors(
+/// Establish one off-VM channel monitor, then perform its optional action.
+async fn flush_dist_off_vm_channel_monitor(
     node: &mut DreamNode,
+    pending_monitor: PendingOffVmRemoteChannelMonitor,
     scheduler: &mut Scheduler,
 ) {
-    let pending = scheduler.dist_outbox().take_off_vm_channel_monitors();
-    for pending_monitor in pending {
-        if !scheduler.has_channel_alias(&pending_monitor.ref_) {
-            continue;
-        }
+    if !scheduler.has_channel_alias(&pending_monitor.ref_) {
+        return;
+    }
 
-        let Ok(target_node) = NodeName::from_atom(pending_monitor.target.node_atom()) else {
-            scheduler
-                .dist_outbox()
-                .complete_channel_alias_server_down_owned(
-                    &pending_monitor.ref_,
-                    OwnedTerm::portable_atom(erly_symbols::Atom::known("noconnection")),
-                );
-            continue;
+    let Ok(target_node) = NodeName::from_atom(pending_monitor.target.node_atom()) else {
+        scheduler
+            .dist_outbox()
+            .complete_channel_alias_server_down_owned(
+                &pending_monitor.ref_,
+                OwnedTerm::portable_atom(erly_symbols::Atom::known("noconnection")),
+            );
+        return;
+    };
+    let monitor = node
+        .send_channel_monitor_p(
+            &pending_monitor.wire_watcher,
+            &pending_monitor.target,
+            pending_monitor.ref_.clone(),
+        )
+        .await;
+    if !matches!(monitor, Ok(true)) {
+        if monitor.is_err() {
+            let inbox = scheduler.dist_inbox_sender();
+            quarantine_uncertain_connection(node, &target_node, &inbox);
         };
-        let monitor = node
-            .send_channel_monitor_p(
-                &pending_monitor.wire_watcher,
-                &pending_monitor.target,
-                pending_monitor.ref_.clone(),
-            )
-            .await;
-        if !matches!(monitor, Ok(true)) {
-            if monitor.is_err() {
-                let inbox = scheduler.dist_inbox_sender();
-                quarantine_uncertain_connection(node, &target_node, &inbox);
-            };
-
-            scheduler
-                .dist_outbox()
-                .complete_channel_alias_server_down_owned(
-                    &pending_monitor.ref_,
-                    OwnedTerm::portable_atom(erly_symbols::Atom::known("noconnection")),
-                );
-            continue;
-        }
-
-        // Recheck after the await so a future concurrently pumped driver cannot
-        // leave a remote monitor behind after caller cancellation. The current
-        // single-owner driver cannot consume the alias during this await.
-        if !scheduler.has_channel_alias(&pending_monitor.ref_) {
-            let rollback = node
-                .rollback_channel_monitor_p(&target_node, &pending_monitor.ref_)
-                .await;
-            if rollback.is_err() {
-                let inbox = scheduler.dist_inbox_sender();
-                quarantine_uncertain_connection(node, &target_node, &inbox);
-            }
-            continue;
-        }
 
         scheduler
             .dist_outbox()
-            .establish_off_vm_channel_monitor(&pending_monitor);
-
-        match pending_monitor.action {
-            OffVmRemoteAction::MonitorOnly => continue,
-            OffVmRemoteAction::Call { payload, admission } => {
-                scheduler
-                    .dist_outbox()
-                    .commit_off_vm_channel_call(admission, payload);
-                continue;
-            }
-        };
-        // `Ok(false)` is benign: a same-batch monitor exit or physical
-        // connection replacement may already have retired the old entry.
-        // Only a write error leaves the peer's monitor state uncertain.
-    }
-}
-
-/// Retire connection monitors after a reply or local cancellation consumes
-/// the corresponding off-VM alias.
-async fn flush_pending_off_vm_remote_channel_demonitors(
-    node: &mut DreamNode,
-    scheduler: &mut Scheduler,
-) {
-    let pending = scheduler.dist_outbox().take_off_vm_channel_demonitors();
-    for entry in pending {
-        // Absence is benign for the same reasons as request-send rollback: the
-        // monitor can have been retired earlier in the ordered event batch.
-        if node
-            .rollback_channel_monitor_p(&entry.target_node, &entry.ref_)
-            .await
-            .is_err()
-        {
-            let inbox = scheduler.dist_inbox_sender();
-            quarantine_uncertain_connection(node, &entry.target_node, &inbox);
-        }
-    }
-}
-
-/// Drain `pending_dist_sends` accumulated by `bif_send` / `bif_send_3` and
-/// route each entry through the dist mesh.
-///
-/// A BIF cannot reach a peer connection, so a remote-pid, `{Name, Node}`, or
-/// remote-alias-ref target gets parked on the scheduler's outbound send queue
-/// instead of dropped. This helper runs once per
-/// drive cycle, between the scheduler batch and the inbound poll, and:
-///
-/// - `DistSendTarget::Pid { .. }` calls `DreamNode::send` with the frozen policy.
-/// - `DistSendTarget::RegName{name, node}` -> resolve the two
-///   `AtomIndex`es into `&str` and call `DreamNode::send_reg(&node_name,
-///   &reg_name, &msg, &from)`.
-/// - `DistSendTarget::AliasRef{alias, priority}` ->
-///   `DreamNode::send_alias(&alias, &msg, &from, priority)` (emits
-///   `DOP_ALIAS_SEND` op 33, or `DOP_ALTACT_SIG_SEND` op 37 with the PRIO
-///   flag for an EEP-76 `[priority]` send to a `DFLAG_ALTACT_SIG` peer; the
-///   peer resolves the alias in its local `alias_table`).
-///
-/// Every arm carries the sender's active seq_trace token, which `PendingDistSend`
-/// captured at send time. It selects the `_TT` opcode (`DOP_SEND_TT` /
-/// `DOP_SEND_SENDER_TT`, `DOP_REG_SEND_TT`, `DOP_ALIAS_SEND_TT`) or the op-37
-/// `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` bit, matching the single `send_token`
-/// decision `erts_dsig_send_msg` makes for all of them.
-///
-/// Routing failures are silenced per BEAM `!`-on-unreachable-peer
-/// semantics: a closed link silently drops the message. Atom-resolution
-/// failures are dropped for the same reason (a `{Name, Node}` target
-/// whose atoms are not in the table cannot identify a real peer).
-async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    if node.selected_dist_send_pending() {
+            .complete_channel_alias_server_down_owned(
+                &pending_monitor.ref_,
+                OwnedTerm::portable_atom(erly_symbols::Atom::known("noconnection")),
+            );
         return;
     }
-    node.flush_dist_send_batch(PendingDistSendBatch::take_from(scheduler))
-        .await;
+
+    // Recheck after the await so a future concurrently pumped driver cannot
+    // leave a remote monitor behind after caller cancellation. The current
+    // single-owner driver cannot consume the alias during this await.
+    if !scheduler.has_channel_alias(&pending_monitor.ref_) {
+        let rollback = node
+            .rollback_channel_monitor_p(&target_node, &pending_monitor.ref_)
+            .await;
+        if rollback.is_err() {
+            let inbox = scheduler.dist_inbox_sender();
+            quarantine_uncertain_connection(node, &target_node, &inbox);
+        }
+        return;
+    }
+
+    scheduler
+        .dist_outbox()
+        .establish_off_vm_channel_monitor(&pending_monitor);
+
+    match pending_monitor.action {
+        OffVmRemoteAction::MonitorOnly => {}
+        OffVmRemoteAction::Call { payload, admission } => {
+            scheduler
+                .dist_outbox()
+                .commit_off_vm_channel_call(admission, payload);
+        }
+    };
+    // `Ok(false)` is benign: a same-batch monitor exit or physical
+    // connection replacement may already have retired the old entry.
+    // Only a write error leaves the peer's monitor state uncertain.
+}
+
+/// Retire the connection monitor after a reply or local cancellation consumes
+/// the corresponding off-VM alias.
+async fn flush_dist_off_vm_channel_demonitor(
+    node: &mut DreamNode,
+    entry: PendingOffVmRemoteChannelDemonitor,
+    scheduler: &mut Scheduler,
+) {
+    // Absence is benign for the same reasons as request-send rollback: the
+    // monitor can have been retired earlier in the ordered event batch.
+    if node
+        .rollback_channel_monitor_p(&entry.target_node, &entry.ref_)
+        .await
+        .is_err()
+    {
+        let inbox = scheduler.dist_inbox_sender();
+        quarantine_uncertain_connection(node, &entry.target_node, &inbox);
+    }
 }
 
 /// Request an outbound connection for every not-yet-connected node this
@@ -2971,31 +2804,33 @@ fn request_autoconnect_for_pending_dist_sends(node: &DreamNode, scheduler: &Sche
 const SELECTED_DIST_ETF_WORK_BUDGET: usize = 64;
 
 impl DreamNode {
+    /// Whether an original outbound head or suffix needs another driver turn.
+    ///
+    /// A parked process can leave bounded encoding or receipt work here. Retry
+    /// refusal still needs scheduler and transport progress between turns.
+    #[doc(hidden)]
     #[must_use]
-    pub(crate) fn selected_dist_send_pending(&self) -> bool {
-        self.selected_dist_send_head.is_some()
+    pub fn selected_dist_outbound_pending(&self) -> bool {
+        self.selected_dist_head.is_some()
             || self
-                .selected_dist_send_ingress
+                .outbound_ingress
                 .as_ref()
-                .is_some_and(|pending| !pending.as_slice().is_empty())
+                .is_some_and(|ingress| !ingress.is_empty())
     }
 
-    #[must_use]
-    pub(crate) fn selected_dist_spawn_pending(&self) -> bool {
-        self.selected_dist_spawn_head.is_some()
-            || self
-                .selected_dist_spawn_ingress
-                .as_ref()
-                .is_some_and(|pending| !pending.as_slice().is_empty())
-    }
-
-    #[must_use]
-    pub(crate) fn selected_dist_spawn_reply_pending(&self) -> bool {
-        self.selected_dist_spawn_reply_head.is_some()
-            || self
-                .selected_dist_spawn_reply_ingress
-                .as_ref()
-                .is_some_and(|pending| !pending.is_empty())
+    /// Take a claimed outbox as the durable, production-ordered ingress.
+    ///
+    /// A later claim cannot pass signals already waiting, so the caller
+    /// installs only once the previous ingress and head have drained.
+    pub(crate) fn install_outbound_claim(&mut self, claim: DetachedDistOutboxClaim) {
+        if claim.is_empty() {
+            return;
+        }
+        assert!(
+            !self.selected_dist_outbound_pending(),
+            "a later outbound claim cannot pass the durable outbound FIFO"
+        );
+        self.outbound_ingress = Some(OutboundDistIngress::new(claim));
     }
 
     /// Reject unpublished distributed spawns before a restartable node stop.
@@ -3005,18 +2840,22 @@ impl DreamNode {
     /// noconnection replies through their existing ingress. Installed frames
     /// retain their connection-owned node-down completion.
     pub(crate) fn fail_unpublished_dist_spawns(&mut self, scheduler: &mut Scheduler) {
-        if let Some(head) = self.selected_dist_spawn_head.take() {
-            if matches!(head.stage, Some(SelectedDistSpawnStage::Installed { .. })) {
-                self.selected_dist_spawn_head = Some(head);
-            } else {
-                let _ = head.fail_noconnection(scheduler);
+        if let Some(head) = self.selected_dist_head.take() {
+            match head {
+                SelectedDistHead::Spawn(head)
+                    if !matches!(head.stage, Some(SelectedDistSpawnStage::Installed { .. })) =>
+                {
+                    let _ = head.fail_noconnection(scheduler);
+                }
+                other => self.selected_dist_head = Some(other),
             }
         }
-        if let Some(ingress) = self.selected_dist_spawn_ingress.take() {
-            for request in ingress {
-                let _ = SelectedDistSpawnHead::new(request).fail_noconnection(scheduler);
-            }
-        }
+        let pending = self
+            .outbound_ingress
+            .as_mut()
+            .map(OutboundDistIngress::take_spawn_requests)
+            .unwrap_or_default();
+        self.fail_unpublished_dist_spawn_requests(pending, scheduler);
     }
 
     /// Reject a detached unpublished spawn batch at the original stop owner.
@@ -3040,248 +2879,192 @@ impl DreamNode {
             scheduler.arc_environment().halt_cell.get(),
             Some((_, dreamvm_sched::HaltKind::Immediate))
         ));
-        if self.selected_dist_send_head.is_none()
-            && let Some(ingress) = self.selected_dist_send_ingress.as_mut()
-            && let Some(send) = ingress.next()
-        {
-            self.selected_dist_send_head = Some(SelectedDistSendHead::new_terminal(send));
-        }
-        if let Some(head) = self.selected_dist_send_head.take() {
-            self.selected_dist_send_head = head.retire_terminal(self, scheduler);
-            if self.selected_dist_send_head.is_some() {
-                return false;
+        if let Some(head) = self.selected_dist_head.take() {
+            match head {
+                SelectedDistHead::Send(head) => {
+                    if let Some(head) = head.retire_terminal(self, scheduler) {
+                        self.selected_dist_head = Some(SelectedDistHead::Send(head));
+                        return false;
+                    }
+                }
+                // These original sources carry no live caller receipt after
+                // final halt.
+                other => retire_terminal_source(other),
             }
         }
-        if self
-            .selected_dist_send_ingress
-            .as_ref()
-            .is_some_and(|ingress| !ingress.as_slice().is_empty())
+        while let Some(signal) = self
+            .outbound_ingress
+            .as_mut()
+            .and_then(OutboundDistIngress::next)
         {
-            return false;
+            match signal {
+                DistSignal::Send(send) => {
+                    if let Some(head) =
+                        SelectedDistSendHead::new_terminal(send).retire_terminal(self, scheduler)
+                    {
+                        self.selected_dist_head = Some(SelectedDistHead::Send(head));
+                        return false;
+                    }
+                }
+                DistSignal::SpawnRequest(request) => retire_selected_dist_spawn_request(request),
+                DistSignal::Exit(entry) => retire_terminal_exit(entry.reason, entry.trace_token),
+                DistSignal::LinkExit(entry) => retire_terminal_link_exit(entry),
+                DistSignal::SpawnLink(entry) => {
+                    if let DetachedDistSpawnLinkOutcome::Exit(reason) = entry.outcome {
+                        retire_selected_owned(reason);
+                    }
+                }
+                other => retire_terminal_source(other),
+            }
         }
-        self.selected_dist_send_ingress = None;
-        // These original sources carry no live caller receipt after final halt.
-        retire_terminal_source(self.selected_dist_group_leader_head.take());
-        retire_terminal_source(self.selected_dist_group_leader_ingress.take());
-        retire_terminal_source(self.selected_dist_spawn_head.take());
-        retire_terminal_source(self.selected_dist_spawn_ingress.take());
-        retire_terminal_source(self.selected_dist_spawn_reply_head.take());
-        retire_terminal_source(self.selected_dist_spawn_reply_ingress.take());
+        self.outbound_ingress = None;
         true
     }
 
-    /// Whether an original outbound head or suffix needs another driver turn.
+    /// Run the signals at the front of the ingress until one needs a head.
     ///
-    /// A parked process can leave bounded encoding or receipt work here. Retry
-    /// refusal still needs scheduler and transport progress between turns.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn selected_dist_outbound_pending(&self) -> bool {
-        self.selected_dist_send_pending()
-            || self.selected_dist_group_leader_pending()
-            || self.selected_dist_spawn_pending()
-            || self.selected_dist_spawn_reply_pending()
+    /// Controls (links, exits, monitors, ...) complete inline. A send, group
+    /// leader, spawn request or spawn reply installs as the head and stops the
+    /// walk, so nothing behind it reaches the wire first. A reverse-exit
+    /// admission refusal parks that signal at the front and stops the same way.
+    pub(crate) async fn advance_outbound_controls(&mut self, scheduler: &mut Scheduler) {
+        while self.selected_dist_head.is_none() {
+            let Some(signal) = self
+                .outbound_ingress
+                .as_mut()
+                .and_then(OutboundDistIngress::next)
+            else {
+                self.outbound_ingress = None;
+                return;
+            };
+            match signal {
+                DistSignal::Send(send) => {
+                    self.selected_dist_head =
+                        Some(SelectedDistHead::Send(SelectedDistSendHead::new(send)));
+                }
+                DistSignal::GroupLeader(control) => {
+                    self.selected_dist_head = Some(SelectedDistHead::GroupLeader(control));
+                }
+                DistSignal::SpawnRequest(request) => {
+                    self.selected_dist_head =
+                        Some(SelectedDistHead::Spawn(SelectedDistSpawnHead::new(request)));
+                }
+                DistSignal::SpawnReply(reply) => {
+                    self.selected_dist_head = Some(SelectedDistHead::SpawnReply(
+                        SelectedDistSpawnReplyHead::new(reply),
+                    ));
+                }
+                DistSignal::Link(entry) => flush_dist_link(self, entry, scheduler).await,
+                DistSignal::Unlink(entry) => {
+                    let inbox = scheduler.dist_inbox_sender();
+                    flush_dist_unlink(self, entry, &inbox).await;
+                }
+                DistSignal::Monitor(entry) => flush_dist_monitor(self, entry, scheduler).await,
+                DistSignal::Demonitor(entry) => {
+                    let inbox = scheduler.dist_inbox_sender();
+                    flush_dist_demonitor(self, entry, &inbox).await;
+                }
+                DistSignal::Exit(entry) => {
+                    let inbox = scheduler.dist_inbox_sender();
+                    flush_dist_exit(self, entry, &inbox).await;
+                }
+                DistSignal::RelationshipNoproc(entry) => {
+                    let inbox = scheduler.dist_inbox_sender();
+                    flush_dist_relationship_noproc(self, entry, &inbox).await;
+                }
+                DistSignal::LinkExit(entry) => {
+                    let inbox = scheduler.dist_inbox_sender();
+                    if let Err(entry) = flush_dist_link_exit(self, entry, &inbox).await {
+                        self.outbound_ingress
+                            .as_mut()
+                            .expect("the ingress that yielded a signal still exists")
+                            .retain_front(DistSignal::LinkExit(entry));
+                        return;
+                    }
+                }
+                DistSignal::SpawnLink(entry) => flush_dist_spawn_link(self, entry, scheduler).await,
+                DistSignal::SpawnMonitor(entry) => {
+                    flush_dist_spawn_monitor(self, entry, scheduler).await;
+                }
+                DistSignal::OffVmMonitor(entry) => {
+                    flush_dist_off_vm_channel_monitor(self, entry, scheduler).await;
+                }
+                DistSignal::OffVmDemonitor(entry) => {
+                    flush_dist_off_vm_channel_demonitor(self, entry, scheduler).await;
+                }
+            }
+        }
     }
 
-    #[must_use]
-    pub(crate) fn selected_dist_group_leader_pending(&self) -> bool {
-        self.selected_dist_group_leader_head.is_some()
-            || self
-                .selected_dist_group_leader_ingress
-                .as_ref()
-                .is_some_and(|pending| !pending.as_slice().is_empty())
+    /// Advance exactly one bounded step of the sole outbound head.
+    pub(crate) async fn drive_selected_dist_head_once(&mut self, scheduler: &mut Scheduler) {
+        if matches!(
+            self.selected_dist_head,
+            Some(SelectedDistHead::GroupLeader(_))
+        ) {
+            drain_beam_connect_requests(self, scheduler).await;
+        }
+        let Some(head) = self.selected_dist_head.take() else {
+            return;
+        };
+        self.selected_dist_head = match head {
+            SelectedDistHead::Send(head) => match head.drive(self, scheduler) {
+                SelectedDistHeadDrive::Pending(head) => Some(SelectedDistHead::Send(head)),
+                SelectedDistHeadDrive::Complete => None,
+            },
+            SelectedDistHead::GroupLeader(control) => self
+                .drive_selected_dist_group_leader_once(control, scheduler)
+                .map(SelectedDistHead::GroupLeader),
+            SelectedDistHead::Spawn(head) => match head.drive(self, scheduler) {
+                SelectedDistSpawnDrive::Pending(head) => Some(SelectedDistHead::Spawn(head)),
+                SelectedDistSpawnDrive::Complete => None,
+            },
+            SelectedDistHead::SpawnReply(head) => match head.drive(self, scheduler) {
+                SelectedDistSpawnReplyDrive::Pending(head) => {
+                    Some(SelectedDistHead::SpawnReply(head))
+                }
+                SelectedDistSpawnReplyDrive::Complete => None,
+            },
+        };
     }
 
     /// Advance exactly one canonical control while preserving resource refusals.
-    pub(crate) fn drive_selected_dist_group_leader_once(&mut self, scheduler: &mut Scheduler) {
-        if self.selected_dist_group_leader_head.is_none() {
-            self.selected_dist_group_leader_head = self
-                .selected_dist_group_leader_ingress
-                .as_mut()
-                .and_then(Iterator::next);
-        }
-        let Some(head) = self.selected_dist_group_leader_head.take() else {
-            self.selected_dist_group_leader_ingress = None;
-            return;
-        };
+    fn drive_selected_dist_group_leader_once(
+        &mut self,
+        head: PendingDistGroupLeader,
+        scheduler: &mut Scheduler,
+    ) -> Option<PendingDistGroupLeader> {
         if head.completion.is_cancelled() {
-            drop(head);
-        } else if !self.is_connected(&head.target_node)
+            return None;
+        }
+        if !self.is_connected(&head.target_node)
             && scheduler.connect_state().is_pending(&head.target_node)
         {
-            self.selected_dist_group_leader_head = Some(head);
-        } else {
-            match self.send_group_leader(&head) {
-                Err(error) if error.is_retryable() => {
-                    self.selected_dist_group_leader_head = Some(head)
+            return Some(head);
+        }
+        match self.send_group_leader(&head) {
+            Err(error) if error.is_retryable() => Some(head),
+            result => {
+                let inbox = scheduler.dist_inbox_sender();
+                // Publish park/resume notices before waking the native trap.
+                // An installed failure never replays its control frame.
+                self.drain_busy_dist_suspends(&inbox);
+                if let Err(error) = result {
+                    quarantine_uncertain_connection(self, &head.target_node, &inbox);
+                    tracing::debug!(target: "dreamvm_node::group_leader", peer = %head.target_node, ?error, "group control retired after connection failure");
                 }
-                result => {
-                    let inbox = scheduler.dist_inbox_sender();
-                    // Publish park/resume notices before waking the native trap.
-                    // An installed failure never replays its control frame.
-                    self.drain_busy_dist_suspends(&inbox);
-                    if let Err(error) = result {
-                        quarantine_uncertain_connection(self, &head.target_node, &inbox);
-                        tracing::debug!(target: "dreamvm_node::group_leader", peer = %head.target_node, ?error, "group control retired after connection failure");
-                    }
-                    self.drain_busy_dist_resumes(&inbox);
-                    head.completion.complete();
-                }
+                self.drain_busy_dist_resumes(&inbox);
+                head.completion.complete();
+                None
             }
-        }
-        if self.selected_dist_group_leader_head.is_none()
-            && self
-                .selected_dist_group_leader_ingress
-                .as_ref()
-                .is_some_and(|pending| pending.as_slice().is_empty())
-        {
-            self.selected_dist_group_leader_ingress = None;
-        }
-    }
-
-    /// Advance one bounded step of the sole selected distribution FIFO head.
-    pub(crate) fn drive_selected_dist_send_once(&mut self, scheduler: &mut Scheduler) {
-        if self.selected_dist_send_head.is_none() {
-            self.selected_dist_send_head = self
-                .selected_dist_send_ingress
-                .as_mut()
-                .and_then(Iterator::next)
-                .map(SelectedDistSendHead::new);
-            if self.selected_dist_send_head.is_none() {
-                self.selected_dist_send_ingress = None;
-                return;
-            }
-        }
-        let head = self
-            .selected_dist_send_head
-            .take()
-            .expect("selected distribution head was installed above");
-        if let SelectedDistHeadDrive::Pending(head) = head.drive(self, scheduler) {
-            self.selected_dist_send_head = Some(head);
-        }
-        if self.selected_dist_send_head.is_none()
-            && self
-                .selected_dist_send_ingress
-                .as_ref()
-                .is_some_and(|pending| pending.as_slice().is_empty())
-        {
-            self.selected_dist_send_ingress = None;
-        }
-    }
-
-    /// Advance one bounded step of the sole selected spawn-request FIFO head.
-    pub(crate) fn drive_selected_dist_spawn_once(&mut self, scheduler: &mut Scheduler) {
-        if self.selected_dist_spawn_head.is_none() {
-            self.selected_dist_spawn_head = self
-                .selected_dist_spawn_ingress
-                .as_mut()
-                .and_then(Iterator::next)
-                .map(SelectedDistSpawnHead::new);
-            if self.selected_dist_spawn_head.is_none() {
-                self.selected_dist_spawn_ingress = None;
-                return;
-            }
-        }
-        let head = self
-            .selected_dist_spawn_head
-            .take()
-            .expect("selected distribution spawn head was installed above");
-        if let SelectedDistSpawnDrive::Pending(head) = head.drive(self, scheduler) {
-            self.selected_dist_spawn_head = Some(head);
-        }
-        if self.selected_dist_spawn_head.is_none()
-            && self
-                .selected_dist_spawn_ingress
-                .as_ref()
-                .is_some_and(|pending| pending.as_slice().is_empty())
-        {
-            self.selected_dist_spawn_ingress = None;
-        }
-    }
-
-    /// Advance one bounded step of the sole selected spawn-reply FIFO head.
-    pub(crate) fn drive_selected_dist_spawn_reply_once(&mut self, scheduler: &mut Scheduler) {
-        if self.selected_dist_spawn_reply_head.is_none() {
-            self.selected_dist_spawn_reply_head = self
-                .selected_dist_spawn_reply_ingress
-                .as_mut()
-                .and_then(Iterator::next)
-                .map(SelectedDistSpawnReplyHead::new);
-            if self.selected_dist_spawn_reply_head.is_none() {
-                self.selected_dist_spawn_reply_ingress = None;
-                return;
-            }
-        }
-        let head = self
-            .selected_dist_spawn_reply_head
-            .take()
-            .expect("the selected spawn-reply head was installed above");
-        if let SelectedDistSpawnReplyDrive::Pending(head) = head.drive(self, scheduler) {
-            self.selected_dist_spawn_reply_head = Some(head);
-        }
-        if self.selected_dist_spawn_reply_head.is_none()
-            && self
-                .selected_dist_spawn_reply_ingress
-                .as_ref()
-                .is_some_and(SelectedDistSpawnReplyIngress::is_empty)
-        {
-            self.selected_dist_spawn_reply_ingress = None;
         }
     }
 }
 
-/// Install one selected batch as durable FIFO ingress.
-pub(crate) fn flush_dist_sends(
-    node: &mut DreamNode,
-    pending: Vec<DetachedOwnedDistSend>,
-) -> std::future::Ready<()> {
-    if pending.is_empty() {
-        return std::future::ready(());
-    }
-    assert!(
-        !node.selected_dist_outbound_pending(),
-        "a later selected distribution batch cannot pass the durable FIFO head"
-    );
-    node.selected_dist_send_ingress = Some(pending.into_iter());
-    std::future::ready(())
-}
-
-/// Install one selected distributed-spawn batch as durable FIFO ingress.
-fn install_selected_dist_spawn_requests(
-    node: &mut DreamNode,
-    pending: Vec<PendingDistSpawnRequest>,
-) {
-    if pending.is_empty() {
-        return;
-    }
-    assert!(
-        !node.selected_dist_outbound_pending(),
-        "a later selected distribution batch cannot pass the durable FIFO head"
-    );
-    node.selected_dist_spawn_ingress = Some(SelectedDistSpawnIngress::new(pending));
-}
-
-fn install_selected_dist_spawn_replies(
-    node: &mut DreamNode,
-    pending: OwnedBatchDrain<PendingDistSpawnReply>,
-) {
-    if pending.is_empty() {
-        return;
-    }
-    assert!(
-        !node.selected_dist_outbound_pending(),
-        "a later selected distribution batch cannot pass the durable FIFO head"
-    );
-    node.selected_dist_spawn_reply_ingress = Some(SelectedDistSpawnReplyIngress::new(pending));
-}
-
-/// Drain `pending_dist_monitors` accumulated by `bif_monitor_2` /
-/// `bif_monitor_3` and route each entry through the dist mesh.
+/// Send one monitor setup collected from any scheduler.
 ///
-/// A BIF cannot reach a peer connection, so a remote-pid target gets parked
-/// on the scheduler's outbound monitor queue.
-/// This helper runs once per drive cycle, between the scheduler
-/// batch and the inbound poll, and:
+/// A BIF cannot reach a peer connection, so a remote-pid target gets parked on
+/// the scheduler's outbound queue and routed here in production order:
 ///
 /// - Calls `DreamNode::send_monitor_p(target_node, &watcher, &target,
 ///   ref)`, emitting the wire DOP_MONITOR_P and recording the local-origin
@@ -3292,82 +3075,61 @@ fn install_selected_dist_spawn_replies(
 ///   `{'DOWN', Ref, process, Target, noconnection}` to the watcher,
 ///   matching OTP's behaviour for monitoring a pid on an unreachable
 ///   node (the `erts_dsig_send_monitor` error path).
-async fn flush_pending_dist_monitors(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler
-        .dist_outbox()
-        .take_monitors()
-        .into_iter()
-        .filter(|entry| scheduler.is_alive(&entry.watcher))
-        .collect();
-    flush_dist_monitors(node, pending, scheduler).await;
-}
-
-/// Send monitor setup collected from any scheduler worker.
 ///
-/// The publishing worker has already discarded entries whose watcher died
+/// The publishing scheduler has already discarded entries whose watcher died
 /// before publication. If setup fails, the coordinator applies a detached
 /// `MonitorPExit`; the scheduler's ordinary forward-on-miss path routes it to
 /// the watcher's current owner. A transport error also retires the peer: the
 /// control lane rejected a frame while the pool still advertised that
 /// connection, so later relationships cannot safely reuse it.
-pub(crate) async fn flush_dist_monitors(
+pub(crate) async fn flush_dist_monitor(
     node: &mut DreamNode,
-    pending: Vec<PendingDistMonitor>,
+    mut entry: PendingDistMonitor,
     scheduler: &mut Scheduler,
 ) {
-    if pending.is_empty() {
-        return;
+    let peer_node = NodeName::from_atom(entry.target.node_atom()).ok();
+    let current_epoch = peer_node
+        .as_ref()
+        .and_then(|peer| node.selected_dist_spawn_connection_epoch(peer));
+    if entry.connection_epoch.is_none() {
+        // A cold request chooses its first actual controller exactly once.
+        entry.connection_epoch = current_epoch.clone();
     }
-    for mut entry in pending {
-        let peer_node = NodeName::from_atom(entry.target.node_atom()).ok();
-        let current_epoch = peer_node
-            .as_ref()
-            .and_then(|peer| node.selected_dist_spawn_connection_epoch(peer));
-        if entry.connection_epoch.is_none() {
-            // A cold request chooses its first actual controller exactly once.
-            entry.connection_epoch = current_epoch.clone();
-        }
-        let result = if current_epoch.is_some() && entry.connection_epoch == current_epoch {
-            node.send_monitor_p(&entry.watcher, &entry.target, entry.ref_.clone())
-                .await
-        } else {
-            Ok(false)
-        };
-        let delivered = match result {
-            Ok(true) => true,
-            Ok(false) => false,
-            Err(error) => {
-                if matches!(&error, NodeCoordError::Transport(_)) {
-                    let peer_node = peer_node
-                        .as_ref()
-                        .expect("a transport failure follows successful node-name parsing");
-                    let inbox = scheduler.dist_inbox_sender();
-                    quarantine_uncertain_connection(node, peer_node, &inbox);
-                }
-                tracing::debug!(
-                    target: "dreamvm_node::dist_monitor",
-                    target_node = %entry.target.node_atom(),
-                    %error,
-                    "send_monitor_p failed; transport failures retire the peer"
-                );
-                false
+    let result = if current_epoch.is_some() && entry.connection_epoch == current_epoch {
+        node.send_monitor_p(&entry.watcher, &entry.target, entry.ref_.clone())
+            .await
+    } else {
+        Ok(false)
+    };
+    let delivered = match result {
+        Ok(true) => true,
+        Ok(false) => false,
+        Err(error) => {
+            if matches!(&error, NodeCoordError::Transport(_)) {
+                let peer_node = peer_node
+                    .as_ref()
+                    .expect("a transport failure follows successful node-name parsing");
+                let inbox = scheduler.dist_inbox_sender();
+                quarantine_uncertain_connection(node, peer_node, &inbox);
             }
-        };
-        if !delivered {
-            let object = match entry.target {
-                dreamvm_process::DistMonitorTarget::Name { name, .. } => {
-                    DistMonitorObject::Name(name.as_str().to_owned())
-                }
-                dreamvm_process::DistMonitorTarget::Pid(pid) => DistMonitorObject::Pid(pid),
-            };
-
-            publish_selected_noconnection_monitor_exit(
-                scheduler,
-                entry.watcher,
-                entry.ref_,
-                object,
+            tracing::debug!(
+                target: "dreamvm_node::dist_monitor",
+                target_node = %entry.target.node_atom(),
+                %error,
+                "send_monitor_p failed; transport failures retire the peer"
             );
+            false
         }
+    };
+    if !delivered {
+        let object = match entry.target {
+            dreamvm_process::DistMonitorTarget::Name { name, .. } => {
+                DistMonitorObject::Name(name.as_str().to_owned())
+            }
+            dreamvm_process::DistMonitorTarget::Pid(pid) => DistMonitorObject::Pid(pid),
+        };
+
+        publish_selected_noconnection_monitor_exit(scheduler, entry.watcher, entry.ref_, object);
     }
 }
 
@@ -3380,114 +3142,84 @@ fn flush_pending_dist_name_monitor_binds(node: &mut DreamNode, scheduler: &mut S
     }
 }
 
-/// Drain `pending_dist_demonitors` and route each via
-/// `DreamNode::send_demonitor_p` (which emits the wire DOP_DEMONITOR_P
-/// and removes the local-origin entry from the connection's
-/// `local_monitors` table). If the peer is no longer connected the
-/// dist substrate has already cleaned up via the nodedown synthesis
-/// path (`nodedown_fanout`'s walk over `local_monitors`); the
-/// `Ok(false)` from `send_demonitor_p` is silently absorbed since
-/// there is no peer to inform.
+/// Send one monitor teardown collected from any scheduler, via
+/// `DreamNode::send_demonitor_p_target` (which emits the wire DOP_DEMONITOR_P
+/// and removes the local-origin entry from the connection's `local_monitors`
+/// table). If the peer is no longer connected the dist substrate has already
+/// cleaned up via the nodedown synthesis path (`nodedown_fanout`'s walk over
+/// `local_monitors`); the `Ok(false)` is silently absorbed since there is no
+/// peer to inform.
 ///
 /// A transport error leaves local `monitors_out` cleared but the wire frame
 /// unsent and remote `monitors_in` dirty. The connection is therefore
 /// retired through the ordinary nodedown path instead of remaining visible
 /// with asymmetric relationship state.
-async fn flush_pending_dist_demonitors(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler.dist_outbox().take_demonitors();
-    let inbox = scheduler.dist_inbox_sender();
-    flush_dist_demonitors(node, pending, &inbox).await;
-}
-
-/// Send monitor teardown collected from any scheduler worker.
-pub(crate) async fn flush_dist_demonitors(
+pub(crate) async fn flush_dist_demonitor(
     node: &mut DreamNode,
-    pending: Vec<PendingDistDemonitor>,
+    entry: PendingDistDemonitor,
     inbox: &DistInboxSender,
 ) {
-    if pending.is_empty() {
-        return;
-    }
-    for entry in pending {
-        let target_node = entry.target.node_atom();
-        let peer_node = NodeName::parse(target_node.as_str()).ok();
-        match node
-            .send_demonitor_p_target(&entry.watcher, &entry.target, &entry.ref_)
-            .await
-        {
-            Ok(_) => {}
-            Err(e) => {
-                if let Some(peer_node) = peer_node.as_ref() {
-                    quarantine_uncertain_connection(node, peer_node, inbox);
-                }
-                tracing::debug!(
-                    target: "dreamvm_node::dist_demonitor",
-                    target_node = %target_node,
-                    error = %e,
-                    "send_demonitor_p transport error; peer retired"
-                );
+    let target_node = entry.target.node_atom();
+    let peer_node = NodeName::parse(target_node.as_str()).ok();
+    match node
+        .send_demonitor_p_target(&entry.watcher, &entry.target, &entry.ref_)
+        .await
+    {
+        Ok(_) => {}
+        Err(e) => {
+            if let Some(peer_node) = peer_node.as_ref() {
+                quarantine_uncertain_connection(node, peer_node, inbox);
             }
+            tracing::debug!(
+                target: "dreamvm_node::dist_demonitor",
+                target_node = %target_node,
+                error = %e,
+                "send_demonitor_p transport error; peer retired"
+            );
         }
     }
 }
 
-/// Drain `pending_dist_links` and route each via `DreamNode::send_link`, which
-/// emits `DOP_LINK` and records the `(local, remote)` pair in the connection's
-/// link table.
+/// Send one link setup collected from any scheduler via `DreamNode::send_link`,
+/// which emits `DOP_LINK` and records the `(local, remote)` pair in the
+/// connection's link table.
 ///
 /// The BIF has already recorded the local link half. If the peer is not
 /// connected, the driver delivers an immediate local `noconnection` link-exit
 /// to the linker, matching OTP's
 /// `erts_proc_sig_send_link_exit_noconnection` path. The stale local link half
 /// is inert and is cleared by a later relink or process exit.
-async fn flush_pending_dist_links(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler
-        .dist_outbox()
-        .take_links()
-        .into_iter()
-        // Skip if the linker has already exited between the BIF queue and this
-        // drain -- its exit-cleanup already walked its links, and there is no
-        // dist_links entry yet to clean up (this PendingDistLink never reached
-        // the wire). Mirrors the `flush_pending_dist_monitors` dead-watcher skip.
-        .filter(|entry| scheduler.is_alive(&entry.local))
-        .collect();
-    flush_dist_links(node, pending, scheduler).await;
-}
-
-/// Send link setups collected from any scheduler worker.
 ///
 /// A failed setup is applied as a targeted distribution event. The scheduler's
 /// owner check forwards that completion through the destination inbox if the
 /// linker belongs to another worker after publishing the intent. A transport
 /// error first retires the peer whose control lane rejected the link, while a
 /// genuinely missing peer remains the ordinary `Ok(false)` completion.
-pub(crate) async fn flush_dist_links(
+pub(crate) async fn flush_dist_link(
     node: &mut DreamNode,
-    pending: Vec<PendingDistLink>,
+    entry: PendingDistLink,
     scheduler: &mut Scheduler,
 ) {
-    for entry in pending {
-        let delivered = match node
-            .send_link(&entry.target_node, &entry.local, &entry.remote)
-            .await
-        {
-            Ok(true) => true,
-            Ok(false) => false,
-            Err(error) => {
-                let inbox = scheduler.dist_inbox_sender();
-                quarantine_uncertain_connection(node, &entry.target_node, &inbox);
-                tracing::debug!(
-                    target: "dreamvm_node::dist_link",
-                    target_node = %entry.target_node,
-                    %error,
-                    "send_link transport error; peer retired"
-                );
-                false
-            }
-        };
-        if !delivered {
-            deliver_noconnection_link_exit(&entry.local, &entry.remote, scheduler);
+    let delivered = match node
+        .send_link(&entry.target_node, &entry.local, &entry.remote)
+        .await
+    {
+        Ok(true) => true,
+        Ok(false) => false,
+        Err(error) => {
+            let inbox = scheduler.dist_inbox_sender();
+            quarantine_uncertain_connection(node, &entry.target_node, &inbox);
+            tracing::debug!(
+                target: "dreamvm_node::dist_link",
+                target_node = %entry.target_node,
+                %error,
+                "send_link transport error; peer retired"
+            );
+            false
         }
+    };
+    if !delivered {
+        deliver_noconnection_link_exit(&entry.local, &entry.remote, scheduler);
     }
 }
 
@@ -3504,370 +3236,204 @@ fn deliver_noconnection_link_exit(local: &DreamPid, remote: &DreamPid, scheduler
     }
 }
 
-/// Publish remote group-leader controls through the current peer owner.
-///
-/// The issuing process has already reserved its identity-only queue entry and
-/// exact automatic-connect admission. This batch survives the bounded worker
-/// channel transfer; transport failure retires the uncertain peer once.
-pub(crate) fn flush_dist_group_leaders(
-    node: &mut DreamNode,
-    pending: Vec<dreamvm_process::PendingDistGroupLeader>,
-    _scheduler: &mut Scheduler,
-) -> std::future::Ready<()> {
-    if !pending.is_empty() {
-        assert!(
-            !node.selected_dist_outbound_pending(),
-            "a later control batch cannot pass the durable outbound head"
-        );
-        node.selected_dist_group_leader_ingress = Some(pending.into_iter());
-    }
-    std::future::ready(())
-}
-
-/// Drain `pending_dist_exits` and route each via `DreamNode::send_exit2`
-/// (which emits `DOP_EXIT2`). `exit/2` is not link-propagated and has no local
-/// bookkeeping; an unreachable peer (`Ok(false)`) silently drops the signal
-/// (OTP `exit/2` is best-effort and always returned `true` to the caller).
-async fn flush_pending_dist_exits(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler.dist_outbox().take_exits();
-    let inbox = scheduler.dist_inbox_sender();
-    flush_dist_exits(node, pending, &inbox).await;
-}
-
-/// Send best-effort exit signals collected from any scheduler worker.
+/// Send one best-effort exit signal collected from any scheduler via
+/// `DreamNode::send_exit2` (which emits `DOP_EXIT2`). `exit/2` is not
+/// link-propagated and has no local bookkeeping.
 ///
 /// `PendingDistExit` owns a detached reason and creates no local relationship,
 /// so delivery has no process-owner completion. A missing peer or source
 /// preparation failure is logged and dropped, matching remote `erlang:exit/2`.
 /// A physical transport failure retires the uncertain peer and its relationship
 /// state before the best-effort signal is forgotten.
-pub(crate) async fn flush_dist_exits(
+pub(crate) async fn flush_dist_exit(
     node: &mut DreamNode,
-    pending: Vec<PendingDistExit>,
+    entry: PendingDistExit,
     inbox: &DistInboxSender,
 ) {
     use dreamvm_process::DistExitTarget;
 
-    if pending.is_empty() {
-        return;
-    }
-    for entry in pending {
-        let PendingDistExit {
-            target_node,
-            from,
-            to,
-            reason,
+    let PendingDistExit {
+        target_node,
+        from,
+        to,
+        reason,
 
-            trace_token,
-            priority,
-        } = entry;
-        // Pid target -> DOP_EXIT2; alias (ref) target -> DOP_ALTACT_SIG_SEND
-        // exit. OTP `send_exit_signal_bif` routes both through
-        // `erts_dsig_send_exit2`.
+        trace_token,
+        priority,
+    } = entry;
+    // Pid target -> DOP_EXIT2; alias (ref) target -> DOP_ALTACT_SIG_SEND
+    // exit. OTP `send_exit_signal_bif` routes both through
+    // `erts_dsig_send_exit2`.
 
-        let result = match to {
-            DistExitTarget::Pid(to) => {
-                node.send_exit2_owned_with_token(
-                    &target_node,
-                    &from,
-                    &to,
-                    reason,
-                    trace_token,
-                    priority,
-                )
-                .await
-            }
-            DistExitTarget::Alias(alias) => {
-                node.send_exit2_alias_owned_with_token(
-                    &target_node,
-                    &from,
-                    &alias,
-                    reason,
-                    trace_token,
-                    priority,
-                )
-                .await
-            }
-        };
-        match result {
-            Ok(_) => {}
-            Err(NodeCoordError::Transport(
-                error @ (dreamvm_distribution::DistError::Connection(_)
-                | dreamvm_distribution::DistError::Tls(_)),
-            )) => {
-                quarantine_uncertain_connection(node, &target_node, inbox);
-                tracing::debug!(
-                    target: "dreamvm_node::dist_exit",
-                    target_node = %target_node,
-                    %error,
-                    "send_exit2 transport failed; peer retired"
-                );
-            }
-            Err(error) => tracing::debug!(
+    let result = match to {
+        DistExitTarget::Pid(to) => {
+            node.send_exit2_owned_with_token(
+                &target_node,
+                &from,
+                &to,
+                reason,
+                trace_token,
+                priority,
+            )
+            .await
+        }
+        DistExitTarget::Alias(alias) => {
+            node.send_exit2_alias_owned_with_token(
+                &target_node,
+                &from,
+                &alias,
+                reason,
+                trace_token,
+                priority,
+            )
+            .await
+        }
+    };
+    match result {
+        Ok(_) => {}
+        Err(NodeCoordError::Transport(
+            error @ (dreamvm_distribution::DistError::Connection(_)
+            | dreamvm_distribution::DistError::Tls(_)),
+        )) => {
+            quarantine_uncertain_connection(node, &target_node, inbox);
+            tracing::debug!(
                 target: "dreamvm_node::dist_exit",
                 target_node = %target_node,
                 %error,
-                "send_exit2 source could not be prepared"
-            ),
-        }
-    }
-}
-
-/// Resolve queued inbound links and monitors with `noproc` before the generic
-/// local-exit fanout reads the same connection tables. OTP handles these
-/// queued relationship signals in `erts_proc_sig_handle_exit`; established
-/// relationships remain for the following actual-reason fanout.
-async fn flush_pending_dist_relationship_noprocs(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler.dist_outbox().take_relationship_noprocs();
-    let inbox = scheduler.dist_inbox_sender();
-    flush_dist_relationship_noprocs(node, pending, &inbox).await;
-}
-
-/// Resolve relationship setup races collected from any scheduler worker.
-pub(crate) async fn flush_dist_relationship_noprocs(
-    node: &mut DreamNode,
-    pending: Vec<PendingDistRelationshipNoproc>,
-    inbox: &DistInboxSender,
-) {
-    for entry in pending {
-        let peer_node = match &entry {
-            PendingDistRelationshipNoproc::Link { remote, .. } => remote.node_atom(),
-            PendingDistRelationshipNoproc::Monitor { watcher, .. }
-            | PendingDistRelationshipNoproc::MonitorName { watcher, .. } => watcher.node_atom(),
-        };
-        let peer_node = NodeName::from_atom(peer_node).ok();
-        let result = match &entry {
-            PendingDistRelationshipNoproc::Link { local, remote } => {
-                node.send_queued_link_noproc(local, remote).await
-            }
-            PendingDistRelationshipNoproc::Monitor {
-                local: _,
-                watcher,
-                ref_,
-            } => node.send_queued_monitor_noproc(watcher, ref_).await,
-            PendingDistRelationshipNoproc::MonitorName {
-                name: _,
-                watcher,
-                ref_,
-            } => node.send_queued_monitor_noproc(watcher, ref_).await,
-        };
-        if let Err(error) = result {
-            if let Some(peer_node) = peer_node.as_ref() {
-                quarantine_uncertain_connection(node, peer_node, inbox);
-            }
-            tracing::debug!(
-                target: "dreamvm_node::dist_exit",
-                relationship = ?entry,
-                %error,
-                "queued distribution relationship noproc transport failed; peer retired"
+                "send_exit2 transport failed; peer retired"
             );
         }
+        Err(error) => tracing::debug!(
+            target: "dreamvm_node::dist_exit",
+            target_node = %target_node,
+            %error,
+            "send_exit2 source could not be prepared"
+        ),
     }
 }
 
-/// Drain `pending_dist_link_exits` and route each via
-/// `DreamNode::flush_local_link_exit` (which emits the reverse `DOP_EXIT`
+/// Resolve one queued inbound link or monitor with `noproc` before the
+/// generic local-exit fanout reads the same connection tables. OTP handles
+/// these queued relationship signals in `erts_proc_sig_handle_exit`;
+/// established relationships remain for the following actual-reason fanout.
+pub(crate) async fn flush_dist_relationship_noproc(
+    node: &mut DreamNode,
+    entry: PendingDistRelationshipNoproc,
+    inbox: &DistInboxSender,
+) {
+    let peer_node = match &entry {
+        PendingDistRelationshipNoproc::Link { remote, .. } => remote.node_atom(),
+        PendingDistRelationshipNoproc::Monitor { watcher, .. }
+        | PendingDistRelationshipNoproc::MonitorName { watcher, .. } => watcher.node_atom(),
+    };
+    let peer_node = NodeName::from_atom(peer_node).ok();
+    let result = match &entry {
+        PendingDistRelationshipNoproc::Link { local, remote } => {
+            node.send_queued_link_noproc(local, remote).await
+        }
+        PendingDistRelationshipNoproc::Monitor {
+            local: _,
+            watcher,
+            ref_,
+        } => node.send_queued_monitor_noproc(watcher, ref_).await,
+        PendingDistRelationshipNoproc::MonitorName {
+            name: _,
+            watcher,
+            ref_,
+        } => node.send_queued_monitor_noproc(watcher, ref_).await,
+    };
+    if let Err(error) = result {
+        if let Some(peer_node) = peer_node.as_ref() {
+            quarantine_uncertain_connection(node, peer_node, inbox);
+        }
+        tracing::debug!(
+            target: "dreamvm_node::dist_exit",
+            relationship = ?entry,
+            %error,
+            "queued distribution relationship noproc transport failed; peer retired"
+        );
+    }
+}
+
+/// Send the reverse link-death fanout of one local exit via
+/// `DreamNode::flush_local_link_exit_owned` (which emits the reverse `DOP_EXIT`
 /// link-death frame to every remote peer that linked to the dead pid, and
 /// drops the connection-level `dist_links` entries). Parked by
 /// `ProcessTable::exit_process` when a dying process had a remote link; the
 /// local link/monitor half already ran in the scheduler. A transport error to
 /// one peer is logged, not fatal (the other peers were still notified).
-async fn flush_pending_dist_link_exits(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler.dist_outbox().take_link_exits();
-    let inbox = scheduler.dist_inbox_sender();
-    if let Some(pending) = flush_dist_link_exits(node, pending, &inbox).await {
-        scheduler
-            .dist_outbox()
-            .restore_link_exits(pending)
-            .unwrap_or_else(|_| {
-                panic!("exclusive scheduler turn received new reverse-exit work during restore")
-            });
-    }
-}
-
-/// Send reverse link-death fanout collected from any scheduler worker.
-pub(crate) async fn flush_dist_link_exits(
+///
+/// A refusal to admit failed-peer bookkeeping happens before the first
+/// connection is touched, and returns the unattempted entry so the ingress can
+/// retry it at the front.
+pub(crate) async fn flush_dist_link_exit(
     node: &mut DreamNode,
-    mut pending: PendingDistLinkExitDrain,
+    entry: PendingDistLinkExit,
     inbox: &DistInboxSender,
-) -> Option<PendingDistLinkExitDrain> {
-    while let Some(entry) = pending.next() {
-        let admission = match node.prepare_reverse_exit_fanout() {
-            Ok(admission) => admission,
-            Err(()) => {
-                pending.restore_front(entry).unwrap_or_else(|_| {
-                    panic!("reverse-exit drain already retained an unattempted front entry")
-                });
-                return Some(pending);
-            }
-        };
-        let PendingDistLinkExit {
-            pid,
-            reason,
-            trace_token,
-        } = entry;
+) -> Result<(), PendingDistLinkExit> {
+    let Ok(admission) = node.prepare_reverse_exit_fanout() else {
+        return Err(entry);
+    };
+    let PendingDistLinkExit {
+        pid,
+        reason,
+        trace_token,
+    } = entry;
 
-        let result = node
-            .flush_local_link_exit_owned(admission, &pid, reason, trace_token)
-            .await;
-        match result {
-            Ok(failures) => {
-                for failure in failures {
-                    quarantine_uncertain_connection(node, &failure.peer, inbox);
-                    tracing::debug!(
-                        target: "dreamvm_node::dist_exit",
-                        pid = ?pid,
-                        peer = %failure.peer,
-                        error = %failure.error,
-                        "reverse link-exit transport failed; exact uncertain peer retired"
-                    );
-                }
-            }
-            Err(error) => {
+    let result = node
+        .flush_local_link_exit_owned(admission, &pid, reason, trace_token)
+        .await;
+    match result {
+        Ok(failures) => {
+            for failure in failures {
+                quarantine_uncertain_connection(node, &failure.peer, inbox);
                 tracing::debug!(
                     target: "dreamvm_node::dist_exit",
                     pid = ?pid,
-                    %error,
-                    "reverse link-exit source conversion rejected before peer fanout"
+                    peer = %failure.peer,
+                    error = %failure.error,
+                    "reverse link-exit transport failed; exact uncertain peer retired"
                 );
             }
         }
+        Err(error) => {
+            tracing::debug!(
+                target: "dreamvm_node::dist_exit",
+                pid = ?pid,
+                %error,
+                "reverse link-exit source conversion rejected before peer fanout"
+            );
+        }
     }
-    None
+    Ok(())
 }
 
-/// Drain `pending_dist_unlinks` and route each via `DreamNode::send_unlink`
-/// (which emits `DOP_UNLINK_ID` and removes the `(local, remote)` pair from the
+/// Send one unlink handshake via `DreamNode::send_unlink` (which emits
+/// `DOP_UNLINK_ID` and removes the `(local, remote)` pair from the
 /// connection's `dist_links` table). The local link half stays in
 /// `Process.links` until the inbound `DOP_UNLINK_ID_ACK` clears it. An
 /// unreachable peer (`Ok(false)`) drops the frame; no ack arrives and the link
 /// is torn down by the eventual nodedown `noconnection` path.
-async fn flush_pending_dist_unlinks(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler.dist_outbox().take_unlinks();
-    let inbox = scheduler.dist_inbox_sender();
-    flush_dist_unlinks(node, pending, &inbox).await;
-}
-
-/// Send unlink handshakes collected from any scheduler worker.
-pub(crate) async fn flush_dist_unlinks(
+pub(crate) async fn flush_dist_unlink(
     node: &mut DreamNode,
-    pending: Vec<PendingDistUnlink>,
+    entry: PendingDistUnlink,
     inbox: &DistInboxSender,
 ) {
-    if pending.is_empty() {
-        return;
-    }
-    for entry in pending {
-        match node
-            .send_unlink(&entry.target_node, entry.id, &entry.local, &entry.remote)
-            .await
-        {
-            Ok(_) => {}
-            Err(e) => {
-                quarantine_uncertain_connection(node, &entry.target_node, inbox);
-                tracing::debug!(
-                    target: "dreamvm_node::dist_unlink",
-                    target_node = %entry.target_node,
-                    error = %e,
-                    "send_unlink transport error; peer retired"
-                );
-            }
+    match node
+        .send_unlink(&entry.target_node, entry.id, &entry.local, &entry.remote)
+        .await
+    {
+        Ok(_) => {}
+        Err(e) => {
+            quarantine_uncertain_connection(node, &entry.target_node, inbox);
+            tracing::debug!(
+                target: "dreamvm_node::dist_unlink",
+                target_node = %entry.target_node,
+                error = %e,
+                "send_unlink transport error; peer retired"
+            );
         }
     }
-}
-
-/// Drain `pending_dist_replies` (noproc `DOP_MONITOR_P_EXIT`) accumulated
-/// by `apply_dist_events` when a `DistEvent::MonitorP` targets a non-existent
-/// local pid.
-///
-/// OTP replies immediately with `DOP_MONITOR_P_EXIT reason=noproc` when the
-/// watched pid is absent. The scheduler cannot reach the wire directly (it has
-/// no socket handle); it parks each reply as a
-/// [`NoprocReply`] for this helper to flush.
-///
-/// Per-reply:
-/// - Calls `DreamNode::send_monitor_p_exit_noproc(peer_node, to, watcher, ref)`
-///   which sends the wire frame and removes the connection's `dist_monitors`
-///   entry inserted optimistically by `route_events_to_inbox`.
-/// - If the peer is gone (`Ok(false)`) or errors, the reply is silently
-///   dropped: the remote node will synthesise a `noconnection` DOWN on
-///   disconnect, which is the next-best resolution.
-///
-/// # OTP citation
-///
-/// `erts_dsig_send_m_exit(ctx, watcher, watched, ref, am_noproc)`: the
-/// watched-dead branch of the inbound `DOP_MONITOR_P` handler.
-async fn flush_pending_dist_noproc_replies(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler.take_pending_dist_replies();
-    let inbox = scheduler.dist_inbox_sender();
-    flush_dist_noproc_replies(node, pending, &inbox).await;
-}
-
-/// Send immediate inbound-monitor failures collected from any scheduler.
-pub(crate) async fn flush_dist_noproc_replies(
-    node: &mut DreamNode,
-    pending: Vec<NoprocReply>,
-    inbox: &DistInboxSender,
-) {
-    if pending.is_empty() {
-        return;
-    }
-    for reply in pending {
-        let res = node
-            .send_monitor_p_exit_noproc(
-                &reply.peer_node,
-                &reply.watched,
-                &reply.watcher,
-                &reply.ref_,
-            )
-            .await;
-        match res {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::trace!(
-                    target: "dreamvm_node::dist_noproc_reply",
-                    peer_node = %reply.peer_node,
-                    "noproc MONITOR_P_EXIT: peer not connected, reply dropped"
-                );
-            }
-            Err(e) => {
-                quarantine_uncertain_connection(node, &reply.peer_node, inbox);
-                tracing::debug!(
-                    target: "dreamvm_node::dist_noproc_reply",
-                    peer_node = %reply.peer_node,
-                    error = %e,
-                    "noproc MONITOR_P_EXIT: transport error, peer retired"
-                );
-            }
-        }
-    }
-}
-
-/// Drain `pending_dist_spawn_requests` accumulated by
-/// `erts_internal:dist_spawn_request/4` and send each as a `DOP_SPAWN_REQUEST`
-/// to the appropriate remote peer.
-///
-/// The calling process has already blocked on a `receive` waiting for
-/// `{spawn_reply, Ref, ok, Pid}`. This helper fires the wire-level request
-/// that will eventually produce that reply (delivered by the incoming
-/// `DOP_SPAWN_REPLY` handler via `collect_dist_events` / `apply_dist_events`).
-///
-/// If the target peer is not connected, delivers an immediate
-/// `{spawn_reply, Ref, error, noconnection}` to the waiting process.
-///
-/// OTP source: `erts_dsig_send_spawn_request`.
-async fn flush_pending_dist_spawn_requests(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler.dist_outbox().take_spawn_requests();
-    flush_dist_spawn_requests(node, pending, scheduler).await;
-}
-
-/// Retain selected distributed-spawn requests as one durable FIFO ingress.
-pub(crate) async fn flush_dist_spawn_requests(
-    node: &mut DreamNode,
-    pending: Vec<PendingDistSpawnRequest>,
-    _scheduler: &mut Scheduler,
-) {
-    install_selected_dist_spawn_requests(node, pending);
 }
 
 /// Deliver `{Tag, Ref, error, noconnection}` to a process waiting for a remote
@@ -3922,102 +3488,43 @@ fn deliver_noconnection_spawn_reply(
     scheduler.dist_inbox_notify().notify_one();
 }
 
-/// Drain `pending_dist_spawn_req_replies` accumulated by the scheduler when
-/// it handled incoming `DistEvent::SpawnRequest` events via the inbox path.
-///
-/// Sends each `DOP_SPAWN_REPLY` back to the remote node that originated the
-/// spawn request. If the peer is no longer connected, the reply is silently
-/// dropped (the remote will synthesise a `noconnection` error on disconnect).
-///
-/// OTP citation: the distribution spawn-reply emit path.
-async fn flush_pending_dist_spawn_req_replies(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler.dist_outbox().take_spawn_replies();
-    flush_dist_spawn_replies(node, pending).await;
-}
-
-/// Retain selected spawn replies as one source-conserving FIFO ingress.
-pub(crate) async fn flush_dist_spawn_replies(
-    node: &mut DreamNode,
-    pending: OwnedBatchDrain<PendingDistSpawnReply>,
-) {
-    install_selected_dist_spawn_replies(node, pending);
-}
-
-/// Reconcile successful distributed-spawn link replies with the connection.
-/// This runs before local link exits so a requester that exits in the same
-/// scheduler batch first binds the confirmed child and then sends it the
-/// requester's actual exit reason. Abandoned requests instead send the child an
-/// immediate `DOP_EXIT` with reason `abandoned` and retain no connection link.
-async fn flush_pending_dist_spawn_links(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler.dist_outbox().take_spawn_links();
-    for entry in pending {
-        flush_dist_spawn_link(
-            node,
-            DetachedDistSpawnLink {
-                connection_epoch: entry.connection_epoch,
-                peer_node: entry.peer_node,
-                requester: entry.requester,
-                child: entry.child,
-                outcome: match entry.outcome {
-                    dreamvm_process::DistSpawnLinkOutcome::Bind => {
-                        DetachedDistSpawnLinkOutcome::Bind
-                    }
-                    dreamvm_process::DistSpawnLinkOutcome::Exit(reason) => {
-                        DetachedDistSpawnLinkOutcome::Exit(reason)
-                    }
-                },
-            },
-            scheduler,
-        )
-        .await;
-    }
-}
-
-/// Record successful distributed-spawn monitors on their connection.
+/// Record one successful distributed-spawn monitor on its connection.
 ///
 /// The reply already installed the requester-side monitor in the process
 /// table; this adds the connection-level entry that node-down teardown reads,
 /// which the link half has always had and the monitor half did not. A reply
 /// that lands after the peer already left the pool gets the same immediate
-/// `noconnection` DOWN that [`flush_dist_monitors`] delivers for a monitor
+/// `noconnection` DOWN that [`flush_dist_monitor`] delivers for a monitor
 /// whose setup could not be sent.
-async fn flush_pending_dist_spawn_monitors(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler.dist_outbox().take_spawn_monitors();
-    flush_dist_spawn_monitors(node, pending, scheduler).await;
-}
-
-/// Reconcile distributed-spawn monitors collected from a scheduler worker.
-pub(crate) async fn flush_dist_spawn_monitors(
+pub(crate) async fn flush_dist_spawn_monitor(
     node: &mut DreamNode,
-    pending: Vec<PendingDistSpawnMonitor>,
+    entry: PendingDistSpawnMonitor,
     scheduler: &mut Scheduler,
 ) {
-    for entry in pending {
-        if entry.connection_epoch.as_ref().is_some_and(|epoch| {
-            node.selected_dist_spawn_connection_epoch(&entry.peer_node)
-                .as_ref()
-                == Some(epoch)
-        }) && node.bind_spawn_reply_monitor(
-            &entry.peer_node,
-            entry.ref_.clone(),
-            entry.watcher.clone(),
-            &entry.child,
-        ) {
-            continue;
-        }
-        tracing::trace!(
-            target: "dreamvm_node::dist_spawn_monitor",
-            peer_node = %entry.peer_node,
-            "spawn reply monitor arrived after disconnect; delivering noconnection DOWN"
-        );
-
-        publish_selected_noconnection_monitor_exit(
-            scheduler,
-            entry.watcher,
-            entry.ref_,
-            DistMonitorObject::Pid(entry.child),
-        );
+    if entry.connection_epoch.as_ref().is_some_and(|epoch| {
+        node.selected_dist_spawn_connection_epoch(&entry.peer_node)
+            .as_ref()
+            == Some(epoch)
+    }) && node.bind_spawn_reply_monitor(
+        &entry.peer_node,
+        entry.ref_.clone(),
+        entry.watcher.clone(),
+        &entry.child,
+    ) {
+        return;
     }
+    tracing::trace!(
+        target: "dreamvm_node::dist_spawn_monitor",
+        peer_node = %entry.peer_node,
+        "spawn reply monitor arrived after disconnect; delivering noconnection DOWN"
+    );
+
+    publish_selected_noconnection_monitor_exit(
+        scheduler,
+        entry.watcher,
+        entry.ref_,
+        DistMonitorObject::Pid(entry.child),
+    );
 }
 
 fn publish_selected_noconnection_monitor_exit(
@@ -4035,17 +3542,13 @@ fn publish_selected_noconnection_monitor_exit(
     scheduler.dist_inbox_notify().notify_one();
 }
 
-/// Reconcile distributed-spawn links collected from a scheduler worker.
-pub(crate) async fn flush_dist_spawn_links(
-    node: &mut DreamNode,
-    pending: Vec<DetachedDistSpawnLink>,
-    scheduler: &mut Scheduler,
-) {
-    for entry in pending {
-        flush_dist_spawn_link(node, entry, scheduler).await;
-    }
-}
-
+/// Reconcile one successful distributed-spawn link with the connection.
+///
+/// A successful bind runs in production order, so a requester that exits in
+/// the same scheduler batch first binds the confirmed child and then sends it
+/// the requester's actual exit reason. Abandoned requests instead send the
+/// child an immediate `DOP_EXIT` with reason `abandoned` and retain no
+/// connection link.
 async fn flush_dist_spawn_link(
     node: &mut DreamNode,
     entry: DetachedDistSpawnLink,

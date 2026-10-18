@@ -11,7 +11,7 @@
 use dreamvm_process::{
     DistOutboxClaim, PendingDistDemonitor, PendingDistExit, PendingDistLink, PendingDistMonitor,
     PendingDistNameMonitorBind, PendingDistRelationshipNoproc, PendingDistSpawnLink,
-    PendingDistSpawnReply, PendingDistUnlink, PendingOffVmRemoteChannelDemonitor,
+    PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink, PendingOffVmRemoteChannelDemonitor,
     PendingOffVmRemoteChannelMonitor, PreparedOwnedDistSendAdmission, ResidentOwnedSendPayload,
     Stamped,
 };
@@ -60,6 +60,15 @@ impl DistOutbox<'_> {
     /// Claim every parked outbound signal, merged into production order.
     pub fn claim(&mut self) -> DistOutboxClaim<PendingOwnedDistSend, PendingDistSpawnLink> {
         self.kernel.state_mut().take_dist_outbox()
+    }
+
+    /// Withdraw the unstarted distributed-spawn requests, leaving every other
+    /// parked signal where it was.
+    ///
+    /// A node stop fails these requests with `noconnection` instead of leaving
+    /// their requesters waiting for a reply that will never come.
+    pub fn take_spawn_requests(&mut self) -> Vec<PendingDistSpawnRequest> {
+        self.take_category(DistOutboxClaim::take_spawn_requests)
     }
 
     /// Claim one category and park the rest again.

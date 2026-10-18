@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use dreamvm_host_runtime::SchedulerRuntimeService;
 use dreamvm_node_substrate::ReplyScope;
-use dreamvm_process::PendingDistLinkExitDrain;
 use dreamvm_sched::{Scheduler, SchedulerId};
 
 use crate::driver::WorkerDistOp;
@@ -39,7 +38,6 @@ pub struct DistributionRuntime {
     control: Option<tokio::sync::mpsc::UnboundedReceiver<DistributionControlRequest>>,
     worker_ops_tx: mpsc::Sender<WorkerDistOp>,
     worker_ops_rx: mpsc::Receiver<WorkerDistOp>,
-    pending_link_exits: Option<PendingDistLinkExitDrain>,
     dynamic_workers: Option<DynamicWorkerBinding>,
     coordinator_notify: Option<Arc<tokio::sync::Notify>>,
     worker_node_name: Option<erly_symbols::NodeName>,
@@ -146,19 +144,29 @@ impl DistributionWorkerCoordinatorLease {
         Ok(op)
     }
 
+    /// Withdraw the unstarted spawn requests of the first queued claim that
+    /// holds any, leaving the rest of every claim in place.
     fn take_spawn_requests(&self) -> Option<Vec<dreamvm_process::PendingDistSpawnRequest>> {
         let mut queued = self
             .0
             .queued
             .lock()
             .expect("distribution worker queue poisoned");
-        let position = queued
-            .iter()
-            .position(|op| matches!(op, WorkerDistOp::SpawnRequests(_)))?;
-        let Some(WorkerDistOp::SpawnRequests(requests)) = queued.remove(position) else {
-            unreachable!("selected worker operation is a spawn batch");
-        };
-        self.0.queued_count.fetch_sub(1, Ordering::Release);
+        let position = queued.iter_mut().position(|op| {
+            let WorkerDistOp::Outbox(claim) = op;
+            claim.holds_spawn_requests()
+        })?;
+        let WorkerDistOp::Outbox(claim) = &mut queued[position];
+        let requests = claim
+            .take_spawn_requests()
+            .into_iter()
+            .map(dreamvm_process::Stamped::into_entry)
+            .collect();
+        let WorkerDistOp::Outbox(claim) = &queued[position];
+        if claim.is_empty() {
+            queued.remove(position);
+            self.0.queued_count.fetch_sub(1, Ordering::Release);
+        }
         Some(requests)
     }
 
@@ -336,7 +344,6 @@ impl DistributionRuntime {
             control: None,
             worker_ops_tx,
             worker_ops_rx,
-            pending_link_exits: None,
             dynamic_workers: None,
             coordinator_notify: None,
             worker_node_name: None,
@@ -628,9 +635,7 @@ impl DistributionRuntime {
         {
             return Err(DistributionWorkerDrainError::ForeignPrimary);
         }
-        Ok(binding.coordinator.queued_count() != 0
-            || self.node.selected_dist_outbound_pending()
-            || self.pending_link_exits.is_some())
+        Ok(binding.coordinator.queued_count() != 0 || self.node.selected_dist_outbound_pending())
     }
 
     #[cfg(test)]
@@ -841,9 +846,7 @@ impl SchedulerRuntimeService for DistributionRuntime {
                         Some((_, dreamvm_sched::HaltKind::Immediate))
                     );
                     if !final_halt
-                        || (drained == 0
-                            && !distribution.node.selected_dist_outbound_pending()
-                            && distribution.pending_link_exits.is_none())
+                        || (drained == 0 && !distribution.node.selected_dist_outbound_pending())
                     {
                         break;
                     }
@@ -885,9 +888,6 @@ impl DistributionRuntime {
             if !self.node.retire_selected_dist_terminal(scheduler) {
                 return 0;
             }
-            if let Some(batch) = self.pending_link_exits.take() {
-                crate::driver::retire_terminal_link_exits(batch);
-            }
             let mut drained = 0;
             while drained < limit {
                 let Ok(op) = self.worker_ops_rx.try_recv() else {
@@ -909,86 +909,13 @@ impl DistributionRuntime {
             return 0;
         }
         let mut drained = 0;
-        if let Some(pending) = self.pending_link_exits.take() {
-            let inbox = scheduler.dist_inbox_sender();
-            if let Some(pending) =
-                crate::driver::flush_dist_link_exits(&mut self.node, pending, &inbox).await
-            {
-                self.pending_link_exits = Some(pending);
-                return drained;
-            }
-            drained += 1;
-        }
         while drained < limit {
             let Ok(op) = self.worker_ops_rx.try_recv() else {
                 break;
             };
             drained += 1;
-            match op {
-                WorkerDistOp::Links(batch) => {
-                    crate::driver::flush_dist_links(&mut self.node, batch, scheduler).await;
-                }
-                WorkerDistOp::Monitors(batch) => {
-                    crate::driver::flush_dist_monitors(&mut self.node, batch, scheduler).await;
-                }
-                WorkerDistOp::Sends(batch) => {
-                    crate::driver::flush_dist_sends(&mut self.node, batch).await;
-
-                    return drained;
-                }
-                WorkerDistOp::Demonitors(batch) => {
-                    let inbox = scheduler.dist_inbox_sender();
-                    crate::driver::flush_dist_demonitors(&mut self.node, batch, &inbox).await;
-                }
-
-                WorkerDistOp::GroupLeaders(batch) => {
-                    crate::driver::flush_dist_group_leaders(&mut self.node, batch, scheduler).await;
-                    return drained;
-                }
-                WorkerDistOp::Exits(batch) => {
-                    let inbox = scheduler.dist_inbox_sender();
-                    crate::driver::flush_dist_exits(&mut self.node, batch, &inbox).await;
-                }
-                WorkerDistOp::SpawnRequests(batch) => {
-                    crate::driver::flush_dist_spawn_requests(&mut self.node, batch, scheduler)
-                        .await;
-
-                    return drained;
-                }
-                WorkerDistOp::SpawnReplies(batch) => {
-                    crate::driver::flush_dist_spawn_replies(&mut self.node, batch).await;
-
-                    return drained;
-                }
-                WorkerDistOp::SpawnLinks(batch) => {
-                    crate::driver::flush_dist_spawn_links(&mut self.node, batch, scheduler).await;
-                }
-                WorkerDistOp::SpawnMonitors(batch) => {
-                    crate::driver::flush_dist_spawn_monitors(&mut self.node, batch, scheduler)
-                        .await;
-                }
-                WorkerDistOp::LinkExits(batch) => {
-                    let inbox = scheduler.dist_inbox_sender();
-                    if let Some(batch) =
-                        crate::driver::flush_dist_link_exits(&mut self.node, batch, &inbox).await
-                    {
-                        self.pending_link_exits = Some(batch);
-                        return drained;
-                    }
-                }
-                WorkerDistOp::RelationshipNoprocs(batch) => {
-                    let inbox = scheduler.dist_inbox_sender();
-                    crate::driver::flush_dist_relationship_noprocs(&mut self.node, batch, &inbox)
-                        .await;
-                }
-                WorkerDistOp::Unlinks(batch) => {
-                    let inbox = scheduler.dist_inbox_sender();
-                    crate::driver::flush_dist_unlinks(&mut self.node, batch, &inbox).await;
-                }
-                WorkerDistOp::NoprocReplies(batch) => {
-                    let inbox = scheduler.dist_inbox_sender();
-                    crate::driver::flush_dist_noproc_replies(&mut self.node, batch, &inbox).await;
-                }
+            if self.install_worker_op(scheduler, op).await {
+                return drained;
             }
         }
         if drained == limit {
@@ -1027,74 +954,22 @@ impl DistributionRuntime {
                 break;
             };
             drained += 1;
-            match op {
-                WorkerDistOp::Links(batch) => {
-                    crate::driver::flush_dist_links(&mut self.node, batch, scheduler).await;
-                }
-                WorkerDistOp::Monitors(batch) => {
-                    crate::driver::flush_dist_monitors(&mut self.node, batch, scheduler).await;
-                }
-                WorkerDistOp::Sends(batch) => {
-                    crate::driver::flush_dist_sends(&mut self.node, batch).await;
-
-                    return drained;
-                }
-                WorkerDistOp::Demonitors(batch) => {
-                    let inbox = scheduler.dist_inbox_sender();
-                    crate::driver::flush_dist_demonitors(&mut self.node, batch, &inbox).await;
-                }
-
-                WorkerDistOp::GroupLeaders(batch) => {
-                    crate::driver::flush_dist_group_leaders(&mut self.node, batch, scheduler).await;
-                    return drained;
-                }
-                WorkerDistOp::Exits(batch) => {
-                    let inbox = scheduler.dist_inbox_sender();
-                    crate::driver::flush_dist_exits(&mut self.node, batch, &inbox).await;
-                }
-                WorkerDistOp::SpawnRequests(batch) => {
-                    crate::driver::flush_dist_spawn_requests(&mut self.node, batch, scheduler)
-                        .await;
-
-                    return drained;
-                }
-                WorkerDistOp::SpawnReplies(batch) => {
-                    crate::driver::flush_dist_spawn_replies(&mut self.node, batch).await;
-
-                    return drained;
-                }
-                WorkerDistOp::SpawnLinks(batch) => {
-                    crate::driver::flush_dist_spawn_links(&mut self.node, batch, scheduler).await;
-                }
-                WorkerDistOp::SpawnMonitors(batch) => {
-                    crate::driver::flush_dist_spawn_monitors(&mut self.node, batch, scheduler)
-                        .await;
-                }
-                WorkerDistOp::LinkExits(batch) => {
-                    let inbox = scheduler.dist_inbox_sender();
-                    if let Some(batch) =
-                        crate::driver::flush_dist_link_exits(&mut self.node, batch, &inbox).await
-                    {
-                        self.pending_link_exits = Some(batch);
-                        return drained;
-                    }
-                }
-                WorkerDistOp::RelationshipNoprocs(batch) => {
-                    let inbox = scheduler.dist_inbox_sender();
-                    crate::driver::flush_dist_relationship_noprocs(&mut self.node, batch, &inbox)
-                        .await;
-                }
-                WorkerDistOp::Unlinks(batch) => {
-                    let inbox = scheduler.dist_inbox_sender();
-                    crate::driver::flush_dist_unlinks(&mut self.node, batch, &inbox).await;
-                }
-                WorkerDistOp::NoprocReplies(batch) => {
-                    let inbox = scheduler.dist_inbox_sender();
-                    crate::driver::flush_dist_noproc_replies(&mut self.node, batch, &inbox).await;
-                }
+            if self.install_worker_op(scheduler, op).await {
+                return drained;
             }
         }
         drained
+    }
+
+    /// Install one worker's claim as the ingress and run it to its first head.
+    ///
+    /// Returns whether outbound work remains, in which case no further claim
+    /// may be installed until it drains.
+    async fn install_worker_op(&mut self, scheduler: &mut Scheduler, op: WorkerDistOp) -> bool {
+        let WorkerDistOp::Outbox(claim) = op;
+        self.node.install_outbound_claim(claim);
+        self.node.advance_outbound_controls(scheduler).await;
+        self.node.selected_dist_outbound_pending()
     }
 
     fn retire_terminal_dynamic_worker_ops(
@@ -1105,9 +980,6 @@ impl DistributionRuntime {
     ) -> usize {
         if !self.node.retire_selected_dist_terminal(scheduler) {
             return 0;
-        }
-        if let Some(batch) = self.pending_link_exits.take() {
-            crate::driver::retire_terminal_link_exits(batch);
         }
         let mut drained = 0;
         for _ in 0..limit {
@@ -1268,108 +1140,21 @@ fn publish_worker_ops(
         // once; workers need no table-local alias or localization cache.
         *identity_installed = true;
     }
-    let mut published = false;
-    macro_rules! publish {
-        ($op:expr) => {
-            if !send($op) {
-                return WorkerPublication {
-                    published,
-                    backpressured: true,
-                };
-            }
-            published = true;
+    let claim = crate::driver::claim_detached_outbox(scheduler);
+    if claim.is_empty() {
+        return WorkerPublication {
+            published: false,
+            backpressured: false,
         };
     }
-    let links = scheduler
-        .dist_outbox()
-        .take_links()
-        .into_iter()
-        .filter(|entry| scheduler.is_alive(&entry.local))
-        .collect::<Vec<_>>();
-    if !links.is_empty() {
-        publish!(WorkerDistOp::Links(links));
+    if !send(WorkerDistOp::Outbox(claim)) {
+        return WorkerPublication {
+            published: false,
+            backpressured: true,
+        };
     }
-
-    let monitors = scheduler
-        .dist_outbox()
-        .take_monitors()
-        .into_iter()
-        .filter(|entry| scheduler.is_alive(&entry.watcher))
-        .collect::<Vec<_>>();
-    if !monitors.is_empty() {
-        publish!(WorkerDistOp::Monitors(monitors));
-    }
-
-    let sends = scheduler.dist_outbox().take_sends();
-    if !sends.is_empty() {
-        publish!(WorkerDistOp::Sends(crate::driver::detach_owned_dist_sends(
-            sends
-        ),));
-    }
-
-    let demonitors = scheduler.dist_outbox().take_demonitors();
-    if !demonitors.is_empty() {
-        publish!(WorkerDistOp::Demonitors(demonitors));
-    }
-
-    {
-        let controls = scheduler.dist_outbox().take_group_leaders();
-        if !controls.is_empty() {
-            publish!(WorkerDistOp::GroupLeaders(controls));
-        }
-    }
-
-    let spawn_requests = scheduler.dist_outbox().take_spawn_requests();
-    if !spawn_requests.is_empty() {
-        publish!(WorkerDistOp::SpawnRequests(spawn_requests));
-    }
-
-    let spawn_replies = scheduler.dist_outbox().take_spawn_replies();
-    if !spawn_replies.is_empty() {
-        publish!(WorkerDistOp::SpawnReplies(spawn_replies));
-    }
-
-    // The existing worker FIFO returns after staging SpawnReplies and does
-    // not consume later exits while that original reply remains pending.
-    let exits = scheduler.dist_outbox().take_exits();
-    if !exits.is_empty() {
-        publish!(WorkerDistOp::Exits(exits));
-    }
-
-    let spawn_links = scheduler.dist_outbox().take_spawn_links();
-    if !spawn_links.is_empty() {
-        publish!(WorkerDistOp::SpawnLinks(
-            crate::driver::detach_dist_spawn_links(spawn_links),
-        ));
-    }
-
-    let spawn_monitors = scheduler.dist_outbox().take_spawn_monitors();
-    if !spawn_monitors.is_empty() {
-        publish!(WorkerDistOp::SpawnMonitors(spawn_monitors));
-    }
-
-    let relationship_noprocs = scheduler.dist_outbox().take_relationship_noprocs();
-    if !relationship_noprocs.is_empty() {
-        publish!(WorkerDistOp::RelationshipNoprocs(relationship_noprocs));
-    }
-
-    let link_exits = scheduler.dist_outbox().take_link_exits();
-    if !link_exits.is_empty() {
-        publish!(WorkerDistOp::LinkExits(link_exits));
-    }
-
-    let unlinks = scheduler.dist_outbox().take_unlinks();
-    if !unlinks.is_empty() {
-        publish!(WorkerDistOp::Unlinks(unlinks));
-    }
-
-    let noproc_replies = scheduler.take_pending_dist_replies();
-    if !noproc_replies.is_empty() {
-        publish!(WorkerDistOp::NoprocReplies(noproc_replies));
-    }
-
     WorkerPublication {
-        published,
+        published: true,
         backpressured: false,
     }
 }

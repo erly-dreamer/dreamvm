@@ -503,30 +503,16 @@ pub struct DreamNode {
     /// outbound-dialed peers; each [`PooledPeer`] records its [`PeerDirection`].
     /// `poll_all`, `broadcast`, and `nodes` all operate over this single map.
     pool: HashMap<NodeName, PooledPeer>,
-    /// Durable selected distribution-send ingress. The retained `IntoIter`
-    /// reuses the claimed batch allocation without a second queue allocation.
-    pub(crate) selected_dist_send_ingress:
-        Option<std::vec::IntoIter<crate::driver::DetachedOwnedDistSend>>,
-    /// Durable rootless group-control ingress, claimed without reallocating.
-    pub(crate) selected_dist_group_leader_ingress:
-        Option<std::vec::IntoIter<dreamvm_process::PendingDistGroupLeader>>,
-    /// The sole uninstalled group-control head across resource refusal.
-    pub(crate) selected_dist_group_leader_head: Option<dreamvm_process::PendingDistGroupLeader>,
-    /// Sole selected send head, retained across bounded encoder and transport
-    /// drive calls. While present, no later distribution operation may pass it.
-    pub(crate) selected_dist_send_head: Option<crate::driver::SelectedDistSendHead>,
-    /// Durable selected distributed-spawn ingress. The retained iterator owns
-    /// the claimed scheduler batch until every request reaches the wire or its
-    /// requester receives the terminal local reply.
-    pub(crate) selected_dist_spawn_ingress: Option<crate::driver::SelectedDistSpawnIngress>,
-    /// Sole selected distributed-spawn head retained across bounded ETF and
-    /// adapter drive calls.
-    pub(crate) selected_dist_spawn_head: Option<crate::driver::SelectedDistSpawnHead>,
-    /// Durable selected inbound-spawn reply suffix.
-    pub(crate) selected_dist_spawn_reply_ingress:
-        Option<crate::driver::SelectedDistSpawnReplyIngress>,
-    /// Sole selected inbound-spawn reply head.
-    pub(crate) selected_dist_spawn_reply_head: Option<crate::driver::SelectedDistSpawnReplyHead>,
+    /// Durable, production-ordered ingress of one claimed scheduler outbox.
+    ///
+    /// Every outbound signal of one claim waits here in the order its
+    /// scheduler's processes produced it. A new claim is installed only after
+    /// the previous ingress and head have fully drained.
+    pub(crate) outbound_ingress: Option<crate::driver::OutboundDistIngress>,
+    /// Sole outbound head (send, group-leader control, spawn request or spawn
+    /// reply), retained across bounded encoder and transport drive calls. While
+    /// present, no later distribution operation may pass it.
+    pub(crate) selected_dist_head: Option<crate::driver::SelectedDistHead>,
     /// The dialer used for outbound `connect`.
     ///
     /// A single `DistClient` carrying the local identity + EPMD address;
@@ -1128,21 +1114,8 @@ impl DreamNode {
             published: false,
             pool: HashMap::new(),
 
-            selected_dist_send_ingress: None,
-
-            selected_dist_group_leader_ingress: None,
-
-            selected_dist_group_leader_head: None,
-
-            selected_dist_send_head: None,
-
-            selected_dist_spawn_ingress: None,
-
-            selected_dist_spawn_head: None,
-
-            selected_dist_spawn_reply_ingress: None,
-
-            selected_dist_spawn_reply_head: None,
+            outbound_ingress: None,
+            selected_dist_head: None,
             dialer,
             acceptor: None,
             net_ticktime: std::time::Duration::from_secs(60),
