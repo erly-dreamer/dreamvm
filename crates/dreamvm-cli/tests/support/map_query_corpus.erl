@@ -249,6 +249,12 @@ query_loops(N) ->
     SFrom = sets:from_list([K || {K, _} <- Ks] ++ [Key], [{version, 2}]),
     SAdd = lists:foldl(fun sets:add_element/2, sets:new([{version, 2}]),
                        [K || {K, _} <- Ks] ++ [Key]),
+    Mk = fun(X, Y) -> {v, {X, Y, [X, Y]}} end,
+    EqA = Mk(3, a),
+    EqB = Mk(3, a),
+    EqC = Mk(3, b),
+    DeepA = {Mk(1, 2), {Mk(2, 3), Mk(4, 5)}},
+    DeepB = {Mk(1, 2), {Mk(2, 3), Mk(4, 5)}},
     Control = measure(fun() -> loop(N, fun() -> ok end) end),
     Cases =
         [{is_key_flat, fun() -> maps:is_key(Key, Flat2) end},
@@ -261,8 +267,9 @@ query_loops(N) ->
          {absent_puts, fun() -> maps:is_key({v, {4, a}}, Puts2) end},
          {sets_from_list, fun() -> sets:is_element(Key, SFrom) end},
          {sets_add_element, fun() -> sets:is_element(Key, SAdd) end},
-         {eq_compound, fun() -> {v, {3, a}} =:= Key end},
-         {ne_compound, fun() -> {v, {3, b}} =/= Key end}],
+         {eq_compound, fun() -> EqA =:= EqB end},
+         {ne_compound, fun() -> EqA =/= EqC end},
+         {eq_deep, fun() -> DeepA =:= DeepB end}],
     [begin
          {Cs, Red} = measure(fun() -> loop(N, F) end),
          {Name, Cs - element(1, Control), Red - element(2, Control)}
