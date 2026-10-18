@@ -502,7 +502,7 @@ The repeated-resume source check found no growing role-prefix scan to remove.
 new resident roles are canonicalized incrementally. The only pass over all
 retained roles is the explicit post-collection identity refresh, which must
 rebuild raw object keys after movement. The scheduler's
-[`drive_running_yielding_semantic_pair`](../../crates/dreamvm-sched/src/process_kernel.rs)
+[`drive_running_yielding_semantic_pair`](../../crates/dreamvm-sched/src/process_kernel/yielding.rs)
 keeps one `RegionSetSemanticPairLoan` around its bounded slice through
 [`with_yielding_semantic_pair_loan`](../../crates/dreamvm-term/src/execution_word/region_set/storage/semantic_pair.rs).
 Each advance and nonmoving descendant-root fulfillment requalifies fresh root
@@ -1232,7 +1232,7 @@ under `/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/row-pin-screen/`.
 The dedicated source worktrees and build targets are removed after measurement.
 
 Sources: [ordinary Dispatcher send](../../crates/dreamvm-interp/src/lib.rs),
-[complete local transaction](../../crates/dreamvm-sched/src/process_kernel.rs),
+[complete local transaction](../../crates/dreamvm-sched/src/process_kernel/send.rs),
 [graph-copy staging](../../crates/dreamvm-term/src/execution_word/region_set/storage/direct_copy.rs),
 and [stopped resident disposition](../../crates/dreamvm-sched/src/resident_store.rs).
 

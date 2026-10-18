@@ -46,7 +46,7 @@ borrowing resident storage.
 | Area | Main files | Responsibility |
 | --- | --- | --- |
 | Public feature split | `lib.rs` | Selects native-only or BEAM-backed runtime exports. |
-| Native process runtime | `process_kernel.rs`, `spawn_child.rs`, `fiber.rs` | Process lifecycle, host effects, timers, native process homes, and fiber polling. |
+| Native process runtime | `process_kernel.rs` and `process_kernel/`, `spawn_child.rs`, `fiber.rs` | Process lifecycle, host effects, timers, native process homes, and fiber polling. |
 | BEAM scheduler shell | `beam.rs` | Construction, public scheduler accessors, and composition of the subsystems below. |
 | Shared VM state | `environment.rs`, `module_registry.rs`, `autoload.rs` | Atoms, BIF tables, code, ETS, registries, configuration, and code-load coordination. |
 | Slot execution | `run_loop/` | Boundary drains, interpreter dispatch, result handling, exit policy, and module-load completion. |

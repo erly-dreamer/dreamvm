@@ -505,7 +505,7 @@ per-PID authority; the non-PID owner remains separate.
   take_pending_wakeups}` and the `pending_wakeups` field;
   `crates/dreamvm-sched/src/run_loop/drain.rs`:
   `Scheduler::{apply_cross_sched_signal, apply_local_cross_sched_signal,
-  apply_host_op}`; `crates/dreamvm-sched/src/process_kernel.rs`:
+  apply_host_op}`; `crates/dreamvm-sched/src/process_kernel/kernel/ingress.rs`:
   `ProcessKernel::apply_host_op`; `crates/dreamvm-process/src/signals.rs`:
   `SignalDispatch`; `crates/dreamvm-process/src/process.rs`:
   `Process::wake_eligible`.
@@ -630,7 +630,8 @@ per-PID authority; the non-PID owner remains separate.
   `ApplyMfa`, `ApplyMfaNative`, `ApplyFunNative`, `ArmNativeTimer`,
   `CommitNativeTimer`, `ArmSubstrateTimer`, `CancelNativeTimer`,
   `CancelSubstrateTimer`, `ReadNativeTimer`, `Eval`, `CancelChannelAlias`,
-  `Call`, `Wait`, and `QuiescenceFence`; `crates/dreamvm-sched/src/process_kernel.rs`:
+  `Call`, `Wait`, and `QuiescenceFence`; `crates/dreamvm-sched/src/process_kernel.rs`,
+  `process_kernel/kernel/ingress.rs`, and `process_kernel/timers.rs`:
   `HostOpRouter`, `ProcessKernel::{host_op_sender, raw_host_op_sender,
   install_host_op_router, route_substrate_timer_op, take_host_ops,
   drain_host_ops, apply_host_op, accept_quiescence_fence,
@@ -676,7 +677,8 @@ per-PID authority; the non-PID owner remains separate.
   `ProcessListPart`, `SystemInfoPart`, `BreakInfoPart`, `KillProcess`,
   `Registered`, `Nodes`, `ProcessSummary`, `Memory`, `MemoryPart`, and
   `LargestProcessMemoryPart`, plus `SubstrateQuery::process_target`;
-  `crates/dreamvm-sched/src/process_kernel.rs`:
+  `crates/dreamvm-sched/src/process_kernel.rs` and
+  `process_kernel/kernel/ingress.rs`:
   `ProcessKernel::SubstrateQueryRouter` and the native query drain and apply
   path; `crates/dreamvm-sched/src/run_loop/drain.rs`:
   `Scheduler::drain_substrate_queries` and `apply_substrate_query`.
@@ -1020,7 +1022,7 @@ per-PID authority; the non-PID owner remains separate.
   `Scheduler::{track_pending_fiber_bootstrap,
   finish_pending_fiber_bootstrap, reap_pending_fiber_bootstrap}`, and the
   `pending_fiber_bootstraps` registry;
-  `crates/dreamvm-sched/src/process_kernel.rs`: `NativeFiber`,
+  `crates/dreamvm-sched/src/process_kernel/native_fiber.rs`: `NativeFiber`,
   `NativeFiberEntry`, `NativeFiberRegistry`, and
   `ProcessKernel::{spawn_fiber, drive_fibers, resolve_fiber_wake}`;
   `crates/dreamvm-sched/src/run_loop/drain.rs`:
@@ -1104,7 +1106,7 @@ per-PID authority; the non-PID owner remains separate.
   `route_fiber_trap_wake`; `SchedulerIo` notify fields. In the selected
   runtime, `crates/dreamvm-sched/src/resident_store.rs` owns
   `PendingResidentKind::Action` and its exact resident index, while
-  `crates/dreamvm-sched/src/process_kernel.rs` folds stable ingress under the
+  `crates/dreamvm-sched/src/process_kernel/` folds stable ingress under the
   leased owner and consumes the resulting resident disposition;
   `crates/dreamvm-resources/src/cross_sched.rs`:
   `CrossSchedulerActivity::{record, snapshot}`.
@@ -1231,7 +1233,8 @@ per-PID authority; the non-PID owner remains separate.
 
 ### P15. Task, resident, queue, and execution ownership (`CUTOVER-COMPLETE`)
 
-- **Current entries:** `crates/dreamvm-sched/src/process_kernel.rs`:
+- **Current entries:** `crates/dreamvm-sched/src/process_kernel.rs` and
+  `process_kernel/`:
   `ProcessKernel` and its exact resident selection and composite-close paths;
   `crates/dreamvm-sched/src/resident_store.rs`:
   `ResidentStore`, `ResidentBody`, `ResidentExecution`, `RunLease`, intrusive
@@ -1415,7 +1418,7 @@ per-PID authority; the non-PID owner remains separate.
   and `serve_introspect_from_task`;
   `crates/dreamvm-sched/src/root_inventory.rs`: `RootScope`,
   `RootInventory`, and `LegacyRootsetAdapter`;
-  `crates/dreamvm-sched/src/process_kernel.rs`:
+  `crates/dreamvm-sched/src/process_kernel.rs` and `process_kernel/`:
   `split_task_gc_owner`, `split_taskless_gc_owner`, and
   `collect_taskless_process`; `crates/dreamvm-sched/src/run_loop/mod.rs`:
   `plan_running_gc_roots`; `crates/dreamvm-process/src/table.rs`:
@@ -1521,7 +1524,7 @@ per-PID authority; the non-PID owner remains separate.
 
 ### P19. Process close and resource cleanup (`CUTOVER-COMPLETE`)
 
-- **Current entries:** `crates/dreamvm-sched/src/process_kernel.rs`:
+- **Current entries:** `crates/dreamvm-sched/src/process_kernel/kernel/exit.rs`:
   `ProcessKernel::{exit_process, terminate_process,
   reap_failed_process_home_spawn,
   reap_failed_hosted_service_start}`; `crates/dreamvm-sched/src/beam.rs`:
@@ -1591,7 +1594,7 @@ per-PID authority; the non-PID owner remains separate.
   `crates/dreamvm-sched/src/beam.rs`:
   `request_global_halt`, `apply_kernel_shutdown_hooks_bounded`, and
   `begin_shutdown_drain`, plus `graceful_shutdown_pending`;
-  `crates/dreamvm-sched/src/process_kernel.rs`:
+  `crates/dreamvm-sched/src/process_kernel/kernel/exit.rs`:
   `apply_kernel_shutdown_hooks_bounded` and `begin_shutdown_drain`;
   `crates/dreamvm-sched/src/run_loop/exit_policy.rs`:
   `deliver_node_teardown`; `crates/dreamvm-sched/src/scheduler_set.rs`:

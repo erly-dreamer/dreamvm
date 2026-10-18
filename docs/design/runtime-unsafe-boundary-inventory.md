@@ -456,7 +456,8 @@ Flags: `GATED`.
 - Exact source evidence: `crates/dreamvm-sched/src/run_loop/mod.rs`,
   `crates/dreamvm-sched/src/run_loop/drain.rs`,
   `crates/dreamvm-sched/src/root_inventory.rs`,
-  `crates/dreamvm-sched/src/process_kernel.rs`, and
+  `crates/dreamvm-sched/src/process_kernel.rs` with its `process_kernel/`
+  modules, and
   `crates/dreamvm-sched/Cargo.toml` (all `install_arena`, `young_arena`, and
   `unsafe-arena` sites).
 
@@ -527,7 +528,7 @@ Flags: `UNGATED`.
 - Exact source evidence: `crates/dreamvm-fiber/src/lib.rs` (unsafe policy),
   `crates/dreamvm-fiber/src/future.rs` (`unsafe impl Send for FiberFuture` and
   poll/drop guards), `crates/dreamvm-fiber/Cargo.toml`, ADR 0033, and scheduler
-  pin and owner checks in `crates/dreamvm-sched/src/process_kernel.rs`
+  pin and owner checks in `crates/dreamvm-sched/src/process_kernel/native_fiber.rs`
   (`spawn_fiber` and `drive_fibers`) and
   `crates/dreamvm-sched/src/run_loop/drain.rs` (`poll_fiber_trap`). Current
   owner-only queues and the absence of a resident transfer API keep the fiber

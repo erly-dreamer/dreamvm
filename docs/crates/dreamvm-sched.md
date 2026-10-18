@@ -2513,6 +2513,38 @@ admission, the scheduler charges the physical holder walks and the heap's
 conservative source, destination, record, and payload extent. A bounded chunk
 limits one producer step without limiting the complete result graph.
 
+## Process kernel layout
+
+`process_kernel.rs` is a directory module. Related behavior lives together; the
+two large impls are split into per-concern inherent impls, so a method's module
+names its concern. Paths below are relative to `crates/dreamvm-sched/src/process_kernel/`
+except the root file.
+
+| Module | Contents |
+| --- | --- |
+| `process_kernel.rs` | `ProcessKernel` and `ActiveBeamKernelResidentScope` structs, construction, accessors, and the `#[path]` test satellites. |
+| `active_scope.rs` | The active BEAM slot facade (`ActiveBeamKernelResidentScope`), one inherent impl per concern: `exception`, `materialize`, `nif`, `port`, `process_bif`, `resident_bif`, `send`, `spawn`, `system`, `trace`. |
+| `kernel.rs` | The `ProcessKernel` boundary, one inherent impl per concern: `apply`, `drive`, `exit`, `ingress`, `owner_transfer`, `parked`, `port`, `publish`, `residents`, `rust_host`, `signals`, `spawn`, `test_hooks`, `trace`. |
+| `callbacks.rs` | The resident callback seam: `ResidentAccess` and `ResidentCallbackContext`. |
+| `settlement.rs` | Settlement, drive and build outcome enums for the resident kernel. |
+| `flight.rs` | Flight twins for pending trace, spawn and containment custody. |
+| `owner_exit.rs` | Owner exit: terminal custody, claims, close and their flight twins. |
+| `native_fiber.rs` | Native fiber custody, parking and the BEAM-facing fiber settlements. |
+| `send.rs, mailbox_publication.rs, mailbox_await.rs` | Selected send preparation and owner-local delivery; installing selected messages into resident inboxes; Rust-side mailbox await. |
+| `trace.rs, timers.rs` | Selected trace preparation; pending timer deliveries, native timers and timer payloads. |
+| `port_lifecycle.rs, file_device.rs` | Selected port lifecycle; the scheduler-owned file-device service. |
+| `process_bif.rs, introspect.rs, off_vm.rs` | Selected process and port BIF effects; process and port introspection; off-VM call, send and eval custody. |
+| `lease.rs, root_authority.rs, yielding.rs, resume_recipes.rs, nif_env.rs` | Lease disposition; owner and GC root authorities; yielding BIF slices; resume recipes; NIF process environments. |
+| `tests.rs` | The embedded `mod tests`, verbatim. |
+
+The `*_tests.rs` satellites keep their `#[path]` declarations in the root. Items
+are re-exported from the root with `pub(crate) use`, so call sites outside the
+directory name `process_kernel::Item` as before. A private inherent method that
+becomes invisible to a sibling after a split can silently resolve to a
+same-named trait method; when moving methods between these modules, check for
+such collisions (`ResidentCallbackContext` has two today, both confined to
+`callbacks.rs`).
+
 ## Composition
 
 The BEAM runtime is composed from three ownership layers:
