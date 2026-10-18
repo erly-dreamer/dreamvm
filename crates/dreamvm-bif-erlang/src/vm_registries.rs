@@ -120,6 +120,10 @@ impl SelectedTraceSessionRetirementReservation {
         assert!(retirements.reserved > 0);
         assert!(retirements.pending.len() < retirements.pending.capacity());
         retirements.pending.push(id);
+        // Published before the wakers run: a scheduler that read zero without
+        // the lock is woken below and reads the new count on its next pass.
+        vm.pending_selected_trace_session_retirements
+            .fetch_add(1, Ordering::Release);
         retirements.reserved -= 1;
         self.queued.store(true, Ordering::Release);
         drop(retirements);
@@ -607,6 +611,9 @@ pub struct VmRegistries {
     selected_trace_session_retirements: std::sync::Mutex<SelectedTraceSessionRetirements>,
 
     selected_trace_session_retirement_wakers: std::sync::Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
+    /// Length of the pending retirement queue, kept beside it so the per-slot
+    /// drain skips the queue lock while nothing is waiting.
+    pending_selected_trace_session_retirements: std::sync::atomic::AtomicUsize,
     /// The EPMD-assigned node creation counter.
     ///
     /// `0` for non-distributed nodes (`nonode@nohost`). Set to the EPMD-assigned
@@ -1155,21 +1162,30 @@ impl VmRegistries {
     /// Pop one final-handle retirement. The caller drops this queue lock
     /// before acquiring the trace registry write lock.
     pub fn pop_selected_trace_session_retirement(&self) -> Option<u64> {
+        if self
+            .pending_selected_trace_session_retirements
+            .load(Ordering::Acquire)
+            == 0
+        {
+            return None;
+        }
         let mut retirements = self
             .selected_trace_session_retirements
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        retirements.pending.pop()
+        let id = retirements.pending.pop();
+        if id.is_some() {
+            self.pending_selected_trace_session_retirements
+                .fetch_sub(1, Ordering::Release);
+        }
+        id
     }
 
     /// Whether a later bounded scheduler pass still owes finalizer cleanup.
     pub fn has_pending_selected_trace_session_retirement(&self) -> bool {
-        !self
-            .selected_trace_session_retirements
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pending
-            .is_empty()
+        self.pending_selected_trace_session_retirements
+            .load(Ordering::Acquire)
+            != 0
     }
 
     /// Wake each scheduler sibling after a final-handle callback enqueues
@@ -1562,6 +1578,9 @@ impl VmRegistries {
                     ),
 
                     selected_trace_session_retirement_wakers: std::sync::Mutex::new(Vec::new()),
+                    pending_selected_trace_session_retirements: std::sync::atomic::AtomicUsize::new(
+                        0,
+                    ),
                     node_creation: std::sync::atomic::AtomicU32::new(0),
                     node_flags: RwLock::new(crate::lifecycle::NodeFlags::default()),
                     node_flag_queue: std::sync::Mutex::new(Vec::new()),
@@ -1780,6 +1799,43 @@ pub fn spawn_defaults_snapshot() -> dreamvm_process::SpawnDefaults {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A drain that skips the queue lock while it reads zero must still see
+    /// every retirement: the count is published before the waker runs, so a
+    /// consumer that read zero is woken again and reads the new count.
+    #[test]
+    fn lock_free_retirement_probe_never_loses_an_enqueued_id() {
+        const IDS: u64 = 2_000;
+        let vm = Arc::new(VmRegistries::new().expect("qualified test VM clock"));
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
+        let wake_tx = std::sync::Mutex::new(wake_tx);
+        vm.register_selected_trace_session_retirement_waker(Arc::new(move || {
+            let _ = wake_tx.lock().unwrap().send(());
+        }))
+        .unwrap();
+        let reservations = (1..=IDS)
+            .map(|id| (id, vm.reserve_selected_trace_session_retirement().unwrap()))
+            .collect::<Vec<_>>();
+        let producer = std::thread::spawn(move || {
+            for (id, reservation) in reservations {
+                reservation.enqueue(id);
+            }
+        });
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.len() < IDS as usize {
+            while let Some(id) = vm.pop_selected_trace_session_retirement() {
+                assert!(seen.insert(id), "retirement {id} delivered twice");
+            }
+            if seen.len() < IDS as usize {
+                // Park exactly as a scheduler does: only a wake ends the wait.
+                wake_rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("an enqueue always wakes the consumer");
+            }
+        }
+        producer.join().unwrap();
+        assert!(!vm.has_pending_selected_trace_session_retirement());
+    }
 
     #[test]
     fn trace_retirement_reservations_preserve_wakes_and_bounded_drain() {
