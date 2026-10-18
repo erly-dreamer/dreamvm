@@ -308,6 +308,50 @@ impl PendingClassicAsyncAccept {
         Ok(())
     }
 
+    /// Transfer a passive current-role result under the original token.
+    ///
+    /// The input bank must first select this exact token and roll back its
+    /// unused child admission. This method admits no receive, input future or
+    /// replacement completion credit. The caller retires this original holder
+    /// outside all loans before publishing the returned terminal carrier.
+    ///
+    /// # Panics
+    /// Panics if child rollback is incomplete, recipient publication has begun,
+    /// or this token's original completion credit has already moved.
+    #[doc(hidden)]
+    pub fn take_tcp_receive_completion(
+        &mut self,
+        result: dreamvm_bif_inet::ClassicTcpRecvResult,
+    ) -> PendingClassicAsyncIo {
+        assert!(
+            !self.admission.is_pending(),
+            "passive bytes do not publish an accepted child"
+        );
+        assert!(
+            self.delivery.is_none(),
+            "original token is not already publishing a child"
+        );
+        let credit = self
+            .completion_credit
+            .take()
+            .expect("original token transfers once");
+        PendingClassicAsyncIo::completed_tcp_receive(
+            self.listener.clone(),
+            self.caller.clone(),
+            self.reference,
+            Arc::clone(&self.directory),
+            self.generation,
+            self.lifecycle.take(),
+            credit,
+            self.runtime.clone(),
+            Arc::clone(&self.wake),
+            self.route.clone(),
+            Arc::clone(&self.admission.monitors),
+            Arc::clone(&self.admission.deliveries),
+            result,
+        )
+    }
+
     /// Retire the rolled-back host source and admission outside all loans.
     ///
     /// # Errors

@@ -56,6 +56,46 @@ pub struct PendingClassicAsyncIo {
 }
 
 impl PendingClassicAsyncIo {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "terminal transfer keeps the original accepted token and its publication receipts explicit"
+    )]
+    pub(super) fn completed_tcp_receive(
+        port: DreamPort,
+        caller: DreamPid,
+        reference: u16,
+        directory: Arc<dreamvm_process::PidDirectory>,
+        generation: dreamvm_process::DirectoryGeneration,
+        lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
+        completion_credit: PendingPortDeliveryCredit,
+        runtime: tokio::runtime::Handle,
+        wake: Arc<ClassicAsyncAcceptWake>,
+        registry: dreamvm_bif_inet::ClassicBirthRegistry,
+        monitors: Arc<dreamvm_bif_inet::InetMonitorRegistry>,
+        deliveries: Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+        result: dreamvm_bif_inet::ClassicTcpRecvResult,
+    ) -> Self {
+        Self {
+            port,
+            caller,
+            reference: Some(reference),
+            directory,
+            generation,
+            lifecycle,
+            future: None,
+            outcome: Some(ClassicIoOutcome::TcpReceive(result)),
+            status: Some(Ok(())),
+            delivery: None,
+            completion_credit: Some(completion_credit),
+            runtime,
+            wake,
+            registry,
+            monitors,
+            deliveries,
+            prepared: None,
+        }
+    }
+
     pub(super) fn is_nominated(&self) -> bool {
         self.future.is_none() || self.wake.nominated.load(Ordering::Acquire)
     }
@@ -1582,14 +1622,7 @@ impl PortTable {
                 ))
             }
         });
-        operation
-            .completion_credit
-            .take()
-            .expect("original completion credit")
-            .consume(self);
-        self.pending_port_deliveries
-            .push_back(SelectedPortDeliveryEntry::AsyncIo(operation));
-        self.data_notify.notify_one();
+        self.stage_classic_async_io_ready(operation);
     }
 
     fn restore_linked_async_io(
@@ -1635,15 +1668,33 @@ impl PortTable {
         let future = operation.future.take();
         operation.outcome = None;
         operation.status = Some(Err(erly_symbols::Atom::known("closed")));
+        self.stage_classic_async_io_ready(operation);
+        future
+    }
+
+    /// Stage one terminal under its original reserved delivery credit.
+    ///
+    /// # Panics
+    /// Panics if input is still pending, no terminal status exists, or the
+    /// original operation has already consumed its completion credit.
+    #[doc(hidden)]
+    pub fn stage_classic_async_io_ready(&mut self, mut operation: PendingClassicAsyncIo) {
+        assert!(
+            operation.future.is_none() && operation.status.is_some(),
+            "only a terminal enters the original delivery FIFO"
+        );
         operation
             .completion_credit
             .take()
-            .expect("original close completion credit")
+            .expect("original completion credit")
             .consume(self);
+        assert!(
+            self.pending_port_deliveries.len() < self.pending_port_deliveries.capacity(),
+            "original operation retains its admitted FIFO capacity"
+        );
         self.pending_port_deliveries
             .push_back(SelectedPortDeliveryEntry::AsyncIo(operation));
         self.data_notify.notify_one();
-        future
     }
 
     /// Check original live backing immediately before activating its reader.
