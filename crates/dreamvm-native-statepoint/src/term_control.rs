@@ -539,6 +539,7 @@ pub fn prepare_term_control_plan(
                     TermControlOperation::Return
                         | TermControlOperation::CallExt
                         | TermControlOperation::CallOnly
+                        | TermControlOperation::Send
                 )
             )),
             poll_before_operation: operation.is_some()
