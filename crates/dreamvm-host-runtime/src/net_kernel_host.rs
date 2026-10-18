@@ -773,7 +773,7 @@ async fn drive(
         };
 
         // Apply scheduler-forwarded node events before decoding gen-server calls.
-        if let Some(event) = node_event_of(&etf_term) {
+        if let Some(event) = node_event_of(&mut etf_term) {
             handle_node_event(&mut state, &mut tx, event);
             continue;
         }
@@ -1031,8 +1031,9 @@ fn net_ticktime_reply_term(reply: NetTicktimeReply) -> EtfTerm {
 ///
 /// Recognises the two forwarded sentinels (`{'$nodeup', Node}` /
 /// `{'$nodedown', Node, Reason}`). Returns `None` for any other shape (the
-/// caller then tries the gen_call decode).
-fn node_event_of(term: &EtfTerm) -> Option<SubstrateEvent> {
+/// caller then tries the gen_call decode). A validated DOWN reason is moved
+/// from the disposable converted term into the event.
+fn node_event_of(term: &mut EtfTerm) -> Option<SubstrateEvent> {
     let EtfTerm::Tuple(elems) = term else {
         return None;
     };
@@ -1043,10 +1044,11 @@ fn node_event_of(term: &EtfTerm) -> Option<SubstrateEvent> {
         // {'$nodeup', NodeAtom}
         (NODEUP_FORWARD_SENTINEL, 2) => Some(SubstrateEvent::NodeUp(node_name_of(&elems[1])?)),
         // {'$nodedown', NodeAtom, Reason}
-        (NODEDOWN_FORWARD_SENTINEL, 3) => Some(SubstrateEvent::NodeDown {
-            node: node_name_of(&elems[1])?,
-            reason: elems[2].clone(),
-        }),
+        (NODEDOWN_FORWARD_SENTINEL, 3) => {
+            let node = node_name_of(&elems[1])?;
+            let reason = std::mem::replace(&mut elems[2], EtfTerm::Nil);
+            Some(SubstrateEvent::NodeDown { node, reason })
+        }
         _ => None,
     }
 }
