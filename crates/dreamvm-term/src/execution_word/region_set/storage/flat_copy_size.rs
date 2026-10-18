@@ -92,7 +92,7 @@ fn container_words(
 // fragment coordinates. Allocator accounting inside those owners cannot change
 // their Eq/Hash identity during this lexical graph loan.
 #[allow(clippy::mutable_key_type)]
-fn count(source: &SocketMessageSource<'_>) -> Result<u64, PersistentMapRejection> {
+pub(super) fn count(source: &SocketMessageSource<'_>) -> Result<u64, PersistentMapRejection> {
     struct Frame<Object> {
         object: Object,
         next: usize,

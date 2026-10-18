@@ -385,11 +385,20 @@ impl RegionSetOwner {
             let mut words = 0usize;
             for root in roots {
                 let copied = source_owner
-                    .with_term_ref(lease, *root, |term| term.flat_copy_words())
+                    .with_term_ref(lease, *root, |term| {
+                        let source = SocketMessageSource {
+                            live: term.semantic_source()?,
+                        };
+                        flat_copy_size::count(&source)
+                    })
                     .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
                     .map_err(|failure| match failure {
-                        RegionSetTermProjectionRejection::Allocation => {
+                        PersistentMapRejection::Storage { .. }
+                        | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
                             RegionSetTermBuildRejection::Allocation
+                        }
+                        PersistentMapRejection::CounterOverflow => {
+                            RegionSetTermBuildRejection::Capacity
                         }
                         _ => RegionSetTermBuildRejection::InvalidBuiltTerm,
                     })?;

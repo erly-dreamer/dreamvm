@@ -678,6 +678,64 @@ fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
 }
 
 #[test]
+fn lexical_peer_message_copy_refuses_flattened_overflow_without_mutation() {
+    let domain = Domain::new();
+    let build = || {
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 256;
+        RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap()
+    };
+    let mut sender = build();
+    let mut receiver = build();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let mut value = builder.small(7)?;
+        for _ in 0..65 {
+            value = builder.tuple(&[value, value])?;
+        }
+        builder.select_result(value)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        0,
+    )
+    .unwrap();
+    let base = RegionSetFragmentInstallVHeapBase::default();
+    let root = sender
+        .install_prepared_term_build(&domain.lease, Box::new([]), base, plan)
+        .unwrap()
+        .exported_root;
+    assert_eq!(sender.heap_word_observation().young_words, 195);
+    let source_before = owner_projection_state(&sender);
+    let target_before = owner_projection_state(&receiver);
+    let refused = receiver.with_prepared_resident_graph_copy(
+        &sender,
+        &domain.lease,
+        &[root],
+        base,
+        Some(RegionSetIncomingMessageAllocation::new(usize::MAX)),
+        |_| panic!("overflow refuses before any commit loan is offered"),
+    );
+    assert_eq!(refused, Err(RegionSetTermBuildRejection::Capacity));
+    assert_eq!(owner_projection_state(&receiver), target_before);
+    assert_eq!(owner_projection_state(&sender), source_before);
+    assert!(sender.with_term_ref(&domain.lease, root, |_| ()).is_ok());
+    sender.close();
+    receiver.close();
+}
+
+#[test]
 fn bounded_cons_builder_grows_once_then_preserves_unselected_root_coordinates() {
     let scalar = PreparedTermBuildPlan::build(0, |builder, _| {
         let result = builder.small(17)?;
