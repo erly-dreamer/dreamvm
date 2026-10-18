@@ -13652,6 +13652,37 @@ mod tests {
         }
     }
 
+    /// A close claimed on the directory while a lease is armed reaches the
+    /// lease through its retained arrival cell, without a directory lookup.
+    #[cfg(feature = "beam")]
+    #[test]
+    fn an_armed_lease_sees_a_directory_close_through_its_retained_route() {
+        let mut fixture = Fixture::new();
+        let (pid, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+        let directory = route_fixture_residents(&mut fixture);
+        let mut lease = fixture.store.dequeue().unwrap().unwrap();
+        assert_eq!(lease.process().pid, pid);
+        assert!(
+            lease.route.is_some(),
+            "dequeue retains the route observation its address proof made"
+        );
+        lease
+            .prevalidate_armed_with_runtime(None)
+            .expect("an untouched armed lease validates against its retained cell");
+        let claim = directory
+            .claim_resident_close(&pid, lease.address.directory)
+            .unwrap()
+            .expect("the exact generation claims its close");
+        assert!(
+            matches!(
+                lease.prevalidate_armed_with_runtime(None),
+                Err(ResidentSeatError::Route(_))
+            ),
+            "a closing cell is no longer this lease's route"
+        );
+        drop(claim);
+    }
+
     #[cfg(feature = "beam")]
     #[test]
     fn migration_placeholder_restores_original_slot_after_neighbors_run() {
