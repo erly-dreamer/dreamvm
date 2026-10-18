@@ -88,5 +88,9 @@ erly-node-substrate = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 tempfile = { workspace = true }
 
+[[bench]]
+name = "dist_send_path"
+harness = false
+
 [lints]
 workspace = true
