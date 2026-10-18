@@ -603,7 +603,9 @@ impl RegionSetOwner {
         } else {
             roots
         };
-        let expected_binary_vheap = reachability.binary_vheap.after_collection(mode, reachability.young_binary_survivors)?;
+        let expected_binary_vheap = reachability
+            .binary_vheap
+            .after_collection(mode, reachability.young_binary_survivors)?;
 
         faults.check(RelocationFaultPoint::AfterReachability)?;
         let collection = B5CollectionPlan::prepare(&source, reachability, mode)?;
@@ -1082,6 +1084,7 @@ fn excluded_reachability_after_collection(
     };
     Ok(RegionSetCollectionExcludedReachability {
         young_heap_words_before: before.heap_words.young_words,
+        young_fragment_words_before: before.heap_words.young_fragment_words,
         old_heap_words_before: before.heap_words.old_words,
         young_survivor_words_before: before.heap_words.young_survivor_words,
         young_heap_words_after: before.heap_words.after_collection(mode)?.young_words,

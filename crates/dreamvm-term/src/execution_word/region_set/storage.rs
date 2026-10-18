@@ -2406,6 +2406,8 @@ impl RegionSetCollectionRootRange {
 pub struct RegionSetCollectionExcludedReachability {
     /// Qualified semantic young words private to these roots before GC.
     pub young_heap_words_before: usize,
+    /// Original fragment words private to these roots before GC.
+    pub young_fragment_words_before: usize,
     /// Qualified semantic old words private to these roots before GC.
     pub old_heap_words_before: usize,
     /// Qualified original young survivors private to these roots before GC.

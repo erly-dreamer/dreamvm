@@ -267,7 +267,7 @@ pub(super) struct MaxHeapSizeLimits {
 /// calculation. These values grant no heap or root authority; the caller retains the
 /// original process and request through the collection transaction.
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProcessRegionCollectionCapacity {
     pub(super) stack_and_guard_words: usize,
     pub(super) reserved_young_words: usize,

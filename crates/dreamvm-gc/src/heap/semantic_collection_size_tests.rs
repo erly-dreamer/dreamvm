@@ -288,3 +288,142 @@ fn incoming_mailbox_fragment_waits_for_the_original_collection() {
         "actual collection incorporates both message copies in its surviving heap"
     );
 }
+
+#[test]
+fn admitted_collection_refuses_without_changing_original_heap_or_roots() {
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let item = builder.small(7)?;
+        let mut list = builder.nil()?;
+        for _ in 0..64 {
+            list = builder.cons(item, list)?;
+        }
+        builder.select_result(list)
+    })
+    .unwrap();
+    let mut root = build(&mut heap, &lease, plan);
+    let original_root = root;
+    let before = heap.observation();
+    let request = ProcessRegionCollectionRequest {
+        kind: RegionSetCollectionKind::Full,
+        min_heap_size: INITIAL_HEAP_SIZE,
+        capacity: ProcessRegionCollectionCapacity::default(),
+        max_heap: ProcessRegionMaxHeapPolicy {
+            limit: Some(1),
+            kill: true,
+            include_shared_binaries: false,
+            off_heap_mailbox: false,
+            check_minor_before_full: false,
+        },
+    };
+    let mut roots = Rootset::with_capacity(1);
+    roots.push(&mut root);
+    let outcome = heap
+        .collect_region_set_roots_admitted(
+            &lease,
+            ProcessRegionCollectionAdmission::Prepare(request),
+            &mut roots,
+            ProcessRegionPostCollection::none(),
+            None,
+            None,
+        )
+        .unwrap();
+    drop(roots);
+    let ProcessRegionCollectionOutcome::Deferred(deferred) = outcome else {
+        panic!("hard max refuses before copying");
+    };
+    assert!(deferred.admission.kill);
+    assert!(deferred.admission.total_words > deferred.admission.limit);
+    assert_eq!(root, original_root);
+    assert_eq!(heap.observation(), before);
+    drop(deferred);
+    assert_eq!(root, original_root);
+    assert_eq!(heap.observation(), before);
+}
+
+#[test]
+fn admitted_collection_resumes_once_after_original_policy_and_source_validation() {
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let item = builder.small(7)?;
+        let nil = builder.nil()?;
+        let list = builder.cons(item, nil)?;
+        builder.select_result(list)
+    })
+    .unwrap();
+    let mut root = build(&mut heap, &lease, plan);
+    let original_root = root;
+    let before = heap.observation();
+    let request = ProcessRegionCollectionRequest {
+        kind: RegionSetCollectionKind::Full,
+        min_heap_size: INITIAL_HEAP_SIZE,
+        capacity: ProcessRegionCollectionCapacity::default(),
+        max_heap: ProcessRegionMaxHeapPolicy {
+            limit: Some(1),
+            kill: false,
+            include_shared_binaries: false,
+            off_heap_mailbox: false,
+            check_minor_before_full: false,
+        },
+    };
+    let mut roots = Rootset::with_capacity(1);
+    roots.push(&mut root);
+    let outcome = heap
+        .collect_region_set_roots_admitted(
+            &lease,
+            ProcessRegionCollectionAdmission::Prepare(request),
+            &mut roots,
+            ProcessRegionPostCollection::none(),
+            None,
+            None,
+        )
+        .unwrap();
+    drop(roots);
+    let ProcessRegionCollectionOutcome::Deferred(deferred) = outcome else {
+        panic!("the max event precedes non-killing collection too");
+    };
+    assert!(!deferred.admission.kill);
+    assert_eq!(root, original_root);
+    assert_eq!(heap.observation(), before);
+
+    let prior = heap.set_min_bin_vheap_size(before.min_bin_vheap_size.saturating_mul(2));
+    let mut roots = Rootset::with_capacity(1);
+    roots.push(&mut root);
+    let (phase, error) = heap
+        .collect_region_set_roots_admitted(
+            &lease,
+            ProcessRegionCollectionAdmission::Resume(deferred),
+            &mut roots,
+            ProcessRegionPostCollection::none(),
+            None,
+            None,
+        )
+        .unwrap_err();
+    drop(roots);
+    assert_eq!(error, RegionSetCollectionRejection::DeferredSourceChanged);
+    assert_eq!(root, original_root);
+    heap.set_min_bin_vheap_size(prior);
+    let mut roots = Rootset::with_capacity(1);
+    roots.push(&mut root);
+    let completed = heap
+        .collect_region_set_roots_admitted(
+            &lease,
+            phase,
+            &mut roots,
+            ProcessRegionPostCollection::none(),
+            None,
+            None,
+        )
+        .unwrap();
+    drop(roots);
+    let ProcessRegionCollectionOutcome::Completed(commit) = completed else {
+        panic!("the original one-use admission completes without another max event");
+    };
+    assert_eq!(commit.heap_before.young_words, 2);
+    assert_eq!(commit.heap_after.young_words, 2);
+    assert!(heap.observation().has_collected);
+}
