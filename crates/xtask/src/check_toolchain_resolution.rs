@@ -60,6 +60,17 @@ const AMBIENT_RESOLUTION_ALLOWED: &[(&str, &str)] = &[
     ),
 ];
 
+/// A path under mise's install tree. A test that names one pins a release by
+/// directory instead of asking the toolchain crate, so it keeps running
+/// against a superseded install after the pin moves.
+const MISE_INSTALLS: &str = ".local/share/mise/installs/";
+
+/// Whether a non-comment line of a test file hardcodes a mise install path.
+fn hardcodes_mise_install(normalized_path: &str, line: &str) -> bool {
+    let in_tests = normalized_path.starts_with("crates/") && normalized_path.contains("/tests/");
+    in_tests && line.contains(MISE_INSTALLS)
+}
+
 /// Reject bare-name engine spawns outside the sanctioned resolver.
 pub(crate) fn cmd_check_toolchain_resolution() -> Result<(), String> {
     let mut rust_files = Vec::new();
@@ -93,6 +104,9 @@ pub(crate) fn cmd_check_toolchain_resolution() -> Result<(), String> {
             {
                 violations.push(format!("  {}:{} {pattern}", normalized, lineno + 1));
             }
+            if hardcodes_mise_install(&normalized, line) {
+                violations.push(format!("  {}:{} {MISE_INSTALLS}", normalized, lineno + 1));
+            }
         }
     }
 
@@ -111,7 +125,8 @@ pub(crate) fn cmd_check_toolchain_resolution() -> Result<(), String> {
          directory first on PATH, so a bare-name spawn can silently be DREAM -- a differential \
          that compares DREAM against itself passes while proving nothing.\n\
          Resolve through dreamvm_test_toolchain (OtpInstallation::executable / \
-         ElixirInstallation) and spawn the absolute path instead.",
+         ElixirInstallation) and spawn the absolute path instead. A test must not name \
+         a path under .local/share/mise/installs/ either: use support::otp_root().",
         violations.join("\n")
     ))
 }
@@ -133,4 +148,36 @@ fn collect_rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hardcodes_mise_install;
+
+    #[test]
+    fn a_test_naming_a_mise_install_directory_is_rejected() {
+        let line = r#"let root = home.join(".local/share/mise/installs/erlang/29.0.5");"#;
+        assert!(hardcodes_mise_install(
+            "crates/dreamvm-cli/tests/dream_example_diff.rs",
+            line
+        ));
+    }
+
+    #[test]
+    fn production_and_tooling_sources_may_name_the_install_tree() {
+        let line = r#"let root = home.join(".local/share/mise/installs/erlang/29.0.5");"#;
+        assert!(!hardcodes_mise_install("crates/xtask/src/doctor.rs", line));
+        assert!(!hardcodes_mise_install(
+            "crates/dreamvm-cli/src/doctor_cmd.rs",
+            line
+        ));
+    }
+
+    #[test]
+    fn an_unrelated_test_line_is_accepted() {
+        assert!(!hardcodes_mise_install(
+            "crates/dreamvm-cli/tests/dream_example_diff.rs",
+            "let root = support::otp_root();"
+        ));
+    }
 }
