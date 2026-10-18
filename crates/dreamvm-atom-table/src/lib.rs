@@ -931,6 +931,9 @@ mod tests {
     fn interning_existing_atom_at_cap_succeeds() {
         let table = AtomTable::new(1);
         table.intern("only").unwrap();
+        assert!(table.contains_existing("only"));
+        assert!(!table.contains_existing("not_admitted"));
+        assert_eq!(table.len(), 1);
 
         // Re-intern of the same name must succeed even though we're at cap.
         let result = table.intern("only");
@@ -1038,11 +1041,13 @@ mod tests {
     #[test]
     fn existing_returns_none_before_intern_and_some_after() {
         let table = AtomTable::default();
+        assert!(!table.contains_existing("not_yet_seen"));
         assert!(
             table.existing("not_yet_seen").is_none(),
             "existing must report absent for a never-interned name"
         );
         let interned = table.intern("not_yet_seen").unwrap();
+        assert!(table.contains_existing("not_yet_seen"));
         let found = table
             .existing("not_yet_seen")
             .expect("existing must find the name once interned");
@@ -1054,7 +1059,9 @@ mod tests {
         // A failed existence check must not mint the atom: a subsequent
         // `existing` is still absent, and the table count stays at zero.
         let table = AtomTable::default();
+        assert!(!table.contains_existing("ghost"));
         assert!(table.existing("ghost").is_none());
+        assert!(!table.contains_existing("ghost"));
         assert!(
             table.existing("ghost").is_none(),
             "existing must be read-only -- a prior call must not have inserted"
@@ -1068,6 +1075,7 @@ mod tests {
         // interned, so `existing` reports absent (the early-out path).
         let table = AtomTable::default();
         let too_long = "a".repeat(256);
+        assert!(!table.contains_existing(&too_long));
         assert!(
             table.existing(&too_long).is_none(),
             "existing must report absent for an over-length name"
