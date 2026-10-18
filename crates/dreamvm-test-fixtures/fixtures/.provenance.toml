@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-18T19:14:09Z"
-git_commit       = "c71ba4f24a29ad48e2eb557c5fcb46629c951ea1"
+generated_at     = "2026-10-18T19:47:43Z"
+git_commit       = "b85b42e59de99c6995ec59d66b3c11a105d8b80b"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -434,6 +434,7 @@ soak_spawn_churn = "85e86938c052ca4755309f13bec3964ac8d9bd65ef8872287a54c7369f4d
 spawn_idle = "245642205ddfb8abe1dfe6bb7778489ac9eeb460ecca2da7e8d664f90bc16a4d"
 ssh_kexinit_decode = "742e8a20d88346aeb9a0a22a69994273de5068102b99d2e4d299a73831acfc11"
 stacktrace_fidelity = "3f4361464cd29e2575b0c92455914a7396d813955e52280ec62d408bae8bb4b2"
+standalone_entry_status = "ea982f4f08df726f16e0ab9219746897663e005f7c1045fb86b6a4e4889da839"
 statem_call_timeout_async = "f65d1449beed88f04fe5e0879703a5b3b30c7d386e7925cf81abdbb28ff19bf8"
 statem_hibernate_slots = "a02f4e5fd4b8fda1ced588b601a86d793558f4e52a4b7f627aa17587c6594007"
 statem_state_timeout_postpone = "ff75f85b18489bc8df2dd03dc55600864a2a7eab59b01676db3f9fe5860a0312"
