@@ -837,7 +837,8 @@ no-session row used `DREAM_HOST_CAPTURE_PORT_TRACE=none`; the SEND row used
 `send` and checked each corresponding trace receipt. Both used
 `DREAM_HOST_CAPTURE_TOTAL=1024`, `DREAM_HOST_CAPTURE_PEER_TOTAL=1`,
 `DREAM_HOST_CAPTURE_CPUS=2`, and `LC_ALL=C`. Each measured phase had two warm
-runs, seven A/A pairs, then seven A/B pairs. The no-session row has seven A/B
+runs, seven A/A pairs, then seven A/B pairs. The measured invocations were
+pinned to CPU2 with `taskset`. The no-session row has seven A/B
 pairs; SEND combines two phases for fourteen A/B pairs. The 90 run records
 across those three phases comprise 84 measured invocations and six warmups;
 all were retained, with no timing exclusions. The host
@@ -864,11 +865,11 @@ resamples with seed 20261018.
 
 The SEND A/A paired control was +1.5716% task-clock and -0.2110% cycles; it
 is context and is not subtracted from the A/B result. The pinned-OTP fixture
-verification passed all 16 rows. DREAM's public Port trace path returned
-`badarg` for the added RECEIVE and RECEIVE-plus-`running_ports` requests before
-the read workload, so these modes were removed and are not measured controls.
-The supported none and SEND exact-output controls passed for both peers. No
-allocation or RSS result was collected, and none is claimed.
+verification passed all 16 rows. The baseline RECEIVE request returned
+`badarg` before the read workload. DREAM explicitly gates both public RECEIVE
+and `running_ports` masks; these modes were removed and are not measured
+controls. The supported none and SEND exact-output controls passed for both
+peers. No allocation or RSS result was collected, and none is claimed.
 
 **Source:** The removed candidate made the message-free class optional and
 skipped the lookup:
