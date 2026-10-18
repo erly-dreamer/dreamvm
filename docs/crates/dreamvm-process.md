@@ -6,6 +6,10 @@ nonself identity and scalar selection before choosing the effect. Target
 publication still follows durable trap admission; a retired reply defaults
 through the existing introspection wait rather than retaining caller roots.
 
+An unauthored debugger context selects a source-free refusal on that same
+reply fence. It retires only the original query, without terminalizing the
+target or changing its suspension hold.
+
 The original I/O trap records the exact selected busy-port send purpose beside
 its mailbox-wait purpose. Process-info snapshots report `suspended` while that
 busy send is parked. This does not create an explicit suspension hold or pause

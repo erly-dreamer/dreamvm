@@ -5407,6 +5407,11 @@ resident Process; native owners do not invent BEAM interpreter frames. Query
 source import and reply construction retain the original request on refusal,
 and publication occurs after the native owner lease is restored.
 
+Both active and parked debugger consumers complete an unauthored-context
+query through its original reply fence. They remove only that oldest request
+and imported query holder; target roots, execution and suspension remain
+intact. Other snapshot failures retain their existing invariant handling.
+
 PID trace-info admits its yielding reply waiter and complete root cohort before
 publishing the prepared ordered introspection request. Preparation or holder
 admission failure cancels the unpublished request through the typed terminal

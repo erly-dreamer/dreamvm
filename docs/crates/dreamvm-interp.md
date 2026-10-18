@@ -2620,6 +2620,12 @@ pressure and instruction-limit stops remain unfinished. Their actual
 admitted context, and the remaining native transitions, must be qualified
 before the complete inspection surface can be delivered.
 
+An unauthored debugger X context has a precise source-free refusal result.
+The oldest original query completes with requester `system_limit`, retaining
+the target's roots, execution and suspension. Descriptor, storage and owner
+invariants keep their existing fatal handling. This containment does not
+supply missing stop semantics or classify them as running.
+
 Frame inspection retains the original catch Y operand beside its existing
 handler continuation. Its absolute slot follows from that operand and the
 saved Y watermark, including after logical trimming. Code coordinates name

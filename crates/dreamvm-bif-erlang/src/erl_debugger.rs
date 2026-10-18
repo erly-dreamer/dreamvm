@@ -76,6 +76,10 @@
 //! therefore incomplete; a register bank's capacity or GC root prefix does not
 //! define its observable X-register extent.
 //!
+//! A query whose suspended context has not been retained raises
+//! `error:system_limit`. It preserves the target's roots and suspension so
+//! the caller can resume or terminate that same process.
+//!
 //! Load-time instrumentation snapshots and their `{unsupported, Module}`
 //! verdict also remain incomplete. The registration, breakpoint and
 //! enumeration operations above retain their existing behavior.

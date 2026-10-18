@@ -960,11 +960,12 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
 - **Portable spawn options.** Implement non-Unix `arg0`, stdio, and child-handle
   behavior with target-local differentials. Unix already matches the pinned
   OTP and Elixir behavior.
-- **Debugger introspection.** Current live X-register and interleaved frame
-  inspection, plus per-module load-time instrumentation flags, are sequenced
-  in [parity closure](../plans/otp-parity-closure.md#debugger-and-frame-introspection).
-  Old register-storage and call-convention tournaments are no longer blockers.
-  Use current interpreter state and logical native reconstruction.
+- **Debugger introspection.** Extend the supported register/frame inspection
+  contexts to remaining tail, post-body, intercepted, trapped, internal and
+  native stops through their original execution owners. A missing context
+  currently refuses only the query and preserves the suspended target.
+  Per-module load-time instrumentation flags remain separate work in
+  [parity closure](../plans/otp-parity-closure.md#debugger-and-frame-introspection).
 
 - **Message-delivery observability counters have no producers.** Under
   `test-observability`, the local-delivery, mailbox-enqueue, payload/off-heap

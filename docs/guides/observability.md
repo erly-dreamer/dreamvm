@@ -156,6 +156,38 @@ resource boundary depends on scheduler configuration.
 
 ## Inspecting processes from BEAM code
 
+Start the node with `dreamvm erl +D` to enable debugger support. From another
+process, inspect a suspended local process:
+
+```erlang
+true = suspend_process(Pid),
+try
+    {erl_debugger:xregs_count(Pid), erl_debugger:stack_frames(Pid, 16)}
+after
+    resume_process(Pid)
+end.
+```
+
+`peek_xreg/3` reads a visible X register, and `peek_stack_frame_slot/4`
+reads a saved frame slot. Their final argument limits the returned value's
+logical flat-copy size in words. A value beyond that limit returns
+`{too_large, Words}`; a register or slot outside its extent returns
+`undefined`. Frame code coordinates are opaque values for comparison.
+
+Inspection supports receive and hibernate waits, admitted BEAM calls,
+supported native call boundaries, and stops before an external BIF body
+starts. A BIF can be the current function while its stack still describes the
+original caller and saved slots. The visible register prefix follows the
+saved execution context, rather than the register bank's capacity.
+
+Coverage across suspended execution contexts is incomplete. A query at an
+execution stop that cannot yet be inspected raises `error:system_limit`.
+The target stays alive and suspended, and can still be resumed or terminated.
+Tail BIF, intercepted, trapped and internal-pressure contexts have remaining gaps.
+A running or absent target returns `running`. See the
+[remaining debugger gaps](../reference/otp-parity-gaps.md) before depending
+on inspection across every stop family.
+
 Native processes answer `process_info/2` like any other:
 
 ```erlang

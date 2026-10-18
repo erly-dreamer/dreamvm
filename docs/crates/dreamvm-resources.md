@@ -5,6 +5,10 @@ limit scalars through the existing introspection request. They retain no
 process word, register bank or target heap. The original target and requester
 routes keep their existing once-only admission and reply retirement.
 
+The closed introspection result distinguishes an unauthored debugger context
+from a retired target's default reply. Its source-free refusal reaches only
+the original debugger requester and retains the same reply retirement path.
+
 Selected receive-timeout controls carry only the original PID and canonical
 Ref. Recovering single-value admission uses the existing prepared queue
 segment and returns unchanged custody on allocation or receiver refusal.

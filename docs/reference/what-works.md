@@ -23,6 +23,11 @@ and selected term ownership. The paths below identify the runnable evidence.
 - **Distribution and supervision.** The acceptance suite covers node loss,
   partition healing, `global`, `mnesia`, remote monitors, and distributed
   application placement with real daemon processes.
+- **Suspended-process inspection.** With `+D`, selected receive, hibernate,
+  call and BIF prebody contexts expose their original registers and logical
+  frames. Other contexts can refuse the query without terminating the
+  target. The [observability guide](../guides/observability.md) explains the
+  supported surface and remaining limits.
 - **Committed `.beam` files.** The `dreamvm run` command executes a loaded
   module, while differential tests in `crates/dreamvm-cli/tests/` compare
   inets, DETS, Common Test, EUnit, SSH, SFTP, and other OTP behavior with the
