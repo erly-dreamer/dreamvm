@@ -28,7 +28,17 @@ measure(F, Touch) ->
     {Cs1, _} = erlang:statistics(context_switches),
     {Cs1 - Cs0, R1 - R0}.
 
+%% The shapes run in a process with a roomy heap. DREAM copies a literal into
+%% the process the first time it is used and counts that copy as heap, where OTP
+%% counts nothing, so a 100-element list filling a default 233-word heap lets
+%% the next small allocation trigger a collection. That collection discards the
+%% dead copy and the next use pays for a new one, which is DREAM's heap
+%% accounting and not the cost of moving a literal that this corpus measures.
 loops() ->
+    {Pid, Ref} = spawn_opt(fun run_loops/0, [monitor, {min_heap_size, 16384}]),
+    receive {'DOWN', Ref, process, Pid, normal} -> ok end.
+
+run_loops() ->
     N = 1000,
     Tag = id(7),
     Cases =
