@@ -395,6 +395,13 @@ unmodified, on both engines, and compare them per case:
   `UNCLASSIFIED`. Deliberately outside both `gate` and `preflight`: it is
   expected-red until the recorded backlog is classified.
 
+On Unix, a distributed OTP corpus run uses a private home under its work
+directory with an owner-only `.erlang.cookie` containing the run's cookie.
+The driver clears `ERL_FLAGS` after the parent consumes its cookie argument.
+`peer` children supply their own cookie argument; `slave` children read the
+private cookie file. Direct `slave:start` calls also select distribution for
+the parent, so the suite does not depend on an unrelated helper's source.
+
 A recorded run has to prove it FINISHED, because a truncated one is otherwise
 indistinguishable from a small clean suite: it holds a genuine prefix of the
 cases, all agreeing, with nothing saying the rest never ran. Two independent
