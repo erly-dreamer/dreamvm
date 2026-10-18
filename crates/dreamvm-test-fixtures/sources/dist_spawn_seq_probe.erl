@@ -1,7 +1,7 @@
 %% Distributed spawn sequence tracing uses two sender events and a synthetic
 %% receiver-side reply before argument reception. Keep the complete event list.
 -module(dist_spawn_seq_probe).
--export([main/1, run/3, child/1, tracer/1]).
+-export([main/1, run/3, run_graph/1, child/1, child_graph/1, tracer/1]).
 
 main([Peer, Direction]) ->
     pong = net_adm:ping(Peer),
@@ -15,6 +15,15 @@ main([Peer, Direction]) ->
          end,
          io:format("SPAWN_SEQ=~0p~n", [{Direction, Seed, Opts, Result}])
      end || Seed <- [{0, 0}, {7, 41}], Opts <- [[], [unknown]]],
+    Graph = try
+        case Direction of
+            outgoing -> run_graph(Peer);
+            incoming -> erpc:call(Peer, ?MODULE, run_graph, [node()])
+        end
+    catch GraphClass:GraphReason:GraphStack ->
+        {caught, GraphClass, GraphReason, GraphStack}
+    end,
+    io:format("SPAWN_SEQ=~0p~n", [{Direction, graph_delayed, Graph}]),
     halt(0).
 
 run(Peer, Opts, {Previous, Serial}) ->
@@ -106,3 +115,82 @@ expected(Opts, Previous, Serial) ->
              [{37, {'receive', {Previous, Serial + 1}, parent, target_node, Request}},
               {37, {send, {Serial + 1, Serial + 2}, target_node, parent, Reply}}]}
     end.
+
+%% Selectively receive local sends before the older distributed reply. The
+%% arriving reply must not move the parent's already-advanced clock backward.
+run_graph(Peer) ->
+    Parent = self(),
+    Leader = group_leader(),
+    Label = binary_to_term(term_to_binary({trace_label, [1, 2], <<"owned graph">>})),
+    LocalTracer = spawn(?MODULE, tracer, [[]]),
+    RemoteTracer = spawn(Peer, ?MODULE, tracer, [[]]),
+    seq_trace:set_system_tracer(LocalTracer),
+    erpc:call(Peer, seq_trace, set_system_tracer, [RemoteTracer]),
+    try
+        seq_trace:set_token(label, Label),
+        seq_trace:set_token(send, true),
+        seq_trace:set_token('receive', true),
+        seq_trace:set_token(serial, {7, 41}),
+        Ref = spawn_request(Peer, ?MODULE, child_graph, [Parent], []),
+        [Parent ! {advance, I} || I <- [1, 2, 3]],
+        true = erlang:garbage_collect(),
+        [receive {advance, I} -> ok
+         after 5000 -> error(advance_receive_timeout) end || I <- [1, 2, 3]],
+        {Child, Token} = receive
+            {spawn_reply, Ref, ok, Pid} ->
+                receive {child_token, Pid, Value} -> {Pid, Value}
+                after 5000 -> error(graph_child_report_timeout) end
+        after 5000 -> error(graph_spawn_reply_timeout) end,
+        Parent ! {after_reply, Parent},
+        receive {after_reply, Parent} -> ok
+        after 5000 -> error(after_reply_timeout) end,
+        seq_trace:set_token([]),
+        LocalTracer ! {dump, Parent},
+        Local = receive {events, LocalEvents} -> LocalEvents
+                after 5000 -> error(graph_local_trace_timeout) end,
+        RemoteTracer ! {dump, Parent},
+        Remote = receive {events, RemoteEvents} -> RemoteEvents
+                 after 5000 -> error(graph_remote_trace_timeout) end,
+        Roles = [{Parent, parent}, {Child, child}, {Leader, group_leader},
+                 {Ref, request_ref}, {node(), requester_node}, {Peer, target_node}],
+        Result = normalize({{child_token, Token}, Local, Remote}, Roles),
+        Expected = expected_graph(Label),
+        case Result of
+            Expected -> Result;
+            _ -> error({spawn_graph_seq_mismatch, Expected, Result})
+        end
+    after
+        seq_trace:set_token([]),
+        seq_trace:set_system_tracer(false),
+        erpc:call(Peer, seq_trace, set_system_tracer, [false]),
+        exit(LocalTracer, kill),
+        exit(RemoteTracer, kill)
+    end.
+
+child_graph(Parent) ->
+    true = erlang:garbage_collect(),
+    Token = seq_trace:get_token(),
+    Parent ! {child_token, self(), Token}.
+
+expected_graph(Label) ->
+    Request = {spawn_request, request_ref, parent, group_leader,
+               {?MODULE, child_graph, 1}, []},
+    Token = {3, Label, 43, parent, 7},
+    Reply = {spawn_reply, request_ref, ok, child},
+    Report = {child_token, child, Token},
+    Advances = [{Label, {send, {7, 43 + I}, parent, parent, {advance, I}}}
+                || I <- [1, 2, 3]],
+    Receives = [{Label, {'receive', {7, 43 + I}, parent, parent, {advance, I}}}
+                || I <- [1, 2, 3]],
+    {{child_token, Token},
+     [{Label, {send, {7, 42}, parent, target_node, Request}},
+      {Label, {send, {7, 43}, parent, target_node, [parent]}}]
+     ++ Advances ++ Receives ++
+     [{Label, {'receive', {42, 43}, child, parent, Reply}},
+      {Label, {'receive', {43, 44}, child, parent, Report}},
+      {Label, {send, {44, 47}, parent, parent, {after_reply, parent}}},
+      {Label, {'receive', {44, 47}, parent, parent, {after_reply, parent}}}],
+     [{Label, {'receive', {7, 42}, parent, child, Request}},
+      {Label, {send, {42, 43}, child, parent, Reply}},
+      {Label, {'receive', {7, 43}, parent, child, [parent]}},
+      {Label, {send, {43, 44}, child, parent, Report}}]}.

@@ -83,8 +83,8 @@ fn rows(output: &Output, who: &str) -> Vec<String> {
         .collect::<Vec<_>>();
     assert_eq!(
         rows.len(),
-        4,
-        "{who} must retain every original case: {text}"
+        5,
+        "{who} must retain every original case and the graph-label control: {text}"
     );
     rows
 }
