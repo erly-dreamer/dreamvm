@@ -2713,6 +2713,7 @@ async fn revoked_output_publishes_empty_once_and_retains_deferred_shutdown() {
             .0,
         3
     );
+    let stale_clear = PreparedSocketOutputClear::prepare(&inner);
     PreparedSocketOutputClear::prepare(&inner).clear();
     let delivered = registry.drain();
     assert_eq!(delivered.len(), 1);
@@ -2741,6 +2742,18 @@ async fn revoked_output_publishes_empty_once_and_retains_deferred_shutdown() {
             .commit()
             .0,
         1
+    );
+    stale_clear.clear();
+    assert_eq!(inner.stats.pending_output_bytes(), 1);
+    assert!(registry.drain().is_empty());
+    assert!(
+        inner
+            .stats
+            .history
+            .lock()
+            .unwrap()
+            .deferred_shutdown
+            .is_some()
     );
     drop(old);
     assert_eq!(inner.stats.pending_output_bytes(), 1);

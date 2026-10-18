@@ -436,14 +436,23 @@ impl SocketOutputCohort {
 pub(crate) struct PreparedSocketOutputClear {
     stats: Arc<SocketStats>,
     socket: Arc<SocketDescriptor>,
+    original: Arc<SocketOutputCohort>,
     next: Arc<SocketOutputCohort>,
 }
 
 impl PreparedSocketOutputClear {
     pub(crate) fn prepare(inner: &SocketInner) -> Self {
+        let original = inner
+            .stats
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .output_cohort
+            .clone();
         Self {
             stats: inner.stats.clone(),
             socket: inner.socket_fd.clone(),
+            original,
             next: Arc::new(SocketOutputCohort::default()),
         }
     }
@@ -455,6 +464,12 @@ impl PreparedSocketOutputClear {
                 .history
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !Arc::ptr_eq(&history.output_cohort, &self.original) {
+                // A retained old publication must not revoke a replacement.
+                // Its unused prepared cohort retires after this loan ends.
+                drop(history);
+                return;
+            }
             let old = std::mem::replace(&mut history.output_cohort, self.next);
             // The same history lock also fences every synchronous ordinary
             // syscall. A ready write arm cannot bypass this revocation.

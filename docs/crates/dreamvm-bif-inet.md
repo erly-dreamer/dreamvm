@@ -2132,7 +2132,9 @@ This follows OTP inet_drv.c's TCP_REQ_SHUTDOWN, tcp_shutdown_async and
 tcp_shutdown_error paths; the deferred path does not remap EPIPE to reset.
 
 Ordinary output cancellation can revoke the current cohort under the same
-SocketStats history that admits its pending-byte total. Each original send
+SocketStats history that admits its pending-byte total. A prepared clear
+retains the exact original cohort and refuses a later replacement before
+mutating totals, selection or notices. Each original send
 retains that cohort, and its synchronous write attempt takes the history loan
 before the current role and selection loans. Revocation therefore fences
 already-ready I/O, clears the original total, and wakes both readiness and
