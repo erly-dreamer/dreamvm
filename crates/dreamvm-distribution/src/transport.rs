@@ -460,6 +460,14 @@ impl DistTransport {
         }
     }
 
+    /// Borrow the peer identity for synchronous message projection.
+    pub(crate) fn peer_name_ref(&self) -> &erly_symbols::NodeName {
+        match self {
+            DistTransport::Plain(c, _) => &c.peer().name,
+            DistTransport::Tls(c, _) => &c.peer().name,
+        }
+    }
+
     /// Whether this transport is TLS-protected (diagnostics / tests).
     pub fn is_tls(&self) -> bool {
         matches!(self, DistTransport::Tls(_, _))

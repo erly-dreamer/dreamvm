@@ -1119,8 +1119,8 @@ impl PeerConnection {
             unreachable!("message route retains its exact head")
         };
         if self.retained_projection.is_none() {
-            let peer_node = self.conn.peer_name();
-            validate_peer_bound_control_source(message, &peer_node)?;
+            let peer_node = self.conn.peer_name_ref();
+            validate_peer_bound_control_source(message, peer_node)?;
             let monitor_exit = self.monitor_exit_route(message, inbox.identity_domain())?;
             let mut events = Vec::new();
             events
@@ -1130,7 +1130,7 @@ impl PeerConnection {
                 message,
                 atom_table,
                 inbox.identity_domain(),
-                &peer_node,
+                peer_node,
                 monitor_exit.clone(),
             ) {
                 Err(DistError::AtomCapExceeded) => {
