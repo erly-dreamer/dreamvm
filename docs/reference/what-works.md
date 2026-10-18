@@ -227,7 +227,12 @@ cleared, and the former send reply stays pending. Borrowed donors remain open.
 On a passive borrowed TCP Port, a busy-send timeout with `send_timeout_close`
 clears queued output while retaining the same descriptor and connected state.
 The same Port accepts a later send, and closing its wrapper leaves the donor
-open.
+open. With active input, the timeout reply precedes `tcp_closed`. Repeated
+active timeout-close callbacks send that closed notice only once on the same
+Port. With `exit_on_close` disabled, the borrowed descriptor and connected state
+remain usable. With it enabled, the Port exits normally: its connected owner
+receives monitor `DOWN` without a linked `EXIT`, while other linked processes
+receive the normal exit. The queued tail is discarded and the donor stays open.
 
 A retained old writable event can complete CONNECT against the current
 FDOPEN descriptor. This can report `ok` even when `peername` still reports

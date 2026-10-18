@@ -5955,6 +5955,17 @@ recipient absence. Canonical close and its monitor DOWN publication wait
 for that acknowledgement. Capacity refusal retains the original queue
 credit and receipt; later retries cannot emit another closed notice.
 
+Driver failure drain selects the actual original Port-table home, independently
+of the one-based scheduler ID and the controlling process's current home. The
+shared registry leaves sibling failures queued for that table owner. The
+canonical callback claims a lifetime closed notice before publishing its failure;
+receipt retries retain that same notice rather than claiming another. When the
+driver exits, the existing prepared close excludes and unlinks its connected
+owner only after complete link-cohort and trace admission. Monitor DOWN and
+surviving linked observers retain their original publication owners. The real
+active borrowed timeout-close control qualifies timeout, closed and DOWN order,
+once-only repeated notification, owner unlink and donor survival.
+
 Port monitors mint their reference at the original caller and retain that exact
 reference through target-home registration and acknowledgment. The origin
 entry is admitted before enqueue so caller exit can remove an accepted target

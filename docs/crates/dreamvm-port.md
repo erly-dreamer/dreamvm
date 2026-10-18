@@ -1168,8 +1168,11 @@ The original inherited-send-alarm differential qualifies current Connecting
 expiry after FDOPEN and infinity, retaining the original CONNECT reference,
 old send reply, queue-clear disposition and donor cleanup. The passive borrowed
 timeout-close control also qualifies current queue revocation and subsequent
-reuse of the same Port and donor without its discarded logical tail. Other
-shared-alarm, pending-input and active/exit combinations remain unqualified.
+reuse of the same Port and donor without its discarded logical tail. The active
+borrowed control qualifies once-only closed notification and the exit-on-close
+split: descriptor reuse when disabled, or normal Port exit with connected-owner
+unlink and surviving observer links when enabled. Both retain donor ownership.
+Other shared-alarm, pending-input and active/exit combinations remain unqualified.
 
 Finite canonical requests now retain a move-only receipt to their actual
 callback-owned deadline entry. Multi entries are ordered independently of

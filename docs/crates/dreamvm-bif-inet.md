@@ -2329,7 +2329,7 @@ options. The original inherited-alarm differential qualifies a finite busy
 alarm reaching the same pending CONNECT after FDOPEN and infinity, with its
 exact original reference, pending old send reply, empty wrapper queue and
 complete donor cleanup. The passive borrowed timeout-close control below
-qualifies cohort revocation. Other alarm/role combinations, active/exit behavior,
+qualifies cohort revocation. Other alarm/role combinations,
 FORCE, sendfile and owned descriptor retirement remain open.
 Unused timer preparation retires at the original offloan publication frontier,
 without retaining capacity or notice credits behind blocked payload IO.
@@ -2342,8 +2342,14 @@ queue revocation and current interest withdrawal together. PREBOUND retains its
 original descriptor, Connected role and halves; native Resource close is
 unchanged. The bank marks its retained input discarded before the callback's
 original buffer unlock, notices and wakes retire under independent containment.
-The original passive borrowed timeout-close differential qualifies its exact
-reply, empty queue, retained descriptor and status, same-Port send reuse,
-physical prefix without discarded tail, and donor survival after wrapper close.
-Owned descriptor absence, active/exit behavior and other pending-role
+The original passive and active borrowed timeout-close differentials qualify
+reply ordering, empty queue, retained descriptor and status, same-Port send
+reuse, physical prefix without discarded tail, and donor survival. The original
+callback owns the lifetime-sticky closed-notice claim shared by timeout,
+shutdown error and input terminal publication. Active timeout-close emits that
+notice once across repeated callbacks. With exit-on-close enabled, the original
+prepared close unlinks the connected owner while preserving its monitor DOWN
+and the normal exit to independently linked observers. Native terminal neighbors
+retain their original EOF and error behavior. Owned descriptor absence and
+deferred-close ownership transfer and other pending-role and active/exit
 combinations remain unqualified.
