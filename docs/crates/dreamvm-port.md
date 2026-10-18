@@ -773,6 +773,13 @@ admissions until capacity is available. The public count excludes reservations.
 
 ## Canonical classic publication custody
 
+The original async ACCEPT record owns its deadline separately from the host
+acceptance plan. The first host attempt precedes timer arming; completion,
+close and cancellation retire that same timer with the original record.
+Current-role input and single/multi-accept timer dispatch are an unfinished
+consumer cut; this custody change does not qualify FDOPEN role replacement.
+
+
 The original classic admission reserves an actual unpublished table row and
 the original activity token before host effects. Resource owner and activity
 source qualification occurs before the lifecycle publication loan. The

@@ -621,6 +621,13 @@ impl ClassicTcpBirthReady {
 }
 
 impl ClassicTcpBirthPlan {
+    pub(crate) fn take_accept_timeout(&mut self) -> Option<Option<u64>> {
+        match &mut self.0 {
+            ClassicTcpBirthKind::Accept { timeout, .. } => Some(timeout.take()),
+            _ => None,
+        }
+    }
+
     pub(crate) async fn complete(
         self,
         context: crate::classic_birth::ClassicBirthContext,

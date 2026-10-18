@@ -346,3 +346,58 @@ fn installed_accept_count_preserves_refused_preparation_and_caller_cancellation(
     assert!(!f.table.has_pending_messages());
     f.close();
 }
+
+#[test]
+fn accepted_deadline_completes_the_original_operation_and_credit() {
+    let mut f = Fixture::new();
+    let caller = f.caller();
+    let (reply, retirement) = f.table.prepare_classic_async_accept(
+        &f.listener,
+        &caller,
+        &0_u32.to_be_bytes(),
+        f.processes.pid_directory_handle(),
+        f.runtime.handle().clone(),
+    );
+    retirement.retire().unwrap();
+    let reply = reply.unwrap().unwrap();
+    assert_eq!(reply[0], 1);
+    let reference = u16::from_be_bytes([reply[1], reply[2]]);
+    let mut work = f.table.take_classic_async_accept_work().unwrap();
+    let notify = Arc::clone(&f.table.data_notify);
+    f.runtime.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let nominated = notify.notified();
+                tokio::pin!(nominated);
+                nominated.as_mut().enable();
+                if work.operation_mut().poll_host().is_ready() {
+                    break;
+                }
+                nominated.await;
+            }
+        })
+        .await
+        .unwrap();
+    });
+    assert!(matches!(
+        work.operation_mut().ready(),
+        Some(Err(dreamvm_bif_inet::ClassicBirthFailure::Error(reason)))
+            if reason.as_str() == "timeout"
+    ));
+    assert_eq!(
+        work.operation_mut().destination(),
+        (&caller, &f.listener, reference)
+    );
+    work.operation_mut().rollback(&mut f.table).unwrap();
+    f.table.stage_classic_async_accept_ready(work);
+    let work = f.table.take_classic_async_accept_front().unwrap();
+    work.retire().unwrap();
+    assert_eq!(
+        f.table
+            .pending_port_delivery_credits
+            .load(Ordering::Acquire),
+        0
+    );
+    count(&f.table, 0);
+    f.close();
+}

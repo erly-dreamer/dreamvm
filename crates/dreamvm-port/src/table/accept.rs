@@ -18,6 +18,7 @@ pub struct PendingClassicAsyncAccept {
     delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
     runtime: tokio::runtime::Handle,
     pub(super) state: ClassicAsyncAcceptState,
+    deadline: ClassicAcceptDeadline,
     pub(super) completion_credit: Option<PendingPortDeliveryCredit>,
     wake: Arc<ClassicAsyncAcceptWake>,
 }
@@ -36,6 +37,30 @@ pub(super) enum ClassicAsyncAcceptState {
         >,
     ),
     Ready(Result<dreamvm_bif_inet::PreparedClassicBirth, dreamvm_bif_inet::ClassicBirthFailure>),
+}
+
+// The original accepted request owns its deadline. Preparation does not arm
+// it; the first host attempt precedes the timer, just as TCP_REQ_ACCEPT does.
+enum ClassicAcceptDeadline {
+    Infinite,
+    Unarmed(u64),
+    Armed(std::pin::Pin<Box<tokio::time::Sleep>>),
+}
+
+impl ClassicAcceptDeadline {
+    fn poll(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        use std::future::Future;
+        if let Self::Unarmed(milliseconds) = self {
+            *self = Self::Armed(Box::pin(tokio::time::sleep(
+                std::time::Duration::from_millis(*milliseconds),
+            )));
+        }
+        match self {
+            Self::Infinite => std::task::Poll::Pending,
+            Self::Armed(deadline) => deadline.as_mut().poll(context),
+            Self::Unarmed(_) => unreachable!("the original deadline is armed above"),
+        }
+    }
 }
 
 // The wake carries readiness only. The operation retains the sole socket and
@@ -69,11 +94,18 @@ impl PendingClassicAsyncAccept {
         directory: Arc<dreamvm_process::PidDirectory>,
         generation: dreamvm_process::DirectoryGeneration,
         admission: PreparedClassicPortAdmission,
-        plan: dreamvm_bif_inet::ClassicBirthPlan,
+        mut plan: dreamvm_bif_inet::ClassicBirthPlan,
         notify: Arc<Notify>,
         lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
         completion_credit: PendingPortDeliveryCredit,
     ) -> Self {
+        let deadline = match plan
+            .take_accept_timeout()
+            .expect("the original ACCEPT plan retains its own deadline")
+        {
+            Some(milliseconds) => ClassicAcceptDeadline::Unarmed(milliseconds),
+            None => ClassicAcceptDeadline::Infinite,
+        };
         let caller = admission.owner.clone();
         let route = plan.registry().clone();
         let runtime = plan.context().runtime_handle().clone();
@@ -91,6 +123,7 @@ impl PendingClassicAsyncAccept {
             delivery: None,
             runtime,
             state: ClassicAsyncAcceptState::Pending(future),
+            deadline,
             completion_credit: Some(completion_credit),
             wake: Arc::new(ClassicAsyncAcceptWake {
                 nominated: std::sync::atomic::AtomicBool::new(true),
@@ -130,7 +163,17 @@ impl PendingClassicAsyncAccept {
         let waker = std::task::Waker::from(Arc::clone(&self.wake));
         let mut context = std::task::Context::from_waker(&waker);
         match future.as_mut().poll(&mut context) {
-            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Pending => {
+                if self.deadline.poll(&mut context).is_pending() {
+                    return std::task::Poll::Pending;
+                }
+                self.state = ClassicAsyncAcceptState::Ready(Err(
+                    dreamvm_bif_inet::ClassicBirthFailure::Error(erly_symbols::Atom::known(
+                        "timeout",
+                    )),
+                ));
+                std::task::Poll::Ready(())
+            }
             std::task::Poll::Ready(result) => {
                 self.state = ClassicAsyncAcceptState::Ready(result);
                 std::task::Poll::Ready(())
@@ -372,6 +415,7 @@ impl PendingClassicAsyncAccept {
             delivery,
             runtime,
             state,
+            deadline,
             completion_credit,
             listener,
             caller,
@@ -404,6 +448,10 @@ impl PendingClassicAsyncAccept {
         PortTable::retain_first_incident(
             &mut first,
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(state))),
+        );
+        PortTable::retain_first_incident(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(deadline))),
         );
         // The admission owns independent observer and backing sources. Use
         // its original contained retirement instead of composite field Drop.

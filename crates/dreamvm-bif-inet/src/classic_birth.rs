@@ -345,6 +345,17 @@ impl ClassicBirthPlan {
             backend_override,
         })
     }
+    /// Move the original ACCEPT deadline into its existing Port operation bank.
+    /// The remaining host plan performs acceptance without a second timer.
+    /// `None` identifies a plan that is not an ACCEPT operation.
+    #[doc(hidden)]
+    pub fn take_accept_timeout(&mut self) -> Option<Option<u64>> {
+        match &mut self.plan {
+            BirthPlan::Tcp(plan) => plan.take_accept_timeout(),
+            BirthPlan::Udp(_) => None,
+        }
+    }
+
     /// Parse the original accept timeout with the current selected provider law.
     ///
     /// # Errors
