@@ -34,14 +34,13 @@ impl ProcessKernel {
         &mut self,
         pid: &DreamPid,
         address: crate::resident_store::ResidentAddress,
-        environment: Arc<crate::Environment>,
+        environment: &Arc<crate::Environment>,
         request: dreamvm_interp::NativeLocalCallEntryRequest,
         zero_charge_lexical_root_admissions: &mut usize,
     ) -> Result<(i32, NativeStepOutcome), ResidentSeatError> {
         let executor = environment
             .native_executor
-            .as_ref()
-            .cloned()
+            .as_deref()
             .expect("native nomination requires the paired execution consumer");
         let Some(mut lease) = self.residents.lease_exact(pid, address)? else {
             return Err(ResidentSeatError::AdmissionMismatch);
@@ -71,7 +70,7 @@ impl ProcessKernel {
         };
         let capsule = crate::SelectedNativeRunLease::new(
             lease,
-            environment,
+            Arc::clone(environment),
             self.state.term_domain_lease(),
             self.state.identity_domain(),
             zero_charge_lexical_root_admissions,

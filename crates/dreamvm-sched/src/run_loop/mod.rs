@@ -11615,7 +11615,7 @@ impl Scheduler {
                         .drive_native_local_call(
                             &continuation.0,
                             continuation.1,
-                            Arc::clone(query_environment),
+                            query_environment,
                             request,
                             &mut continuation.6,
                         )
