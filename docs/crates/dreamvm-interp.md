@@ -1631,7 +1631,11 @@ Original direct `erlang:apply/2,3` intercepts select the underlying exported
 BIF entry policy before the yield boundary. A bounded lexical peek reads only
 valid argument-list shape and callable identity; the retained same-IP holder
 wins on replay, and normal dispatch still owns validation and activation.
-Unclassified targets retain their authored debit.
+Unclassified targets retain their authored debit. Dynamic calls to apply
+exports enter their actual loaded `erlang` wrappers, retaining the original
+function ingress, generation and error frames. Nested MFA apply/3 retains
+OTP's instruction-level flattening; external-fun apply/3 still enters the
+loaded wrapper. No synthetic wrapper body charge substitutes for execution.
 Canonical heavy BIFs use the same source-owned dispatch classification but
 have no light-BIF entry debit, including static imports. Their declared body
 and extra-work receipts remain independent. Process-dictionary declarations

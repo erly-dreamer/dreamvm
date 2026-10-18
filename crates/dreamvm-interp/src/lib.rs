@@ -16312,6 +16312,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(intercept) = native_entry_intercept_kind(module_name, func_name, arity)
             && intercept != NativeEntryInterceptKind::Send
         {
+            // Static apply exports are instructions. OTP also flattens a
+            // nested MFA apply/3 in beam_common.c::apply/fixed_apply. Other
+            // dynamic exports enter the real erlang wrapper, whose function
+            // ingress, code generation and error frames remain authoritative.
+            let instruction = site.is_direct()
+                || (intercept == NativeEntryInterceptKind::Apply3
+                    && matches!(
+                        site,
+                        DispatchSite::Apply | DispatchSite::ApplyLast | DispatchSite::Apply3 { .. }
+                    ));
+            if !instruction {
+                return Some(MfaDispatchOutcome::FallThrough);
+            }
             let result = match intercept {
                 NativeEntryInterceptKind::Apply2 => {
                     self.try_intercept_apply2(module_name, func_name, arity, is_tail)
