@@ -35,6 +35,7 @@ fn compare(entry: &str, enabled: bool) {
                 | "mixed_shape"
                 | "file_fallback_shape"
                 | "bif_prebody_shape"
+                | "process_prebody_shape"
         ) {
             "2"
         } else {
@@ -57,6 +58,9 @@ fn compare(entry: &str, enabled: bool) {
     );
     assert_eq!(stock.code(), 0, "pinned inspection: {}", stock.combined());
     let pinned_producer = match entry {
+        "process_prebody_shape" => {
+            Some("process_prebody=consistent_context\nprocess_prebody_exit=killed\n")
+        }
         "bif_prebody_shape" => Some("bif_prebody=consistent_context\nbif_prebody_exit=killed\n"),
         "mixed_shape" => Some("mixed=consistent_context\nmixed_exit=killed\n"),
         "file_fallback_shape" => {
@@ -187,4 +191,9 @@ fn loaded_intercept_module_fallback_keeps_the_actual_stop_context() {
 #[test]
 fn canonical_bif_prebody_keeps_the_caller_frame_and_actual_arguments() {
     compare("bif_prebody_shape", true);
+}
+
+#[test]
+fn process_bif_prebody_keeps_the_caller_frame_and_original_bank() {
+    compare("process_prebody_shape", true);
 }
