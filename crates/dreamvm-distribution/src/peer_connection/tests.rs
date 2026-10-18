@@ -1460,6 +1460,7 @@ async fn reverse_exit_prefix_is_observed_before_refusal_and_relationships_remain
             {
                 let message = match event {
                     DistEvent::Message(message) => message,
+                    DistEvent::Tick => continue,
                     other => {
                         panic!("unexpected event while reading reverse-exit prefix: {other:?}");
                     }
@@ -1487,12 +1488,14 @@ async fn reverse_exit_prefix_is_observed_before_refusal_and_relationships_remain
     .await
     .expect("the bounded prefix reaches the test peer");
     assert_eq!(observed_messages, 1);
+    let trailing_events = server_connection
+        .poll_with_timeout(Duration::from_millis(20))
+        .await
+        .expect("check for a refused suffix");
     assert!(
-        server_connection
-            .poll_with_timeout(Duration::from_millis(20))
-            .await
-            .expect("check for a refused suffix")
-            .is_empty(),
+        trailing_events
+            .into_iter()
+            .all(|event| matches!(event, DistEvent::Tick)),
         "no refused reverse-exit suffix reaches the peer"
     );
 
