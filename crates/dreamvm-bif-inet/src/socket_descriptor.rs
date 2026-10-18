@@ -328,12 +328,15 @@ enum RetiredQueuedWrite {
 }
 
 /// The original CONNECT record lends the same output selection, not its half.
-pub(crate) struct ClassicConnectSelection(Option<std::sync::Arc<ClassicSocket>>, bool);
+pub(crate) struct ClassicConnectSelection {
+    socket: Option<std::sync::Arc<ClassicSocket>>,
+    withdrawal_pending: bool,
+}
 
 impl Drop for ClassicConnectSelection {
     fn drop(&mut self) {
-        if let Some(socket) = self.0.take() {
-            socket.finish_connect_selection(self.1);
+        if let Some(socket) = self.socket.take() {
+            socket.finish_connect_selection(self.withdrawal_pending);
         }
     }
 }
@@ -342,18 +345,18 @@ impl ClassicConnectSelection {
     // Retire after releasing the current-role guard. FDOPEN itself does not
     // withdraw output; a current Connected callback resumes its queued writer.
     pub(crate) fn release(mut self, withdraw_current: bool) {
-        if let Some(socket) = self.0.take() {
-            socket.finish_connect_selection(withdraw_current && self.1);
+        if let Some(socket) = self.socket.take() {
+            socket.finish_connect_selection(withdraw_current && self.withdrawal_pending);
         }
     }
 
     // Withdraw the callback's current descriptor now. The return receipt may
     // wait for publication while FDOPEN installs a different current source.
     pub(crate) fn withdraw_current(&mut self) {
-        let socket = self.0.as_ref().expect("original output selection");
+        let socket = self.socket.as_ref().expect("original output selection");
         let mut state = socket.selection.lock().expect("classic selection poisoned");
         ClassicSocket::withdraw_current_write(&mut state);
-        self.1 = false;
+        self.withdrawal_pending = false;
     }
 
     pub(crate) fn poll_output(
@@ -363,7 +366,7 @@ impl ClassicConnectSelection {
     ) -> std::task::Poll<io::Result<()>> {
         use std::task::Poll;
         let mut state = self
-            .0
+            .socket
             .as_ref()
             .expect("original output selection")
             .selection
@@ -1197,7 +1200,10 @@ impl ClassicSocket {
                 };
                 wait.purpose = WriteWaitPurpose::Connecting { parked };
                 state.write_wait = Some(wait);
-                Ok(Some(ClassicConnectSelection(Some(self.clone()), true)))
+                Ok(Some(ClassicConnectSelection {
+                    socket: Some(self.clone()),
+                    withdrawal_pending: true,
+                }))
             }
             Err(error) => Err(error),
         }
