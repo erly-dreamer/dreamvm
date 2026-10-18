@@ -52,6 +52,9 @@ macro_rules! fixture_table {
 
 static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "bif0_dispatch_perf",
+    // Back-to-back remote signals in one slice, for the outbound-order tests.
+    // Source: sources/dist_signal_order.erl.
+    "dist_signal_order",
     "bounded_document_perf",
     "bounded_document_perf_native",
     // Real Jiffy decode/2 [return_maps] source-order map consumer. Source:

@@ -330,7 +330,9 @@ a contract rather than a convention.
 `ProcessState` owns everything a scheduler needs that does not depend on which
 processes are resident: the shared `PidDirectory`, VM identity domain, atom
 table, spawn and pending-work defaults, OS-signal ingress, distribution-port
-suspends, every outbound `pending_dist_*` queue, distributed-spawn cleanup, the
+suspends, every outbound `pending_dist_*` queue (each record stamped with the
+next per-scheduler `DistSignalSeq` when it commits, and merged back into
+commit order by `take_dist_outbox`), distributed-spawn cleanup, the
 alias and registered-name registries, the timer wheel, the export lookup, the
 trace code barrier, the native spawner, this
 scheduler's fixed `resident_home`, the cross-scheduler outbox, the routed

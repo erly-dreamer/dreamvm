@@ -3623,15 +3623,15 @@ Outbound distribution runs the other way. A BEAM process cannot reach a peer
 connection from inside a BIF, so a remote send, link, unlink, monitor,
 demonitor, exit, or distributed spawn parks a typed record on one of this
 scheduler's outbound queues, and the node driver claims it at its next turn.
-`Scheduler::dist_outbox` is that claim surface: one seam holding the fifteen
-categories a driver routes. It is deliberately per-category rather than one
-whole-outbox batch. The two consumers claim different subsets in different
-orders (the single-scheduler driver claims all fifteen, the multi-worker
-publisher twelve of them). The publisher abandons the rest of its turn when its
-bounded coordinator channel fills, which requires the categories it did not
-reach to stay parked. And the claim is not cancellation-safe, so a dropped
-drive future loses whatever it had already claimed; claiming everything up
-front would widen that loss from one category to fifteen.
+`Scheduler::dist_outbox` is that claim surface. One claim takes every parked
+record at once and merges the per-category queues back into the order this
+scheduler's processes committed them, using a per-scheduler stamp assigned at
+commit. The queues stay separate because each carries its own
+allocation-complete prepare/commit window and its own selective withdrawal.
+The driver parks the claim on itself before its first await, so a dropped
+drive future does not lose it. Only two narrower seams remain: the
+registered-name monitor binds, which carry no wire frame, and the withdrawal of
+unstarted spawn requests that a node stop fails with `noconnection`.
 
 Every operation on the seam is resident-independent state, so the seam is
 unaffected by which storage holds residents. The two distribution operations

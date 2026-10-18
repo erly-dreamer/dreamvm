@@ -1,0 +1,352 @@
+//! Wire order of back-to-back outbound distribution signals.
+//!
+//! OTP appends every remote signal to one per-connection queue inside the
+//! calling BIF (`erts_dsig_send` in `dist.c`), so one process's signals to one
+//! peer reach the wire in program order. The reference manual's only
+//! guarantee is that if A sends S1 and later S2 to B, S1 does not arrive after
+//! S2 (`ref_man_processes.md`).
+//!
+//! Each scenario runs the real `dist_signal_order` fixture, which issues its
+//! signals in one slice with no yield between them, against an erly peer that
+//! records the frames DREAM writes. Every scenario runs twice: drained by the
+//! scheduler that owns the node, and published as a worker's claim.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::{RunResult, Scheduler, SchedulerSet};
+use erly_erldist_tokio::{
+    AcceptOptions, DFlags, DistConnection, DistEvent as WireEvent, DistMessage, HandshakeIdentity,
+    HandshakeRole, bind_without_epmd,
+};
+use erly_etf::Term;
+use erly_symbols::NodeName;
+
+use super::selected_tests::selected_test_bif_table;
+use super::*;
+
+#[derive(Clone, Copy, Debug)]
+enum Route {
+    /// The process runs on the scheduler that owns the node.
+    Primary,
+    /// The process runs on a sibling scheduler whose claim reaches the node
+    /// the way a published worker operation does.
+    Worker,
+}
+
+struct Wire {
+    primary: Scheduler,
+    sibling: Scheduler,
+    node: DreamNode,
+    peer: DistConnection,
+    remote: DreamPid,
+    module: Arc<dreamvm_code_server::ActivatedExecutionModule>,
+}
+
+impl Wire {
+    async fn new() -> Self {
+        let bifs = selected_test_bif_table();
+        let repr =
+            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("dist_signal_order"))
+                .expect("parse the dist_signal_order fixture");
+        let module = dreamvm_ir::lower(&repr, &bifs).expect("lower the fixture");
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
+        // group_leader/2 and friends run through the pinned OTP wrappers.
+        for name in ["erlang", "erts_internal"] {
+            let repr = dreamvm_loader::parse_beam(
+                dreamvm_test_fixtures::otp_fixture_bytes(name).expect("pinned wrapper fixture"),
+            )
+            .expect("parse the pinned wrapper");
+            let wrapper = dreamvm_ir::lower(&repr, &selected_test_bif_table())
+                .expect("lower the pinned wrapper");
+            scheduler
+                .activate_portable_module(Arc::new(wrapper))
+                .expect("activate the pinned wrapper");
+        }
+        let module = scheduler
+            .activate_portable_module(Arc::new(module))
+            .expect("activate the fixture");
+        let mut node = DreamNode::with_epmd_in_domain(
+            NodeName::parse("order-dream@identity.test").unwrap(),
+            "cookie",
+            scheduler.arc_atom_table(),
+            "127.0.0.1:9".parse().unwrap(),
+            scheduler.vm_identity_domain().clone(),
+            scheduler.port_id_generator(),
+        )
+        .expect("construct the order-test node");
+        node.activate_identity_without_listener()
+            .expect("the coordinator owns the VM's distribution identity");
+
+        let peer_name = NodeName::parse("order-peer@127.0.0.1").unwrap();
+        let identity = HandshakeIdentity::new(
+            peer_name.clone(),
+            1,
+            HandshakeRole::Acceptor,
+            DFlags::default(),
+        );
+        let mut listener = bind_without_epmd(
+            &identity,
+            "cookie",
+            "127.0.0.1:0".parse().unwrap(),
+            AcceptOptions::default(),
+        )
+        .await
+        .expect("bind the raw peer");
+        node = node.with_erl_dist_port(Some(listener.local_addr().port()));
+        let (accepted, connected) = tokio::join!(listener.accept(), node.connect(&peer_name));
+        connected.expect("DREAM dials the raw peer");
+        let peer = accepted.expect("the raw peer accepts DREAM");
+        let remote =
+            DreamPid::external(erly_symbols::Pid::new(peer_name.as_atom().clone(), 9, 0, 1));
+
+        let mut schedulers = SchedulerSet::build(scheduler, 2).into_schedulers();
+        let primary = schedulers.remove(0);
+        let sibling = schedulers.remove(0);
+        Self {
+            primary,
+            sibling,
+            node,
+            peer,
+            remote,
+            module,
+        }
+    }
+
+    fn scheduler_for(&mut self, route: Route) -> &mut Scheduler {
+        match route {
+            Route::Primary => &mut self.primary,
+            Route::Worker => &mut self.sibling,
+        }
+    }
+
+    /// Spawn `function(RemotePid)` on the route's scheduler.
+    fn spawn_fixture(&mut self, route: Route, function: &str) -> DreamPid {
+        let remote = self.remote.to_erly();
+        let module = self.module.clone();
+        let scheduler = self.scheduler_for(route);
+        let function = scheduler.atom_table().intern(function).unwrap();
+        let entry = scheduler
+            .prepare_selected_direct_entry(function, &[Term::Pid(remote)])
+            .expect("prepare the remote pid argument");
+        scheduler.spawn_activated_module(module, entry, SpawnOpts::default())
+    }
+
+    /// Run until the fixture waits in a `receive` or ends.
+    ///
+    /// `await_signals` keeps the scheduler turning through idle gaps until the
+    /// fixture has parked new signals, for a fixture that resumes only after a
+    /// timer fires or its earlier control reached the wire.
+    fn run_until_parked(&mut self, route: Route, fixture: &DreamPid, await_signals: bool) {
+        let scheduler = self.scheduler_for(route);
+        for _ in 0..600 {
+            match scheduler.run_one() {
+                RunResult::Exited(exited, _, _) if &exited == fixture => return,
+                RunResult::Exception(exited, error) if &exited == fixture => {
+                    // A fixture that ends with `exit(Reason)` is the scenario.
+                    let report = format!("{error:?}");
+                    if report.contains("class: Exit") {
+                        return;
+                    }
+                    panic!("the fixture raised: {report}");
+                }
+                RunResult::Drained => {
+                    let produced = scheduler.dist_outbox().has_pending_relationship_work()
+                        || !scheduler.pending_dist_sends().is_empty();
+                    if !await_signals || produced {
+                        return;
+                    }
+                    scheduler.park_for_io_public(10);
+                }
+                _ => {}
+            }
+        }
+        panic!("the fixture never parked");
+    }
+
+    /// Drive the node until it has nothing outbound left and the peer has been
+    /// quiet for a settle window, returning the frames the peer saw. The
+    /// window is what catches a frame that should not exist.
+    async fn flush(&mut self, route: Route) -> Vec<&'static str> {
+        if matches!(route, Route::Worker) {
+            let claim = claim_detached_outbox(&mut self.sibling);
+            self.node.install_outbound_claim(claim);
+        }
+        let mut kinds = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut quiet_since = Instant::now();
+        while Instant::now() < deadline {
+            self.node
+                .drive_scheduler_once(&mut self.primary)
+                .await
+                .expect("drive the order-test node");
+            let mut saw_frame = false;
+            for event in self
+                .peer
+                .poll_with_timeout(Duration::from_millis(20))
+                .await
+                .expect("the raw peer polls")
+            {
+                if let WireEvent::Message(message) = event {
+                    kinds.push(frame_kind(&message));
+                    saw_frame = true;
+                }
+            }
+            if saw_frame || self.node.selected_dist_outbound_pending() {
+                quiet_since = Instant::now();
+            } else if quiet_since.elapsed() >= Duration::from_millis(300) {
+                return kinds;
+            }
+        }
+        panic!("the outbound drain never settled; saw {kinds:?}");
+    }
+
+    /// Spawn the fixture, let it produce its signals, and return every frame
+    /// the peer saw. `release` first flushes what the fixture produced before
+    /// its timed wait, then lets it continue.
+    async fn observe(&mut self, route: Route, function: &str, release: bool) -> Vec<&'static str> {
+        let fixture = self.spawn_fixture(route, function);
+        self.run_until_parked(route, &fixture, false);
+        let mut kinds = self.flush(route).await;
+        if release {
+            self.run_until_parked(route, &fixture, true);
+            kinds.extend(self.flush(route).await);
+        }
+        kinds
+    }
+}
+
+fn frame_kind(message: &DistMessage) -> &'static str {
+    match message {
+        DistMessage::Link { .. } => "link",
+        DistMessage::UnlinkId { .. } => "unlink_id",
+        DistMessage::Send { .. } | DistMessage::SendSender { .. } => "send",
+        DistMessage::Exit2 { .. } | DistMessage::PayloadExit2 { .. } => "exit2",
+        DistMessage::Exit { .. } | DistMessage::PayloadExit { .. } => "link_exit",
+        DistMessage::GroupLeader { .. } => "group_leader",
+        _ => "other",
+    }
+}
+
+async fn assert_wire_order(function: &str, release: bool, expected: &[&str]) {
+    for route in [Route::Primary, Route::Worker] {
+        let mut wire = Wire::new().await;
+        assert_eq!(
+            wire.observe(route, function, release).await,
+            expected,
+            "{function} over {route:?} must reach the wire in program order"
+        );
+    }
+}
+
+/// `exit(R, first), R ! second`: R sees the kill before the message, so the
+/// message is never observed by a process that does not trap exits.
+#[tokio::test]
+async fn exit_then_send_reaches_the_wire_exit_first() {
+    assert_wire_order("exit_then_send", false, &["exit2", "send"]).await;
+}
+
+#[tokio::test]
+async fn send_then_exit_reaches_the_wire_send_first() {
+    assert_wire_order("send_then_exit", false, &["send", "exit2"]).await;
+}
+
+/// The guarantee the old links-before-sends rule was written for, now held by
+/// production order alone.
+#[tokio::test]
+async fn link_then_send_reaches_the_wire_link_first() {
+    assert_wire_order("link_then_send", false, &["link", "send"]).await;
+}
+
+/// The rule over-applied: a link no longer overtakes an earlier send.
+#[tokio::test]
+async fn send_then_link_keeps_the_send_first() {
+    assert_wire_order("send_then_link", false, &["send", "link"]).await;
+}
+
+/// `link, unlink, link`: the peer must see the second LINK after the UNLINK_ID,
+/// or it drops the relation while DREAM still believes it is linked.
+#[tokio::test]
+async fn relink_reaches_the_wire_as_link_unlink_link() {
+    assert_wire_order("relink", true, &["link", "unlink_id", "link"]).await;
+}
+
+/// A link that is already unlinking sends no EXIT when its process dies
+/// (`erts_proc_exit_handle_link` skips an unlinking link), because UNLINK_ID
+/// reached the wire first and removed the connection's link pair.
+#[tokio::test]
+async fn unlink_then_exit_sends_no_link_exit() {
+    assert_wire_order("unlink_then_exit", true, &["link", "unlink_id"]).await;
+}
+
+/// The caller blocks until its group-leader control is on the wire, so the send
+/// that follows it cannot overtake; the fixture resumes between the two.
+#[tokio::test]
+async fn group_leader_then_send_reaches_the_wire_in_order() {
+    assert_wire_order("group_leader_then_send", true, &["group_leader", "send"]).await;
+}
+
+/// The same inversion through the segmented prepared-send path.
+#[tokio::test]
+async fn exit_then_large_send_reaches_the_wire_exit_first() {
+    assert_wire_order("exit_then_large_send", false, &["exit2", "send"]).await;
+}
+
+#[tokio::test]
+async fn large_send_then_exit_reaches_the_wire_send_first() {
+    assert_wire_order("large_send_then_exit", false, &["send", "exit2"]).await;
+}
+
+fn link_signal(scheduler: &mut Scheduler, local: &DreamPid, remote_id: u32) {
+    let remote = DreamPid::external(erly_symbols::Pid::new(
+        NodeName::parse("order-peer@127.0.0.1")
+            .unwrap()
+            .as_atom()
+            .clone(),
+        remote_id,
+        0,
+        1,
+    ));
+    scheduler.test_with_resident_ops(|residents| {
+        residents.queue_dist_link(dreamvm_process::PendingDistLink {
+            target_node: NodeName::parse("order-peer@127.0.0.1").unwrap(),
+            local: local.clone(),
+            remote,
+        })
+    });
+}
+
+/// A signal the driver could not start (a reverse-exit admission refusal) is
+/// parked at the front, so the next turn resumes it before anything behind it.
+#[test]
+fn a_retained_front_signal_resumes_before_the_rest_of_the_claim() {
+    let mut scheduler = Scheduler::new(AtomTable::default(), selected_test_bif_table())
+        .expect("qualified test VM clock");
+    let local = scheduler.vm_identity_domain().mint_pid(5, 0).unwrap();
+    link_signal(&mut scheduler, &local, 1);
+    link_signal(&mut scheduler, &local, 2);
+    let claim = scheduler
+        .dist_outbox()
+        .claim()
+        .map_payloads(detach_owned_dist_send, detach_dist_spawn_link);
+    let mut ingress = OutboundDistIngress::new(claim);
+
+    let Some(DistSignal::Link(first)) = ingress.next() else {
+        panic!("the claim starts with the first link");
+    };
+    assert_eq!(first.remote.to_erly().id(), 1);
+    ingress.retain_front(DistSignal::Link(first));
+    assert!(!ingress.is_empty());
+
+    let remotes = std::iter::from_fn(|| ingress.next())
+        .map(|signal| match signal {
+            DistSignal::Link(link) => link.remote.to_erly().id(),
+            _ => panic!("only links were parked"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(remotes, [1, 2]);
+    assert!(ingress.is_empty());
+}

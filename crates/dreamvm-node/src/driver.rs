@@ -3622,10 +3622,13 @@ async fn flush_dist_spawn_link(
 }
 
 #[cfg(test)]
+mod outbound_order_tests;
+
+#[cfg(test)]
 mod selected_tests {
     use super::*;
 
-    fn selected_test_bif_table() -> dreamvm_bif_erlang::BifTable {
+    pub(super) fn selected_test_bif_table() -> dreamvm_bif_erlang::BifTable {
         use dreamvm_bif_erlang::BifTable;
         use dreamvm_bif_traits::{
             BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall,
@@ -3670,6 +3673,20 @@ mod selected_tests {
         bifs.extend_entries(missing);
 
         bifs
+    }
+
+    fn send_head(node: &DreamNode) -> Option<&SelectedDistSendHead> {
+        match node.selected_dist_head.as_ref() {
+            Some(SelectedDistHead::Send(head)) => Some(head),
+            _ => None,
+        }
+    }
+
+    /// Install the next ingress signal if no head is active, then advance the
+    /// head by exactly one bounded step.
+    async fn drive_head_once(node: &mut DreamNode, scheduler: &mut Scheduler) {
+        node.advance_outbound_controls(scheduler).await;
+        node.drive_selected_dist_head_once(scheduler).await;
     }
 
     fn selected_receive_scenario() -> (
@@ -3868,8 +3885,11 @@ mod selected_tests {
         let primary_request = requests.pop().unwrap();
         let suffix = requests.pop().unwrap();
         let head = SelectedDistSpawnHead::new(requests.pop().unwrap());
-        node.selected_dist_spawn_head = Some(head);
-        node.selected_dist_spawn_ingress = Some(SelectedDistSpawnIngress::new(vec![suffix]));
+        node.selected_dist_head = Some(SelectedDistHead::Spawn(head));
+        primary.test_with_resident_ops(|residents| residents.queue_dist_spawn_request(suffix));
+        node.outbound_ingress = Some(OutboundDistIngress::new(claim_detached_outbox(
+            &mut primary,
+        )));
         // There is no peer whose disconnect could bail out a None-epoch reply.
         assert!(node.nodes_connected().is_empty());
         let mut runtime = DistributionRuntime::new(node, None);
@@ -3877,14 +3897,38 @@ mod selected_tests {
         primary.test_with_resident_ops(|residents| {
             residents.queue_dist_spawn_request(primary_request)
         });
+        let sibling_pid = expected[3].0.clone();
+        sibling.test_with_resident_ops(|residents| {
+            residents.queue_dist_link(dreamvm_process::PendingDistLink {
+                target_node: peer.clone(),
+                local: sibling_pid.clone(),
+                remote: DreamPid::external(erly_symbols::Pid::new(peer.as_atom().clone(), 1, 0, 1)),
+            })
+        });
         runtime
-            .try_enqueue_worker_op_for_test(WorkerDistOp::Links(Vec::new()))
+            .try_enqueue_worker_op_for_test(WorkerDistOp::Outbox(claim_detached_outbox(
+                &mut sibling,
+            )))
             .unwrap_or_else(|_| panic!("first nonspawn batch"));
+        sibling
+            .test_with_resident_ops(|residents| residents.queue_dist_spawn_request(worker_request));
         runtime
-            .try_enqueue_worker_op_for_test(WorkerDistOp::SpawnRequests(vec![worker_request]))
+            .try_enqueue_worker_op_for_test(WorkerDistOp::Outbox(claim_detached_outbox(
+                &mut sibling,
+            )))
             .unwrap_or_else(|_| panic!("original worker spawn"));
+        sibling.test_with_resident_ops(|residents| {
+            residents.queue_dist_unlink(dreamvm_process::PendingDistUnlink {
+                target_node: peer.clone(),
+                id: 1,
+                local: sibling_pid.clone(),
+                remote: DreamPid::external(erly_symbols::Pid::new(peer.as_atom().clone(), 1, 0, 1)),
+            })
+        });
         runtime
-            .try_enqueue_worker_op_for_test(WorkerDistOp::Unlinks(Vec::new()))
+            .try_enqueue_worker_op_for_test(WorkerDistOp::Outbox(claim_detached_outbox(
+                &mut sibling,
+            )))
             .unwrap_or_else(|_| panic!("last nonspawn batch"));
 
         for (requester, _) in &expected {
@@ -3910,17 +3954,19 @@ mod selected_tests {
 
         runtime.fail_unpublished_dist_spawns(&mut primary).unwrap();
         runtime.fail_unpublished_dist_spawns(&mut primary).unwrap();
-        assert!(matches!(
-            runtime.try_take_worker_op_for_test(),
-            Some(WorkerDistOp::Links(_))
-        ));
-        assert!(matches!(
-            runtime.try_take_worker_op_for_test(),
-            Some(WorkerDistOp::Unlinks(_))
-        ));
+        let Some(WorkerDistOp::Outbox(mut first)) = runtime.try_take_worker_op_for_test() else {
+            panic!("the first nonspawn claim keeps its place");
+        };
+        assert!(matches!(first.next_signal(), Some(DistSignal::Link(_))));
+        assert!(first.is_empty());
+        let Some(WorkerDistOp::Outbox(mut last)) = runtime.try_take_worker_op_for_test() else {
+            panic!("the last nonspawn claim keeps its place");
+        };
+        assert!(matches!(last.next_signal(), Some(DistSignal::Unlink(_))));
+        assert!(last.is_empty());
         assert!(runtime.try_take_worker_op_for_test().is_none());
         assert!(primary.dist_outbox().take_spawn_requests().is_empty());
-        assert!(!runtime.node().selected_dist_spawn_pending());
+        assert!(!runtime.node().selected_dist_outbound_pending());
         // Reset services one ingress frontier, not the complete reply cohort.
         // Unsettled original reply state and ingress survive it and must reach
         // the actual BEAM receive as ordinary scheduler progress resumes.
@@ -3987,15 +4033,19 @@ mod selected_tests {
             spawn_fiber(scheduler, fiber)
         }
 
-        fn take_original_send(scheduler: &mut Scheduler) -> PendingDistSendBatch {
+        fn wait_for_original_send(scheduler: &mut Scheduler) {
             for _ in 0..200 {
-                let batch = PendingDistSendBatch::take_from(scheduler);
-                if !batch.is_empty() {
-                    return batch;
+                if !scheduler.pending_dist_sends().is_empty() {
+                    return;
                 }
                 let _ = scheduler.run_one();
             }
             panic!("the real fiber must publish its original send");
+        }
+
+        fn take_original_send(scheduler: &mut Scheduler) -> DetachedDistOutboxClaim {
+            wait_for_original_send(scheduler);
+            claim_detached_outbox(scheduler)
         }
 
         let mut scheduler = Scheduler::new(
@@ -4028,12 +4078,10 @@ mod selected_tests {
             0,
             "outbox insertion cannot acknowledge the send"
         );
-        node.flush_dist_send_batch(batch).await;
-        node.drive_selected_dist_send_once(&mut scheduler);
+        node.install_outbound_claim(batch);
+        drive_head_once(&mut node, &mut scheduler).await;
         assert!(matches!(
-            node.selected_dist_send_head
-                .as_ref()
-                .and_then(|head| head.stage.as_ref()),
+            send_head(&node).and_then(|head| head.stage.as_ref()),
             Some(SelectedDistSendStage::TerminalReceipt { admitted: false })
         ));
         assert_eq!(
@@ -4041,8 +4089,8 @@ mod selected_tests {
             0,
             "failure retains the original ACK until publication"
         );
-        node.drive_selected_dist_send_once(&mut scheduler);
-        assert!(node.selected_dist_send_head.is_none());
+        drive_head_once(&mut node, &mut scheduler).await;
+        assert!(send_head(&node).is_none());
         for _ in 0..100 {
             let _ = scheduler.run_one();
         }
@@ -4063,7 +4111,7 @@ mod selected_tests {
         let cancelled_count = Arc::new(AtomicUsize::new(0));
         let cancelled = sender(&mut scheduler, target, cancelled_count.clone());
         let batch = take_original_send(&mut scheduler);
-        node.flush_dist_send_batch(batch).await;
+        node.install_outbound_claim(batch);
         scheduler.terminate_process(&cancelled, dreamvm_process::ExitReason::Kill);
         for _ in 0..100 {
             let _ = scheduler.run_one();
@@ -4075,9 +4123,9 @@ mod selected_tests {
             scheduler.test_resident_generation(&cancelled).is_none(),
             "actual terminal cleanup removes the original caller"
         );
-        node.drive_selected_dist_send_once(&mut scheduler);
+        drive_head_once(&mut node, &mut scheduler).await;
         assert!(
-            node.selected_dist_send_head.is_none(),
+            send_head(&node).is_none(),
             "cancelled source and receipt retire without admission"
         );
         for _ in 0..100 {
@@ -4130,8 +4178,12 @@ mod selected_tests {
         )
         .unwrap();
         let _sender = spawn_fiber(&mut scheduler, fiber);
-        let batch = take_original_send(&mut scheduler);
-        assert_eq!(batch.sends[0].original_connection_id, None);
+        wait_for_original_send(&mut scheduler);
+        assert_eq!(
+            scheduler.pending_dist_sends()[0].original_connection_id(),
+            None
+        );
+        let batch = claim_detached_outbox(&mut scheduler);
         let (first_socket, connected) = tokio::join!(listener.accept(), node.connect(&peer));
         let first_socket = first_socket.unwrap();
         connected.unwrap();
@@ -4140,10 +4192,10 @@ mod selected_tests {
             .connected_node_entry(peer.as_atom())
             .unwrap()
             .connection_id;
-        node.flush_dist_send_batch(batch).await;
-        node.drive_selected_dist_send_once(&mut scheduler);
-        node.drive_selected_dist_send_once(&mut scheduler);
-        let head = node.selected_dist_send_head.as_ref().unwrap();
+        node.install_outbound_claim(batch);
+        drive_head_once(&mut node, &mut scheduler).await;
+        drive_head_once(&mut node, &mut scheduler).await;
+        let head = send_head(&node).unwrap();
         assert_eq!(head.original_connection_id, Some(u64::from(original)));
         assert!(
             matches!(
@@ -4164,14 +4216,14 @@ mod selected_tests {
                 .connection_id,
             original,
         );
-        node.drive_selected_dist_send_once(&mut scheduler);
-        assert!(node.selected_dist_send_head.is_none());
+        drive_head_once(&mut node, &mut scheduler).await;
+        assert!(send_head(&node).is_none());
         assert_eq!(node.dist_peer_queue_size(&peer), Some(0));
         for _ in 0..100 {
             let _ = scheduler.run_one();
         }
         assert_eq!(accepted.load(Ordering::Relaxed), 1);
-        node.drive_selected_dist_send_once(&mut scheduler);
+        drive_head_once(&mut node, &mut scheduler).await;
         assert_eq!(accepted.load(Ordering::Relaxed), 1);
         // Retain a genuinely installed frame, then seal through the original
         // halt authority. Terminal retirement must not treat it as unpublished
@@ -4211,21 +4263,17 @@ mod selected_tests {
             1,
             "the primary retains its original unpublished source"
         );
-        node.flush_dist_send_batch(terminal_batch).await;
+        node.install_outbound_claim(terminal_batch);
         for _ in 0..200 {
-            node.drive_selected_dist_send_once(&mut scheduler);
+            drive_head_once(&mut node, &mut scheduler).await;
             if matches!(
-                node.selected_dist_send_head
-                    .as_ref()
-                    .and_then(|head| head.stage.as_ref()),
+                send_head(&node).and_then(|head| head.stage.as_ref()),
                 Some(SelectedDistSendStage::Installed { .. })
             ) {
                 break;
             }
         }
-        let terminal_stage = node
-            .selected_dist_send_head
-            .as_ref()
+        let terminal_stage = send_head(&node)
             .and_then(|head| head.stage.as_ref())
             .map(|stage| match stage {
                 SelectedDistSendStage::Initial { .. } => "initial",
@@ -4239,9 +4287,7 @@ mod selected_tests {
             });
         assert!(
             matches!(
-                node.selected_dist_send_head
-                    .as_ref()
-                    .and_then(|head| head.stage.as_ref()),
+                send_head(&node).and_then(|head| head.stage.as_ref()),
                 Some(SelectedDistSendStage::Installed { .. })
             ),
             "the real frame must be admitted before terminal retirement: stage={terminal_stage:?}"
@@ -4334,7 +4380,7 @@ mod selected_tests {
             scheduler.arc_atom_table(),
         )
         .expect("construct disconnected selected node");
-        flush_dist_links(&mut node, vec![pending], &mut scheduler).await;
+        flush_dist_link(&mut node, pending, &mut scheduler).await;
         assert_noconnection_exit(selected_exit_message(&mut scheduler, &linker), &remote);
     }
 
@@ -4437,7 +4483,8 @@ mod selected_tests {
         )
         .expect("construct disconnected selected node");
 
-        flush_pending_dist_spawn_links(&mut node, &mut scheduler).await;
+        node.install_outbound_claim(claim_detached_outbox(&mut scheduler));
+        node.advance_outbound_controls(&mut scheduler).await;
         assert_noconnection_exit(selected_exit_message(&mut scheduler, &requester), &child);
     }
 }

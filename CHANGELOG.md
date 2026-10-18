@@ -11,6 +11,15 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/roadmap.md`.
 
+One process's remote signals now reach the wire in the order it produced them.
+The node drained the scheduler's outbound queues by category, so
+`exit(R, kill), R ! go` delivered `go` before the kill, and `unlink(R), link(R)`
+delivered LINK before UNLINK_ID, leaving the peer with no link while the sender
+believed it was linked. Each signal is stamped when it commits and one claim
+replays them in that order, on the node's own scheduler and on worker
+schedulers. A process that unlinked a remote peer and then died no longer sends
+a link-death EXIT for the link it had already dropped, as OTP does not.
+
 `erlang:unlink/1` and `erlang:exit/2` accept a port. Both take one on every OTP
 release, and both used to raise `badarg` because their bodies see only the
 process table. The pair matters more than it looks: OTP's own test system stops

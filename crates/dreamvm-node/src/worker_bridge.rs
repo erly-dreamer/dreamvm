@@ -1015,6 +1015,19 @@ mod tests {
             .expect("qualified test VM clock")
     }
 
+    /// The monitor reference of a worker claim holding exactly one monitor noproc.
+    fn monitor_noproc_ref(op: WorkerDistOp) -> dreamvm_term::Ref {
+        let WorkerDistOp::Outbox(mut claim) = op;
+        let Some(dreamvm_process::DistSignal::RelationshipNoproc(
+            PendingDistRelationshipNoproc::Monitor { ref_, .. },
+        )) = claim.next_signal()
+        else {
+            panic!("expected one monitor-noproc entry");
+        };
+        assert!(claim.is_empty(), "expected a single-signal batch");
+        ref_
+    }
+
     fn test_pid(scheduler: &Scheduler, node: &str, id: u32, creation: u32) -> dreamvm_term::Pid {
         scheduler
             .vm_identity_domain()
@@ -1129,23 +1142,27 @@ mod tests {
 
     #[test]
     fn full_fifo_delays_activation_ack_until_retained_batch_is_admitted() {
-        let (primary, mut worker, bridge, mut endpoint, runtime) = two_scheduler_bridge();
+        let (primary, worker, bridge, mut endpoint, runtime) = two_scheduler_bridge();
         let local = test_pid(&worker, "dynamic@host", 18, 0);
         let watcher = test_pid(&worker, "peer@host", 6, 1);
         let expected = (0..65)
             .map(|value| test_ref(&worker, "peer@host", 1, value))
             .collect::<Vec<_>>();
 
+        let mut worker = worker;
         for ref_ in &expected[..64] {
+            worker.test_with_resident_ops(|residents| {
+                residents.queue_dist_relationship_noproc(PendingDistRelationshipNoproc::Monitor {
+                    local: local.clone(),
+                    watcher: watcher.clone(),
+                    ref_: ref_.clone(),
+                })
+            });
             assert!(
                 runtime
-                    .try_enqueue_worker_op_for_test(WorkerDistOp::RelationshipNoprocs(vec![
-                        PendingDistRelationshipNoproc::Monitor {
-                            local: local.clone(),
-                            watcher: watcher.clone(),
-                            ref_: ref_.clone(),
-                        },
-                    ]))
+                    .try_enqueue_worker_op_for_test(WorkerDistOp::Outbox(
+                        crate::driver::claim_detached_outbox(&mut worker)
+                    ))
                     .is_ok(),
                 "the first 64 batches fill the bounded FIFO exactly"
             );
@@ -1185,13 +1202,7 @@ mod tests {
 
         let mut observed = Vec::new();
         while let Some(op) = runtime.try_take_worker_op_for_test() {
-            let WorkerDistOp::RelationshipNoprocs(entries) = op else {
-                panic!("expected one relationship-noproc batch");
-            };
-            let [PendingDistRelationshipNoproc::Monitor { ref_, .. }] = entries.as_slice() else {
-                panic!("expected one monitor-noproc entry");
-            };
-            observed.push(ref_.clone());
+            observed.push(monitor_noproc_ref(op));
         }
         assert_eq!(
             endpoint.drive(&mut worker).unwrap(),
@@ -1201,13 +1212,7 @@ mod tests {
         let op = runtime
             .try_take_worker_op_for_test()
             .expect("retry publishes the retained batch");
-        let WorkerDistOp::RelationshipNoprocs(entries) = op else {
-            panic!("expected one relationship-noproc batch");
-        };
-        let [PendingDistRelationshipNoproc::Monitor { ref_, .. }] = entries.as_slice() else {
-            panic!("expected one monitor-noproc entry");
-        };
-        observed.push(ref_.clone());
+        observed.push(monitor_noproc_ref(op));
 
         assert_eq!(
             observed, expected,
@@ -1275,14 +1280,7 @@ mod tests {
         let mut observed = Vec::new();
         let mut drain_for_test = |runtime: &DistributionRuntime| {
             while let Some(op) = runtime.try_take_worker_op_for_test() {
-                let WorkerDistOp::RelationshipNoprocs(entries) = op else {
-                    panic!("expected one relationship batch");
-                };
-                let [PendingDistRelationshipNoproc::Monitor { ref_, .. }] = entries.as_slice()
-                else {
-                    panic!("expected one monitor-noproc entry");
-                };
-                observed.push(ref_.clone());
+                observed.push(monitor_noproc_ref(op));
             }
         };
         drain_for_test(&runtime);

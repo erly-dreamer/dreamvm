@@ -1434,105 +1434,21 @@ The remaining items share the current `DistEvent::SpawnRequest` /
   than a regression. Needs its own design and tests in BOTH node crates,
   which is why it was not folded into the codec commit.
 
-- **Outbound distribution signals reach the wire in category order, not in
-  production order.** High, silent wrong result. The scheduler parks each kind
-  of remote signal on its own queue (`pending_dist_sends`, `_links`, `_exits`,
-  `_unlinks`, monitors, spawn work, ...) and `DreamNode::drive_scheduler_once`
-  drains the queues in a fixed category order, so two signals one process sends
-  to one remote process in a single slice can swap. `exit(R, kill), R ! go`
-  puts SEND before EXIT2 (R sees `go`; OTP delivers the kill first and the
-  message is never observed). `unlink(R), link(R)` puts LINK before UNLINK_ID:
-  the peer treats the LINK as a duplicate, then drops the link on UNLINK_ID,
-  while the local process still believes it is linked (the BEAM `link/1` path
-  re-links an unlinking peer correctly, matching `bif.c`), so neither the
-  remote exit nor `noconnection` is ever delivered. The multi-worker path
-  (`publish_worker_ops` in `runtime.rs`) applies the same category order. OTP
-  keeps one FIFO per dist entry (`erts_dsig_send` runs in program order).
-  Shape of the fix: one ordered outbound signal FIFO per scheduler (an enum of
-  the existing pending record types, pushed where `dreamvm-process` parks them
-  today) drained in production order through the existing selected-head
-  machinery; that deletes the category-ordering rules and their comments in
-  `driver.rs`. The category order is not arbitrary today (a spawn-reply
-  admission installs the connection's incoming monitor/link before an already
-  completed child's reverse terminal; a link precedes a same-batch send or RPC
-  reply), so each such dependency needs a test before the merge. Cheaper
-  fallback: a per-scheduler sequence stamp on each record, merged by it at
-  drain time. Touches `dreamvm-process`, `dreamvm-sched`, `dreamvm-node`, and
-  adds a counter bump on the send, exit, link, and unlink paths (benchmark the
-  send path). Test first: a BEAM fixture running the two sequences against an
-  OTP peer, asserting the arrival order.
-  - Design (locked): per-scheduler sequence stamps merged at drain, with the
-    four selected-head lanes collapsed into one ordered ingress. The
-    per-category queues stay: they carry the allocation-complete
-    prepare/commit windows (two outstanding `try_reserve(1)` on one shared
-    `Vec` guarantee one slot), O(1) `PreparedOwnedBatch` commits, and the
-    selective withdrawals (spawn-request cancel, demonitor discard, dead-watcher
-    filters, link-exit restore). A stamp survives all of them; a single enum
-    FIFO or a category tag log would not. Hot-path cost is one non-atomic
-    `u64` increment and 8 bytes per record. There is no allocation, lock, or
-    atomic.
-  - Data: `dreamvm-process` adds `DistSignalSeq(u64)` and `Stamped<T>`,
-    makes every `pending_dist_*` queue private, and stamps at commit (the
-    publication point, never at prepare). Owner-exit batches stamp in place
-    through a new allocation-free `PreparedOwnedBatch::iter_mut`
-    (`dreamvm-resources`). `Scheduler.pending_dist_replies` moves into
-    `ProcessState` so one counter covers every wire category.
-    `ProcessState::take_dist_outbox()` returns a `DistOutboxClaim`: one
-    `Peekable` stamped drain per category plus a non-empty mask. It replaces
-    every `take_pending_dist_*` and `restore_pending_dist_link_exits`.
-    Name-monitor binds have no wire frame, so they stay unstamped and run as
-    a pre-step every drive.
-  - Drain: `DreamNode` replaces the eight `selected_dist_*_{head,ingress}`
-    fields with `selected_dist_head: Option<SelectedDistHead>` (Send,
-    GroupLeader, Spawn, SpawnReply) and
-    `outbound_ingress: Option<OutboundDistIngress>`. A claim is taken only
-    when both are empty. The ingress yields items in stamp order. A
-    single-category claim pops without comparing. A control item runs its
-    existing per-entry flush body inline. A head-kind item is installed and
-    stops the walk. A refused reverse-exit admission is retained at the front.
-    Each cycle still drives at most one bounded head step, then continues the
-    walk if that head completed. Busy-dist suspend/resume, the backstop flush,
-    and the prepared-write gate are unchanged. `WorkerDistOp` collapses to
-    one `Outbox(DetachedDistOutboxClaim)` per worker drive, with stamps
-    compared only within one claim.
-  - Existing orderings: links-before-sends (the eager DOP_LINK flush) is the
-    in-BIF enqueue rule and production order satisfies it exactly; the
-    category rule over-applied it to earlier sends. Link-exits-before-unlinks
-    from the same commit contradicts OTP: `erts_proc_exit_handle_link`
-    (`erl_process.c`) sends no DOP_EXIT for an `unlinking` dist link. Under
-    production order, UNLINK_ID clears the connection pair first and the
-    fanout finds nothing, matching OTP. The spawn reply is committed at child
-    seat install on the same scheduler, before the child runs (OTP
-    `erl_create_process`), so the child's terminal is always stamped later
-    (`daemon_spawn_reply_monitor.rs` stays the guard). Owner exit commits
-    noprocs before link exits before demonitors, so that order holds by
-    construction. Every other category rule is deleted.
-  - Commits: (0) a `dist_send_path` bench harness in `dreamvm-node`; (1) a
-    known-red pinned-OTP differential `dist_signal_order_diff` (DREAM sender,
-    OTP receiver; scenarios exit-then-send, send-then-exit, unlink-then-link,
-    unlink-then-exit, group-leader-then-send, and exit around a 1 MiB
-    segmented send); (2) known-red `driver.rs` wire-order unit tests,
-    primary and worker path; (3) `PreparedOwnedBatch::iter_mut`; (4) stamped
-    queues in `dreamvm-process`; (5) a single claim in `dreamvm-sched`;
-    (6) the production-order drain in `dreamvm-node`, which turns 1 and 2
-    green, then `just gate` and workspace nextest; (7) scope docs
-    (dreamvm-node "wire order" claims), CHANGELOG, delete this entry, and
-    record the perf run.
-  - Benchmark: two loopback nodes running ping-pong (20k), send-heavy (200k),
-    and mixed (exit/2 every 64 sends), measured with
-    `perf stat -e instructions:u` on base and tip. Ping-pong and send-heavy
-    must stay within 0.5%.
-  - Perf risk: low on the hot path. Control latency in mixed batches rises
-    because a control produced after N sends now waits for them, as OTP
-    requires. Because the selected head is node-global, that wait also
-    applies across peers. That head-of-line property exists today; the
-    follow-on is per-peer ingress lanes, which the stamps keep
-    order-preserving.
-  - Residual, out of this change: a process evacuated between workers can
-    have earlier signals in the source worker's unpublished outbox while the
-    destination publishes later ones (already true for two plain sends). The
-    fix is for the evacuation source to publish its outbox before it mints
-    the move acknowledgement. Record that as its own entry when this lands.
+- **Evacuating a process can reorder its remote signals.** A process moved
+  between workers can have earlier signals in the source worker's unpublished
+  outbox while the destination publishes later ones, so the two reach the
+  coordinator out of production order (already true for two plain sends).
+  The fix is for the evacuation source step to publish its distribution outbox
+  before it mints the move acknowledgement. Test first: a process that sends
+  to a remote peer, is evacuated mid-slice sequence, and sends again, with the
+  peer asserting arrival order.
+
+- **One outbound head blocks every peer.** The node-global outbound head makes
+  a control for peer C wait behind an earlier large send to peer B. OTP keeps
+  one queue per connection. The production-ordered claim stamps every signal,
+  so splitting the ingress into per-peer lanes keeps each peer's order exact
+  while removing the cross-peer wait. Do it when a mixed-peer workload shows
+  the head-of-line latency; measure with the node send-path benchmark.
 
 ## v0.9 and pre-1.0 work
 

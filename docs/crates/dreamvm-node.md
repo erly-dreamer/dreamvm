@@ -101,7 +101,7 @@ The root module is the supported import path:
 - `NodeCoordError`: configuration, lifecycle, callback, and transport errors.
 
 `DreamNode::drive_scheduler_once` is the reusable scheduler-facing drive step.
-It drains outbound work in signal order, polls peers into the distribution
+It drains outbound work in production order, polls peers into the distribution
 inbox, applies requested disconnects and node flags, reconciles backpressure,
 and publishes events from the current peer pool. Immediately before polling, a
 runnable process, pollable trap, or retained outbound head gives the peer read
@@ -646,8 +646,8 @@ work, pollable trap, retained outbound head, or nearer timer takes the full
 idle window.
 
 The driver reaches the scheduler's parked outbound work through
-`Scheduler::dist_outbox`, claiming one category at a time in wire order. It
-names no process storage: the outbox is resident-independent scheduler state.
+`Scheduler::dist_outbox`, claiming the whole outbox at once. It names no
+process storage: the outbox is resident-independent scheduler state.
 The driver asks two questions that do concern residents, and both are separate
 scheduler methods: whether the process that parked a link or monitor is still
 alive, and the `{nodedown, Node}` fan-out a failed dial owes.
@@ -662,20 +662,32 @@ own a distribution inbox directly. Such callers must drain the inbox
 themselves. Keeping only the socket poll alive produces a connected peer that
 does not deliver process messages.
 
-The scheduler's parked `pending_dist_sends` queue is where every remote-target
-send lands: a BEAM `!` to a remote pid, and equally a Rust host's
-`HostOp::Send` with a remote `SendDest`. A pg scope's `discover` /
-`local_data` / `update` protocol traffic reaches distribution this way and no
-other. A drive cycle claims that queue as a `PendingDistSendBatch` and installs
-it into one durable coordinator FIFO. The opcode selection is protocol logic
-that has exactly one implementation, and the batch stays crate-private because
-installing a batch never transmits by itself: only the cycle's selected send
-head advances the FIFO onto the wire, so a caller must use a whole
-`drive_scheduler_once` / `drive_scheduler_boot_once` cycle. Its head remains
-the cross-operation cutoff through bounded ETF conversion, frame publication,
-and the adapter's residual segmented write. Later control and message
-operations resume only after the prepared head has drained, while ordinary
-bytes already in the transport buffer retain their wire order.
+The scheduler's parked outbound queues are where every remote-target signal
+lands: a BEAM `!` to a remote pid, and equally a Rust host's `HostOp::Send`
+with a remote `SendDest`, plus links, exits, monitors, group-leader controls,
+and spawn traffic. A pg scope's `discover` / `local_data` / `update` protocol
+traffic reaches distribution this way and no other. Each committed signal takes
+the next stamp from a per-scheduler counter, and one claim merges the queues
+back into stamp order. A drive cycle installs that claim as one durable ingress
+on the node. Claiming never transmits by itself: only the cycle's drive step
+advances the ingress onto the wire, so a caller must use a whole
+`drive_scheduler_once` / `drive_scheduler_boot_once` cycle.
+
+The ingress replays one scheduler's signals in the order its processes produced
+them, as OTP's single per-connection queue does, so `exit(R, kill), R ! go`
+reaches `R` as the kill followed by the message, and `unlink(R), link(R)`
+reaches it as UNLINK_ID followed by LINK. Controls (links, unlinks, monitors,
+demonitors, exits, reverse link exits, noproc replies, and the off-VM channel
+steps) complete inline. A send, group-leader control, spawn request, or spawn
+reply becomes the sole outbound head, and the signals behind it wait. The head
+remains the cross-operation cutoff through bounded ETF conversion, frame
+publication, and the adapter's residual segmented write, while ordinary bytes
+already in the transport buffer retain their wire order. A new claim is taken
+only when the previous ingress and head have drained, and a worker scheduler
+publishes its own claim to the coordinator as one operation. Stamps order
+signals within one claim only: signals from different senders or to different
+receivers carry no ordering obligation, and a process evacuated between
+workers can still publish across two claims (see the backlog).
 
 Registered process names live in `dreamvm-process::ProcessState`, alongside
 the `register/2`, `whereis/1`, `unregister/1`, and `registered/0` behavior. The
@@ -717,7 +729,7 @@ connection table and deliver `noconnection` or the peer's exit reason.
 
 When a local process exits, the scheduler performs process cleanup and revokes
 resource-owner leases before publishing reverse exit and monitor signals.
-The driver drains `pending_dist_link_exits` into `flush_local_link_exit`.
+The ordered ingress carries the reverse link exits into `flush_local_link_exit`, after any unlink the same process already issued.
 The coordinator does not perform scheduler resident removal. The active
 sequential-trace token accompanies reverse link-death frames only; monitor-death
 frames stay tokenless because OTP defines no token-carrying monitor-exit opcode.
