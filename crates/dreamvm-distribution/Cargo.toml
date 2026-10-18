@@ -8,6 +8,8 @@ description = "Plaintext and TLS Erlang distribution transport for DREAM nodes"
 
 [features]
 default = []
+# Private candidate for the ordered local-origin monitor table.
+keyed-local-monitors = ["dep:indexmap"]
 
 [dependencies]
 dreamvm-term        = { path = "../dreamvm-term" }
@@ -27,6 +29,7 @@ erly-erldist-tls-tokio = { workspace = true }
 # (re-exported by the tokio facade only after erly's nodedown-reason-reexport).
 erly-erldist        = { workspace = true }
 erly-epmd-tokio     = { workspace = true }
+indexmap            = { workspace = true, optional = true }
 # v0.5 C5: building the mTLS rustls config from PEM material. erly exposes PEM
 # helpers for ServerAuth + client MutualAuth, but the server-side MutualAuth
 # (client_cert_store + verifier) has no helper, so we parse the CA / cert / key
@@ -62,6 +65,10 @@ rcgen = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "local_monitor_table"
+harness = false
 
 [[bench]]
 name = "exit_fanout"

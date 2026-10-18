@@ -1738,6 +1738,7 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "flate2",
+ "indexmap",
  "num-bigint",
  "rcgen",
  "rustls",

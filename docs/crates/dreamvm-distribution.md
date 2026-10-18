@@ -162,6 +162,17 @@ commit hook; an empty projection still commits bookkeeping under that lock.
 This keeps source relationships, the destination FIFO, acknowledgements, and
 monitor retirement coordinated across retries.
 
+The direct `dreamvm-distribution/keyed-local-monitors` feature selects a
+per-peer local-origin monitor table that keeps a `Vec` through seven entries,
+promotes to an ordered `IndexMap` at eight, and demotes back to a `Vec` at two
+or fewer. Replacing a reference removes its prior entry and appends the new
+one, so node-down and watcher-exit fan-outs retain their existing order.
+Representation changes are best-effort: if the destination collection cannot
+reserve its live entries, the current complete representation remains active.
+Demotion preserves entry order and releases duplicate map-key references in
+the caller's context. The default remains the Vec-backed implementation; this
+private candidate has no facade forwarding.
+
 Reverse local-exit fan-out constructs each link message and then each
 monitor message as the existing non-blocking peer dispatch attempts it. It
 preserves table order, stops at the first refused send, and removes matching
