@@ -893,9 +893,15 @@ impl Vm {
         let runtime_bundle = config.runtime_bundle;
         let runtime_profile = runtime_bundle.profile();
         let start_applications = config.start_applications;
-        // Preserve the original config owner until boot returns: factories can
-        // hold user-defined captures whose destructor timing is observable.
-        let runtime_service_factories = config.runtime_service_factories.clone();
+        // Only the build callbacks cross onto the scheduler thread. Keep the
+        // original config owner until boot returns because factory captures
+        // can have observable destructor timing; preflight callbacks have
+        // already run and do not need a second owner in the boot closure.
+        let runtime_service_builders = config
+            .runtime_service_factories
+            .iter()
+            .map(|factory| Arc::clone(&factory.build))
+            .collect::<Vec<_>>();
         let atom_limit = config.atom_limit;
         let environment = config.beam_environment.store();
         let child_commands = config
@@ -967,9 +973,9 @@ impl Vm {
                          handle: &tokio::runtime::Handle| {
             crate::install_compiled_native_child_factories(scheduler, handle);
             let mut service = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut services = Vec::with_capacity(runtime_service_factories.len());
-                for factory in &runtime_service_factories {
-                    match (factory.build)(scheduler, handle) {
+                let mut services = Vec::with_capacity(runtime_service_builders.len());
+                for build in &runtime_service_builders {
+                    match build.as_ref()(scheduler, handle) {
                         Ok(service) => services.push(service),
                         Err(source) => {
                             while let Some(service) = services.pop() {
