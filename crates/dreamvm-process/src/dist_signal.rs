@@ -275,38 +275,3 @@ impl<S, L> DistOutboxClaim<S, L> {
         }
     }
 }
-
-impl<S, L> DistOutboxClaim<S, L> {
-    /// Drop the link and monitor setups whose local process already exited.
-    ///
-    /// A process that died after queueing a setup has already walked its
-    /// relationships, and the setup never reached the wire, so there is no
-    /// connection state to clean up. Only the scheduler that owns the process
-    /// can answer liveness, so its driver filters before the claim leaves it.
-    pub fn retain_live_setups(
-        &mut self,
-        mut link_alive: impl FnMut(&PendingDistLink) -> bool,
-        mut monitor_alive: impl FnMut(&PendingDistMonitor) -> bool,
-    ) {
-        let links = std::mem::replace(&mut self.links, Vec::new().into_iter().peekable());
-        self.links = links
-            .filter(|stamped| link_alive(stamped))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .peekable();
-        let monitors = std::mem::replace(&mut self.monitors, Vec::new().into_iter().peekable());
-        self.monitors = monitors
-            .filter(|stamped| monitor_alive(stamped))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .peekable();
-        for (bit, empty) in [
-            (3, self.links.peek().is_none()),
-            (1, self.monitors.peek().is_none()),
-        ] {
-            if empty {
-                self.mask &= !(1 << bit);
-            }
-        }
-    }
-}

@@ -2223,18 +2223,19 @@ pub(crate) enum WorkerDistOp {
     Outbox(DetachedDistOutboxClaim),
 }
 
-/// Claim a scheduler's outbox for the coordinator.
+/// Claim a scheduler's outbox for the coordinator, its send and spawn-link
+/// payloads detached so the claim can leave the thread.
 ///
-/// Link and monitor setups from processes that already exited are dropped
-/// here, on the scheduler that can answer liveness, and the send and
-/// spawn-link payloads are detached so the claim can leave the thread.
+/// Nothing is filtered by liveness. A process that died after queueing a link
+/// or monitor setup still sent it in OTP, and its exit queued the link-death
+/// EXIT or DEMONITOR right behind it in the same production order, so the peer
+/// ends with no stale state. Filtering here would also drop the setup of a
+/// process that merely moved to another scheduler.
 pub(crate) fn claim_detached_outbox(scheduler: &mut Scheduler) -> DetachedDistOutboxClaim {
-    let mut claim = scheduler.dist_outbox().claim();
-    claim.retain_live_setups(
-        |link| scheduler.is_alive(&link.local),
-        |monitor| scheduler.is_alive(&monitor.watcher),
-    );
-    claim.map_payloads(detach_owned_dist_send, detach_dist_spawn_link)
+    scheduler
+        .dist_outbox()
+        .claim()
+        .map_payloads(detach_owned_dist_send, detach_dist_spawn_link)
 }
 
 /// Retire a terminal worker batch without encoding, dialing or admitting terms.

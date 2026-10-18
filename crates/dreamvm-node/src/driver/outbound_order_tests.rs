@@ -227,6 +227,8 @@ fn frame_kind(message: &DistMessage) -> &'static str {
         DistMessage::Exit2 { .. } | DistMessage::PayloadExit2 { .. } => "exit2",
         DistMessage::Exit { .. } | DistMessage::PayloadExit { .. } => "link_exit",
         DistMessage::GroupLeader { .. } => "group_leader",
+        DistMessage::MonitorP { .. } => "monitor",
+        DistMessage::DemonitorP { .. } => "demonitor",
         _ => "other",
     }
 }
@@ -356,4 +358,19 @@ fn a_retained_front_signal_resumes_before_the_rest_of_the_claim() {
 #[tokio::test]
 async fn link_then_exit_sends_the_link_and_its_exit() {
     assert_wire_order("link_then_exit", false, &["link", "link_exit"]).await;
+}
+
+/// A monitor whose watcher dies in the same slice leaves nothing behind on the
+/// peer: either the exit withdrew the unsent setup, or the setup went out and
+/// its DEMONITOR followed it. The inversion would be a lone or reversed pair.
+#[tokio::test]
+async fn monitor_then_exit_leaves_no_monitor_on_the_peer() {
+    for route in [Route::Primary, Route::Worker] {
+        let mut wire = Wire::new().await;
+        let kinds = wire.observe(route, "monitor_then_exit", false).await;
+        assert!(
+            kinds.is_empty() || kinds == ["monitor", "demonitor"],
+            "monitor_then_exit over {route:?} left {kinds:?} on the wire"
+        );
+    }
 }

@@ -648,9 +648,11 @@ idle window.
 The driver reaches the scheduler's parked outbound work through
 `Scheduler::dist_outbox`, claiming the whole outbox at once. It names no
 process storage: the outbox is resident-independent scheduler state.
-The driver asks two questions that do concern residents, and both are separate
-scheduler methods: whether the process that parked a link or monitor is still
-alive, and the `{nodedown, Node}` fan-out a failed dial owes.
+The driver asks one question that concerns residents, and it is a separate
+scheduler method: the `{nodedown, Node}` fan-out a failed dial owes. It does
+not ask whether the process that parked a link or monitor is still alive: such
+a setup is sent even if its process died in the same slice, because the exit
+queues the matching link-death EXIT or DEMONITOR behind it in production order.
 
 `drive_scheduler_boot_once` preserves that ordering but does not wait for a
 quiet socket. It still services transport ticks and dead-peer checks. This
