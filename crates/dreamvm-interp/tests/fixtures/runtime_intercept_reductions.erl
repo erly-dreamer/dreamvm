@@ -1,8 +1,8 @@
 %% Canonical atom-provider accounting probe.
 %%
 %% `binary_to_atom/1` is Erlang bytecode in OTP 29: its successful path wraps
-%% the `/2` C BIF with `allocate` and a nested `call_ext`. The lexical provider
-%% includes that fixed work, so this fixture makes its admission charge
+%% the `/2` C BIF with `allocate` and a nested `call_ext`. Actual call and
+%% return owners account for that work, so this fixture makes the distinction
 %% observable through `process_info(self(), reductions)`.
 %%
 -module(runtime_intercept_reductions).

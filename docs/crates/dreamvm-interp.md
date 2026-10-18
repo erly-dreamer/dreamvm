@@ -1863,10 +1863,13 @@ or publishing the call trace. Refusal leaves the original argument registers,
 source and clock unchanged. The same owner retains every detach, compiler,
 evaluator and terminal stage; root visitation and refresh project that owner
 without a second authority. Idle processes retain only its absent pointer.
-The canonical `binary_to_atom/1` and `binary_to_existing_atom/1` provider
-rows include two fixed reductions for the allocation and nested `/2` call
-performed by OTP's Erlang wrappers. Admission charges that work once,
-including validation failure. There is no runtime atom intercept. The
+The loaded `binary_to_atom/1` and `binary_to_existing_atom/1` Erlang
+wrappers retain their actual function ingress, nested `/2` call and return.
+There is no native one-argument shortcut or aggregate wrapper declaration.
+The `/2` process-aware emulator leaves add no fixed body debit, matching
+`erl_unicode.c`; their original atom admission, validation, result and GC
+owners remain unchanged. Wrapper use requires ordinary code admission.
+There is no runtime atom intercept. The
 synchronous `statistics/1` counter and run-queue arms remain baseline-only.
 
 `memory/0,1` capture one VM-local snapshot per call. The snapshot visits each

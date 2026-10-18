@@ -829,8 +829,10 @@ while `list_to_atom/1` raises `system_limit`. An absent name also raises
 `badarg` without admitting an atom. The former raw misroute stub is removed.
 The existing real BEAM atom differential
 covers present, absent, and before/after admission cases.
-Selected `erlang:binary_to_atom/{1,2}` and
-`erlang:binary_to_existing_atom/{1,2}` use the process atom-table capability.
+Selected `erlang:binary_to_atom/2` and
+`erlang:binary_to_existing_atom/2` use the process atom-table capability
+without a fixed body debit. Their one-argument forms execute the actual
+loaded Erlang wrappers, retaining the nested call and return accounting.
 They copy at most the 255-character UTF-8 byte bound from a resident binary
 and decode `utf8`/`unicode` or `latin1`. An invalid encoding or absent name on
 the existing path raises `badarg`. An overlong name raises `system_limit` on

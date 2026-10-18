@@ -23,7 +23,9 @@ own charges. Direct `erlang:apply/2,3` calls to canonical BIFs use the
 exported target's call-entry accounting. Calling an apply export through an
 external fun also accounts for its loaded Erlang wrapper. `os:timestamp/0`
 adds no fixed body surcharge; its call entry and allocation work retain
-their own charges.
+their own charges. One-argument binary-to-atom conversions execute their
+loaded Erlang wrappers; those wrappers retain their own entry, nested-call
+and return work, including the saved-call entry distinction.
 
 ## Logging and tracing
 

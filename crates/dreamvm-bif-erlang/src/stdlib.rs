@@ -10296,32 +10296,27 @@ fn selected_binary_to_atom<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
     process: &mut ProcessBifContext<'_>,
-    encoding_argument: Option<usize>,
     existing_only: bool,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let latin1 = if let Some(index) = encoding_argument {
-        match args.with_term_ref(index, |value| value.as_atom()) {
-            Ok(Ok(Some(atom))) => match atom.as_str() {
-                "utf8" | "unicode" => false,
-                "latin1" => true,
-                _ => return selected_atom_conversion_exception(call, ExceptionSpec::Badarg),
-            },
-            Ok(Ok(None)) => return selected_atom_conversion_exception(call, ExceptionSpec::Badarg),
-            Ok(Err(rejection)) => {
-                return selected_atom_conversion_exception(
-                    call,
-                    crate::arith::selected_projection_exception(rejection),
-                );
-            }
-            Err(rejection) => {
-                return selected_atom_conversion_exception(
-                    call,
-                    crate::arith::selected_access_exception(rejection),
-                );
-            }
+    let latin1 = match args.with_term_ref(1, |value| value.as_atom()) {
+        Ok(Ok(Some(atom))) => match atom.as_str() {
+            "utf8" | "unicode" => false,
+            "latin1" => true,
+            _ => return selected_atom_conversion_exception(call, ExceptionSpec::Badarg),
+        },
+        Ok(Ok(None)) => return selected_atom_conversion_exception(call, ExceptionSpec::Badarg),
+        Ok(Err(rejection)) => {
+            return selected_atom_conversion_exception(
+                call,
+                crate::arith::selected_projection_exception(rejection),
+            );
         }
-    } else {
-        false
+        Err(rejection) => {
+            return selected_atom_conversion_exception(
+                call,
+                crate::arith::selected_access_exception(rejection),
+            );
+        }
     };
     let length = match args.with_term_ref(0, |value| value.bitstring_bit_len()) {
         Ok(Ok(Some(bits))) if bits % 8 != 0 => {
@@ -10436,7 +10431,7 @@ fn selected_binary_to_atom<'call>(
     module = "erlang",
     name = "binary_to_atom",
     arity = 2,
-    cost = 1,
+    cost = 0,
     wants_process = true
 )]
 pub fn bif_binary_to_atom_2_selected<'call>(
@@ -10445,28 +10440,7 @@ pub fn bif_binary_to_atom_2_selected<'call>(
     args: BifArgs<'call>,
     process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_binary_to_atom(call, args, process, Some(1), false)
-}
-
-/// Create an atom from a UTF-8 resident binary.
-///
-/// Admission includes the allocate and nested call performed by OTP
-/// `erlang:binary_to_atom/1` before its two-argument conversion.
-
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "binary_to_atom",
-    arity = 1,
-    cost = 3,
-    wants_process = true
-)]
-pub fn bif_binary_to_atom_1_selected<'call>(
-    _caller: &dreamvm_term::Pid,
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-    process: &mut ProcessBifContext<'_>,
-) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_binary_to_atom(call, args, process, None, false)
+    selected_binary_to_atom(call, args, process, false)
 }
 
 /// Resolve a UTF-8 or Latin-1 binary against the process's canonical atom
@@ -10476,7 +10450,7 @@ pub fn bif_binary_to_atom_1_selected<'call>(
     module = "erlang",
     name = "binary_to_existing_atom",
     arity = 2,
-    cost = 1,
+    cost = 0,
     wants_process = true
 )]
 pub fn bif_binary_to_existing_atom_2_selected<'call>(
@@ -10485,29 +10459,7 @@ pub fn bif_binary_to_existing_atom_2_selected<'call>(
     args: BifArgs<'call>,
     process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_binary_to_atom(call, args, process, Some(1), true)
-}
-
-/// Resolve a UTF-8 binary against the process's canonical atom table without
-/// inserting a new name.
-///
-/// Admission includes the allocate and nested call performed by OTP
-/// `erlang:binary_to_existing_atom/1` before its two-argument conversion.
-
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "binary_to_existing_atom",
-    arity = 1,
-    cost = 3,
-    wants_process = true
-)]
-pub fn bif_binary_to_existing_atom_1_selected<'call>(
-    _caller: &dreamvm_term::Pid,
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-    process: &mut ProcessBifContext<'_>,
-) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_binary_to_atom(call, args, process, None, true)
+    selected_binary_to_atom(call, args, process, true)
 }
 
 /// `erlang:atom_to_binary(Atom, Encoding) -> binary()`.

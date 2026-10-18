@@ -1,8 +1,8 @@
 //! Real-BEAM proof for canonical atom-provider accounting.
 //!
 //! OTP 29's `binary_to_atom/1` is an Erlang wrapper around the `/2` C BIF.
-//! DREAM serves both through lexical process providers, so a unit test
-//! of the helper alone could miss a dispatch path that drops the wrapper cost.
+//! DREAM executes that actual wrapper and serves the emulator leaf through
+//! its lexical process provider, retaining the original call and return cost.
 //! This fixture brackets repeated calls with the BEAM-visible reduction count.
 
 #[path = "support/portable_terms.rs"]
@@ -17,6 +17,8 @@ const FIXTURE: &[u8] = include_bytes!("fixtures/runtime_intercept_reductions.bea
 #[test]
 fn binary_to_atom_one_arity_retains_otp_wrapper_cost_from_real_beam() {
     let mut vm = Vm::new();
+    vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("erlang").unwrap())
+        .expect("the actual one-argument Erlang wrapper is admitted");
     vm.load_bytes(FIXTURE).expect("fixture loads");
     let iterations = 100_i64;
     let result = vm
@@ -37,10 +39,9 @@ fn binary_to_atom_one_arity_retains_otp_wrapper_cost_from_real_beam() {
     let two = small_integer(&parts[1]).expect("second reduction delta is an integer");
 
     // There are N recursive iterations plus the base-case conversion. The
-    // `/1` wrapper adds two reductions per conversion, while this fixture's
-    // explicit `/2` form needs one extra `move utf8` instruction per call.
-    // The observable net slope is therefore roughly one reduction per call;
-    // allow a few reductions for measurement-boundary bookkeeping.
+    // `/1` wrapper adds its own function ingress and return per conversion.
+    // Ordinary moves carry no reduction debit. Keep the original lower
+    // bound while allowing measurement-boundary bookkeeping.
     assert!(
         one - two >= iterations - 5,
         "binary_to_atom/1 must retain its two-reduction wrapper slope: one={one}, two={two}"

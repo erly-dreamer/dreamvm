@@ -159,10 +159,8 @@ fn list_to_atom_registration_exists() {
     for (function, arity, cost) in [
         ("list_to_atom", 1, 1),
         ("list_to_existing_atom", 1, 1),
-        ("binary_to_atom", 1, 3),
-        ("binary_to_atom", 2, 1),
-        ("binary_to_existing_atom", 1, 3),
-        ("binary_to_existing_atom", 2, 1),
+        ("binary_to_atom", 2, 0),
+        ("binary_to_existing_atom", 2, 0),
     ] {
         let entry = dreamvm_bif_erlang::SELECTED_PROCESS_BIF_REGISTRY
             .iter()

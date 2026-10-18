@@ -1156,9 +1156,7 @@ pub(crate) fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arit
             if matches!(
                 (func_name, arity),
                 ("list_to_existing_atom", 1)
-                    | ("binary_to_atom", 1)
                     | ("binary_to_atom", 2)
-                    | ("binary_to_existing_atom", 1)
                     | ("binary_to_existing_atom", 2)
             ) {
                 return false;
@@ -1177,9 +1175,7 @@ pub(crate) fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arit
                     | ("delete_module", 1)
                     | ("call_on_load_function", 1)
                     | ("list_to_existing_atom", 1)
-                    | ("binary_to_atom", 1)
                     | ("binary_to_atom", 2)
-                    | ("binary_to_existing_atom", 1)
                     | ("binary_to_existing_atom", 2)
                     | ("system_info", 1)
                     | ("memory", 0)
