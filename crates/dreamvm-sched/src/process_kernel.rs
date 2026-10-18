@@ -57678,13 +57678,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .process()
             .prepare_selected_pending_system_gc()
             .map_err(|_| ())?;
-        let deliveries = self
-            .prepare_running_selected_system_task_replies(
-                task,
-                heap_scope,
-                &pending,
-                std::iter::repeat_n(true, pending.len()),
-            )?;
+        let deliveries = self.prepare_running_selected_system_task_replies(
+            task,
+            heap_scope,
+            &pending,
+            std::iter::repeat_n(true, pending.len()),
+        )?;
         self.process_mut()
             .commit_selected_pending_system_gc(&pending);
         self.commit_running_selected_system_task_replies(deliveries);
@@ -57747,13 +57746,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             internal_results.push(result);
             reductions = reductions.saturating_add(cost);
         }
-        let deliveries = self
-            .prepare_running_selected_system_task_replies(
-                task,
-                heap_scope,
-                &pending,
-                results.iter().copied(),
-            )?;
+        let deliveries = self.prepare_running_selected_system_task_replies(
+            task,
+            heap_scope,
+            &pending,
+            results.iter().copied(),
+        )?;
         let internal = self
             .process_mut()
             .drain_pending_internal_system_code_checks();
@@ -57873,9 +57871,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let request_id = request_ids.next().ok_or(())?;
             deliveries.push(
                 route
-                    .map(|route| {
-                        route.prepare_system_task_reply(request_id, &request.kind, result)
-                    })
+                    .map(|route| route.prepare_system_task_reply(request_id, &request.kind, result))
                     .transpose()
                     .map_err(|_| ())?,
             );
