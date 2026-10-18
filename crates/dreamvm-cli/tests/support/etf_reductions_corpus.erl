@@ -5,13 +5,15 @@
 %% `TERM_TO_BINARY_LOOP_FACTOR` = 32 for encoding), and bumps the process by the
 %% units spent. The probe runs in a process whose heap is large enough that
 %% no collection happens inside it, because OTP also bills collections to the
-%% reduction count and those are not part of the codec's rate.
+%% reduction count and those are not part of the codec's rate. The binary
+%% virtual heap is sized the same way: the encoded binaries are reference
+%% counted, and their accumulated size would otherwise trigger a collection.
 -module(etf_reductions_corpus).
 -export([main/0]).
 
 main() ->
     Parent = self(),
-    spawn_opt(fun() -> run(), Parent ! done end, [{min_heap_size, 4000000}]),
+    spawn_opt(fun() -> run(), Parent ! done end, [{min_heap_size, 4000000}, {min_bin_vheap_size, 400000000}]),
     receive done -> ok end.
 
 shapes() ->
