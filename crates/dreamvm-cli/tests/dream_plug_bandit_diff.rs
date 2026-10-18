@@ -65,26 +65,6 @@ fn fixture_root() -> PathBuf {
         .join("plug_bandit")
 }
 
-/// Recursively copy `src` into `dst`, skipping `_build`/`deps` (each temp dir
-/// provisions its own offline via `mix deps.get` against the pinned `mix.lock`).
-fn copy_tree(src: &Path, dst: &Path) {
-    std::fs::create_dir_all(dst).expect("create dst dir");
-    for entry in std::fs::read_dir(src).expect("read_dir src") {
-        let entry = entry.expect("dir entry");
-        let name = entry.file_name();
-        if name == "_build" || name == "deps" {
-            continue;
-        }
-        let from = entry.path();
-        let to = dst.join(&name);
-        if from.is_dir() {
-            copy_tree(&from, &to);
-        } else {
-            std::fs::copy(&from, &to).expect("copy file");
-        }
-    }
-}
-
 fn prepend_path(dirs: &[PathBuf]) -> std::ffi::OsString {
     let existing = std::env::var_os("PATH").unwrap_or_default();
     let mut joined: Vec<PathBuf> = dirs.to_vec();
@@ -214,7 +194,7 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
 
     // --- oracle: pinned Elixir + OTP via bin/elixir + bin/mix ---
     let oracle_dir = scratch.join("oracle");
-    copy_tree(&fixture_root(), &oracle_dir);
+    support::copy_tree(&fixture_root(), &oracle_dir, &["_build", "deps"]);
     provision(&oracle_dir);
 
     let mut oracle_cmd = Command::new(elixir_bin.join("elixir"));
@@ -252,7 +232,7 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
 
     // --- DREAM: consume the same pinned Elixir .beam set on DREAM's VM ---
     let dream_dir = scratch.join("dream");
-    copy_tree(&fixture_root(), &dream_dir);
+    support::copy_tree(&fixture_root(), &dream_dir, &["_build", "deps"]);
     provision(&dream_dir);
 
     let mut dream_cmd = Command::new(support::dream_bin());

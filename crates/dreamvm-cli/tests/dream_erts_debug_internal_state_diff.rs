@@ -124,16 +124,6 @@ pid_status(N) ->
     end.
 "#;
 
-/// Keep only the probe's verdict lines. C BEAM logs a warning report when
-/// internal state is enabled; that banner is not part of the comparison.
-fn verdicts(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| line.contains(" -> "))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 struct Probe {
     otp_root: PathBuf,
     dir: support::TempDir,
@@ -203,7 +193,7 @@ fn dream_config_function_branches_match_otp() {
         return;
     };
     let oracle = probe.oracle("config_funs");
-    let oracle_verdicts = verdicts(&oracle.combined());
+    let oracle_verdicts = support::verdicts(&oracle.combined(), " -> ");
 
     // State the oracle's claim explicitly. An OTP built WITH
     // `ETS_DBG_FORCE_TRAP` would answer `ok`, and the comparison below would
@@ -215,7 +205,7 @@ fn dream_config_function_branches_match_otp() {
 
     let dream = probe.dream("config_funs");
     assert_eq!(
-        verdicts(&dream.combined()),
+        support::verdicts(&dream.combined(), " -> "),
         oracle_verdicts,
         "DREAM must take the same branch a released C BEAM takes; an `undef` \
          here auto-skips all of ets_SUITE\n=== DREAM ===\n{}\n=== ORACLE ===\n{}",
@@ -234,14 +224,14 @@ fn dream_wait_key_answers_badarg_rather_than_looping() {
     };
     let oracle = probe.oracle("wait_dealloc");
     assert!(
-        verdicts(&oracle.combined()).contains("wait_dealloc -> waited"),
+        support::verdicts(&oracle.combined(), " -> ").contains("wait_dealloc -> waited"),
         "the pinned OTP must support the `wait` internal state; it said:\n{}",
         oracle.combined()
     );
 
     let dream = probe.dream("wait_dealloc");
     assert!(
-        verdicts(&dream.combined()).contains("wait_dealloc -> slept"),
+        support::verdicts(&dream.combined(), " -> ").contains("wait_dealloc -> slept"),
         "an unsupported `wait` must be badarg -- the suite's documented \
          \"this emulator does not have the wait internal state\" path -- not \
          an `undef` the caller retries forever;\n=== DREAM ===\n{}\n\
@@ -260,14 +250,14 @@ fn dream_unknown_get_internal_state_key_answers_badarg_rather_than_looping() {
     };
     let oracle = probe.oracle("pid_status");
     assert!(
-        verdicts(&oracle.combined()).contains("pid_status -> {status,"),
+        support::verdicts(&oracle.combined(), " -> ").contains("pid_status -> {status,"),
         "the pinned OTP must support `{{process_status, Pid}}`; it said:\n{}",
         oracle.combined()
     );
 
     let dream = probe.dream("pid_status");
     assert!(
-        verdicts(&dream.combined()).contains("pid_status -> unavailable"),
+        support::verdicts(&dream.combined(), " -> ").contains("pid_status -> unavailable"),
         "an unknown get_internal_state key must be badarg, not an `undef` the \
          caller retries forever;\n=== DREAM ===\n{}\n=== ORACLE ===\n{}",
         dream.combined(),

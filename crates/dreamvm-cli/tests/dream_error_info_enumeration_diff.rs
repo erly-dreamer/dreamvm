@@ -224,16 +224,6 @@ fn run(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> String {
     )
 }
 
-/// Keep only the probe's own verdict lines, so incidental banner differences
-/// between the engines cannot fail the comparison.
-fn verdicts(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| line.contains("=>"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[test]
 fn dream_bif_error_info_maps_match_otp() {
     let Some(otp_root) = otp_root() else {
@@ -244,7 +234,7 @@ fn dream_bif_error_info_maps_match_otp() {
     support::erlc(&erlc, &dir, &[("dream_error_info_probe", PROBE_SRC)]);
 
     let oracle = run(otp_root.join("bin").join("erl"), false, &otp_root, &dir);
-    let oracle_verdicts = verdicts(&oracle);
+    let oracle_verdicts = support::verdicts(&oracle, "=>");
 
     // State the oracle's own claim explicitly, so a future OTP that stopped
     // attaching a marker or a cause fails here rather than quietly turning the
@@ -274,7 +264,7 @@ fn dream_bif_error_info_maps_match_otp() {
 
     let dream = run(support::dream_bin(), true, &otp_root, &dir);
     assert_eq!(
-        verdicts(&dream),
+        support::verdicts(&dream, "=>"),
         oracle_verdicts,
         "DREAM's BIF `error_info` maps must match OTP.\nDREAM raw output:\n{dream}"
     );

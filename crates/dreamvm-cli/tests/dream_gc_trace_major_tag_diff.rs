@@ -136,27 +136,12 @@ fn write_probe_escript() -> TempFile {
     executable_tempfile("gc-trace-major-tag", ".escript", src)
 }
 
-/// Keep only the `key=value` probe lines, in order.
-fn probe_lines(stdout: &str) -> String {
-    let mut out = String::new();
-    for line in stdout.lines() {
-        let t = line.trim();
-        if let Some((key, _)) = t.split_once('=')
-            && !key.is_empty()
-            && key
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        {
-            out.push_str(t);
-            out.push('\n');
-        }
-    }
-    out
-}
-
 fn run(cmd: &mut Command) -> String {
     let out = cmd.output().expect("spawn probe");
-    probe_lines(&String::from_utf8_lossy(&out.stdout))
+    support::tagged_lines(&String::from_utf8_lossy(&out.stdout), '=')
+        .into_iter()
+        .map(|line| line + "\n")
+        .collect::<String>()
 }
 
 #[test]

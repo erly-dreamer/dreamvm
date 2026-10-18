@@ -126,15 +126,6 @@ fn run(mut command: Command) -> String {
     )
 }
 
-fn verdicts(output: &str) -> String {
-    output
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.contains(" -> "))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[test]
 fn selected_code_stick_module_matches_pinned_otp() {
     let Some(otp_root) = otp_root() else {
@@ -149,7 +140,7 @@ fn selected_code_stick_module_matches_pinned_otp() {
         &otp_root,
         &code_dir,
     ));
-    let oracle_verdicts = verdicts(&oracle);
+    let oracle_verdicts = support::verdicts(&oracle, " -> ");
     for expected in [
         "loaded_first -> {module,dream_code_stick_loaded_target}",
         "loaded_stick -> true",
@@ -176,7 +167,7 @@ fn selected_code_stick_module_matches_pinned_otp() {
 
     let dream = run(command(support::dream_bin(), true, &otp_root, &code_dir));
     assert_eq!(
-        verdicts(&dream),
+        support::verdicts(&dream, " -> "),
         oracle_verdicts,
         "code sticky-module behavior must match OTP\n=== DREAM ===\n{dream}\n=== OTP ===\n{oracle}",
     );

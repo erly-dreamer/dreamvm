@@ -177,16 +177,6 @@ callee(X) ->
     end.
 "#;
 
-/// Keep only the probe's own verdict lines, so banner and logging differences
-/// between the engines cannot fail the comparison.
-fn verdicts(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| line.contains("->"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn run(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> String {
     let mut command = Command::new(binary);
     if dream {
@@ -225,7 +215,7 @@ fn dream_charges_reductions_per_call_like_otp() {
     );
 
     let oracle = run(otp_root.join("bin").join("erl"), false, &otp_root, &dir);
-    let oracle_verdicts = verdicts(&oracle);
+    let oracle_verdicts = support::verdicts(&oracle, "->");
 
     // State the oracle's own claims, so the comparison below cannot pass by
     // pinning DREAM to an OTP that moved. The shape is the whole point: nine
@@ -258,7 +248,7 @@ fn dream_charges_reductions_per_call_like_otp() {
     }
 
     let dream_output = run(support::dream_bin(), true, &otp_root, &dir);
-    let dream_verdicts = verdicts(&dream_output);
+    let dream_verdicts = support::verdicts(&dream_output, "->");
 
     // Both engines charge the collector's own work on top of the dispatch
     // model, and a collection can fall in one arm of the slope but not the

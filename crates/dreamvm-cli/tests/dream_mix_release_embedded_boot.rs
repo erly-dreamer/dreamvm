@@ -52,25 +52,6 @@ fn fixture_root() -> PathBuf {
         .join("release_probe")
 }
 
-/// Recursively copy `src` into `dst`, skipping `_build`/`deps`.
-fn copy_tree(src: &Path, dst: &Path) {
-    std::fs::create_dir_all(dst).expect("create dst dir");
-    for entry in std::fs::read_dir(src).expect("read_dir src") {
-        let entry = entry.expect("dir entry");
-        let name = entry.file_name();
-        if name == "_build" || name == "deps" {
-            continue;
-        }
-        let from = entry.path();
-        let to = dst.join(&name);
-        if from.is_dir() {
-            copy_tree(&from, &to);
-        } else {
-            std::fs::copy(&from, &to).expect("copy file");
-        }
-    }
-}
-
 /// The active release version dir under `<rel>/releases/<vsn>`.
 struct Release {
     /// `<rel>` root (contains `bin/`, `lib/`, `releases/`).
@@ -96,7 +77,7 @@ fn build_release_with_erts(
     include_erts: bool,
 ) -> Release {
     let proj = work.join("relprobe");
-    copy_tree(&fixture_root(), &proj);
+    support::copy_tree(&fixture_root(), &proj, &["_build", "deps"]);
     if !include_erts {
         let manifest = proj.join("mix.exs");
         let source = std::fs::read_to_string(&manifest).expect("read release fixture manifest");

@@ -24,19 +24,6 @@ fn native_fixture_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/supervised-counter/native/counter")
 }
 
-fn copy_tree(source: &Path, destination: &Path) {
-    std::fs::create_dir_all(destination).expect("create fixture directory");
-    for entry in std::fs::read_dir(source).expect("read fixture directory") {
-        let entry = entry.expect("read fixture entry");
-        let target = destination.join(entry.file_name());
-        if entry.file_type().expect("inspect fixture entry").is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).expect("copy fixture file");
-        }
-    }
-}
-
 fn mise_output(args: &[&str]) -> String {
     let output = std::process::Command::new("mise")
         .args(args)
@@ -141,7 +128,7 @@ fn host_path_with_beam_tool_traps(workspace: &Path, producer_tools: &Path) -> st
 #[test]
 fn gleam_locked_shipment_matches_otp() {
     let workspace = tempdir("gleam-locked-shipment");
-    copy_tree(&fixture_root().join("gleam"), &workspace);
+    support::copy_tree(&fixture_root().join("gleam"), &workspace, &[]);
     let project = workspace.join("app");
     let lock_before = std::fs::read(project.join("manifest.toml")).unwrap();
     let exported = assert_cmd::Command::new(pinned_gleam())
@@ -211,10 +198,14 @@ fn gleam_locked_shipment_matches_otp() {
 fn every_application_source_builds_one_executable_without_build_inputs() {
     let workspace = tempdir("beam-projects-build");
     let source = workspace.join("source");
-    copy_tree(&fixture_root(), &source.join("build-projects"));
-    copy_tree(&mix_fixture_root(), &source.join("mix"));
-    copy_tree(&application_fixture_root(), &source.join("applications"));
-    copy_tree(&native_fixture_root(), &source.join("native"));
+    support::copy_tree(&fixture_root(), &source.join("build-projects"), &[]);
+    support::copy_tree(&mix_fixture_root(), &source.join("mix"), &[]);
+    support::copy_tree(
+        &application_fixture_root(),
+        &source.join("applications"),
+        &[],
+    );
+    support::copy_tree(&native_fixture_root(), &source.join("native"), &[]);
 
     let tools = workspace.join("tools");
     std::fs::create_dir_all(&tools).expect("create tool directory");

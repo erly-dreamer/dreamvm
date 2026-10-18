@@ -12,19 +12,6 @@ fn fixture_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mix_producer")
 }
 
-fn copy_tree(source: &Path, destination: &Path) {
-    std::fs::create_dir_all(destination).unwrap();
-    for entry in std::fs::read_dir(source).unwrap() {
-        let entry = entry.unwrap();
-        let target = destination.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
-
 fn write_ambient_mix_state(project: &Path) {
     let ebin = project.join("_build/prod/lib/ambient_state/ebin");
     std::fs::create_dir_all(&ebin).unwrap();
@@ -42,7 +29,7 @@ fn write_ambient_mix_state(project: &Path) {
 fn assembled_binary_runs_a_locked_mix_application_graph_without_build_inputs() {
     let workspace = tempdir("mix-producer-build");
     let project = workspace.join("source");
-    copy_tree(&fixture_root(), &project);
+    support::copy_tree(&fixture_root(), &project, &[]);
     write_ambient_mix_state(&project);
     let manifest = workspace.join("dream.build.toml");
     let output = workspace.join("dist/dreamvm");

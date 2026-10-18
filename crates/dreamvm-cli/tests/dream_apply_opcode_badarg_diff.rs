@@ -115,15 +115,6 @@ fn run(mut command: Command) -> String {
     )
 }
 
-fn verdicts(output: &str) -> String {
-    output
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.contains(" -> "))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[test]
 fn apply_opcode_badarg_frames_match_pinned_otp() {
     let Some(otp_root) = otp_root() else {
@@ -139,7 +130,7 @@ fn apply_opcode_badarg_frames_match_pinned_otp() {
         &otp_root,
         &dir,
     ));
-    let oracle_verdicts = verdicts(&oracle);
+    let oracle_verdicts = support::verdicts(&oracle, " -> ");
     for expected in [
         "tail_bad_module -> {erlang,apply,[42,foo,[x]],[{error_info,#{module => erl_erts_errors}}],{dream_apply_badarg_probe,tail,3}}",
         "tail_bad_function -> {erlang,apply,[erlang,42,[x]],[{error_info,#{module => erl_erts_errors}}],{dream_apply_badarg_probe,tail,3}}",
@@ -155,7 +146,7 @@ fn apply_opcode_badarg_frames_match_pinned_otp() {
     {
         let dream = run(command(support::dream_bin(), true, &otp_root, &dir));
         assert_eq!(
-            verdicts(&dream),
+            support::verdicts(&dream, " -> "),
             oracle_verdicts,
             "Apply and ApplyLast badarg frames must match OTP\n\
              === DREAM ===\n{dream}\n=== ORACLE ===\n{oracle}",

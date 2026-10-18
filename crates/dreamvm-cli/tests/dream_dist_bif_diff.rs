@@ -158,7 +158,10 @@ fn run_otp(otp_root: &Path, script: &Path) -> String {
         .arg(script)
         .output()
         .expect("spawn OTP escript");
-    probe_lines(&String::from_utf8_lossy(&out.stdout))
+    support::tagged_lines(&String::from_utf8_lossy(&out.stdout), '=')
+        .into_iter()
+        .map(|line| line + "\n")
+        .collect::<String>()
 }
 
 /// Stdout of `dreamvm escript <script>`, filtered to the probe lines.
@@ -170,24 +173,10 @@ fn run_dream(otp_root: &Path, script: &Path) -> String {
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn dreamvm escript");
-    probe_lines(&String::from_utf8_lossy(&out.stdout))
-}
-
-/// Keep only the deterministic `key=value` probe lines, in order.
-fn probe_lines(stdout: &str) -> String {
-    let mut out = String::new();
-    for line in stdout.lines() {
-        if let Some((key, _)) = line.split_once('=')
-            && !key.is_empty()
-            && key
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out
+    support::tagged_lines(&String::from_utf8_lossy(&out.stdout), '=')
+        .into_iter()
+        .map(|line| line + "\n")
+        .collect::<String>()
 }
 
 /// The cross-node spawn / monitor / send BIF battery: DREAM's stdout must equal

@@ -162,16 +162,6 @@ fn run(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> String {
     )
 }
 
-/// Keep only the probe's own verdict lines, so incidental banner differences
-/// between the engines cannot fail the comparison.
-fn verdicts(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| line.contains('='))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[test]
 fn dream_traced_match_context_argument_matches_otp() {
     let Some(otp_root) = otp_root() else {
@@ -182,7 +172,7 @@ fn dream_traced_match_context_argument_matches_otp() {
     support::erlc(&erlc, &dir, &[("dream_trace_ctx_probe", PROBE_SRC)]);
 
     let oracle = run(otp_root.join("bin").join("erl"), false, &otp_root, &dir);
-    let oracle_verdicts = verdicts(&oracle);
+    let oracle_verdicts = support::verdicts(&oracle, "=");
 
     // State the oracle's own claim explicitly, on the SECOND `bs_sum_a` call --
     // the first still carries the caller's original binary, so it would agree
@@ -214,7 +204,7 @@ fn dream_traced_match_context_argument_matches_otp() {
 
     let dream = run(support::dream_bin(), true, &otp_root, &dir);
     assert_eq!(
-        verdicts(&dream),
+        support::verdicts(&dream, "="),
         oracle_verdicts,
         "a traced call whose argument register holds a live match context must \
          publish the same ordinary bitstring OTP publishes, to the tracer and to \

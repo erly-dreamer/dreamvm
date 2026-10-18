@@ -266,16 +266,6 @@ main() ->
     halt(0).
 "#;
 
-/// Keep only the probe's own verdict lines, so banner or logging differences
-/// between the engines cannot fail the comparison.
-fn verdicts(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| line.contains("->"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn disassemble_probe(erl: &Path, beam: &Path) -> String {
     let eval = format!(
         concat!(
@@ -368,7 +358,7 @@ fn dream_map_semantics_match_otp() {
     );
 
     let oracle = run(otp_root.join("bin").join("erl"), false, &otp_root, &dir);
-    let oracle_verdicts = verdicts(&oracle);
+    let oracle_verdicts = support::verdicts(&oracle, "->");
 
     // State the oracle's own claims explicitly. Without this the comparison
     // below would still pass if OTP changed, while silently pinning something
@@ -421,7 +411,7 @@ fn dream_map_semantics_match_otp() {
     }
 
     let dream = run(support::dream_bin(), true, &otp_root, &dir);
-    let dream_verdicts = verdicts(&dream);
+    let dream_verdicts = support::verdicts(&dream, "->");
     assert_eq!(
         dream_verdicts, oracle_verdicts,
         "DREAM's map ordering, iteration consistency, and sharing fast paths \

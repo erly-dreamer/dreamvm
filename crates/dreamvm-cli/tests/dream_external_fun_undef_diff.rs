@@ -144,16 +144,6 @@ const HANDLER_SRC: &str = r#"-module(dream_extfun_handler).
 '$handle_undefined_function'(F, Args) -> {handled, F, Args}.
 "#;
 
-/// Keep only the probe's own verdict lines, so incidental banner or logging
-/// differences between the two engines cannot fail the comparison.
-fn verdicts(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| line.contains("->"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Command {
     let mut command = Command::new(binary);
     if dream {
@@ -193,7 +183,7 @@ fn dream_external_fun_misses_match_otp() {
     // State the oracle's claim explicitly. If a future OTP stopped reporting
     // these as `undef`, the comparison below would still pass while silently
     // testing something else.
-    let oracle_verdicts = verdicts(&oracle.combined());
+    let oracle_verdicts = support::verdicts(&oracle.combined(), "->");
     for expected in [
         "fun_to_list_external -> fun erlang:abs/1",
         "fun_to_list_quoted -> fun 'a-esc':'b-esc'/1",
@@ -230,7 +220,7 @@ fn dream_external_fun_misses_match_otp() {
         dream.combined()
     );
     assert_eq!(
-        verdicts(&dream.combined()),
+        support::verdicts(&dream.combined(), "->"),
         oracle_verdicts,
         "every `fun M:F/A` miss must answer exactly as OTP does\n\
          === DREAM ===\n{}\n=== ORACLE ===\n{}",

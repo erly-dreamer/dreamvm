@@ -161,15 +161,6 @@ fn run(mut command: Command) -> String {
     )
 }
 
-fn verdicts(output: &str) -> String {
-    output
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.contains(" -> "))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[test]
 fn call_fun_badarg_frames_match_pinned_otp() {
     let Some(otp_root) = otp_root() else {
@@ -185,7 +176,7 @@ fn call_fun_badarg_frames_match_pinned_otp() {
         &otp_root,
         &dir,
     ));
-    let oracle_verdicts = verdicts(&oracle);
+    let oracle_verdicts = support::verdicts(&oracle, " -> ");
     for expected in [
         "call_fun_tail_badfun -> {badfun,not_a_fun,{dream_call_fun_badarg_probe,generic_tail,2}}",
         "call_fun_nontail_badfun -> {badfun,not_a_fun,{dream_call_fun_badarg_probe,generic_non_tail,2}}",
@@ -207,7 +198,7 @@ fn call_fun_badarg_frames_match_pinned_otp() {
     {
         let dream = run(command(support::dream_bin(), true, &otp_root, &dir));
         assert_eq!(
-            verdicts(&dream),
+            support::verdicts(&dream, " -> "),
             oracle_verdicts,
             "CallFun badarg frames and closure values must match OTP\n\
              === DREAM ===\n{dream}\n=== ORACLE ===\n{oracle}",

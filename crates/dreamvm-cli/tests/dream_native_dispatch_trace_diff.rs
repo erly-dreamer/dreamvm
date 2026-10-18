@@ -177,16 +177,6 @@ fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Com
     command
 }
 
-/// Keep only the probe's own verdict lines, so banner or logging differences
-/// between the two engines cannot fail the comparison.
-fn verdicts(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| line.contains(" -> "))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn run(mut command: Command) -> String {
     let out = command.output().expect("run probe");
     format!(
@@ -214,7 +204,7 @@ fn a_traced_function_is_reported_however_dispatch_reached_it() {
         &otp_root,
         &dir,
     ));
-    let oracle = verdicts(&oracle_text);
+    let oracle = support::verdicts(&oracle_text, " -> ");
 
     // State the oracle's own claim, so a future OTP that changed one of these
     // semantics fails here rather than letting the comparison below pass while
@@ -245,7 +235,7 @@ fn a_traced_function_is_reported_however_dispatch_reached_it() {
 
     let dream = run(erl_command(support::dream_bin(), true, &otp_root, &dir));
     assert_eq!(
-        verdicts(&dream),
+        support::verdicts(&dream, " -> "),
         oracle,
         "a traced function must be reported however dispatch reached it\
          \n=== DREAM ===\n{dream}\n=== ORACLE ===\n{oracle_text}"

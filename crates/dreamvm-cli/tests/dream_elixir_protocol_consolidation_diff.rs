@@ -77,25 +77,6 @@ fn fixture_root() -> PathBuf {
         .join("proto_cons")
 }
 
-/// Recursively copy `src` into `dst`, skipping `_build`/`deps`.
-fn copy_tree(src: &Path, dst: &Path) {
-    std::fs::create_dir_all(dst).expect("create dst dir");
-    for entry in std::fs::read_dir(src).expect("read_dir src") {
-        let entry = entry.expect("dir entry");
-        let name = entry.file_name();
-        if name == "_build" || name == "deps" {
-            continue;
-        }
-        let from = entry.path();
-        let to = dst.join(&name);
-        if from.is_dir() {
-            copy_tree(&from, &to);
-        } else {
-            std::fs::copy(&from, &to).expect("copy file");
-        }
-    }
-}
-
 /// Build a `PATH` value with `prefixes` (in order) ahead of the inherited one.
 fn prepend_path(prefixes: &[PathBuf]) -> std::ffi::OsString {
     let mut joined: Vec<PathBuf> = prefixes.to_vec();
@@ -159,7 +140,7 @@ fn dream_protocol_consolidation_matches_otp() {
 
     // --- oracle: pinned Elixir + OTP ---
     let oracle_dir = scratch.join("oracle");
-    copy_tree(&fixture_root(), &oracle_dir);
+    support::copy_tree(&fixture_root(), &oracle_dir, &["_build", "deps"]);
     std::fs::write(oracle_dir.join(probe_rel), PROBE).expect("write oracle probe");
 
     let mut o_run = Command::new(elixir_bin.join("elixir"));
@@ -185,7 +166,7 @@ fn dream_protocol_consolidation_matches_otp() {
 
     // --- DREAM: same pinned Elixir .beam set on DREAM's VM ---
     let dream_dir = scratch.join("dream");
-    copy_tree(&fixture_root(), &dream_dir);
+    support::copy_tree(&fixture_root(), &dream_dir, &["_build", "deps"]);
     std::fs::write(dream_dir.join(probe_rel), PROBE).expect("write dream probe");
 
     let mut d_run = Command::new(support::dream_bin());

@@ -121,7 +121,7 @@ rt_b(X) -> X.
 rt_driver() -> _ = rt_a(1), ok.
 
 %% `~w`, not `~p`: the pretty-printer breaks a long term across lines and
-%% `verdicts()` on the Rust side keeps one line per verdict.
+%% `support::verdicts(, " -> ")` on the Rust side keeps one line per verdict.
 line(Label, Value) -> io:format("~s -> ~w~n", [Label, Value]).
 
 collect(Acc) ->
@@ -203,16 +203,6 @@ fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Com
     command
 }
 
-/// Keep only the probe's own verdict lines, so banner or logging differences
-/// between the two engines cannot fail the comparison.
-fn verdicts(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| line.contains(" -> "))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn run(mut command: Command) -> String {
     let out = command.output().expect("run probe");
     format!(
@@ -238,7 +228,7 @@ fn the_caller_action_reports_the_frame_a_tail_call_did_not_consume() {
         &otp_root,
         &dir,
     ));
-    let oracle = verdicts(&oracle_text);
+    let oracle = support::verdicts(&oracle_text, " -> ");
 
     // State the oracle's own claim, so a future OTP that changed this semantics
     // fails here rather than letting the comparison below pass while silently
@@ -273,7 +263,7 @@ fn the_caller_action_reports_the_frame_a_tail_call_did_not_consume() {
 
     let dream = run(erl_command(support::dream_bin(), true, &otp_root, &dir));
     assert_eq!(
-        verdicts(&dream),
+        support::verdicts(&dream, " -> "),
         oracle,
         "`{{caller}}` must name the frame a tail call did not consume\
          \n=== DREAM ===\n{dream}\n=== ORACLE ===\n{oracle_text}"

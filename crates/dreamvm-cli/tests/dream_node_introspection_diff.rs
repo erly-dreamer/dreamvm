@@ -127,7 +127,10 @@ fn run_otp(otp_root: &Path, script: &Path) -> String {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    probe_lines(&String::from_utf8_lossy(&out.stdout))
+    support::tagged_lines(&String::from_utf8_lossy(&out.stdout), '=')
+        .into_iter()
+        .map(|line| line + "\n")
+        .collect::<String>()
 }
 
 /// Stdout of `dreamvm escript <script>`, filtered to the probe lines. `RUST_LOG=
@@ -148,28 +151,10 @@ fn run_dream(otp_root: &Path, script: &Path) -> String {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    probe_lines(&String::from_utf8_lossy(&out.stdout))
-}
-
-/// Keep only the deterministic `key=value` probe lines, in order. Drops any
-/// blank lines or supervisor/error reports that a substrate gap (e.g. the
-/// `inet_gethost_native` port on a headless host) might emit -- those are
-/// orthogonal to the node/cookie contract under test.
-fn probe_lines(stdout: &str) -> String {
-    let mut out = String::new();
-    for line in stdout.lines() {
-        // A probe line is `<lowercase-key>=<value>` with no leading whitespace.
-        if let Some((key, _)) = line.split_once('=')
-            && !key.is_empty()
-            && key
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out
+    support::tagged_lines(&String::from_utf8_lossy(&out.stdout), '=')
+        .into_iter()
+        .map(|line| line + "\n")
+        .collect::<String>()
 }
 
 /// The full node/distribution/cookie introspection battery: DREAM's stdout must

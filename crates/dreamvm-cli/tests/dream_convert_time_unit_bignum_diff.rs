@@ -94,16 +94,6 @@ fn run(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> String {
     )
 }
 
-/// Keep only the probe's own verdict lines, so incidental banner differences
-/// between the engines cannot fail the comparison.
-fn verdicts(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| line.contains("->"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[test]
 fn dream_convert_time_unit_matches_otp_past_i64() {
     let Some(otp_root) = otp_root() else {
@@ -114,7 +104,7 @@ fn dream_convert_time_unit_matches_otp_past_i64() {
     support::erlc(&erlc, &dir, &[("dream_ctu_probe", PROBE_SRC)]);
 
     let oracle = run(otp_root.join("bin").join("erl"), false, &otp_root, &dir);
-    let oracle_verdicts = verdicts(&oracle);
+    let oracle_verdicts = support::verdicts(&oracle, "->");
 
     // State the oracle's own claim explicitly, so this file keeps testing what
     // it says it tests even if a future OTP narrows `time_unit()`.
@@ -136,7 +126,7 @@ fn dream_convert_time_unit_matches_otp_past_i64() {
 
     let dream = run(support::dream_bin(), true, &otp_root, &dir);
     assert_eq!(
-        verdicts(&dream),
+        support::verdicts(&dream, "->"),
         oracle_verdicts,
         "convert_time_unit/3 must accept the same time-unit domain OTP accepts, \
          including a frequency past i64, and floor negatives the same way.\n\

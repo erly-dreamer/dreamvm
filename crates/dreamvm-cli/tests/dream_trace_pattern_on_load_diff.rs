@@ -304,16 +304,6 @@ fn erl_command(
     command
 }
 
-/// Keep only the probe's own verdict lines, so banner or logging differences
-/// between the two engines cannot fail the comparison.
-fn verdicts(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| line.contains(" -> "))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn run(mut command: Command) -> String {
     let out = command.output().expect("run probe");
     format!(
@@ -345,7 +335,7 @@ fn an_on_load_pattern_covers_the_modules_loaded_after_it() {
         "dream_onload_probe",
         &probe_arg,
     ));
-    let oracle = verdicts(&oracle_text);
+    let oracle = support::verdicts(&oracle_text, " -> ");
 
     // State the oracle's own claim, so a future OTP that changed one of these
     // semantics fails here rather than letting the comparison below pass while
@@ -384,7 +374,7 @@ fn an_on_load_pattern_covers_the_modules_loaded_after_it() {
         &probe_arg,
     ));
     assert_eq!(
-        verdicts(&dream),
+        support::verdicts(&dream, " -> "),
         oracle,
         "an on_load pattern must cover the code loaded after it\
          \n=== DREAM ===\n{dream}\n=== ORACLE ===\n{oracle_text}"
@@ -409,7 +399,7 @@ fn trace_info_on_load_reads_back_the_merged_request() {
         "dream_onload_info_probe",
         &dir,
     ));
-    let oracle = verdicts(&oracle_text);
+    let oracle = support::verdicts(&oracle_text, " -> ");
 
     for expected in [
         // Nothing installed: every item answers `false`, including `all` and an
@@ -467,7 +457,7 @@ fn trace_info_on_load_reads_back_the_merged_request() {
         &dir,
     ));
     assert_eq!(
-        verdicts(&dream),
+        support::verdicts(&dream, " -> "),
         oracle,
         "trace_info(on_load, Item) must read back the merged request\
          \n=== DREAM ===\n{dream}\n=== ORACLE ===\n{oracle_text}"
@@ -499,7 +489,7 @@ fn an_on_load_pattern_reaches_a_module_with_an_on_load_hook() {
         "dream_onload_hook_probe",
         &probe_arg,
     ));
-    let oracle = verdicts(&oracle_text);
+    let oracle = support::verdicts(&oracle_text, " -> ");
 
     for expected in [
         "a_not_loaded_yet -> true",
@@ -529,7 +519,7 @@ fn an_on_load_pattern_reaches_a_module_with_an_on_load_hook() {
         &probe_arg,
     ));
     assert_eq!(
-        verdicts(&dream),
+        support::verdicts(&dream, " -> "),
         oracle,
         "an on_load pattern must reach a module with an `-on_load` hook the same way\
          \n=== DREAM ===\n{dream}\n=== ORACLE ===\n{oracle_text}"

@@ -85,15 +85,6 @@ fn run(mut command: Command) -> String {
     )
 }
 
-fn verdicts(output: &str) -> String {
-    output
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.contains(" -> "))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[test]
 fn selected_code_where_is_file_matches_pinned_otp() {
     let Some(otp_root) = otp_root() else {
@@ -110,7 +101,7 @@ fn selected_code_where_is_file_matches_pinned_otp() {
         &otp_root,
         &code_dir,
     ));
-    let oracle_verdicts = verdicts(&oracle);
+    let oracle_verdicts = support::verdicts(&oracle, " -> ");
     for expected in [
         "present -> \"dream_where_marker.app\"",
         "beam -> \"dream_code_where_is_file_probe.beam\"",
@@ -127,7 +118,7 @@ fn selected_code_where_is_file_matches_pinned_otp() {
 
     let dream = run(command(support::dream_bin(), true, &otp_root, &code_dir));
     assert_eq!(
-        verdicts(&dream),
+        support::verdicts(&dream, " -> "),
         oracle_verdicts,
         "code:where_is_file/1 must match OTP\n=== DREAM ===\n{dream}\n=== OTP ===\n{oracle}",
     );

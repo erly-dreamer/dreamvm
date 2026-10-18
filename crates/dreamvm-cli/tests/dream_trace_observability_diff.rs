@@ -514,29 +514,15 @@ fn write_probe_escript() -> TempFile {
     executable_tempfile("trace-obs", ".escript", src)
 }
 
-/// Keep only the deterministic `key=value` probe lines, in order.
-fn probe_lines(stdout: &str) -> String {
-    let mut out = String::new();
-    for line in stdout.lines() {
-        if let Some((key, _)) = line.split_once('=')
-            && !key.is_empty()
-            && key
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out
-}
-
 fn run_otp(otp_root: &Path, script: &Path) -> String {
     let out = Command::new(support::tool_bin(otp_root, "escript"))
         .arg(script)
         .output()
         .expect("spawn OTP escript");
-    probe_lines(&String::from_utf8_lossy(&out.stdout))
+    support::tagged_lines(&String::from_utf8_lossy(&out.stdout), '=')
+        .into_iter()
+        .map(|line| line + "\n")
+        .collect::<String>()
 }
 
 fn run_dream(otp_root: &Path, script: &Path) -> String {
@@ -547,7 +533,10 @@ fn run_dream(otp_root: &Path, script: &Path) -> String {
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn dreamvm escript");
-    probe_lines(&String::from_utf8_lossy(&out.stdout))
+    support::tagged_lines(&String::from_utf8_lossy(&out.stdout), '=')
+        .into_iter()
+        .map(|line| line + "\n")
+        .collect::<String>()
 }
 
 /// The observability-surface battery: DREAM's stdout must equal OTP-29's, line

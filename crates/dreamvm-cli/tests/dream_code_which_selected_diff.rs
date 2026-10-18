@@ -90,15 +90,6 @@ fn run(mut command: Command) -> String {
     )
 }
 
-fn verdicts(output: &str) -> String {
-    output
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.contains(" -> "))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[test]
 fn selected_code_which_matches_pinned_otp() {
     let Some(otp_root) = otp_root() else {
@@ -126,7 +117,7 @@ fn selected_code_which_matches_pinned_otp() {
         &code_dir,
         &bytes_dir,
     ));
-    let oracle_verdicts = verdicts(&oracle);
+    let oracle_verdicts = support::verdicts(&oracle, " -> ");
     for expected in [
         "preloaded -> preloaded",
         "loaded_path -> \"dream_code_which_probe.beam\"",
@@ -149,7 +140,7 @@ fn selected_code_which_matches_pinned_otp() {
         &bytes_dir,
     ));
     assert_eq!(
-        verdicts(&dream),
+        support::verdicts(&dream, " -> "),
         oracle_verdicts,
         "code:which/1 must match OTP\n=== DREAM ===\n{dream}\n=== OTP ===\n{oracle}",
     );

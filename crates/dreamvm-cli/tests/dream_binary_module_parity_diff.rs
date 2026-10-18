@@ -217,22 +217,6 @@ fn run(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> String {
     )
 }
 
-/// Keep only the probe's own verdict lines, so incidental banner differences
-/// between the engines cannot fail the comparison.
-///
-/// No normalisation beyond that is needed, and deliberately so: the probe never
-/// prints a term whose text varies run to run. The `error_info` list drops the
-/// suite's `{bm, make_ref()}` entries, whose rendering embeds a fresh
-/// `#Ref<...>` every run, and the tag-mismatch checks report only the exception
-/// class. A scrubber would be a place for a real divergence to hide.
-fn verdicts(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| line.contains("->"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[test]
 fn dream_binary_module_validation_and_error_info_match_otp() {
     let Some(otp_root) = otp_root() else {
@@ -243,7 +227,7 @@ fn dream_binary_module_validation_and_error_info_match_otp() {
     support::erlc(&erlc, &dir, &[("dream_binary_module_probe", PROBE_SRC)]);
 
     let oracle = run(otp_root.join("bin").join("erl"), false, &otp_root, &dir);
-    let oracle_verdicts = verdicts(&oracle);
+    let oracle_verdicts = support::verdicts(&oracle, "->");
 
     // State the oracle's own claim explicitly, so a future OTP that stopped
     // rejecting the mismatched tag or stopped attaching the stdlib marker fails
@@ -270,7 +254,7 @@ fn dream_binary_module_validation_and_error_info_match_otp() {
 
     let dream = run(support::dream_bin(), true, &otp_root, &dir);
     assert_eq!(
-        verdicts(&dream),
+        support::verdicts(&dream, "->"),
         oracle_verdicts,
         "DREAM's `binary` validation and error_info must match OTP.\n\
          DREAM raw output:\n{dream}"

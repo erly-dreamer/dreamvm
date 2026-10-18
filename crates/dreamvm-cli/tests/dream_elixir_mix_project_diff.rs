@@ -51,25 +51,6 @@ fn fixture_root_named(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// Recursively copy `src` into `dst`, skipping `_build`/`deps` if present.
-fn copy_tree(src: &Path, dst: &Path) {
-    std::fs::create_dir_all(dst).expect("create dst dir");
-    for entry in std::fs::read_dir(src).expect("read_dir src") {
-        let entry = entry.expect("dir entry");
-        let name = entry.file_name();
-        if name == "_build" || name == "deps" {
-            continue;
-        }
-        let from = entry.path();
-        let to = dst.join(&name);
-        if from.is_dir() {
-            copy_tree(&from, &to);
-        } else {
-            std::fs::copy(&from, &to).expect("copy file");
-        }
-    }
-}
-
 /// Wall-clock ceiling for the DREAM leg of the otp_zoo `mix test` differential.
 ///
 /// This leg compiles five Elixir modules on DREAM's own VM and then runs the
@@ -109,7 +90,7 @@ fn dream_mix_test_otp_zoo_matches_oracle() {
 
     // --- oracle: pinned Elixir + OTP via bin/elixir + bin/mix ---
     let oracle_dir = scratch.join("oracle");
-    copy_tree(&fixture_root(), &oracle_dir);
+    support::copy_tree(&fixture_root(), &oracle_dir, &["_build", "deps"]);
 
     let elixir_bin = elixir_root.join("bin");
     let mut oracle_cmd = Command::new(elixir_bin.join("elixir"));
@@ -143,7 +124,7 @@ fn dream_mix_test_otp_zoo_matches_oracle() {
 
     // --- DREAM: consume the same pinned Elixir .beam set on DREAM's VM ---
     let dream_dir = scratch.join("dream");
-    copy_tree(&fixture_root(), &dream_dir);
+    support::copy_tree(&fixture_root(), &dream_dir, &["_build", "deps"]);
 
     let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
@@ -244,7 +225,7 @@ fn dream_mix_keeps_eex_on_code_path_matching_oracle() {
     let dream_timeout = support::scaled(Duration::from_secs(2));
 
     let run_mix_run = |project: &std::path::Path, dream: bool| -> support::Run {
-        copy_tree(&fixture, project);
+        support::copy_tree(&fixture, project, &["_build", "deps"]);
         if dream {
             let mut cmd = Command::new(support::dream_bin());
             cmd.args(["mix", "run", "--no-compile", "--no-start", "-e", probe])
@@ -403,7 +384,7 @@ fn assert_dep_mix_suite_matches_oracle(fixture_name: &str, scratch_prefix: &str)
 
     // --- oracle: pinned Elixir + OTP ---
     let oracle_dir = scratch.join("oracle");
-    copy_tree(&fixture, &oracle_dir);
+    support::copy_tree(&fixture, &oracle_dir, &["_build", "deps"]);
     let oracle_deps = deps_get_offline(&elixir_root, &otp_root, &oracle_dir);
     assert!(
         !oracle_deps.timed_out && oracle_deps.code() == 0,
@@ -446,7 +427,7 @@ fn assert_dep_mix_suite_matches_oracle(fixture_name: &str, scratch_prefix: &str)
 
     // --- DREAM: same pinned Elixir .beam set + the cache-resolved deps ---
     let dream_dir = scratch.join("dream");
-    copy_tree(&fixture, &dream_dir);
+    support::copy_tree(&fixture, &dream_dir, &["_build", "deps"]);
     let dream_deps = deps_get_offline(&elixir_root, &otp_root, &dream_dir);
     assert!(
         !dream_deps.timed_out && dream_deps.code() == 0,

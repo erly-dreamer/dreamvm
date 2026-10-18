@@ -294,16 +294,6 @@ fn erl_command(
     command
 }
 
-/// Keep only the probe's own verdict lines, so banner or logging differences
-/// between the two engines cannot fail the comparison.
-fn verdicts(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| line.contains(" -> "))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn run(mut command: Command) -> String {
     let out = command.output().expect("run probe");
     format!(
@@ -337,7 +327,7 @@ fn trace_pattern_covers_only_code_loaded_when_it_ran() {
         "dream_codeload_probe",
         &probe_arg,
     ));
-    let oracle = verdicts(&oracle_text);
+    let oracle = support::verdicts(&oracle_text, " -> ");
 
     // State the oracle's own claim, so a future OTP that changed one of these
     // semantics fails here rather than letting the comparison below pass while
@@ -372,7 +362,7 @@ fn trace_pattern_covers_only_code_loaded_when_it_ran() {
         &probe_arg,
     ));
     assert_eq!(
-        verdicts(&dream),
+        support::verdicts(&dream, " -> "),
         oracle,
         "a trace pattern must cover exactly the code that was loaded when it ran\
          \n=== DREAM ===\n{dream}\n=== ORACLE ===\n{oracle_text}"
@@ -408,7 +398,7 @@ fn a_pattern_armed_after_a_load_survives_the_slot_boundary() {
         "dream_codeload_order_probe",
         &dir,
     ));
-    let oracle = verdicts(&oracle_text);
+    let oracle = support::verdicts(&oracle_text, " -> ");
 
     // State the oracle's own claim in full, so a future OTP that changed any of
     // this fails here rather than letting the comparison below pass while
@@ -442,7 +432,7 @@ fn a_pattern_armed_after_a_load_survives_the_slot_boundary() {
         &dir,
     ));
     assert_eq!(
-        verdicts(&dream),
+        support::verdicts(&dream, " -> "),
         oracle,
         "a pattern armed after a load must survive the rest of the load\
          \n=== DREAM ===\n{dream}\n=== ORACLE ===\n{oracle_text}"
@@ -512,14 +502,17 @@ fn on_load_admission_clears_old_breakpoints_before_the_hook() {
         &dir,
         &[("dream_onload_trace_probe", REFUSED_ON_LOAD_PROBE_SRC)],
     );
-    let otp = verdicts(&run(erl_command(
-        otp_root.join("bin/erl"),
-        false,
-        &otp_root,
-        &dir,
-        "dream_onload_trace_probe",
-        &dir,
-    )));
+    let otp = support::verdicts(
+        &run(erl_command(
+            otp_root.join("bin/erl"),
+            false,
+            &otp_root,
+            &dir,
+            "dream_onload_trace_probe",
+            &dir,
+        )),
+        " -> ",
+    );
     assert_eq!(
         otp,
         [
@@ -538,13 +531,16 @@ fn on_load_admission_clears_old_breakpoints_before_the_hook() {
         ]
         .join("\n")
     );
-    let dream = verdicts(&run(erl_command(
-        support::dream_bin(),
-        true,
-        &otp_root,
-        &dir,
-        "dream_onload_trace_probe",
-        &dir,
-    )));
+    let dream = support::verdicts(
+        &run(erl_command(
+            support::dream_bin(),
+            true,
+            &otp_root,
+            &dir,
+            "dream_onload_trace_probe",
+            &dir,
+        )),
+        " -> ",
+    );
     assert_eq!(dream, otp);
 }
