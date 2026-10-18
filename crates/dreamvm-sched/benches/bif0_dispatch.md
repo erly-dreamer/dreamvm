@@ -43,6 +43,8 @@ Whole-command measurements include loading, lowering/hint checks, setup, threads
 control publication, complete validation and teardown. Four homes share a VM;
 this is neither an isolated lookup measurement nor an application/scaling claim.
 
-The new fixture source is checkpointed without generated BEAM bytes/provenance.
-Pinned generation, OTP differential, compilation, semantic qualification and
-matched ordinary-artifact/profile verification are required before measurement.
+The fixture source is registered, and its generated BEAM bytes and provenance
+entry are present in the workspace. Before measurement, verify current fixture
+provenance, run the pinned OTP differential and focused semantic controls, then
+build and compare matched ordinary-library artifacts/profiles. No timing result
+is recorded yet.
