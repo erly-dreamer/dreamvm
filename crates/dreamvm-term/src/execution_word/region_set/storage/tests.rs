@@ -13169,7 +13169,10 @@ fn unused_transaction_pin_does_not_change_binary_vheap_accounting() {
 
 #[test]
 fn transaction_pin_source_exposes_no_word_or_owner_projection() {
-    let source = include_str!("../storage.rs");
+    let source = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/execution_word/region_set/storage.rs"
+    ));
     let pin_clone = ["impl Clone for RegionSet", "PinnedTerm"].concat();
     let pin = source
         .split("pub struct RegionSetPinnedTerm")
