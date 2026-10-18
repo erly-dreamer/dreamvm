@@ -541,7 +541,7 @@ print_file_fallback(shape, {current_function, Current}, Count, Registers, Frames
            #{code := {opaque, 1}, slots := [{value, C}, {value, -7}]}},
           {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}]} -> C;
         {{file, format_error, 1}, 1, [{value, badarg}],
-         [{2, [{function, {file, format_error, 1}}, {line, 384}],
+         [{2, [{function, {file, format_error, 1}}, {line, 374}],
            #{code := {opaque, 2}, slots := []}},
           {1, [{function, Caller}, {line, 523}],
            #{code := {opaque, 1}, slots := [{value, C}, {value, -7}]}},
