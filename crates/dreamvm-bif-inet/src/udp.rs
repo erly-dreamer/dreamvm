@@ -3401,16 +3401,16 @@ async fn classic_udp_receive_io(
                     if let std::task::Poll::Ready(result) = receive.as_mut().poll(cx) {
                         return std::task::Poll::Ready(result);
                     }
-                    if !inner.passive_receive.admission_pending() {
-                        if let Some(milliseconds) = timeout_ms {
-                            let timer = deadline.get_or_insert_with(|| Box::pin(tokio::time::sleep(
-                                std::time::Duration::from_millis(milliseconds),
+                    if !inner.passive_receive.admission_pending()
+                        && let Some(milliseconds) = timeout_ms
+                    {
+                        let timer = deadline.get_or_insert_with(|| Box::pin(tokio::time::sleep(
+                            std::time::Duration::from_millis(milliseconds),
+                        )));
+                        if timer.as_mut().poll(cx).is_ready() {
+                            return std::task::Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut, "timeout",
                             )));
-                            if timer.as_mut().poll(cx).is_ready() {
-                                return std::task::Poll::Ready(Err(std::io::Error::new(
-                                    std::io::ErrorKind::TimedOut, "timeout",
-                                )));
-                            }
                         }
                     }
                     std::task::Poll::Pending

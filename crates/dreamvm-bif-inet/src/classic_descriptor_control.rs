@@ -54,15 +54,19 @@ impl PreparedClassicDescriptorControl {
         } else {
             match self.action {
                 DescriptorAction::Error(error) => Err(error),
-                DescriptorAction::ReplaceDatagram(socket, descriptor) => {
-                    descriptor.inspect().map_err(error_name).and_then(|_| {
+                DescriptorAction::ReplaceDatagram(socket, descriptor) => socket
+                    .with_value(crate::udp::UdpSocketState::clone_inner)
+                    .map_err(|_| "einval")
+                    .and_then(|inner| {
                         // End the Resource loan before taking active/descriptor locks.
-                        let inner = socket
-                            .with_value(crate::udp::UdpSocketState::clone_inner)
-                            .map_err(|_| "einval")?;
-                        inner.replace_original_descriptor(descriptor)
-                    })
-                }
+                        if inner.is_closed() {
+                            return Err("einval");
+                        }
+                        descriptor
+                            .inspect()
+                            .map_err(error_name)
+                            .and_then(|_| inner.replace_original_descriptor(descriptor))
+                    }),
                 DescriptorAction::Replace(descriptor) => descriptor
                     .inspect()
                     .map_err(error_name)
@@ -269,5 +273,52 @@ pub(crate) fn bind_error_name(error: crate::InetDriverBindError) -> &'static str
         crate::InetDriverBindError::BadPort => "exbadport",
         crate::InetDriverBindError::UnsupportedFamily => "eafnosupport",
         crate::InetDriverBindError::Host(error) => crate::classic_error::classic_error_name(&error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn canonical_datagram_closed_refusal_precedes_donor_inspection() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let source = ClassicSocket::owned(socket.into()).unwrap();
+        let state = crate::udp::UdpSocketState::with_mode(
+            crate::resource::DatagramSocket::External(source),
+            None,
+            true,
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        );
+        let inner = state.clone_inner();
+        let resource = dreamvm_resources::Resource::new_unregistered(state);
+        crate::udp::udp_socket_close(&inner);
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let activity = dreamvm_resources::port_profile::PortActivitySource::new(
+            domain.mint_port(1).unwrap(),
+            dreamvm_resources::port_profile::PortProfileJournal::new(Arc::new(
+                tokio::sync::Notify::new(),
+            )),
+        )
+        .reserve()
+        .unwrap();
+        let callback = PreparedClassicDescriptorControl {
+            socket: None,
+            closed: None,
+            role: None,
+            action: DescriptorAction::ReplaceDatagram(
+                resource,
+                FdopenDescriptor {
+                    fd: -1,
+                    bound: true,
+                    family: 1,
+                    kind: 2,
+                },
+            ),
+            reply: Vec::with_capacity(64),
+            activity,
+        };
+        assert_eq!(callback.execute(), b"\0einval");
     }
 }
