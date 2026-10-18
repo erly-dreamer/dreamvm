@@ -95,3 +95,26 @@ fn discarded_allocation_churn_matches_otp() {
         "[{1,normal},{10,normal},{100,normal},{1000,normal}]",
     );
 }
+
+#[test]
+fn sequence_boxing_boundaries_match_otp() {
+    compare_entry(
+        "sequence_boundaries",
+        "[{otp_edge,1,normal},{otp_edge,10,killed},{otp_edge,100,killed},\
+         {resident_edge,1,normal},{resident_edge,10,killed},\
+         {resident_edge,100,killed},{boxed,1,normal},{boxed,10,killed},\
+         {boxed,100,killed}]",
+    );
+}
+
+#[test]
+fn rebuilt_integer_boxing_identity_matches_otp() {
+    compare_entry(
+        "integer_identity",
+        "[{576460752303423487,true,true,true},\
+         {576460752303423488,true,true,false},\
+         {1152921504606846975,true,true,false},\
+         {1152921504606846976,true,true,false},\
+         {1208925819614629174706176,true,true,false}]",
+    );
+}
