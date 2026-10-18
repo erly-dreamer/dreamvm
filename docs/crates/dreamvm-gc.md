@@ -60,8 +60,9 @@ ordinals without copying unreachable graphs into the destination.
 The process heap owns the cumulative committed-construction quantity sampled
 by selected call-memory profiling. Sealed result plans carry semantic
 allocation words separately from physical direct storage and reservation
-sizes. Tuple, cons and canonical identity costs advance the counter once after
-successful publication, including a commit whose subsequent detach fails.
+sizes. Tuple, cons, canonical identity and boxed-integer costs advance the
+counter once after successful publication, including a commit whose
+subsequent detach fails.
 Preparation, reservation, reuse and collection relocation do not advance it.
 Fresh imported tuple, cons, identity and binary words advance the same counter
 through the existing import report. OTP's `erl_bits.h` defines the binary
@@ -72,6 +73,12 @@ deduplication. Reused coordinates and canonical literal origins do not advance
 the counter. Direct binary construction and other cold-object semantic
 accounting remain explicitly uncovered; physical backing or descriptor bytes
 cannot substitute for OTP's allocation quantity.
+
+Canonical boxed-integer construction uses one BEAM header word plus the
+normalized Eterm-sized magnitude digits from OTP's `big.h`. Values normalized
+to canonical Small integers allocate no box. This construction census does
+not establish young-heap occupancy, generation maturity or a continuation's
+capacity admission; those boundaries retain their original heap owners.
 
 ## Purpose
 

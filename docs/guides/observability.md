@@ -27,6 +27,13 @@ their own charges. One-argument binary-to-atom conversions execute their
 loaded Erlang wrappers; those wrappers retain their own entry, nested-call
 and return work, including the saved-call entry distinction.
 
+Allocation profiles using `call_memory` include committed tuple, list,
+identity and large-integer construction. A boxed integer contributes its
+header and normalized magnitude words; a Small integer contributes no box.
+Reused terms and garbage-collection relocation are not new allocations.
+Direct binary construction and other cold-object allocation costs remain
+incomplete; see the [compatibility gaps](../reference/otp-parity-gaps.md).
+
 ## Logging and tracing
 
 DREAM bridges Erlang's `logger` and Rust's `tracing`. A `tracing::info!` in a

@@ -3879,7 +3879,7 @@ pub struct RegionSetTermBuildCommit {
     pub constructed_objects: usize,
     /// Number of direct words constructed by this transaction.
     pub constructed_words: usize,
-    /// Newly constructed tuple/cons and identity semantic BEAM words.
+    /// Newly constructed tuple/cons, identity and boxed-integer BEAM words.
     pub allocation_words: usize,
     /// Replacement young-generation binary payload words.
     pub replacement_young_binary_words: usize,
@@ -3904,7 +3904,7 @@ pub struct RegionSetImportedTermBuildCommit {
     pub constructed_objects: usize,
     /// Number of direct words constructed around the imported roles.
     pub constructed_words: usize,
-    /// Newly constructed tuple/cons and identity semantic BEAM words.
+    /// Newly constructed tuple/cons, identity and boxed-integer BEAM words.
     pub allocation_words: usize,
     /// A contained old or imported-source owner panicked after publication.
     pub retirement_incident: bool,

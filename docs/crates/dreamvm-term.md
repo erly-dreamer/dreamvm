@@ -204,6 +204,13 @@ backing and allocation origins move. Restoration recovers the same thread-bound
 plan without allocation; it supplies no destination root map or installation
 authority. Ordinary preparation still seals the complete destination inventory.
 
+The plan's existing committed-allocation census includes normalized integer
+boxes as one BEAM header plus Eterm-sized magnitude digits. Small-normalized
+integers contribute no allocated words. Physical cold record sizes and spare
+limb capacity do not define this quantity. Remaining unqualified cold families
+still contribute no census cost, so this partial report cannot serve as a
+generic successful heap-capacity proof.
+
 Partial selected build sessions also have inert transfer custody. It moves
 the original builder fields, private handles, pending opcode staging, map
 ordering and partial seal together. Restoration reinstates both builder

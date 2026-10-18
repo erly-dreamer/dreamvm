@@ -746,6 +746,12 @@ impl TermBuildNode {
             Self::Ref { identity } => identity.beam_heap_words(),
             Self::Port { identity } => identity.beam_heap_words(),
             Self::Pid { identity } => identity.beam_heap_words(),
+            Self::BigInt { limbs, .. } => {
+                return limbs
+                    .len()
+                    .checked_add(1)
+                    .ok_or(RegionSetTermBuildRejection::Capacity);
+            }
             _ => 0,
         };
         usize::try_from(words).map_err(|_| RegionSetTermBuildRejection::Capacity)
