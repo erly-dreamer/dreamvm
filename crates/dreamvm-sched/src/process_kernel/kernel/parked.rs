@@ -2894,6 +2894,10 @@ impl ProcessKernel {
                     );
                     let inventory = RunningRootInventory::new(roots, root_plan);
                     let mut zero = None;
+                    #[allow(
+                        clippy::result_large_err,
+                        reason = "refusal returns the same affine GC phase without allocation"
+                    )]
                     let outcome = authority.consume(|capability| {
                         heap.collect_region_roots_with_admission_lexical(
                             term_lease,

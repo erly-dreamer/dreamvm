@@ -596,6 +596,10 @@ fn should_collect_at_boundary(
 pub(crate) type GcRetrySeat = Box<[Option<PendingGc>; 1]>;
 
 /// The original GC purpose, with no invented dispatch outcome for system tasks.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the preallocated original GC seat moves its purpose without another allocation"
+)]
 pub(crate) enum PendingGc {
     PostDispatch(PendingPostDispatchGc),
     SystemTask(PendingSystemTaskGc),
@@ -753,6 +757,10 @@ fn clear_consumed_gc_seat(seat: &mut GcRetrySeat) {
 pub(crate) struct GcRetrySeatFlight {
     pending: Option<PendingGcFlight>,
 }
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the preallocated original GC seat moves its purpose without another allocation"
+)]
 enum PendingGcFlight {
     PostDispatch(PendingPostDispatchGcFlight),
     SystemTask(PendingSystemTaskGc),
