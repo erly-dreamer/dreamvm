@@ -2019,10 +2019,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 ResidentPortCallRecipe::Link { port, .. }
                 | ResidentPortCallRecipe::Unlink { port }
                 | ResidentPortCallRecipe::Exit { port, .. } => Some(port.clone()),
-                ResidentPortCallRecipe::Demonitor { reference, .. } => self
-                    .process()
-                    .selected_port_monitor_origin(reference)
-                    .map(|origin| origin.port),
                 _ => None,
             },
         };
