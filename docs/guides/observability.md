@@ -26,6 +26,9 @@ adds no fixed body surcharge; its call entry and allocation work retain
 their own charges. One-argument binary-to-atom conversions execute their
 loaded Erlang wrappers; those wrappers retain their own entry, nested-call
 and return work, including the saved-call entry distinction.
+Moving a module literal into a register adds no reduction surcharge for
+literal lookup or admission. Its enclosing calls and returns keep their
+ordinary charges.
 
 Allocation profiles using `call_memory` include committed tuple, list,
 identity and large-integer construction. A boxed integer contributes its

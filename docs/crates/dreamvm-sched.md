@@ -4450,6 +4450,12 @@ close, or cancellation boundary exists between request and replay. Hibernate
 root admission independently rejects any resident operand holder, which makes
 a future attempt to move this terminal across a lifecycle boundary fail closed.
 
+The activated-origin lookup and direct literal-install work observers do not
+debit process reductions at this Move consumer. OTP reads its code literal
+without a body bump; representation-specific lookup/import work is not another
+BEAM operation. The original transaction, capacity/refusal limits and ordinary
+collection accounting remain unchanged.
+
 With `test-observability`, stopped-scheduler root snapshots also expose seal
 enumerations, placed slots, retained zero categories, and inbox front and back
 placements. These counters are structural evidence: one ordinary running

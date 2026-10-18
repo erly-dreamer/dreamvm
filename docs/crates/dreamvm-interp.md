@@ -3200,6 +3200,10 @@ Move literal materialization lends its request's exact activated selection for
 surviving-origin reuse before preparing an import owner. The current request,
 module, generation, IP and destination are qualified by the same target
 preparation; the original cohort remains the sole same-IP Move authority.
+The scheduler's literal lookup and import preparation do not add observable
+reductions to this zero-cost opcode. The real loaded `file:format_error/1`
+literal-return loop retains ordinary call, return and recursion accounting in
+both normal and saved-call modes.
 
 
 Binary matching stages ordered results through the canonical graph transaction
