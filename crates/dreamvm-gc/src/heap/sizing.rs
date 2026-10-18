@@ -329,8 +329,13 @@ pub(super) struct RegionSetCollectionPolicy {
 /// extents. This does not select destination capacity or charge shared binaries.
 #[doc(hidden)]
 #[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the charge retains original occupied, fragment, capacity and stopped-stack quantities"
+)]
 pub fn full_collection_max_heap_extra_words(
     young_words: usize,
+    young_fragment_words: usize,
     old_words: usize,
     young_capacity: usize,
     old_capacity: usize,
@@ -347,7 +352,9 @@ pub fn full_collection_max_heap_extra_words(
         0,
     );
     prospective
-        .saturating_add(young_capacity.saturating_sub(young_with_stack))
+        .saturating_add(
+            young_capacity.saturating_sub(young_with_stack.saturating_sub(young_fragment_words)),
+        )
         .saturating_add(old_capacity.saturating_sub(old_words))
 }
 
@@ -381,13 +388,15 @@ pub fn minor_collection_exceeds_old_space(
 #[must_use]
 pub fn minor_collection_max_heap_words(
     young_before: usize,
+    young_fragment_words: usize,
     mature_before: usize,
     young_capacity: usize,
     old_capacity: usize,
     min_heap_size: usize,
     capacity: ProcessRegionCollectionCapacity,
 ) -> usize {
-    let unused_interval = young_capacity.saturating_sub(young_before);
+    let unused_interval =
+        young_capacity.saturating_sub(young_before.saturating_sub(young_fragment_words));
     let need = capacity
         .additional_words
         .saturating_add(crate::STACK_HEAP_RESERVED_WORDS);
@@ -613,6 +622,7 @@ mod selected_max_heap_limit_tests {
         let occupied = young + old + stack + crate::STACK_HEAP_RESERVED_WORDS;
         let extra = full_collection_max_heap_extra_words(
             young,
+            0,
             old,
             original_young,
             original_old,
@@ -627,11 +637,11 @@ mod selected_max_heap_limit_tests {
     #[test]
     fn full_check_does_not_invent_unused_space_past_capacity() {
         assert_eq!(
-            full_collection_max_heap_extra_words(300, 10, 233, 0, 0, INITIAL_HEAP_SIZE),
+            full_collection_max_heap_extra_words(300, 0, 10, 233, 0, 0, INITIAL_HEAP_SIZE),
             376,
         );
         assert_eq!(
-            full_collection_max_heap_extra_words(0, 0, 233, 0, 0, 1_598),
+            full_collection_max_heap_extra_words(0, 0, 0, 233, 0, 0, 1_598),
             1_598 + 233 - crate::STACK_HEAP_RESERVED_WORDS,
         );
     }
@@ -674,7 +684,7 @@ mod selected_max_heap_limit_tests {
         let capacity = ProcessRegionCollectionCapacity::new(31, 207, 200);
         assert_eq!(capacity.reserved_young_words, 231);
         assert_eq!(
-            minor_collection_max_heap_words(100, 100, 233, 0, 233, capacity),
+            minor_collection_max_heap_words(100, 0, 100, 233, 0, 233, capacity),
             100 + 233 + 376,
         );
         let mut limits = MaxHeapSizeLimits { young: 233, old: 0 };
@@ -708,14 +718,15 @@ mod selected_max_heap_limit_tests {
         // though the later Full charge fits. Full cannot erase that attempt.
         let before = dreamvm_term::RegionSetHeapWordObservation {
             young_words: 100,
+            young_fragment_words: 0,
             old_words: 200,
             young_survivor_words: 100,
         };
         assert!(minor_collection_exceeds_old_space(before, 233));
         let capacity = ProcessRegionCollectionCapacity::new(2, 1_002, 1_000);
-        let minor = minor_collection_max_heap_words(100, 100, 1_598, 233, 233, capacity);
+        let minor = minor_collection_max_heap_words(100, 0, 100, 1_598, 233, 233, capacity);
         let full =
-            100 + 200 + 2 + full_collection_max_heap_extra_words(100, 200, 1_598, 233, 1, 233);
+            100 + 200 + 2 + full_collection_max_heap_extra_words(100, 0, 200, 1_598, 233, 1, 233);
         assert_eq!(minor, 2_919);
         assert_eq!(full, 2_207);
         assert!(full < 2_500 && minor > 2_500);

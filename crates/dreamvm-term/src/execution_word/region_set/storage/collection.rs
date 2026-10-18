@@ -880,6 +880,20 @@ fn b5_reachability_totals(
         DirectSpace::Young,
         source.descriptor.young_survivor_words,
     )?;
+    let mut young_fragment_words = 0_usize;
+    let mut index = 0_usize;
+    while index < source.descriptor.young_len {
+        let end = direct_object_end(source, DirectSpace::Young, index)?;
+        if reachability.object_marks(DirectSpace::Young)[index] == 1
+            && source.start_metadata(DirectSpace::Young, index)?.placement
+                == HeapObjectPlacement::Fragment
+        {
+            young_fragment_words = young_fragment_words
+                .checked_add(end - index)
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+        }
+        index = end;
+    }
     let old_direct_words = reachable_direct_words(source, reachability, DirectSpace::Old)?;
     let cold = reachability.cold_heap_words;
     let add = |direct: usize, cold: usize| {
@@ -893,6 +907,7 @@ fn b5_reachability_totals(
         old_direct_words,
         heap_words: RegionSetHeapWordObservation {
             young_words: add(young_direct_words, cold.young_words)?,
+            young_fragment_words: add(young_fragment_words, cold.young_fragment_words)?,
             old_words: add(old_direct_words, cold.old_words)?,
             young_survivor_words: add(young_survivor_direct_words, cold.young_survivor_words)?,
         },
@@ -1184,8 +1199,10 @@ impl B5CollectionPlan {
                 .direct_plans()
                 .into_iter()
                 .filter(|plan| plan.destination_space == DirectSpace::Young)
-                .map(|plan| plan.fragment_words)
-                .sum(),
+                .try_fold(0_usize, |words, plan| {
+                    words.checked_add(plan.fragment_words)
+                })
+                .ok_or(B5BuildRejection::InvalidAllocationLayout)?,
             young_survivor_words: match self.mode {
                 B5CollectionMode::Preserve => self.young_survivors.live_words,
                 _ => young_len,

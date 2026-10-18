@@ -2773,6 +2773,7 @@ impl ProcessKernel {
                 {
                     dreamvm_gc::minor_collection_max_heap_words(
                         commit.heap_before.young_words,
+                        commit.heap_before.young_fragment_words,
                         commit.heap_before.young_survivor_words,
                         before.max_heap_young_limit,
                         before.max_heap_old_limit,

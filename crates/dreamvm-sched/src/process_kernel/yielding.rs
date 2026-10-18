@@ -3303,7 +3303,9 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             // consecutive checked builds. Other context operations invalidate
             // the interval, so no ambient heap hook or per-group scan is needed.
             dreamvm_term::refresh_young_alloc_occupancy(
-                self.heap_scope.collection_heap_words().young_words,
+                self.heap_scope
+                    .collection_heap_words()
+                    .contiguous_young_words(),
             );
         }
         if !dreamvm_gc::request_young_capacity(words) {
@@ -3315,7 +3317,9 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             // Its committed owner replaces the pre-build occupancy, while an
             // ordinary append advances only by this exact plan's new words.
             dreamvm_term::refresh_young_alloc_occupancy(
-                self.heap_scope.collection_heap_words().young_words,
+                self.heap_scope
+                    .collection_heap_words()
+                    .contiguous_young_words(),
             );
         } else {
             dreamvm_term::commit_young_alloc_words(words);

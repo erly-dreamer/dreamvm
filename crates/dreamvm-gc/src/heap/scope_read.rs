@@ -665,7 +665,10 @@ impl ProcessTermScope<'_> {
     #[doc(hidden)]
     #[must_use]
     pub fn young_allocation_pressure_base(&self) -> (usize, usize) {
-        (self.heap.young_limit(), self.heap.young_len())
+        (
+            self.heap.young_limit(),
+            self.heap.region_set.young_heap_word_len(),
+        )
     }
 
     /// Snapshot heap-only scalar state without exposing its owner.

@@ -837,7 +837,7 @@ pub(crate) enum PendingPostDispatchGcState {
 }
 
 pub(crate) struct RunningGcSnapshot {
-    heap_before_gc: usize,
+    contiguous_young_before_gc: usize,
     young_limit: usize,
     /// Whether the process's off-heap binary payload has passed its virtual-heap
     /// limit. Read here so the `will_gc` prediction can mirror the later
@@ -904,7 +904,7 @@ impl Drop for SlotAllocPressureGuard {
 impl Default for RunningGcSnapshot {
     fn default() -> Self {
         Self {
-            heap_before_gc: 0,
+            contiguous_young_before_gc: 0,
             young_limit: usize::MAX,
             binary_vheap_full: false,
             cold_allocation_pressure: false,
@@ -10230,7 +10230,8 @@ impl Scheduler {
                     } else {
                         active_kernel
                             .with_process(&erl_pid, |p| RunningGcSnapshot {
-                                heap_before_gc: selected_heap_observation.young_len,
+                                contiguous_young_before_gc: selected_heap_observation
+                                    .young_contiguous_len,
 
                                 young_limit: selected_heap_observation.young_limit,
 
@@ -10281,7 +10282,8 @@ impl Scheduler {
                     // start/end pair stays balanced. The sole heap observation
                     // reads physical occupancy without copying inventory roots.
 
-                    let predicted_heap_full = gc_snapshot.heap_before_gc > gc_snapshot.young_limit;
+                    let predicted_heap_full =
+                        gc_snapshot.contiguous_young_before_gc > gc_snapshot.young_limit;
 
                     // OTP fullsweep_after selects the kind of a requested GC;
                     // it does not request collection on an allocation-free slot.
@@ -10471,7 +10473,7 @@ impl Scheduler {
                             |term_lease, inventory| {
                                 let observation = heap_scope.observation();
                                 let should_gc = should_collect_at_boundary(
-                                    observation.young_len > observation.young_limit,
+                                    observation.young_contiguous_len > observation.young_limit,
                                     allocation_pressure || observation.cold_allocation_pressure,
                                     explicit_gc.is_some(),
                                     heap_capacity_request.is_some(),
@@ -10561,6 +10563,7 @@ impl Scheduler {
                                 {
                                     dreamvm_gc::minor_collection_max_heap_words(
                                         commit.heap_before.young_words,
+                                        commit.heap_before.young_fragment_words,
                                         commit.heap_before.young_survivor_words,
                                         observation.max_heap_young_limit,
                                         observation.max_heap_old_limit,

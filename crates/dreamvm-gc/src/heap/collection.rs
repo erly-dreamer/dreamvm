@@ -844,6 +844,7 @@ impl ProcessHeap {
         let max_heap_words = match kind {
             RegionSetCollectionKind::Minor => sizing::minor_collection_max_heap_words(
                 heap_before.young_words,
+                heap_before.young_fragment_words,
                 heap_before.young_survivor_words,
                 original_young_capacity,
                 original_old_capacity,
@@ -856,6 +857,7 @@ impl ProcessHeap {
                 .saturating_add(capacity.stack_and_guard_words)
                 .saturating_add(full_collection_max_heap_extra_words(
                     heap_before.young_words,
+                    heap_before.young_fragment_words,
                     heap_before.old_words,
                     original_young_capacity,
                     original_old_capacity,

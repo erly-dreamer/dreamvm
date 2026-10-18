@@ -2227,15 +2227,27 @@ pub struct RegionSetCollectionReport {
 #[doc(hidden)]
 pub struct RegionSetHeapWordObservation {
     pub young_words: usize,
+    /// Original fragment words, retained outside contiguous young admission.
+    pub young_fragment_words: usize,
     pub old_words: usize,
     /// Original young survivors, including objects that the next GC may drop.
     pub young_survivor_words: usize,
 }
 
 impl RegionSetHeapWordObservation {
+    /// Qualified young occupancy inside the original contiguous block.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn contiguous_young_words(self) -> usize {
+        self.young_words
+            .checked_sub(self.young_fragment_words)
+            .expect("fragment occupancy is part of young usage")
+    }
+
     fn include_cold(
         &mut self,
         age: HeapObjectAge,
+        placement: HeapObjectPlacement,
         words: usize,
     ) -> Result<(), B5RelocationRejection> {
         let used = if age == HeapObjectAge::Old {
@@ -2246,6 +2258,15 @@ impl RegionSetHeapWordObservation {
         *used = used
             .checked_add(words)
             .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+        if placement == HeapObjectPlacement::Fragment {
+            if age != HeapObjectAge::Fresh {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
+            self.young_fragment_words = self
+                .young_fragment_words
+                .checked_add(words)
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+        }
         if age == HeapObjectAge::Survivor {
             self.young_survivor_words = self
                 .young_survivor_words
@@ -2263,6 +2284,7 @@ impl RegionSetHeapWordObservation {
         };
         Ok(Self {
             young_words: subtract(self.young_words, before.young_words)?,
+            young_fragment_words: subtract(self.young_fragment_words, before.young_fragment_words)?,
             old_words: subtract(self.old_words, before.old_words)?,
             young_survivor_words: subtract(self.young_survivor_words, before.young_survivor_words)?,
         })
@@ -2278,6 +2300,7 @@ impl RegionSetHeapWordObservation {
                     .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
                 Ok(Self {
                     young_words,
+                    young_fragment_words: 0,
                     old_words: self
                         .old_words
                         .checked_add(self.young_survivor_words)
@@ -2292,6 +2315,7 @@ impl RegionSetHeapWordObservation {
                     .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
                 Ok(Self {
                     young_words,
+                    young_fragment_words: 0,
                     old_words: 0,
                     young_survivor_words: young_words,
                 })
@@ -8876,7 +8900,11 @@ fn validate_canonical_descriptor(
     if descriptor.young_len > descriptor.young_capacity {
         return Err(B5ProjectionRejection::InvalidCanonicalDescriptor);
     }
-    if descriptor.young_fragment_words > descriptor.young_len {
+    if descriptor.young_fragment_words
+        > descriptor
+            .young_len
+            .saturating_sub(descriptor.young_survivor_words)
+    {
         return Err(B5ProjectionRejection::InvalidCanonicalDescriptor);
     }
     if descriptor.young_survivor_words > descriptor.young_len {
@@ -10050,6 +10078,7 @@ impl RegionSetOwner {
             .expect("a published RegionSet retains checked physical storage");
         let mut words = RegionSetHeapWordObservation {
             young_words: source.descriptor.young_len,
+            young_fragment_words: source.descriptor.young_fragment_words,
             old_words: source.descriptor.old_len,
             young_survivor_words: source.descriptor.young_survivor_words,
         };
@@ -10082,6 +10111,7 @@ impl RegionSetOwner {
             words
                 .include_cold(
                     slot.age,
+                    slot.placement,
                     normalized_bigint_heap_words(integer.limbs.len())
                         .expect("an allocated integer fits the semantic word quantity"),
                 )
@@ -10133,6 +10163,23 @@ impl RegionSetOwner {
         self.current_descriptor()
             .expect("a published RegionSet retains a valid canonical descriptor")
             .young_len
+    }
+
+    /// Read direct words occupying the original contiguous young block.
+    /// Physical fragment storage remains owned and rooted by this RegionSet.
+    ///
+    /// # Panics
+    /// Panics if the published descriptor has inconsistent occupied extents.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn young_heap_word_len(&self) -> usize {
+        let descriptor = self
+            .current_descriptor()
+            .expect("a published RegionSet retains its descriptor");
+        descriptor
+            .young_len
+            .checked_sub(descriptor.young_fragment_words)
+            .expect("fragment words are part of young storage")
     }
 
     /// Return the exact occupied old direct-word extent.
@@ -20918,6 +20965,7 @@ fn extend_b5_reachability(
                             .map_err(DescriptorPayloadRejection::BigInt)?;
                         reachability.cold_heap_words.include_cold(
                             slot.age,
+                            slot.placement,
                             normalized_bigint_heap_words(integer.limbs.len())
                                 .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
                         )?;
