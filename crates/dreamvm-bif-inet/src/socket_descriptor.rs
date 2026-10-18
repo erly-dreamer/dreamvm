@@ -1228,16 +1228,18 @@ mod tests {
         };
         tokio::pin!(read);
         assert!(std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx).is_pending())).await);
+        let observed = socket.selection.lock().unwrap().read.clone();
+        let SocketReadiness::Prebound(observe) = observed.as_ref() else {
+            panic!("the original donor uses independent readiness");
+        };
         socket.replace(replacement.as_raw_fd(), (1, 1)).unwrap();
-        let observe = tokio::io::unix::AsyncFd::new(
-            Readiness::new(Nonowning(old.as_raw_fd()), false).unwrap(),
-        )
-        .unwrap();
         old_peer.write_all(b"edge").unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(2), observe.readable())
-            .await
-            .unwrap()
-            .unwrap();
+        drop(
+            tokio::time::timeout(std::time::Duration::from_secs(2), observe.readable())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
         // The old event qualifies current EAGAIN and admits the data wake.
         assert!(std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx).is_pending())).await);
         let mut old_bytes = [0; 4];
@@ -1247,13 +1249,15 @@ mod tests {
             Readiness::new(Nonowning(replacement.as_raw_fd()), false).unwrap(),
         )
         .unwrap();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            replacement_ready.readable(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        drop(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                replacement_ready.readable(),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        );
         assert!(
             std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx).is_pending())).await,
             "current data cannot replace the now-consumed original event"
@@ -1268,6 +1272,50 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             b"retained"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_replacement_retargets_only_the_current_data_wake() {
+        use std::future::Future;
+        use std::io::Write;
+        use std::task::Poll;
+        let (old, mut old_peer) = pair();
+        let (middle, _middle_peer) = pair();
+        let (current, mut peer) = pair();
+        let socket = ClassicSocket::new(old.as_raw_fd(), (1, 1)).unwrap();
+        let source = socket.clone();
+        let read = async move {
+            let mut bytes = [0; 32];
+            let length =
+                std::future::poll_fn(|cx| source.poll_read_when(cx, &mut bytes, true)).await?;
+            Ok::<_, io::Error>(bytes[..length].to_vec())
+        };
+        tokio::pin!(read);
+        assert!(std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx).is_pending())).await);
+        let observed = socket.selection.lock().unwrap().read.clone();
+        let SocketReadiness::Prebound(observe) = observed.as_ref() else {
+            panic!("the original donor uses independent readiness");
+        };
+        socket.replace(middle.as_raw_fd(), (1, 1)).unwrap();
+        old_peer.write_all(b"selected").unwrap();
+        drop(
+            tokio::time::timeout(std::time::Duration::from_secs(2), observe.readable())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        // The admitted F1 event qualifies EAGAIN on F2, installing a data wake.
+        assert!(std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx).is_pending())).await);
+        socket.replace(current.as_raw_fd(), (1, 1)).unwrap();
+        assert!(std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx).is_pending())).await);
+        peer.write_all(b"current").unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), read)
+                .await
+                .expect("current data wake follows the second replacement")
+                .unwrap(),
+            b"current"
         );
     }
 }
