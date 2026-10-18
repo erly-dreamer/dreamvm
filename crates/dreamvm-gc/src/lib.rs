@@ -77,7 +77,8 @@ pub use heap::test_arm_process_region_term_build_retirement_incident;
 pub use heap::{
     BIN_VH_MIN_SIZE, DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap, ProcessHeapObservation,
     ProcessHeapOwnerInstallReceipt, ProcessHeapOwnerTransfer, ProcessHeapOwnerTransferFailure,
-    full_collection_max_heap_extra_words, heap_sizes_slice, next_bin_vheap_size_with_floor,
+    full_collection_max_heap_extra_words, heap_sizes_slice, minor_collection_exceeds_old_space,
+    next_bin_vheap_size_with_floor,
 };
 #[doc(hidden)]
 pub use heap::{
@@ -217,7 +218,7 @@ pub fn snapshot_young_capacity(
 /// This is the scheduler half of [`request_young_capacity`]. Ordinary
 /// allocation pressure returns `None` because it carries no future request.
 #[inline]
-pub fn take_young_capacity_request() -> Option<usize> {
+pub fn take_young_capacity_request() -> Option<dreamvm_term::YoungCapacityRequest> {
     dreamvm_term::take_young_capacity_request()
 }
 pub use node_accounting::GcAccounting;

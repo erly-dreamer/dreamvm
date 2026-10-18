@@ -203,6 +203,7 @@ pub use region_set::{
     RegionSetFragmentInstallFailure, RegionSetFragmentInstallRejection,
     RegionSetFragmentInstallReport, RegionSetFragmentInstallVHeapBase,
     RegionSetFunEnvironmentProjectionRejection, RegionSetFunMetadata, RegionSetGraphCopyCommitLoan,
+    RegionSetHeapWordObservation,
     RegionSetImportedTermBuildCommit, RegionSetInlineMapKey, RegionSetInlineMapQuery,
     RegionSetIntegerSignMagnitude, RegionSetListItem, RegionSetListVisit,
     RegionSetMapLookupRejection, RegionSetMapUpdatePointCommit, RegionSetMapUpdatePointFailure,

@@ -764,6 +764,9 @@ impl ProcessHeap {
         );
         let started = Instant::now();
         let (young_before, old_before) = self.region_set.generation_word_lens();
+        let heap_before = self.region_set.heap_word_observation();
+        let original_young_capacity = self.max_heap_limits.young;
+        let original_old_capacity = self.max_heap_limits.old;
         let binary_young_before = self.binary_vheap_policy.bin_vheap;
         let mut words = Vec::<ExecutionWord>::new();
         words
@@ -781,18 +784,23 @@ impl ProcessHeap {
         roots.publish_rewritten(&self.region_set, lease, &words);
         post_collection.run(&self.region_set, lease, yielding_map_capability, &words);
         let report = commit.report;
-        let semantic_young_before = young_before
-            .checked_sub(report.excluded.young_direct_words_before)
+        let semantic_young_before = heap_before
+            .young_words
+            .checked_sub(report.excluded.young_heap_words_before)
             .expect("exclusive young roots cannot exceed physical young occupancy");
-        let semantic_old_before = old_before
-            .checked_sub(report.excluded.old_direct_words_before)
+        let semantic_old_before = heap_before
+            .old_words
+            .checked_sub(report.excluded.old_heap_words_before)
             .expect("exclusive old roots cannot exceed physical old occupancy");
         let (young_after, old_after) = self.region_set.generation_word_lens();
-        let semantic_young_after = young_after
-            .checked_sub(report.excluded.young_direct_words_after)
+        let heap_after = self.region_set.heap_word_observation();
+        let semantic_young_after = heap_after
+            .young_words
+            .checked_sub(report.excluded.young_heap_words_after)
             .expect("exclusive young roots cannot exceed post-GC young occupancy");
-        let semantic_old_after = old_after
-            .checked_sub(report.excluded.old_direct_words_after)
+        let semantic_old_after = heap_after
+            .old_words
+            .checked_sub(report.excluded.old_heap_words_after)
             .expect("exclusive old roots cannot exceed post-GC old occupancy");
         match kind {
             RegionSetCollectionKind::Minor => {
@@ -823,23 +831,57 @@ impl ProcessHeap {
                 self.minor_gc_count = 0;
             }
         }
-        let semantic_young_kept = report
-            .reachable_young_words
-            .checked_sub(report.excluded.young_direct_words_before)
-            .expect("exclusive roots are a subset of reachable young roots");
+        let semantic_mature_before = heap_before
+            .young_survivor_words
+            .checked_sub(report.excluded.young_survivor_words_before)
+            .expect("exclusive survivors are a subset of the original mature prefix");
+        let max_heap_words = match kind {
+            RegionSetCollectionKind::Minor => sizing::minor_collection_max_heap_words(
+                heap_before.young_words,
+                heap_before.young_survivor_words,
+                original_young_capacity,
+                original_old_capacity,
+                min_heap_size,
+                capacity,
+            ),
+            RegionSetCollectionKind::Full | RegionSetCollectionKind::Hibernate => heap_before
+                .young_words
+                .saturating_add(heap_before.old_words)
+                .saturating_add(capacity.stack_and_guard_words)
+                .saturating_add(full_collection_max_heap_extra_words(
+                    heap_before.young_words,
+                    heap_before.old_words,
+                    original_young_capacity,
+                    original_old_capacity,
+                    capacity
+                        .stack_and_guard_words
+                        .saturating_sub(crate::STACK_HEAP_RESERVED_WORDS),
+                    min_heap_size,
+                )),
+        };
         size_max_heap_limits_after_region_collection(
             &mut self.max_heap_limits,
             MaxHeapCollectionSizing {
                 kind,
                 young_before: semantic_young_before,
-                young_kept: semantic_young_kept,
+                young_survivor_before: semantic_mature_before,
                 old_before: semantic_old_before,
                 young_after: semantic_young_after,
-                old_after: semantic_old_after,
                 min_heap_size,
                 capacity,
             },
         );
+        // A retained instruction request must also fit its post-sweep semantic
+        // block before it retries, independent of physical doubled headroom.
+        let max_heap_words = if capacity.additional_words == 0 {
+            max_heap_words
+        } else {
+            max_heap_words.max(
+                self.max_heap_limits
+                    .young
+                    .saturating_add(semantic_old_after),
+            )
+        };
         let physical_required = young_after.saturating_add(capacity.reserved_young_words);
         if physical_required > self.young_limit {
             self.young_limit = grow_to_fit(self.young_limit, physical_required);
@@ -862,6 +904,9 @@ impl ProcessHeap {
             },
             retirement_incident: commit.retirement_incident,
             excluded: report.excluded,
+            heap_before,
+            heap_after,
+            max_heap_words,
         };
         #[cfg(feature = "test-observability")]
         crate::observability::record_completed_collection(kind, roots.len(), &result.stats);

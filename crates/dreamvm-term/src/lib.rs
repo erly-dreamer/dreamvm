@@ -68,7 +68,7 @@ pub mod fixnum {
 }
 
 pub use arena::{
-    STACK_HEAP_RESERVED_WORDS, YoungCapacitySnapshot, clear_young_alloc_cap,
+    STACK_HEAP_RESERVED_WORDS, YoungCapacityRequest, YoungCapacitySnapshot, clear_young_alloc_cap,
     request_young_capacity, set_young_alloc_cap, set_young_stack_words, snapshot_young_capacity,
     take_young_capacity_request, young_alloc_pressure, young_native_stack_limit, young_stack_words,
 };
@@ -147,6 +147,7 @@ pub use execution_word::{
     RegionSetFragmentInstallFailure, RegionSetFragmentInstallRejection,
     RegionSetFragmentInstallReport, RegionSetFragmentInstallVHeapBase,
     RegionSetFunEnvironmentProjectionRejection, RegionSetFunMetadata, RegionSetGraphCopyCommitLoan,
+    RegionSetHeapWordObservation,
     RegionSetImportedTermBuildCommit, RegionSetInlineMapKey, RegionSetInlineMapQuery,
     RegionSetIntegerSignMagnitude, RegionSetListItem, RegionSetListVisit,
     RegionSetMapLookupRejection, RegionSetMapUpdatePointCommit, RegionSetMapUpdatePointFailure,

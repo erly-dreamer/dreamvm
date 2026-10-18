@@ -60,6 +60,7 @@ pub use storage::{
     RegionSetFragmentInstallFailure, RegionSetFragmentInstallRejection,
     RegionSetFragmentInstallReport, RegionSetFragmentInstallVHeapBase,
     RegionSetFunEnvironmentProjectionRejection, RegionSetFunMetadata, RegionSetGraphCopyCommitLoan,
+    RegionSetHeapWordObservation,
     RegionSetImportedTermBuildCommit, RegionSetInlineMapKey, RegionSetInlineMapQuery,
     RegionSetIntegerSignMagnitude, RegionSetListItem, RegionSetListVisit,
     RegionSetMapLookupRejection, RegionSetMapUpdatePointCommit, RegionSetMapUpdatePointFailure,

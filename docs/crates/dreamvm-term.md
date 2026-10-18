@@ -211,6 +211,15 @@ limb capacity do not define this quantity. Remaining unqualified cold families
 still contribute no census cost, so this partial report cannot serve as a
 generic successful heap-capacity proof.
 
+At stopped collection boundaries, the original owner separately observes
+current direct words and normalized boxed-integer words. It reads each live
+slot once and uses Fresh, Survivor or Old allocation age, including original
+survivors that may be unreachable in the next sweep. The collector's existing
+reachability traversal supplies the matching exclusive-root subtraction.
+This scalar observation retains no graph or authority and never substitutes
+the cumulative construction census for current occupancy. Other cold families
+and immutable literal or global provenance remain unqualified here.
+
 Partial selected build sessions also have inert transfer custody. It moves
 the original builder fields, private handles, pending opcode staging, map
 ordering and partial seal together. Restoration reinstates both builder

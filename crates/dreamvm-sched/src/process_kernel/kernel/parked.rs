@@ -2715,8 +2715,15 @@ impl ProcessKernel {
                     root_authorities,
                 );
                 let inventory = RunningRootInventory::new(scope, root_plan);
+                let stopped_heap_words = heap_scope.collection_heap_words();
+                let minor_old_space_exhausted = dreamvm_gc::minor_collection_exceeds_old_space(
+                    stopped_heap_words,
+                    before.max_heap_old_limit,
+                );
                 let kind = match requested_mode {
-                    dreamvm_process::GcRequest::Minor if !before.minor_escalates => {
+                    dreamvm_process::GcRequest::Minor
+                        if !before.minor_escalates && !minor_old_space_exhausted =>
+                    {
                         dreamvm_term::RegionSetCollectionKind::Minor
                     }
                     dreamvm_process::GcRequest::Minor => {
@@ -2736,6 +2743,7 @@ impl ProcessKernel {
                         dreamvm_gc::ProcessRegionCollectionCapacity::new(
                             reserved_young_words,
                             reserved_young_words,
+                            0,
                         ),
                         |admission| {
                             let inventory = inventory.admit(admission)?;
@@ -2763,53 +2771,43 @@ impl ProcessKernel {
                 let excluded = commit.excluded;
                 let excluded_before = if message_queue_data_off_heap {
                     excluded
-                        .young_direct_words_before
-                        .saturating_add(excluded.old_direct_words_before)
+                        .young_heap_words_before
+                        .saturating_add(excluded.old_heap_words_before)
                 } else {
                     0
                 };
                 let excluded_after = if message_queue_data_off_heap {
                     excluded
-                        .young_direct_words_after
-                        .saturating_add(excluded.old_direct_words_after)
+                        .young_heap_words_after
+                        .saturating_add(excluded.old_heap_words_after)
                 } else {
                     0
                 };
-                let peak = before
-                    .young_len
-                    .saturating_add(before.old_len)
+                let peak = commit
+                    .heap_before
+                    .young_words
+                    .saturating_add(commit.heap_before.old_words)
                     .saturating_sub(excluded_before);
-                let live = after
-                    .young_len
-                    .saturating_add(after.old_len)
+                let live = commit
+                    .heap_after
+                    .young_words
+                    .saturating_add(commit.heap_after.old_words)
                     .saturating_sub(excluded_after);
                 let logical = peak.max(live).saturating_add(reserved_young_words);
-                // Keep the running collection's existing accounting law:
-                // Full retains unused source space and the prospective block;
-                // Minor keeps its root surcharge. Off-heap storage uses exact
-                // exclusions.
+                // Running and parked collections consume the same original
+                // block charge. Off-heap mailbox storage retains its exact
+                // exclusive-root and binary-payload subtraction.
                 let mut total = if message_queue_data_off_heap {
                     logical.max(
                         after.max_heap_young_limit.saturating_add(
-                            after
-                                .old_len
-                                .saturating_sub(excluded.old_direct_words_after),
+                            commit
+                                .heap_after
+                                .old_words
+                                .saturating_sub(excluded.old_heap_words_after),
                         ),
                     )
                 } else {
-                    let surcharge = if kind == dreamvm_term::RegionSetCollectionKind::Full {
-                        dreamvm_gc::full_collection_max_heap_extra_words(
-                            before.young_len,
-                            before.old_len,
-                            before.max_heap_young_limit,
-                            before.max_heap_old_limit,
-                            current_stack_words,
-                            min_heap_size,
-                        )
-                    } else {
-                        resident.process().selected_mailbox_root_words()
-                    };
-                    logical.saturating_add(surcharge)
+                    commit.max_heap_words
                 };
                 let flags = &resident.process().flags;
                 if flags.max_heap_size_include_shared_binaries {

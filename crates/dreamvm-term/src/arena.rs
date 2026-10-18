@@ -11,7 +11,7 @@ struct YoungAllocCells {
     count: Cell<usize>,
     stack_words: Cell<usize>,
     pressure: Cell<bool>,
-    need: Cell<usize>,
+    need: Cell<Option<YoungCapacityRequest>>,
 }
 
 impl YoungAllocCells {
@@ -21,7 +21,7 @@ impl YoungAllocCells {
             count: Cell::new(0),
             stack_words: Cell::new(0),
             pressure: Cell::new(false),
-            need: Cell::new(0),
+            need: Cell::new(None),
         }
     }
 }
@@ -53,6 +53,31 @@ const fn capacity_request(
 
 /// One word C BEAM reserves between heap and stack in optimized builds.
 pub const STACK_HEAP_RESERVED_WORDS: usize = 1;
+
+/// Original additional words and combined reservation from one slot's checks.
+///
+/// `additional_words` is OTP GC_TEST's heap plus future-stack need, before
+/// adding its guard. `reserved_words` also retains the requesting stack.
+/// Keeping both prevents a later stopped stack from being subtracted from a
+/// different request. Neither scalar grants root or allocation authority.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct YoungCapacityRequest {
+    additional_words: usize,
+    reserved_words: usize,
+}
+
+impl YoungCapacityRequest {
+    #[doc(hidden)]
+    pub const fn additional_words(self) -> usize {
+        self.additional_words
+    }
+
+    #[doc(hidden)]
+    pub const fn reserved_words(self) -> usize {
+        self.reserved_words
+    }
+}
 
 /// Immutable young-heap facts captured from the active process slot.
 ///
@@ -137,7 +162,7 @@ pub fn set_young_alloc_cap(cap: usize, occupied: usize) {
         state
             .pressure
             .set(cap != 0 && occupied.saturating_add(STACK_HEAP_RESERVED_WORDS) > cap);
-        state.need.set(0);
+        state.need.set(None);
     });
 }
 
@@ -195,7 +220,7 @@ pub fn clear_young_alloc_cap() {
         state.count.set(0);
         state.stack_words.set(0);
         state.pressure.set(false);
-        state.need.set(0);
+        state.need.set(None);
     });
 }
 
@@ -217,7 +242,13 @@ pub fn request_young_capacity(words: usize) -> bool {
         if request.fits {
             return true;
         }
-        state.need.set(state.need.get().max(request.non_heap_need));
+        let previous = state.need.get();
+        state.need.set(Some(YoungCapacityRequest {
+            additional_words: words.max(previous.map_or(0, |request| request.additional_words)),
+            reserved_words: request
+                .non_heap_need
+                .max(previous.map_or(0, |request| request.reserved_words)),
+        }));
         state.pressure.set(true);
         false
     })
@@ -225,9 +256,8 @@ pub fn request_young_capacity(words: usize) -> bool {
 
 /// Consume the current slot's largest pending heap reservation.
 #[inline]
-pub fn take_young_capacity_request() -> Option<usize> {
-    let words = YOUNG_ALLOC_STATE.with(|state| state.need.replace(0));
-    (words != 0).then_some(words)
+pub fn take_young_capacity_request() -> Option<YoungCapacityRequest> {
+    YOUNG_ALLOC_STATE.with(|state| state.need.replace(None))
 }
 
 #[cfg(test)]
@@ -272,7 +302,9 @@ mod tests {
         assert!(snapshot.request_fits(2));
         assert!(super::request_young_capacity(2));
         assert!(!super::request_young_capacity(3));
-        assert_eq!(super::take_young_capacity_request(), Some(7));
+        let request = super::take_young_capacity_request().unwrap();
+        assert_eq!(request.reserved_words(), 7);
+        assert_eq!(request.additional_words(), 3);
         assert!(super::young_alloc_pressure());
 
         // Pressure is sticky, while an individual request still uses the
@@ -280,6 +312,20 @@ mod tests {
         assert!(!snapshot.pressure());
         assert!(super::request_young_capacity(0));
         assert!(super::young_alloc_pressure());
+        super::clear_young_alloc_cap();
+    }
+
+    #[test]
+    fn original_request_keeps_additional_need_when_the_stack_changes() {
+        super::set_young_alloc_cap(11, 5);
+        super::set_young_stack_words(8);
+        assert!(!super::request_young_capacity(100));
+        super::set_young_stack_words(1);
+        assert!(!super::request_young_capacity(50));
+        let request = super::take_young_capacity_request().unwrap();
+        assert_eq!(request.additional_words(), 100);
+        assert_eq!(request.reserved_words(), 109);
+        assert_eq!(super::take_young_capacity_request(), None);
         super::clear_young_alloc_cap();
     }
 }

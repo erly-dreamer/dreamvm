@@ -747,9 +747,7 @@ impl TermBuildNode {
             Self::Port { identity } => identity.beam_heap_words(),
             Self::Pid { identity } => identity.beam_heap_words(),
             Self::BigInt { limbs, .. } => {
-                return limbs
-                    .len()
-                    .checked_add(1)
+                return normalized_bigint_heap_words(limbs.len())
                     .ok_or(RegionSetTermBuildRejection::Capacity);
             }
             _ => 0,

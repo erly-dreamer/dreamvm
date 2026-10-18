@@ -4531,12 +4531,16 @@ bounds:
 
 - `max_heap_size` follows the process heap policy and exits the process when the
   configured action requires it. Actual on-heap full collections charge live
-  direct storage, unused original young and old block space, and a prospective
+  qualified direct and normalized integer storage, unused original young and
+  old block space, and a prospective
   young block rounded through OTP's heap table with the process minimum heap
   floor. This includes queued message graphs;
-  counting their root handles does not measure their occupancy. Minor
-  collection retains its existing surrogate accounting, with the remaining
-  geometry described in the [GC scope](dreamvm-gc.md). The selected composition
+  counting their root handles does not measure their occupancy. Minor checks
+  retain the original mature prefix, potential old block and unused young
+  interval before survivor filtering. Actual old-space admission uses the
+  same original age observation. Running and parked consumers receive this
+  charge through the same GC result; remaining cold, literal and growth
+  boundaries are described in the [GC scope](dreamvm-gc.md). The selected composition
   keeps both mailbox modes in one physical RegionSet representation. After
   collection it subtracts only graph and binary payload reachable exclusively
   from the verified message and live sequence-trace-label root range, so ordinary-shared

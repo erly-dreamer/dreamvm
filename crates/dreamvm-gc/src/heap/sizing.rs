@@ -263,29 +263,40 @@ pub(super) struct MaxHeapSizeLimits {
 /// The prospective Full block includes `stack_and_guard_words` but excludes
 /// the triggering allocation. Post-sweep sizing uses `reserved_young_words`,
 /// which already includes the requesting stack, guard and allocation sum.
-/// Neither value grants heap or root authority; the caller retains the
+/// The original additional need also survives separately for Minor's MAX
+/// calculation. These values grant no heap or root authority; the caller retains the
 /// original process and request through the collection transaction.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProcessRegionCollectionCapacity {
     pub(super) stack_and_guard_words: usize,
     pub(super) reserved_young_words: usize,
+    // Original GC_TEST need, including any not-yet-opened stack frame.
+    pub(super) additional_words: usize,
 }
 
 impl ProcessRegionCollectionCapacity {
     /// Retain the original combined reservation and the current stopped stack.
     ///
     /// If the current stack differs from the request's stack, preserve the
-    /// larger capacity requirement. The combined reservation already sums its
-    /// original stack, guard and allocation; do not add the current stack again.
+    /// larger capacity requirement from the original reservation and current
+    /// stack plus the original additional need. The latter is GC_TEST's heap
+    /// plus future-stack request, excluding the guard. No stack is inferred
+    /// by subtracting from the already combined original reservation.
     #[must_use]
-    pub const fn new(stack_and_guard_words: usize, reserved_young_words: usize) -> Self {
+    pub const fn new(
+        stack_and_guard_words: usize,
+        reserved_young_words: usize,
+        additional_words: usize,
+    ) -> Self {
+        let current_required = stack_and_guard_words.saturating_add(additional_words);
         Self {
             stack_and_guard_words,
-            reserved_young_words: if reserved_young_words > stack_and_guard_words {
+            additional_words,
+            reserved_young_words: if reserved_young_words > current_required {
                 reserved_young_words
             } else {
-                stack_and_guard_words
+                current_required
             },
         }
     }
@@ -294,10 +305,9 @@ impl ProcessRegionCollectionCapacity {
 pub(super) struct MaxHeapCollectionSizing {
     pub(super) kind: RegionSetCollectionKind,
     pub(super) young_before: usize,
-    pub(super) young_kept: usize,
+    pub(super) young_survivor_before: usize,
     pub(super) old_before: usize,
     pub(super) young_after: usize,
-    pub(super) old_after: usize,
     pub(super) min_heap_size: usize,
     pub(super) capacity: ProcessRegionCollectionCapacity,
 }
@@ -339,6 +349,55 @@ pub fn full_collection_max_heap_extra_words(
     prospective
         .saturating_add(young_capacity.saturating_sub(young_with_stack))
         .saturating_add(old_capacity.saturating_sub(old_words))
+}
+
+fn minor_old_block(young_before: usize, mature_before: usize, old_capacity: usize) -> usize {
+    if old_capacity == 0 && mature_before != 0 {
+        next_heap_size(young_before, 1)
+    } else {
+        old_capacity
+    }
+}
+
+/// Whether the original mature prefix cannot fit an existing semantic old block.
+///
+/// Read at an actual collection, before survivor filtering. An absent old block
+/// can be allocated by Minor; its potential size has a separate max-heap charge.
+#[doc(hidden)]
+#[must_use]
+pub fn minor_collection_exceeds_old_space(
+    words: dreamvm_term::RegionSetHeapWordObservation,
+    old_capacity: usize,
+) -> bool {
+    words.old_words > old_capacity
+        || (old_capacity != 0
+            && words.young_survivor_words > old_capacity.saturating_sub(words.old_words))
+}
+
+/// OTP minor_collection checks the original unused interval, not just stack.
+/// The potential old block depends on the original mature prefix, even when
+/// tracing will drop every object in that prefix.
+pub(super) fn minor_collection_max_heap_words(
+    young_before: usize,
+    mature_before: usize,
+    young_capacity: usize,
+    old_capacity: usize,
+    min_heap_size: usize,
+    capacity: ProcessRegionCollectionCapacity,
+) -> usize {
+    let unused_interval = young_capacity.saturating_sub(young_before);
+    let need = capacity
+        .additional_words
+        .saturating_add(crate::STACK_HEAP_RESERVED_WORDS);
+    let prospective_young = next_heap_size(
+        unused_interval
+            .saturating_add(young_before.max(need))
+            .max(min_heap_size),
+        0,
+    );
+    young_before
+        .saturating_add(minor_old_block(young_before, mature_before, old_capacity))
+        .saturating_add(prospective_young)
 }
 
 /// Find the next heap size equal to or greater than `size`.
@@ -397,41 +456,14 @@ pub(super) fn grow_to_fit(current: usize, need: usize) -> usize {
     next_heap_size(need, 0).max(current)
 }
 
-/// Resize the young and old generation limits after a minor collection using
-/// the OTP sizing policy.
+/// Resize the physical RegionSet direct-space collection budgets.
 ///
-/// # The young limit: size to survivors
-///
-/// `kept` is this collection's promotion count (the survivors). OTP sizes the
-/// post-minor young heap to the live set after the sweep (`need_after`) and
-/// shrinks it when survivors collapse below a quarter of it, so a slot that
-/// allocates a burst of short-lived garbage and keeps almost nothing must NOT
-/// inflate the young limit to fit the garbage. In DREAM every survivor tenures
-/// straight to old, so `kept` is the live count to size to. [`grow_to_fit`] is
-/// monotonic, so a slot whose survivors fit the current limit leaves it
-/// untouched.
-///
-/// # The old limit: fixed between full sweeps
-///
-/// C BEAM's old generation is a fixed-size region between fullsweeps: it is
-/// sized once when first allocated (to `erts_next_heap_size(size_before, 1)`,
-/// the young occupancy being promoted), then tenuring bumps `OLD_HTOP` toward
-/// the fixed `OLD_HEND` until the next minor's mature set will not fit, which
-/// forces a fullsweep. The fullsweep, and only the fullsweep, resizes old via
-/// `adjust_after_fullsweep`.
-///
-/// So a minor grows `old_limit` ONLY when old was empty before this collection:
-/// the OTP "allocate the old heap" case, sizing it to
-/// `next_heap_size(size_before, 1)` (the young occupancy being promoted). After
-/// that the limit stays fixed: subsequent minors tenure into the headroom, and
-/// when cumulative old reaches the limit, `old_full()` trips on the next
-/// `gc_minor` call, escalating to a fullsweep that reclaims any dead promoted
-/// terms and (via `adjust_after_fullsweep`) re-sizes old to the true survivors.
-///
-/// Keeping the limit fixed lets cumulative promotion reach `old_full()` and
-/// trigger the full sweep that reclaims dead promoted data. Growing the limit
-/// after every minor collection would let old space chase its occupancy and
-/// accumulate dead promoted terms without bound.
+/// `kept` is reachable source-young direct storage, including both fresh
+/// survivors and promotions. Cold integer occupancy is separate. These
+/// physical budgets retain their existing growth policy; the semantic block
+/// transition below owns observable max-heap sizes and original maturity.
+/// A physical old budget is needed only when retained direct old storage
+/// appears, rather than for OTP's potential allocation before tracing.
 pub(super) fn size_limits_after_minor(
     size_before: usize,
     young_limit: &mut usize,
@@ -445,14 +477,6 @@ pub(super) fn size_limits_after_minor(
     if kept >= *young_limit {
         *young_limit = grow_to_fit(*young_limit, kept);
     }
-    // First tenure into a previously-empty old generation is where OTP ALLOCATES
-    // the old heap (`OLD_HEAP == NULL && mature_size != 0`, erl_gc.c:1429), sizing
-    // it to `erts_next_heap_size(size_before, 1)` -- the young occupancy being
-    // promoted, one table entry beyond, for fullsweep-reducing headroom
-    // (erl_gc.c:1440). `old_after > 0` is DREAM's `mature_size != 0`: nothing
-    // promoted means no old heap (old_limit stays 0). After the first tenure the
-    // limit stays fixed so cumulative tenuring fills it and the next minor
-    // escalates to a full sweep.
     if old_before == 0 && old_after > 0 {
         *old_limit = next_heap_size(size_before, 1);
     }
@@ -477,23 +501,43 @@ pub(super) fn size_max_heap_limits_after_region_collection(
     let MaxHeapCollectionSizing {
         kind,
         young_before,
-        young_kept,
+        young_survivor_before,
         old_before,
         young_after,
-        old_after,
         min_heap_size,
         capacity,
     } = sizing;
     match kind {
-        RegionSetCollectionKind::Minor => size_limits_after_minor(
-            young_before,
-            &mut limits.young,
-            &mut limits.old,
-            young_kept,
-            old_before,
-            old_after,
-            min_heap_size,
-        ),
+        RegionSetCollectionKind::Minor => {
+            limits.old = minor_old_block(young_before, young_survivor_before, limits.old);
+            let stack = capacity
+                .stack_and_guard_words
+                .saturating_sub(crate::STACK_HEAP_RESERVED_WORDS);
+            let need = capacity
+                .additional_words
+                .saturating_add(crate::STACK_HEAP_RESERVED_WORDS);
+            let replacement = next_heap_size(
+                stack
+                    .saturating_add(young_before.max(need))
+                    .max(min_heap_size),
+                0,
+            );
+            let needed = young_after.saturating_add(capacity.reserved_young_words);
+            limits.young = if replacement > 3_000
+                && needed.saturating_mul(4) < replacement
+                && (replacement > 8_000 || replacement > limits.old)
+            {
+                let mut wanted = needed.saturating_mul(3);
+                if wanted.saturating_mul(9) < limits.old {
+                    wanted = wanted.max(limits.old / 8);
+                }
+                next_heap_size(wanted.max(min_heap_size), 0).min(replacement)
+            } else if needed > replacement {
+                next_heap_size(needed.max(min_heap_size), 0)
+            } else {
+                replacement
+            };
+        }
         RegionSetCollectionKind::Full => {
             limits.old = 0;
             // OTP first constructs the replacement from the original occupied
@@ -659,10 +703,10 @@ mod selected_max_heap_limit_tests {
             MaxHeapCollectionSizing {
                 kind: RegionSetCollectionKind::Minor,
                 young_before: 100,
-                young_kept: 2,
+                young_survivor_before: 2,
                 old_before: 0,
                 young_after: 0,
-                old_after: 2,
+
                 min_heap_size: INITIAL_HEAP_SIZE,
                 capacity: ProcessRegionCollectionCapacity::default(),
             },
@@ -678,6 +722,41 @@ mod selected_max_heap_limit_tests {
     }
 
     #[test]
+    fn minor_check_keeps_unused_interval_separate_from_the_stopped_stack() {
+        // The original allocation need stays 200 when the stopped stack grows.
+        // Hard max retains the original unused interval, while do_minor builds
+        // from the actual stack. Neither phase subtracts a guessed old stack.
+        let capacity = ProcessRegionCollectionCapacity::new(31, 207, 200);
+        assert_eq!(capacity.reserved_young_words, 231);
+        assert_eq!(
+            minor_collection_max_heap_words(100, 100, 233, 0, 233, capacity),
+            100 + 233 + 376,
+        );
+        let mut limits = MaxHeapSizeLimits { young: 233, old: 0 };
+        size_max_heap_limits_after_region_collection(
+            &mut limits,
+            MaxHeapCollectionSizing {
+                kind: RegionSetCollectionKind::Minor,
+                young_before: 100,
+                young_survivor_before: 100,
+                old_before: 0,
+                young_after: 1,
+
+                min_heap_size: 233,
+                capacity,
+            },
+        );
+        assert_eq!(
+            limits.young, 233,
+            "actual stack plus need fits the smaller destination"
+        );
+        assert_eq!(
+            limits.old, 233,
+            "dead mature words still require the original old block"
+        );
+    }
+
+    #[test]
     fn semantic_full_and_hibernate_reset_old_and_follow_live_words() {
         let mut limits = MaxHeapSizeLimits {
             young: 2_586,
@@ -689,10 +768,10 @@ mod selected_max_heap_limit_tests {
             MaxHeapCollectionSizing {
                 kind: RegionSetCollectionKind::Full,
                 young_before: 1_000,
-                young_kept: 1,
+                young_survivor_before: 1,
                 old_before: 400,
                 young_after: 1,
-                old_after: 0,
+
                 min_heap_size: INITIAL_HEAP_SIZE,
                 capacity: ProcessRegionCollectionCapacity::default(),
             },
@@ -706,10 +785,10 @@ mod selected_max_heap_limit_tests {
             MaxHeapCollectionSizing {
                 kind: RegionSetCollectionKind::Hibernate,
                 young_before: 1,
-                young_kept: 400,
+                young_survivor_before: 400,
                 old_before: 1,
                 young_after: 400,
-                old_after: 0,
+
                 min_heap_size: INITIAL_HEAP_SIZE,
                 capacity: ProcessRegionCollectionCapacity::default(),
             },
@@ -734,12 +813,12 @@ mod selected_max_heap_limit_tests {
             MaxHeapCollectionSizing {
                 kind: RegionSetCollectionKind::Full,
                 young_before: 1_000,
-                young_kept: 1_000,
+                young_survivor_before: 1_000,
                 old_before: 1_200,
                 young_after: 2_200,
-                old_after: 0,
+
                 min_heap_size: INITIAL_HEAP_SIZE,
-                capacity: ProcessRegionCollectionCapacity::new(2, 2),
+                capacity: ProcessRegionCollectionCapacity::new(2, 2, 0),
             },
         );
         assert_eq!(limits.young, 2_586);
@@ -763,12 +842,12 @@ mod selected_max_heap_limit_tests {
             MaxHeapCollectionSizing {
                 kind: RegionSetCollectionKind::Full,
                 young_before: 100,
-                young_kept: 100,
+                young_survivor_before: 100,
                 old_before: 0,
                 young_after: 100,
-                old_after: 0,
+
                 min_heap_size: INITIAL_HEAP_SIZE,
-                capacity: ProcessRegionCollectionCapacity::new(0, 510),
+                capacity: ProcessRegionCollectionCapacity::new(0, 510, 510),
             },
         );
 
@@ -792,14 +871,15 @@ mod selected_max_heap_limit_tests {
                 MaxHeapCollectionSizing {
                     kind: RegionSetCollectionKind::Full,
                     young_before: 200,
-                    young_kept: young_after,
+                    young_survivor_before: young_after,
                     old_before: 0,
                     young_after,
-                    old_after: 0,
+
                     min_heap_size: INITIAL_HEAP_SIZE,
                     capacity: ProcessRegionCollectionCapacity::new(
                         stack_and_guard,
                         stack_and_guard + allocation,
+                        allocation,
                     ),
                 },
             );

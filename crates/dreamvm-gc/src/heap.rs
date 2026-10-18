@@ -118,7 +118,8 @@ pub use scope_read::{
 mod sizing;
 pub use sizing::{
     BIN_VH_MIN_SIZE, DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessRegionCollectionCapacity,
-    full_collection_max_heap_extra_words, heap_sizes_slice, next_bin_vheap_size_with_floor,
+    full_collection_max_heap_extra_words, heap_sizes_slice, minor_collection_exceeds_old_space,
+    next_bin_vheap_size_with_floor,
 };
 use sizing::{
     MaxHeapCollectionSizing, MaxHeapSizeLimits, ProcessBinaryVHeapPolicy,
@@ -218,6 +219,11 @@ pub struct RegionSetGcCommit {
     pub retirement_incident: bool,
     /// Graph reachability attributable only to the caller-selected root range.
     pub excluded: RegionSetCollectionExcludedReachability,
+    /// Qualified semantic occupied words at the same original collection.
+    pub heap_before: dreamvm_term::RegionSetHeapWordObservation,
+    pub heap_after: dreamvm_term::RegionSetHeapWordObservation,
+    /// Original blocks and prospective block charged by on-heap max-heap checks.
+    pub max_heap_words: usize,
 }
 
 /// Owned scalar observation of one process heap.

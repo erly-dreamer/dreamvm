@@ -2282,6 +2282,11 @@ fn collection_exclusion_counts_only_graphs_private_to_the_selected_range_before_
     assert_eq!(
         commit.report.excluded,
         RegionSetCollectionExcludedReachability {
+            young_heap_words_before: 0,
+            old_heap_words_before: 2,
+            young_survivor_words_before: 0,
+            young_heap_words_after: 0,
+            old_heap_words_after: 2,
             young_direct_words_before: 0,
             old_direct_words_before: 2,
             young_binary_words_before: 0,
@@ -2293,6 +2298,48 @@ fn collection_exclusion_counts_only_graphs_private_to_the_selected_range_before_
         },
         "the duplicated young graph is shared with an ordinary root, while the old cons remains exclusive even though minor GC later adds implicit old roots"
     );
+    owner.close();
+}
+
+#[test]
+fn collection_exclusion_counts_boxed_integer_words_once_per_original_object() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![
+                Some(big_int(ResidentBigIntSign::Positive, &[7, 1])),
+                Some(big_int(ResidentBigIntSign::Positive, &[9, 1])),
+            ]
+            .into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 2,
+        },
+    )
+    .unwrap();
+    assert_eq!(owner.heap_word_observation().young_words, 6);
+    // The first box is shared with an ordinary root. Only the distinct second
+    // object is private to the selected mailbox range; aliases add no charge.
+    let mut roots = [
+        external_word(1),
+        external_word(1),
+        external_word(2),
+        external_word(2),
+    ];
+    let commit = owner
+        .compact_stopped_roots_with_excluded_range(
+            &domain.lease,
+            RegionSetCollectionKind::Full,
+            &mut roots,
+            Some(RegionSetCollectionRootRange::new(1, 3)),
+        )
+        .unwrap();
+    assert_eq!(commit.report.excluded.young_heap_words_before, 3);
+    assert_eq!(commit.report.excluded.young_heap_words_after, 3);
+    assert_eq!(commit.report.excluded.young_direct_words_before, 0);
+    assert_eq!(owner.heap_word_observation().young_survivor_words, 6);
     owner.close();
 }
 

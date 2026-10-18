@@ -824,6 +824,7 @@ fn new_b5_reachability_trace(
         binary_charge_descriptor_start: 0,
         binary_vheap: B5BinaryVHeapScan::default(),
         young_binary_survivors: B5BinaryVHeapScan::default(),
+        cold_heap_words: RegionSetHeapWordObservation::default(),
     };
     Ok((
         reachability,
@@ -871,15 +872,29 @@ fn b5_reachability_totals(
     source: &LiveB5Source<'_>,
     reachability: &B5Reachability,
 ) -> Result<B5ReachabilityTotals, B5RelocationRejection> {
+    let young_direct_words = reachable_direct_words(source, reachability, DirectSpace::Young)?;
+    let young_survivor_direct_words = reachable_direct_words_in_prefix(
+        source,
+        reachability,
+        DirectSpace::Young,
+        source.descriptor.young_survivor_words,
+    )?;
+    let old_direct_words = reachable_direct_words(source, reachability, DirectSpace::Old)?;
+    let cold = reachability.cold_heap_words;
+    let add = |direct: usize, cold: usize| {
+        direct
+            .checked_add(cold)
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded)
+    };
     Ok(B5ReachabilityTotals {
-        young_direct_words: reachable_direct_words(source, reachability, DirectSpace::Young)?,
-        young_survivor_direct_words: reachable_direct_words_in_prefix(
-            source,
-            reachability,
-            DirectSpace::Young,
-            source.descriptor.young_survivor_words,
-        )?,
-        old_direct_words: reachable_direct_words(source, reachability, DirectSpace::Old)?,
+        young_direct_words,
+        young_survivor_direct_words,
+        old_direct_words,
+        heap_words: RegionSetHeapWordObservation {
+            young_words: add(young_direct_words, cold.young_words)?,
+            old_words: add(old_direct_words, cold.old_words)?,
+            young_survivor_words: add(young_survivor_direct_words, cold.young_survivor_words)?,
+        },
         binary_vheap: reachability.binary_vheap,
         young_binary_survivors: reachability.young_binary_survivors,
     })
@@ -890,6 +905,7 @@ fn checked_reachability_difference(
     before: B5ReachabilityTotals,
 ) -> Result<B5ReachabilityTotals, B5RelocationRejection> {
     Ok(B5ReachabilityTotals {
+        heap_words: after.heap_words.checked_difference(before.heap_words)?,
         young_direct_words: after
             .young_direct_words
             .checked_sub(before.young_direct_words)
@@ -937,6 +953,11 @@ fn excluded_reachability_after_collection(
         ),
     };
     Ok(RegionSetCollectionExcludedReachability {
+        young_heap_words_before: before.heap_words.young_words,
+        old_heap_words_before: before.heap_words.old_words,
+        young_survivor_words_before: before.heap_words.young_survivor_words,
+        young_heap_words_after: before.heap_words.after_collection(mode)?.young_words,
+        old_heap_words_after: before.heap_words.after_collection(mode)?.old_words,
         young_direct_words_before: before.young_direct_words,
         old_direct_words_before: before.old_direct_words,
         young_binary_words_before: before.binary_vheap.young_words,

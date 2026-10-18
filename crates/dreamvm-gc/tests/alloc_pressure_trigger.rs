@@ -61,16 +61,22 @@ fn heap_need_checks_fit_exactly_and_carry_a_shortfall_once() {
         "eight words plus OTP's guard fit"
     );
     assert!(!young_alloc_pressure());
-    assert_eq!(take_young_capacity_request(), None);
+    assert_eq!(
+        take_young_capacity_request().map(|request| request.reserved_words()),
+        None
+    );
 
     assert!(
         !request_young_capacity(9),
         "one word past the cap must request collection"
     );
     assert!(young_alloc_pressure());
-    assert_eq!(take_young_capacity_request(), Some(10));
     assert_eq!(
-        take_young_capacity_request(),
+        take_young_capacity_request().map(|request| request.reserved_words()),
+        Some(10)
+    );
+    assert_eq!(
+        take_young_capacity_request().map(|request| request.reserved_words()),
         None,
         "the scheduler consumes one reservation once"
     );
@@ -91,6 +97,9 @@ fn heap_need_checks_include_the_logical_stack() {
         !request_young_capacity(4),
         "the next heap word must collect"
     );
-    assert_eq!(take_young_capacity_request(), Some(8));
+    assert_eq!(
+        take_young_capacity_request().map(|request| request.reserved_words()),
+        Some(8)
+    );
     clear_alloc_pressure_cap();
 }

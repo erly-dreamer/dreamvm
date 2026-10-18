@@ -512,10 +512,13 @@ terminal remains part of the integrated cutover.
 both live limits.
 
 Limits are logical collection thresholds rather than Rust allocation
-capacities. The selected RegionSet uses BEAM heap words throughout: two words per cons cell
-plus each process-owned box's shallow footprint. Nested allocations register
-separately, so a parent box does not count its children twice. Off-heap and
-literal boxes do not consume a process generation's budget.
+capacities. Qualified semantic occupancy includes direct objects and normalized
+boxed integers, whose header and magnitude limbs contribute once per original
+object. A transient directory walk uses each cold integer's allocation age;
+reference aliases add no second box. Remaining cold families, opaque map
+payloads and immutable literal provenance do not yet have a complete semantic
+occupancy contract. The generic heap observation remains a direct-header
+snapshot; the semantic walk runs at stopped collection boundaries.
 
 The scheduler installs a process's current young occupancy, logical BEAM-stack
 words, and limit on context-in, then clears them on context-out. DREAM keeps the
@@ -842,7 +845,7 @@ allocator-wide floor. The fixed phase observer records the last complete full
 collection before each real receive boundary, including allocation-pressure
 collections during construction.
 
-Running and parked BEAM on-heap Full checks retain precollection direct
+Running and parked BEAM on-heap Full checks retain qualified precollection
 occupancy, unused space in both original blocks, and the prospective young
 block rounded through OTP's heap table with the process minimum heap floor.
 The original process's semantic capacity history supplies unused space. The
@@ -852,14 +855,32 @@ capacity from the original occupied generations and stopped stack, then
 applies the undoubled surviving need, complete allocation reservation and
 shrink rule. The collection input retains stopped stack and guard separately
 from the existing combined reservation, which already sums the requesting
-stack, guard and allocation. It preserves the larger reservation if the
-current stack changes before collection. Physical B5 growth headroom does not
-enter that max-heap capacity history. Existing reservations and off-heap
-exclusions retain their original owners. Deferred Full growth and
-compatibility with OTP's selected frame
-reserve remain unfinished. Minor unused-space and potential old-block
-geometry, complete cold occupancy and construction capacity cadence remain
-unfinished.
+stack, guard and allocation. The original GC_TEST additional need survives
+separately, so a changed current stack requires no guessed subtraction. Physical
+B5 growth headroom does not enter that max-heap capacity history.
+
+Minor checks charge original young occupancy, the existing or potential old
+block and a prospective young block. The original young unused interval,
+including stack and gap, participates in the hard max check. Actual destination
+sizing instead uses the stopped stack. Potential old allocation and old-space
+admission use the original survivor prefix, including objects that tracing
+will drop. Direct and normalized integer ages supply that prefix; post-sweep
+promotion counts cannot replace it. Successful Minor semantic sizing follows
+the original need and shrink conditions. Both scheduler consumers use the
+same transient collection result. Exact mailbox exclusions include integer
+words once per descriptor while preserving ordinary shared roots and the
+independent binary-payload policy.
+
+Deferred Full growth, compatibility with OTP's selected frame reserve,
+complete cold and literal occupancy, shared map/global binary shells, and
+construction capacity cadence remain unfinished. Discarded small-list churn
+can still exceed the limit where OTP survives. Max-heap refusal currently
+follows completed collection; OTP instead rejects the first over-limit phase
+before completing it, emits no GC-end trace and does not count a completed
+collection. A refused Minor admission can also precede Full fallback. This
+admission, trace and completed-accounting boundary remains unfinished; a
+combined post-collection charge does not establish its ordering. These source
+changes do not qualify the complete max-heap contract.
 
 Process heap observation carries the exact requested layout extent of the
 sole published B5 allocation. It includes the coallocated header and reserved

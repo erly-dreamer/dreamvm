@@ -214,11 +214,7 @@ impl SlotReductionAccounting {
     }
 
     fn current_spent(&self, reported: u64) -> u64 {
-        if self.open {
-            reported
-        } else {
-            0
-        }
+        if self.open { reported } else { 0 }
     }
 
     fn take_spent(&mut self, reported: u64) -> Option<u64> {
@@ -626,7 +622,7 @@ fn retain_post_dispatch_gc(
     x_extent: usize,
     y_extent: usize,
     allocation_pressure: bool,
-    heap_capacity_request: Option<usize>,
+    heap_capacity_request: Option<dreamvm_term::YoungCapacityRequest>,
     trace: Option<crate::process_kernel::PendingSelectedGcTrace>,
     start_info: dreamvm_process::inbox::ResidentGcTraceInfo,
 ) {
@@ -834,7 +830,7 @@ pub(crate) enum PendingPostDispatchGcState {
         x_extent: usize,
         y_extent: usize,
         allocation_pressure: bool,
-        heap_capacity_request: Option<usize>,
+        heap_capacity_request: Option<dreamvm_term::YoungCapacityRequest>,
         trace: Option<crate::process_kernel::PendingSelectedGcTrace>,
         start_info: dreamvm_process::inbox::ResidentGcTraceInfo,
     },
@@ -848,11 +844,6 @@ pub(crate) struct RunningGcSnapshot {
     /// boundary decision without re-borrowing the process.
     binary_vheap_full: bool,
     cold_allocation_pressure: bool,
-    /// Old-generation occupancy, read alongside `heap_before_gc` so the
-    /// fresh-heap reservation test below can be settled before the collection
-    /// rather than inside the `proc` borrow.
-    old_before_gc: usize,
-    has_collected: bool,
     /// Whether a minor pass would escalate to a full sweep. Read here so the
     /// sweep KIND is known before the `gc_*_start` trace event is emitted,
     /// mirroring OTP's decide-then-trace order (`erl_gc.c:800`).
@@ -917,8 +908,6 @@ impl Default for RunningGcSnapshot {
             young_limit: usize::MAX,
             binary_vheap_full: false,
             cold_allocation_pressure: false,
-            old_before_gc: 0,
-            has_collected: false,
             minor_escalates: false,
             gc_request: None,
             trace_flags: 0,
@@ -5869,7 +5858,9 @@ impl Scheduler {
                 }
                 macro_rules! fold_slot_reductions {
                     () => {{
-                        if let Some(spent) = reduction_accounting.take_spent(task.interp.current_slot_reductions()) {
+                        if let Some(spent) =
+                            reduction_accounting.take_spent(task.interp.current_slot_reductions())
+                        {
                             let metrics = &slot.env.vm_registries.runtime_metrics;
                             metrics.add_reductions(spent);
                             let process = active_kernel.process_mut();
@@ -6384,8 +6375,8 @@ impl Scheduler {
                         let resume_target = active_kernel
                             .process()
                             .pending_selected_introspect_requires_resume();
-                        let current_slot_spent =
-                            reduction_accounting.current_spent(task.interp.current_slot_reductions());
+                        let current_slot_spent = reduction_accounting
+                            .current_spent(task.interp.current_slot_reductions());
                         match active_kernel.complete_running_selected_introspect(
                                 &slot.env.bifs.process_bif_table,
                                 task,
@@ -9389,8 +9380,8 @@ impl Scheduler {
                                     .expect(
                                         "accepted introspection retains its pre-service holder",
                                     );
-                                let current_slot_spent =
-                                    reduction_accounting.current_spent(task.interp.current_slot_reductions());
+                                let current_slot_spent = reduction_accounting
+                                    .current_spent(task.interp.current_slot_reductions());
                                 match active_kernel
                             .complete_running_selected_introspect(
                                 &slot.env.bifs.process_bif_table,
@@ -10248,8 +10239,6 @@ impl Scheduler {
 
                                 cold_allocation_pressure: selected_heap_observation
                                     .cold_allocation_pressure,
-                                old_before_gc: selected_heap_observation.old_len,
-                                has_collected: selected_heap_observation.has_collected,
 
                                 minor_escalates: selected_heap_observation.minor_escalates,
                                 gc_request: p.flags.gc_request,
@@ -10303,18 +10292,19 @@ impl Scheduler {
                         heap_capacity_request.is_some(),
                         gc_snapshot.binary_vheap_full,
                     );
-                    // A fresh OTP process has no old generation or mature young
-                    // data, including copied spawn arguments before its first GC.
-                    // A heap reservation that does not fit takes the full-
-                    // sweep resize path, leaving `minor_gcs` at zero and avoiding
-                    // an empty old generation. Settled from the snapshot rather
-                    // than re-read inside the `proc` borrow so the trace tag and
-                    // the collection cannot be decided from two different states
-                    // (the start event itself can allocate into a self-tracing
-                    // process's heap).
+                    // Qualified cold occupancy and the original mature prefix
+                    // are scanned only once collection is actually requested.
+                    // Post-sweep survivor counts cannot decide old-block space.
+                    let stopped_heap_words = will_gc.then(|| heap_scope.collection_heap_words());
+                    let minor_old_space_exhausted = stopped_heap_words.is_some_and(|words| {
+                        dreamvm_gc::minor_collection_exceeds_old_space(
+                            words,
+                            selected_heap_observation.max_heap_old_limit,
+                        )
+                    });
                     let reservation_without_mature_data = heap_capacity_request.is_some()
-                        && (gc_snapshot.heap_before_gc == 0 || !gc_snapshot.has_collected)
-                        && gc_snapshot.old_before_gc == 0;
+                        && stopped_heap_words.is_some_and(|words| words.young_survivor_words == 0)
+                        && selected_heap_observation.max_heap_old_limit == 0;
                     // OTP tests which kind of collection to run BEFORE it emits the
                     // start event -- `GEN_GCS(p) < MAX_GEN_GCS(p) && !(FLAGS(p) &
                     // F_NEED_FULLSWEEP)` selects the branch, and `am_gc_minor_start`
@@ -10330,14 +10320,15 @@ impl Scheduler {
                     );
                     let _major_sweep = explicit_major
                         || reservation_without_mature_data
-                        || gc_snapshot.minor_escalates;
+                        || gc_snapshot.minor_escalates
+                        || minor_old_space_exhausted;
 
                     if will_gc && gc_snapshot.trace_flags & dreamvm_trace::flags::TRACE_GC != 0 {
                         let start_info = retained_start_info.unwrap_or_else(|| {
                             selected_gc_trace_info(
                                 selected_heap_observation,
                                 task.interp.stack_words,
-                                heap_capacity_request.unwrap_or(0),
+                                heap_capacity_request.map_or(0, |request| request.reserved_words()),
                             )
                         });
                         macro_rules! retain_gc_before_collection {
@@ -10423,7 +10414,8 @@ impl Scheduler {
                     // the pre-collection high-water -- so the peak is the faithful figure.
                     let gc_peak_cell = std::cell::Cell::new(0usize);
 
-                    let full_max_heap_extra_words = std::cell::Cell::new(None);
+                    let gc_max_heap_words = std::cell::Cell::new(None);
+                    let gc_heap_words_after = std::cell::Cell::new(None);
 
                     let gc_excluded_cell = std::cell::Cell::new(
                         dreamvm_term::RegionSetCollectionExcludedReachability::default(),
@@ -10489,41 +10481,20 @@ impl Scheduler {
                                     let _ = inventory;
                                     return Ok(false);
                                 }
-                                gc_peak_cell.set(
-                                    observation.young_len.saturating_add(observation.old_len),
-                                );
                                 let kind = if explicit_major
                                     || reservation_without_mature_data
-                                    || gc_snapshot.minor_escalates
+                                    || gc_snapshot.minor_escalates || minor_old_space_exhausted
                                 {
                                     dreamvm_term::RegionSetCollectionKind::Full
                                 } else {
                                     dreamvm_term::RegionSetCollectionKind::Minor
                                 };
-                                if kind == dreamvm_term::RegionSetCollectionKind::Full
-                                    && gc_snapshot.max_heap_size.is_some()
-                                    && !gc_snapshot.message_queue_data_off_heap
-                                {
-                                    // OTP retains unused original block space
-                                    // alongside the prospective block and usage.
-                                    // The physical destination's growth headroom
-                                    // does not define this max-heap quantity.
-                                    full_max_heap_extra_words.set(Some(
-                                        dreamvm_gc::full_collection_max_heap_extra_words(
-                                            observation.young_len,
-                                            observation.old_len,
-                                            observation.max_heap_young_limit,
-                                            observation.max_heap_old_limit,
-                                            current_stack_words,
-                                            gc_snapshot.min_heap_size,
-                                        ),
-                                    ));
-                                }
                                 let capacity = dreamvm_gc::ProcessRegionCollectionCapacity::new(
                                     current_stack_words.saturating_add(
                                         dreamvm_gc::STACK_HEAP_RESERVED_WORDS,
                                     ),
-                                    heap_capacity_request.unwrap_or(0),
+                                    heap_capacity_request.map_or(0, |request| request.reserved_words()),
+                                    heap_capacity_request.map_or(0, |request| request.additional_words()),
                                 );
                                 let mut retained_zero_roots = None;
                                 #[cfg(feature = "test-observability")]
@@ -10579,6 +10550,9 @@ impl Scheduler {
                                 }
                                 slot.env.vm_registries.gc_accounting.record(&commit.stats);
                                 gc_excluded_cell.set(commit.excluded);
+                                gc_peak_cell.set(commit.heap_before.young_words.saturating_add(commit.heap_before.old_words));
+                                gc_heap_words_after.set(Some(commit.heap_after));
+                                gc_max_heap_words.set(Some(commit.max_heap_words));
                                 gc_reds_cell.set(commit.stats.reduction_cost());
                                 did_gc_cell.set(true);
                                 Ok(true)
@@ -10663,19 +10637,27 @@ impl Scheduler {
                             // one physical owner, so use the collection's exact
                             // exclusive attribution only after a collection has
                             // established the current root graph. On-heap mode
-                            // retains the existing physical accounting.
+                            // uses the same original stopped collection charge.
                             if !gc_snapshot.message_queue_data_off_heap || did_gc_cell.get() {
                                 let post_gc_observation = heap_scope.observation();
                                 let excluded = gc_excluded_cell.get();
                                 let excluded_before = excluded
-                                    .young_direct_words_before
-                                    .saturating_add(excluded.old_direct_words_before);
+                                    .young_heap_words_before
+                                    .saturating_add(excluded.old_heap_words_before);
                                 let excluded_after = excluded
-                                    .young_direct_words_after
-                                    .saturating_add(excluded.old_direct_words_after);
-                                let physical_post_gc = post_gc_observation
-                                    .young_len
-                                    .saturating_add(post_gc_observation.old_len);
+                                    .young_heap_words_after
+                                    .saturating_add(excluded.old_heap_words_after);
+                                let semantic_after = gc_heap_words_after.get();
+                                let physical_post_gc = semantic_after.map_or_else(
+                                    || {
+                                        post_gc_observation
+                                            .young_len
+                                            .saturating_add(post_gc_observation.old_len)
+                                    },
+                                    |words: dreamvm_term::RegionSetHeapWordObservation| {
+                                        words.young_words.saturating_add(words.old_words)
+                                    },
+                                );
                                 let (post_gc, peak, reservation_words, mailbox_words) =
                                     if gc_snapshot.message_queue_data_off_heap {
                                         (
@@ -10684,9 +10666,14 @@ impl Scheduler {
                                             post_gc_observation
                                                 .max_heap_young_limit
                                                 .saturating_add(
-                                                    post_gc_observation.old_len.saturating_sub(
-                                                        excluded.old_direct_words_after,
-                                                    ),
+                                                    semantic_after
+                                                        .map_or(
+                                                            post_gc_observation.old_len,
+                                                            |words| words.old_words,
+                                                        )
+                                                        .saturating_sub(
+                                                            excluded.old_heap_words_after,
+                                                        ),
                                                 ),
                                             0,
                                         )
@@ -10702,9 +10689,7 @@ impl Scheduler {
                                                 })
                                                 .unwrap_or(0),
                                             if did_gc_cell.get() {
-                                                full_max_heap_extra_words
-                                                    .get()
-                                                    .unwrap_or(gc_snapshot.mailbox_root_words)
+                                                0
                                             } else {
                                                 gc_snapshot.mailbox_root_words
                                             },
@@ -10735,9 +10720,14 @@ impl Scheduler {
                                     } else {
                                         0
                                     };
-                                let total = heap_words
-                                    .saturating_add(mailbox_words)
-                                    .saturating_add(shared_binary_words);
+                                let charged_heap = if gc_snapshot.message_queue_data_off_heap {
+                                    heap_words.saturating_add(mailbox_words)
+                                } else {
+                                    gc_max_heap_words
+                                        .get()
+                                        .unwrap_or_else(|| heap_words.saturating_add(mailbox_words))
+                                };
+                                let total = charged_heap.saturating_add(shared_binary_words);
                                 if total > limit {
                                     if gc_snapshot.max_heap_size_error_logger {
                                         tracing::error!(
@@ -12763,10 +12753,7 @@ mod slot_reduction_accounting_tests {
         let mut accounting = SlotReductionAccounting::default();
         accounting.open();
 
-        assert_eq!(
-            accounting.take_spent(37),
-            Some(37)
-        );
+        assert_eq!(accounting.take_spent(37), Some(37));
         assert_eq!(accounting.take_spent(37), None);
     }
 

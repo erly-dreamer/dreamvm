@@ -5418,7 +5418,8 @@ fn allocate_reserves_y_slots_and_saved_cp_before_opening_frame() {
 
     dreamvm_gc::arm_alloc_pressure_cap(4, 0);
     let first = test_dispatcher(&mut process, &module, &bif_table, None).run();
-    let requested = dreamvm_gc::take_young_capacity_request();
+    let requested =
+        dreamvm_gc::take_young_capacity_request().map(|request| request.reserved_words());
     dreamvm_gc::clear_alloc_pressure_cap();
 
     assert!(matches!(first, Err(InterpError::Yielded { resume_ip: 0 })));
@@ -8590,7 +8591,8 @@ fn allocate_heap_shortfall_yields_before_opening_frame_and_retries_once() {
 
     dreamvm_gc::arm_alloc_pressure_cap(3, 0);
     let first = test_dispatcher(&mut process, &module, &bif_table, None).run();
-    let requested = dreamvm_gc::take_young_capacity_request();
+    let requested =
+        dreamvm_gc::take_young_capacity_request().map(|request| request.reserved_words());
     dreamvm_gc::clear_alloc_pressure_cap();
 
     assert!(matches!(first, Err(InterpError::Yielded { resume_ip: 0 })));

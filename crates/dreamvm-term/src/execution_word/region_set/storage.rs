@@ -418,6 +418,11 @@ impl ResidentBigIntDescriptor {
     }
 }
 
+fn normalized_bigint_heap_words(limbs: usize) -> Option<usize> {
+    // OTP big.h BIG_NEED_SIZE: one header and the normalized ErtsDigit limbs.
+    limbs.checked_add(1)
+}
+
 /// Exact typed bits for one finite floating-point value.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -2189,6 +2194,88 @@ pub struct RegionSetCollectionReport {
     pub excluded: RegionSetCollectionExcludedReachability,
 }
 
+/// Original process-owned words whose semantic shallow size is qualified.
+///
+/// Direct objects and normalized boxed integers contribute once per object.
+/// Other cold families remain outside this census. This is an observation of
+/// the published owner, not cumulative construction work or physical backing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct RegionSetHeapWordObservation {
+    pub young_words: usize,
+    pub old_words: usize,
+    /// Original young survivors, including objects that the next GC may drop.
+    pub young_survivor_words: usize,
+}
+
+impl RegionSetHeapWordObservation {
+    fn include_cold(
+        &mut self,
+        age: HeapObjectAge,
+        words: usize,
+    ) -> Result<(), B5RelocationRejection> {
+        let used = if age == HeapObjectAge::Old {
+            &mut self.old_words
+        } else {
+            &mut self.young_words
+        };
+        *used = used
+            .checked_add(words)
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+        if age == HeapObjectAge::Survivor {
+            self.young_survivor_words = self
+                .young_survivor_words
+                .checked_add(words)
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+        }
+        Ok(())
+    }
+
+    fn checked_difference(self, before: Self) -> Result<Self, B5RelocationRejection> {
+        let subtract = |after: usize, before: usize| {
+            after
+                .checked_sub(before)
+                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)
+        };
+        Ok(Self {
+            young_words: subtract(self.young_words, before.young_words)?,
+            old_words: subtract(self.old_words, before.old_words)?,
+            young_survivor_words: subtract(self.young_survivor_words, before.young_survivor_words)?,
+        })
+    }
+
+    fn after_collection(self, mode: B5CollectionMode) -> Result<Self, B5RelocationRejection> {
+        match mode {
+            B5CollectionMode::Preserve => Ok(self),
+            B5CollectionMode::Minor => {
+                let young_words = self
+                    .young_words
+                    .checked_sub(self.young_survivor_words)
+                    .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+                Ok(Self {
+                    young_words,
+                    old_words: self
+                        .old_words
+                        .checked_add(self.young_survivor_words)
+                        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
+                    young_survivor_words: young_words,
+                })
+            }
+            B5CollectionMode::Full | B5CollectionMode::Hibernate => {
+                let young_words = self
+                    .young_words
+                    .checked_add(self.old_words)
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+                Ok(Self {
+                    young_words,
+                    old_words: 0,
+                    young_survivor_words: young_words,
+                })
+            }
+        }
+    }
+}
+
 /// One contiguous root subrange whose exclusive graph reachability is
 /// observed during a stopped RegionSet collection.
 ///
@@ -2226,6 +2313,16 @@ impl RegionSetCollectionRootRange {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct RegionSetCollectionExcludedReachability {
+    /// Qualified semantic young words private to these roots before GC.
+    pub young_heap_words_before: usize,
+    /// Qualified semantic old words private to these roots before GC.
+    pub old_heap_words_before: usize,
+    /// Qualified original young survivors private to these roots before GC.
+    pub young_survivor_words_before: usize,
+    /// Qualified semantic young words private to these roots after GC.
+    pub young_heap_words_after: usize,
+    /// Qualified semantic old words private to these roots after GC.
+    pub old_heap_words_after: usize,
     /// Young direct words reached only from the selected roots before GC.
     pub young_direct_words_before: usize,
     /// Old direct words reached only from the selected roots before GC.
@@ -6209,6 +6306,7 @@ struct B5Reachability {
     binary_charge_descriptor_start: usize,
     binary_vheap: B5BinaryVHeapScan,
     young_binary_survivors: B5BinaryVHeapScan,
+    cold_heap_words: RegionSetHeapWordObservation,
 }
 
 impl B5Reachability {
@@ -9862,6 +9960,61 @@ impl RegionSetOwner {
             .current_descriptor()
             .expect("a published RegionSet retains a valid canonical descriptor");
         (descriptor.young_len, descriptor.old_len)
+    }
+
+    /// Observe qualified semantic occupancy and the original mature prefix.
+    ///
+    /// The directory walk borrows each normalized integer once. Its slot age
+    /// selects the generation; reference aliases and cumulative construction
+    /// reports do not select occupancy. No graph, workspace or owner is retained.
+    ///
+    /// # Panics
+    /// Panics if the published owner or its checked integer records are invalid.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn heap_word_observation(&self) -> RegionSetHeapWordObservation {
+        let source = LiveB5Source::open_region_set_detach(self)
+            .expect("a published RegionSet retains checked physical storage");
+        let mut words = RegionSetHeapWordObservation {
+            young_words: source.descriptor.young_len,
+            old_words: source.descriptor.old_len,
+            young_survivor_words: source.descriptor.young_survivor_words,
+        };
+        let (owner_generation, scope_epoch) = self
+            .owner_identity()
+            .expect("a published RegionSet retains its original identity");
+        for index in 0..source.descriptor.cold_len {
+            let (slot, plan, record) = source
+                .record_pointer(index)
+                .expect("a published cold slot retains its checked record");
+            if plan.kind != DescriptorRecordKind::ResidentBigInt {
+                continue;
+            }
+            let reference = DescriptorReference {
+                one_based_slot: NonZeroU32::new(
+                    u32::try_from(index + 1).expect("cold slot fits its word"),
+                )
+                .unwrap(),
+                owner_generation,
+                scope_epoch,
+                generation: slot.generation,
+                kind: plan.kind,
+            };
+            let ResidentDescriptorView::BigInt(integer) = self
+                .project_descriptor_at_checked_locus(reference, slot, plan.kind, record)
+                .expect("a published integer has a normalized magnitude")
+            else {
+                unreachable!()
+            };
+            words
+                .include_cold(
+                    slot.age,
+                    normalized_bigint_heap_words(integer.limbs.len())
+                        .expect("an allocated integer fits the semantic word quantity"),
+                )
+                .expect("published semantic occupancy fits the address space");
+        }
+        words
     }
 
     /// Return occupied cold record storage in machine words.
@@ -20668,9 +20821,16 @@ fn extend_b5_reachability(
                     DescriptorRecordKind::ResidentBigInt => {
                         // SAFETY: checked record kind and extent select this
                         // complete initialized payload.
-                        unsafe { &*record.cast::<ResidentBigIntDescriptor>().as_ptr() }
+                        let integer =
+                            unsafe { &*record.cast::<ResidentBigIntDescriptor>().as_ptr() };
+                        integer
                             .validate()
                             .map_err(DescriptorPayloadRejection::BigInt)?;
+                        reachability.cold_heap_words.include_cold(
+                            slot.age,
+                            normalized_bigint_heap_words(integer.limbs.len())
+                                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
+                        )?;
                     }
                     DescriptorRecordKind::ResidentFloat => {
                         // SAFETY: same checked concrete-record premise.
@@ -20891,6 +21051,7 @@ struct B5ReachabilityTotals {
     old_direct_words: usize,
     binary_vheap: B5BinaryVHeapScan,
     young_binary_survivors: B5BinaryVHeapScan,
+    heap_words: RegionSetHeapWordObservation,
 }
 
 fn b5_trace_traversal_bound(

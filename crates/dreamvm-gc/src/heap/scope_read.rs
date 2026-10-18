@@ -677,6 +677,19 @@ impl ProcessTermScope<'_> {
         self.heap.observation()
     }
 
+    /// Scan qualified semantic words only at an actual stopped collection.
+    ///
+    /// The ordinary observation remains a direct-header snapshot. This walk
+    /// borrows original integer slots and their ages without retaining roots.
+    ///
+    /// # Panics
+    /// Panics if published heap records are invalid.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn collection_heap_words(&self) -> dreamvm_term::RegionSetHeapWordObservation {
+        self.heap.region_set.heap_word_observation()
+    }
+
     /// Replace the full-sweep threshold on this exact heap.
     pub fn set_max_minor_gcs(&mut self, value: u16) {
         self.heap.set_max_minor_gcs(value);
