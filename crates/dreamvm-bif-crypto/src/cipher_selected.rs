@@ -94,23 +94,17 @@ fn aes_ecb_encrypt_block(key: &[u8], block: &mut [u8; 16]) -> Result<(), ()> {
         16 => {
             use aes::cipher::KeyInit;
             let c = aes::Aes128::new_from_slice(key).map_err(|_| ())?;
-            let mut ga = GenericArray::clone_from_slice(block.as_slice());
-            c.encrypt_block(&mut ga);
-            block.copy_from_slice(ga.as_slice());
+            c.encrypt_block(GenericArray::from_mut_slice(block));
         }
         24 => {
             use aes::cipher::KeyInit;
             let c = aes::Aes192::new_from_slice(key).map_err(|_| ())?;
-            let mut ga = GenericArray::clone_from_slice(block.as_slice());
-            c.encrypt_block(&mut ga);
-            block.copy_from_slice(ga.as_slice());
+            c.encrypt_block(GenericArray::from_mut_slice(block));
         }
         32 => {
             use aes::cipher::KeyInit;
             let c = aes::Aes256::new_from_slice(key).map_err(|_| ())?;
-            let mut ga = GenericArray::clone_from_slice(block.as_slice());
-            c.encrypt_block(&mut ga);
-            block.copy_from_slice(ga.as_slice());
+            c.encrypt_block(GenericArray::from_mut_slice(block));
         }
         _ => return Err(()),
     }
