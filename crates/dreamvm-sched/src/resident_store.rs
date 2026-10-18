@@ -7975,21 +7975,32 @@ impl ResidentStore {
     ) -> Result<(), ResidentSeatError> {
         self.prevalidate_extracted_local_with_runtime(address, body, runtime_owner)?;
         let pid = &body.process.pid;
-        if self.directory_generation_with_runtime(pid, runtime_owner) != Some(address.directory) {
-            return Err(ResidentSeatError::StaleDirectory);
-        }
+        // One resolution serves the generation proof, the route proof and the
+        // epoch comparison: its key carries the directory generation.
         let route = match self.resolve_route_with_runtime(pid, runtime_owner) {
-            Ok(route) => Some(route),
-            Err(PidMigrationError::RoutesDisabled) => None,
-            Err(error) => return Err(ResidentSeatError::Route(error)),
+            Ok(route) => {
+                if route.key().directory_generation() != address.directory {
+                    return Err(ResidentSeatError::StaleDirectory);
+                }
+                Some(route)
+            }
+            Err(error) => {
+                if self.directory_generation_with_runtime(pid, runtime_owner)
+                    != Some(address.directory)
+                {
+                    return Err(ResidentSeatError::StaleDirectory);
+                }
+                match error {
+                    PidMigrationError::RoutesDisabled => None,
+                    error => return Err(ResidentSeatError::Route(error)),
+                }
+            }
         };
-        if self.validate_route_with_runtime(
-            pid,
-            address.directory,
-            route.as_ref(),
-            runtime_owner,
-        )? != address.route
-        {
+        let epoch = match route.as_ref() {
+            Some(route) => Some(self.validate_fresh_route(pid, address.directory, route)?),
+            None => None,
+        };
+        if epoch != address.route {
             return Err(ResidentSeatError::StaleDirectory);
         }
         Ok(())
