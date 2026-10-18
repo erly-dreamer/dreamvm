@@ -918,6 +918,18 @@ impl ResolvedPidRoute {
         self.route.has_staged_arrival().map_err(Into::into)
     }
 
+    /// Re-prove this observation against its own arrival cell, without a
+    /// directory lookup.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a stale generation, epoch, or publication phase, invalid packed
+    /// state, or a cell that is no longer live.
+    #[doc(hidden)]
+    pub fn revalidate_current(&self) -> Result<(), PidMigrationError> {
+        self.route.revalidate_current().map_err(Into::into)
+    }
+
     /// Lazily install or retrieve the selected ingress for this still-current route.
     ///
     /// # Errors

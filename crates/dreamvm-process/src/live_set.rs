@@ -1559,6 +1559,21 @@ impl ResolvedRoute {
         Ok(ingress)
     }
 
+    /// Re-prove this exact observation against its own arrival cell.
+    ///
+    /// One cell read, with no directory shard lock, hash lookup or `Arc`
+    /// traffic. The cell moves to `Moving`, `Closing` or `Dead` before the
+    /// directory can retire or replace it, so a retained observation that still
+    /// matches its cell is still the directory's route for the PID.
+    pub(crate) fn revalidate_current(&self) -> Result<(), RouteMigrationError> {
+        let state = self
+            .cell
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.validate_ingress_route(&state)
+    }
+
     fn validate_ingress_route(&self, state: &ArrivalState) -> Result<(), RouteMigrationError> {
         if self.cell.generation != self.generation {
             return Err(RouteMigrationError::StaleGeneration);
