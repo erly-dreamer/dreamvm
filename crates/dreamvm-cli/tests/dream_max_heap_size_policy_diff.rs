@@ -229,7 +229,6 @@ fn send_first_message_fit_boundaries_match_otp() {
 }
 
 #[test]
-#[ignore = "garbage_collection_info reply allocation mutates the target heap before the send"]
 fn prior_introspection_does_not_change_message_fit() {
     compare_entry(
         "message_fit_boundaries",

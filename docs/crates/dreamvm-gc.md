@@ -459,22 +459,25 @@ observation. The baseline and adjacent allocation boundaries do not establish
 complete collection geometry. The purpose-specific reserve and message-fit controls
 qualify their original admission consumers independently.
 
-The first suspended-message probe also witnesses an independent observation
-side effect: DREAM's initial `garbage_collection_info` reply leaves its
-proplist and reply words in the target heap, so a second read includes those
-words as well as the new payload. OTP's target occupancy is unchanged by that
-first query. The committed before-query control remains an explicit known-red
-regression. Its retained lengths 92 through 95 each report `(3, 58, 40)`
-for stack words, additional contiguous words and fragment words, rather than
-the pinned mixed contiguous/fragment rows. A separate send-first control
-takes only one snapshot after the
-arrival, avoiding that interference without removing the original witness.
+Remote introspection constructs its reply in a private same-domain heap after
+qualifying the original source pins. One ordered source detach preserves
+aliases among dictionary, code and other pinned reply roles; the original
+owned-role builder installs the enclosing result only in that private owner.
+The target retains its request and source roots until detached construction
+succeeds, then the existing completion publishes once after restoring its
+lease. Contained retirement remains part of that original completion.
+
+The before-query message-fit control and the send-first control agree with
+pinned OTP on the same mixed contiguous/fragment rows. An idle target with a
+180-word rooted list and a 233-word maximum survives its GC-info query; building
+the reply does not add response words to its heap or trigger target collection.
+Query-input source admission remains separate from response construction.
 Snapshots use the original logical stack count, including saved continuations.
 GC-info and trace heap_size exclude original direct Fragment placement and
 mbuf_size reports those words instead. Actual Minor/Full collection converts
 that placement to Heap before publishing the mature prefix; an owning law
 retains complete message roots across both transitions. Cold/literal semantic
-geometry and the allocating introspection reply remain separate obligations.
+geometry remains a separate obligation.
 
 A minor collection promotes live survivors from the previous collection to
 old space. Newer live allocations remain young and become survivors for the

@@ -1744,7 +1744,8 @@ pub enum IntrospectItems {
     /// `ERTS_PI_IX_GARBAGE_COLLECTION_INFO` (`erts_process_gc_info`). One
     /// element (`stack_size`) needs the scheduler-layer Y-stack, so the whole
     /// key routes via the snapshot for a consistent point-in-time view (the
-    /// values come from `Process::gc_info_snapshot` plus the interp's `y_top`;
+    /// values come from `Process::gc_info_snapshot` plus the interpreter's
+    /// logical stack count, including saved continuations;
     /// allocator-dependent counts are pinned structurally rather than
     /// byte-for-byte).
     GcInfo,

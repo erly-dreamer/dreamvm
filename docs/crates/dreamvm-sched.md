@@ -5426,7 +5426,11 @@ reply admission. After lease restoration it writes them once before committing
 the prepared reply; retries before completion cannot repeat output. Taskless
 records do not fabricate execution frames. RustHost process information folds
 its original arrival request at the same ordered boundary, then uses its exact
-attachment and complete native root inventory to build the reply. Process
+attachment and complete native root inventory to admit query sources. The
+shared reply builder qualifies original pins, detaches their ordered cohort,
+and installs the result only in a private same-domain heap. Active BEAM, parked
+BEAM, taskless and RustHost targets share this response boundary; source import
+retains its original target admission. Process
 status, monitors, links, mailbox, and heap observations come from the canonical
 resident Process; native owners do not invent BEAM interpreter frames. Query
 source import and reply construction retain the original request on refusal,
