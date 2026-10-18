@@ -2395,15 +2395,16 @@ mod tests {
         // Keep AsyncFd's cached readiness while draining the actual event and
         // donor. The next read must clear the stale cache AND register again.
         queue.ready().await.unwrap();
-        let state = queue.state.lock().unwrap();
-        let Some(SocketReadinessBackend::Prebound(observed)) = state.backend.as_ref() else {
-            panic!("donor requires independent readiness");
-        };
-        assert!(observed.get_ref().ready().unwrap());
-        let mut bytes = [0; 5];
-        assert_eq!(donor.read(&mut bytes).unwrap(), 5);
-        assert!(!observed.get_ref().ready().unwrap());
-        drop(state);
+        {
+            let state = queue.state.lock().unwrap();
+            let Some(SocketReadinessBackend::Prebound(observed)) = state.backend.as_ref() else {
+                panic!("donor requires independent readiness");
+            };
+            assert!(observed.get_ref().ready().unwrap());
+            let mut bytes = [0; 5];
+            assert_eq!(donor.read(&mut bytes).unwrap(), 5);
+            assert!(!observed.get_ref().ready().unwrap());
+        }
         let (reader, parked) = parked_read(socket);
         parked.await.unwrap();
         peer.write_all(b"second").unwrap();
