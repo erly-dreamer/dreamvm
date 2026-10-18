@@ -100,18 +100,35 @@ fn spawn(side: &mut Side, function: &str, args: &[Term]) -> dreamvm_term::Pid {
 }
 
 /// One round of both sides: a scheduler slot and a non-waiting distribution
-/// drive each. Returns whether `watched` exited on A.
-async fn step(a: &mut Side, b: &mut Side, watched: &dreamvm_term::Pid) -> bool {
+/// drive each. Returns whether `watched` returned `ok` normally on A, and
+/// fails if the driver or the expected-live server terminates unexpectedly.
+async fn step(
+    a: &mut Side,
+    b: &mut Side,
+    watched: &dreamvm_term::Pid,
+    server: &dreamvm_term::Pid,
+) -> bool {
     let mut finished = false;
     for _ in 0..64 {
         match a.scheduler.run_one() {
-            RunResult::Exited(pid, _, _) if &pid == watched => finished = true,
+            RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, value)
+                if &pid == watched =>
+            {
+                assert!(
+                    matches!(value.as_portable_atom(), Some(atom) if atom.as_str() == "ok"),
+                    "benchmark driver returned something other than ok: {value:?}"
+                );
+                finished = true;
+            }
+            RunResult::Exited(pid, reason, value) if &pid == watched => {
+                panic!("benchmark driver exited abnormally: {reason:?}, {value:?}")
+            }
             RunResult::Exception(pid, error) if &pid == watched => {
                 panic!("the benchmark process raised: {error:?}")
             }
             _ => {}
         }
-        let _ = b.scheduler.run_one();
+        assert_server_live(b.scheduler.run_one(), server);
     }
     a.node
         .drive_scheduler_boot_once(&mut a.scheduler)
@@ -122,6 +139,18 @@ async fn step(a: &mut Side, b: &mut Side, watched: &dreamvm_term::Pid) -> bool {
         .await
         .expect("drive node B");
     finished
+}
+
+fn assert_server_live(result: RunResult, server: &dreamvm_term::Pid) {
+    match result {
+        RunResult::Exited(pid, reason, value) if &pid == server => {
+            panic!("benchmark server exited unexpectedly: {reason:?}, {value:?}")
+        }
+        RunResult::Exception(pid, error) if &pid == server => {
+            panic!("benchmark server raised: {error:?}")
+        }
+        _ => {}
+    }
 }
 
 fn default_iterations(workload: &str) -> u32 {
@@ -171,9 +200,9 @@ async fn main() {
     accepted.expect("B accepts A");
     connected.expect("A dials B");
 
-    let _server = spawn(&mut b, "serve", &[]);
+    let server = spawn(&mut b, "serve", &[]);
     for _ in 0..200 {
-        let _ = b.scheduler.run_one();
+        assert_server_live(b.scheduler.run_one(), &server);
     }
 
     let peer = Term::Atom(erly_symbols::Atom::from_utf8(b_name.as_str().as_bytes()).unwrap());
@@ -187,7 +216,7 @@ async fn main() {
     );
     let started = Instant::now();
     let deadline = started + Duration::from_secs(600);
-    while !step(&mut a, &mut b, &driver).await {
+    while !step(&mut a, &mut b, &driver, &server).await {
         assert!(Instant::now() < deadline, "the workload never finished");
     }
     let elapsed = started.elapsed();
