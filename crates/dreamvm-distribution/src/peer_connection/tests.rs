@@ -231,8 +231,6 @@ async fn connected_test_peer() -> (PeerConnection, erly_erldist_tokio::DistConne
             Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
         ),
         2,
-        1,
-        Some("client@127.0.0.1".parse().unwrap()),
         DFlags::default(),
         crate::DEFAULT_DIST_BUF_BUSY_LIMIT,
     );
@@ -417,8 +415,6 @@ async fn dialed_peer_releases_its_exact_pair_on_drop() {
             Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
         ),
         52,
-        51,
-        Some("lease-client@127.0.0.1".parse().unwrap()),
         DFlags::default(),
         crate::DEFAULT_DIST_BUF_BUSY_LIMIT,
     );

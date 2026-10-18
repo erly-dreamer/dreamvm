@@ -438,15 +438,10 @@ impl DistServer {
         &mut self,
         listener: &mut DistListenerHandle,
     ) -> Result<(NodeName, PeerConnection), DistError> {
-        // Use the listener's EPMD-assigned creation, not `self.identity.creation()`.
-        // `bind` updates the creation inside erly's `HandshakeIdentity` but not the
-        // `DistServer.identity` field (which retains the pre-registration placeholder
-        // `1`). The authoritative creation for this incarnation is on the listener.
-        let local_creation = listener.creation();
         let conn = listener
             .accept_with_io_accounting(Arc::clone(&self.io_accounting))
             .await?;
-        Ok(self.build_peer(conn, local_creation))
+        Ok(self.build_peer(conn))
     }
 
     /// Accept one inbound connection (returning the established `PeerConnection`),
@@ -464,13 +459,11 @@ impl DistServer {
         listener: &mut DistListenerHandle,
         timeout: Duration,
     ) -> Result<Option<(NodeName, PeerConnection)>, DistError> {
-        // Same rationale as `accept_peer`: listener.creation() is authoritative.
-        let local_creation = listener.creation();
         match listener
             .accept_with_timeout_and_io_accounting(timeout, Arc::clone(&self.io_accounting))
             .await?
         {
-            Some(conn) => Ok(Some(self.build_peer(conn, local_creation))),
+            Some(conn) => Ok(Some(self.build_peer(conn))),
             None => Ok(None),
         }
     }
@@ -479,11 +472,7 @@ impl DistServer {
     /// peer's node-name key alongside it. Transport-blind: an accepted TLS
     /// connection and a plaintext one produce the identical `PeerConnection`.
     ///
-    /// `local_creation` is the EPMD-assigned creation for the local node's
-    /// current incarnation (from `HandshakeIdentity::creation`); passed
-    /// through to `PeerConnection` for stale-pid detection in
-    /// `route_events_to_inbox`.
-    fn build_peer(&self, conn: DistTransport, local_creation: u32) -> (NodeName, PeerConnection) {
+    fn build_peer(&self, conn: DistTransport) -> (NodeName, PeerConnection) {
         let peer_creation = conn.peer_creation();
         let negotiated_flags = conn.negotiated_flags();
         let node_str = conn.peer_name();
@@ -493,12 +482,6 @@ impl DistServer {
             PeerConnection::assemble(
                 conn,
                 peer_creation,
-                local_creation,
-                // This node's current wire name. VM-bound inbound decode uses
-                // the complete current node/creation to classify exact-current
-                // identities as Internal; stale and foreign values remain
-                // External.
-                self.local_node_name().as_str().parse().ok(),
                 negotiated_flags,
                 self.dist_buf_busy_limit,
             ),

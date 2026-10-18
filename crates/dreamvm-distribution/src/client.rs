@@ -473,12 +473,8 @@ impl DistClient {
     ) -> Result<PeerConnection, DistError> {
         let peer_creation = conn.peer_creation();
         let negotiated_flags = conn.negotiated_flags();
-        // A NameMe initiator enters with `undefined@host` / creation 0 and
-        // adopts both values from the peer's `named:` challenge response. The
-        // handshaked transport is therefore authoritative even for the static
-        // case (where it equals `self.identity`).
-        let local_creation = conn.local_creation();
-        let local_node = conn.local_node_name().as_str().parse().ok();
+        // The NameMe handshake callback captures the peer-assigned incarnation
+        // in `pending` until its VM coordinator commits that reservation.
         let reservation = pending.and_then(|slot| {
             slot.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -488,21 +484,9 @@ impl DistClient {
             return Err(DistError::DynamicNameAdmissionMissing);
         }
 
-        // A NameMe connection must not synthesize an external local dist port
-        // before its retained reservation is committed. External construction
-        // acquires the exact node/creation pair in the process-wide registry,
-        // which would make the pending reservation lose its commit authority.
-        let dist_port_node = if reservation.is_some() {
-            None
-        } else {
-            local_node
-        };
-
         Ok(PeerConnection::assemble(
             conn,
             peer_creation,
-            local_creation,
-            dist_port_node,
             negotiated_flags,
             self.dist_buf_busy_limit,
         )

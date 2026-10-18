@@ -543,24 +543,18 @@ impl PeerConnection {
     /// Assemble a `PeerConnection` from a freshly handshaked transport, wiring
     /// the `+zdbbl` distribution output-queue back-pressure.
     ///
-    /// Mints the distribution controller port (OTP `dep->cid`, reported as the
-    /// `Port` element of the `busy_dist_port` monitor message) from the local
-    /// node admission identity and builds the [`DistOutQueue`]. Both
-    /// transports drive that watermark through the accumulating producer (the
-    /// send path's `note_frame_queued` / `reconcile_flushed`), so no per-frame
-    /// traffic observer is attached here; see the body.
+    /// Builds the [`DistOutQueue`] from the configured busy limit. The node
+    /// coordinator binds the VM-owned distribution controller after admission.
+    /// Both transports drive the watermark through the accumulating producer
+    /// (the send path's `note_frame_queued` / `reconcile_flushed`), so no
+    /// per-frame traffic observer is attached here; see the body.
     pub(crate) fn assemble(
         conn: DistTransport,
         peer_creation: u32,
-        local_creation: u32,
-        local_node: Option<Atom>,
         negotiated_flags: DFlags,
         busy_limit: u64,
     ) -> Self {
         let peer_identity_lease = ExternalNodeLease::acquire(conn.peer_name(), peer_creation);
-        // Node admission supplies the canonical local controller ID. A
-        // handshaked but unadmitted transport has no controller notification.
-        let _ = (local_node, local_creation);
         let out_queue = DistOutQueue::new(busy_limit, None);
         // Both transports use the accumulating producer (plaintext via erly's
         // non-blocking `try_flush`, TLS via the rustls non-blocking flush).
