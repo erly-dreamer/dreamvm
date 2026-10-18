@@ -612,11 +612,11 @@ impl DistMonitorTable {
     /// Reserve one registered-name monitor request without changing its order.
     pub(crate) fn try_reserve_named_insert(
         &mut self,
-        ref_: &ErlRef,
+        _ref_: &ErlRef,
     ) -> Result<(), std::collections::TryReserveError> {
         self.monitors.try_reserve(1)?;
         #[cfg(feature = "indexed-inbound-monitors")]
-        if !self.first_by_ref.contains_key(ref_) {
+        if !self.first_by_ref.contains_key(_ref_) {
             self.first_by_ref.try_reserve(1)?;
         }
         Ok(())
