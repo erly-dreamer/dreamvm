@@ -175,7 +175,8 @@ struct SocketSelection {
     supplied_type: Option<(u8, u8)>,
     read: std::sync::Arc<SocketReadiness>,
     write: std::sync::Arc<SocketReadiness>,
-    read_wait: Option<SocketWait>,
+    selected_read: Vec<SelectedReadEvent>,
+    read_wait: Option<ReadWait>,
     write_wait: Option<SocketWait>,
     ignored: bool,
     // Deregister every borrowed readiness source before closing an owned fd.
@@ -228,6 +229,18 @@ impl SocketReadiness {
         }
     }
 
+    fn actual_read_ready(&self, cx: &mut std::task::Context<'_>) -> io::Result<bool> {
+        match self {
+            Self::Unregistered => Ok(false),
+            Self::Direct(queue) => match queue.poll_read_ready(cx) {
+                std::task::Poll::Pending => Ok(false),
+                std::task::Poll::Ready(Ok(_)) => Ok(true),
+                std::task::Poll::Ready(Err(error)) => Err(error),
+            },
+            Self::Prebound(queue) => queue.get_ref().ready(),
+        }
+    }
+
     async fn async_io<T>(
         &self,
         interest: tokio::io::Interest,
@@ -251,6 +264,26 @@ impl SocketReadiness {
     }
 }
 
+// These are admitted descriptor events, not caller or delivery-mode state.
+// FDOPEN changes the current descriptor without withdrawing earlier events.
+struct SelectedReadEvent {
+    descriptor: Nonowning,
+    queue: std::sync::Arc<SocketReadiness>,
+}
+
+enum ReadPhase {
+    Initial(Nonowning),
+    Selected,
+    // An old selected event is readable but current input returned EAGAIN.
+    // Current data readiness wakes this same wait; it grants no eligibility.
+    CurrentData(std::sync::Arc<SocketReadiness>),
+}
+
+struct ReadWait {
+    phase: ReadPhase,
+    waker: Option<std::task::Waker>,
+}
+
 struct SocketWait {
     queue: std::sync::Arc<SocketReadiness>,
     first_attempt: Option<Nonowning>,
@@ -261,11 +294,12 @@ struct SocketWait {
 pub(crate) struct ClassicReadSelection(std::sync::Arc<ClassicSocket>);
 impl Drop for ClassicReadSelection {
     fn drop(&mut self) {
-        self.0
-            .selection
-            .lock()
-            .expect("classic selection poisoned")
-            .read_wait = None;
+        let mut state = self.0.selection.lock().expect("classic selection poisoned");
+        let current = state.descriptor.0;
+        state
+            .selected_read
+            .retain(|selected| selected.descriptor.0 != current);
+        state.read_wait = None;
     }
 }
 
@@ -301,6 +335,10 @@ impl ClassicSocket {
         socket: socket2::Socket,
         registered: bool,
     ) -> Result<std::sync::Arc<Self>, (socket2::Socket, io::Error)> {
+        let mut selected_read = Vec::new();
+        if selected_read.try_reserve_exact(1).is_err() {
+            return Err((socket, io::Error::from_raw_os_error(libc::ENOMEM)));
+        }
         let descriptor = Nonowning(socket.as_raw_fd());
         let registration = (|| {
             descriptor.nonblocking()?;
@@ -321,6 +359,7 @@ impl ClassicSocket {
             Some(socket),
             registration.clone(),
             registration,
+            selected_read,
         ))
     }
 
@@ -332,6 +371,15 @@ impl ClassicSocket {
         Self::owned(socket.into_inner())
     }
 
+    fn prebound_queue(
+        descriptor: Nonowning,
+        write: bool,
+    ) -> io::Result<std::sync::Arc<SocketReadiness>> {
+        Ok(std::sync::Arc::new(SocketReadiness::Prebound(
+            tokio::io::unix::AsyncFd::new(Readiness::new(descriptor, write)?)?,
+        )))
+    }
+
     fn queues(
         descriptor: Nonowning,
     ) -> io::Result<(
@@ -339,12 +387,8 @@ impl ClassicSocket {
         std::sync::Arc<SocketReadiness>,
     )> {
         Ok((
-            std::sync::Arc::new(SocketReadiness::Prebound(tokio::io::unix::AsyncFd::new(
-                Readiness::new(descriptor, false)?,
-            )?)),
-            std::sync::Arc::new(SocketReadiness::Prebound(tokio::io::unix::AsyncFd::new(
-                Readiness::new(descriptor, true)?,
-            )?)),
+            Self::prebound_queue(descriptor, false)?,
+            Self::prebound_queue(descriptor, true)?,
         ))
     }
 
@@ -352,11 +396,21 @@ impl ClassicSocket {
         descriptor: Nonowning,
         owner: Option<socket2::Socket>,
     ) -> io::Result<std::sync::Arc<Self>> {
+        let mut selected_read = Vec::new();
+        selected_read
+            .try_reserve_exact(1)
+            .map_err(|_| io::Error::from_raw_os_error(libc::ENOMEM))?;
         let (read, write) = Self::queues(descriptor)?;
         descriptor.nonblocking()?;
         #[cfg(target_vendor = "apple")]
         descriptor.write_integer_option(libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)?;
-        Ok(Self::from_selection(descriptor, owner, read, write))
+        Ok(Self::from_selection(
+            descriptor,
+            owner,
+            read,
+            write,
+            selected_read,
+        ))
     }
 
     fn from_selection(
@@ -364,6 +418,7 @@ impl ClassicSocket {
         owner: Option<socket2::Socket>,
         read: std::sync::Arc<SocketReadiness>,
         write: std::sync::Arc<SocketReadiness>,
+        selected_read: Vec<SelectedReadEvent>,
     ) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             selection: std::sync::Mutex::new(SocketSelection {
@@ -372,6 +427,7 @@ impl ClassicSocket {
                 owner,
                 read,
                 write,
+                selected_read,
                 read_wait: None,
                 write_wait: None,
                 ignored: false,
@@ -403,9 +459,9 @@ impl ClassicSocket {
 
     pub(crate) fn begin_receive(self: &std::sync::Arc<Self>) -> ClassicReadSelection {
         let mut state = self.selection.lock().expect("classic selection poisoned");
-        state.read_wait = Some(SocketWait {
-            queue: state.read.clone(),
-            first_attempt: Some(state.descriptor),
+        Self::select_current_read(&mut state);
+        state.read_wait = Some(ReadWait {
+            phase: ReadPhase::Initial(state.descriptor),
             waker: None,
         });
         ClassicReadSelection(self.clone())
@@ -417,7 +473,7 @@ impl ClassicSocket {
             && state
                 .read_wait
                 .as_ref()
-                .is_some_and(|wait| wait.first_attempt.is_some())
+                .is_some_and(|wait| matches!(wait.phase, ReadPhase::Initial(_)))
     }
 
     /// Commit the validated FDOPEN callback without closing the overwritten fd.
@@ -425,10 +481,58 @@ impl ClassicSocket {
         use std::os::fd::IntoRawFd;
         let descriptor = Nonowning(fd);
         let (read, write) = Self::queues(descriptor)?;
+        let mut state = self.selection.lock().expect("classic selection poisoned");
+        state
+            .selected_read
+            .try_reserve(1)
+            .map_err(|_| io::Error::from_raw_os_error(libc::ENOMEM))?;
+        let original_read = state.read.clone();
+        let original_write = state.write.clone();
+        let old_read = if state.owner.is_some()
+            && (state
+                .selected_read
+                .iter()
+                .any(|selected| std::sync::Arc::ptr_eq(&selected.queue, &original_read))
+                || matches!(&state.read_wait,
+                    Some(ReadWait { phase: ReadPhase::CurrentData(queue), .. })
+                        if std::sync::Arc::ptr_eq(queue, &original_read)))
+        {
+            Some(Self::prebound_queue(state.descriptor, false)?)
+        } else {
+            None
+        };
+        let old_write = if state.owner.is_some()
+            && state
+                .write_wait
+                .as_ref()
+                .is_some_and(|wait| std::sync::Arc::ptr_eq(&wait.queue, &original_write))
+        {
+            Some(Self::prebound_queue(state.descriptor, true)?)
+        } else {
+            None
+        };
         descriptor.nonblocking()?;
         #[cfg(target_vendor = "apple")]
         descriptor.write_integer_option(libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)?;
-        let mut state = self.selection.lock().expect("classic selection poisoned");
+        if let Some(old_read) = old_read {
+            for selected in &mut state.selected_read {
+                if std::sync::Arc::ptr_eq(&selected.queue, &original_read) {
+                    selected.queue = old_read.clone();
+                }
+            }
+            if let Some(ReadWait {
+                phase: ReadPhase::CurrentData(queue),
+                ..
+            }) = &mut state.read_wait
+            {
+                if std::sync::Arc::ptr_eq(queue, &original_read) {
+                    *queue = old_read;
+                }
+            }
+        }
+        if let (Some(old_write), Some(wait)) = (old_write, &mut state.write_wait) {
+            wait.queue = old_write;
+        }
         let released = state.owner.take();
         // OTP inet_ctl_fdopen overwrites s/event and sets prebound. The old
         // ordinal remains usable by its caller after this Port is closed.
@@ -507,10 +611,114 @@ impl ClassicSocket {
             let queue = std::sync::Arc::new(SocketReadiness::Direct(
                 tokio::io::unix::AsyncFd::new(state.descriptor)?,
             ));
+            for selected in &mut state.selected_read {
+                if std::sync::Arc::ptr_eq(&selected.queue, &state.read) {
+                    selected.queue = queue.clone();
+                }
+            }
             state.read = queue.clone();
             state.write = queue;
         }
         Ok(())
+    }
+
+    fn select_current_read(state: &mut SocketSelection) {
+        if state
+            .selected_read
+            .iter()
+            .any(|selected| selected.descriptor.0 == state.descriptor.0)
+        {
+            return;
+        }
+        assert!(
+            state.selected_read.len() < state.selected_read.capacity(),
+            "read event storage precedes descriptor admission"
+        );
+        state.selected_read.push(SelectedReadEvent {
+            descriptor: state.descriptor,
+            queue: state.read.clone(),
+        });
+    }
+
+    // Read-event custody belongs to the driver selection, independently of a
+    // caller's token. A current-data wake only avoids spinning after an old
+    // event qualifies EAGAIN; the retained event must still be actually ready.
+    fn poll_read_input<T>(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        enabled: bool,
+        mut operation: impl FnMut(Nonowning) -> io::Result<T>,
+    ) -> std::task::Poll<io::Result<T>> {
+        use std::task::Poll;
+        let mut state = self.selection.lock().expect("classic selection poisoned");
+        let mut wait = state.read_wait.take().unwrap_or_else(|| {
+            Self::select_current_read(&mut state);
+            ReadWait {
+                phase: ReadPhase::Initial(state.descriptor),
+                waker: None,
+            }
+        });
+        wait.waker = Some(cx.waker().clone());
+        loop {
+            if !enabled || state.ignored {
+                state.read_wait = Some(wait);
+                return Poll::Pending;
+            }
+            Self::register_owned_selection(&mut state)?;
+            let phase = std::mem::replace(&mut wait.phase, ReadPhase::Selected);
+            let (attempted, result) = match phase {
+                ReadPhase::Initial(descriptor) => (descriptor, operation(descriptor)),
+                ReadPhase::Selected => {
+                    let current = state.descriptor;
+                    let mut result = None;
+                    for selected in &state.selected_read {
+                        if let Poll::Ready(ready) = selected
+                            .queue
+                            .poll_attempt(cx, false, || operation(current))
+                        {
+                            result = Some(ready);
+                            break;
+                        }
+                    }
+                    let Some(result) = result else {
+                        state.read_wait = Some(wait);
+                        return Poll::Pending;
+                    };
+                    (current, result)
+                }
+                ReadPhase::CurrentData(queue) => {
+                    let mut eligible = false;
+                    for selected in &state.selected_read {
+                        eligible |= selected.queue.actual_read_ready(cx)?;
+                    }
+                    if !eligible {
+                        // Arm the actual old-source wakers, not the proxy's
+                        // already-ready current data, before parking again.
+                        continue;
+                    }
+                    match queue.poll_attempt(cx, false, || operation(state.descriptor)) {
+                        Poll::Pending => {
+                            wait.phase = ReadPhase::CurrentData(queue);
+                            state.read_wait = Some(wait);
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(result) => (state.descriptor, result),
+                    }
+                }
+            };
+            match result {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    wait.phase = ReadPhase::Initial(attempted);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    wait.phase = ReadPhase::CurrentData(state.read.clone());
+                }
+                result => {
+                    state.read_wait = Some(wait);
+                    return Poll::Ready(result);
+                }
+            }
+        }
     }
 
     fn poll_io<T>(
@@ -521,32 +729,20 @@ impl ClassicSocket {
         retain_ready: bool,
         mut operation: impl FnMut(Nonowning) -> io::Result<T>,
     ) -> std::task::Poll<io::Result<T>> {
+        if !write {
+            return self.poll_read_input(cx, read_enabled, operation);
+        }
         use std::task::Poll;
         let mut state = self.selection.lock().expect("classic selection poisoned");
-        let mut wait = if write {
-            state.write_wait.take()
-        } else {
-            state.read_wait.take()
-        }
-        .unwrap_or_else(|| SocketWait {
-            queue: if write {
-                state.write.clone()
-            } else {
-                state.read.clone()
-            },
+        let mut wait = state.write_wait.take().unwrap_or_else(|| SocketWait {
+            queue: state.write.clone(),
             first_attempt: Some(state.descriptor),
             waker: None,
         });
         wait.waker = Some(cx.waker().clone());
         loop {
-            if (!write && !read_enabled)
-                || state.ignored && (!write || wait.first_attempt.is_none())
-            {
-                if write {
-                    state.write_wait = Some(wait);
-                } else {
-                    state.read_wait = Some(wait);
-                }
+            if state.ignored && wait.first_attempt.is_none() {
+                state.write_wait = Some(wait);
                 return Poll::Pending;
             }
             let descriptor = wait.first_attempt.take();
@@ -555,22 +751,14 @@ impl ClassicSocket {
             } else {
                 if matches!(wait.queue.as_ref(), SocketReadiness::Unregistered) {
                     Self::register_owned_selection(&mut state)?;
-                    wait.queue = if write {
-                        state.write.clone()
-                    } else {
-                        state.read.clone()
-                    };
+                    wait.queue = state.write.clone();
                 }
                 match wait
                     .queue
                     .poll_attempt(cx, write, || operation(state.descriptor))
                 {
                     Poll::Pending => {
-                        if write {
-                            state.write_wait = Some(wait);
-                        } else {
-                            state.read_wait = Some(wait);
-                        }
+                        state.write_wait = Some(wait);
                         return Poll::Pending;
                     }
                     Poll::Ready(result) => result,
@@ -586,22 +774,13 @@ impl ClassicSocket {
                     // empty replacement waits on its own queue rather than
                     // spinning on an unread old donor's level-triggered event.
                     if descriptor.0 == state.descriptor.0
-                        && !std::sync::Arc::ptr_eq(
-                            &wait.queue,
-                            if write { &state.write } else { &state.read },
-                        )
+                        && !std::sync::Arc::ptr_eq(&wait.queue, &state.write)
                     {
-                        wait.queue = if write {
-                            state.write.clone()
-                        } else {
-                            state.read.clone()
-                        };
+                        wait.queue = state.write.clone();
                     }
                 }
                 result => {
-                    if retain_ready {
-                        state.read_wait = Some(wait);
-                    }
+                    let _ = retain_ready;
                     return Poll::Ready(result);
                 }
             }
@@ -1029,6 +1208,66 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             b"replacement"
+        );
+    }
+
+    #[tokio::test]
+    async fn current_data_wake_requires_the_retained_source_to_remain_ready() {
+        use std::future::Future;
+        use std::io::{Read, Write};
+        use std::task::Poll;
+        let (mut old, mut old_peer) = pair();
+        let (replacement, mut peer) = pair();
+        let socket = ClassicSocket::new(old.as_raw_fd(), (1, 1)).unwrap();
+        let source = socket.clone();
+        let read = async move {
+            let mut bytes = [0; 32];
+            let length =
+                std::future::poll_fn(|cx| source.poll_read_when(cx, &mut bytes, true)).await?;
+            Ok::<_, io::Error>(bytes[..length].to_vec())
+        };
+        tokio::pin!(read);
+        assert!(std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx).is_pending())).await);
+        socket.replace(replacement.as_raw_fd(), (1, 1)).unwrap();
+        let observe = tokio::io::unix::AsyncFd::new(
+            Readiness::new(Nonowning(old.as_raw_fd()), false).unwrap(),
+        )
+        .unwrap();
+        old_peer.write_all(b"edge").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), observe.readable())
+            .await
+            .unwrap()
+            .unwrap();
+        // The old event qualifies current EAGAIN and admits the data wake.
+        assert!(std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx).is_pending())).await);
+        let mut old_bytes = [0; 4];
+        old.read_exact(&mut old_bytes).unwrap();
+        peer.write_all(b"retained").unwrap();
+        let replacement_ready = tokio::io::unix::AsyncFd::new(
+            Readiness::new(Nonowning(replacement.as_raw_fd()), false).unwrap(),
+        )
+        .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            replacement_ready.readable(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx).is_pending())).await,
+            "current data cannot replace the now-consumed original event"
+        );
+        let mut peek = [0];
+        assert_eq!(replacement.peek(&mut peek).unwrap(), 1);
+        assert_eq!(peek, [b'r']);
+        old_peer.write_all(b"next").unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), read)
+                .await
+                .unwrap()
+                .unwrap(),
+            b"retained"
         );
     }
 }
