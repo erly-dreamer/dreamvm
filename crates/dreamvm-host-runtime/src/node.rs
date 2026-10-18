@@ -1655,7 +1655,7 @@ impl Node {
         }
         self.atom_table
             .intern(name)
-            .map(|index| index.atom().clone())
+            .map(Atom::from)
             .map_err(AtomInternError::from)
     }
 
