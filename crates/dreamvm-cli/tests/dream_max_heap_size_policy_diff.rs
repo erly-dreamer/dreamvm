@@ -118,3 +118,11 @@ fn rebuilt_integer_boxing_identity_matches_otp() {
          {1208925819614629174706176,true,true,false}]",
     );
 }
+
+#[test]
+fn shared_map_binary_shell_retains_original_age_and_identity() {
+    compare_entry(
+        "shared_map_binary_age",
+        "{{128,0},{0,128},{0,128},{0,128},{true,true,1024,40,41}}",
+    );
+}

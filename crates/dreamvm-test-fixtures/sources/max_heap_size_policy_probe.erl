@@ -9,7 +9,7 @@
 -module(max_heap_size_policy_probe).
 -export([live/0, churn/0, retain/1, churn_loop/1,
          sequence_boundaries/0, boundary_churn_loop/2,
-         integer_identity/0, rebuild_integer/1]).
+         integer_identity/0, rebuild_integer/1, shared_map_binary_age/0]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -107,3 +107,83 @@ verdict(Pid, Ref) ->
             after 5000 -> error(down_timeout)
             end
     end.
+
+%% Sending a literal-backed map with a runtime binary exercises the retained
+%% Store import. A later immediate-key update must preserve the original
+%% binary shell, independently of the new map header's allocation age.
+shared_map_binary_age() ->
+    Parent = self(),
+    {Pid, Ref} = spawn_opt(fun() -> map_age_receive(Parent) end,
+                          [monitor, {min_heap_size, 10000}]),
+    Map = maps:put(0, binary:copy(<<7>>, 1024), map_age_base()),
+    Pid ! {initial, Map},
+    receive
+        {map_ready, Pid} -> ok
+    after 5000 -> error(map_age_ready_timeout)
+    end,
+    true = erlang:garbage_collect(Pid, [{type, major}]),
+    Full = map_binary_usage(Pid),
+    true = erlang:garbage_collect(Pid, [{type, minor}]),
+    Promoted = map_binary_usage(Pid),
+    Pid ! overlay,
+    receive
+        {overlay_ready, Pid} -> ok
+    after 5000 -> error(map_age_overlay_timeout)
+    end,
+    Overlay = map_binary_usage(Pid),
+    true = erlang:garbage_collect(Pid, [{type, minor}]),
+    Retained = map_binary_usage(Pid),
+    Pid ! identity,
+    Identity = receive
+        {map_identity, Pid, Report} -> Report
+    after 5000 -> error(map_age_identity_timeout)
+    end,
+    alive = verdict(Pid, Ref),
+    {Full, Promoted, Overlay, Retained, Identity}.
+
+map_binary_usage(Pid) ->
+    {garbage_collection_info, Info} =
+        process_info(Pid, garbage_collection_info),
+    {proplists:get_value(bin_vheap_size, Info),
+     proplists:get_value(bin_old_vheap_size, Info)}.
+
+map_age_receive(Parent) ->
+    receive
+        {initial, Map} ->
+            Parent ! {map_ready, self()},
+            map_age_original(Parent, Map)
+    after 5000 -> error(map_age_initial_timeout)
+    end.
+
+map_age_original(Parent, Map) ->
+    receive
+        overlay ->
+            Updated = maps:put(100, true, Map),
+            Parent ! {overlay_ready, self()},
+            map_age_updated(Parent, Map, Updated)
+    after 5000 -> error(map_age_update_timeout)
+    end.
+
+map_age_updated(Parent, Map, Updated) ->
+    receive
+        identity ->
+            OriginalBinary = maps:get(0, Map),
+            UpdatedBinary = maps:get(0, Updated),
+            Report = {erts_debug:same(OriginalBinary, UpdatedBinary),
+                      OriginalBinary =:= UpdatedBinary,
+                      byte_size(OriginalBinary), map_size(Map),
+                      map_size(Updated)},
+            Parent ! {map_identity, self(), Report},
+            receive stop -> {Map, Updated} end
+    after 5000 -> error(map_age_inspect_timeout)
+    end.
+
+map_age_base() ->
+    #{0 => false, 1 => 1, 2 => 2, 3 => 3, 4 => 4, 5 => 5,
+      6 => 6, 7 => 7, 8 => 8, 9 => 9, 10 => 10, 11 => 11,
+      12 => 12, 13 => 13, 14 => 14, 15 => 15, 16 => 16,
+      17 => 17, 18 => 18, 19 => 19, 20 => 20, 21 => 21,
+      22 => 22, 23 => 23, 24 => 24, 25 => 25, 26 => 26,
+      27 => 27, 28 => 28, 29 => 29, 30 => 30, 31 => 31,
+      32 => 32, 33 => 33, 34 => 34, 35 => 35, 36 => 36,
+      37 => 37, 38 => 38, 39 => 39}.
