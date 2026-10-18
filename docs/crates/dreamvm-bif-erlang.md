@@ -1724,6 +1724,22 @@ queries. Pinned `erl_bif_coverage.c` supplies the current-header loadedness,
 mode atom admission, and uninstrumented-module rejection contracts. The raw
 providers and inverse interpreter coverage dispatcher are retired.
 
+### Loaded debugger metadata
+
+`code:get_debug_info/1` remains unimplemented independently of native
+coverage support. Pinned OTP's `beam_bif_load.c::code_get_debug_info_1`
+reads the current loaded code header. A non-atom or absent current module
+raises `badarg`; a header without debugger metadata returns `none`.
+Otherwise it returns line-indexed `frame_size`, `vars` and `calls` entries
+from the loaded `DbgB` table, not the abstract-code `Dbgi` chunk.
+
+The canonical erly executable validator already checks version-1 `DbgB`
+records through its compact operand reader, but does not expose a decoded
+debugger table. DREAM does not yet retain that table with its code generation.
+A provider must preserve its variable sources, call entries and frame markers;
+returning `none` for present metadata would not establish parity. This is
+separate from inspecting a suspended process's actual register and frame state.
+
 ### Rustler NIF external-term decoding
 
 Selected `erlang:term_to_iovec/{1,2}` shares the bounded ETF encoder and
