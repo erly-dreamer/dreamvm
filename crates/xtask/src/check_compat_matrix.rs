@@ -449,9 +449,19 @@ pub(crate) fn extract_interp_module_guards(source: &str) -> Vec<String> {
     result
 }
 
-/// Return true if the file path should be skipped (test dirs, macro crate,
-/// xtask, benches, test helper crates).
+/// Return true if the file path should be skipped (test dirs and test-module
+/// files, macro crate, xtask, benches, test helper crates).
 fn should_skip_path(path: &Path) -> bool {
+    // A `#[cfg(test)] mod tests;` split out of its parent is a file named
+    // `tests.rs` or `*_tests.rs`; its BIFs are test fixtures, like the inline
+    // test scopes the line scanner skips.
+    let stem = path.file_stem().map(|s| s.to_string_lossy());
+    if stem
+        .as_deref()
+        .is_some_and(|s| s == "tests" || s.ends_with("_tests"))
+    {
+        return true;
+    }
     path.components().any(|c| {
         let s = c.as_os_str().to_string_lossy();
         s == "tests"
