@@ -10268,6 +10268,23 @@ impl RegionSetOwner {
             .young_len
     }
 
+    /// Return the original mature prefix in young direct-word units.
+    ///
+    /// Physical growth preserves this ordinal. Fresh appends do not advance
+    /// it; successful collection publishes the surviving young prefix.
+    /// Cold-object semantic occupancy remains a separate stopped observation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the published RegionSet header is malformed.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn young_survivor_word_len(&self) -> usize {
+        self.current_descriptor()
+            .expect("a published RegionSet retains its original mature prefix")
+            .young_survivor_words
+    }
+
     /// Read direct words occupying the original contiguous young block.
     /// Physical fragment storage remains owned and rooted by this RegionSet.
     ///

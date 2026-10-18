@@ -1285,21 +1285,20 @@ impl PurgeReturnShape {
 /// the serve point, where the `Process` is in hand; the interpreter
 /// threads `y_top` alongside for the `stack_size` element.
 ///
-/// # Necessarily-approximate values (flagged, never silently wrong)
+/// # Heap-word projection
 ///
-/// DREAM's `ProcessHeap` is a generational `Vec` model, not OTP's contiguous
-/// word arena, so several OTP counters have no exact DREAM analogue. Each maps
-/// to the closest DREAM analogue; the differential oracle pins the 11 keys and
-/// their fixed order and integer types, not the allocator-dependent exact
-/// counts. The approximations are:
+/// `heap_size` and `old_heap_size` observe occupied direct words. In those
+/// same units, `recent_size` is the original mature young prefix, corresponding
+/// to OTP's `HIGH_WATER - HEAP_START`. Fresh appends leave that prefix unchanged;
+/// collection replaces it with surviving young words. It is not a fresh-word
+/// count or total young occupancy.
 ///
-/// - `mbuf_size` -> `0`: DREAM has no off-heap message-buffer (`MBUF`) chain.
-/// - `recent_size` -> `young_len`: DREAM has no `HIGH_WATER` mark; the young
-///   generation is the "recently allocated" set by construction.
-///
-/// The exact-analogue values: `heap_block_size` = young capacity,
-/// `old_heap_block_size` = old capacity, `heap_size` = young length,
-/// `old_heap_size` = old length, `stack_size` = `y_top` (threaded by the interp).
+/// These fields do not establish complete boxed-cold or message-fragment
+/// geometry parity. Semantic max-heap admission uses its separate qualified
+/// stopped occupancy. `mbuf_size` remains zero in this direct-word projection;
+/// installed message fragments still belong to the original process owner.
+/// `heap_block_size` and `old_heap_block_size` report the current generation
+/// capacities, and the interpreter supplies `stack_size`.
 ///
 /// The binary virtual heap is a real, tracked budget: DREAM's binaries are
 /// `Arc<[u8]>`-backed off-heap payload, and [`ProcessHeap`] accumulates the
@@ -1318,8 +1317,8 @@ pub struct GcInfoSnapshot {
     pub old_heap_block_size: usize,
     /// Young-generation capacity (OTP `HEAP_SIZE`): `heap.young_limit()`.
     pub heap_block_size: usize,
-    /// Recently-allocated word count (OTP `HIGH_WATER - HEAP_START`); DREAM has
-    /// no high-water mark, so the young-generation length is the analogue.
+    /// Original mature prefix in young direct words (OTP
+    /// `HIGH_WATER - HEAP_START`), excluding the fresh suffix.
     pub recent_size: usize,
     /// Old-generation live word count (OTP `OLD_HTOP - OLD_HEAP`):
     /// `heap.old_len()`.
@@ -1347,7 +1346,7 @@ impl GcInfoSnapshot {
         Self {
             old_heap_block_size: heap.old_limit,
             heap_block_size: heap.young_limit,
-            recent_size: heap.young_len,
+            recent_size: heap.young_survivor_len,
             old_heap_size: heap.old_len,
             heap_size: heap.young_len,
             bin_vheap_size: heap.bin_vheap,
@@ -1534,7 +1533,7 @@ impl ProcessHeapObservation {
             gc_info: GcInfoSnapshot {
                 old_heap_block_size: heap.old_limit,
                 heap_block_size: heap.young_limit,
-                recent_size: heap.young_len,
+                recent_size: heap.young_survivor_len,
                 old_heap_size: heap.old_len,
                 heap_size: heap.young_len,
                 bin_vheap_size: heap.bin_vheap,

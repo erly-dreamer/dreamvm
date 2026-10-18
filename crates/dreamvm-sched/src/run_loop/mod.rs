@@ -1038,7 +1038,7 @@ pub(crate) fn selected_gc_trace_info(
             heap.old_limit,
             heap.young_limit,
             0,
-            heap.young_len,
+            heap.young_survivor_len,
             stack_words,
             heap.old_len,
             heap.young_len,

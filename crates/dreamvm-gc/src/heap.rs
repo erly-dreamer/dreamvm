@@ -245,6 +245,8 @@ pub struct ProcessHeapObservation {
     pub cold_allocation_pressure: bool,
     pub old_limit: usize,
     pub young_len: usize,
+    /// Original mature prefix in the same direct-word units as `young_len`.
+    pub young_survivor_len: usize,
     /// Direct words in the contiguous young block, excluding original fragments.
     pub young_contiguous_len: usize,
     pub old_len: usize,
@@ -725,6 +727,7 @@ impl ProcessHeap {
             cold_allocation_pressure: cold_allocation_words > self.young_limit(),
             old_limit: self.old_limit(),
             young_len,
+            young_survivor_len: self.region_set.young_survivor_word_len(),
             young_contiguous_len: self.region_set.young_heap_word_len(),
             old_len,
             bin_vheap: self.bin_vheap(),

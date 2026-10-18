@@ -277,7 +277,11 @@ result is installed, so a result allocation retry does not receive again.
 Running-process GC trace events report the same information keys and
 collection-kind tags as pinned OTP. Map updates such as `maps:remove/2`
 complete across scheduler yields without repeating the call or charging its
-entry again.
+entry again. The `recent_size` field in GC traces and
+`process_info(Pid, garbage_collection_info)` reports the mature young prefix,
+excluding fresh appends, in the same direct-word units as `heap_size`.
+Boxed-cold and message-fragment geometry remain tracked in the
+[parity gaps](otp-parity-gaps.md).
 
 `maps:put/3` on a received large map preserves the binary header for an
 unchanged value. Keeping both map versions alive does not charge that binary

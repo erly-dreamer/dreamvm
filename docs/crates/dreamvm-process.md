@@ -2211,6 +2211,10 @@ max-heap refusal. Their shared field iterator preserves ordinary ordered GC
 metadata, while `gc_max_heap_size` omits `wordsize` and adds the prospective
 blocks to original capacity. The scheduler owns phase order, frozen routes
 and publication retirement; this recipe does not decide collection admission.
+GC-info snapshots and trace metadata project `recent_size` from the original
+mature young prefix in the same direct-word units as `heap_size`, not from the
+fresh suffix or total young usage. This correction does not qualify boxed-cold
+or message-fragment semantic geometry, and introduces no second maturity census.
 
 Ordinary send and receive recipes can retain one detached match-spec result
 beside their original message and authored target. The result follows those

@@ -50,6 +50,64 @@ fn collect(
 }
 
 #[test]
+fn observation_distinguishes_the_mature_prefix_from_fresh_young_words() {
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let cons = || {
+        PreparedTermBuildPlan::build(0, |builder, _| {
+            let head = builder.small(7)?;
+            let nil = builder.nil()?;
+            let result = builder.cons(head, nil)?;
+            builder.select_result(result)
+        })
+        .unwrap()
+    };
+    let mut original = build(&mut heap, &lease, cons());
+    assert_eq!(heap.observation().young_survivor_len, 0);
+    collect(
+        &mut heap,
+        &lease,
+        RegionSetCollectionKind::Minor,
+        Some(&mut original),
+    );
+    let mut fresh = build(&mut heap, &lease, cons());
+    let before = heap.observation();
+    assert_eq!(
+        (before.young_len, before.young_survivor_len, before.old_len),
+        (4, 2, 0)
+    );
+
+    for kind in [
+        RegionSetCollectionKind::Minor,
+        RegionSetCollectionKind::Full,
+    ] {
+        heap.with_term_scope(|mut scope| {
+            scope
+                .collect_with_region_root_inventory(&lease, kind, |admission| {
+                    admission.admit(original).unwrap();
+                    admission.admit(fresh).unwrap();
+                    let mut roots = Rootset::with_capacity(2);
+                    roots.push(&mut original);
+                    roots.push(&mut fresh);
+                    Ok::<_, Infallible>((roots, ProcessRegionPostCollection::none()))
+                })
+                .unwrap();
+        });
+        let after = heap.observation();
+        let expected = if kind == RegionSetCollectionKind::Minor {
+            (2, 2, 2)
+        } else {
+            (4, 4, 0)
+        };
+        assert_eq!(
+            (after.young_len, after.young_survivor_len, after.old_len),
+            expected
+        );
+    }
+}
+
+#[test]
 fn semantic_minor_reserves_old_space_for_a_dead_original_survivor() {
     let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();

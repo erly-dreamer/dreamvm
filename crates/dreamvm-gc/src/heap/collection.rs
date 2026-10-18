@@ -1099,15 +1099,6 @@ impl ProcessHeap {
         commit: dreamvm_term::RegionSetCollectionCommit,
         admission: ProcessRegionMaxHeapAdmission,
     ) -> Result<RegionSetGcCommit, RegionSetCollectionRejection> {
-        eprintln!(
-            "GC_MATURITY kind={kind:?} before={heap_before:?} capacity_young={} capacity_old={} request={} stack_guard={} raw_need={} after={:?}",
-            self.max_heap_limits.young,
-            self.max_heap_limits.old,
-            capacity.reserved_young_words,
-            capacity.stack_and_guard_words,
-            capacity.additional_words,
-            self.region_set.heap_word_observation(),
-        );
         self.cold_collection_baseline_words = self.region_set.occupied_cold_record_words();
         self.has_collected = true;
         roots.publish_rewritten(&self.region_set, lease, words);

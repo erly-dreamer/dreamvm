@@ -518,7 +518,11 @@ object. A transient directory walk uses each cold integer's allocation age;
 reference aliases add no second box. Remaining cold families, opaque map
 payloads and immutable literal provenance do not yet have a complete semantic
 occupancy contract. The generic heap observation remains a direct-header
-snapshot; the semantic walk runs at stopped collection boundaries.
+snapshot; the semantic walk runs at stopped collection boundaries. The
+observation's young survivor length reads the original direct mature-prefix
+ordinal from that same descriptor. It does not scan cold records or reconstruct
+maturity from current young usage. Growth preserves the ordinal, fresh appends
+leave it unchanged, and successful collection publishes the new prefix.
 
 The scheduler installs a process's current young occupancy, logical BEAM-stack
 words, and limit on context-in, then clears them on context-out. DREAM keeps the
