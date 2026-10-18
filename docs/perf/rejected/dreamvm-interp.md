@@ -518,3 +518,114 @@
   borrowed canonical atom name and compare both literals while preserving
   malformed-index errors and activated-literal projection errors, then measure
   that implementation against the current eager baseline on the same rows.
+
+## Resolve the boolean atom name once for guard classification
+
+- **Idea:** In `dreamvm-interp`'s `Dispatcher::op_is_boolean`, replace the two
+  eager atom-name checks with one Resident atom-registry lookup and a comparison
+  against both boolean names. The experiment used the default-off direct-crate
+  selector `boolean-guard-single-lookup`; it changed no facade feature.
+- **Verdict:** `slower` on the sustained `true-heavy` and `nonatom-heavy`
+  workloads. The false-atom, mixed, and tiny task-clock intervals include zero,
+  so those rows are inconclusive. This rejects the tested projection approach,
+  not every possible implementation of the broader F44 idea, and establishes
+  no whole-application result.
+- **Evidence:** Measured 2026-10-18 against the ordinary eager implementation
+  with both consumer features enabled and the direct selector disabled. The
+  candidate enabled only `boolean-guard-single-lookup`; the other candidate
+  selector, `selected-introspect-demand-capture`, was off in both arms. Both
+  release builds used Cargo defaults and targeted `process_info_snapshot` and
+  `boolean_guard_short_circuit`. Their combined artifact graphs each had 425
+  records and matched after removing only the F44 selector: 44 DREAM product
+  libraries used opt-level 3, debuginfo 0, and test=false; all other artifact
+  profiles and targets matched. The build commands were:
+
+  ```sh
+  cargo build --release --locked -p dreamvm-sched -p dreamvm-interp \
+    --bench process_info_snapshot --bench boolean_guard_short_circuit \
+    --features dreamvm-sched/process-info-snapshot-bench,dreamvm-interp/boolean-guard-short-circuit-consumer \
+    --message-format=json
+  cargo build --release --locked -p dreamvm-sched -p dreamvm-interp \
+    --bench process_info_snapshot --bench boolean_guard_short_circuit \
+    --features dreamvm-sched/process-info-snapshot-bench,dreamvm-interp/boolean-guard-short-circuit-consumer,dreamvm-interp/boolean-guard-single-lookup \
+    --message-format=json
+  ```
+
+  The maintained `boolean_guard_short_circuit` Harness consumer ran the
+  committed `guards` BEAM fixture and checked the guard-pass count. Inputs were
+  64 calls for `tiny` and 262,144 calls for each sustained row:
+
+  | Row | Input pattern | Expected guard passes |
+  | --- | --- | ---: |
+  | `tiny` | `true,false,int0` | 43 |
+  | `true-heavy` | `true` | 262,144 |
+  | `false-atom-heavy` | `false` | 262,144 |
+  | `nonatom-heavy` | `int0` | 0 |
+  | `mixed` | `true,false,int0` | 174,763 |
+
+  Every row ran in an initial block and an `extra7` block. Each block had two
+  warmups, seven A/A pairs, and seven interleaved A/B pairs; the two blocks
+  pooled to N=14 for each comparison phase. The five rows retained 300 raw
+  records: 280 measured invocations and 20 warmups, with no exclusions. A/A
+  is reported separately and was not subtracted from A/B. The runner checked
+  full output, status, counter coverage, and source/build bindings. It pinned
+  the measured command to CPU 2 and the monitor to CPU 3 on an Intel Core Ultra
+  9 285HX; counters were `instructions:u`, `cycles:u`, and `task-clock:u`. Each
+  child used `PATH=/usr/bin:/bin`, `HOME=/home/dhedlund`, `LANG=C`,
+  `LC_ALL=C`, `TMPDIR=/home/dhedlund/dream-slot-2-disk/tmp`, and
+  `DREAM_F44_ROW=ROW`. A two-second quiet gate required at most 10% CPU-2 busy;
+  the CPU-3 monitor sampled every 250 ms, and each row had a 120-second
+  process-group deadline. Each row ran from
+  `/home/dhedlund/audrey/dreamvm/orchestration/interp-f20-f44-single-lookup-2026-10-18/release-comparison/`
+  as `python3 run-row.py ROW` and `python3 run-row.py ROW extra7`. The
+  `source.json`, `bindings.json`, validation outputs, and raw records are
+  retained there. Paired deltas are the median of individual B/A percentages;
+  the 95% intervals use 10,000 paired-percentile bootstrap resamples (seed
+  20261018).
+
+  In the following tables, I and C are instructions and cycles; task-clock is
+  in milliseconds. A→B gives the arm medians. The final column is the paired
+  task-clock delta and its 95% interval in percent. A/A compares the baseline
+  executable against itself; A/B compares baseline against candidate.
+
+  **A/A control:**
+
+  | Row | Instructions A→B | Cycles A→B | Task-clock ms A→B | Paired Δ [95% CI] |
+  | --- | ---: | ---: | ---: | ---: |
+  | tiny | 84,136,388.5 → 84,138,274.5 | 42,067,295.5 → 42,002,288.5 | 10.560 → 10.570 | +0.327003% [−1.260137%, +0.762631%] |
+  | true-heavy | 5,433,387,445.5 → 5,433,370,471 | 1,119,857,618 → 1,121,963,702 | 212.515 → 212.950 | +0.462718% [−0.041746%, +0.913966%] |
+  | false-atom-heavy | 5,433,632,630 → 5,433,638,071 | 1,116,738,946 → 1,114,573,339 | 213.900 → 213.045 | −0.306897% [−1.045711%, +0.080378%] |
+  | nonatom-heavy | 5,303,343,648 → 5,303,346,039.5 | 1,100,475,522 → 1,105,520,556.5 | 210.100 → 210.790 | +0.196477% [−0.200662%, +0.906534%] |
+  | mixed | 4,646,734,817.5 → 4,646,739,438.5 | 972,168,001 → 982,201,081 | 185.805 → 187.195 | +0.815126% [+0.333800%, +1.232289%] |
+
+  **A/B candidate:**
+
+  | Row | Instructions A→B | Cycles A→B | Task-clock ms A→B | Paired Δ [95% CI] |
+  | --- | ---: | ---: | ---: | ---: |
+  | tiny | 84,138,091.5 → 84,116,890.5 | 42,542,169.5 → 42,626,340.5 | 10.725 → 10.775 | −0.081522% [−2.438302%, +3.603620%] |
+  | true-heavy | 5,433,368,984.5 → 5,406,093,880.5 | 1,117,723,321.5 → 1,129,889,809.5 | 213.330 → 215.285 | +0.844646% [+0.377947%, +1.679419%] |
+  | false-atom-heavy | 5,433,625,643 → 5,407,399,605 | 1,127,850,852.5 → 1,124,177,786 | 214.040 → 214.130 | +0.126142% [−0.400074%, +0.446683%] |
+  | nonatom-heavy | 5,303,344,632 → 5,289,959,654 | 1,094,854,678 → 1,099,241,618.5 | 210.305 → 211.310 | +0.379261% [+0.027183%, +0.803767%] |
+  | mixed | 4,646,729,540 → 4,624,443,754.5 | 976,753,155 → 980,245,276 | 186.870 → 186.785 | −0.062164% [−0.933176%, +0.758993%] |
+
+  A/A was not used as a subtraction or a noise explanation. Instructions fell
+  on all four sustained A/B rows. Paired cycles increased on true-heavy and
+  nonatom-heavy; the other three cycle intervals include zero. The task-clock
+  regressions on true-heavy and nonatom-heavy remain the direct basis for this
+  scoped verdict. No aggregate application gain or causal explanation is
+  inferred.
+- **Source:** The baseline called `atom_name_is("true")` and
+  `atom_name_is("false")` and then combined the results. The candidate's
+  `is_boolean_atom` helper resolves a Resident atom-registry index once and
+  compares the borrowed name with `"true"` and `"false"`; a missing entry
+  remains a malformed lexical operand. For Activated terms, a direct atom's
+  borrowed name is checked against both literals, while terms without a direct
+  atom retain both existing projection checks and their errors. Thus the
+  measured change did not remove both checks on every term representation. The
+  selector and candidate branch
+  were removed after measurement; the eager baseline remains.
+- **Reopen when:** A materially different implementation or compiler lowering
+  can avoid the measured costs while preserving malformed-index and activated
+  projection errors. Measure that implementation against the current eager
+  baseline on these same workload classes; these measurements do not reject
+  all possible one-projection implementations.
