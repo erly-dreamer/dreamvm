@@ -446,8 +446,9 @@ fn run_pinned_otp_port_relationship_oracle() -> Option<()> {
         r#"
         {{module,process_info_selected_transport}} = code:load_abs("{}"),
         Target = spawn(process_info_selected_transport, port_relationship_target, [self()]),
-        receive
-            {{port_relationship_ready, Target, Port, Peer}} -> ok
+        {{Port, Peer}} = receive
+            {{port_relationship_ready, Target, ReadyPort, ReadyPeer}} ->
+                {{ReadyPort, ReadyPeer}}
         after 5000 -> erlang:error(port_relationship_ready_timeout)
         end,
         WaitWaiting = fun Poll(0) -> erlang:error(port_relationship_wait_timeout);
@@ -1077,7 +1078,7 @@ fn assert_monitor_rows(value: &Value, expected: &[Value]) {
     assert_eq!(rows.len(), expected.len(), "exact outgoing monitor count");
     for expected in expected {
         assert!(
-            rows.iter().any(|actual| *actual == expected),
+            rows.contains(&expected),
             "missing monitor row {expected:?} in {rows:?}"
         );
     }
