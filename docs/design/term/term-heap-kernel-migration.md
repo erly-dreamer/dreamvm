@@ -81,10 +81,12 @@ rewrites roots and interiors, publishes once, and retires the old allocation.
 Refusal preserves source roots, aliases, counters, and ownership.
 
 Current collection is a safe algorithm over the audited B5 storage. Minor
-collection currently builds replacement storage and retains old objects while
-promoting young survivors. Historical minor collection retained old physical
-storage; promotion of all young survivors is not a new policy. Avoid assuming
-that the current replacement mechanism is unavoidable under a logical owner.
+collection retains old objects and promotes only prior young survivors. The
+direct survivor-prefix ordinal and separate cold allocation age survive
+stopped growth; fresh imports and construction remain young. Full collection
+and hibernation reset retained data to young survivors. Minor still builds
+replacement storage, including old data. Retaining old physical storage is a
+separate mechanism choice; copying it is not required by the logical owner.
 
 Full collection covers all relevant heap and cold edges before reclamation and
 reuse. Resources, binary leases, literal-origin aliases, and manifests retire
@@ -92,7 +94,9 @@ exactly once. Failed or panicking preparation never exposes partial storage or
 loses cleanup authority. No panic crosses an unaudited generated boundary.
 
 Logical heap and binary-vheap policy, process introspection, thresholds, and
-resource semantics retain pinned-OTP behavior. Layout and collector proposals
+resource semantics are pinned-OTP contracts. Remaining max-heap geometry, cold
+occupancy and construction cadence are named in the
+[GC scope](../../crates/dreamvm-gc.md#collection-and-sizing). Layout and collector proposals
 report pause tails, peak/simultaneous space, retained capacity, shrink, backlog,
 and final-owner release. Changing fullsweep policy to improve a diagnostic is
 not recovery of the original workload.

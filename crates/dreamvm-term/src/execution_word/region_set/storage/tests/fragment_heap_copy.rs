@@ -174,7 +174,7 @@ pub(super) fn fragment_heap_copy_resource_aliases_share_one_fresh_cold_slot() {
     assert_eq!(success.exported_roots.as_ref(), [external_word(1); 2]);
     assert_eq!(alias.strong_count(), 2);
     let projection = owner_projection_state(&success.owner);
-    assert_eq!(projection.requested_bytes, 152);
+    assert_eq!(projection.requested_bytes, 168);
     assert_eq!(projection.descriptor.young_len, 0);
     assert_eq!(projection.descriptor.cold_len, 1);
     assert!(projection.direct_words.is_empty());
@@ -243,7 +243,7 @@ pub(super) fn fragment_heap_copy_distinct_resource_loci_keep_distinct_slots_and_
         );
         assert_eq!(alias.strong_count(), 3);
         let projection = owner_projection_state(&success.owner);
-        assert_eq!(projection.requested_bytes, 200);
+        assert_eq!(projection.requested_bytes, 224);
         assert_eq!(projection.descriptor.young_len, 0);
         assert_eq!(projection.descriptor.cold_len, 2);
         assert!(projection.direct_words.is_empty());
@@ -355,7 +355,7 @@ pub(super) fn fragment_heap_copy_resource_import_has_exact_inhabited_layout_delt
         )
         .unwrap();
         let before = owner_projection_state(&owner);
-        assert_eq!(before.requested_bytes, 280);
+        assert_eq!(before.requested_bytes, 320);
         let existing_roots = vec![
             owner
                 .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
@@ -426,7 +426,7 @@ pub(super) fn fragment_heap_copy_magic_aliases_and_distinct_loci_have_exact_cold
         .install_fragment_copy(&domain.lease, Box::new([]), transit)
         .unwrap_or_else(|_| panic!("aliased MagicRef roots must install once per locus"));
     let projection = owner_projection_state(&success.owner);
-    assert_eq!(projection.requested_bytes, 184);
+    assert_eq!(projection.requested_bytes, 200);
     assert_eq!(projection.descriptor.young_len, 0);
     assert_eq!(projection.descriptor.cold_len, 1);
     assert_eq!(
@@ -466,7 +466,7 @@ pub(super) fn fragment_heap_copy_magic_aliases_and_distinct_loci_have_exact_cold
         .install_fragment_copy(&domain.lease, Box::new([]), transit)
         .unwrap_or_else(|_| panic!("distinct equal-shell MagicRef loci must stay distinct"));
     let projection = owner_projection_state(&success.owner);
-    assert_eq!(projection.requested_bytes, 264);
+    assert_eq!(projection.requested_bytes, 288);
     assert_eq!(projection.descriptor.young_len, 0);
     assert_eq!(projection.descriptor.cold_len, 2);
     assert_eq!(
@@ -507,7 +507,7 @@ pub(super) fn fragment_heap_copy_magic_aliases_and_distinct_loci_have_exact_cold
     )
     .unwrap();
     let before = owner_projection_state(&owner);
-    assert_eq!(before.requested_bytes, 280);
+    assert_eq!(before.requested_bytes, 320);
     let (payload, saves, drops) = tracked_magic_payload(None);
     let payload_alias = payload.clone();
     let fragment = fragments.sealed_magic(domain.vm.mint_ref_words(&[129]).unwrap(), payload, 1);
@@ -560,7 +560,7 @@ pub(super) fn fragment_heap_copy_resource_magic_order_preserves_exact_descriptor
             .install_fragment_copy(&domain.lease, Box::new([]), transit)
             .unwrap_or_else(|_| panic!("Resource and MagicRef must install in locus order"));
         let projection = owner_projection_state(&success.owner);
-        assert_eq!(projection.requested_bytes, 232);
+        assert_eq!(projection.requested_bytes, 256);
         assert_eq!(projection.descriptor.young_len, 0);
         assert_eq!(projection.descriptor.cold_len, 2);
         assert_eq!(
@@ -1788,7 +1788,7 @@ pub(super) fn fragment_heap_copy_binary_import_has_exact_inhabited_layout_delta(
     )
     .unwrap();
     let before = owner_projection_state(&owner);
-    assert_eq!(before.requested_bytes, 280);
+    assert_eq!(before.requested_bytes, 320);
     let existing_roots = vec![
         owner
             .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)

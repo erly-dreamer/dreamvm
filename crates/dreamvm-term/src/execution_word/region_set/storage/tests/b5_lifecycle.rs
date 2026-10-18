@@ -209,6 +209,143 @@ fn b5_minor_keeps_old_cold_objects_but_collects_a_fresh_import_after_growth() {
 }
 
 #[test]
+fn b5_minor_preserves_survivor_age_after_compacting_a_dead_prefix_object() {
+    let domain = Domain::new();
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: direct_input_with_capacity(4, 8, DirectStartShape::Cons),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let first = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+        .unwrap();
+    let second = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 2, DirectKind::Cons)
+        .unwrap();
+    let survivors = owner
+        .collect_stopped_for(
+            &domain.lease,
+            Box::new([first, second]),
+            B5CollectionMode::Minor,
+            None,
+        )
+        .ok()
+        .expect("both original cons cells become young survivors");
+    let mut owner = survivors.owner;
+    let fresh = owner
+        .try_append_rooted_snapshot_cons(
+            &survivors.roots,
+            1,
+            ExecutionWord::small(31).unwrap(),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_root;
+    let compacted = owner
+        .collect_stopped(Box::new([fresh]))
+        .ok()
+        .expect("compaction removes only the unreachable prior survivor");
+    assert_eq!(compacted.owner.generation_word_lens(), (4, 0));
+    assert_eq!(
+        LiveB5Source::open(&compacted.owner)
+            .unwrap()
+            .descriptor
+            .young_survivor_words,
+        2
+    );
+    let promoted = compacted
+        .owner
+        .collect_stopped_for(
+            &domain.lease,
+            compacted.roots,
+            B5CollectionMode::Minor,
+            None,
+        )
+        .ok()
+        .expect("only the retained prior survivor promotes after compaction");
+    assert_eq!(promoted.owner.generation_word_lens(), (2, 2));
+    promoted.owner.close();
+}
+
+#[test]
+fn b5_minor_refusal_preserves_original_survivor_and_cold_ages() {
+    for fault in [
+        RelocationFaultPoint::AfterReachability,
+        RelocationFaultPoint::AfterDescriptor,
+        RelocationFaultPoint::AfterDescriptorRecord(1),
+        RelocationFaultPoint::BeforeCandidateValidation,
+        RelocationFaultPoint::AfterCandidateValidation,
+        RelocationFaultPoint::BeforeSwap,
+    ] {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: direct_input_with_capacity(2, 8, DirectStartShape::Cons),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([Some(big_int(
+                    ResidentBigIntSign::Negative,
+                    &[7, 1],
+                ))]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 2,
+            },
+        )
+        .unwrap();
+        owner
+            .overwrite_direct_execution_for_test(DirectSpace::Young, 0, external_word(1))
+            .unwrap();
+        let root = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+            .unwrap();
+        let first = owner
+            .collect_stopped_for(
+                &domain.lease,
+                Box::new([root]),
+                B5CollectionMode::Minor,
+                None,
+            )
+            .ok()
+            .expect("the original graph establishes survivor metadata");
+        let mut owner = first.owner;
+        let root = owner
+            .try_append_rooted_snapshot_cons(
+                &first.roots,
+                0,
+                ExecutionWord::small(37).unwrap(),
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap()
+            .exported_root;
+        let before = owner_projection_state(&owner);
+        assert_eq!(before.descriptor.young_survivor_words, 2);
+        assert_eq!(before.cold_ages.as_ref(), [HeapObjectAge::Survivor]);
+        let failure = owner
+            .collect_stopped_inner(
+                Some(&domain.lease),
+                Box::new([root]),
+                B5CollectionMode::Minor,
+                None,
+                RelocationFaultSelector::selected(fault),
+            )
+            .err()
+            .expect("every selected promotion boundary refuses before publication");
+        assert!(
+            matches!(failure.rejection, B5RelocationRejection::Injected(observed) if observed == fault)
+        );
+        assert_eq!(failure.roots.as_ref(), [root]);
+        assert_eq!(owner_projection_state(&failure.owner), before);
+        failure.owner.close();
+    }
+}
+
+#[test]
 fn b5_retirement_contains_panicking_descriptor_and_panic_payload_drop() {
     let domain = Domain::new();
     let manifest_drops = Arc::new(AtomicUsize::new(0));
@@ -1759,12 +1896,12 @@ fn b5_collection_modes_transition_binary_leases_and_exact_hibernate_storage() {
     for (mode, expected_generation, expected_vheap) in [
         (
             B5CollectionMode::Minor,
-            BinaryLeaseGeneration::Old,
+            BinaryLeaseGeneration::Young,
             B5BinaryVHeapScan {
-                young_words: 0,
-                old_words: 256,
-                young_leases: 0,
-                old_leases: 2,
+                young_words: 128,
+                old_words: 128,
+                young_leases: 1,
+                old_leases: 1,
             },
         ),
         (
@@ -1802,8 +1939,8 @@ fn b5_collection_modes_transition_binary_leases_and_exact_hibernate_storage() {
         let descriptor = LiveB5Source::open(&success.owner).unwrap().descriptor;
         match mode {
             B5CollectionMode::Minor => {
-                assert_eq!(descriptor.young_len, 0);
-                assert_eq!(descriptor.old_len, 27);
+                assert_eq!(descriptor.young_len, 21);
+                assert_eq!(descriptor.old_len, 6);
             }
             B5CollectionMode::Full | B5CollectionMode::Hibernate => {
                 assert_eq!(descriptor.young_len, 27);
@@ -1826,7 +1963,14 @@ fn b5_collection_modes_transition_binary_leases_and_exact_hibernate_storage() {
                 .unwrap();
             match success.owner.project_descriptor(reference).unwrap() {
                 ResidentDescriptorView::BinaryLease(lease) => {
-                    assert_eq!(lease.generation, expected_generation);
+                    assert_eq!(
+                        lease.generation,
+                        if mode == B5CollectionMode::Minor && slot == 2 {
+                            BinaryLeaseGeneration::Old
+                        } else {
+                            expected_generation
+                        }
+                    );
                 }
                 _ => panic!("the binary support slot must remain a typed lease"),
             }
@@ -1850,6 +1994,64 @@ fn b5_collection_modes_transition_binary_leases_and_exact_hibernate_storage() {
             }
             _ => panic!("the match context must retain its binary alias"),
         }
+        let success = if mode == B5CollectionMode::Minor {
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let fragment = fragments.sealed_leased_binary(
+                BinaryStorage::ordinary(Arc::clone(&fixture.payload)),
+                ObjectKind::Binary,
+                8192,
+                0,
+                2,
+            );
+            let transit = success
+                .owner
+                .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+                .unwrap();
+            let imported = success
+                .owner
+                .install_fragment_copy(&domain.lease, success.roots, transit)
+                .unwrap_or_else(|_| panic!("fresh aliased binary imports preserve existing ages"));
+            assert_eq!(imported.exported_roots[0], imported.exported_roots[1]);
+            let mut roots = imported.existing_roots.into_vec();
+            roots.extend_from_slice(&imported.exported_roots);
+            let promoted = imported
+                .owner
+                .collect_stopped_for(
+                    &domain.lease,
+                    roots.into_boxed_slice(),
+                    B5CollectionMode::Minor,
+                    None,
+                )
+                .ok()
+                .expect("the previous young lease promotes while the fresh import stays young");
+            assert_eq!(
+                promoted.report.binary_vheap,
+                B5BinaryVHeapScan {
+                    young_words: 128,
+                    old_words: 256,
+                    young_leases: 1,
+                    old_leases: 2,
+                }
+            );
+            assert_eq!(promoted.owner.generation_word_lens(), (6, 27));
+            let full = promoted
+                .owner
+                .collect_stopped_for(&domain.lease, promoted.roots, B5CollectionMode::Full, None)
+                .ok()
+                .expect("full collection resets all original and imported lease ages");
+            assert_eq!(
+                full.report.binary_vheap,
+                B5BinaryVHeapScan {
+                    young_words: 384,
+                    old_words: 0,
+                    young_leases: 3,
+                    old_leases: 0,
+                }
+            );
+            full
+        } else {
+            success
+        };
         success.owner.close();
         assert_eq!(Arc::strong_count(&fixture.payload), 1);
     }
@@ -1968,13 +2170,41 @@ fn b5_collection_modes_transition_binary_leases_and_exact_hibernate_storage() {
                     .project_hamt_descriptor(reference)
                     .unwrap()
                     .generation,
-                expected_generation
+                if mode == B5CollectionMode::Minor && slot == 1 {
+                    BinaryLeaseGeneration::Young
+                } else {
+                    expected_generation
+                }
             );
         }
         if mode == B5CollectionMode::Hibernate {
             let descriptor = LiveB5Source::open(&success.owner).unwrap().descriptor;
             assert_eq!(descriptor.cold_capacity, descriptor.cold_len);
         }
+        let success = if mode == B5CollectionMode::Minor {
+            let promoted = success
+                .owner
+                .collect_stopped_for(&domain.lease, success.roots, B5CollectionMode::Minor, None)
+                .ok()
+                .expect("a later minor promotes the previously surviving HAMT lease owner");
+            for slot in [1_u32, 2] {
+                let reference = promoted
+                    .owner
+                    .descriptor_reference(NonZeroU32::new(slot).unwrap())
+                    .unwrap();
+                assert_eq!(
+                    promoted
+                        .owner
+                        .project_hamt_descriptor(reference)
+                        .unwrap()
+                        .generation,
+                    BinaryLeaseGeneration::Old
+                );
+            }
+            promoted
+        } else {
+            success
+        };
         success.owner.close();
         assert_eq!(Arc::strong_count(&store), 1);
     }

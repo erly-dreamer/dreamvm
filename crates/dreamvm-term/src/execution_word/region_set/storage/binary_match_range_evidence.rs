@@ -503,7 +503,7 @@ fn source_rooted_match_view_keeps_one_carrier_through_collection_and_final_drop(
         original.replacement_young_binary_words
     );
     // Remove the original public root. Only the view's traced edge keeps it alive.
-    let promoted = owner
+    let survived = owner
         .collect_stopped_for(
             &domain.lease,
             Box::new([view.exported_root]),
@@ -512,6 +512,18 @@ fn source_rooted_match_view_keeps_one_carrier_through_collection_and_final_drop(
         )
         .ok()
         .expect("the view must trace its sole immutable carrier");
+    assert_eq!(survived.report.binary_vheap.young_leases, 1);
+    assert_eq!(survived.report.binary_vheap.old_leases, 0);
+    assert_eq!(survived.report.binary_vheap.young_words, 128);
+    assert_eq!(
+        binary_snapshot(&survived.owner, survived.roots[0]),
+        expected
+    );
+    let promoted = survived
+        .owner
+        .collect_stopped_for(&domain.lease, survived.roots, B5CollectionMode::Minor, None)
+        .ok()
+        .expect("the same carrier promotes only after surviving a previous collection");
     assert_eq!(promoted.report.binary_vheap.young_leases, 0);
     assert_eq!(promoted.report.binary_vheap.old_leases, 1);
     assert_eq!(promoted.report.binary_vheap.old_words, 128);
