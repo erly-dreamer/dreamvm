@@ -451,7 +451,8 @@ sctp_slot() ->
             gen_sctp:close(S),
             Original = receive {sctp_first,V} -> V after 3000 -> no_close end,
             io:format("sctp_slot -> ~0p~n", [{Busy,Original}]);
-        {error,eprotonosupport} -> io:format("sctp_slot -> unsupported~n")
+        {error,E} when E =:= eprotonosupport; E =:= esocktnosupport ->
+            io:format("sctp_slot -> unsupported~n")
     end.
 "#;
 
