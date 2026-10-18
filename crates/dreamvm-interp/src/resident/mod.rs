@@ -1,6 +1,7 @@
 pub(crate) mod atomic_load;
 pub(crate) mod config_fd;
 pub(crate) mod direct_prepare;
+pub(crate) mod ets;
 pub(crate) mod exception;
 pub(crate) mod module_activation;
 pub(crate) mod nif_init;
