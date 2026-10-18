@@ -168,7 +168,7 @@
 %% `?vsn` (dist_ac.erl) so a DREAM node and an OTP node read each other's
 %% introductions.
 -define(VSN, 1).
-%% How long `wait_dacs/3` waits for one peer's `dist_ac_new_node` answer.
+%% How long `wait_dacs/2` waits for one peer's `dist_ac_new_node` answer.
 %%
 %% OTP blocks indefinitely and relies on `monitor_node/2` to deliver
 %% `{nodedown, Node}` (dist_ac.erl:225-241).  Consuming nodedowns inside the
@@ -480,7 +480,7 @@ handle_info({ac_start_application_req, AppName}, S) ->
 %% a peer introduces itself.
 %%
 %% OTP `dist_ac.erl:511-519`: answer with OUR started set so the newcomer's
-%% `wait_dacs/3` can complete, and record what it told us.  A newcomer sends
+%% `wait_dacs/2` can complete, and record what it told us.  A newcomer sends
 %% `HisStarted = []`; our answer carries ours.  Without this exchange a node
 %% joining a running cluster has no way to learn that the app is already up
 %% somewhere and would start a second copy.
@@ -491,7 +491,7 @@ handle_info({dist_ac_new_node, _Vsn, Node, _HisAppls, []}, S) ->
     {noreply, S#state{known = NKnown}};
 handle_info({dist_ac_new_node, _Vsn, Node, _HisAppls, HisStarted}, S) ->
     %% OTP dist_ac:handle_info/2 answers only the empty introduction.
-    %% Nonempty answers normally reach wait_dacs/3. A delayed answer here
+    %% Nonempty answers normally reach wait_dacs/2. A delayed answer here
     %% still contributes its committed starts, without echoing another answer.
     NKnown = add_known(Node, S#state.known),
     {noreply, merge_started(HisStarted, S#state{known = NKnown})};
@@ -861,7 +861,7 @@ introduce_me(Nodes, Appls) ->
         Nodes
     ).
 
-%% wait_dacs/3 -- collect one `dist_ac_new_node` answer per introduced peer.
+%% wait_dacs/2 -- collect one `dist_ac_new_node` answer per introduced peer.
 %%
 %% OTP `dist_ac.erl:225-243` blocks indefinitely per peer under `monitor_node`.
 %% DREAM bounds the wait (see ?SYNC_PEER_TIMEOUT): consuming `{nodedown, _}`
