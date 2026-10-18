@@ -505,20 +505,20 @@ pub(crate) fn trace_pg_payload(
     ) {
         return;
     }
-    let (effective_tag, payload_fields): (String, &[EtfTerm]) =
+    let (effective_tag, payload_fields): (&str, &[EtfTerm]) =
         if tag_str == "$gen_cast" && fields.len() >= 2 {
             if let EtfTerm::Tuple(inner) = &fields[1]
                 && let Some(EtfTerm::Atom(inner_tag)) = inner.first()
             {
-                (inner_tag.as_str().to_owned(), inner.as_slice())
+                (inner_tag.as_str(), inner.as_slice())
             } else {
                 return;
             }
         } else {
-            (tag_str.to_owned(), fields.as_slice())
+            (tag_str, fields.as_slice())
         };
     if !matches!(
-        effective_tag.as_str(),
+        effective_tag,
         "sync" | "local_data" | "update" | "join" | "leave" | "discover"
     ) {
         return;
@@ -531,13 +531,13 @@ pub(crate) fn trace_pg_payload(
     } else {
         "-".to_owned()
     };
-    let body = summarize_pg_body(&effective_tag, &payload_fields[2..]);
+    let body = summarize_pg_body(effective_tag, &payload_fields[2..]);
     tracing::trace!(
         target: "dreamvm_distribution::pg_payload",
         kind,
         target_label,
         target_id,
-        tag = effective_tag.as_str(),
+        tag = effective_tag,
         peer,
         body,
         "pg_payload",
@@ -648,20 +648,20 @@ pub(crate) fn trace_global_payload(msg: &erly_etf::Term, to_name: &str) {
     let (effective_tag, payload) = if tag_str == "$gen_cast" && fields.len() >= 2 {
         if let EtfTerm::Tuple(inner) = &fields[1] {
             match inner.first() {
-                Some(EtfTerm::Atom(inner_tag)) => (inner_tag.as_str().to_owned(), inner.as_slice()),
-                _ => ("$gen_cast(?)".to_owned(), fields.as_slice()),
+                Some(EtfTerm::Atom(inner_tag)) => (inner_tag.as_str(), inner.as_slice()),
+                _ => ("$gen_cast(?)", fields.as_slice()),
             }
         } else {
-            ("$gen_cast(?)".to_owned(), fields.as_slice())
+            ("$gen_cast(?)", fields.as_slice())
         }
     } else {
-        (tag_str.to_owned(), fields.as_slice())
+        (tag_str, fields.as_slice())
     };
     // Summarise the second element (usually the sending Node atom or a pid).
     let arg1 = payload.get(1).map(summarize_global_arg).unwrap_or_default();
     tracing::trace!(
         target: "dreamvm_distribution::global_payload",
-        tag = effective_tag.as_str(),
+        tag = effective_tag,
         arg1 = %arg1,
         arity = payload.len(),
         "global_payload",
