@@ -112042,7 +112042,14 @@ mod tests {
                         let eight = builder.small(8)?;
                         let child = builder.tuple(&[leaf, eight])?;
                         let seven = builder.small(7)?;
-                        values.push(builder.tuple(&[child, seven])?);
+                        // Shared substructure is cheap to build and to compare
+                        // with memoization, but visits 2^13 pairs without it:
+                        // far past the inline bound, so the BIF yields.
+                        let mut shared = builder.tuple(&[child, seven])?;
+                        for _ in 0..13 {
+                            shared = builder.tuple(&[shared, shared])?;
+                        }
+                        values.push(shared);
                     }
                     let all = builder.tuple(&values)?;
                     builder.select_result(all)
@@ -112138,7 +112145,7 @@ mod tests {
                     assert!(invoked);
                     continuations.push(bank.prepare_yielding(&mut Some(start), nil).unwrap());
                     let mut live = false;
-                    for _ in 0..128 {
+                    for _ in 0..4096 {
                         assert!(!advance(bank, &mut heap_scope, state.term_domain_lease()));
                         if bank.semantic_pair.semantic_roots.len() >= 2 {
                             live = true;
@@ -112213,7 +112220,7 @@ mod tests {
                         "full collection relocates each live pair source"
                     );
                     let mut finished = false;
-                    for _ in 0..128 {
+                    for _ in 0..4096 {
                         if advance(bank, &mut heap_scope, state.term_domain_lease()) {
                             finished = true;
                             break;
