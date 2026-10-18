@@ -4555,6 +4555,210 @@ fn map_query_failure_test_holder(
     (process, request)
 }
 
+#[cfg(all(
+    target_pointer_width = "64",
+    feature = "get-map-elements-current-pair-check"
+))]
+#[test]
+fn get_map_elements_rejects_a_stale_current_y_destination_before_result_publish() {
+    use core::{convert::Infallible, num::NonZeroU64};
+    use dreamvm_term::{
+        ModuleLiteralActivationIdentity, ModuleLiteralInput, PreparedLexicalSemanticOperandRef,
+        PreparedLexicalSemanticPurpose, PreparedLexicalSemanticResult,
+        PreparedLexicalSemanticWorkspace, PreparedLexicalSemanticWorkspaceProgress, atom_registry,
+    };
+    use erly_etf::Term as EtfTerm;
+
+    let activation = TestCodeActivation::new(Arc::new(make_atom_table()));
+    let pid = activation
+        .server
+        .lock()
+        .unwrap()
+        .vm_identity_domain()
+        .mint_pid(1, 0)
+        .unwrap();
+    let mut heap = dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 32)
+        .expect("the focused map-query test creates one process heap");
+    let mut process = heap.with_term_scope(|scope| Process::new_in_term_scope(pid, scope));
+    let proof = dreamvm_term::execution_word_proof();
+    let prefix = proof.small(41).expect("41 is an immediate");
+    process.x_regs[0] = prefix;
+    process.y_stack = vec![process.nil_word; 2];
+    process.y_top = 2;
+
+    let owner = ExecutionModuleOwner::activated(minimal_module(vec![Instruction::Return]));
+    let dispatch = owner.dispatch_borrow();
+    let destinations = [Register::X(0), Register::Y(0)];
+    let prepared_destinations = destinations
+        .into_iter()
+        .map(|register| {
+            let prepared = process
+                .reserve_operand_destination(register)
+                .expect("both original destinations are valid at admission");
+            (register, prepared)
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    let generation = core::num::NonZeroU64::MIN;
+    process.resident_get_map_elements = Some(ResidentGetMapElementsHolder {
+        generation,
+        resume_ip: 0,
+        owner: dispatch.shared_dispatch_borrow(),
+        kind: ResidentMapQueryKind::GetMapElements,
+        fail: Label::NO_FAIL,
+        fail_ip: None,
+        source: ResidentMapUpdateOperandLocus::Resident(0),
+        keys: Box::new([
+            ResidentMapUpdateOperandLocus::Resident(0),
+            ResidentMapUpdateOperandLocus::Resident(0),
+        ]),
+        default: None,
+        resident_coordinates: Box::new([Register::X(0)]),
+        activated_values: Box::new([]),
+        roots: Box::new([prefix]),
+        semantic_roots: Vec::new(),
+        semantic_root_admission: None,
+        candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
+        destinations: prepared_destinations,
+        next_pair: 1,
+        selection: None,
+        missing: false,
+        result: process.nil_word,
+        result_initialized: false,
+        result_complete: false,
+    });
+    let request = GetMapElementsSettlementRequest {
+        prepared_progress: None,
+        generation,
+        resume_ip: 0,
+        owner: dispatch,
+        _thread_bound: core::marker::PhantomData,
+    };
+
+    let literals = activation
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&EtfTerm::Map(vec![(
+                EtfTerm::SmallInteger(2),
+                EtfTerm::SmallInteger(99),
+            )]))],
+            ModuleLiteralActivationIdentity::new(
+                NonZeroU64::new(1).unwrap(),
+                NonZeroU64::new(1).unwrap(),
+            ),
+            |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .expect("the one-entry map literal is valid in the activation owner");
+    let capability = literals.lexical_semantic_capability();
+    let mut workspace = PreparedLexicalSemanticWorkspace::new();
+    workspace.try_reserve_pair_capacity(8, 4).unwrap();
+    workspace
+        .begin_instruction_barrier(0, PreparedLexicalSemanticPurpose::GetMapElements)
+        .unwrap();
+    workspace.begin_get_map_elements_selection(1).unwrap();
+    workspace.begin_operand_sequence(1).unwrap();
+    loop {
+        let progress = heap.with_term_scope(|mut scope| {
+            let key = scope.small(2).unwrap();
+            let role = literals.roles().first().unwrap();
+            literals
+                .select_role(role)
+                .unwrap()
+                .with_term_ref(|map| {
+                    scope.start_or_resume_lexical_semantic_pair(
+                        &mut workspace,
+                        &capability,
+                        PreparedLexicalSemanticPurpose::GetMapElements,
+                        PreparedLexicalSemanticOperandRef::Activated(&map),
+                        PreparedLexicalSemanticOperandRef::Resident(key),
+                        2,
+                    )
+                })
+                .unwrap()
+        });
+        match progress.unwrap() {
+            PreparedLexicalSemanticWorkspaceProgress::Pending { .. } => {}
+            PreparedLexicalSemanticWorkspaceProgress::NeedCapacity { .. } => {
+                workspace.try_reserve_pending_pair_capacity().unwrap();
+            }
+            PreparedLexicalSemanticWorkspaceProgress::Ready {
+                result: PreparedLexicalSemanticResult::Membership(Some(0)),
+                ..
+            } => break,
+            other => panic!("the actual one-pair map selection returned {other:?}"),
+        }
+    }
+    assert!(workspace.advance_operand_sequence().unwrap());
+    let selection = heap
+        .with_term_scope(|mut scope| {
+            let role = literals.roles().first().unwrap();
+            literals
+                .select_role(role)
+                .unwrap()
+                .with_term_ref(|map| {
+                    scope.finish_get_map_elements_selection(
+                        &mut workspace,
+                        &capability,
+                        PreparedLexicalSemanticOperandRef::Activated(&map),
+                    )
+                })
+                .unwrap()
+        })
+        .unwrap();
+    process
+        .resident_get_map_elements
+        .as_mut()
+        .expect("the actual selected map holder remains resident")
+        .selection = Some(selection);
+    assert_eq!(
+        process.y_top, 2,
+        "the prepared Y coordinate is valid at take"
+    );
+    let selection = process
+        .take_get_map_elements_selection(&request)
+        .expect("the real holder selection is taken through the scheduler API");
+    assert!(
+        process
+            .resident_get_map_elements
+            .as_ref()
+            .expect("selection take retains the original holder")
+            .selection
+            .is_none()
+    );
+    workspace.finish_instruction_barrier();
+    let results = heap
+        .with_term_scope(|mut scope| {
+            scope.install_get_map_elements_selection(
+                &activation.lease,
+                selection,
+                &capability,
+                |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+                |_admission| Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+            )
+        })
+        .expect("the selected map value installs as one result cohort");
+    assert_eq!(results.len(), 1);
+
+    // Simulate coordinate invalidation across a scheduler handoff after
+    // result construction. Refusal leaves the accepted prefix and cursor
+    // untouched while retaining the original holder.
+    process.y_top = 1;
+    let y_stack = process.y_stack.clone();
+    assert!(matches!(
+        process.finish_get_map_elements_settlement(request, results),
+        Err(GetMapElementsSettlementFailure::StaleRequest)
+    ));
+    assert_eq!(process.ip, 0);
+    assert_eq!(process.x_regs[0], prefix);
+    assert_eq!(process.y_stack, y_stack);
+    let holder = process
+        .resident_get_map_elements
+        .as_ref()
+        .expect("refusal restores the original map holder");
+    assert_eq!(holder.generation, generation);
+    assert_eq!(holder.next_pair, 1);
+}
+
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn map_query_missing_label_preserves_the_published_destination_prefix() {

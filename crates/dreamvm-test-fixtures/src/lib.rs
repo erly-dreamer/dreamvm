@@ -547,6 +547,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "init_get_argument_probe",
     "map_ops_test",
     "get_map_elements_sequential",
+    "get_map_elements_wide",
     // Map term-ordering differential: size, then keys in ascending term order,
     // then values in ascending key order, driven through `<`, `lists:sort/1`,
     // `ordsets`, `gb_trees`, `gb_sets`, and ETS `ordered_set`. `check/0` compares

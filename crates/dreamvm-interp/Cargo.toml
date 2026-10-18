@@ -13,6 +13,8 @@ binary-match-admission-consumer = []
 map-update-effective-operands-consumer = []
 # Private fixed-work real-ETS consumer for selected match-spec And/Or evaluation.
 selected-call-trace-and-or-bench = []
+# Private measured candidate: revalidate only the active GetMapElements pair.
+get-map-elements-current-pair-check = []
 # Private owning-Harness consumer for the stacktrace-cap comparison.
 resident-stacktrace-capture-bench = []
 # Private consumer wiring for the owning backend's scoped term component.

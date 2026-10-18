@@ -1482,9 +1482,28 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || holder.missing
             || holder.result_initialized
             || holder.result_complete
-            || holder.destinations.iter().any(|(register, prepared)| {
-                !self.prepared_operand_destination_matches(*register, *prepared)
-            })
+            || {
+                #[cfg(feature = "get-map-elements-current-pair-check")]
+                {
+                    if holder.kind == ResidentMapQueryKind::GetMapElements {
+                        !holder.destinations.get(holder.next_pair).is_some_and(
+                            |(register, prepared)| {
+                                self.prepared_operand_destination_matches(*register, *prepared)
+                            },
+                        )
+                    } else {
+                        holder.destinations.iter().any(|(register, prepared)| {
+                            !self.prepared_operand_destination_matches(*register, *prepared)
+                        })
+                    }
+                }
+                #[cfg(not(feature = "get-map-elements-current-pair-check"))]
+                {
+                    holder.destinations.iter().any(|(register, prepared)| {
+                        !self.prepared_operand_destination_matches(*register, *prepared)
+                    })
+                }
+            }
         {
             return Err(GetMapElementsSettlementFailure::StaleRequest);
         }
@@ -2769,6 +2788,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if results.len() != 1 || holder.next_pair >= holder.destinations.len() {
             self.resident_get_map_elements = Some(holder);
             return Err(GetMapElementsSettlementFailure::ResultCardinality);
+        }
+        #[cfg(feature = "get-map-elements-current-pair-check")]
+        if holder.kind == ResidentMapQueryKind::GetMapElements
+            && !holder
+                .destinations
+                .get(holder.next_pair)
+                .is_some_and(|(register, prepared)| {
+                    self.prepared_operand_destination_matches(*register, *prepared)
+                })
+        {
+            self.resident_get_map_elements = Some(holder);
+            return Err(GetMapElementsSettlementFailure::StaleRequest);
         }
         let result = results
             .into_values()
@@ -8118,6 +8149,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .map_err(|_| GetMapElementsSettlementFailure::StaleRequest)?,
             )
         };
+        #[cfg(feature = "get-map-elements-current-pair-check")]
+        let initial_admission = self.resident_get_map_elements.is_none();
         if self.resident_get_map_elements.is_none() {
             let role_count = pairs
                 .len()
@@ -8238,17 +8271,51 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || holder.next_pair >= pairs.len()
             || holder.roots.len() != holder.resident_coordinates.len()
             || !Self::selected_get_map_elements_locus_matches(holder, source, holder.source)
-            || holder.keys.iter().zip(pairs).any(|(locus, (key, _))| {
-                !Self::selected_get_map_elements_locus_matches(holder, key, *locus)
-            })
-            || holder
-                .destinations
-                .iter()
-                .zip(pairs)
-                .any(|((register, prepared), (_, expected))| {
-                    register != expected
-                        || !self.prepared_operand_destination_matches(*register, *prepared)
-                })
+            || {
+                #[cfg(feature = "get-map-elements-current-pair-check")]
+                {
+                    if initial_admission {
+                        holder.keys.iter().zip(pairs).any(|(locus, (key, _))| {
+                            !Self::selected_get_map_elements_locus_matches(holder, key, *locus)
+                        }) || holder.destinations.iter().zip(pairs).any(
+                            |((register, prepared), (_, expected))| {
+                                register != expected
+                                    || !self
+                                        .prepared_operand_destination_matches(*register, *prepared)
+                            },
+                        )
+                    } else {
+                        let key_matches = holder
+                            .keys
+                            .get(holder.next_pair)
+                            .zip(pairs.get(holder.next_pair))
+                            .is_some_and(|(locus, (key, _))| {
+                                Self::selected_get_map_elements_locus_matches(holder, key, *locus)
+                            });
+                        let destination_matches = holder
+                            .destinations
+                            .get(holder.next_pair)
+                            .zip(pairs.get(holder.next_pair))
+                            .is_some_and(|((register, prepared), (_, expected))| {
+                                register == expected
+                                    && self
+                                        .prepared_operand_destination_matches(*register, *prepared)
+                            });
+                        !key_matches || !destination_matches
+                    }
+                }
+                #[cfg(not(feature = "get-map-elements-current-pair-check"))]
+                {
+                    holder.keys.iter().zip(pairs).any(|(locus, (key, _))| {
+                        !Self::selected_get_map_elements_locus_matches(holder, key, *locus)
+                    }) || holder.destinations.iter().zip(pairs).any(
+                        |((register, prepared), (_, expected))| {
+                            register != expected
+                                || !self.prepared_operand_destination_matches(*register, *prepared)
+                        },
+                    )
+                }
+            }
             || holder.selection.is_some()
         {
             return Err(GetMapElementsSettlementFailure::StaleRequest.into());

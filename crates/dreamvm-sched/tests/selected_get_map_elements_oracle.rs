@@ -1,8 +1,9 @@
 //! Real-BEAM differential for sequential `get_map_elements` settlement.
 
-use std::process::Command;
-
+use std::io::Read;
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
@@ -26,6 +27,7 @@ use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 
 const FIXTURE: &str = "map_ops_test";
 const SEQUENTIAL_FIXTURE: &str = "get_map_elements_sequential";
+const WIDE_FIXTURE: &str = "get_map_elements_wide";
 const BITSTRING_BADARG_FIXTURE: &str = "bitstring_badarg";
 
 const OTP_MAX_BIGNUM_BITS: usize = 65_535 * 64;
@@ -7227,6 +7229,200 @@ fn selected_get_map_elements_tuple_keys_match_pinned_otp() {
     );
     let expected = erly_etf::decode_with_prefix(&output.stdout)
         .expect("OTP tuple-key differential emits one ETF list");
+    assert_eq!(actual, expected);
+}
+
+fn run_pinned_otp_with_deadline(mut command: Command, timeout: Duration) -> Result<Output, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("failed to start pinned OTP: {error}"))?;
+    #[cfg(unix)]
+    let process_group = rustix::process::Pid::from_raw(
+        i32::try_from(child.id()).expect("child PID fits a process-group ID"),
+    )
+    .expect("spawned child has a positive process-group ID");
+
+    let mut stdout = child.stdout.take().expect("piped OTP stdout");
+    let mut stderr = child.stderr.take().expect("piped OTP stderr");
+    let stdout_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).map(|_| bytes)
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut failure = None;
+    let status = loop {
+        if Instant::now() >= deadline {
+            failure = Some(format!("pinned OTP exceeded {timeout:?}"));
+            break None;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(error) => {
+                failure = Some(format!("failed waiting for pinned OTP: {error}"));
+                break None;
+            }
+        }
+    };
+
+    // Always reap the process group before joining pipe readers: an emulator
+    // child must not keep inherited stdout/stderr open after its erl parent.
+    #[cfg(unix)]
+    let _ = rustix::process::kill_process_group(process_group, rustix::process::Signal::KILL);
+    if failure.is_some() {
+        let _ = child.kill();
+    }
+    let waited_status = child
+        .wait()
+        .map_err(|error| format!("failed reaping pinned OTP: {error}"))?;
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| "OTP stdout reader panicked".to_owned())?
+        .map_err(|error| format!("failed reading OTP stdout: {error}"))?;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| "OTP stderr reader panicked".to_owned())?
+        .map_err(|error| format!("failed reading OTP stderr: {error}"))?;
+
+    if let Some(failure) = failure {
+        return Err(format!(
+            "{failure}; stdout={:?}; stderr={:?}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr),
+        ));
+    }
+    Ok(Output {
+        status: status.unwrap_or(waited_status),
+        stdout,
+        stderr,
+    })
+}
+
+fn wide_integer_map(count: i32) -> EtfTerm {
+    EtfTerm::Map(
+        (0..count)
+            .map(|key| (etf_integer(key), etf_integer(key + 1)))
+            .collect(),
+    )
+}
+
+fn wide_integer_values(count: i32) -> EtfTerm {
+    EtfTerm::Tuple((1..=count).map(etf_integer).collect())
+}
+
+#[test]
+fn selected_get_map_elements_wide_hamt_matches_pinned_otp_and_ir() {
+    const PAIR_COUNT: usize = 64;
+
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(WIDE_FIXTURE))
+        .expect("parse committed wide GetMapElements fixture");
+    let module: DreamModule =
+        lower(&repr, &fixture_bif_table()).expect("lower committed wide GetMapElements fixture");
+    let pair_counts = |function: &str, arity| {
+        function_body(&module, function, arity)
+            .iter()
+            .filter_map(|instruction| match instruction {
+                Instruction::GetMapElements { pairs, .. } => Some(pairs.len()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pair_counts("wide_values", 1), vec![PAIR_COUNT]);
+    assert_eq!(pair_counts("wide_scalar", 1), vec![PAIR_COUNT]);
+    assert_eq!(pair_counts("single_scalar", 1), vec![1]);
+    assert_eq!(pair_counts("wide_alias", 1), vec![PAIR_COUNT]);
+    assert_eq!(pair_counts("wide_late_miss", 2), vec![PAIR_COUNT]);
+
+    let map = wide_integer_map(PAIR_COUNT as i32);
+    let partial = wide_integer_map((PAIR_COUNT - 1) as i32);
+    assert!(matches!(
+        &map,
+        EtfTerm::Map(entries) if entries.len() == PAIR_COUNT
+    ));
+    assert!(matches!(
+        &partial,
+        EtfTerm::Map(entries) if entries.len() == PAIR_COUNT - 1
+    ));
+    let mut scenario = Scenario::new(WIDE_FIXTURE);
+    let actual = etf_list(vec![
+        scenario.run_etf("wide_repeat", vec![map.clone(), etf_integer(3)]),
+        scenario.run_etf("single_repeat", vec![map.clone(), etf_integer(3)]),
+        scenario.run_etf("wide_values", vec![map.clone()]),
+        scenario.run_etf("wide_alias", vec![map]),
+        scenario.run_etf("wide_late_miss", vec![partial, etf_atom("sentinel")]),
+    ]);
+    assert_eq!(
+        actual,
+        etf_list(vec![
+            etf_integer(64),
+            etf_integer(1),
+            wide_integer_values(PAIR_COUNT as i32),
+            wide_integer_values(PAIR_COUNT as i32),
+            EtfTerm::Tuple(
+                (1..PAIR_COUNT as i32)
+                    .map(etf_integer)
+                    .chain([etf_atom("sentinel")])
+                    .collect(),
+            ),
+        ]),
+        "DREAM's full values, alias, and late partial-write outputs are deterministic",
+    );
+
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("pinned OTP for wide GetMapElements differential");
+    let fixture = dreamvm_test_fixtures::fixture_path(WIDE_FIXTURE).with_extension("");
+    let eval = format!(
+        "{{module,get_map_elements_wide}} = code:load_abs(\"{}\"), \
+         Map = maps:from_list([{{I,I+1}} || I <- lists:seq(0,63)]), \
+         Partial = maps:from_list([{{I,I+1}} || I <- lists:seq(0,62)]), \
+         64 = map_size(Map), 63 = map_size(Partial), \
+         Result = [get_map_elements_wide:wide_repeat(Map,3), \
+                   get_map_elements_wide:single_repeat(Map,3), \
+                   get_map_elements_wide:wide_values(Map), \
+                   get_map_elements_wide:wide_alias(Map), \
+                   get_map_elements_wide:wide_late_miss(Partial,sentinel)], \
+         ok = file:write_file(\"/dev/stdout\",term_to_binary(Result)), halt().",
+        fixture.display(),
+    );
+    otp.require_canonical_beam()
+        .expect("wide GetMapElements oracle must be canonical C BEAM");
+    let scratch = std::env::var_os("TMPDIR")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_dir() && !path.starts_with("/tmp"))
+        .expect("Cargo must provide an on-disk, non-tmpfs TMPDIR");
+    let mut command = Command::new(otp.root().join("bin/erl"));
+    command
+        .args(["+S", "1:1", "-noshell", "-eval", &eval])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("TMPDIR", scratch)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .env("ERL_CRASH_DUMP", "/dev/null")
+        .env("ERL_CRASH_DUMP_SECONDS", "0");
+    let output = run_pinned_otp_with_deadline(command, Duration::from_secs(30))
+        .expect("run pinned OTP wide GetMapElements oracle within its deadline");
+    assert!(
+        output.status.success(),
+        "OTP wide GetMapElements oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let expected = erly_etf::decode_with_prefix(&output.stdout)
+        .expect("OTP wide GetMapElements oracle emits one ETF list");
     assert_eq!(actual, expected);
 }
 

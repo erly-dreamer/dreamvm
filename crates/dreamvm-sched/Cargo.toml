@@ -74,6 +74,8 @@ callback-ancestry-bench = ["beam"]
 callback-ancestry-walk = ["beam"]
 # Private real-BEAM Jiffy [return_maps] consumer for canonical map sorting.
 canonical-map-sort-consumer = ["beam", "dreamvm-test-harness/runtime"]
+# Private real-BEAM GetMapElements wide-HAMT consumer; no facade forwarding.
+get-map-elements-wide-consumer = ["beam"]
 # Private complete-consumer process-info collection policy; no forwarding.
 process-info-selected-fields = ["beam"]
 # Private ordinary-library real-BEAM process-info consumer.
@@ -548,4 +550,9 @@ harness = false
 [[bench]]
 name = "signal_readiness"
 required-features = ["signal-readiness-bench"]
+harness = false
+
+[[bench]]
+name = "get_map_elements_wide_consumer"
+required-features = ["get-map-elements-wide-consumer"]
 harness = false
