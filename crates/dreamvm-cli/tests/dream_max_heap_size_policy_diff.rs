@@ -357,3 +357,13 @@ fn persistent_writes_copy_global_inputs_and_preserve_equal_put_identity() {
         "{{false,false,true},{false,false,false,false,true},{true,true},true}",
     );
 }
+
+#[test]
+#[ignore = "known parity gap in docs/reference/otp-parity-gaps.md: compound persistent_term lookups"]
+fn persistent_binding_release_copies_retained_values_before_later_gc_charge() {
+    compare_entry(
+        "persistent_literal_release",
+        "[{replace,{{0,0},{0,0},{0,0},{128,0},{true,true,true,1024}}},\
+         {erase,{{0,0},{0,0},{0,0},{128,0},{true,true,true,1024}}}]",
+    );
+}

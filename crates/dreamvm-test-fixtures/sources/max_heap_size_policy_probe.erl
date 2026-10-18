@@ -24,7 +24,7 @@
          float_message_edges/0, float_message_edges_raw/0,
          float_port_monitor_reason/0,
          identity_message_edges_raw/0, identity_immediate_roundtrips/0,
-         identity_roundtrip_target/2, identity_independent_immediates/0]).
+         identity_roundtrip_target/2, identity_independent_immediates/0, persistent_literal_release/0]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -1030,3 +1030,78 @@ persistent_mutation_origins() ->
     {Rebound,KeyCopy,EqualPut,Complete}.
 persistent_mutation_key([{Key,persistent_rebound_key}|_]) -> Key;
 persistent_mutation_key([_|Rest]) -> persistent_mutation_key(Rest).
+
+%% Observe actual literal release before collecting the retained binary again.
+%% OTP links the copied BinRef into OLD without crediting its virtual heap yet.
+persistent_literal_release() ->
+    [{Mode, persistent_literal_release(Mode)} || Mode <- [replace, erase]].
+
+persistent_literal_release(Mode) ->
+    Key = {?MODULE, Mode},
+    ok = persistent_term:put(Key, {retained, binary:copy(<<7>>, 1024)}),
+    Parent = self(),
+    Deadline = erlang:monotonic_time(millisecond) + 5000,
+    {Pid, Monitor} = spawn_opt(fun() ->
+        First = persistent_term:get(Key),
+        Second = persistent_term:get(Key),
+        Parent ! {literal_release_ready, self()},
+        receive
+            inspect ->
+                {retained, A} = First,
+                {retained, B} = Second,
+                Parent ! {literal_release_report, self(),
+                    {erts_debug:same(First, Second), erts_debug:same(A, B),
+                     First =:= Second andalso A =:= binary:copy(<<7>>, 1024),
+                     byte_size(A)}},
+                receive stop -> {First, Second} end
+        end
+    end, [monitor, {min_heap_size, 10000}]),
+    receive {literal_release_ready, Pid} -> ok
+    after persistent_release_remaining(Deadline) -> error(literal_release_ready_timeout)
+    end,
+    {0, Before} = persistent_release_info(Pid),
+    {0, 0} = Before,
+    case Mode of
+        replace -> ok = persistent_term:put(Key, replaced);
+        erase -> true = persistent_term:erase(Key)
+    end,
+    Released = persistent_release_wait(Pid, Deadline),
+    true = erlang:garbage_collect(Pid, [{type, minor}]),
+    {OldAfterMinor, Minor} = persistent_release_info(Pid),
+    true = OldAfterMinor > 0,
+    true = erlang:garbage_collect(Pid),
+    {0, Full} = persistent_release_info(Pid),
+    Pid ! inspect,
+    Report = receive {literal_release_report, Pid, Value} -> Value
+    after persistent_release_remaining(Deadline) -> error(literal_release_report_timeout)
+    end,
+    Pid ! stop,
+    receive {'DOWN', Monitor, process, Pid, normal} -> ok
+    after persistent_release_remaining(Deadline) -> error(literal_release_down_timeout)
+    end,
+    case Mode of
+        replace -> true = persistent_term:erase(Key);
+        erase -> false = persistent_term:erase(Key)
+    end,
+    {Before, Released, Minor, Full, Report}.
+
+persistent_release_info(Pid) ->
+    {garbage_collection_info, Info} = process_info(Pid, garbage_collection_info),
+    {proplists:get_value(old_heap_size, Info),
+     {proplists:get_value(bin_vheap_size, Info),
+      proplists:get_value(bin_old_vheap_size, Info)}}.
+
+persistent_release_wait(Pid, Deadline) ->
+    case persistent_release_info(Pid) of
+        {Old, Usage} when is_integer(Old), Old > 0 -> Usage;
+        {0, {0, 0}} ->
+            _ = persistent_release_remaining(Deadline),
+            erlang:yield(),
+            persistent_release_wait(Pid, Deadline)
+    end.
+
+persistent_release_remaining(Deadline) ->
+    case Deadline - erlang:monotonic_time(millisecond) of
+        Remaining when Remaining > 0 -> Remaining;
+        _ -> error(literal_release_timeout)
+    end.
