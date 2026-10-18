@@ -2187,8 +2187,6 @@ impl ProcessKernel {
             }
             return Ok(None);
         }
-        let port = port.clone();
-        let receiver = receiver.clone();
         let mut storage = Vec::new();
         if storage.try_reserve_exact(1).is_err() {
             if let Err(incident) = routes.retire() {
@@ -2221,7 +2219,7 @@ impl ProcessKernel {
             control_schedule: None,
         });
         let mut trace = PreparedSelectedPortCloseTrace { storage };
-        let route = match self.state.prepare_resident_delivery_route(&receiver) {
+        let route = match self.state.prepare_resident_delivery_route(receiver) {
             Ok(route) => route,
             Err(_) => return Err(Some(trace)),
         };
@@ -2234,7 +2232,7 @@ impl ProcessKernel {
         }
         let (_, _, _, _, message) = original.parts();
         let plan =
-            match dreamvm_port::prepare_selected_port_message_plan(&port, message, binary_mode) {
+            match dreamvm_port::prepare_selected_port_message_plan(port, message, binary_mode) {
                 Ok(plan) => plan,
                 Err(_) => {
                     if let Some(incident) = retire_selected_send_values(route) {
@@ -2303,14 +2301,14 @@ impl ProcessKernel {
         let event = prepare_selected_port_lifecycle_trace(
             &mut self.state,
             table,
-            &port,
+            port,
             trace.storage[0]
                 .routes
                 .as_ref()
                 .expect("original output routes")
                 .routes(),
             SelectedPortLifecycleTrace::SendMessage {
-                receiver: &receiver,
+                receiver,
                 message: &payload,
                 recipient_exists,
             },
