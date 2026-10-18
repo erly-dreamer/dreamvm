@@ -763,9 +763,8 @@ async fn spawn_child_via_scheduler(
     mut cancel_rx: tokio::sync::watch::Receiver<()>,
 ) -> Result<SpawnedChild, SupervisorChildStartError> {
     let planned = {
-        let factory = Arc::clone(factory);
         let _caught = dreamvm_resources::CaughtDispatch::new();
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || factory()))
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| factory()))
             .map_err(|payload| SupervisorChildStartError::Spawn {
                 source: SpawnError::FactoryPanicked {
                     message: dreamvm_resources::truncate_panic_message(
