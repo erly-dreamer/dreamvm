@@ -1,19 +1,29 @@
 # `dreamvm-port`
 
-Canonical INET_REQ_ACCEPT operations retain the original listener, descriptor-local
-u16 reference, full caller generation, child Port admission and host future in
-the listener seat. Only completed sources enter the existing delivery FIFO.
-The original listener reservation also retains restoration capacity while its
-completed operation occupies that FIFO. Caller Closing wakes the existing
-Home delivery fanout; exact generation requalification selects cancellation
-without making an unwoken live accept runnable. Each accepted operation reserves
-its eventual result in the same delivery FIFO. Listener close preserves already
-completed results and publishes closed for still-pending living callers, as
-inet_drv tcp_close_check does. Close preparation admits host-source retirement
-storage before canonical withdrawal; dormant futures retire outside publication
-guards. Caller Closing instead cancels the original operation without a result.
-Preparation refusals return the original plan, lifecycle and admission sources
-through the existing selected retirement carrier after the table loan ends.
+Canonical INET_REQ_ACCEPT operations retain the original TCP Resource,
+descriptor-local reference, caller generation, child admission and completion
+credit in the same Port operation bank. Requests retain deadline data; that
+bank owns one current-role input lender, shared readiness wake and descriptor
+alarm. Only completed sources enter the existing delivery FIFO, whose retained
+reservation fences another cohort loan until its final release wakes the same
+Home. The first ACCEPT reply uses the original ControlAwaitBacking receipt to
+wait for its actual descriptor attempt. A new Listening request starts its own
+first attempt; old selected readiness remains authoritative across FDOPEN for
+an already pending request.
+
+A detached cohort carries its input, alarm, original requests and capacities.
+Foreign or stale restoration returns that same cohort; withdrawal retires each
+request, unused child admission and input source after the table loan ends.
+One first-eligible request is cancelled or completed per Home turn. Multi
+admission retains the original armed deadline when promoting a single accept;
+current role governs timer dispatch rather than the request's birth role.
+
+The current-role byte event is retained in the same bank pending its active
+publication or original passive-token consumer. That consumer, full single and
+multi timeout/caller-exit/close dispatch, active first-selection admission and
+output role gating remain unfinished. This checkpoint does not qualify the
+complete FDOPEN role boundary or replace its real differential obligations.
+Native Resource listen and accept bodies remain separate current consumers.
 
 
 Home RAM command preparation releases its table loan before observer activation.

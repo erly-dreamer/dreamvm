@@ -92,6 +92,8 @@ pub use classic_tcp_input::{ClassicTcpInput, ClassicTcpInputEvent};
 #[doc(hidden)]
 pub use resource::TcpRole;
 mod classic_error;
+#[doc(hidden)]
+pub use classic_error::classic_error_atom;
 mod classic_port;
 mod classic_shutdown;
 #[doc(hidden)]

@@ -69,6 +69,68 @@ impl ClassicTcpInput {
         })
     }
 
+    /// Read the current role from the same descriptor owner used by input.
+    ///
+    /// # Panics
+    /// Panics if the framework role mutex is poisoned.
+    #[must_use]
+    pub fn current_role(&self) -> crate::TcpRole {
+        *self.inner.role.lock().expect("TCP role mutex poisoned")
+    }
+
+    /// Commit ACCEPT selection after its original request admission succeeds.
+    /// The returned previous role determines the original single/multi timer
+    /// transition; it is not a separate copy of the current role.
+    ///
+    /// # Errors
+    /// Returns `einval` when the original descriptor no longer accepts.
+    ///
+    /// # Panics
+    /// Panics if the framework role mutex is poisoned.
+    pub fn admit_accept(&mut self) -> Result<crate::TcpRole, erly_symbols::Atom> {
+        let mut role = self.inner.role.lock().expect("TCP role mutex poisoned");
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(erly_symbols::Atom::known("einval"));
+        }
+        let previous = *role;
+        *role = match previous {
+            crate::TcpRole::Listening => crate::TcpRole::Accepting,
+            crate::TcpRole::Accepting | crate::TcpRole::MultiAccepting => {
+                crate::TcpRole::MultiAccepting
+            }
+            _ => return Err(erly_symbols::Atom::known("einval")),
+        };
+        if previous == crate::TcpRole::Listening {
+            // A new Listening request performs its own synchronous first
+            // attempt. It must not inherit an earlier retired input wait.
+            self.selection = None;
+        }
+        Ok(previous)
+    }
+
+    /// Retire successful listener input under its original request list.
+    ///
+    /// # Panics
+    /// Panics if the framework role mutex is poisoned.
+    pub fn finish_accept(&mut self, has_multi_accepts: bool) {
+        let mut role = self.inner.role.lock().expect("TCP role mutex poisoned");
+        if *role == crate::TcpRole::Accepting
+            || *role == crate::TcpRole::MultiAccepting && !has_multi_accepts
+        {
+            *role = crate::TcpRole::Listening;
+            self.selection = None;
+        }
+    }
+
+    /// The last original multi timer restores LISTENING even after FDOPEN.
+    ///
+    /// # Panics
+    /// Panics if the framework role mutex is poisoned.
+    pub fn finish_last_multi_timeout(&mut self) {
+        *self.inner.role.lock().expect("TCP role mutex poisoned") = crate::TcpRole::Listening;
+        self.selection = None;
+    }
+
     /// Poll the original read half once using its current descriptor role.
     /// Retain this same lender after a ready event if input remains selected.
     ///
@@ -212,6 +274,8 @@ mod tests {
         .unwrap();
         let inner = state.clone_inner();
         let mut source = ClassicTcpInput::prepare(inner.clone()).unwrap();
+        assert_eq!(source.admit_accept().unwrap(), TcpRole::Listening);
+        assert_eq!(source.current_role(), TcpRole::Accepting);
         assert!(source.admission_pending());
         assert!(std::future::poll_fn(|cx| Poll::Ready(source.poll_input(cx).is_pending())).await);
         assert!(!source.admission_pending());

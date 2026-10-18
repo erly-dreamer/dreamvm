@@ -33,8 +33,12 @@ pub(crate) fn classic_error_name(error: &std::io::Error) -> &'static str {
     }
 }
 
-/// [`classic_error_name`] as an Erlang atom.
-pub(crate) fn classic_error_atom(error: &std::io::Error) -> Atom {
+/// Translate a host socket error to the original classic errno atom.
+///
+/// # Panics
+/// Panics if the framework's ASCII errno catalog contains an invalid atom.
+#[doc(hidden)]
+pub fn classic_error_atom(error: &std::io::Error) -> Atom {
     Atom::from_utf8(classic_error_name(error).as_bytes()).expect("valid ASCII errno atom")
 }
 

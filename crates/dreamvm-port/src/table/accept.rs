@@ -19,46 +19,43 @@ pub struct PendingClassicAsyncAccept {
     runtime: tokio::runtime::Handle,
     pub(super) state: ClassicAsyncAcceptState,
     deadline: ClassicAcceptDeadline,
+    queue: ClassicAcceptQueue,
+    prepared_input: Option<dreamvm_bif_inet::ClassicTcpInput>,
     pub(super) completion_credit: Option<PendingPortDeliveryCredit>,
     wake: Arc<ClassicAsyncAcceptWake>,
 }
 
 pub(super) enum ClassicAsyncAcceptState {
-    Pending(
-        std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = Result<
-                            dreamvm_bif_inet::PreparedClassicBirth,
-                            dreamvm_bif_inet::ClassicBirthFailure,
-                        >,
-                    > + Send,
-            >,
-        >,
-    ),
+    Pending(dreamvm_bif_inet::ClassicTcpAcceptRequest),
     Ready(Result<dreamvm_bif_inet::PreparedClassicBirth, dreamvm_bif_inet::ClassicBirthFailure>),
 }
 
-// The original accepted request owns its deadline. Preparation does not arm
-// it; the first host attempt precedes the timer, just as TCP_REQ_ACCEPT does.
+// Deadline data stays with the original request. The bank owns the descriptor's
+// single driver alarm; a role change does not create another timer.
 enum ClassicAcceptDeadline {
     Infinite,
     Unarmed(u64),
-    Armed(std::pin::Pin<Box<tokio::time::Sleep>>),
+    Armed(tokio::time::Instant),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassicAcceptQueue {
+    Unadmitted,
+    Single,
+    Multi,
 }
 
 impl ClassicAcceptDeadline {
-    fn poll(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-        use std::future::Future;
+    fn arm(&mut self, now: tokio::time::Instant) {
         if let Self::Unarmed(milliseconds) = self {
-            *self = Self::Armed(Box::pin(tokio::time::sleep(
-                std::time::Duration::from_millis(*milliseconds),
-            )));
+            *self = Self::Armed(now + std::time::Duration::from_millis(*milliseconds));
         }
+    }
+
+    fn instant(&self) -> Option<tokio::time::Instant> {
         match self {
-            Self::Infinite => std::task::Poll::Pending,
-            Self::Armed(deadline) => deadline.as_mut().poll(context),
-            Self::Unarmed(_) => unreachable!("the original deadline is armed above"),
+            Self::Armed(instant) => Some(*instant),
+            Self::Infinite | Self::Unarmed(_) => None,
         }
     }
 }
@@ -94,23 +91,19 @@ impl PendingClassicAsyncAccept {
         directory: Arc<dreamvm_process::PidDirectory>,
         generation: dreamvm_process::DirectoryGeneration,
         admission: PreparedClassicPortAdmission,
-        mut plan: dreamvm_bif_inet::ClassicBirthPlan,
+        mut plan: dreamvm_bif_inet::ClassicTcpAcceptRequest,
+        prepared_input: Option<dreamvm_bif_inet::ClassicTcpInput>,
         notify: Arc<Notify>,
         lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
         completion_credit: PendingPortDeliveryCredit,
     ) -> Self {
-        let deadline = match plan
-            .take_accept_timeout()
-            .expect("the original ACCEPT plan retains its own deadline")
-        {
+        let deadline = match plan.take_timeout() {
             Some(milliseconds) => ClassicAcceptDeadline::Unarmed(milliseconds),
             None => ClassicAcceptDeadline::Infinite,
         };
         let caller = admission.owner.clone();
         let route = plan.registry().clone();
         let runtime = plan.context().runtime_handle().clone();
-        let future =
-            Box::pin(plan.start(admission.port.clone(), admission.activity_source.clone()));
         Self {
             listener,
             reference,
@@ -122,8 +115,10 @@ impl PendingClassicAsyncAccept {
             lifecycle,
             delivery: None,
             runtime,
-            state: ClassicAsyncAcceptState::Pending(future),
+            state: ClassicAsyncAcceptState::Pending(plan),
             deadline,
+            queue: ClassicAcceptQueue::Unadmitted,
+            prepared_input,
             completion_credit: Some(completion_credit),
             wake: Arc::new(ClassicAsyncAcceptWake {
                 nominated: std::sync::atomic::AtomicBool::new(true),
@@ -147,38 +142,6 @@ impl PendingClassicAsyncAccept {
     pub fn is_nominated(&self) -> bool {
         matches!(self.state, ClassicAsyncAcceptState::Ready(_))
             || self.wake.nominated.load(Ordering::Acquire)
-    }
-
-    /// Poll the same original host future after table and resident loans end.
-    /// A pending source stays outside the completed-delivery FIFO.
-    #[doc(hidden)]
-    pub fn poll_host(&mut self) -> std::task::Poll<()> {
-        let ClassicAsyncAcceptState::Pending(future) = &mut self.state else {
-            return std::task::Poll::Ready(());
-        };
-        if !self.wake.nominated.swap(false, Ordering::AcqRel) {
-            return std::task::Poll::Pending;
-        }
-        let _runtime = self.runtime.enter();
-        let waker = std::task::Waker::from(Arc::clone(&self.wake));
-        let mut context = std::task::Context::from_waker(&waker);
-        match future.as_mut().poll(&mut context) {
-            std::task::Poll::Pending => {
-                if self.deadline.poll(&mut context).is_pending() {
-                    return std::task::Poll::Pending;
-                }
-                self.state = ClassicAsyncAcceptState::Ready(Err(
-                    dreamvm_bif_inet::ClassicBirthFailure::Error(erly_symbols::Atom::known(
-                        "timeout",
-                    )),
-                ));
-                std::task::Poll::Ready(())
-            }
-            std::task::Poll::Ready(result) => {
-                self.state = ClassicAsyncAcceptState::Ready(result);
-                std::task::Poll::Ready(())
-            }
-        }
     }
 
     /// Borrow the original reference and listener for inet_async publication.
@@ -416,6 +379,8 @@ impl PendingClassicAsyncAccept {
             runtime,
             state,
             deadline,
+            queue: _,
+            prepared_input,
             completion_credit,
             listener,
             caller,
@@ -453,6 +418,10 @@ impl PendingClassicAsyncAccept {
             &mut first,
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(deadline))),
         );
+        PortTable::retain_first_incident(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(prepared_input))),
+        );
         // The admission owns independent observer and backing sources. Use
         // its original contained retirement instead of composite field Drop.
         PortTable::retain_first_incident(&mut first, admission.retire());
@@ -485,6 +454,42 @@ pub(super) struct ClassicPortOperations {
     pub(super) next_reference: u16,
     pub(super) operations: Vec<PendingClassicAsyncAccept>,
     pub(super) reserved: Arc<AtomicUsize>,
+    pub(super) tcp_input: Option<dreamvm_bif_inet::ClassicTcpInput>,
+    pub(super) tcp_wake: Option<Arc<ClassicAsyncAcceptWake>>,
+    pub(super) tcp_alarm: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    // A completed input stays here until the same bank selects its original
+    // active delivery or passive token. It must never be read a second time.
+    pub(super) tcp_input_event: Option<dreamvm_bif_inet::ClassicTcpInputEvent>,
+}
+
+impl ClassicPortOperations {
+    fn accept_caller_cancelled(&self, operation: &PendingClassicAsyncAccept) -> bool {
+        !operation.caller_is_live()
+            && (operation.ready().is_some()
+                || self.tcp_input.as_ref().is_some_and(|input| {
+                    matches!(
+                        input.current_role(),
+                        dreamvm_bif_inet::TcpRole::Accepting
+                            | dreamvm_bif_inet::TcpRole::MultiAccepting
+                    )
+                }))
+    }
+
+    fn rearm_tcp_alarm(
+        operations: &[PendingClassicAsyncAccept],
+        alarm: &mut Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    ) {
+        let next = operations
+            .iter()
+            .filter(|operation| operation.ready().is_none())
+            .filter_map(|operation| operation.deadline.instant())
+            .min();
+        match (alarm.as_mut(), next) {
+            (Some(alarm), Some(next)) => alarm.as_mut().reset(next),
+            (None, Some(next)) => *alarm = Some(Box::pin(tokio::time::sleep_until(next))),
+            (_, None) => *alarm = None,
+        }
+    }
 }
 
 /// The original operation cohort lent outside its Home table loan.
@@ -503,12 +508,13 @@ impl PreparedClassicOperationWork {
     /// Rollback and retirement stay with the Home after this borrow ends.
     #[doc(hidden)]
     pub fn take_cancelled_accept(&mut self) -> Option<PendingClassicAsyncAccept> {
-        let index = self
+        let index = self.operations.operations.iter().position(|operation| {
+            operation.is_nominated() || self.operations.accept_caller_cancelled(operation)
+        })?;
+        if !self
             .operations
-            .operations
-            .iter()
-            .position(|operation| operation.is_nominated() || !operation.caller_is_live())?;
-        if self.operations.operations[index].caller_is_live() {
+            .accept_caller_cancelled(&self.operations.operations[index])
+        {
             return None;
         }
         Some(self.operations.operations.remove(index))
@@ -519,18 +525,150 @@ impl PreparedClassicOperationWork {
     /// Returns true only when that selected record is complete.
     #[doc(hidden)]
     pub fn poll_host(&mut self) -> bool {
-        // The original linked-I/O drive still settles its own source before
-        // this cohort poll. Do not poll that same operation a second time.
-        if let Some(operation) = self
+        use dreamvm_bif_inet::{ClassicBirthFailure, ClassicTcpInputEvent, TcpRole};
+        use std::future::Future;
+        use std::task::Poll;
+
+        let Some(index) = self
             .operations
             .operations
-            .iter_mut()
-            .find(|op| op.is_nominated())
-        {
-            operation.poll_host().is_ready()
-        } else {
-            false
+            .iter()
+            .position(|op| op.is_nominated())
+        else {
+            return false;
+        };
+        if self.operations.operations[index].ready().is_some() {
+            return true;
         }
+        let wake = Arc::clone(
+            self.operations
+                .tcp_wake
+                .as_ref()
+                .expect("original input wake"),
+        );
+        if !wake.nominated.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        let runtime = self.operations.operations[index].runtime.clone();
+        let _runtime = runtime.enter();
+        let waker = std::task::Waker::from(wake);
+        let mut context = std::task::Context::from_waker(&waker);
+        let input = self
+            .operations
+            .tcp_input
+            .as_mut()
+            .expect("original input lender");
+        if self.operations.tcp_input_event.is_none() {
+            if let Poll::Ready(event) = input.poll_input(&mut context) {
+                self.operations.tcp_input_event = Some(event);
+            }
+        }
+        let event = self.operations.tcp_input_event.take();
+        match event {
+            Some(ClassicTcpInputEvent::Accepted(socket)) => {
+                let operation = &mut self.operations.operations[index];
+                let original = std::mem::replace(
+                    &mut operation.state,
+                    ClassicAsyncAcceptState::Ready(Err(ClassicBirthFailure::Error(
+                        erly_symbols::Atom::known("closed"),
+                    ))),
+                );
+                let ClassicAsyncAcceptState::Pending(request) = original else {
+                    unreachable!("only the selected pending request consumes input");
+                };
+                operation.state = ClassicAsyncAcceptState::Ready(request.complete(
+                    socket,
+                    operation.admission.port.clone(),
+                    operation.admission.activity_source.clone(),
+                ));
+                let remaining_multi = self.operations.operations.iter().any(|operation| {
+                    operation.queue == ClassicAcceptQueue::Multi && operation.ready().is_none()
+                });
+                input.finish_accept(remaining_multi);
+                ClassicPortOperations::rearm_tcp_alarm(
+                    &self.operations.operations,
+                    &mut self.operations.tcp_alarm,
+                );
+                return true;
+            }
+            Some(ClassicTcpInputEvent::Error(error)) => {
+                self.operations.operations[index].state = ClassicAsyncAcceptState::Ready(Err(
+                    ClassicBirthFailure::Error(dreamvm_bif_inet::classic_error_atom(&error)),
+                ));
+                return true;
+            }
+            Some(event @ ClassicTcpInputEvent::Bytes(_)) => {
+                // The same completed input is retained until the bank's byte
+                // consumer selects active publication or its original token.
+                self.operations.tcp_input_event = Some(event);
+            }
+            None => {}
+        }
+        if !input.admission_pending() {
+            let now = tokio::time::Instant::now();
+            let operation = &mut self.operations.operations[index];
+            if matches!(operation.deadline, ClassicAcceptDeadline::Unarmed(_)) {
+                operation.deadline.arm(now);
+                ClassicPortOperations::rearm_tcp_alarm(
+                    &self.operations.operations,
+                    &mut self.operations.tcp_alarm,
+                );
+            }
+        }
+        let expired = self
+            .operations
+            .tcp_alarm
+            .as_mut()
+            .is_some_and(|alarm| alarm.as_mut().poll(&mut context).is_ready());
+        if !expired {
+            return false;
+        }
+        self.operations.tcp_alarm = None;
+        let role = input.current_role();
+        let now = tokio::time::Instant::now();
+        let expired_request = self
+            .operations
+            .operations
+            .iter()
+            .enumerate()
+            .filter(|(_, operation)| {
+                operation.ready().is_none()
+                    && operation
+                        .deadline
+                        .instant()
+                        .is_some_and(|deadline| deadline <= now)
+                    && match role {
+                        TcpRole::Accepting => operation.queue == ClassicAcceptQueue::Single,
+                        TcpRole::MultiAccepting | TcpRole::Connected => {
+                            operation.queue == ClassicAcceptQueue::Multi
+                        }
+                        _ => false,
+                    }
+            })
+            .min_by_key(|(index, operation)| {
+                (operation.deadline.instant(), std::cmp::Reverse(*index))
+            })
+            .map(|(index, _)| index);
+        let Some(index) = expired_request else {
+            // tcp_inet_timeout consumes an alarm in Open/Listening without
+            // fabricating a timeout for its retained original async token.
+            return false;
+        };
+        self.operations.operations[index].state = ClassicAsyncAcceptState::Ready(Err(
+            ClassicBirthFailure::Error(erly_symbols::Atom::known("timeout")),
+        ));
+        if self.operations.operations[index].queue == ClassicAcceptQueue::Single {
+            input.finish_accept(false);
+        } else if !self.operations.operations.iter().any(|operation| {
+            operation.queue == ClassicAcceptQueue::Multi && operation.ready().is_none()
+        }) {
+            input.finish_last_multi_timeout();
+        }
+        ClassicPortOperations::rearm_tcp_alarm(
+            &self.operations.operations,
+            &mut self.operations.tcp_alarm,
+        );
+        true
     }
 
     /// Retire the original cohort after its exact Live Port is withdrawn.
@@ -570,6 +708,22 @@ impl PreparedClassicOperationWork {
                 drop(self.operations.retired_io.take());
             })),
         );
+        for retirement in [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(self.operations.tcp_input.take())
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(self.operations.tcp_alarm.take())
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(self.operations.tcp_input_event.take())
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(self.operations.tcp_wake.take())
+            })),
+        ] {
+            PortTable::retain_first_incident(&mut first, retirement);
+        }
         first.map_or(Ok(()), Err)
     }
 }
@@ -791,7 +945,8 @@ impl PreparedClassicPortAdmission {
 // while the Port table is borrowed.
 #[derive(Default)]
 pub(super) struct ClassicAcceptPreparation {
-    pub(super) plan: Option<dreamvm_bif_inet::ClassicBirthPlan>,
+    pub(super) plan: Option<dreamvm_bif_inet::ClassicTcpAcceptRequest>,
+    input: Option<dreamvm_bif_inet::ClassicTcpInput>,
     pub(super) lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
     pub(super) slot: Option<PreparedClassicAsyncAcceptSlot>,
     pub(super) admission: Option<PreparedClassicPortAdmission>,
@@ -805,6 +960,7 @@ impl ClassicAcceptPreparation {
     pub(super) fn retire(self) -> std::thread::Result<()> {
         let Self {
             plan,
+            input,
             lifecycle,
             slot,
             admission,
@@ -829,6 +985,7 @@ impl ClassicAcceptPreparation {
             };
         }
         retire!(plan);
+        retire!(input);
         retire!(lifecycle);
         retire!(slot);
         retire!(directory);
@@ -1384,6 +1541,24 @@ impl PortTable {
                 .expect("original child rollback");
                 return Err(Error::SystemLimit);
             }
+            let needs_input = matches!(
+                self.classic_ports.get(&key),
+                Some(ClassicPortSeat::Live { accepts: Some(bank), .. })
+                    if bank.tcp_input.is_none()
+            );
+            if needs_input {
+                sources.input = Some(
+                    sources
+                        .plan
+                        .as_ref()
+                        .expect("original request")
+                        .prepare_input()
+                        .map_err(|failure| match failure {
+                            dreamvm_bif_inet::ClassicBirthFailure::Raise(_) => Error::SystemLimit,
+                            dreamvm_bif_inet::ClassicBirthFailure::Error(_) => Error::Badarg,
+                        })?,
+                );
+            }
             let reference = sources.slot.as_ref().expect("original slot").reference;
             let operation = PendingClassicAsyncAccept::bind(
                 listener.clone(),
@@ -1392,6 +1567,7 @@ impl PortTable {
                 generation,
                 sources.admission.take().expect("original child"),
                 sources.plan.take().expect("original plan"),
+                sources.input.take(),
                 Arc::clone(&self.data_notify),
                 sources.lifecycle.take(),
                 sources
@@ -1481,7 +1657,7 @@ impl PortTable {
     pub fn install_classic_async_accept(
         &mut self,
         slot: PreparedClassicAsyncAcceptSlot,
-        operation: PendingClassicAsyncAccept,
+        mut operation: PendingClassicAsyncAccept,
     ) -> Result<(), (PreparedClassicAsyncAcceptSlot, PendingClassicAsyncAccept)> {
         if !Arc::ptr_eq(&slot.table, &self.data_notify)
             || slot.listener != operation.listener
@@ -1507,8 +1683,53 @@ impl PortTable {
             accepts.operations.len() < accepts.operations.capacity(),
             "accept retains its original operation capacity"
         );
+        if operation.queue == ClassicAcceptQueue::Unadmitted {
+            let input = accepts
+                .tcp_input
+                .as_mut()
+                .or(operation.prepared_input.as_mut())
+                .expect("first ACCEPT retains the original prepared input");
+            let previous = match input.admit_accept() {
+                Ok(previous) => previous,
+                Err(_) => return Err((slot, operation)),
+            };
+            if let Some(input) = operation.prepared_input.take() {
+                assert!(accepts.tcp_input.is_none(), "one original input lender");
+                accepts.tcp_input = Some(input);
+            }
+            if let Some(wake) = &accepts.tcp_wake {
+                operation.wake = Arc::clone(wake);
+            } else {
+                accepts.tcp_wake = Some(Arc::clone(&operation.wake));
+            }
+            if previous == dreamvm_bif_inet::TcpRole::Listening {
+                operation.queue = ClassicAcceptQueue::Single;
+            } else {
+                let now = tokio::time::Instant::now();
+                for original in &mut accepts.operations {
+                    if original.queue == ClassicAcceptQueue::Single {
+                        original.queue = ClassicAcceptQueue::Multi;
+                        // driver_read_timer followed by add_multi_timer keeps
+                        // the admitted remaining deadline, with a 1ms floor.
+                        original.deadline.arm(now);
+                        if let ClassicAcceptDeadline::Armed(deadline) = &mut original.deadline {
+                            if *deadline <= now {
+                                *deadline = now + std::time::Duration::from_millis(1);
+                            }
+                        }
+                    }
+                }
+                operation.queue = ClassicAcceptQueue::Multi;
+                operation.deadline.arm(now);
+            }
+        }
         let nominated = operation.is_nominated();
+        let runtime = operation.runtime.clone();
         accepts.operations.push(operation);
+        {
+            let _runtime = runtime.enter();
+            ClassicPortOperations::rearm_tcp_alarm(&accepts.operations, &mut accepts.tcp_alarm);
+        }
         {
             self.installed_classic_accepts += 1;
         }
@@ -1564,10 +1785,9 @@ impl PortTable {
                 return None;
             };
             (operations.reserved.load(Ordering::Acquire) == 0
-                && operations
-                    .operations
-                    .iter()
-                    .any(|operation| operation.is_nominated() || !operation.caller_is_live()))
+                && operations.operations.iter().any(|operation| {
+                    operation.is_nominated() || operations.accept_caller_cancelled(operation)
+                }))
             .then(|| port.clone())
         })?;
         self.take_classic_operation_cohort(&port)
@@ -1647,66 +1867,6 @@ impl PortTable {
             self.data_notify.notify_one();
         }
         Ok(())
-    }
-
-    /// Detach one nominated original source for polling outside table loans.
-    /// A dead caller also selects its source for exact cancellation.
-    #[doc(hidden)]
-    #[cfg(test)]
-    pub fn take_classic_async_accept_work(&mut self) -> Option<PreparedClassicAsyncAcceptWork> {
-        if self.installed_classic_accepts == 0 {
-            return None;
-        }
-        for seat in self.classic_ports.values_mut() {
-            let ClassicPortSeat::Live {
-                port,
-                accepts: Some(accepts),
-                ..
-            } = seat
-            else {
-                continue;
-            };
-            let Some(index) = accepts
-                .operations
-                .iter()
-                .position(|operation| operation.is_nominated() || !operation.caller_is_live())
-            else {
-                continue;
-            };
-            let operation = accepts.operations.remove(index);
-            {
-                self.installed_classic_accepts -= 1;
-            }
-            accepts.reserved.fetch_add(1, Ordering::AcqRel);
-            return Some(PreparedClassicAsyncAcceptWork {
-                slot: PreparedClassicAsyncAcceptSlot {
-                    table: Arc::clone(&self.data_notify),
-                    listener: port.clone(),
-                    reference: operation.reference,
-                    reserved: Arc::clone(&accepts.reserved),
-                },
-                operation,
-            });
-        }
-        None
-    }
-
-    /// Restore the same source after a pending host poll or refused completion.
-    ///
-    /// # Errors
-    /// Returns the original work if its listener has closed.
-    #[doc(hidden)]
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal returns the original move-only accept custody without allocation"
-    )]
-    pub fn restore_classic_async_accept_work(
-        &mut self,
-        work: PreparedClassicAsyncAcceptWork,
-    ) -> Result<(), PreparedClassicAsyncAcceptWork> {
-        let PreparedClassicAsyncAcceptWork { slot, operation } = work;
-        self.install_classic_async_accept(slot, operation)
-            .map_err(|(slot, operation)| PreparedClassicAsyncAcceptWork { slot, operation })
     }
 
     /// Stage only a completed original accept in the existing delivery FIFO.

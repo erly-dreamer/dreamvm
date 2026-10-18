@@ -228,16 +228,16 @@ fn installed_accept_count_tracks_pending_detach_restore_and_close_refusal() {
     let caller = f.caller();
     f.install(&caller);
     count(&f.table, 1);
-    let mut work = f.table.take_classic_async_accept_work().unwrap();
+    let mut work = f.table.take_nominated_classic_operation_cohort().unwrap();
     count(&f.table, 0);
-    assert!(work.operation_mut().poll_host().is_pending());
+    assert!(!work.poll_host());
     let mut foreign = PortTable::new(f.table.identity_domain().clone());
     let work = foreign
-        .restore_classic_async_accept_work(work)
+        .restore_classic_operation_cohort(work)
         .err()
         .unwrap();
     count(&foreign, 0);
-    assert!(f.table.restore_classic_async_accept_work(work).is_ok());
+    assert!(f.table.restore_classic_operation_cohort(work).is_ok());
     count(&f.table, 1);
     assert!(!f.table.has_pending_messages());
     f.close();
@@ -261,16 +261,15 @@ fn installed_accept_count_excludes_detached_work_after_listener_close() {
     let mut f = Fixture::new();
     let caller = f.caller();
     f.install(&caller);
-    let work = f.table.take_classic_async_accept_work().unwrap();
+    let work = f.table.take_nominated_classic_operation_cohort().unwrap();
     count(&f.table, 0);
     f.close();
-    let mut work = f
+    let work = f
         .table
-        .restore_classic_async_accept_work(work)
+        .restore_classic_operation_cohort(work)
         .err()
         .unwrap();
-    work.operation_mut().rollback(&mut f.table).unwrap();
-    work.retire().unwrap();
+    work.retire_after_withdrawal(&mut f.table).unwrap();
     count(&f.table, 0);
 }
 
@@ -341,9 +340,9 @@ fn installed_accept_count_preserves_refused_preparation_and_caller_cancellation(
     }
     f.install(&caller);
     f.install(&caller);
-    let mut work = f.table.take_classic_async_accept_work().unwrap();
-    assert!(work.operation_mut().poll_host().is_pending());
-    assert!(f.table.restore_classic_async_accept_work(work).is_ok());
+    let mut work = f.table.take_nominated_classic_operation_cohort().unwrap();
+    assert!(!work.poll_host());
+    assert!(f.table.restore_classic_operation_cohort(work).is_ok());
     f.processes.remove_process_halted(&caller);
     assert!(f.table.has_pending_messages());
     let mut cohort = f.table.take_nominated_classic_operation_cohort().unwrap();
@@ -448,7 +447,7 @@ fn original_operation_cohort_preserves_requests_through_loan_and_refusal() {
     assert!(std::future::Future::poll(released.as_mut(), &mut context).is_ready());
     let mut work = f.table.take_nominated_classic_operation_cohort().unwrap();
     count(&f.table, 0);
-    assert!(f.table.take_classic_async_accept_work().is_none());
+    assert!(f.table.take_nominated_classic_operation_cohort().is_none());
     assert!(f.table.take_classic_operation_cohort(&f.listener).is_none());
     assert!(
         f.table

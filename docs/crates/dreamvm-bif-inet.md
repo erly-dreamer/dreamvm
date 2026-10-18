@@ -1,16 +1,20 @@
 # `dreamvm-bif-inet`
 
-The classic async accept callback borrows the original typed listener, TCP
-route and VM delivery/monitor routes. It captures the original caller and host
-runtime explicitly at Port Home admission, so no derived resource lookup or
-executing BIF TLS supplies listener authority. Timeout and completion retain
-the existing classic accept plan and dormant socket activation. An accept
-operation deadline reports timeout, as inet_drv tcp_inet_timeout does; an
-actual host ETIMEDOUT remains an independent errno result. Successful raw
-acceptance reads the same listener's current soft options at completion, as
-`tcp_inet_copy` does. Its child starts passive; the loaded `prim_inet` wrapper
-owns subsequent active-mode inheritance. Retaining the listener Resource does
-not defer Port close, which closes and wakes the same listener cell explicitly.
+The canonical classic ACCEPT request retains the same SocketState Resource,
+TCP route and original caller/VM context until the Port bank selects its
+current-role input. It contains no independent accept future or timer.
+Successful child construction reads current parent soft options at that input
+boundary, as `tcp_inet_copy` does, and starts raw-passive; loaded `prim_inet`
+accept options own later active inheritance. Canonical listen and linked
+LISTEN publish this same SocketState with Listening role. Native Resource
+listen and accept providers retain their existing separate ListenerState.
+
+The input lender retains the actual read half and selected event through a
+role change. Its role transitions use the same role mutex, with role before
+selection and no guard across suspension. A new Listening ACCEPT resets a
+retired selection for its own first attempt. Full current-role byte, token,
+timer and active-admission consumers remain unfinished in the original Port
+bank; this source checkpoint does not qualify those runtime behaviors.
 
 
 Canonical classic weak publication borrows the already reserved empty slot.
