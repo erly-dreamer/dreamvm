@@ -615,7 +615,7 @@ print_bif_prebody(shape, {current_function, Current}, Count, Registers, Frames) 
     Caller = {?MODULE, bif_prebody_spin, 2},
     Counter = case {Current, Count, Registers, frame_shape(Frames)} of
         {Caller, 2, [{value, -7}, {value, C}],
-         [{1, [{function, Caller}, {line, 604}], #{code := {opaque, 1}, slots := []}},
+         [{1, [{function, Caller}, {line, 603}], #{code := {opaque, 1}, slots := []}},
           {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}]} -> C;
         {{os, timestamp, 0}, 0, [],
          [{1, [{function, Caller}, {line, 604}],
@@ -690,7 +690,7 @@ print_process_prebody(shape, {current_function, Current}, Count, Registers, Fram
     Caller = {?MODULE, process_prebody_spin, 2},
     Counter = case {Current, Count, Registers, frame_shape(Frames)} of
         {Caller, 2, [{value, -7}, {value, C}],
-         [{1, [{function, Caller}, {line, 679}], #{code := {opaque, 1}, slots := []}},
+         [{1, [{function, Caller}, {line, 678}], #{code := {opaque, 1}, slots := []}},
           {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}]} -> C;
         {{erl_debugger, whereis, 0}, 0, [],
          [{1, [{function, Caller}, {line, 679}],
