@@ -2172,3 +2172,101 @@ fn zero_packet_size_remains_unlimited() {
         Ok(Some(b"abcd".to_vec()))
     );
 }
+
+#[tokio::test]
+async fn fresh_send_checks_current_role_before_output_admission() {
+    for role in [
+        TcpRole::Open,
+        TcpRole::Listening,
+        TcpRole::Accepting,
+        TcpRole::MultiAccepting,
+        TcpRole::Connecting,
+    ] {
+        let (inner, _peer) = loopback_pair_inner().await;
+        *inner.role.lock().unwrap() = role;
+        for data in [Vec::new(), b"not connected output".to_vec()] {
+            let result = attributed_send(&inner, data).await;
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::ENOTCONN));
+            assert_eq!(
+                inner
+                    .stats
+                    .send_cnt
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+            assert_eq!(inner.stats.pending_output_bytes(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn queued_output_role_parks_the_original_ready_writer_until_connected() {
+    use tokio::io::{AsyncReadExt, AsyncWrite};
+    let (sender, mut peer) = tokio::net::UnixStream::pair().unwrap();
+    let inner = SocketState::new(
+        AcceptedStream::Unix(sender),
+        None,
+        Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+    )
+    .unwrap()
+    .clone_inner();
+    inner
+        .socket_fd
+        .descriptor()
+        .write_integer_option(libc::SOL_SOCKET, libc::SO_SNDBUF, 4096)
+        .unwrap();
+    let mut writer = inner.write_half.lock().await;
+    let half = writer.as_mut().unwrap();
+    let bytes = [7; 4096];
+    let mut filled = 0;
+    loop {
+        match half.try_write(&bytes) {
+            Ok(n) => {
+                assert!(n > 0);
+                filled += n;
+                assert!(filled <= 1 << 20);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            result => panic!("bounded physical fill: {result:?}"),
+        }
+    }
+    *inner.role.lock().unwrap() = TcpRole::Open;
+    let mut drained = vec![0; filled];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        peer.read_exact(&mut drained),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(drained.iter().all(|byte| *byte == 7));
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            std::future::poll_fn(|cx| Pin::new(&mut *half).poll_write(cx, b"x")),
+        )
+        .await
+        .is_err(),
+        "old writable readiness must not send through the current Open role"
+    );
+    *inner.role.lock().unwrap() = TcpRole::Connected;
+    assert_eq!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            std::future::poll_fn(|cx| Pin::new(&mut *half).poll_write(cx, b"x")),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        1
+    );
+    let mut result = [0];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        peer.read_exact(&mut result),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result, *b"x");
+}
