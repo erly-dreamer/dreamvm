@@ -2038,9 +2038,7 @@ impl PeerConnection {
     ) -> Result<(), DistError> {
         let pending_before = conn.pending_write_bytes();
         conn.enqueue(dist_msg)?;
-        let queued_len = conn
-            .pending_write_bytes()
-            .saturating_sub(pending_before) as u64;
+        let queued_len = conn.pending_write_bytes().saturating_sub(pending_before) as u64;
         out_queue.note_frame_queued(None, queued_len);
 
         conn.try_flush()?;
@@ -2077,9 +2075,9 @@ impl PeerConnection {
         #[cfg(not(feature = "lazy-exit-fanout"))]
         {
             let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
-            let exits = self
-                .dist_links
-                .links_to_notify(local_pid, reason, exit_payload, trace_token);
+            let exits =
+                self.dist_links
+                    .links_to_notify(local_pid, reason, exit_payload, trace_token);
             let downs = self
                 .dist_monitors
                 .monitors_to_notify(local_pid, reason, exit_payload);
@@ -2105,12 +2103,9 @@ impl PeerConnection {
             } = self;
             let exit_payload = negotiated_flags.contains(DFlag::ExitPayload);
 
-            for message in dist_links.links_to_notify_iter(
-                local_pid,
-                reason,
-                exit_payload,
-                trace_token,
-            ) {
+            for message in
+                dist_links.links_to_notify_iter(local_pid, reason, exit_payload, trace_token)
+            {
                 Self::dispatch_control_parts(conn, out_queue, message)?;
             }
             for message in dist_monitors.monitors_to_notify_iter(local_pid, reason, exit_payload) {

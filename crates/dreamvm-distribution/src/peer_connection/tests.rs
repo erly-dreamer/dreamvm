@@ -1311,8 +1311,7 @@ async fn reverse_exit_fanout_preserves_link_then_monitor_wire_order() {
 
     let (mut peer, mut server_connection) = connected_test_peer().await;
     let local = DreamPid::external(ErlPid::new("client@127.0.0.1".parse().unwrap(), 80, 0, 1));
-    let unrelated =
-        DreamPid::external(ErlPid::new("client@127.0.0.1".parse().unwrap(), 81, 0, 1));
+    let unrelated = DreamPid::external(ErlPid::new("client@127.0.0.1".parse().unwrap(), 81, 0, 1));
     let local_wire = local.to_erly();
     let remote_node: Atom = "server@127.0.0.1".parse().unwrap();
     let first_link = ErlPid::new(remote_node.clone(), 82, 0, 2);
@@ -1331,14 +1330,12 @@ async fn reverse_exit_fanout_preserves_link_then_monitor_wire_order() {
     peer.dist_monitors
         .insert(second_ref.clone(), local.clone(), second_watcher.clone());
     let unrelated_remote = ErlPid::new("server@127.0.0.1".parse().unwrap(), 88, 0, 2);
-    peer.dist_links.insert(unrelated.clone(), unrelated_remote.clone());
+    peer.dist_links
+        .insert(unrelated.clone(), unrelated_remote.clone());
     let unrelated_ref = ErlRef::new("server@127.0.0.1".parse().unwrap(), 2, &[89]).unwrap();
     let unrelated_watcher = ErlPid::new("server@127.0.0.1".parse().unwrap(), 90, 0, 2);
-    peer.dist_monitors.insert(
-        unrelated_ref.clone(),
-        unrelated.clone(),
-        unrelated_watcher,
-    );
+    peer.dist_monitors
+        .insert(unrelated_ref.clone(), unrelated.clone(), unrelated_watcher);
 
     peer.notify_local_exit(&local, &reason, Some(&token))
         .await
@@ -1503,7 +1500,10 @@ async fn reverse_exit_prefix_is_observed_before_refusal_and_relationships_remain
     assert!(peer.dist_links.contains(&local, &first_remote));
     assert!(peer.dist_links.contains(&local, &second_remote));
     assert!(peer.dist_links.contains(&local, &third_remote));
-    assert!(peer.dist_links.contains(&unrelated_local, &unrelated_remote));
+    assert!(
+        peer.dist_links
+            .contains(&unrelated_local, &unrelated_remote)
+    );
     assert_eq!(peer.dist_monitors.len(), 2);
     assert!(peer.dist_monitors.contains(&first_ref));
     assert!(peer.dist_monitors.contains(&unrelated_ref));
@@ -1553,10 +1553,8 @@ async fn full_plaintext_output_rejects_noproc_and_teardown_controls_atomically()
     .expect("the second link enters the live relationship table");
     let first_remote_watcher = ErlPid::new("server@127.0.0.1".parse().unwrap(), 91, 0, 2);
     let second_remote_watcher = ErlPid::new("server@127.0.0.1".parse().unwrap(), 92, 0, 2);
-    let first_reverse_ref =
-        ErlRef::new("server@127.0.0.1".parse().unwrap(), 2, &[93]).unwrap();
-    let second_reverse_ref =
-        ErlRef::new("server@127.0.0.1".parse().unwrap(), 2, &[94]).unwrap();
+    let first_reverse_ref = ErlRef::new("server@127.0.0.1".parse().unwrap(), 2, &[93]).unwrap();
+    let second_reverse_ref = ErlRef::new("server@127.0.0.1".parse().unwrap(), 2, &[94]).unwrap();
     peer.dist_monitors.insert(
         first_reverse_ref.clone(),
         teardown_local.clone(),
@@ -1597,7 +1595,10 @@ async fn full_plaintext_output_rejects_noproc_and_teardown_controls_atomically()
         peer.dist_links.contains(&teardown_local, &teardown_remote),
         "a rejected reverse exit leaves the exact link for connection teardown"
     );
-    assert!(peer.dist_links.contains(&teardown_local, &second_teardown_remote));
+    assert!(
+        peer.dist_links
+            .contains(&teardown_local, &second_teardown_remote)
+    );
     assert!(peer.dist_monitors.contains(&first_reverse_ref));
     assert!(peer.dist_monitors.contains(&second_reverse_ref));
 
@@ -1817,9 +1818,8 @@ async fn channel_monitor_send_and_rollback_preserve_process_monitors() {
     let process_ref = DreamRef::external(
         ErlRef::new(local_node.clone(), 3, &[94]).expect("valid process monitor ref"),
     );
-    let channel_ref = DreamRef::external(
-        ErlRef::new(local_node, 3, &[95]).expect("valid channel monitor ref"),
-    );
+    let channel_ref =
+        DreamRef::external(ErlRef::new(local_node, 3, &[95]).expect("valid channel monitor ref"));
 
     peer.send_monitor_p(
         &process_watcher,
@@ -1859,10 +1859,11 @@ async fn channel_monitor_send_and_rollback_preserve_process_monitors() {
         }) if wire_watcher == &channel_watcher && target == &remote_target.to_erly()
     ));
 
-    assert!(peer
-        .rollback_channel_monitor_p(&channel_ref)
-        .await
-        .expect("the channel monitor rollback is sent"));
+    assert!(
+        peer.rollback_channel_monitor_p(&channel_ref)
+            .await
+            .expect("the channel monitor rollback is sent")
+    );
     assert!(matches!(
         next_test_message(&mut remote).await,
         DistMessage::DemonitorP { from, to, ref_ }

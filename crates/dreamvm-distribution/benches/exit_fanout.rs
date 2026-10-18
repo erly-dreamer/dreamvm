@@ -124,10 +124,9 @@ async fn connected_peers() -> (PeerConnection, PeerConnection, PeerIds) {
     let client = DistClient::new(client_name.as_str(), COOKIE).expect("construct client");
     let accepting = server.accept_peer(&mut listener);
     let connecting = client.connect_peer_at(&server_name, address);
-    let (accepted, connected) = tokio::time::timeout(
-        Duration::from_secs(10),
-        async { tokio::join!(accepting, connecting) },
-    )
+    let (accepted, connected) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(accepting, connecting)
+    })
     .await
     .expect("loopback distribution handshake timed out");
     let (_, receiver) = accepted.expect("accept loopback distribution peer");
@@ -314,11 +313,14 @@ async fn verify_wire(
                         );
                         received += 1;
                     } else {
-                        assert!(matches!(
-                            &*message,
-                            DistMessage::Link { from, to }
-                                if from == &ids.local_wire && to == &ids.barrier_wire
-                        ), "expected terminal link barrier, received {message:?}");
+                        assert!(
+                            matches!(
+                                &*message,
+                                DistMessage::Link { from, to }
+                                    if from == &ids.local_wire && to == &ids.barrier_wire
+                            ),
+                            "expected terminal link barrier, received {message:?}"
+                        );
                         digest_bytes(&mut digest, &[5]);
                         digest_pid(&mut digest, &ids.local_wire);
                         digest_pid(&mut digest, &ids.barrier_wire);
@@ -346,17 +348,15 @@ async fn main() {
         .next()
         .map(|value| value.parse::<u32>().expect("round count is an integer"))
         .unwrap_or(DEFAULT_ROUNDS);
-    assert!(rounds > 0 && rounds <= MAX_ROUNDS, "rounds must be in 1..={MAX_ROUNDS}");
+    assert!(
+        rounds > 0 && rounds <= MAX_ROUNDS,
+        "rounds must be in 1..={MAX_ROUNDS}"
+    );
     assert!(args.next().is_none(), "unexpected benchmark arguments");
 
     let (mut sender, receiver, ids) = connected_peers().await;
     let expected_reasons = (0..rounds).map(|round| row.reason(round)).collect();
-    let receiver_task = tokio::spawn(verify_wire(
-        receiver,
-        rounds,
-        ids.clone(),
-        expected_reasons,
-    ));
+    let receiver_task = tokio::spawn(verify_wire(receiver, rounds, ids.clone(), expected_reasons));
 
     let started = Instant::now();
     let deadline = started + WORKLOAD_DEADLINE;
@@ -367,7 +367,10 @@ async fn main() {
             .notify_local_exit(&ids.local, &reason, Some(&ids.trace_token))
             .await
             .expect("notify every recorded link and monitor");
-        assert!(sender.dist_links.is_empty(), "successful exit retires links");
+        assert!(
+            sender.dist_links.is_empty(),
+            "successful exit retires links"
+        );
         assert!(
             sender.dist_monitors.is_empty(),
             "successful exit retires monitors"
@@ -383,9 +386,7 @@ async fn main() {
     flush_pending(&mut sender, deadline).await;
     sender.dist_links.remove_local(&ids.local);
 
-    let (received, digest) = receiver_task
-        .await
-        .expect("receiver task completed");
+    let (received, digest) = receiver_task.await.expect("receiver task completed");
     let elapsed = started.elapsed();
     let expected = rounds as usize * (LINK_COUNT + MONITOR_COUNT);
     assert_eq!(received, expected, "all fanout frames were validated");
