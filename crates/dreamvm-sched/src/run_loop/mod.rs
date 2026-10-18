@@ -4814,7 +4814,7 @@ impl Scheduler {
         &mut self,
         request: crate::task::PreparedResidentFiberEval,
     ) -> SelectedFiberEvalAdmission {
-        match self.spawn_selected_fiber_eval_runner_after_join(request, (), |_, _, ()| {}) {
+        match self.spawn_selected_fiber_eval_runner_after_join(request, (), |_, _, _, ()| {}) {
             SelectedFiberEvalJoinedAdmission::Ready(pid) => SelectedFiberEvalAdmission::Ready(pid),
             SelectedFiberEvalJoinedAdmission::Retry(request, ()) => {
                 SelectedFiberEvalAdmission::Retry(request)
@@ -4832,7 +4832,12 @@ impl Scheduler {
         &mut self,
         request: crate::task::PreparedResidentFiberEval,
         payload: P,
-        join: impl FnOnce(&mut crate::io::SchedulerIo, &DreamPid, P),
+        join: impl FnOnce(
+            &mut crate::io::SchedulerIo,
+            &DreamPid,
+            &dreamvm_term::VmIdentityDomain,
+            P,
+        ),
     ) -> SelectedFiberEvalJoinedAdmission<P> {
         use dreamvm_gc::ProcessRegionOwnedTermImportBatchInstallPreparationFailure as ImportFailure;
 
@@ -5053,7 +5058,7 @@ impl Scheduler {
         };
         let io = &mut self.io;
         match reserved.publish_after_join(&mut self.kernel, payload, |pid, payload| {
-            join(io, pid, payload);
+            join(io, pid, &identity_domain, payload);
         }) {
             Ok(pid) => SelectedFiberEvalJoinedAdmission::Ready(pid),
             Err((_error, payload)) => SelectedFiberEvalJoinedAdmission::Fatal(payload),

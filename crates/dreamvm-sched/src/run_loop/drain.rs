@@ -9692,18 +9692,17 @@ impl Scheduler {
             });
             return;
         }
-        let identity_domain = self.kernel.state().identity_domain().clone();
         match self.spawn_selected_fiber_eval_runner_after_join(
             request,
             route,
-            move |io, runner, route| {
+            move |io, runner, identity_domain, route| {
                 debug_assert!(matches!(
                     &route,
                     crate::io::ApplyResultRoute::Device { .. }
                         | crate::io::ApplyResultRoute::Native { .. }
                 ));
                 let key = runner
-                    .local_parts(&identity_domain)
+                    .local_parts(identity_domain)
                     .expect("a selected MFA runner belongs to this VM");
                 assert!(
                     io.apply_result_routes.insert(key, route).is_none(),
