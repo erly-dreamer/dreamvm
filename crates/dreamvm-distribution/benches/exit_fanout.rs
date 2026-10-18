@@ -124,7 +124,12 @@ async fn connected_peers() -> (PeerConnection, PeerConnection, PeerIds) {
     let client = DistClient::new(client_name.as_str(), COOKIE).expect("construct client");
     let accepting = server.accept_peer(&mut listener);
     let connecting = client.connect_peer_at(&server_name, address);
-    let (accepted, connected) = tokio::join!(accepting, connecting);
+    let (accepted, connected) = tokio::time::timeout(
+        Duration::from_secs(10),
+        async { tokio::join!(accepting, connecting) },
+    )
+    .await
+    .expect("loopback distribution handshake timed out");
     let (_, receiver) = accepted.expect("accept loopback distribution peer");
     let sender = connected.expect("connect loopback distribution peer");
     let ids = peer_ids(&client_name, &server_name);
@@ -362,6 +367,11 @@ async fn main() {
             .notify_local_exit(&ids.local, &reason, Some(&ids.trace_token))
             .await
             .expect("notify every recorded link and monitor");
+        assert!(sender.dist_links.is_empty(), "successful exit retires links");
+        assert!(
+            sender.dist_monitors.is_empty(),
+            "successful exit retires monitors"
+        );
         flush_pending(&mut sender, deadline).await;
         tokio::task::yield_now().await;
     }
