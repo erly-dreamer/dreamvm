@@ -1616,7 +1616,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         use dreamvm_process::process_bif::SelectedProcessAliasOperation as Operation;
-        let owner = self.process().pid.clone();
         let registry = self.context.state.alias_registry_handle();
         match operation {
             Operation::Create {
@@ -1624,6 +1623,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 priority,
                 reply,
             } => {
+                let owner = self.process().pid.clone();
                 let reservation = dreamvm_process::reserve_selected_process_alias_options(
                     &registry,
                     reference.clone(),
@@ -1652,12 +1652,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 report_running_resident_stateless_build_retirement(retirement_incident, "alias");
             }
             Operation::Remove { reference } => {
+                let owner = &self.process().pid;
                 let mut aliases = registry
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let active = reference
                     .as_ref()
-                    .is_some_and(|reference| aliases.get(reference).as_ref() == Some(&owner));
+                    .is_some_and(|reference| aliases.get(reference).as_ref() == Some(owner));
                 let atom = self
                     .context
                     .state
@@ -1674,7 +1675,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     );
                     assert_eq!(
                         removed.as_ref(),
-                        Some(&owner),
+                        Some(owner),
                         "one registry lock owns alias withdrawal"
                     );
                 }
