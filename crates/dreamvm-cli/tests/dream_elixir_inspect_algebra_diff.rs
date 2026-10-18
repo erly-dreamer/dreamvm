@@ -26,45 +26,8 @@ mod support;
 use support::{elixir_root, otp_root};
 
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-
-struct Run {
-    stdout: String,
-    stderr: String,
-    code: i32,
-    timed_out: bool,
-}
-
-fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
-    let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
-
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll bounded command") {
-            Some(_) => break,
-            None if start.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
-
-    let out = child.wait_with_output().expect("collect bounded command");
-    Run {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        code: out.status.code().unwrap_or(-1),
-        timed_out,
-    }
-}
+use std::process::Command;
+use std::time::Duration;
 
 /// Inspect.Algebra primitives: empty, concat, glue, line, group, nest, break,
 /// flex_break, fold_doc, color, to_doc/2, format/2, container_doc/6.
@@ -531,13 +494,14 @@ fn run_differential(battery: &str, battery_name: &str, elixir_root: &Path, otp_r
     sys.arg(&script_path)
         .env("PATH", support::toolchains_path(&[otp_root, elixir_root]))
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
-    let reference = run_bounded(sys, Duration::from_secs(30));
+    let reference = support::run_bounded(sys, Duration::from_secs(30));
     assert!(
         !reference.timed_out,
         "{battery_name}: system elixir timed out"
     );
     assert_eq!(
-        reference.code, 0,
+        reference.code(),
+        0,
         "{battery_name}: system elixir stderr:\n{}",
         reference.stderr
     );
@@ -555,7 +519,7 @@ fn run_differential(battery: &str, battery_name: &str, elixir_root: &Path, otp_r
     // the old 60s cap. Bumped to 120s (~2x contended, ~8-10x isolation) per the
     // env-fragile cap class -- still under the 180s harness default, so no
     // nextest override is needed. See .config/nextest.toml.
-    let actual = run_bounded(dream, Duration::from_secs(120));
+    let actual = support::run_bounded(dream, Duration::from_secs(120));
 
     assert!(
         !actual.timed_out,
@@ -563,9 +527,11 @@ fn run_differential(battery: &str, battery_name: &str, elixir_root: &Path, otp_r
         actual.stderr
     );
     assert_eq!(
-        actual.code, 0,
+        actual.code(),
+        0,
         "{battery_name}: dreamvm elixir exit {}, stderr:\n{}",
-        actual.code, actual.stderr
+        actual.code(),
+        actual.stderr
     );
 
     assert_eq!(

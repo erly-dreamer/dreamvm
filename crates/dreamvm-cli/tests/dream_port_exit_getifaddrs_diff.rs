@@ -71,51 +71,13 @@ mod support;
 
 use std::path::Path;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::{collections::BTreeMap, fmt::Write as _};
 use support::{TempFile, assert_result_lines_match, tempfile};
 
 // ---------------------------------------------------------------------------
 // Harness helpers
 // ---------------------------------------------------------------------------
-
-struct Run {
-    stdout: String,
-    stderr: String,
-    code: i32,
-    timed_out: bool,
-}
-
-fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
-    use std::process::Stdio;
-    let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
-
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll bounded command") {
-            Some(_) => break,
-            None if start.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
-
-    let out = child.wait_with_output().expect("collect bounded command");
-    Run {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        code: out.status.code().unwrap_or(-1),
-        timed_out,
-    }
-}
 
 fn write_escript(tag: &str, body: &str) -> TempFile {
     tempfile(&format!("port-getifaddrs-{tag}"), ".escript", body)
@@ -221,19 +183,19 @@ fn snapshot_envelope_violations(
     fact_count_envelope_violations(before_facts, dream_facts, after_facts)
 }
 
-fn run_otp(otp_root: &Path, script: &Path) -> Run {
+fn run_otp(otp_root: &Path, script: &Path) -> support::Run {
     let mut cmd = Command::new(support::tool_bin(otp_root, "escript"));
     cmd.arg(script);
-    run_bounded(cmd, Duration::from_secs(30))
+    support::run_bounded(cmd, Duration::from_secs(30))
 }
 
-fn run_dream(otp_root: &Path, script: &Path) -> Run {
+fn run_dream(otp_root: &Path, script: &Path) -> support::Run {
     let mut cmd = Command::new(support::dream_bin());
     cmd.arg("escript")
         .arg(script)
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
-    run_bounded(cmd, Duration::from_secs(60))
+    support::run_bounded(cmd, Duration::from_secs(60))
 }
 
 // ---------------------------------------------------------------------------
@@ -383,7 +345,7 @@ valid_bytes(_) ->
 "#;
 
 /// `getifaddrs`-only probe, emitted in the same raw/fact/contract shape as the
-/// battery. Run on OTP right after DREAM to close the componentwise bracket.
+/// battery. support::Run on OTP right after DREAM to close the componentwise bracket.
 const GIFA_PROBE_MAIN: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 
@@ -545,9 +507,11 @@ fn port_exit_and_getifaddrs_match_otp() {
         otp_run.stderr
     );
     assert_eq!(
-        otp_run.code, 0,
+        otp_run.code(),
+        0,
         "OTP escript failed; stderr:\n{}\nstdout:\n{}",
-        otp_run.stderr, otp_run.stdout
+        otp_run.stderr,
+        otp_run.stdout
     );
     let otp_lines = probe_lines(&otp_run.stdout);
     assert!(
@@ -564,9 +528,11 @@ fn port_exit_and_getifaddrs_match_otp() {
         dream_run.stderr
     );
     assert_eq!(
-        dream_run.code, 0,
+        dream_run.code(),
+        0,
         "dreamvm escript failed; stderr:\n{}\nstdout:\n{}",
-        dream_run.stderr, dream_run.stdout
+        dream_run.stderr,
+        dream_run.stdout
     );
     let dream_lines = probe_lines(&dream_run.stdout);
 
@@ -583,9 +549,11 @@ fn port_exit_and_getifaddrs_match_otp() {
         gifa_after_run.stderr
     );
     assert_eq!(
-        gifa_after_run.code, 0,
+        gifa_after_run.code(),
+        0,
         "OTP getifaddrs bracket probe failed; stderr:\n{}\nstdout:\n{}",
-        gifa_after_run.stderr, gifa_after_run.stdout
+        gifa_after_run.stderr,
+        gifa_after_run.stdout
     );
 
     let otp_before = split_getifaddrs(&otp_lines);

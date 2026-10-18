@@ -31,8 +31,8 @@ mod support;
 use support::{elixir_root, otp_root};
 
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 /// Prepend the selected tool directories so child processes cannot switch to
 /// an unrelated ambient `erl` or `elixir`.
@@ -44,45 +44,6 @@ fn prepend_path(dirs: &[PathBuf]) -> String {
         .expect("join PATH")
         .into_string()
         .expect("PATH is utf8")
-}
-
-struct Run {
-    stdout: String,
-    stderr: String,
-    code: i32,
-    timed_out: bool,
-    elapsed: Duration,
-}
-
-fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
-    let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
-
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll bounded command") {
-            Some(_) => break,
-            None if start.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(100)),
-        }
-    }
-
-    let out = child.wait_with_output().expect("collect bounded command");
-    Run {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        code: out.status.code().unwrap_or(-1),
-        timed_out,
-        elapsed: start.elapsed(),
-    }
 }
 
 /// Strip the legitimately-varying bits from ExUnit output: the latin1 warning,
@@ -183,7 +144,7 @@ fn dream_exunit_assertion_failures_match_oracle() {
             prepend_path(&[otp_root.join("bin"), elixir_root.join("bin")]),
         )
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
-    let oracle = run_bounded(oracle_cmd, oracle_timeout);
+    let oracle = support::run_bounded(oracle_cmd, oracle_timeout);
     assert!(
         !oracle.timed_out,
         "oracle elixir timed out after {:?}; stderr:\n{}",
@@ -198,7 +159,7 @@ fn dream_exunit_assertion_failures_match_oracle() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let dream = run_bounded(dream_cmd, dream_timeout);
+    let dream = support::run_bounded(dream_cmd, dream_timeout);
     assert!(
         !dream.timed_out,
         "dreamvm elixir timed out after {:?}; stderr:\n{}\nstdout:\n{}",
@@ -207,15 +168,18 @@ fn dream_exunit_assertion_failures_match_oracle() {
 
     // ExUnit's failure exit code is 2; both sides must agree.
     assert_eq!(
-        oracle.code, 2,
+        oracle.code(),
+        2,
         "oracle should exit 2 (ExUnit failures); stdout:\n{}",
         oracle.stdout
     );
     assert_eq!(
-        dream.code, oracle.code,
+        dream.code(),
+        oracle.code(),
         "DREAM exit code must match the oracle (ExUnit failure code 2)\n\
          DREAM stdout:\n{}\nDREAM stderr:\n{}",
-        dream.stdout, dream.stderr
+        dream.stdout,
+        dream.stderr
     );
 
     // The whole assertion-failure output -- diff bodies, mailbox dump, summary --
@@ -308,13 +272,18 @@ fn dream_elixirc_doctest_matches_oracle() {
         ])
         .env("PATH", &oracle_path)
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
-    let oc = run_bounded(oracle_compile, oracle_timeout);
+    let oc = support::run_bounded(oracle_compile, oracle_timeout);
     assert!(
         !oc.timed_out,
         "oracle elixirc timed out; stderr:\n{}",
         oc.stderr
     );
-    assert_eq!(oc.code, 0, "oracle elixirc failed; stderr:\n{}", oc.stderr);
+    assert_eq!(
+        oc.code(),
+        0,
+        "oracle elixirc failed; stderr:\n{}",
+        oc.stderr
+    );
     assert!(
         oracle_ebin.join("Elixir.DoctestMod.beam").exists(),
         "oracle elixirc produced no .beam"
@@ -329,14 +298,15 @@ fn dream_elixirc_doctest_matches_oracle() {
         ])
         .env("PATH", &oracle_path)
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
-    let oracle = run_bounded(oracle_run, oracle_timeout);
+    let oracle = support::run_bounded(oracle_run, oracle_timeout);
     assert!(
         !oracle.timed_out,
         "oracle doctest run timed out; stderr:\n{}",
         oracle.stderr
     );
     assert_eq!(
-        oracle.code, 2,
+        oracle.code(),
+        2,
         "oracle doctest should exit 2 (ExUnit failure code, one failing doctest); stdout:\n{}",
         oracle.stdout
     );
@@ -356,16 +326,18 @@ fn dream_elixirc_doctest_matches_oracle() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let dc = run_bounded(dream_compile, dream_compile_timeout);
+    let dc = support::run_bounded(dream_compile, dream_compile_timeout);
     assert!(
         !dc.timed_out,
         "dreamvm elixirc timed out; stderr:\n{}",
         dc.stderr
     );
     assert_eq!(
-        dc.code, 0,
+        dc.code(),
+        0,
         "dreamvm elixirc failed; stderr:\n{}\nstdout:\n{}",
-        dc.stderr, dc.stdout
+        dc.stderr,
+        dc.stdout
     );
     assert!(
         dream_ebin.join("Elixir.DoctestMod.beam").exists(),
@@ -384,7 +356,7 @@ fn dream_elixirc_doctest_matches_oracle() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let dream = run_bounded(dream_run, dream_run_timeout);
+    let dream = support::run_bounded(dream_run, dream_run_timeout);
     assert!(
         !dream.timed_out,
         "dream doctest run timed out; stderr:\n{}\nstdout:\n{}",
@@ -392,9 +364,11 @@ fn dream_elixirc_doctest_matches_oracle() {
     );
 
     assert_eq!(
-        dream.code, oracle.code,
+        dream.code(),
+        oracle.code(),
         "DREAM doctest exit code must match the oracle\nDREAM stdout:\n{}\nDREAM stderr:\n{}",
-        dream.stdout, dream.stderr
+        dream.stdout,
+        dream.stderr
     );
     assert_eq!(
         normalize(&dream.stdout),

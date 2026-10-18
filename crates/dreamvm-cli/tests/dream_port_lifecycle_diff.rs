@@ -66,49 +66,10 @@
 //! procs leak.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 mod support;
-
-struct Run {
-    stdout: String,
-    stderr: String,
-    code: i32,
-    timed_out: bool,
-}
-
-/// Run a command with a hard wall-clock bound, killing it (and its port-driven
-/// children) on timeout so a wedged port never leaks an external process.
-fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
-    let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
-
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll bounded command") {
-            Some(_) => break,
-            None if start.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
-
-    let out = child.wait_with_output().expect("collect bounded command");
-    Run {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        code: out.status.code().unwrap_or(-1),
-        timed_out,
-    }
-}
 
 /// Write `body` as a `-noshell` escript, run it on OTP's `escript` and on
 /// DREAM's `escript` subcommand, and assert byte-identical stdout + exit code.
@@ -117,7 +78,7 @@ fn assert_escript_matches(otp_root: &Path, label: &str, body: &str) {
 
     let mut otp_cmd = Command::new(otp_root.join("bin").join("escript"));
     otp_cmd.arg(&script);
-    let otp = run_bounded(otp_cmd, Duration::from_secs(20));
+    let otp = support::run_bounded(otp_cmd, Duration::from_secs(20));
 
     let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
@@ -125,7 +86,7 @@ fn assert_escript_matches(otp_root: &Path, label: &str, body: &str) {
         .arg(&script)
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
-    let dream = run_bounded(dream_cmd, Duration::from_secs(40));
+    let dream = support::run_bounded(dream_cmd, Duration::from_secs(40));
 
     assert!(!otp.timed_out, "[{label}] OTP escript timed out");
     assert!(
@@ -134,12 +95,14 @@ fn assert_escript_matches(otp_root: &Path, label: &str, body: &str) {
         dream.stderr
     );
     assert_eq!(
-        otp.code, 0,
+        otp.code(),
+        0,
         "[{label}] OTP escript nonzero exit; stderr:\n{}",
         otp.stderr
     );
     assert_eq!(
-        dream.code, 0,
+        dream.code(),
+        0,
         "[{label}] DREAM escript nonzero exit; stderr:\n{}",
         dream.stderr
     );

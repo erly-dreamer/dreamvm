@@ -40,49 +40,12 @@
 //! kill phase needs more than one batch and the re-park is taken repeatedly.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 mod support;
 
 use support::{dream_bin, otp_root, tool_bin};
-
-struct Run {
-    stdout: String,
-    stderr: String,
-    code: i32,
-    timed_out: bool,
-}
-
-fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
-    let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
-
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll bounded command") {
-            Some(_) => break,
-            None if start.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
-
-    let out = child.wait_with_output().expect("collect bounded command");
-    Run {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        code: out.status.code().unwrap_or(-1),
-        timed_out,
-    }
-}
 
 /// Park `holders` victims in the fixture, delete the module, then purge it.
 ///
@@ -115,7 +78,7 @@ fn result_line(stdout: &str) -> Option<&str> {
         .find(|l| l.trim_start().starts_with("RESULT:"))
 }
 
-/// Run one probe on both engines and assert DREAM reproduces OTP's line.
+/// support::Run one probe on both engines and assert DREAM reproduces OTP's line.
 fn assert_purge_arm_matches_otp(
     otp_root: &Path,
     dir: &Path,
@@ -127,14 +90,15 @@ fn assert_purge_arm_matches_otp(
 
     let mut sys = Command::new(tool_bin(otp_root, "erl"));
     sys.arg("-noshell").arg("-eval").arg(&eval);
-    let reference = run_bounded(sys, Duration::from_secs(30));
+    let reference = support::run_bounded(sys, Duration::from_secs(30));
     assert!(
         !reference.timed_out,
         "{arm}: OTP erl timed out; stderr:\n{}",
         reference.stderr
     );
     assert_eq!(
-        reference.code, 0,
+        reference.code(),
+        0,
         "{arm}: OTP erl stderr:\n{}",
         reference.stderr
     );
@@ -157,7 +121,7 @@ fn assert_purge_arm_matches_otp(
         .env("DREAM_OTP_ROOT", otp_root)
         .env("DREAM_LOG", "off")
         .env("RUST_LOG", "off");
-    let actual = run_bounded(dream, Duration::from_secs(60));
+    let actual = support::run_bounded(dream, Duration::from_secs(60));
     assert!(
         !actual.timed_out,
         "{arm}: DREAM hung in the hard-purge kill phase; stdout:\n{}\nstderr:\n{}",
@@ -166,10 +130,12 @@ fn assert_purge_arm_matches_otp(
     // A lost `dispatch_module` surfaces here as a scheduler abort rather than a
     // wrong answer, so the exit status carries as much signal as the line does.
     assert_eq!(
-        actual.code, 0,
+        actual.code(),
+        0,
         "{arm}: dreamvm erl exited non-zero, which is what a resume against the \
          wrong module looks like; stdout:\n{}\nstderr:\n{}",
-        actual.stdout, actual.stderr
+        actual.stdout,
+        actual.stderr
     );
 
     let dream_line = result_line(&actual.stdout).unwrap_or_else(|| {

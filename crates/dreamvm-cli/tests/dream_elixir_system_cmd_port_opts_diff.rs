@@ -8,8 +8,8 @@
 
 mod support;
 
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use support::{dream_bin, elixir_root, otp_root, tempdir};
 
@@ -37,45 +37,6 @@ IO.puts("captured=" <> inspect(captured) <> " status=" <> Integer.to_string(stat
 IO.puts("merged_lines=" <> inspect(merged))
 "#;
 
-struct Run {
-    stdout: String,
-    stderr: String,
-    code: i32,
-    timed_out: bool,
-}
-
-fn run_bounded(mut command: Command, wall: Duration) -> Run {
-    let start = Instant::now();
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn System.cmd option probe");
-    let mut timed_out = false;
-
-    loop {
-        match child.try_wait().expect("poll System.cmd option probe") {
-            Some(_) => break,
-            None if start.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(25)),
-        }
-    }
-
-    let output = child
-        .wait_with_output()
-        .expect("collect System.cmd option probe");
-    Run {
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        code: output.status.code().unwrap_or(-1),
-        timed_out,
-    }
-}
-
 #[cfg(unix)]
 #[test]
 fn system_cmd_arg0_and_non_stdio_ports_match_elixir() {
@@ -93,7 +54,7 @@ fn system_cmd_arg0_and_non_stdio_ports_match_elixir() {
     oracle_command
         .arg(&script)
         .env("PATH", support::toolchains_path(&[&otp_root, &elixir_root]));
-    let oracle = run_bounded(oracle_command, Duration::from_secs(20));
+    let oracle = support::run_bounded(oracle_command, Duration::from_secs(20));
 
     let mut dream_command = Command::new(dream_bin());
     dream_command
@@ -102,17 +63,17 @@ fn system_cmd_arg0_and_non_stdio_ports_match_elixir() {
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("RUST_LOG", "off");
-    let dream = run_bounded(dream_command, Duration::from_secs(40));
+    let dream = support::run_bounded(dream_command, Duration::from_secs(40));
 
     let _ = std::fs::remove_dir_all(&scratch);
     assert!(!oracle.timed_out, "pinned Elixir probe timed out");
-    assert_eq!(oracle.code, 0, "pinned Elixir stderr:\n{}", oracle.stderr);
+    assert_eq!(oracle.code(), 0, "pinned Elixir stderr:\n{}", oracle.stderr);
     assert!(
         !dream.timed_out,
         "DREAM probe timed out; stderr:\n{}",
         dream.stderr
     );
-    assert_eq!(dream.code, 0, "DREAM stderr:\n{}", dream.stderr);
+    assert_eq!(dream.code(), 0, "DREAM stderr:\n{}", dream.stderr);
     assert_eq!(
         dream.stdout, oracle.stdout,
         "System.cmd option output diverged"

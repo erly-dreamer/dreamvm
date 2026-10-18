@@ -33,8 +33,8 @@ mod support;
 use support::{elixir_root, otp_root};
 
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 /// Prepend the selected tool directories so child processes cannot switch to
 /// an unrelated ambient `erl` or `elixir`.
@@ -46,45 +46,6 @@ fn prepend_path(dirs: &[PathBuf]) -> String {
         .expect("join PATH")
         .into_string()
         .expect("PATH is utf8")
-}
-
-struct Run {
-    stdout: String,
-    stderr: String,
-    code: i32,
-    timed_out: bool,
-    elapsed: Duration,
-}
-
-fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
-    let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
-
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll bounded command") {
-            Some(_) => break,
-            None if start.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(100)),
-        }
-    }
-
-    let out = child.wait_with_output().expect("collect bounded command");
-    Run {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        code: out.status.code().unwrap_or(-1),
-        timed_out,
-        elapsed: start.elapsed(),
-    }
 }
 
 /// Keep only the ExUnit verdict lines. Case ORDER is scheduling-dependent for
@@ -191,7 +152,7 @@ fn dream_concurrent_stderr_capture_matches_oracle() {
             prepend_path(&[otp_root.join("bin"), elixir_root.join("bin")]),
         )
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
-    let oracle = run_bounded(oracle_cmd, oracle_timeout);
+    let oracle = support::run_bounded(oracle_cmd, oracle_timeout);
     assert!(
         !oracle.timed_out,
         "oracle elixir timed out after {:?}; stderr:\n{}",
@@ -205,7 +166,7 @@ fn dream_concurrent_stderr_capture_matches_oracle() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let dream = run_bounded(dream_cmd, dream_timeout);
+    let dream = support::run_bounded(dream_cmd, dream_timeout);
     assert!(
         !dream.timed_out,
         "dreamvm elixir timed out after {:?}; stderr:\n{}\nstdout:\n{}",
@@ -222,9 +183,11 @@ fn dream_concurrent_stderr_capture_matches_oracle() {
         oracle.stdout
     );
     assert_eq!(
-        dream.code, oracle.code,
+        dream.code(),
+        oracle.code(),
         "DREAM exit code must match the oracle\nDREAM stdout:\n{}\nDREAM stderr:\n{}",
-        dream.stdout, dream.stderr
+        dream.stdout,
+        dream.stderr
     );
     assert_eq!(
         verdict(&dream.stdout),

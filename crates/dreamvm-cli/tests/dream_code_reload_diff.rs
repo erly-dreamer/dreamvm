@@ -39,45 +39,8 @@ mod support;
 
 use support::{elixir_root, otp_root};
 
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-
-struct Run {
-    stdout: String,
-    stderr: String,
-    code: i32,
-    timed_out: bool,
-}
-
-fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
-    let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
-
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll bounded command") {
-            Some(_) => break,
-            None if start.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
-
-    let out = child.wait_with_output().expect("collect bounded command");
-    Run {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        code: out.status.code().unwrap_or(-1),
-        timed_out,
-    }
-}
+use std::process::Command;
+use std::time::Duration;
 
 /// Each line prints `label => value`. The battery isolates the three
 /// code-loading gaps. Failing-first (pre-fix) DREAM output, for the record:
@@ -192,10 +155,11 @@ fn code_reload_matches_otp() {
     sys.arg(&script_path)
         .env("PATH", support::toolchains_path(&[&otp_root, &elixir_root]))
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
-    let reference = run_bounded(sys, reference_timeout);
+    let reference = support::run_bounded(sys, reference_timeout);
     assert!(!reference.timed_out, "system elixir timed out");
     assert_eq!(
-        reference.code, 0,
+        reference.code(),
+        0,
         "system elixir stderr:\n{}",
         reference.stderr
     );
@@ -209,14 +173,19 @@ fn code_reload_matches_otp() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let actual = run_bounded(dream, dream_timeout);
+    let actual = support::run_bounded(dream, dream_timeout);
 
     assert!(
         !actual.timed_out,
         "dreamvm elixir timed out; stdout:\n{}\nstderr:\n{}",
         actual.stdout, actual.stderr
     );
-    assert_eq!(actual.code, 0, "dreamvm elixir stderr:\n{}", actual.stderr);
+    assert_eq!(
+        actual.code(),
+        0,
+        "dreamvm elixir stderr:\n{}",
+        actual.stderr
+    );
 
     // The exact OTP contract (also asserted directly so a reference drift is
     // caught, not just a DREAM-vs-reference equality).

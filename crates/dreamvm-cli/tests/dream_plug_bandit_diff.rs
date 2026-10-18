@@ -35,7 +35,7 @@
 //! Runs in the DEFAULT suite (no `#[ignore]`): heavy (provisions deps
 //! offline and `mix compile`s Plug+Bandit, then boots the server under both
 //! VMs -- tens of seconds), with a scoped nextest slow-timeout override in
-//! `.config/nextest.toml` so narrow CI runners get headroom. Run alone:
+//! `.config/nextest.toml` so narrow CI runners get headroom. support::Run alone:
 //!
 //! ```text
 //! cargo test -p dreamvm-cli --test dream_plug_bandit_diff
@@ -54,8 +54,8 @@ mod support;
 use support::{elixir_root, otp_root};
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 /// The committed fixture project root.
 fn fixture_root() -> PathBuf {
@@ -90,45 +90,6 @@ fn prepend_path(dirs: &[PathBuf]) -> std::ffi::OsString {
     let mut joined: Vec<PathBuf> = dirs.to_vec();
     joined.extend(std::env::split_paths(&existing));
     std::env::join_paths(joined).expect("join PATH")
-}
-
-struct Run {
-    stdout: String,
-    stderr: String,
-    code: i32,
-    timed_out: bool,
-    elapsed: Duration,
-}
-
-fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
-    let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
-
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll bounded command") {
-            Some(_) => break,
-            None if start.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(100)),
-        }
-    }
-
-    let out = child.wait_with_output().expect("collect bounded command");
-    Run {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        code: out.status.code().unwrap_or(-1),
-        timed_out,
-        elapsed: start.elapsed(),
-    }
 }
 
 /// Extract the probe lines (`LABEL.field=...`) in order, dropping banner /
@@ -216,7 +177,7 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
     // set on its VM. Compiling Plug/Bandit under DREAM's `mix compile` is a
     // separate (slow) concern; this test pins the *runtime* HTTP cycle, so both
     // sides run pre-compiled beams and DREAM only executes them.
-    let mix = |dir: &Path, args: &[&str], wall: Duration| -> Run {
+    let mix = |dir: &Path, args: &[&str], wall: Duration| -> support::Run {
         let mut cmd = Command::new(elixir_bin.join("elixir"));
         cmd.arg(elixir_bin.join("mix"))
             .args(args)
@@ -228,7 +189,7 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
             .env("ELIXIR_ERL_OPTIONS", "+fnu")
             .env("HEX_OFFLINE", "1")
             .env("MIX_ENV", "dev");
-        run_bounded(cmd, wall)
+        support::run_bounded(cmd, wall)
     };
     let provision = |dir: &Path| {
         for (args, wall) in [
@@ -237,13 +198,13 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
         ] {
             let run = mix(dir, args, wall);
             assert!(
-                !run.timed_out && run.code == 0,
+                !run.timed_out && run.code() == 0,
                 "offline `mix {}` failed (code {}, timed_out {}):\nstdout:\n{}\nstderr:\n{}\n\
                  (the Hex cache must contain the `mix.lock`-pinned deps; run \
                  `mise exec -- bash scripts/seed-hex-fixtures.sh` from the workspace root \
                  while online)",
                 args.join(" "),
-                run.code,
+                run.code(),
                 run.timed_out,
                 run.stdout,
                 run.stderr
@@ -268,16 +229,19 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("HEX_OFFLINE", "1")
         .env("MIX_ENV", "dev");
-    let oracle = run_bounded(oracle_cmd, ORACLE_RUN_TIMEOUT);
+    let oracle = support::run_bounded(oracle_cmd, ORACLE_RUN_TIMEOUT);
     assert!(
         !oracle.timed_out,
         "oracle mix run timed out after {:?}; stderr:\n{}",
         oracle.elapsed, oracle.stderr
     );
     assert_eq!(
-        oracle.code, 0,
+        oracle.code(),
+        0,
         "oracle mix run failed (code {}):\nstdout:\n{}\nstderr:\n{}",
-        oracle.code, oracle.stdout, oracle.stderr
+        oracle.code(),
+        oracle.stdout,
+        oracle.stderr
     );
     let oracle_probes = probe_lines(&oracle.stdout);
     assert!(
@@ -301,16 +265,19 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
         .env("HEX_OFFLINE", "1")
         .env("MIX_ENV", "dev")
         .env("RUST_LOG", "off");
-    let dream = run_bounded(dream_cmd, dream_timeout);
+    let dream = support::run_bounded(dream_cmd, dream_timeout);
     assert!(
         !dream.timed_out,
         "dreamvm mix run timed out after {:?}; stderr:\n{}\nstdout:\n{}",
         dream.elapsed, dream.stderr, dream.stdout
     );
     assert_eq!(
-        dream.code, 0,
+        dream.code(),
+        0,
         "dreamvm mix run failed (code {}):\nstdout:\n{}\nstderr:\n{}",
-        dream.code, dream.stdout, dream.stderr
+        dream.code(),
+        dream.stdout,
+        dream.stderr
     );
     let dream_probes = probe_lines(&dream.stdout);
 

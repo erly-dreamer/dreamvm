@@ -38,15 +38,8 @@ mod support;
 
 use support::{elixir_root, otp_root};
 
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-
-struct Run {
-    stdout: String,
-    stderr: String,
-    code: i32,
-    timed_out: bool,
-}
+use std::process::Command;
+use std::time::Duration;
 
 /// Wall-clock ceiling for the DREAM leg of the metaprogramming battery.
 ///
@@ -61,36 +54,6 @@ struct Run {
 /// under it is a slow host. Fourth bound of this shape sized to measurement;
 /// see the identity-provenance and otp_zoo ceilings for the same reasoning.
 const DREAM_ELIXIR_TIMEOUT: Duration = Duration::from_secs(300);
-
-fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
-    let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
-
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll bounded command") {
-            Some(_) => break,
-            None if start.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
-
-    let out = child.wait_with_output().expect("collect bounded command");
-    Run {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        code: out.status.code().unwrap_or(-1),
-        timed_out,
-    }
-}
 
 /// The metaprogramming battery. Each line prints `label => inspect(value)`
 /// (or the raw binary, for source-text round-trips). Covers eval + bindings,
@@ -377,10 +340,11 @@ fn elixir_metaprogramming_battery_matches_otp() {
     sys.arg(&script_path)
         .env("PATH", support::toolchains_path(&[&otp_root, &elixir_root]))
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
-    let reference = run_bounded(sys, Duration::from_secs(20));
+    let reference = support::run_bounded(sys, Duration::from_secs(20));
     assert!(!reference.timed_out, "system elixir timed out");
     assert_eq!(
-        reference.code, 0,
+        reference.code(),
+        0,
         "system elixir stderr:\n{}",
         reference.stderr
     );
@@ -394,14 +358,19 @@ fn elixir_metaprogramming_battery_matches_otp() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let actual = run_bounded(dream, DREAM_ELIXIR_TIMEOUT);
+    let actual = support::run_bounded(dream, DREAM_ELIXIR_TIMEOUT);
 
     assert!(
         !actual.timed_out,
         "dreamvm elixir timed out; stderr:\n{}",
         actual.stderr
     );
-    assert_eq!(actual.code, 0, "dreamvm elixir stderr:\n{}", actual.stderr);
+    assert_eq!(
+        actual.code(),
+        0,
+        "dreamvm elixir stderr:\n{}",
+        actual.stderr
+    );
 
     assert_eq!(
         actual.stdout, reference.stdout,

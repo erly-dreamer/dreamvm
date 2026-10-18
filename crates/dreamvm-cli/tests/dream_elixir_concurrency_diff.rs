@@ -71,15 +71,8 @@ mod support;
 
 use support::{elixir_root, otp_root};
 
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-
-struct Run {
-    stdout: String,
-    stderr: String,
-    code: i32,
-    timed_out: bool,
-}
+use std::process::Command;
+use std::time::Duration;
 
 /// Wall-clock ceiling for the DREAM leg of the concurrency battery.
 ///
@@ -90,36 +83,6 @@ struct Run {
 /// Sized like its siblings: the ceiling fails a hung `dreamvm elixir`, and
 /// against a ~80s baseline five minutes is hung.
 const DREAM_CONCURRENCY_TIMEOUT: Duration = Duration::from_secs(300);
-
-fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
-    let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
-
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll bounded command") {
-            Some(_) => break,
-            None if start.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
-
-    let out = child.wait_with_output().expect("collect bounded command");
-    Run {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        code: out.status.code().unwrap_or(-1),
-        timed_out,
-    }
-}
 
 /// Keep only the `RES:` result lines, dropping the interleaved crash-logger
 /// reports (live PIDs / timestamps / fun hashes -- non-portable by design).
@@ -749,10 +712,11 @@ fn elixir_concurrency_battery_matches_otp() {
     sys.arg(&script_path)
         .env("PATH", support::toolchains_path(&[&otp_root, &elixir_root]))
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
-    let reference = run_bounded(sys, Duration::from_secs(30));
+    let reference = support::run_bounded(sys, Duration::from_secs(30));
     assert!(!reference.timed_out, "system elixir timed out");
     assert_eq!(
-        reference.code, 0,
+        reference.code(),
+        0,
         "system elixir stderr:\n{}",
         reference.stderr
     );
@@ -766,14 +730,19 @@ fn elixir_concurrency_battery_matches_otp() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let actual = run_bounded(dream, DREAM_CONCURRENCY_TIMEOUT);
+    let actual = support::run_bounded(dream, DREAM_CONCURRENCY_TIMEOUT);
 
     assert!(
         !actual.timed_out,
         "dreamvm elixir timed out; stderr:\n{}",
         actual.stderr
     );
-    assert_eq!(actual.code, 0, "dreamvm elixir stderr:\n{}", actual.stderr);
+    assert_eq!(
+        actual.code(),
+        0,
+        "dreamvm elixir stderr:\n{}",
+        actual.stderr
+    );
 
     let reference_res = results_only(&reference.stdout);
     let actual_res = results_only(&actual.stdout);

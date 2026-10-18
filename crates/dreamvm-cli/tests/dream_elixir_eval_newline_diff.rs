@@ -13,47 +13,8 @@ mod support;
 
 use support::{elixir_root, otp_root};
 
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-
-struct Run {
-    stdout: String,
-    stderr: String,
-    code: i32,
-    timed_out: bool,
-    elapsed: Duration,
-}
-
-fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
-    let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
-
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll bounded command") {
-            Some(_) => break,
-            None if start.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(100)),
-        }
-    }
-
-    let out = child.wait_with_output().expect("collect bounded command");
-    Run {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        code: out.status.code().unwrap_or(-1),
-        timed_out,
-        elapsed: start.elapsed(),
-    }
-}
+use std::process::Command;
+use std::time::Duration;
 
 /// A `-e` value with a literal newline: two `IO.puts` on two source lines.
 const EVAL_WITH_NEWLINE: &str = "IO.puts(:a)\nIO.puts(:b)";
@@ -69,13 +30,13 @@ fn dream_elixir_eval_embedded_newline_matches_system() {
 
     let mut sys_cmd = Command::new(elixir_root.join("bin").join("elixir"));
     sys_cmd.args(["-e", EVAL_WITH_NEWLINE]);
-    let sys = run_bounded(sys_cmd, Duration::from_secs(10));
+    let sys = support::run_bounded(sys_cmd, Duration::from_secs(10));
     assert!(
         !sys.timed_out,
         "system elixir timed out after {:?}",
         sys.elapsed
     );
-    assert_eq!(sys.code, 0, "system elixir stderr:\n{}", sys.stderr);
+    assert_eq!(sys.code(), 0, "system elixir stderr:\n{}", sys.stderr);
     assert_eq!(
         sys.stdout, "a\nb\n",
         "system elixir baseline must print both lines"
@@ -88,7 +49,7 @@ fn dream_elixir_eval_embedded_newline_matches_system() {
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("RUST_LOG", "off");
-    let dream = run_bounded(dream_cmd, Duration::from_secs(20));
+    let dream = support::run_bounded(dream_cmd, Duration::from_secs(20));
 
     assert!(
         !dream.timed_out,
@@ -96,7 +57,8 @@ fn dream_elixir_eval_embedded_newline_matches_system() {
         dream.elapsed, dream.stderr
     );
     assert_eq!(
-        dream.code, 0,
+        dream.code(),
+        0,
         "dreamvm elixir must exit 0 on a `-e` value with an embedded newline; stderr:\n{}",
         dream.stderr
     );

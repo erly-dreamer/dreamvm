@@ -8,49 +8,12 @@
 //! the slot wins, and the next call loads generation 2. The pinned OTP release
 //! runs the same probe as the reference.
 
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 mod support;
 
 use support::{dream_bin, otp_root, tool_bin};
-
-struct Run {
-    stdout: String,
-    stderr: String,
-    code: i32,
-    timed_out: bool,
-}
-
-fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
-    let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
-
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll bounded command") {
-            Some(_) => break,
-            None if start.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
-
-    let out = child.wait_with_output().expect("collect bounded command");
-    Run {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        code: out.status.code().unwrap_or(-1),
-        timed_out,
-    }
-}
 
 /// Load generation 1 from the code directory, overwrite it with generation 2,
 /// delete the loaded code, and call again in the same escript process.
@@ -99,14 +62,15 @@ fn code_delete_same_slot_reload_dispatches_new_version_like_otp() {
     // Reference: pinned OTP. The post-delete call reloads v2 from the path.
     let mut sys = Command::new(tool_bin(&otp_root, "escript"));
     sys.arg("probe.escript").current_dir(scratch.path());
-    let reference = run_bounded(sys, Duration::from_secs(20));
+    let reference = support::run_bounded(sys, Duration::from_secs(20));
     assert!(
         !reference.timed_out,
         "OTP escript timed out; stderr:\n{}",
         reference.stderr
     );
     assert_eq!(
-        reference.code, 0,
+        reference.code(),
+        0,
         "OTP escript stderr:\n{}",
         reference.stderr
     );
@@ -126,13 +90,18 @@ fn code_delete_same_slot_reload_dispatches_new_version_like_otp() {
         .current_dir(scratch.path())
         .env("DREAM_EMBED_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
-    let actual = run_bounded(dream, Duration::from_secs(40));
+    let actual = support::run_bounded(dream, Duration::from_secs(40));
     assert!(
         !actual.timed_out,
         "DREAM escript timed out; stdout:\n{}\nstderr:\n{}",
         actual.stdout, actual.stderr
     );
-    assert_eq!(actual.code, 0, "dreamvm escript stderr:\n{}", actual.stderr);
+    assert_eq!(
+        actual.code(),
+        0,
+        "dreamvm escript stderr:\n{}",
+        actual.stderr
+    );
     let dream_line = result_line(&actual.stdout).unwrap_or_else(|| {
         panic!("no RESULT line in DREAM stdout:\n{}", actual.stdout);
     });

@@ -23,7 +23,7 @@
 //!    DREAM signs/encrypts must VERIFY on OTP, and vice versa, for the SAME
 //!    secret. This is where a subtle GCM auth-tag, PBKDF2, HMAC, base64url, or
 //!    term-encoding divergence surfaces that an in-process round-trip would hide
-//!    (both sides would share the same bug). Run in BOTH directions.
+//!    (both sides would share the same bug). support::Run in BOTH directions.
 //!
 //! ## What `non_executable_binary_to_term` actually guards (verified vs OTP)
 //!
@@ -50,8 +50,8 @@ mod support;
 use support::{TempFile, elixir_root, otp_root, tempfile};
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 /// Locate `plug_crypto`, `phoenix`, and `phoenix_pubsub` ebins under the
 /// acceptance Phoenix app's `_build/prod/lib/` tree. Returns `None` if any of
@@ -77,56 +77,19 @@ fn ebins_env(ebins: &[PathBuf]) -> String {
         .join(":")
 }
 
-struct Run {
-    stdout: String,
-    stderr: String,
-    code: i32,
-    timed_out: bool,
-}
-
-fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
-    let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
-
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll bounded command") {
-            Some(_) => break,
-            None if start.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
-
-    let out = child.wait_with_output().expect("collect bounded command");
-    Run {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        code: out.status.code().unwrap_or(-1),
-        timed_out,
-    }
-}
-
-/// Run the oracle `.exs` on the pinned OTP reference.
-fn run_otp(script: &Path, args: &[&str], otp: &Path, elixir: &Path, ebins: &str) -> Run {
+/// support::Run the oracle `.exs` on the pinned OTP reference.
+fn run_otp(script: &Path, args: &[&str], otp: &Path, elixir: &Path, ebins: &str) -> support::Run {
     let mut cmd = Command::new(elixir.join("bin").join("elixir"));
     cmd.arg(script)
         .args(args)
         .env("PATH", support::toolchains_path(&[otp, elixir]))
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("CRYPTO_EBINS", ebins);
-    run_bounded(cmd, Duration::from_secs(60))
+    support::run_bounded(cmd, Duration::from_secs(60))
 }
 
-/// Run the oracle `.exs` on DREAM consuming the same pinned Elixir ebins.
-fn run_dream(script: &Path, args: &[&str], otp: &Path, elixir: &Path, ebins: &str) -> Run {
+/// support::Run the oracle `.exs` on DREAM consuming the same pinned Elixir ebins.
+fn run_dream(script: &Path, args: &[&str], otp: &Path, elixir: &Path, ebins: &str) -> support::Run {
     let mut cmd = Command::new(support::dream_bin());
     cmd.arg("elixir")
         .arg(script)
@@ -136,7 +99,7 @@ fn run_dream(script: &Path, args: &[&str], otp: &Path, elixir: &Path, ebins: &st
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("CRYPTO_EBINS", ebins)
         .env("RUST_LOG", "off");
-    run_bounded(cmd, Duration::from_secs(120))
+    support::run_bounded(cmd, Duration::from_secs(120))
 }
 
 /// The oracle: a self-contained `.exs` exercising the full crypto-web surface.
@@ -324,7 +287,7 @@ fn fixtures() -> Option<(PathBuf, PathBuf, Vec<PathBuf>)> {
     let Some(ebins) = crypto_ebins() else {
         eprintln!(
             "skip: plug_crypto/phoenix/phoenix_pubsub ebins not built. \
-             Run `just acceptance-fixtures` first."
+             support::Run `just acceptance-fixtures` first."
         );
         return None;
     };
@@ -344,7 +307,8 @@ fn plug_crypto_pubsub_battery_matches_otp() {
     let reference = run_otp(&script, &["selfcheck"], &otp, &elixir, &ebins_str);
     assert!(!reference.timed_out, "OTP oracle timed out");
     assert_eq!(
-        reference.code, 0,
+        reference.code(),
+        0,
         "OTP oracle stderr:\n{}",
         reference.stderr
     );
@@ -356,7 +320,7 @@ fn plug_crypto_pubsub_battery_matches_otp() {
         "DREAM oracle timed out; stderr:\n{}",
         actual.stderr
     );
-    assert_eq!(actual.code, 0, "DREAM oracle stderr:\n{}", actual.stderr);
+    assert_eq!(actual.code(), 0, "DREAM oracle stderr:\n{}", actual.stderr);
 
     assert_eq!(
         actual.stdout, reference.stdout,
@@ -367,7 +331,7 @@ fn plug_crypto_pubsub_battery_matches_otp() {
 }
 
 /// The security-critical interop contract: a token one VM signs/encrypts must
-/// verify on the OTHER, for the SAME secret. Run BOTH directions so neither a
+/// verify on the OTHER, for the SAME secret. support::Run BOTH directions so neither a
 /// DREAM-signs/OTP-verifies nor an OTP-signs/DREAM-verifies divergence hides.
 #[test]
 fn plug_crypto_cross_vm_token_interop() {
@@ -399,7 +363,7 @@ fn plug_crypto_cross_vm_token_interop() {
         &ebins_str,
     );
     assert!(!d_sign.timed_out, "DREAM sign timed out");
-    assert_eq!(d_sign.code, 0, "DREAM sign stderr:\n{}", d_sign.stderr);
+    assert_eq!(d_sign.code(), 0, "DREAM sign stderr:\n{}", d_sign.stderr);
     let o_verify = run_otp(
         &script,
         &["verify", dream_tok.to_str().unwrap()],
@@ -408,7 +372,12 @@ fn plug_crypto_cross_vm_token_interop() {
         &ebins_str,
     );
     assert!(!o_verify.timed_out, "OTP verify timed out");
-    assert_eq!(o_verify.code, 0, "OTP verify stderr:\n{}", o_verify.stderr);
+    assert_eq!(
+        o_verify.code(),
+        0,
+        "OTP verify stderr:\n{}",
+        o_verify.stderr
+    );
     assert_eq!(
         o_verify.stdout, EXPECTED,
         "OTP failed to verify DREAM-signed tokens (security-critical interop break):\n{}",
@@ -424,7 +393,7 @@ fn plug_crypto_cross_vm_token_interop() {
         &ebins_str,
     );
     assert!(!o_sign.timed_out, "OTP sign timed out");
-    assert_eq!(o_sign.code, 0, "OTP sign stderr:\n{}", o_sign.stderr);
+    assert_eq!(o_sign.code(), 0, "OTP sign stderr:\n{}", o_sign.stderr);
     let d_verify = run_dream(
         &script,
         &["verify", otp_tok.to_str().unwrap()],
@@ -435,7 +404,8 @@ fn plug_crypto_cross_vm_token_interop() {
 
     assert!(!d_verify.timed_out, "DREAM verify timed out");
     assert_eq!(
-        d_verify.code, 0,
+        d_verify.code(),
+        0,
         "DREAM verify stderr:\n{}",
         d_verify.stderr
     );
@@ -474,7 +444,7 @@ fn on_load_hook_may_query_the_code_path_while_loading() {
         .arg("{module,crypto} = code:ensure_loaded(crypto), erlang:halt(43).")
         .env("DREAM_OTP_ROOT", &otp)
         .env("RUST_LOG", "off");
-    let run = run_bounded(cmd, Duration::from_secs(60));
+    let run = support::run_bounded(cmd, Duration::from_secs(60));
     assert!(
         !run.timed_out,
         "code:ensure_loaded(crypto) wedged: the on_load hook's code-path query \
@@ -482,9 +452,11 @@ fn on_load_hook_may_query_the_code_path_while_loading() {
         run.stderr
     );
     assert_eq!(
-        run.code, 43,
+        run.code(),
+        43,
         "code:ensure_loaded(crypto) did not return {{module, crypto}}.\n\
          stdout:\n{}\nstderr:\n{}",
-        run.stdout, run.stderr
+        run.stdout,
+        run.stderr
     );
 }

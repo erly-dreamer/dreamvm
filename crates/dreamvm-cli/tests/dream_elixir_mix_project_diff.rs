@@ -23,7 +23,7 @@
 //! suite passes identically.
 //!
 //! Marked `#[ignore]` because it shells out to `mix compile` + `mix test`
-//! twice (tens of seconds). Run explicitly:
+//! twice (tens of seconds). support::Run explicitly:
 //!
 //! ```text
 //! cargo test -p dreamvm-cli --test dream_elixir_mix_project_diff -- --ignored
@@ -34,8 +34,8 @@ mod support;
 use support::{elixir_root, otp_root};
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 /// The committed fixture project root.
 fn fixture_root() -> PathBuf {
@@ -70,14 +70,6 @@ fn copy_tree(src: &Path, dst: &Path) {
     }
 }
 
-struct Run {
-    stdout: String,
-    stderr: String,
-    code: i32,
-    timed_out: bool,
-    elapsed: Duration,
-}
-
 /// Wall-clock ceiling for the DREAM leg of the otp_zoo `mix test` differential.
 ///
 /// This leg compiles five Elixir modules on DREAM's own VM and then runs the
@@ -93,37 +85,6 @@ struct Run {
 /// This one is sized to fail a genuinely hung `mix test` instead: against an
 /// ~80s baseline, five minutes is hung, and anything under it is a slow host.
 const OTP_ZOO_DREAM_TIMEOUT: Duration = Duration::from_secs(300);
-
-fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
-    let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
-
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll bounded command") {
-            Some(_) => break,
-            None if start.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(100)),
-        }
-    }
-
-    let out = child.wait_with_output().expect("collect bounded command");
-    Run {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        code: out.status.code().unwrap_or(-1),
-        timed_out,
-        elapsed: start.elapsed(),
-    }
-}
 
 /// Extract the ExUnit summary line (`Result: N passed (...)`) from `mix test`
 /// output, ignoring the noisy `[error]` crash report the restart test emits.
@@ -163,16 +124,19 @@ fn dream_mix_test_otp_zoo_matches_oracle() {
         )
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("MIX_ENV", "test");
-    let oracle = run_bounded(oracle_cmd, Duration::from_secs(60));
+    let oracle = support::run_bounded(oracle_cmd, Duration::from_secs(60));
     assert!(
         !oracle.timed_out,
         "oracle mix test timed out after {:?}; stderr:\n{}",
         oracle.elapsed, oracle.stderr
     );
     assert_eq!(
-        oracle.code, 0,
+        oracle.code(),
+        0,
         "oracle mix test failed (code {}):\nstdout:\n{}\nstderr:\n{}",
-        oracle.code, oracle.stdout, oracle.stderr
+        oracle.code(),
+        oracle.stdout,
+        oracle.stderr
     );
     let oracle_result = ex_unit_result_line(&oracle.stdout)
         .unwrap_or_else(|| panic!("oracle output had no `Result:` line:\n{}", oracle.stdout));
@@ -190,7 +154,7 @@ fn dream_mix_test_otp_zoo_matches_oracle() {
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("MIX_ENV", "test")
         .env("RUST_LOG", "off");
-    let dream = run_bounded(dream_cmd, OTP_ZOO_DREAM_TIMEOUT);
+    let dream = support::run_bounded(dream_cmd, OTP_ZOO_DREAM_TIMEOUT);
 
     assert!(
         !dream.timed_out,
@@ -198,9 +162,12 @@ fn dream_mix_test_otp_zoo_matches_oracle() {
         dream.elapsed, dream.stderr, dream.stdout
     );
     assert_eq!(
-        dream.code, 0,
+        dream.code(),
+        0,
         "dreamvm mix test failed (code {}):\nstdout:\n{}\nstderr:\n{}",
-        dream.code, dream.stdout, dream.stderr
+        dream.code(),
+        dream.stdout,
+        dream.stderr
     );
     let dream_result = ex_unit_result_line(&dream.stdout)
         .unwrap_or_else(|| panic!("dream output had no `Result:` line:\n{}", dream.stdout));
@@ -276,7 +243,7 @@ fn dream_mix_keeps_eex_on_code_path_matching_oracle() {
     let oracle_timeout = Duration::from_secs(15);
     let dream_timeout = support::scaled(Duration::from_secs(2));
 
-    let run_mix_run = |project: &std::path::Path, dream: bool| -> Run {
+    let run_mix_run = |project: &std::path::Path, dream: bool| -> support::Run {
         copy_tree(&fixture, project);
         if dream {
             let mut cmd = Command::new(support::dream_bin());
@@ -286,7 +253,7 @@ fn dream_mix_keeps_eex_on_code_path_matching_oracle() {
                 .env("DREAM_ELIXIR_ROOT", &elixir_root)
                 .env("ELIXIR_ERL_OPTIONS", "+fnu")
                 .env("RUST_LOG", "off");
-            run_bounded(cmd, dream_timeout)
+            support::run_bounded(cmd, dream_timeout)
         } else {
             let elixir_bin = elixir_root.join("bin");
             let mut cmd = Command::new(elixir_bin.join("elixir"));
@@ -298,16 +265,18 @@ fn dream_mix_keeps_eex_on_code_path_matching_oracle() {
                     prepend_path(&[otp_root.join("bin"), elixir_root.join("bin")]),
                 )
                 .env("ELIXIR_ERL_OPTIONS", "+fnu");
-            run_bounded(cmd, oracle_timeout)
+            support::run_bounded(cmd, oracle_timeout)
         }
     };
 
     let oracle = run_mix_run(&scratch.join("oracle"), false);
     assert!(!oracle.timed_out, "oracle mix run timed out");
     assert_eq!(
-        oracle.code, 0,
+        oracle.code(),
+        0,
         "oracle mix run failed:\nstdout:\n{}\nstderr:\n{}",
-        oracle.stdout, oracle.stderr
+        oracle.stdout,
+        oracle.stderr
     );
     assert!(
         oracle.stdout.contains("EEX_WHICH=") && !oracle.stdout.contains("EEX_WHICH=:non_existing"),
@@ -322,9 +291,11 @@ fn dream_mix_keeps_eex_on_code_path_matching_oracle() {
         dream.stderr, dream.stdout
     );
     assert_eq!(
-        dream.code, 0,
+        dream.code(),
+        0,
         "dreamvm mix run failed:\nstdout:\n{}\nstderr:\n{}",
-        dream.stdout, dream.stderr
+        dream.stdout,
+        dream.stderr
     );
     assert!(
         dream.stdout.contains("EEX_WHICH=") && !dream.stdout.contains("EEX_WHICH=:non_existing"),
@@ -347,7 +318,7 @@ fn prepend_path(prefixes: &[PathBuf]) -> std::ffi::OsString {
 /// `:telemetry` dependency that lives in the local hex cache; both the oracle
 /// and DREAM need it materialised under `deps/` before `mix test`. Uses the
 /// pinned `elixir`/`mix` for both so the resolved deps are identical.
-fn deps_get_offline(elixir_root: &Path, otp_root: &Path, project_dir: &Path) -> Run {
+fn deps_get_offline(elixir_root: &Path, otp_root: &Path, project_dir: &Path) -> support::Run {
     let elixir_bin = elixir_root.join("bin");
     let mut cmd = Command::new(elixir_bin.join("elixir"));
     cmd.arg(elixir_bin.join("mix"))
@@ -360,7 +331,7 @@ fn deps_get_offline(elixir_root: &Path, otp_root: &Path, project_dir: &Path) -> 
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("HEX_OFFLINE", "1")
         .env("MIX_ENV", "test");
-    run_bounded(cmd, Duration::from_secs(90))
+    support::run_bounded(cmd, Duration::from_secs(90))
 }
 
 /// The runtime-surface fixture: a telemetry + meck-style code-swap suite.
@@ -435,10 +406,10 @@ fn assert_dep_mix_suite_matches_oracle(fixture_name: &str, scratch_prefix: &str)
     copy_tree(&fixture, &oracle_dir);
     let oracle_deps = deps_get_offline(&elixir_root, &otp_root, &oracle_dir);
     assert!(
-        !oracle_deps.timed_out && oracle_deps.code == 0,
+        !oracle_deps.timed_out && oracle_deps.code() == 0,
         "oracle deps.get failed (code {}); the :telemetry hex cache may be \
          missing. stdout:\n{}\nstderr:\n{}",
-        oracle_deps.code,
+        oracle_deps.code(),
         oracle_deps.stdout,
         oracle_deps.stderr
     );
@@ -456,16 +427,19 @@ fn assert_dep_mix_suite_matches_oracle(fixture_name: &str, scratch_prefix: &str)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("HEX_OFFLINE", "1")
         .env("MIX_ENV", "test");
-    let oracle = run_bounded(oracle_cmd, Duration::from_secs(60));
+    let oracle = support::run_bounded(oracle_cmd, Duration::from_secs(60));
     assert!(
         !oracle.timed_out,
         "oracle {fixture_name} mix test timed out after {:?}; stderr:\n{}",
         oracle.elapsed, oracle.stderr
     );
     assert_eq!(
-        oracle.code, 0,
+        oracle.code(),
+        0,
         "oracle {fixture_name} mix test failed (code {}):\nstdout:\n{}\nstderr:\n{}",
-        oracle.code, oracle.stdout, oracle.stderr
+        oracle.code(),
+        oracle.stdout,
+        oracle.stderr
     );
     let oracle_result = ex_unit_result_line(&oracle.stdout)
         .unwrap_or_else(|| panic!("oracle output had no `Result:` line:\n{}", oracle.stdout));
@@ -475,9 +449,9 @@ fn assert_dep_mix_suite_matches_oracle(fixture_name: &str, scratch_prefix: &str)
     copy_tree(&fixture, &dream_dir);
     let dream_deps = deps_get_offline(&elixir_root, &otp_root, &dream_dir);
     assert!(
-        !dream_deps.timed_out && dream_deps.code == 0,
+        !dream_deps.timed_out && dream_deps.code() == 0,
         "dream-side deps.get failed (code {}):\nstdout:\n{}\nstderr:\n{}",
-        dream_deps.code,
+        dream_deps.code(),
         dream_deps.stdout,
         dream_deps.stderr
     );
@@ -492,7 +466,7 @@ fn assert_dep_mix_suite_matches_oracle(fixture_name: &str, scratch_prefix: &str)
         .env("HEX_OFFLINE", "1")
         .env("MIX_ENV", "test")
         .env("RUST_LOG", "off");
-    let dream = run_bounded(dream_cmd, Duration::from_secs(120));
+    let dream = support::run_bounded(dream_cmd, Duration::from_secs(120));
 
     assert!(
         !dream.timed_out,
@@ -500,9 +474,12 @@ fn assert_dep_mix_suite_matches_oracle(fixture_name: &str, scratch_prefix: &str)
         dream.elapsed, dream.stderr, dream.stdout
     );
     assert_eq!(
-        dream.code, 0,
+        dream.code(),
+        0,
         "dream {fixture_name} mix test failed (code {}):\nstdout:\n{}\nstderr:\n{}",
-        dream.code, dream.stdout, dream.stderr
+        dream.code(),
+        dream.stdout,
+        dream.stderr
     );
     let dream_result = ex_unit_result_line(&dream.stdout)
         .unwrap_or_else(|| panic!("dream output had no `Result:` line:\n{}", dream.stdout));

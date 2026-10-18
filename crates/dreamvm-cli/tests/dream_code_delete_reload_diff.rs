@@ -8,49 +8,12 @@
 //! the reference.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 mod support;
 
 use support::{dream_bin, elixir_root, otp_root, tool_bin};
-
-struct Run {
-    stdout: String,
-    stderr: String,
-    code: i32,
-    timed_out: bool,
-}
-
-fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
-    let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
-
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll bounded command") {
-            Some(_) => break,
-            None if start.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
-
-    let out = child.wait_with_output().expect("collect bounded command");
-    Run {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        code: out.status.code().unwrap_or(-1),
-        timed_out,
-    }
-}
 
 fn stage_generation(dir: &Path, fixture: &str) {
     std::fs::create_dir_all(dir).expect("create reload directory");
@@ -119,14 +82,15 @@ B.p("loaded.from_b", loaded_b)
     sys.arg(&script_path)
         .env("PATH", support::toolchains_path(&[&otp_root, &elixir_root]))
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
-    let reference = run_bounded(sys, Duration::from_secs(20));
+    let reference = support::run_bounded(sys, Duration::from_secs(20));
     assert!(
         !reference.timed_out,
         "system elixir timed out; stderr:\n{}",
         reference.stderr
     );
     assert_eq!(
-        reference.code, 0,
+        reference.code(),
+        0,
         "system elixir stderr:\n{}",
         reference.stderr
     );
@@ -143,14 +107,19 @@ B.p("loaded.from_b", loaded_b)
     // This bounds compiler startup and the complete reload sequence, not
     // query latency. The exact OTP differential completes in about 67 seconds
     // on the debug interpreter; leave headroom below nextest's 180-second cap.
-    let actual = run_bounded(dream, Duration::from_secs(90));
+    let actual = support::run_bounded(dream, Duration::from_secs(90));
 
     assert!(
         !actual.timed_out,
         "dreamvm elixir timed out; stderr:\n{}",
         actual.stderr
     );
-    assert_eq!(actual.code, 0, "dreamvm elixir stderr:\n{}", actual.stderr);
+    assert_eq!(
+        actual.code(),
+        0,
+        "dreamvm elixir stderr:\n{}",
+        actual.stderr
+    );
 
     // Check the reference contract directly before comparing implementations.
     assert!(

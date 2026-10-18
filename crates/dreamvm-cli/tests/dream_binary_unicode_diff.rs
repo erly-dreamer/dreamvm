@@ -53,7 +53,7 @@
 //! ## Running the differential
 //!
 //! These tests run in ordinary workspace nextest. Each run boots DREAM's full
-//! OTP runtime and the pinned OTP oracle. Run this battery directly with:
+//! OTP runtime and the pinned OTP oracle. support::Run this battery directly with:
 //!
 //! ```text
 //! cargo nextest run -p dreamvm-cli --test dream_binary_unicode_diff
@@ -65,49 +65,11 @@ use support::{TempFile, otp_root, tempfile};
 
 use std::path::Path;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // Harness helpers
 // ---------------------------------------------------------------------------
-
-struct Run {
-    stdout: String,
-    stderr: String,
-    code: i32,
-    timed_out: bool,
-}
-
-fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
-    use std::process::Stdio;
-    let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
-
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll bounded command") {
-            Some(_) => break,
-            None if start.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
-
-    let out = child.wait_with_output().expect("collect bounded command");
-    Run {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        code: out.status.code().unwrap_or(-1),
-        timed_out,
-    }
-}
 
 /// Write a temp escript file, return its path.
 fn write_escript(tag: &str, body: &str) -> TempFile {
@@ -126,19 +88,19 @@ fn probe_lines(stdout: &str) -> String {
     out
 }
 
-fn run_otp(otp_root: &Path, script: &Path) -> Run {
+fn run_otp(otp_root: &Path, script: &Path) -> support::Run {
     let mut cmd = Command::new(support::tool_bin(otp_root, "escript"));
     cmd.arg(script);
-    run_bounded(cmd, Duration::from_secs(30))
+    support::run_bounded(cmd, Duration::from_secs(30))
 }
 
-fn run_dream(otp_root: &Path, script: &Path) -> Run {
+fn run_dream(otp_root: &Path, script: &Path) -> support::Run {
     let mut cmd = Command::new(support::dream_bin());
     cmd.arg("escript")
         .arg(script)
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
-    run_bounded(cmd, Duration::from_secs(60))
+    support::run_bounded(cmd, Duration::from_secs(60))
 }
 
 // ---------------------------------------------------------------------------
@@ -513,9 +475,11 @@ fn binary_module_matches_otp() {
         otp_run.stderr
     );
     assert_eq!(
-        otp_run.code, 0,
+        otp_run.code(),
+        0,
         "OTP escript failed; stderr:\n{}\nstdout:\n{}",
-        otp_run.stderr, otp_run.stdout
+        otp_run.stderr,
+        otp_run.stdout
     );
     let otp_lines = probe_lines(&otp_run.stdout);
     assert!(
@@ -532,9 +496,11 @@ fn binary_module_matches_otp() {
         dream_run.stdout, dream_run.stderr
     );
     assert_eq!(
-        dream_run.code, 0,
+        dream_run.code(),
+        0,
         "dreamvm escript failed; stderr:\n{}\nstdout:\n{}",
-        dream_run.stderr, dream_run.stdout
+        dream_run.stderr,
+        dream_run.stdout
     );
     let dream_lines = probe_lines(&dream_run.stdout);
 
@@ -562,9 +528,11 @@ fn unicode_module_matches_otp() {
         otp_run.stderr
     );
     assert_eq!(
-        otp_run.code, 0,
+        otp_run.code(),
+        0,
         "OTP escript failed; stderr:\n{}\nstdout:\n{}",
-        otp_run.stderr, otp_run.stdout
+        otp_run.stderr,
+        otp_run.stdout
     );
     let otp_lines = probe_lines(&otp_run.stdout);
     assert!(
@@ -581,9 +549,11 @@ fn unicode_module_matches_otp() {
         dream_run.stdout, dream_run.stderr
     );
     assert_eq!(
-        dream_run.code, 0,
+        dream_run.code(),
+        0,
         "dreamvm escript failed; stderr:\n{}\nstdout:\n{}",
-        dream_run.stderr, dream_run.stdout
+        dream_run.stderr,
+        dream_run.stdout
     );
     let dream_lines = probe_lines(&dream_run.stdout);
 

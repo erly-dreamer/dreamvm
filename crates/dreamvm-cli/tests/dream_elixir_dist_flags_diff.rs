@@ -28,43 +28,6 @@ use std::time::{Duration, Instant};
 
 mod support;
 
-struct Run {
-    stdout: String,
-    stderr: String,
-    timed_out: bool,
-}
-
-/// Run `cmd` with a wall-clock bound; distribution startup can be slow, so the
-/// caller picks a generous budget.
-fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
-    let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
-
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll bounded command") {
-            Some(_) => break,
-            None if start.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(100)),
-        }
-    }
-
-    let out = child.wait_with_output().expect("collect bounded command");
-    Run {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        timed_out,
-    }
-}
-
 /// An Elixir `-e` payload that prints a single parseable line with the two
 /// distribution observables.
 const DIST_EVAL: &str = "IO.puts(\"DIST alive=#{Node.alive?()} node=#{node()}\")";
@@ -74,13 +37,13 @@ fn dist_line(stdout: &str) -> Option<&str> {
     stdout.lines().find(|l| l.starts_with("DIST "))
 }
 
-fn dream_elixir(otp_root: &Path, args: &[&str]) -> Run {
+fn dream_elixir(otp_root: &Path, args: &[&str]) -> support::Run {
     let mut cmd = Command::new(support::dream_bin());
     cmd.arg("elixir")
         .args(args)
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
-    run_bounded(cmd, Duration::from_secs(40))
+    support::run_bounded(cmd, Duration::from_secs(40))
 }
 
 // ---------------------------------------------------------------------------
@@ -281,7 +244,7 @@ fn elixir_erl_options_env_is_spliced_into_erl_flags() {
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .env("ELIXIR_ERL_OPTIONS", format!("-name {node}"));
-    let run = run_bounded(cmd, Duration::from_secs(40));
+    let run = support::run_bounded(cmd, Duration::from_secs(40));
     assert!(
         !run.timed_out,
         "dreamvm elixir with $ELIXIR_ERL_OPTIONS timed out; stderr:\n{}",

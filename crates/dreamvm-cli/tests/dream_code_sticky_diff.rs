@@ -39,47 +39,10 @@
 //! loop; run with
 //! `cargo test -p dreamvm-cli --test dream_code_sticky_diff -- --ignored`.
 
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 mod support;
-
-struct Run {
-    stdout: String,
-    stderr: String,
-    code: i32,
-    timed_out: bool,
-}
-
-fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
-    let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
-
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll bounded command") {
-            Some(_) => break,
-            None if start.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
-
-    let out = child.wait_with_output().expect("collect bounded command");
-    Run {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        code: out.status.code().unwrap_or(-1),
-        timed_out,
-    }
-}
 
 /// Keep only the `label => value` contract lines, dropping the `error_logger`
 /// "Can't load module ... resides in sticky dir" ERROR REPORT that OTP's
@@ -200,10 +163,11 @@ fn code_sticky_matches_otp() {
     // stderr are not part of the return-value contract; only stdout is compared.
     let mut sys = Command::new(otp_root.join("bin").join("escript"));
     sys.arg(&script_path);
-    let reference = run_bounded(sys, Duration::from_secs(20));
+    let reference = support::run_bounded(sys, Duration::from_secs(20));
     assert!(!reference.timed_out, "OTP escript timed out");
     assert_eq!(
-        reference.code, 0,
+        reference.code(),
+        0,
         "OTP escript stderr:\n{}",
         reference.stderr
     );
@@ -215,14 +179,19 @@ fn code_sticky_matches_otp() {
         .arg(&script_path)
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
-    let actual = run_bounded(dream, Duration::from_secs(40));
+    let actual = support::run_bounded(dream, Duration::from_secs(40));
 
     assert!(
         !actual.timed_out,
         "dreamvm escript timed out; stderr:\n{}",
         actual.stderr
     );
-    assert_eq!(actual.code, 0, "dreamvm escript stderr:\n{}", actual.stderr);
+    assert_eq!(
+        actual.code(),
+        0,
+        "dreamvm escript stderr:\n{}",
+        actual.stderr
+    );
 
     // The exact OTP contract (asserted directly so a reference drift is caught,
     // not just a DREAM-vs-reference equality).
