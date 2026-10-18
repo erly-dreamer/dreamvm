@@ -14865,20 +14865,24 @@ impl Scheduler {
         if !self.kernel.selected_host_op_cutoff_active()
             && let Some(mut work) = self.io.port_table.take_nominated_classic_operation_cohort()
         {
-            while let Some(mut operation) = work.take_cancelled_accept() {
+            // Preserve the original one-selected-request work bound: cancel
+            // or poll its source, then restore the rest for a later turn.
+            let progress = if let Some(mut operation) = work.take_cancelled_accept() {
                 operation
                     .rollback(&mut self.io.port_table)
                     .expect("caller close rolls back the exact async child admission");
                 if let Err(incident) = operation.retire() {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
-            }
-            let progress = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                work.poll_host();
-            }));
-            self.io
-                .port_table
-                .stage_classic_operation_accepts(&mut work);
+                Ok(())
+            } else {
+                let progress =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.poll_host()));
+                if matches!(progress, Ok(true)) {
+                    self.io.port_table.stage_classic_operation_accept(&mut work);
+                }
+                progress.map(|_| ())
+            };
             if let Err(work) = self.io.port_table.restore_classic_operation_cohort(work)
                 && let Err(incident) = work.retire_after_withdrawal(&mut self.io.port_table)
             {

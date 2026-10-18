@@ -499,7 +499,7 @@ pub struct PreparedClassicOperationWork {
 }
 
 impl PreparedClassicOperationWork {
-    /// Withdraw one original ACCEPT whose caller has become terminal.
+    /// Withdraw the first selected ACCEPT only when its caller is terminal.
     /// Rollback and retirement stay with the Home after this borrow ends.
     #[doc(hidden)]
     pub fn take_cancelled_accept(&mut self) -> Option<PendingClassicAsyncAccept> {
@@ -507,14 +507,18 @@ impl PreparedClassicOperationWork {
             .operations
             .operations
             .iter()
-            .position(|operation| !operation.caller_is_live())?;
+            .position(|operation| operation.is_nominated() || !operation.caller_is_live())?;
+        if self.operations.operations[index].caller_is_live() {
+            return None;
+        }
         Some(self.operations.operations.remove(index))
     }
 
     /// Poll one nominated original source outside table and resident loans.
     /// The Home retains its existing containment around this host poll.
+    /// Returns true only when that selected record is complete.
     #[doc(hidden)]
-    pub fn poll_host(&mut self) {
+    pub fn poll_host(&mut self) -> bool {
         // The original linked-I/O drive still settles its own source before
         // this cohort poll. Do not poll that same operation a second time.
         if let Some(operation) = self
@@ -523,7 +527,9 @@ impl PreparedClassicOperationWork {
             .iter_mut()
             .find(|op| op.is_nominated())
         {
-            let _ = operation.poll_host();
+            operation.poll_host().is_ready()
+        } else {
+            false
         }
     }
 
@@ -1567,18 +1573,18 @@ impl PortTable {
         self.take_classic_operation_cohort(&port)
     }
 
-    /// Move completed original ACCEPT records into their admitted reply FIFO.
+    /// Move one completed original ACCEPT into its admitted reply FIFO.
     /// The remaining records and capacities stay in this same lent cohort.
     ///
     /// # Panics
     /// Panics if the cohort belongs to another Home.
     #[doc(hidden)]
-    pub fn stage_classic_operation_accepts(&mut self, work: &mut PreparedClassicOperationWork) {
+    pub fn stage_classic_operation_accept(&mut self, work: &mut PreparedClassicOperationWork) {
         assert!(
             Arc::ptr_eq(&self.data_notify, &work.table),
             "the original cohort stages in its admitted Home"
         );
-        while let Some(index) = work
+        if let Some(index) = work
             .operations
             .operations
             .iter()

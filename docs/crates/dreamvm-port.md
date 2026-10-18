@@ -780,11 +780,12 @@ Current-role input and single/multi-accept timer dispatch are an unfinished
 consumer cut; this custody change does not qualify FDOPEN role replacement.
 The original Live seat lends the complete operation cohort for each
 nominated ACCEPT poll, retaining its tokens, timers, reserved capacities and
-completion credits together. Caller cancellation withdraws its original
-record before host polling; completed records move to the existing reply
-FIFO before the remaining cohort is restored. Its vacant seat admits no second request cohort. Exact
-Home restoration refuses a withdrawn Port; original child rollback and
-contained retirement then release the detached cohort independently of
+completion credits together. Each scheduler turn cancels or polls only the
+first selected request, preserving the original host-work bound. A completed
+record moves to the existing reply FIFO before the remaining cohort is
+restored. Its vacant seat admits no second request cohort. Exact Home
+restoration refuses a withdrawn Port; original child rollback and contained
+retirement then release the detached cohort independently of
 the same Resource close. Current-role input dispatch is not wired yet.
 
 

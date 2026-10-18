@@ -340,15 +340,25 @@ fn installed_accept_count_preserves_refused_preparation_and_caller_cancellation(
         }
     }
     f.install(&caller);
+    f.install(&caller);
     let mut work = f.table.take_classic_async_accept_work().unwrap();
     assert!(work.operation_mut().poll_host().is_pending());
     assert!(f.table.restore_classic_async_accept_work(work).is_ok());
     f.processes.remove_process_halted(&caller);
     assert!(f.table.has_pending_messages());
-    let mut canceled = f.table.take_classic_async_accept_work().unwrap();
-    assert!(!canceled.operation_mut().caller_is_live());
-    canceled.operation_mut().rollback(&mut f.table).unwrap();
+    let mut cohort = f.table.take_nominated_classic_operation_cohort().unwrap();
+    let mut canceled = cohort.take_cancelled_accept().unwrap();
+    assert!(!canceled.caller_is_live());
+    canceled.rollback(&mut f.table).unwrap();
     canceled.retire().unwrap();
+    assert!(f.table.restore_classic_operation_cohort(cohort).is_ok());
+    count(&f.table, 1);
+    assert!(f.table.has_pending_messages());
+    let mut cohort = f.table.take_nominated_classic_operation_cohort().unwrap();
+    let mut canceled = cohort.take_cancelled_accept().unwrap();
+    canceled.rollback(&mut f.table).unwrap();
+    canceled.retire().unwrap();
+    assert!(f.table.restore_classic_operation_cohort(cohort).is_ok());
     count(&f.table, 0);
     assert!(!f.table.has_pending_messages());
     f.close();
@@ -377,8 +387,9 @@ fn accepted_deadline_completes_the_original_operation_and_credit() {
                 let nominated = notify.notified();
                 tokio::pin!(nominated);
                 nominated.as_mut().enable();
-                work.poll_host();
-                f.table.stage_classic_operation_accepts(&mut work);
+                if work.poll_host() {
+                    f.table.stage_classic_operation_accept(&mut work);
+                }
                 if f.table.classic_async_accept_front().is_some() {
                     break;
                 }
