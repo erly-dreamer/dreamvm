@@ -1,0 +1,97 @@
+//! Process-owned max-heap limits under retained data and allocation churn.
+//!
+//! These real-BEAM controls reconstruct the concrete cases recorded in the
+//! parity register. They retain the existing max-heap differential's child
+//! deadlines and engine bounds, and keep mailbox-accounting controls separate.
+
+mod support;
+
+use std::process::Command;
+use std::time::Duration;
+
+const WALL: Duration = Duration::from_secs(30);
+const MODULE: &str = "max_heap_size_policy_probe";
+
+fn compact(output: &str) -> String {
+    output
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .collect()
+}
+
+fn compare_entry(entry: &str, expected: &str) {
+    let Some(otp) = support::canonical_otp() else {
+        return;
+    };
+    let directory = support::tempdir("max-heap-policy");
+    let fixture = directory.join(format!("{MODULE}.beam"));
+    std::fs::write(&fixture, dreamvm_test_fixtures::fixture_bytes(MODULE))
+        .expect("stage only the committed max-heap policy fixture");
+
+    let mut reference = Command::new(otp.executable("erl").expect("pinned erl"));
+    reference
+        .args(["+S", "1:1", "-noshell", "-boot", "no_dot_erlang", "-pz"])
+        .arg(&directory)
+        .args([
+            "-eval",
+            &format!("io:format(\"~0p~n\", [{MODULE}:{entry}()]), halt(0)."),
+        ]);
+    let oracle = support::run_bounded(reference, WALL);
+    assert!(
+        !oracle.timed_out && oracle.status.success(),
+        "C BEAM {entry} failed: {:?}, timed out: {}\nstdout:\n{}\nstderr:\n{}",
+        oracle.status,
+        oracle.timed_out,
+        oracle.stdout,
+        oracle.stderr
+    );
+    assert_eq!(
+        compact(&oracle.stdout),
+        expected,
+        "pinned max-heap {entry} oracle changed\nstderr:\n{}",
+        oracle.stderr
+    );
+
+    let mut command = Command::new(support::dream_bin());
+    command
+        .arg("run")
+        .arg(&fixture)
+        .arg(format!("{MODULE}:{entry}/0"))
+        .env("DREAM_OTP_ROOT", otp.root())
+        .env("DREAM_SCHEDULERS", "1")
+        .env("DREAM_LOG", "off")
+        .env("RUST_LOG", "off");
+    let dream = support::run_bounded(command, WALL);
+    assert!(
+        !dream.timed_out && dream.status.success(),
+        "DREAM {entry} failed: {:?}, timed out: {}\nstdout:\n{}\nstderr:\n{}",
+        dream.status,
+        dream.timed_out,
+        dream.stdout,
+        dream.stderr
+    );
+    assert_eq!(
+        compact(&dream.stdout),
+        compact(&oracle.stdout),
+        "max-heap {entry} differs\nDREAM stderr:\n{}\nC BEAM stderr:\n{}",
+        dream.stderr,
+        oracle.stderr
+    );
+}
+
+#[test]
+fn parked_process_owned_live_data_matches_otp() {
+    compare_entry(
+        "live",
+        "[{1000,{true,alive}},{3000,{true,killed}},{4000,{true,killed}},\
+         {6000,{true,killed}},{8000,{true,killed}}]",
+    );
+}
+
+#[test]
+fn discarded_allocation_churn_matches_otp() {
+    compare_entry(
+        "churn",
+        "[{1,normal},{10,normal},{100,normal},{1000,normal}]",
+    );
+}
