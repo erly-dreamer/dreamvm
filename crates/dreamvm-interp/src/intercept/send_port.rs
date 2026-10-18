@@ -872,13 +872,48 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             (module, function, arity),
             ("inet_tcp" | "inet6_tcp" | "local_tcp", "listen", 2)
                 | ("inet_tcp" | "inet6_tcp" | "local_tcp", "connect", 3 | 4)
+                | ("gen_udp" | "inet_udp", "open", 1 | 2)
+        )
+    }
+
+    // Canonical Port calls execute these loaded wrappers; native Resource
+    // arguments retain their selected provider. The same predicate precedes
+    // wrapper admission and later selects bytecode after named call tracing.
+    pub(crate) fn is_canonical_inet_wrapper_call(
+        &self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+    ) -> bool {
+        matches!(
+            (module_name, func_name, arity),
+            ("gen_tcp" | "inet_tcp", "send", 2)
+                | ("inet_tcp", "send", 3)
                 | (
                     "gen_tcp" | "inet_tcp" | "inet6_tcp" | "local_tcp",
                     "accept",
                     1 | 2
                 )
-                | ("gen_udp" | "inet_udp", "open", 1 | 2)
-        )
+                | (
+                    "gen_tcp" | "inet_tcp" | "inet6_tcp" | "local_tcp",
+                    "recv",
+                    2 | 3
+                )
+                | (
+                    "gen_tcp" | "gen_udp" | "inet_tcp" | "inet_udp",
+                    "controlling_process",
+                    2
+                )
+        ) && self
+            .proc_ctx
+            .as_ref()
+            .and_then(|ctx| ctx.term_context)
+            .is_some_and(|terms| {
+                with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                    value.as_port().map(|port| port.is_some()).map_err(|_| ())
+                })
+                .unwrap_or(false)
+            })
     }
 
     /// Prepare canonical classic birth through the original lexical lender.

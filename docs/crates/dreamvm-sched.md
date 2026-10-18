@@ -534,6 +534,11 @@ Each source retires independently after all resident loans, and the lifecycle
 permit releases last. A published Live seat follows canonical owner close
 rather than unpublished rollback.
 
+Canonical TCP accept and receive execute their loaded wrappers and original
+Port Home request/token protocol. The classic birth materialization purpose
+no longer captures a separate weak-listener accept plan or acceptance worker.
+Native Resource operations retain their existing native context.
+
 Classic socket birth uses the existing materialization seat for the original
 port request, canonical admission, lifecycle permit and original worker or completed
 source. The admission alone retains the original birth activity token. Existing

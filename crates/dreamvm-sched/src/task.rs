@@ -2602,9 +2602,17 @@ impl PendingResidentOrdinarySendTrace {
         recipe: dreamvm_process::ResidentSendTraceRecipe,
     ) -> Self {
         if route.program.is_some() {
-            Self::Filter { route, recipe, evaluation: None }
+            Self::Filter {
+                route,
+                recipe,
+                evaluation: None,
+            }
         } else {
-            Self::Recipe { tracer: route.destination, recipe, flags: route.flags }
+            Self::Recipe {
+                tracer: route.destination,
+                recipe,
+                flags: route.flags,
+            }
         }
     }
 
@@ -4922,14 +4930,6 @@ pub(crate) struct PendingResidentClassicBirth {
 }
 
 pub(crate) enum PendingResidentClassicBirthPhase {
-    /// Resolve the original global weak listener after the invoking lease.
-    AcceptAdmission {
-        listener: dreamvm_term::Port,
-        timeout: Option<u64>,
-        backend_override: Option<dreamvm_bif_inet::ClassicTcpFamily>,
-        context: dreamvm_bif_inet::ClassicBirthContext,
-        registry: std::sync::Arc<dreamvm_bif_inet::TcpRegistry>,
-    },
     Admission(dreamvm_bif_inet::ClassicBirthPlan),
     Failure {
         failure: dreamvm_bif_inet::ClassicBirthFailure,
@@ -5116,23 +5116,6 @@ impl PendingResidentClassicBirth {
         }
         let phase = std::mem::replace(&mut self.phase, PendingResidentClassicBirthPhase::Withdrawn);
         let sources = match phase {
-            PendingResidentClassicBirthPhase::AcceptAdmission {
-                listener,
-                context,
-                registry,
-                ..
-            } => {
-                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                    || drop(listener)
-                )));
-                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                    || drop(context)
-                )));
-                retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                    || drop(registry)
-                )));
-                None
-            }
             PendingResidentClassicBirthPhase::Admission(plan) => {
                 retire!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     || drop(plan)
@@ -5241,17 +5224,16 @@ impl PendingResidentClassicBirth {
         first.map_or(Ok(()), Err)
     }
 
-    /// Stop an outstanding socket wait before postlease rollback. Atomic-only
-    /// cooperative cancellation cannot wake an infinite accept, so abort the
-    /// same original runtime task as well. Its source drops on the worker.
+    /// Stop an outstanding socket wait before postlease rollback. Abort the
+    /// same original runtime task as well as signalling cooperative cancellation.
+    /// Its source drops on that worker.
     #[allow(dead_code, reason = "kernel classic birth cancellation is joined next")]
     pub(crate) fn cancel_worker(&self) {
         match &self.phase {
             PendingResidentClassicBirthPhase::Running { worker, .. }
             | PendingResidentClassicBirthPhase::Completed { worker, .. }
             | PendingResidentClassicBirthPhase::Published { worker, .. } => worker.abort(),
-            PendingResidentClassicBirthPhase::AcceptAdmission { .. }
-            | PendingResidentClassicBirthPhase::Admission(_)
+            PendingResidentClassicBirthPhase::Admission(_)
             | PendingResidentClassicBirthPhase::Failure { .. }
             | PendingResidentClassicBirthPhase::Rejected { .. }
             | PendingResidentClassicBirthPhase::Withdrawn => {}

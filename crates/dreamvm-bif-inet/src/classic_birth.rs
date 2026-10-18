@@ -356,13 +356,6 @@ impl ClassicBirthPlan {
         }
     }
 
-    /// Parse the original accept timeout with the current selected provider law.
-    ///
-    /// # Errors
-    /// Returns the existing selected provider validation or host-context failure.
-    pub fn accept_timeout(args: BifArgs<'_>, index: usize) -> Result<Option<u64>, ExceptionSpec> {
-        crate::tcp::classic_tcp_accept_timeout(args, index)
-    }
     /// Parse `gen_udp` or `inet_udp` open arguments without opening the socket.
     ///
     /// # Errors

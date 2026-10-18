@@ -3042,7 +3042,7 @@ impl ProcessKernel {
                     term_lease,
                     dreamvm_term::RegionSetCollectionKind::Full,
                     min_heap_size,
-                    0,
+                    dreamvm_gc::ProcessRegionCollectionCapacity::default(),
                     |admission| {
                         let inventory = inventory.admit(admission)?;
                         let (roots, zero, post_collection) =
@@ -3216,7 +3216,7 @@ impl ProcessKernel {
                         term_lease,
                         dreamvm_term::RegionSetCollectionKind::Full,
                         min_heap_size,
-                        0,
+                        dreamvm_gc::ProcessRegionCollectionCapacity::default(),
                         |admission| {
                             let (roots, zero) = admit_native_selected_process_roots(
                                 process,

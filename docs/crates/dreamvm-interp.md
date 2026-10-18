@@ -3234,8 +3234,12 @@ the shared MFA funnel, after genuine wrapper readiness, same-IP call tracing
 and route-specific entry preparation. Direct inet_tcp and inet_udp aliases
 use the same qualification. The loaded `local_tcp` wrapper enters the same
 birth through a typed Unix family after its function-head guards; rejected
-heads keep their loaded BEAM exception frames. Classic Port accept retains its
-original table identity; native Resource accept remains with its typed provider.
+heads keep their loaded BEAM exception frames. Canonical Port accept and
+receive use the loaded wrappers and current inet_db backend datum, including
+wrapper admission before tracing and undefined-module behavior. Their raw
+requests use the original Port operation bank; the superseded direct classic
+accept admission is deleted. Native Resource accept and receive retain their
+typed providers.
 Canonical Port UDP sends run the loaded OTP ancillary and caller-tag encoder before
 the existing port command purpose. Dynamic apply and external fun calls use
 this same funnel. No alternate classic birth registry is published.

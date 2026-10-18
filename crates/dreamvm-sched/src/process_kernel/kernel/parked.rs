@@ -1678,7 +1678,7 @@ impl ProcessKernel {
                         term_lease,
                         kind,
                         min_heap_size,
-                        0,
+                        dreamvm_gc::ProcessRegionCollectionCapacity::default(),
                         |admission| {
                             let inventory = inventory.admit(admission)?;
                             let excluded_roots = message_queue_data_off_heap
@@ -2649,8 +2649,8 @@ impl ProcessKernel {
                 let message_queue_data_off_heap =
                     resident.process().flags.message_queue_data_off_heap;
                 let current_stack_words = task.interp.stack_words;
-                let reserved_young_words = current_stack_words
-                    .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
+                let reserved_young_words =
+                    current_stack_words.saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
                 debug_assert_eq!(requested_mode, mode);
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let root_plan = RootCountPlan::running(
@@ -2694,7 +2694,10 @@ impl ProcessKernel {
                         &capability,
                         kind,
                         min_heap_size,
-                        reserved_young_words,
+                        dreamvm_gc::ProcessRegionCollectionCapacity::new(
+                            reserved_young_words,
+                            reserved_young_words,
+                        ),
                         |admission| {
                             let inventory = inventory.admit(admission)?;
                             let excluded_roots = message_queue_data_off_heap

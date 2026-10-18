@@ -2349,8 +2349,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 unreachable!("a retained command always enters its originally bound Home")
             }
             recipe @ (dreamvm_interp::ResidentPortCallRecipe::ClassicBirth(_)
-            | dreamvm_interp::ResidentPortCallRecipe::ClassicBirthFailure(_)
-            | dreamvm_interp::ResidentPortCallRecipe::ClassicAccept { .. }) => {
+            | dreamvm_interp::ResidentPortCallRecipe::ClassicBirthFailure(_)) => {
                 if task.pending_resident_materialization.try_admit().is_err() {
                     return Ok(RunningSelectedPortSettlement::Retry {
                         request: pending_request.take().restore_recipe(recipe),
@@ -2363,34 +2362,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                     dreamvm_interp::ResidentPortCallRecipe::ClassicBirthFailure(failure) => {
                         Phase::Failure { failure }
-                    }
-                    dreamvm_interp::ResidentPortCallRecipe::ClassicAccept {
-                        listener,
-                        timeout,
-                        backend_override,
-                    } => {
-                        // Capture the original attributed caller before leaving its lease.
-                        // The restored purpose resolves the global weak listener locator.
-                        match (
-                            dreamvm_bif_inet::ClassicBirthContext::capture(),
-                            dreamvm_bif_inet::snapshot_current_tcp_registry(),
-                        ) {
-                            (Ok(context), Some(registry)) => Phase::AcceptAdmission {
-                                listener,
-                                timeout,
-                                backend_override,
-                                context,
-                                registry,
-                            },
-                            (Err(failure), _) => Phase::Failure {
-                                failure: dreamvm_bif_inet::ClassicBirthFailure::Raise(failure),
-                            },
-                            (Ok(_), None) => Phase::Failure {
-                                failure: dreamvm_bif_inet::ClassicBirthFailure::Raise(
-                                    dreamvm_bif_traits::ExceptionSpec::RustPanic,
-                                ),
-                            },
-                        }
                     }
                     _ => unreachable!("only original classic recipes enter this arm"),
                 };

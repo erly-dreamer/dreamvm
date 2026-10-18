@@ -178,40 +178,6 @@ pub fn prepare_classic_birth_recipe(
         ("gen_udp", "open", 1 | 2) | ("inet_udp", "open", 1 | 2) => {
             ClassicBirthPlan::udp_open(args, arity, module == "inet_udp").map(Some)
         }
-        ("gen_tcp" | "inet_tcp" | "inet6_tcp" | "local_tcp", "accept", 1 | 2) => {
-            let listener = match args.with_term_ref(0, |value| value.as_port()) {
-                Ok(Ok(Some(port))) => port,
-                Ok(Ok(None)) => return None,
-                _ => {
-                    return Some(ResidentPortCallRecipe::ClassicBirthFailure(
-                        ClassicBirthFailure::Raise(ExceptionSpec::RustPanic),
-                    ));
-                }
-            };
-            let timeout = if arity == 2 {
-                match ClassicBirthPlan::accept_timeout(args, 1) {
-                    Ok(timeout) => timeout,
-                    Err(error) => {
-                        return Some(ResidentPortCallRecipe::ClassicBirthFailure(
-                            ClassicBirthFailure::Raise(error),
-                        ));
-                    }
-                }
-            } else {
-                None
-            };
-            let backend_override = match module {
-                "inet_tcp" => Some(ClassicTcpFamily::Inet),
-                "inet6_tcp" => Some(ClassicTcpFamily::Inet6),
-                "local_tcp" => Some(ClassicTcpFamily::Local),
-                _ => None,
-            };
-            return Some(ResidentPortCallRecipe::ClassicAccept {
-                listener,
-                timeout,
-                backend_override,
-            });
-        }
         _ => return None,
     };
     match parsed {
@@ -237,13 +203,6 @@ pub enum ResidentPortCallRecipe {
     /// Parsed dormant classic socket birth. The original X-prefix remains rooted
     /// until the scheduler admits its canonical seat and publishes the result.
     ClassicBirth(dreamvm_bif_inet::ClassicBirthPlan),
-    /// Accept retains the canonical identity until the owning table supplies its
-    /// exact listener backing. Timeout syntax is already validated lexically.
-    ClassicAccept {
-        listener: dreamvm_term::Port,
-        timeout: Option<u64>,
-        backend_override: Option<dreamvm_bif_inet::ClassicTcpFamily>,
-    },
     /// Source-free parse failure, built by the original selected port terminal.
     ClassicBirthFailure(dreamvm_bif_inet::ClassicBirthFailure),
     /// A fully decoded rootless terminal, with no port-table body.

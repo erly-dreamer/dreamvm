@@ -16711,32 +16711,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return FallThrough;
         }
 
-        // Canonical Port sends and owner handover retain the loaded wrappers:
+        // Canonical Port send, accept, receive and owner handover retain the
+        // loaded wrappers and original raw request/token bank:
         // inet_db selects the backend, prim_inet emits the original driver
         // command, and inet owns receive flushing plus port_connect/unlink.
         // Native Resource sockets keep their selected provider unchanged.
-        let canonical_inet_wrapper = matches!(
-            (module_name, func_name, arity),
-            ("gen_tcp" | "inet_tcp", "send", 2)
-                | ("inet_tcp", "send", 3)
-                | (
-                    "gen_tcp" | "gen_udp" | "inet_tcp" | "inet_udp",
-                    "controlling_process",
-                    2
-                )
-        );
-        if canonical_inet_wrapper
-            && self
-                .proc_ctx
-                .as_ref()
-                .and_then(|ctx| ctx.term_context)
-                .is_some_and(|terms| {
-                    with_selected_resident_term(terms, self.process.x_regs[0], |value| {
-                        value.as_port().map(|port| port.is_some()).map_err(|_| ())
-                    })
-                    .unwrap_or(false)
-                })
-        {
+        if self.is_canonical_inet_wrapper_call(module_name, func_name, arity) {
             return FallThrough;
         }
 
@@ -17052,10 +17032,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     process_bif_target_requires_wrapper(table, idx, module_name)
                 })
         };
-        // Direct inet_tcp aliases have no static native slot. They still
-        // require the same genuine wrapper load before canonical birth.
+        // Direct inet_tcp aliases have no static native slot. Canonical Port
+        // wrappers likewise require their genuine loaded body; an absent
+        // module cannot fall back to a native Resource implementation.
         let requires_wrapper = requires_wrapper
-            || Self::is_direct_classic_birth_target(module_name, function_name, arity);
+            || Self::is_direct_classic_birth_target(module_name, function_name, arity)
+            || self.is_canonical_inet_wrapper_call(module_name, function_name, arity);
         if !requires_wrapper {
             return None;
         }

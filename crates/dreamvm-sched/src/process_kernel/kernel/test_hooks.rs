@@ -274,7 +274,7 @@ impl ProcessKernel {
             let commit = lexical.consume(|capability| resident.with_running_root_inventory(task, x, y, plan, |lease, inventory| {
                 let mut zero = None;
                 let commit = heap.collect_with_region_root_inventory_and_max_heap_semantics_lexical(
-                    lease, &capability, dreamvm_term::RegionSetCollectionKind::Full, minimum, reserve,
+                    lease, &capability, dreamvm_term::RegionSetCollectionKind::Full, minimum, dreamvm_gc::ProcessRegionCollectionCapacity::new(reserve, reserve),
                     |admission| {
                         let inventory = inventory.admit(admission)?;
                         let (roots, retained, post) = inventory.into_process_region_collection_parts();

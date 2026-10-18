@@ -2346,14 +2346,6 @@ fn selected_tcp_accept_terminal<'call>(
     }
 }
 
-pub(crate) fn classic_tcp_accept_timeout(
-    args: BifArgs<'_>,
-    index: usize,
-) -> Result<Option<u64>, ExceptionSpec> {
-    args.with_term_ref(index, selected_tcp_accept_timeout)
-        .map_err(|_| ExceptionSpec::RustPanic)?
-}
-
 fn selected_tcp_accept_timeout(value: TermRef<'_>) -> Result<Option<u64>, ExceptionSpec> {
     if let Some(ms) = value.as_small() {
         return u64::try_from(ms)

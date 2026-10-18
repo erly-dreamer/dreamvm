@@ -6987,7 +6987,7 @@ fn taskless_collection_requires_absent_native_owners() {
                     state.term_domain_lease(),
                     dreamvm_term::RegionSetCollectionKind::Minor,
                     min_heap_size,
-                    0,
+                    dreamvm_gc::ProcessRegionCollectionCapacity::default(),
                     |admission| {
                         let inventory = inventory.admit(admission)?;
                         let (roots, zero_roots, refresh) =
@@ -7251,7 +7251,7 @@ fn message_trace_banks_resume_independent_comparisons_after_collection() {
                     state.term_domain_lease(),
                     dreamvm_term::RegionSetCollectionKind::Full,
                     min_heap_size,
-                    0,
+                    dreamvm_gc::ProcessRegionCollectionCapacity::default(),
                     |admission| {
                         let inventory = inventory.admit(admission)?;
                         let (roots, zero, refresh) =
