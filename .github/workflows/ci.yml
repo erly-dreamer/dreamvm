@@ -216,9 +216,9 @@ jobs:
             execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_binary_match_context_only_root_retains_exact_lease
             execution_word::region_set::storage::tests::binary::fitting_binary_context_build_preserves_roots_reserve_and_refusal
             execution_word::region_set::storage::tests::binary::active_writable_current_append_relocates_before_infallible_mutation_and_conserves_faults
-            execution_word::region_set::storage::tests::fused_tuple_update_charges_only_new_binary_descriptors
-            execution_word::region_set::storage::tests::activated_empty_map_import_reuses_its_exact_literal_alias
-            execution_word::region_set::storage::tests::activated_direct_literal_graph_appends_without_relocating_retained_roots
+            execution_word::region_set::storage::tests::imported_build::fused_tuple_update_charges_only_new_binary_descriptors
+            execution_word::region_set::storage::tests::imported_build::activated_empty_map_import_reuses_its_exact_literal_alias
+            execution_word::region_set::storage::tests::imported_build::activated_direct_literal_graph_appends_without_relocating_retained_roots
             execution_word::region_set::storage::tests::retained_binary_range_preserves_captured_backing_and_checked_copy_policy
             execution_word::region_set::storage::tests::retained_binary_range_keeps_small_native_source_until_plan_retirement
             execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_binary_relocation_and_fault_rollback_preserve_lease_authority

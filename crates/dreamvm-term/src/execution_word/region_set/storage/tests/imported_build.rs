@@ -1,0 +1,4794 @@
+//! Imported term build tests.
+
+use super::*;
+
+#[test]
+fn fused_module_literal_preparation_is_move_only_and_thread_bound() {
+    let _ = <PhantomData<PreparedModuleLiteralTermBuild> as AmbiguousIfClone<_>>::proof;
+    let _ = <PhantomData<PreparedModuleLiteralTermBuild> as AmbiguousIfSend<_>>::proof;
+    let _ = <PhantomData<PreparedModuleLiteralTermBuild> as AmbiguousIfSync<_>>::proof;
+}
+
+#[test]
+fn fused_tuple_update_charges_only_new_binary_descriptors() {
+    for build_binary in [false, true] {
+        let domain = Domain::new();
+        let fixture = binary_graph_fixture(&domain);
+        let mut owner = fixture.owner;
+        let mut roots = fixture.roots;
+        if !build_binary {
+            let descriptor = LiveB5Source::open(&owner).unwrap().descriptor;
+            let grown = match owner.grow_stopped(
+                roots,
+                B5Growth {
+                    young_capacity: descriptor.young_len + 16,
+                    old_capacity: descriptor.old_capacity,
+                    cold_capacity: descriptor.cold_capacity,
+                },
+            ) {
+                Ok(grown) => grown,
+                Err(failure) => panic!("fixture growth refused: {:?}", failure.rejection),
+            };
+            owner = grown.owner;
+            roots = grown.roots;
+        }
+        let before = owner_projection_state(&owner);
+        let base = owner.scan_binary_vheap(&roots).unwrap();
+        assert_eq!(base.young_words, 128);
+        assert_eq!(base.old_words, 128);
+        let make_plan = |local: bool| {
+            PreparedTermBuildPlan::build(2, |builder, roots| {
+                let source = builder.existing(roots.get(0).unwrap())?;
+                let old_binary = builder.existing(roots.get(1).unwrap())?;
+                let updated = builder.tuple_update(source, 4, &[(3, old_binary)])?;
+                let result = if build_binary {
+                    let binary = builder.binary(OwnedBinaryBytes::from_vec(vec![0x73; 128]))?;
+                    builder.tuple(&[updated, binary])?
+                } else {
+                    updated
+                };
+                builder.select_result(result)
+            })
+            .unwrap()
+            .prepare_same_vm_native_record_term_build(
+                crate::PreparedModuleLiteralValueBatch::empty(),
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                TermBuildRootMap::from_complete_inventory_ordinals(
+                    if local { 2 } else { roots.len() },
+                    if local {
+                        Box::new([0, 1])
+                    } else {
+                        Box::new([0, 3])
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        if !build_binary {
+            for fault in [
+                OwnedTermImportBatchFaultPoint::BeforeOutputScratch,
+                OwnedTermImportBatchFaultPoint::BeforeSourceTransitScratch,
+                OwnedTermImportBatchFaultPoint::AfterCumulativeLayout,
+                OwnedTermImportBatchFaultPoint::Copy(
+                    FragmentHeapCopyFaultPoint::AfterCandidateValidation,
+                ),
+                OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::BeforeFinalMatch),
+                OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::BeforeSwap),
+            ] {
+                let refused = owner.install_prepared_same_vm_module_literal_term_build_with_fault(
+                    &domain.lease,
+                    roots.clone(),
+                    make_plan(false),
+                    RegionSetFragmentInstallVHeapBase {
+                        young_binary_words: base.young_words,
+                        old_binary_words: base.old_words,
+                    },
+                    fault,
+                );
+                assert!(
+                    refused.is_err(),
+                    "fitting transaction must refuse at {fault:?}"
+                );
+                assert_eq!(owner_projection_state(&owner), before);
+                assert_eq!(owner.scan_binary_vheap(&roots).unwrap(), base);
+            }
+        }
+        let prepared = if build_binary {
+            let local = [roots[0], roots[3]];
+            let mut pending = match owner.try_install_prepared_record_build(
+                &domain.lease,
+                &local,
+                make_plan(true),
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: base.young_words,
+                    old_binary_words: base.old_words,
+                },
+                |_| {},
+            ) {
+                Ok(Err(pending)) => pending,
+                Ok(Ok(_)) => panic!("a new binary must retain the record cohort for inventory"),
+                Err((_, rejection)) => panic!("local record attempt refused: {rejection:?}"),
+            };
+            assert_eq!(owner_projection_state(&owner), before);
+            assert!(matches!(
+                pending.rebind_record_roots(
+                    &local,
+                    &roots,
+                    TermBuildRootMap::from_complete_inventory_ordinals(roots.len(), Box::new([0]),)
+                        .unwrap(),
+                ),
+                Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
+            ));
+            let mut wrong = roots.to_vec();
+            wrong[3] = ExecutionWord::small(97).unwrap();
+            assert!(matches!(
+                pending.rebind_record_roots(
+                    &local,
+                    &wrong,
+                    TermBuildRootMap::from_complete_inventory_ordinals(
+                        roots.len(),
+                        Box::new([0, 3]),
+                    )
+                    .unwrap(),
+                ),
+                Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
+            ));
+            assert_eq!(owner_projection_state(&owner), before);
+            assert_eq!(owner.scan_binary_vheap(&roots).unwrap(), base);
+            pending
+                .rebind_record_roots(
+                    &local,
+                    &roots,
+                    TermBuildRootMap::from_complete_inventory_ordinals(
+                        roots.len(),
+                        Box::new([0, 3]),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            pending
+        } else {
+            make_plan(false)
+        };
+        let commit = owner
+            .install_prepared_same_vm_module_literal_term_build(
+                &domain.lease,
+                roots.clone(),
+                prepared,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: base.young_words,
+                    old_binary_words: base.old_words,
+                },
+            )
+            .unwrap();
+        if !build_binary {
+            let after = owner_projection_state(&owner);
+            assert_eq!(after.base_address, before.base_address);
+            assert_eq!(after.requested_bytes, before.requested_bytes);
+            assert_eq!(after.descriptors, before.descriptors);
+            assert_eq!(after.descriptor.cold_len, before.descriptor.cold_len);
+            assert_eq!(after.descriptor.young_len, before.descriptor.young_len + 5);
+            assert_eq!(commit.rewritten_existing_roots, roots);
+        } else {
+            assert_ne!(
+                owner_projection_state(&owner).base_address,
+                before.base_address
+            );
+        }
+        let added = if build_binary { 16 } else { 0 };
+        assert_eq!(
+            commit.report.replacement_young_binary_words,
+            base.young_words + added
+        );
+        assert_eq!(commit.report.replacement_old_binary_words, base.old_words);
+        assert_eq!(commit.report.imported_young_binary_words, 0);
+        let reachable = owner.scan_binary_vheap(&[commit.exported_root]).unwrap();
+        assert_eq!(reachable.young_words, base.young_words + added);
+        assert_eq!(reachable.old_words, base.old_words);
+        assert_eq!(reachable.young_leases, 1 + usize::from(build_binary));
+        assert_eq!(reachable.old_leases, 1);
+        owner
+            .with_owner_term_ref(commit.exported_root, |result| {
+                if build_binary {
+                    result
+                        .with_tuple_element(1, |binary| {
+                            assert_eq!(
+                                binary.copy_aligned_bitstring_bytes().unwrap().unwrap(),
+                                vec![0x73; 128]
+                            );
+                        })
+                        .unwrap()
+                        .unwrap();
+                } else {
+                    assert_eq!(result.tuple_arity().unwrap(), Some(4));
+                    result
+                        .with_tuple_element(0, |binary| {
+                            assert_eq!(
+                                binary.copy_aligned_bitstring_bytes().unwrap().unwrap(),
+                                vec![0x5a; 128]
+                            );
+                        })
+                        .unwrap()
+                        .unwrap();
+                    result
+                        .with_tuple_element(3, |binary| {
+                            assert_eq!(
+                                binary.copy_aligned_bitstring_bytes().unwrap().unwrap(),
+                                vec![0x5a; 256]
+                            );
+                        })
+                        .unwrap()
+                        .unwrap();
+                }
+            })
+            .unwrap();
+        if !build_binary {
+            let local = [roots[0], roots[3]];
+            let before_append = owner_projection_state(&owner);
+            let appended = match owner.try_install_prepared_record_build(
+                &domain.lease,
+                &local,
+                make_plan(true),
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: base.young_words,
+                    old_binary_words: base.old_words,
+                },
+                |_| {},
+            ) {
+                Ok(Ok(commit)) => commit,
+                Ok(Err(_)) => panic!("the fitting local record must append"),
+                Err((_, rejection)) => panic!("local record append refused: {rejection:?}"),
+            };
+            let after_append = owner_projection_state(&owner);
+            assert_eq!(after_append.base_address, before_append.base_address);
+            assert_eq!(after_append.requested_bytes, before_append.requested_bytes);
+            assert_eq!(
+                after_append.descriptor.cold_len,
+                before_append.descriptor.cold_len
+            );
+            assert!(appended.rewritten_existing_roots.is_none());
+            assert_eq!(appended.replacement_young_binary_words, base.young_words);
+            assert_eq!(appended.replacement_old_binary_words, base.old_words);
+            let mut alias = ExecutionWord::nil();
+            owner
+                .project_owner_tuple_element_into(appended.exported_root, 3, &mut alias)
+                .unwrap();
+            assert_eq!(
+                alias, local[1],
+                "the old binary stays an exact physical alias"
+            );
+            assert_eq!(owner.scan_binary_vheap(&roots).unwrap(), base);
+        }
+        owner.close();
+    }
+}
+
+#[test]
+fn native_record_term_build_publishes_metadata_and_fields_together() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+        let module = builder.atom(Atom::known("record_builder_module"))?;
+        let name = builder.atom(Atom::known("record_builder_name"))?;
+        let field_name = builder.atom(Atom::known("record_builder_field"))?;
+        let field_value = builder.small(29)?;
+        let record = builder.native_record(module, name, true, &[(field_name, field_value)])?;
+        builder.select_result(record)
+    })
+    .unwrap();
+    let root_map = TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap();
+    let prepared = plan
+        .prepare_same_vm_native_record_term_build(
+            crate::PreparedModuleLiteralValueBatch::empty(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            root_map,
+        )
+        .unwrap();
+    let commit = owner
+        .install_prepared_same_vm_module_literal_term_build(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let DecodedExecutionWord::External(reference) = commit.exported_root.decode().unwrap() else {
+        panic!("a native record term build publishes one cold descriptor");
+    };
+    let descriptor = owner
+        .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+        .unwrap();
+    let ResidentDescriptorView::NativeRecord(record) =
+        owner.project_descriptor(descriptor).unwrap()
+    else {
+        panic!("the published descriptor retains native-record kind");
+    };
+    assert_eq!(record.module.atom().as_str(), "record_builder_module");
+    assert_eq!(record.name.atom().as_str(), "record_builder_name");
+    assert!(record.is_exported);
+    assert_eq!(
+        record.field_names[0].atom().as_str(),
+        "record_builder_field"
+    );
+    assert_eq!(
+        record.children.slots.as_ref(),
+        [ExecutionWord::small(29).unwrap()]
+    );
+    let lexical = RegionSetTermRef {
+        owner: &owner,
+        word: commit.exported_root,
+        source: None,
+        _thread_bound: PhantomData,
+    };
+    assert_eq!(
+        lexical
+            .with_native_record_field(&Atom::known("record_builder_field"), |field| {
+                field.as_small()
+            })
+            .unwrap(),
+        Some(Some(29))
+    );
+    assert!(
+        lexical
+            .with_native_record_field(&Atom::known("missing"), |_| ())
+            .unwrap()
+            .is_none()
+    );
+    owner.close();
+}
+
+#[test]
+fn fitting_float_term_tail_preserves_aliases_and_capacity_miss() {
+    let domain = Domain::new();
+    let make_plan = || {
+        PreparedTermBuildPlan::build(0, |builder, _| {
+            let float = builder.float(-1.25)?;
+            let tuple = builder.tuple(&[float, float])?;
+            builder.select_result(tuple)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap()
+    };
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(matches!(
+            PreparedTermBuildPlan::build(0, |builder, _| {
+                let float = builder.float(value)?;
+                builder.select_result(float)
+            }),
+            Err(RegionSetTermBuildRejection::Capacity)
+        ));
+    }
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let before = owner_projection_state(&owner);
+    let plan = match owner.try_install_prepared_term_tail_build(
+        &domain.lease,
+        &[],
+        make_plan(),
+        RegionSetFragmentInstallVHeapBase::default(),
+    ) {
+        Ok(Err(plan)) => plan,
+        Ok(Ok(_)) => panic!("an empty owner cannot append the compound float"),
+        Err((_, rejection)) => panic!("float append refusal: {rejection:?}"),
+    };
+    assert_eq!(owner_projection_state(&owner), before);
+    let grown = owner
+        .grow_stopped_inner(
+            Some(&domain.lease),
+            Box::new([]),
+            B5Growth {
+                young_capacity: 16,
+                old_capacity: 0,
+                cold_capacity: 2,
+            },
+            RelocationFaultSelector::default(),
+        )
+        .unwrap_or_else(|failure| panic!("float reserve: {:?}", failure.rejection));
+    owner = grown.owner;
+    let before = owner_projection_state(&owner);
+    let commit = match owner.try_install_prepared_term_tail_build(
+        &domain.lease,
+        &[],
+        plan,
+        RegionSetFragmentInstallVHeapBase::default(),
+    ) {
+        Ok(Ok(commit)) => commit,
+        Ok(Err(_)) => panic!("reserved float and tuple must append"),
+        Err((_, rejection)) => panic!("reserved float refusal: {rejection:?}"),
+    };
+    assert!(commit.rewritten_existing_roots.is_none());
+    assert_eq!(
+        owner_projection_state(&owner).base_address,
+        before.base_address
+    );
+    owner
+        .with_owner_term_ref(commit.exported_root, |term| {
+            let first = term
+                .with_tuple_element(0, |field| {
+                    assert_eq!(field.exact_f64().unwrap(), Some(-1.25));
+                    field.word
+                })
+                .unwrap()
+                .unwrap();
+            let second = term
+                .with_tuple_element(1, |field| {
+                    assert_eq!(field.exact_f64().unwrap(), Some(-1.25));
+                    field.word
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(first, second);
+        })
+        .unwrap();
+    owner.close();
+}
+
+#[test]
+fn fitting_native_record_term_tail_preserves_roots_and_field_aliases() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let seed = PreparedTermBuildPlan::build(0, |builder, _| {
+        let value = builder.small(29)?;
+        let tuple = builder.tuple(&[value])?;
+        builder.select_result(tuple)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let seed = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            seed,
+        )
+        .unwrap();
+    let mut roots = vec![seed.exported_root];
+    let make_plan = |mixed| {
+        PreparedTermBuildPlan::build(1, |builder, local| {
+            let module = builder.atom(Atom::known("record_builder_module"))?;
+            let name = builder.atom(Atom::known("record_builder_name"))?;
+            let field = builder.atom(Atom::known("record_builder_field"))?;
+            let nested_field = builder.atom(Atom::known("record_builder_nested"))?;
+            let alias = builder.existing(local.get(0).unwrap())?;
+            let nested = if mixed {
+                builder.tuple(&[alias])?
+            } else {
+                alias
+            };
+            let record = builder.native_record(
+                module,
+                name,
+                true,
+                &[(field, alias), (nested_field, nested)],
+            )?;
+            builder.select_result(record)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |atom: Atom| -> Result<AtomIndex, core::convert::Infallible> {
+                Ok(crate::atom_registry::intern_atom(&atom))
+            },
+            TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+        )
+        .unwrap()
+    };
+    // The third ordinary record grows the exhausted directory to four
+    // slots and backs its remaining slot with typed record space.
+    for _ in 0..3 {
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                roots.clone().into_boxed_slice(),
+                RegionSetFragmentInstallVHeapBase::default(),
+                make_plan(false),
+            )
+            .unwrap();
+        if let Some(rewritten) = commit.rewritten_existing_roots {
+            roots = rewritten.into_vec();
+        }
+        roots.push(commit.exported_root);
+    }
+    let before = owner_projection_state(&owner);
+    assert_eq!(before.descriptor.cold_len, 3);
+    assert_eq!(before.descriptor.cold_capacity, 4);
+    let original_roots = roots.clone();
+    let commit = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            roots.into_boxed_slice(),
+            RegionSetFragmentInstallVHeapBase::default(),
+            make_plan(true),
+        )
+        .unwrap();
+    let after = owner_projection_state(&owner);
+    assert_eq!(after.base_address, before.base_address);
+    assert_eq!(after.requested_bytes, before.requested_bytes);
+    assert!(commit.rewritten_existing_roots.is_none());
+    assert_eq!(after.descriptor.cold_len, 4);
+    let DecodedExecutionWord::External(reference) = commit.exported_root.decode().unwrap() else {
+        panic!("a native record retains its cold descriptor");
+    };
+    let descriptor = owner
+        .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+        .unwrap();
+    let ResidentDescriptorView::NativeRecord(record) =
+        owner.project_descriptor(descriptor).unwrap()
+    else {
+        panic!("the fitting build retains native-record metadata");
+    };
+    assert_eq!(record.module.atom().as_str(), "record_builder_module");
+    assert_eq!(record.name.atom().as_str(), "record_builder_name");
+    assert!(record.is_exported);
+    assert_eq!(
+        record.field_names[0].atom().as_str(),
+        "record_builder_field"
+    );
+    assert_eq!(
+        record.field_names[1].atom().as_str(),
+        "record_builder_nested"
+    );
+    assert_eq!(record.children.slots[0], original_roots[0]);
+    let nested = record.children.slots[1];
+    let mut alias = ExecutionWord::nil();
+    owner
+        .project_owner_tuple_element_into(nested, 0, &mut alias)
+        .unwrap();
+    assert_eq!(alias, original_roots[0]);
+    for root in original_roots {
+        owner.with_owner_term_ref(root, |_| ()).unwrap();
+    }
+    owner.close();
+}
+
+#[test]
+fn native_record_field_batch_projection_is_atomic_and_ordered() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+        let module = builder.atom(Atom::known("record_projection_module"))?;
+        let name = builder.atom(Atom::known("record_projection_name"))?;
+        let left = builder.atom(Atom::known("left"))?;
+        let right = builder.atom(Atom::known("right"))?;
+        let first = builder.small(11)?;
+        let second = builder.small(29)?;
+        let record =
+            builder.native_record(module, name, false, &[(left, first), (right, second)])?;
+        builder.select_result(record)
+    })
+    .unwrap();
+    let prepared = plan
+        .prepare_same_vm_native_record_term_build(
+            crate::PreparedModuleLiteralValueBatch::empty(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+    let commit = owner
+        .install_prepared_same_vm_module_literal_term_build(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let left = atom_registry::intern_atom(&Atom::known("left"));
+    let right = atom_registry::intern_atom(&Atom::known("right"));
+    let missing = atom_registry::intern_atom(&Atom::known("missing"));
+    let mut outputs = [
+        ExecutionWord::small(71).unwrap(),
+        ExecutionWord::small(73).unwrap(),
+    ];
+    assert!(
+        owner
+            .project_owner_native_record_fields_into(
+                commit.exported_root,
+                &[right.clone(), left.clone()],
+                &mut outputs,
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        outputs,
+        [
+            ExecutionWord::small(29).unwrap(),
+            ExecutionWord::small(11).unwrap(),
+        ]
+    );
+
+    let unchanged = [
+        ExecutionWord::small(79).unwrap(),
+        ExecutionWord::small(83).unwrap(),
+    ];
+    outputs = unchanged;
+    assert!(
+        !owner
+            .project_owner_native_record_fields_into(
+                commit.exported_root,
+                &[left.clone(), missing.clone()],
+                &mut outputs,
+            )
+            .unwrap()
+    );
+    assert_eq!(outputs, unchanged);
+
+    let mut field_output = ExecutionWord::small(89).unwrap();
+    assert_eq!(
+        owner
+            .project_owner_native_record_field_into(
+                commit.exported_root,
+                &RegionSetNativeRecordFieldIdentity::Local(atom_registry::intern_atom(
+                    &Atom::known("record_projection_name"),
+                )),
+                &left,
+                &mut field_output,
+            )
+            .unwrap(),
+        RegionSetNativeRecordFieldProjection::Matched,
+    );
+    assert_eq!(field_output, ExecutionWord::small(11).unwrap());
+
+    field_output = ExecutionWord::small(97).unwrap();
+    assert_eq!(
+        owner
+            .project_owner_native_record_field_into(
+                commit.exported_root,
+                &RegionSetNativeRecordFieldIdentity::Any,
+                &missing,
+                &mut field_output,
+            )
+            .unwrap(),
+        RegionSetNativeRecordFieldProjection::Missing {
+            module: atom_registry::intern_atom(&Atom::known("record_projection_module")),
+            name: atom_registry::intern_atom(&Atom::known("record_projection_name")),
+        },
+    );
+    assert_eq!(field_output, ExecutionWord::small(97).unwrap());
+
+    assert_eq!(
+        owner
+            .project_owner_native_record_field_into(
+                commit.exported_root,
+                &RegionSetNativeRecordFieldIdentity::External {
+                    module: atom_registry::intern_atom(&Atom::known("record_projection_module",)),
+                    name: atom_registry::intern_atom(&Atom::known("record_projection_name")),
+                },
+                &right,
+                &mut field_output,
+            )
+            .unwrap(),
+        RegionSetNativeRecordFieldProjection::BadRecord,
+    );
+    assert_eq!(field_output, ExecutionWord::small(97).unwrap());
+    owner.close();
+}
+
+#[test]
+fn native_record_update_copies_metadata_and_applies_final_field_value() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let create = PreparedTermBuildPlan::build(0, |builder, _roots| {
+        let module = builder.atom(Atom::known("record_update_module"))?;
+        let name = builder.atom(Atom::known("record_update_name"))?;
+        let left = builder.atom(Atom::known("left"))?;
+        let right = builder.atom(Atom::known("right"))?;
+        let first = builder.small(1)?;
+        let second = builder.small(2)?;
+        let record =
+            builder.native_record(module, name, true, &[(left, first), (right, second)])?;
+        builder.select_result(record)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let created = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            create,
+        )
+        .unwrap();
+    let source = created.exported_root;
+    let roots = Box::new([
+        source,
+        ExecutionWord::small(17).unwrap(),
+        ExecutionWord::small(29).unwrap(),
+    ]);
+    let update = PreparedTermBuildPlan::build(3, |builder, roots| {
+        let source = builder.existing(roots.get(0).unwrap())?;
+        let first = builder.existing(roots.get(1).unwrap())?;
+        let final_value = builder.existing(roots.get(2).unwrap())?;
+        let record = builder.native_record_update(
+            source,
+            Atom::known("record_update_module"),
+            Atom::known("record_update_name"),
+            true,
+            2,
+            &[(0, first), (0, final_value)],
+        )?;
+        builder.select_result(record)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        TermBuildRootMap::from_complete_inventory_ordinals(3, Box::new([0, 1, 2])).unwrap(),
+    )
+    .unwrap();
+    let commit = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            roots,
+            RegionSetFragmentInstallVHeapBase::default(),
+            update,
+        )
+        .unwrap();
+    owner
+        .with_owner_term_ref(commit.exported_root, |record| {
+            record
+                .with_native_record(|record| {
+                    assert_eq!(record.module().as_str(), "record_update_module");
+                    assert_eq!(record.name().as_str(), "record_update_name");
+                    assert!(record.is_exported());
+                    assert_eq!(record.field_count(), 2);
+                    assert_eq!(record.field_name(0).map(Atom::as_str), Some("left"));
+                    assert_eq!(record.field_name(1).map(Atom::as_str), Some("right"));
+                    assert_eq!(record.field_name(2), None);
+                    assert_eq!(record.field_index(&Atom::known("left")), Some(0));
+                    assert_eq!(record.field_index(&Atom::known("right")), Some(1));
+                })
+                .unwrap()
+                .unwrap();
+        })
+        .unwrap();
+    let DecodedExecutionWord::External(reference) = commit.exported_root.decode().unwrap() else {
+        panic!("a native-record update publishes one cold descriptor");
+    };
+    let descriptor = owner
+        .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+        .unwrap();
+    let ResidentDescriptorView::NativeRecord(record) =
+        owner.project_descriptor(descriptor).unwrap()
+    else {
+        panic!("the updated descriptor retains native-record kind");
+    };
+    assert_eq!(
+        record.children.slots.as_ref(),
+        [
+            ExecutionWord::small(29).unwrap(),
+            ExecutionWord::small(2).unwrap()
+        ]
+    );
+    let rewritten = commit.rewritten_existing_roots.unwrap();
+    let DecodedExecutionWord::External(reference) = rewritten[0].decode().unwrap() else {
+        panic!("the source remains a native-record descriptor");
+    };
+    let descriptor = owner
+        .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+        .unwrap();
+    let ResidentDescriptorView::NativeRecord(record) =
+        owner.project_descriptor(descriptor).unwrap()
+    else {
+        panic!("the source retains native-record kind");
+    };
+    assert_eq!(
+        record.children.slots.as_ref(),
+        [
+            ExecutionWord::small(1).unwrap(),
+            ExecutionWord::small(2).unwrap()
+        ]
+    );
+    owner.close();
+}
+
+#[test]
+fn fused_module_literal_build_supports_zero_and_one_role_with_root_relocation() {
+    let domain = Domain::new();
+    let mut empty = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let zero = module_literal_enclosing_tuple_plan(0)
+        .prepare_same_vm_module_literal_term_build(
+            crate::PreparedModuleLiteralValueBatch::empty(),
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        )
+        .unwrap();
+    let zero_commit = empty
+        .install_prepared_same_vm_module_literal_term_build(
+            &domain.lease,
+            Box::new([]),
+            zero,
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: 7,
+                old_binary_words: 11,
+            },
+        )
+        .unwrap();
+    assert_eq!(zero_commit.rewritten_existing_roots.len(), 0);
+    assert_eq!(zero_commit.report.exported_roots, 0);
+    assert_eq!(zero_commit.report.replacement_young_binary_words, 7);
+    assert_eq!(zero_commit.report.replacement_old_binary_words, 11);
+    empty
+        .with_owner_term_ref(zero_commit.exported_root, |result| {
+            assert_eq!(result.tuple_arity().unwrap(), Some(1));
+            result
+                .with_tuple_element(0, |tag| assert_eq!(tag.as_small(), Some(83)))
+                .unwrap()
+                .unwrap();
+        })
+        .unwrap();
+    empty.close();
+
+    let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(29)]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+    let stale = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    let one = module_literal_enclosing_tuple_plan(1)
+        .prepare_same_vm_module_literal_term_build(
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        )
+        .unwrap();
+    let one_commit = owner
+        .install_prepared_same_vm_module_literal_term_build(
+            &domain.lease,
+            Box::new([stale]),
+            one,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(one_commit.report.exported_roots, 1);
+    assert_eq!(one_commit.report.imported_allocation_words, 0);
+    assert_eq!(one_commit.rewritten_existing_roots.len(), 1);
+    let identity = owner.root_scan_identity(&domain.lease).unwrap();
+    assert!(owner.shallow_validate_root_word(&identity, stale).is_err());
+    owner
+        .shallow_validate_root_word(&identity, one_commit.rewritten_existing_roots[0])
+        .unwrap();
+    owner
+        .with_owner_term_ref(one_commit.exported_root, |result| {
+            assert_eq!(result.tuple_arity().unwrap(), Some(2));
+            result
+                .with_tuple_element(0, |imported| {
+                    assert_eq!(imported.tuple_arity().unwrap(), Some(1));
+                    imported
+                        .with_tuple_element(0, |value| {
+                            assert_eq!(value.as_small(), Some(29));
+                        })
+                        .unwrap()
+                        .unwrap();
+                })
+                .unwrap()
+                .unwrap();
+        })
+        .unwrap();
+    owner.close();
+}
+
+#[test]
+fn projected_tuple_fields_preserve_order_aliases_and_single_projection() {
+    struct Field<'build> {
+        built: BuiltTerm<'build>,
+        ordinal: usize,
+    }
+    for count in [0, 1, 32, 1024] {
+        let mut builder = TermBuilder::new(0);
+        let originals = [builder.small(17).unwrap(), builder.small(29).unwrap()];
+        let fields = (0..count)
+            .map(|ordinal| Field {
+                built: originals[ordinal % originals.len()],
+                ordinal,
+            })
+            .collect::<Vec<_>>();
+        let projected = std::cell::Cell::new(0);
+        let tuple = builder
+            .tuple_projected(&fields, |field| {
+                assert_eq!(field.ordinal, projected.get());
+                projected.set(projected.get() + 1);
+                field.built
+            })
+            .unwrap();
+        assert_eq!(projected.get(), count);
+        assert_eq!(builder.nodes.len(), 1);
+        let TermBuildValue::Node(node) = &builder.values[tuple.value] else {
+            panic!("projected tuple retains the ordinary node recipe");
+        };
+        let TermBuildNode::Tuple { fields: stored } = &builder.nodes[*node] else {
+            panic!("tuple node");
+        };
+        assert_eq!(
+            stored.as_ref(),
+            fields
+                .iter()
+                .map(|field| field.built.value)
+                .collect::<Vec<_>>()
+                .as_slice()
+        );
+    }
+}
+
+#[test]
+fn projected_map_checks_fixed_keys_before_values_and_preserves_refusal_order() {
+    struct Value<'build> {
+        built: BuiltTerm<'build>,
+        ordinal: usize,
+    }
+    for count in [0, 1, 32, 1024] {
+        let mut builder = TermBuilder::new(0);
+        let original = builder.small(17).unwrap();
+        let pairs = (0..count)
+            .map(|ordinal| {
+                (
+                    Atom::from_utf8(format!("projected_key_{ordinal:04}").as_bytes()).unwrap(),
+                    Value {
+                        built: original,
+                        ordinal,
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let projected = std::cell::Cell::new(0);
+        let map = builder
+            .ordered_atom_map_projected(&pairs, |value| {
+                assert_eq!(value.ordinal, projected.get());
+                projected.set(projected.get() + 1);
+                value.built
+            })
+            .unwrap();
+        assert_eq!(projected.get(), count);
+        assert_eq!(builder.nodes.len(), 1);
+        let TermBuildValue::Node(node) = &builder.values[map.value] else {
+            panic!("projected map retains the ordinary node recipe");
+        };
+        let TermBuildNode::FlatMap {
+            pair_count,
+            children,
+        } = &builder.nodes[*node]
+        else {
+            panic!("flat-map node");
+        };
+        assert_eq!(*pair_count, count);
+        assert_eq!(children.len(), count * 2);
+        for (pair, stored) in pairs.iter().zip(children.chunks_exact(2)) {
+            let TermBuildValue::Atom(key) = &builder.values[stored[0]] else {
+                panic!("original fixed atom key");
+            };
+            assert_eq!(key, &pair.0);
+            assert_eq!(stored[1], original.value);
+        }
+    }
+
+    for keys in [["b", "b"], ["b", "a"]] {
+        let mut builder = TermBuilder::new(0);
+        let original = builder.small(17).unwrap();
+        let before = (builder.values.len(), builder.nodes.len());
+        let pairs = keys.map(|key| {
+            (
+                Atom::known(key),
+                Value {
+                    built: original,
+                    ordinal: 0,
+                },
+            )
+        });
+        let projected = std::cell::Cell::new(0);
+        let rejection = builder
+            .ordered_atom_map_projected(&pairs, |value| {
+                projected.set(projected.get() + 1);
+                value.built
+            })
+            .err()
+            .expect("noncanonical keys must refuse");
+        assert_eq!(rejection, RegionSetTermBuildRejection::FlatMapKeyOrder);
+        assert_eq!(projected.get(), 0);
+        assert_eq!((builder.values.len(), builder.nodes.len()), before);
+    }
+
+    // Malformed private ordinals exercise handle validation, without
+    // fabricating a VM root or claiming allocator-fault coverage.
+    let mut builder = TermBuilder::new(0);
+    let original = builder.small(17).unwrap();
+    let mut invalid = original;
+    invalid.value = usize::MAX;
+    assert_eq!(
+        builder
+            .tuple_projected(&[original, invalid], |value| *value)
+            .err()
+            .expect("invalid field must refuse"),
+        RegionSetTermBuildRejection::InvalidBuiltTerm
+    );
+    assert_eq!(builder.values.len(), 1);
+    assert!(builder.nodes.is_empty());
+    let pairs = [(Atom::known("a"), original), (Atom::known("b"), invalid)];
+    let projected = std::cell::Cell::new(0);
+    assert_eq!(
+        builder
+            .ordered_atom_map_projected(&pairs, |value| {
+                projected.set(projected.get() + 1);
+                *value
+            })
+            .err()
+            .expect("invalid map value must refuse"),
+        RegionSetTermBuildRejection::InvalidBuiltTerm
+    );
+    assert_eq!(projected.get(), 2);
+    assert_eq!(
+        builder.values.len(),
+        2,
+        "first valid key is staged before second value refuses"
+    );
+    assert!(matches!(&builder.values[1], TermBuildValue::Atom(key) if key == &pairs[0].0));
+    assert!(
+        builder.nodes.is_empty(),
+        "no map node publishes after value refusal"
+    );
+}
+
+#[test]
+fn native_ordered_atom_map_equals_its_detached_import_in_registry_order() {
+    let domain = Domain::new();
+    let low_name = Atom::known("native_ordered_map_regression_a");
+    let high_name = Atom::known("native_ordered_map_regression_z");
+    let high = atom_registry::intern_atom(&high_name);
+    let low = atom_registry::intern_atom(&low_name);
+    assert!(
+        high.index() < low.index(),
+        "registry order deliberately opposes lexical order"
+    );
+    let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+        assert!(roots.is_empty());
+        let low_value = builder.small(11)?;
+        let high_value = builder.small(29)?;
+        let map = builder.ordered_atom_map(&[
+            (low_name.clone(), low_value),
+            (high_name.clone(), high_value),
+        ])?;
+        builder.select_result(map)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let commit = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+    let detached = owner
+        .detach_term(&domain.lease, commit.exported_root)
+        .unwrap();
+    let imported = owner
+        .install_detached_term(
+            &domain.lease,
+            Box::new([commit.exported_root]),
+            detached,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let original = imported.rewritten_existing_roots.as_ref().unwrap()[0];
+    owner
+        .with_owner_term_ref(original, |left| {
+            owner
+                .with_owner_term_ref(imported.exported_root, |right| {
+                    assert!(left.exact_equal(&right).unwrap());
+                    assert!(left.equivalent_equal(&right).unwrap());
+                })
+                .unwrap();
+        })
+        .unwrap();
+    for root in [original, imported.exported_root] {
+        let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+            panic!("native maps remain resident descriptors");
+        };
+        let descriptor = owner
+            .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+            .unwrap();
+        let ResidentDescriptorView::FlatMap(map) = owner.project_descriptor(descriptor).unwrap()
+        else {
+            panic!("small native maps use the selected flat descriptor");
+        };
+        assert_eq!(
+            map.children.slots[0].decode().unwrap(),
+            DecodedExecutionWord::Atom(high.index())
+        );
+        assert_eq!(
+            map.children.slots[1].decode().unwrap(),
+            DecodedExecutionWord::Small(29)
+        );
+        assert_eq!(
+            map.children.slots[2].decode().unwrap(),
+            DecodedExecutionWord::Atom(low.index())
+        );
+        assert_eq!(
+            map.children.slots[3].decode().unwrap(),
+            DecodedExecutionWord::Small(11)
+        );
+    }
+    owner.close();
+}
+
+#[test]
+fn fused_ordered_atom_map_retains_imported_value_and_canonical_key_order() {
+    let domain = Domain::new();
+    let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(29)]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let prepared = PreparedTermBuildPlan::build(1, |builder, roots| {
+        let addr = builder.existing(roots.get(0).unwrap())?;
+        let family = builder.atom(Atom::known("inet"))?;
+        let map = builder
+            .ordered_atom_map(&[(Atom::known("addr"), addr), (Atom::known("family"), family)])?;
+        builder.select_result(map)
+    })
+    .unwrap()
+    .prepare_same_vm_module_literal_term_build(
+        prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+        |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let commit = owner
+        .install_prepared_same_vm_module_literal_term_build(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let DecodedExecutionWord::External(reference) = commit.exported_root.decode().unwrap() else {
+        panic!("the fused map build publishes one flat-map descriptor");
+    };
+    let descriptor = owner
+        .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+        .unwrap();
+    let ResidentDescriptorView::FlatMap(map) = owner.project_descriptor(descriptor).unwrap() else {
+        panic!("the fused map build uses the resident flat-map authority");
+    };
+    assert_eq!(map.pair_count, 2);
+    assert_eq!(map.order, FlatMapPhysicalOrder::CanonicalAtBuild);
+    for (index, name) in ["addr", "family"].into_iter().enumerate() {
+        assert_eq!(
+            map.children.slots[index * 2].decode().unwrap(),
+            DecodedExecutionWord::Atom(atom_registry::intern_atom(&Atom::known(name)).index())
+        );
+    }
+    owner
+        .with_owner_term_ref(map.children.slots[1], |addr| {
+            assert_eq!(addr.tuple_arity().unwrap(), Some(1));
+            addr.with_tuple_element(0, |value| {
+                assert_eq!(value.as_small(), Some(29));
+            })
+            .unwrap()
+            .unwrap();
+        })
+        .unwrap();
+    owner.close();
+}
+
+#[test]
+fn fused_module_literal_build_preserves_alias_and_distinct_image_loci() {
+    let domain = Domain::new();
+    let equal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(41)]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[
+                ModuleLiteralInput::etf(&equal),
+                ModuleLiteralInput::etf(&equal),
+            ],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let alias = module_literal_enclosing_tuple_plan(2)
+        .prepare_same_vm_module_literal_term_build(
+            prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease),
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        )
+        .unwrap();
+    let mut alias_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let alias_commit = alias_owner
+        .install_prepared_same_vm_module_literal_term_build(
+            &domain.lease,
+            Box::new([]),
+            alias,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let mut alias_left = ExecutionWord::nil();
+    let mut alias_right = ExecutionWord::nil();
+    assert!(
+        alias_owner
+            .project_owner_tuple_element_into(alias_commit.exported_root, 0, &mut alias_left,)
+            .unwrap()
+    );
+    assert!(
+        alias_owner
+            .project_owner_tuple_element_into(alias_commit.exported_root, 1, &mut alias_right,)
+            .unwrap()
+    );
+    assert_eq!(alias_left, alias_right);
+    alias_owner.close();
+
+    let distinct = module_literal_enclosing_tuple_plan(2)
+        .prepare_same_vm_module_literal_term_build(
+            prepare_module_literal_batch(&cohort, &[0, 1], &domain.lease),
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        )
+        .unwrap();
+    let mut distinct_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let distinct_commit = distinct_owner
+        .install_prepared_same_vm_module_literal_term_build(
+            &domain.lease,
+            Box::new([]),
+            distinct,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let mut distinct_left = ExecutionWord::nil();
+    let mut distinct_right = ExecutionWord::nil();
+    assert!(
+        distinct_owner
+            .project_owner_tuple_element_into(distinct_commit.exported_root, 0, &mut distinct_left,)
+            .unwrap()
+    );
+    assert!(
+            distinct_owner
+                .project_owner_tuple_element_into(
+                    distinct_commit.exported_root,
+                    1,
+                    &mut distinct_right,
+                )
+                .unwrap()
+        );
+    assert_ne!(distinct_left, distinct_right);
+    distinct_owner
+        .with_owner_term_ref_pair(distinct_left, distinct_right, |left, right| {
+            assert!(left.exact_equal(&right).unwrap());
+        })
+        .unwrap();
+    distinct_owner.close();
+}
+
+#[test]
+fn fused_module_literal_build_rejects_foreign_vm_and_excess_roles() {
+    let source = Domain::new();
+    let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(47)]);
+    let cohort = source
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let destination = Domain::new();
+    let foreign = cohort
+        .select_role(&cohort.roles()[0])
+        .expect("the role belongs to its activated cohort");
+    let rejection = match crate::ActivatedModuleLiteralSelection::
+            prepare_same_vm_process_module_literal_batch_import(
+                vec![foreign],
+                &destination.lease,
+            )
+        {
+            Ok(_) => panic!("a foreign module literal must not prepare"),
+            Err(rejection) => rejection,
+        };
+    assert!(matches!(
+        rejection,
+        ModuleLiteralValueBatchPreparationRejection::SourceVmMismatch
+    ));
+
+    let inline_cohort = destination
+        .lease
+        .activate_module_literal_image(
+            &[
+                ModuleLiteralInput::etf(&EtfTerm::SmallInteger(1)),
+                ModuleLiteralInput::etf(&EtfTerm::SmallInteger(2)),
+                ModuleLiteralInput::etf(&EtfTerm::SmallInteger(3)),
+            ],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let rejection = match module_literal_enclosing_tuple_plan(3)
+        .prepare_same_vm_module_literal_term_build(
+            prepare_module_literal_batch(&inline_cohort, &[0, 1, 2], &destination.lease),
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        ) {
+        Ok(_) => panic!("three module-literal roles must not prepare"),
+        Err(rejection) => rejection,
+    };
+    assert!(matches!(
+        rejection,
+        ModuleLiteralTermBuildPreparationRejection::LiteralRoleArity {
+            maximum: 2,
+            observed: 3,
+        }
+    ));
+}
+
+#[test]
+fn fused_module_literal_build_faults_preserve_owner_roots_and_source() {
+    for fault in [
+        OwnedTermImportBatchFaultPoint::BeforeOutputScratch,
+        OwnedTermImportBatchFaultPoint::BeforeSourceTransitScratch,
+        OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(1),
+        OwnedTermImportBatchFaultPoint::AfterSourcePlan(1),
+        OwnedTermImportBatchFaultPoint::AfterCumulativeLayout,
+        OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::AfterCandidateValidation),
+        OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::BeforeSwap),
+    ] {
+        let domain = Domain::new();
+        let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(53)]);
+        let cohort = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&literal)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let expected_pid = domain.vm.mint_pid(101, 3).unwrap();
+        let expected_ref = domain.vm.mint_ref_words(&[103, 107]).unwrap();
+        let expected_port = domain.vm.mint_port((1_u64 << 60) - 1).unwrap();
+        let (expected_resource, close_calls, drops) = resource_fixture(None);
+        let resource_survivor = expected_resource.clone();
+        let prepared = module_literal_identity_enclosing_tuple_plan(
+            expected_pid.clone(),
+            expected_ref.clone(),
+            expected_port.clone(),
+            expected_resource,
+        )
+        .prepare_same_vm_module_literal_term_build(
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        )
+        .unwrap();
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let existing = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let before = owner_projection_state(&owner);
+        let failure = owner
+            .install_prepared_same_vm_module_literal_term_build_with_fault(
+                &domain.lease,
+                Box::new([existing]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 13,
+                    old_binary_words: 17,
+                },
+                fault,
+            )
+            .unwrap_err();
+        assert!(!failure.retirement_incident);
+        assert_eq!(owner_projection_state(&owner), before);
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        owner
+            .shallow_validate_root_word(&identity, existing)
+            .unwrap();
+
+        let survivor = module_literal_identity_enclosing_tuple_plan(
+            expected_pid.clone(),
+            expected_ref.clone(),
+            expected_port.clone(),
+            resource_survivor.clone(),
+        )
+        .prepare_same_vm_module_literal_term_build(
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        )
+        .unwrap();
+        let committed = owner
+            .install_prepared_same_vm_module_literal_term_build(
+                &domain.lease,
+                Box::new([existing]),
+                survivor,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 13,
+                    old_binary_words: 17,
+                },
+            )
+            .unwrap();
+        assert_eq!(committed.report.replacement_young_binary_words, 13);
+        assert_eq!(committed.report.replacement_old_binary_words, 17);
+        let mut imported_pid = ExecutionWord::nil();
+        assert!(
+            owner
+                .project_owner_tuple_element_into(committed.exported_root, 1, &mut imported_pid,)
+                .unwrap()
+        );
+        assert_resident_pid(&owner, imported_pid, &expected_pid);
+        let mut imported_ref = ExecutionWord::nil();
+        let mut imported_port = ExecutionWord::nil();
+        let mut imported_resource = ExecutionWord::nil();
+        owner
+            .project_owner_tuple_element_into(committed.exported_root, 2, &mut imported_ref)
+            .unwrap();
+        owner
+            .project_owner_tuple_element_into(committed.exported_root, 3, &mut imported_port)
+            .unwrap();
+        owner
+            .project_owner_tuple_element_into(committed.exported_root, 4, &mut imported_resource)
+            .unwrap();
+        assert_resident_ref(&owner, imported_ref, &expected_ref);
+        assert_resident_port(&owner, imported_port, &expected_port);
+        assert_resident_resource(&owner, imported_resource, &resource_survivor);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        owner.close();
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(resource_survivor);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn fitting_imported_term_build_preserves_owner_and_compound_aliases() {
+    use core::convert::Infallible;
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let value = fragments
+        .sealed_tuple(&[41])
+        .0
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let prepared = PreparedTermBuildPlan::build(2, |builder, roots| {
+        let first = builder.existing(roots.get(0).unwrap())?;
+        let alias = builder.existing(roots.get(1).unwrap())?;
+        let tuple = builder.tuple(&[first, alias])?;
+        builder.select_result(tuple)
+    })
+    .unwrap()
+    .prepare_same_vm_owned_term_term_build(vec![value.clone(), value], |atom| {
+        Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+    })
+    .unwrap();
+    let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+    let retained = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    let grown = owner
+        .grow_stopped_inner(
+            Some(&domain.lease),
+            Box::new([retained]),
+            B5Growth {
+                young_capacity: 128,
+                old_capacity: 128,
+                cold_capacity: 16,
+            },
+            RelocationFaultSelector::default(),
+        )
+        .unwrap_or_else(|failure| panic!("import reserve: {:?}", failure.rejection));
+    owner = grown.owner;
+    let retained = grown.roots[0];
+    let before = owner_projection_state(&owner);
+    let commit = owner
+        .install_prepared_same_vm_owned_term_term_build(
+            &domain.lease,
+            Box::new([retained]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: 11,
+                old_binary_words: 13,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        owner_projection_state(&owner).base_address,
+        before.base_address
+    );
+    assert_eq!(commit.rewritten_existing_roots.as_ref(), &[retained]);
+    assert_eq!(commit.report.imported_young_binary_words, 0);
+    assert_eq!(commit.report.replacement_young_binary_words, 11);
+    assert_eq!(commit.report.replacement_old_binary_words, 13);
+    let mut first = ExecutionWord::nil();
+    let mut alias = ExecutionWord::nil();
+    assert!(
+        owner
+            .project_owner_tuple_element_into(commit.exported_root, 0, &mut first)
+            .unwrap()
+    );
+    assert!(
+        owner
+            .project_owner_tuple_element_into(commit.exported_root, 1, &mut alias)
+            .unwrap()
+    );
+    assert_eq!(first, alias);
+    owner
+        .with_owner_term_ref(first, |term| {
+            assert_eq!(term.tuple_arity().unwrap(), Some(1));
+            term.with_tuple_element(0, |field| assert_eq!(field.as_small(), Some(41)))
+                .unwrap()
+                .unwrap();
+        })
+        .unwrap();
+    owner.close();
+}
+
+#[test]
+fn fitting_imported_flat_map_pid_and_resource_share_one_record_tail() {
+    use core::convert::Infallible;
+
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let (fragment, _probe) = fragments.sealed_flat_map(&[(11, 17)]);
+    let imported = fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let pid = domain.vm.mint_pid(131, 17).unwrap();
+    let (resource, close_calls, drops) = resource_fixture(None);
+    let resource_survivor = resource.clone();
+    let build_plan = |imported: crate::OwnedTerm, resource: ResourceRef| {
+        PreparedTermBuildPlan::build(1, |builder, roots| {
+            let imported = builder.existing(roots.get(0).unwrap())?;
+            let key = builder.atom(Atom::known("owner"))?;
+            let map = builder.singleton_map(key, imported)?;
+            let pid = builder.pid(pid.clone())?;
+            let resource = builder.resource(resource)?;
+            let result = builder.tuple(&[map, pid, resource])?;
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_owned_term_term_build(vec![imported], |atom| {
+            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap()
+    };
+    let reserve_owner = || {
+        let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let retained = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let grown = owner
+            .grow_stopped_inner(
+                Some(&domain.lease),
+                Box::new([retained]),
+                B5Growth {
+                    young_capacity: 128,
+                    old_capacity: 128,
+                    cold_capacity: 16,
+                },
+                RelocationFaultSelector::default(),
+            )
+            .unwrap_or_else(|failure| panic!("import reserve: {:?}", failure.rejection));
+        (grown.owner, grown.roots[0])
+    };
+    let prepared = build_plan(imported, resource);
+    let (mut owner, retained) = reserve_owner();
+    let before = owner_projection_state(&owner);
+    let commit = owner
+        .install_prepared_same_vm_owned_term_term_build(
+            &domain.lease,
+            Box::new([retained]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let after = owner_projection_state(&owner);
+    assert_eq!(after.base_address, before.base_address);
+    assert_eq!(after.descriptor.young_len, before.descriptor.young_len + 4);
+    assert_eq!(after.descriptor.cold_len, before.descriptor.cold_len + 4);
+    assert_eq!(commit.rewritten_existing_roots.as_ref(), &[retained]);
+    let identity = owner.root_scan_identity(&domain.lease).unwrap();
+    owner
+        .shallow_validate_root_word(&identity, retained)
+        .unwrap();
+
+    let first_new_slot = before.descriptor.cold_len + 1;
+    let kinds: Vec<_> = (first_new_slot..=first_new_slot + 3)
+        .map(|slot| {
+            owner
+                .descriptor_reference(NonZeroU32::new(slot as u32).unwrap())
+                .unwrap()
+                .kind
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            DescriptorRecordKind::ResidentFlatMap,
+            DescriptorRecordKind::ResidentFlatMap,
+            DescriptorRecordKind::ResidentPid,
+            DescriptorRecordKind::ResidentResource,
+        ]
+    );
+
+    let mut generated_map = ExecutionWord::nil();
+    let mut built_pid = ExecutionWord::nil();
+    let mut built_resource = ExecutionWord::nil();
+    for (index, output) in [&mut generated_map, &mut built_pid, &mut built_resource]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(
+            owner
+                .project_owner_tuple_element_into(commit.exported_root, index, output)
+                .unwrap()
+        );
+    }
+    owner
+        .with_owner_term_ref(generated_map, |term| {
+            assert_eq!(term.class().unwrap(), LexicalTermClass::Map { pairs: 1 });
+            assert_eq!(
+                term.bounded_map_pairs(2, 2).unwrap(),
+                RegionSetBoundedMapProjection::Pairs(vec![(
+                    crate::LexicalBoundedMapField::Atom(Atom::known("owner")),
+                    crate::LexicalBoundedMapField::Other,
+                )])
+            );
+        })
+        .unwrap();
+    assert_resident_pid(&owner, built_pid, &pid);
+    assert_resident_resource(&owner, built_resource, &resource_survivor);
+    assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    owner.close();
+    assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(resource_survivor);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+    let panic_payload_drops = Arc::new(AtomicUsize::new(0));
+    let (resource, close_calls, drops) = resource_fixture(Some(Arc::clone(&panic_payload_drops)));
+    let (fragment, _probe) = fragments.sealed_flat_map(&[(19, 23)]);
+    let imported = fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let prepared = build_plan(imported, resource);
+    let (mut owner, retained) = reserve_owner();
+    let before = owner_projection_state(&owner);
+    reset_test_lifecycle();
+    // BeforeSwap rejects the prepared replacement candidate. Candidate
+    // retirement contains the resource destructor panic while preserving
+    // the live source owner and its retained root.
+    let failure = owner
+        .install_prepared_same_vm_owned_term_term_build_with_fault(
+            &domain.lease,
+            Box::new([retained]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+            OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::BeforeSwap),
+        )
+        .unwrap_err();
+    assert_eq!(
+        failure.rejection,
+        RegionSetFragmentInstallRejection::PreparationPanicked
+    );
+    assert_eq!(owner_projection_state(&owner), before);
+    let identity = owner.root_scan_identity(&domain.lease).unwrap();
+    owner
+        .shallow_validate_root_word(&identity, retained)
+        .unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+    owner.close();
+}
+
+#[test]
+fn fused_owned_term_build_supports_zero_one_and_multi_compound_root_envelopes() {
+    use core::convert::Infallible;
+
+    let domain = Domain::new();
+    let sender = domain.vm.mint_pid(107, 5).unwrap();
+    let inline = owned_term_exit_envelope_plan(3, sender.clone())
+        .prepare_same_vm_owned_term_term_build(
+            vec![
+                OwnedTerm::portable_atom(Atom::known("normal")),
+                OwnedTerm::portable_small(17).unwrap(),
+                OwnedTerm::portable_nil(),
+            ],
+            |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let mut inline_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let inline_commit = inline_owner
+        .install_prepared_same_vm_owned_term_term_build(
+            &domain.lease,
+            Box::new([]),
+            inline,
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: 11,
+                old_binary_words: 13,
+            },
+        )
+        .unwrap();
+    assert_eq!(inline_commit.report.exported_roots, 0);
+    assert_eq!(inline_commit.report.imported_young_binary_words, 0);
+    assert_eq!(inline_commit.report.replacement_young_binary_words, 11);
+    assert_eq!(inline_commit.report.replacement_old_binary_words, 13);
+    inline_owner
+        .with_owner_term_ref(inline_commit.exported_root, |envelope| {
+            assert_eq!(envelope.tuple_arity().unwrap(), Some(5));
+            envelope
+                .with_tuple_element(2, |reason| {
+                    assert_eq!(reason.as_atom().unwrap().unwrap().as_str(), "normal");
+                })
+                .unwrap()
+                .unwrap();
+            envelope
+                .with_tuple_element(3, |small| assert_eq!(small.as_small(), Some(17)))
+                .unwrap()
+                .unwrap();
+            envelope
+                .with_tuple_element(4, |nil| assert!(nil.is_nil()))
+                .unwrap()
+                .unwrap();
+        })
+        .unwrap();
+    inline_owner.close();
+
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let one = fragments
+        .sealed_tuple(&[41])
+        .0
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let one = owned_term_exit_envelope_plan(1, sender.clone())
+        .prepare_same_vm_owned_term_term_build(vec![one], |atom| {
+            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap();
+    let mut one_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let one_commit = one_owner
+        .install_prepared_same_vm_owned_term_term_build(
+            &domain.lease,
+            Box::new([]),
+            one,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(one_commit.report.exported_roots, 1);
+    one_owner.close();
+
+    let first = fragments
+        .sealed_tuple(&[61])
+        .0
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let first_alias = first.clone();
+    let second = fragments
+        .sealed_tuple(&[67])
+        .0
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let lifecycle_before = fragments.fragment_domain.lifecycle_snapshot();
+    let prepared = owned_term_exit_envelope_plan(4, sender.clone())
+        .prepare_same_vm_owned_term_term_build(
+            vec![
+                OwnedTerm::portable_atom(Atom::known("normal")),
+                first,
+                first_alias,
+                second,
+            ],
+            |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+    let stale = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    let commit = owner
+        .install_prepared_same_vm_owned_term_term_build(
+            &domain.lease,
+            Box::new([stale]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(commit.report.exported_roots, 3);
+    assert_eq!(
+        fragments.fragment_domain.lifecycle_snapshot().retirements,
+        lifecycle_before.retirements + 2,
+        "the final source owners retire after the enclosing result publishes"
+    );
+    let rewritten = commit.rewritten_existing_roots[0];
+    let identity = owner.root_scan_identity(&domain.lease).unwrap();
+    owner
+        .shallow_validate_root_word(&identity, rewritten)
+        .unwrap();
+    assert!(owner.shallow_validate_root_word(&identity, stale).is_err());
+    let mut pid_root = ExecutionWord::nil();
+    let mut first_root = ExecutionWord::nil();
+    let mut alias_root = ExecutionWord::nil();
+    let mut second_root = ExecutionWord::nil();
+    for (index, output) in [
+        (1, &mut pid_root),
+        (3, &mut first_root),
+        (4, &mut alias_root),
+        (5, &mut second_root),
+    ] {
+        assert!(
+            owner
+                .project_owner_tuple_element_into(commit.exported_root, index, output)
+                .unwrap()
+        );
+    }
+    assert_resident_pid(&owner, pid_root, &sender);
+    assert_eq!(first_root, alias_root);
+    owner
+        .with_owner_term_ref_pair(first_root, second_root, |first, second| {
+            assert!(!first.exact_equal(&second).unwrap());
+        })
+        .unwrap();
+    owner.close();
+}
+
+#[test]
+fn fused_owned_identity_build_preserves_external_provenance_and_fault_rollback() {
+    use core::convert::Infallible;
+
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let node = NodeName::parse("owned-identities@identity.test").unwrap();
+    let node_atom = Atom::known(node.as_str());
+    let creation = 71;
+    let lease = ExternalNodeLease::acquire(node, creation);
+    let monitor_ref = Ref::external_with_lease(
+        erly_symbols::Ref::new(node_atom.clone(), creation, &[31, 37, 41]).unwrap(),
+        lease.clone(),
+    );
+    let port = Port::external_with_lease(
+        erly_symbols::Port::new(node_atom, u64::MAX, creation),
+        lease,
+    );
+    let pid = domain.vm.mint_pid(43, 5).unwrap();
+    let (resource, close_calls, drops) = resource_fixture(None);
+    let resource_survivor = resource.clone();
+    let owned = fragments
+        .sealed_tuple(&[47])
+        .0
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let alias = owned.clone();
+    let prepared =
+        owned_term_identity_down_plan(2, monitor_ref.clone(), pid.clone(), port.clone(), resource)
+            .prepare_same_vm_owned_term_term_build(vec![owned, alias], |atom| {
+                Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+            })
+            .unwrap();
+    let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+    let stale = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    let commit = owner
+        .install_prepared_same_vm_owned_term_term_build(
+            &domain.lease,
+            Box::new([stale]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: 79,
+                old_binary_words: 83,
+            },
+        )
+        .unwrap();
+    assert_eq!(commit.report.replacement_young_binary_words, 79);
+    assert_eq!(commit.report.replacement_old_binary_words, 83);
+    let identity = owner.root_scan_identity(&domain.lease).unwrap();
+    assert!(owner.shallow_validate_root_word(&identity, stale).is_err());
+    owner
+        .shallow_validate_root_word(&identity, commit.rewritten_existing_roots[0])
+        .unwrap();
+    let mut down = ExecutionWord::nil();
+    let mut alias_ref = ExecutionWord::nil();
+    let mut built_port = ExecutionWord::nil();
+    let mut built_resource = ExecutionWord::nil();
+    let mut imported = ExecutionWord::nil();
+    let mut imported_alias = ExecutionWord::nil();
+    for (index, output) in [
+        &mut down,
+        &mut alias_ref,
+        &mut built_port,
+        &mut built_resource,
+        &mut imported,
+        &mut imported_alias,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            owner
+                .project_owner_tuple_element_into(commit.exported_root, index, output)
+                .unwrap()
+        );
+    }
+    let mut down_ref = ExecutionWord::nil();
+    let mut down_pid = ExecutionWord::nil();
+    owner
+        .project_owner_tuple_element_into(down, 1, &mut down_ref)
+        .unwrap();
+    owner
+        .project_owner_tuple_element_into(down, 3, &mut down_pid)
+        .unwrap();
+    assert_eq!(down_ref, alias_ref);
+    assert_resident_ref(&owner, down_ref, &monitor_ref);
+    assert_resident_pid(&owner, down_pid, &pid);
+    assert_resident_port(&owner, built_port, &port);
+    assert_resident_resource(&owner, built_resource, &resource_survivor);
+    assert_eq!(imported, imported_alias);
+    assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    owner.close();
+    assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+    let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+    let root = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    for fault in [
+        OwnedTermImportBatchFaultPoint::BeforeOutputScratch,
+        OwnedTermImportBatchFaultPoint::AfterCumulativeLayout,
+        OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::AfterCandidateValidation),
+        OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::BeforeSwap),
+    ] {
+        let owned = fragments
+            .sealed_tuple(&[53])
+            .0
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let survivor = owned.clone();
+        let prepared = owned_term_identity_down_plan(
+            1,
+            domain.vm.mint_ref_words(&[59]).unwrap(),
+            domain.vm.mint_pid(61, 7).unwrap(),
+            domain.vm.mint_port(67).unwrap(),
+            resource_survivor.clone(),
+        )
+        .prepare_same_vm_owned_term_term_build(vec![owned], |atom| {
+            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap();
+        let before = owner_projection_state(&owner);
+        let failure = owner
+            .install_prepared_same_vm_owned_term_term_build_with_fault(
+                &domain.lease,
+                Box::new([root]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 89,
+                    old_binary_words: 97,
+                },
+                fault,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            failure.rejection,
+            RegionSetFragmentInstallRejection::AllocationFailure
+                | RegionSetFragmentInstallRejection::PreparationPanicked
+        ));
+        assert_eq!(owner_projection_state(&owner), before);
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        owner.shallow_validate_root_word(&identity, root).unwrap();
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(survivor);
+    }
+    owner.close();
+    drop(resource_survivor);
+    assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn fused_owned_term_build_rejects_atom_and_foreign_vm_before_publication() {
+    use core::convert::Infallible;
+
+    let domain = Domain::new();
+    let sender = domain.vm.mint_pid(109, 7).unwrap();
+    let atom_rejection = match owned_term_exit_envelope_plan(1, sender.clone())
+        .prepare_same_vm_owned_term_term_build(
+            vec![OwnedTerm::portable_atom(Atom::known("normal"))],
+            |_| Ok::<_, Infallible>(atom_registry::intern("kill")),
+        ) {
+        Ok(_) => panic!("a mismatched portable atom must not prepare"),
+        Err(rejection) => rejection,
+    };
+    assert!(matches!(
+        atom_rejection,
+        OwnedTermTermBuildPreparationRejection::OwnedTerm(
+            OwnedTermImportBatchPreparationRejection::AtomIdentityMismatch
+        )
+    ));
+
+    let foreign = Domain::new();
+    let foreign_fragments = HamtFragmentDomain::new(&foreign.vm);
+    let owned = foreign_fragments
+        .sealed_tuple(&[71])
+        .0
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let prepared = owned_term_exit_envelope_plan(1, sender)
+        .prepare_same_vm_owned_term_term_build(vec![owned], |atom| {
+            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap();
+    let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+    let root = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    let before = owner_projection_state(&owner);
+    let failure = owner
+        .install_prepared_same_vm_owned_term_term_build(
+            &domain.lease,
+            Box::new([root]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        failure.rejection,
+        RegionSetFragmentInstallRejection::SourceVmMismatch
+    );
+    assert_eq!(owner_projection_state(&owner), before);
+    let identity = owner.root_scan_identity(&domain.lease).unwrap();
+    owner.shallow_validate_root_word(&identity, root).unwrap();
+    owner.close();
+}
+
+#[test]
+fn fused_owned_term_build_faults_preserve_owner_roots_and_sources() {
+    use core::convert::Infallible;
+
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+    let root = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    let base = RegionSetFragmentInstallVHeapBase {
+        young_binary_words: 43,
+        old_binary_words: usize::MAX,
+    };
+    for fault in [
+        OwnedTermImportBatchFaultPoint::BeforeOutputScratch,
+        OwnedTermImportBatchFaultPoint::BeforeSourceTransitScratch,
+        OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(2),
+        OwnedTermImportBatchFaultPoint::AfterSourcePlan(1),
+        OwnedTermImportBatchFaultPoint::AfterSourcePlan(2),
+        OwnedTermImportBatchFaultPoint::AfterCumulativeLayout,
+        OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::AfterCandidateValidation),
+        OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::BeforeFinalMatch),
+        OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::BeforeSwap),
+    ] {
+        let first = fragments
+            .sealed_tuple(&[73])
+            .0
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let second = fragments
+            .sealed_tuple(&[79])
+            .0
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let survivors = (first.clone(), second.clone());
+        let prepared = owned_term_exit_envelope_plan(2, domain.vm.mint_pid(113, 11).unwrap())
+            .prepare_same_vm_owned_term_term_build(vec![first, second], |atom| {
+                Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+            })
+            .unwrap();
+        let owner_before = owner_projection_state(&owner);
+        let lifecycle_before = fragments.fragment_domain.lifecycle_snapshot();
+        let failure = owner
+            .install_prepared_same_vm_owned_term_term_build_with_fault(
+                &domain.lease,
+                Box::new([root]),
+                prepared,
+                base,
+                fault,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            failure.rejection,
+            RegionSetFragmentInstallRejection::AllocationFailure
+                | RegionSetFragmentInstallRejection::PreparationPanicked
+        ));
+        assert_eq!(owner_projection_state(&owner), owner_before);
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        owner.shallow_validate_root_word(&identity, root).unwrap();
+        assert_eq!(
+            fragments.fragment_domain.lifecycle_snapshot().retirements,
+            lifecycle_before.retirements
+        );
+        drop(survivors);
+    }
+    owner.close();
+}
+
+#[test]
+fn recoverable_fused_owned_build_returns_exact_recipe_after_install_fault() {
+    use core::convert::Infallible;
+
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let source = fragments
+        .sealed_tuple(&[83])
+        .0
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let identity_plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+        let result = builder.existing(roots.get(0).unwrap())?;
+        builder.select_result(result)
+    })
+    .unwrap();
+    let roles = vec![source.clone()];
+    assert!(identity_plan.can_forward_single_fragment_role(&domain.lease, &roles));
+    let foreign = Domain::new();
+    assert!(!identity_plan.can_forward_single_fragment_role(&foreign.lease, &roles));
+    let constructed = PreparedTermBuildPlan::build(1, |builder, roots| {
+        let field = builder.existing(roots.get(0).unwrap())?;
+        let result = builder.tuple(&[field])?;
+        builder.select_result(result)
+    })
+    .unwrap();
+    assert!(!constructed.can_forward_single_fragment_role(&domain.lease, &roles));
+    assert!(roles[0].has_same_retained_root(&source));
+    drop((constructed, identity_plan, roles));
+    let alias = source.clone();
+    let recoverable = owned_term_exit_envelope_plan(2, domain.vm.mint_pid(127, 13).unwrap())
+        .prepare_same_vm_owned_term_term_build_recoverable(vec![source, alias], |atom| {
+            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap();
+    let (prepared, retry_owned, retry_plan) = recoverable.into_parts();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let before = owner_projection_state(&owner);
+    let failure = owner
+        .install_prepared_same_vm_owned_term_term_build_with_fault(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+            OwnedTermImportBatchFaultPoint::Copy(
+                FragmentHeapCopyFaultPoint::AfterCandidateValidation,
+            ),
+        )
+        .unwrap_err();
+    assert_eq!(
+        failure.rejection,
+        RegionSetFragmentInstallRejection::PreparationPanicked
+    );
+    assert_eq!(owner_projection_state(&owner), before);
+
+    let recoverable = retry_plan
+        .prepare_same_vm_owned_term_term_build_recoverable(retry_owned, |atom| {
+            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap();
+    let (prepared, retained_owned, retained_plan) = recoverable.into_parts();
+    let commit = owner
+        .install_prepared_same_vm_owned_term_term_build(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let mut first = ExecutionWord::nil();
+    let mut second = ExecutionWord::nil();
+    assert!(
+        owner
+            .project_owner_tuple_element_into(commit.exported_root, 2, &mut first)
+            .unwrap()
+    );
+    assert!(
+        owner
+            .project_owner_tuple_element_into(commit.exported_root, 3, &mut second)
+            .unwrap()
+    );
+    assert_eq!(first, second, "retry preserves same-backing aliases");
+    drop((retained_owned, retained_plan));
+    // Supplied roles are available, not mandatory output roots. An unused
+    // fresh compound must not fail copied-object reachability or renumber
+    // the following used role.
+    let unused = fragments
+        .sealed_tuple(&[91])
+        .0
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let used = fragments
+        .sealed_tuple(&[97])
+        .0
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let plan = PreparedTermBuildPlan::build(2, |builder, roots| {
+        let chosen = builder.existing(roots.get(1).unwrap())?;
+        let result = builder.tuple(&[chosen])?;
+        builder.select_result(result)
+    })
+    .unwrap();
+    let recoverable = plan
+        .prepare_same_vm_owned_term_term_build_recoverable(vec![unused, used], |atom| {
+            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap();
+    let (prepared, original_roles, original_plan) = recoverable.into_parts();
+    assert_eq!(original_roles.len(), 2);
+    let mut destination = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let result = destination
+        .install_prepared_same_vm_owned_term_term_build(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let mut chosen = ExecutionWord::nil();
+    assert!(
+        destination
+            .project_owner_tuple_element_into(result.exported_root, 0, &mut chosen)
+            .unwrap()
+    );
+    let mut value = ExecutionWord::nil();
+    assert!(
+        destination
+            .project_owner_tuple_element_into(chosen, 0, &mut value)
+            .unwrap()
+    );
+    assert_eq!(value, ExecutionWord::small(97).unwrap());
+    destination.close();
+    drop((original_roles, original_plan));
+    owner.close();
+}
+
+#[test]
+fn fused_scalar_integer_trace_apply_build_is_exact_and_fault_atomic() {
+    use core::convert::Infallible;
+
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let owned = fragments
+        .sealed_tuple(&[83])
+        .0
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let owned_alias = owned.clone();
+    let prepared = owned_term_trace_apply_plan(2, domain.vm.mint_pid(139, 23).unwrap())
+        .prepare_same_vm_owned_term_term_build(vec![owned, owned_alias], |atom| {
+            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap();
+    let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+    let stale = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    let commit = owner
+        .install_prepared_same_vm_owned_term_term_build(
+            &domain.lease,
+            Box::new([stale]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: 47,
+                old_binary_words: 53,
+            },
+        )
+        .unwrap();
+    assert_eq!(commit.report.replacement_young_binary_words, 47);
+    assert_eq!(commit.report.replacement_old_binary_words, 53);
+    owner
+        .with_owner_term_ref(commit.exported_root, |result| {
+            assert_eq!(result.tuple_arity().unwrap(), Some(5));
+            result
+                .with_tuple_element(1, |timestamp| {
+                    assert_eq!(timestamp.tuple_arity().unwrap(), Some(3));
+                    for (index, expected) in [
+                        NumBigInt::from((1_u64 << 60) - 1),
+                        NumBigInt::from(1_u64 << 60),
+                        NumBigInt::from(u64::MAX),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        timestamp
+                            .with_tuple_element(index, |value| {
+                                assert_exact_integer(value, expected);
+                            })
+                            .unwrap()
+                            .unwrap();
+                    }
+                })
+                .unwrap()
+                .unwrap();
+            result
+                .with_tuple_element(2, |apply_token| {
+                    assert_eq!(apply_token.tuple_arity().unwrap(), Some(4));
+                    apply_token
+                        .with_tuple_element(3, |arity| {
+                            assert_exact_integer(arity, i64::MAX);
+                        })
+                        .unwrap()
+                        .unwrap();
+                })
+                .unwrap()
+                .unwrap();
+            result
+                .with_tuple_element(3, |reason| {
+                    assert_eq!(reason.tuple_arity().unwrap(), Some(1));
+                    result
+                        .with_tuple_element(4, |alias| {
+                            assert!(reason.exact_equal(&alias).unwrap());
+                        })
+                        .unwrap()
+                        .unwrap();
+                })
+                .unwrap()
+                .unwrap();
+        })
+        .unwrap();
+    owner.close();
+
+    let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+    let root = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    for fault in [
+        OwnedTermImportBatchFaultPoint::BeforeOutputScratch,
+        OwnedTermImportBatchFaultPoint::AfterCumulativeLayout,
+        OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::AfterCandidateValidation),
+        OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::BeforeSwap),
+    ] {
+        let owned = fragments
+            .sealed_tuple(&[89])
+            .0
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let survivor = owned.clone();
+        let alias = owned.clone();
+        let prepared = owned_term_trace_apply_plan(2, domain.vm.mint_pid(149, 29).unwrap())
+            .prepare_same_vm_owned_term_term_build(vec![owned, alias], |atom| {
+                Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+            })
+            .unwrap();
+        let owner_before = owner_projection_state(&owner);
+        let lifecycle_before = fragments.fragment_domain.lifecycle_snapshot();
+        let failure = owner
+            .install_prepared_same_vm_owned_term_term_build_with_fault(
+                &domain.lease,
+                Box::new([root]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 59,
+                    old_binary_words: 61,
+                },
+                fault,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            failure.rejection,
+            RegionSetFragmentInstallRejection::AllocationFailure
+                | RegionSetFragmentInstallRejection::PreparationPanicked
+        ));
+        assert_eq!(owner_projection_state(&owner), owner_before);
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        owner.shallow_validate_root_word(&identity, root).unwrap();
+        assert_eq!(
+            fragments.fragment_domain.lifecycle_snapshot().retirements,
+            lifecycle_before.retirements
+        );
+        drop(survivor);
+    }
+    owner.close();
+}
+
+#[test]
+fn qualified_inline_literal_batch_is_nonmoving_and_retains_refused_inputs() {
+    let domain = Domain::new();
+    let other = Domain::new();
+    let small = EtfTerm::SmallInteger(7);
+    let atom = EtfTerm::Atom(Atom::known("inline_literal_atom"));
+    let nil = EtfTerm::Nil;
+    let tuple = EtfTerm::Tuple(vec![small.clone()]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[
+                ModuleLiteralInput::etf(&small),
+                ModuleLiteralInput::etf(&atom),
+                ModuleLiteralInput::etf(&nil),
+                ModuleLiteralInput::etf(&tuple),
+            ],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+    let before = owner_projection_state(&owner);
+    let prepared = prepare_module_literal_batch(&cohort, &[0, 1, 2], &domain.lease);
+    let (prepared, failure) =
+        match owner.try_install_prepared_inline_module_literal_batch(&other.lease, prepared) {
+            Err(refusal) => refusal,
+            _ => panic!("a foreign source lease must refuse the immediate batch"),
+        };
+    assert_eq!(
+        failure.rejection,
+        RegionSetFragmentInstallRejection::SourceVmMismatch
+    );
+    assert!(!failure.retirement_incident);
+    assert_eq!(owner_projection_state(&owner), before);
+    let (prepared, failure) = match owner.try_install_prepared_inline_module_literal_batch_inner(
+        &domain.lease,
+        prepared,
+        OwnedTermImportBatchFaultSelector::selected(
+            OwnedTermImportBatchFaultPoint::BeforeOutputScratch,
+        ),
+    ) {
+        Err(refusal) => refusal,
+        _ => panic!("output scratch refusal must retain the immediate batch"),
+    };
+    assert_eq!(
+        failure.rejection,
+        RegionSetFragmentInstallRejection::AllocationFailure
+    );
+    assert!(!failure.retirement_incident);
+    assert_eq!(prepared.len(), 3);
+    assert_eq!(owner_projection_state(&owner), before);
+    let foreign_owner = RegionSetOwner::build_empty(&other.lease).unwrap();
+    let (prepared, failure) = match foreign_owner
+        .try_install_prepared_inline_module_literal_batch(&domain.lease, prepared)
+    {
+        Err(refusal) => refusal,
+        _ => panic!("a foreign destination must refuse the immediate batch"),
+    };
+    assert!(matches!(
+        failure.rejection,
+        RegionSetFragmentInstallRejection::TermDomain(TermDomainClockRejection::DomainMismatch)
+    ));
+    let outputs =
+        match owner.try_install_prepared_inline_module_literal_batch(&domain.lease, prepared) {
+            Ok(Ok(outputs)) => outputs,
+            _ => panic!("the retained same-VM immediate batch must retry successfully"),
+        };
+    assert_eq!(
+        outputs.as_ref(),
+        &[
+            ExecutionWord::small(7).unwrap(),
+            ExecutionWord::atom(
+                atom_registry::intern_atom(&Atom::known("inline_literal_atom")).index()
+            )
+            .unwrap(),
+            ExecutionWord::nil(),
+        ]
+    );
+    assert_eq!(owner_projection_state(&owner), before);
+    let mut foreign_destination = RegionSetOwner::build_empty(&other.lease).unwrap();
+    let foreign_before = owner_projection_state(&foreign_destination);
+    for roles in [&[0, 1, 2][..], &[0, 3][..]] {
+        let lifecycle = domain.lease.fragment_lifecycle_snapshot_for_test();
+        let prepared = prepare_module_literal_batch(&cohort, roles, &domain.lease);
+        let failure = foreign_destination
+            .install_prepared_same_vm_module_literal_batch(
+                &other.lease,
+                Box::new([]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            failure.rejection,
+            RegionSetFragmentInstallRejection::SourceVmMismatch
+        );
+        assert!(!failure.retirement_incident);
+        assert_eq!(owner_projection_state(&foreign_destination), foreign_before);
+        assert_eq!(
+            domain.lease.fragment_lifecycle_snapshot_for_test(),
+            lifecycle
+        );
+
+        let prepared = prepare_module_literal_batch(&cohort, roles, &domain.lease);
+        let failure = foreign_destination
+            .install_prepared_same_vm_module_literal_batch(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            failure.rejection,
+            RegionSetFragmentInstallRejection::TermDomain(TermDomainClockRejection::DomainMismatch)
+        );
+        assert!(!failure.retirement_incident);
+        assert_eq!(owner_projection_state(&foreign_destination), foreign_before);
+        assert_eq!(
+            domain.lease.fragment_lifecycle_snapshot_for_test(),
+            lifecycle
+        );
+    }
+    let mixed = prepare_module_literal_batch(&cohort, &[0, 3], &domain.lease);
+    let lifecycle = domain.lease.fragment_lifecycle_snapshot_for_test();
+    let mixed = match owner.try_install_prepared_inline_module_literal_batch(&domain.lease, mixed) {
+        Ok(Err(mixed)) => mixed,
+        _ => panic!("a mixed batch must retain the ordinary inventory path"),
+    };
+    assert_eq!(mixed.len(), 2);
+    assert_eq!(
+        domain.lease.fragment_lifecycle_snapshot_for_test(),
+        lifecycle
+    );
+    assert_eq!(owner_projection_state(&owner), before);
+    let mut destination = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let installed = destination
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            mixed,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(installed.exported_roots.len(), 2);
+    assert_eq!(
+        installed.exported_roots[0],
+        ExecutionWord::small(7).unwrap()
+    );
+    assert_eq!(
+        destination
+            .with_owner_term_ref(installed.exported_roots[1], |term| term.tuple_arity())
+            .unwrap()
+            .unwrap(),
+        Some(1)
+    );
+}
+
+#[test]
+fn lexical_map_fields_read_flat_and_store_children_without_detaching() {
+    let domain = Domain::new();
+    let name = Atom::known("field");
+    let nested = EtfTerm::Map(
+        (0_u8..40)
+            .map(|key| (EtfTerm::SmallInteger(key), EtfTerm::SmallInteger(key)))
+            .chain([(
+                EtfTerm::Atom(Atom::known("leaf")),
+                EtfTerm::SmallInteger(53),
+            )])
+            .collect(),
+    );
+    let fields = vec![
+        (
+            EtfTerm::Atom(name.clone()),
+            EtfTerm::Tuple(vec![
+                EtfTerm::SmallInteger(17),
+                EtfTerm::List {
+                    elements: vec![EtfTerm::Binary(b"value".to_vec())],
+                    tail: Box::new(EtfTerm::Nil),
+                },
+                nested,
+            ]),
+        ),
+        (
+            EtfTerm::Binary(b"field".to_vec()),
+            EtfTerm::SmallInteger(29),
+        ),
+    ];
+    for hamt in [false, true] {
+        let mut pairs = fields.clone();
+        if hamt {
+            pairs.extend(
+                (0_u8..40).map(|key| (EtfTerm::SmallInteger(key), EtfTerm::SmallInteger(key))),
+            );
+        }
+        let term = EtfTerm::Map(pairs);
+        let cohort = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&term)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let installed = owner
+            .install_prepared_same_vm_module_literal_batch(
+                &domain.lease,
+                Box::new([]),
+                prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        let mut roots = installed.exported_roots;
+        drop(cohort);
+        for collect in [false, true] {
+            if collect {
+                owner
+                    .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+                    .unwrap();
+            }
+            let before = owner_projection_state(&owner);
+            owner
+                .with_term_ref(&domain.lease, roots[0], |map| {
+                    // A large Store must follow its hash route even though the
+                    // total size exceeds this local candidate-work bound.
+                    map.with_atom_map_value(&name, 2, |field| {
+                        field
+                            .with_tuple_element(0, |value| assert_eq!(value.as_small(), Some(17)))
+                            .unwrap()
+                            .unwrap();
+                        field
+                            .with_tuple_element(2, |nested| {
+                                assert!(nested.is_map().unwrap());
+                                assert_eq!(
+                                    nested
+                                        .with_atom_map_value(&Atom::known("leaf"), 64, |value| {
+                                            value.as_small()
+                                        })
+                                        .unwrap(),
+                                    Some(Some(53))
+                                );
+                            })
+                            .unwrap()
+                            .unwrap();
+                        field
+                            .with_tuple_element(1, |list| {
+                                list.with_cons(|head, tail| {
+                                    assert_eq!(
+                                        head.with_binary_bytes(|bytes| bytes.to_vec()).unwrap(),
+                                        Some(b"value".to_vec())
+                                    );
+                                    assert!(tail.is_nil());
+                                })
+                                .unwrap()
+                                .unwrap();
+                            })
+                            .unwrap()
+                            .unwrap();
+                    })
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(
+                        map.with_binary_map_value(b"field", 2, |value| value.as_small())
+                            .unwrap(),
+                        Some(Some(29))
+                    );
+                    assert!(
+                        map.with_binary_map_value(b"missing", 2, |_| ())
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert!(
+                        map.with_atom_map_value(&Atom::known("missing"), 2, |_| ())
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert!(matches!(
+                        map.with_atom_map_value(&name, 0, |_| ()),
+                        Err(RegionSetMapLookupRejection::Limit { .. })
+                    ));
+                })
+                .unwrap();
+            assert_eq!(owner_projection_state(&owner), before);
+        }
+        owner.close();
+    }
+}
+
+#[test]
+fn lexical_map_fields_preserve_hybrid_resource_and_signed_integer_boundaries() {
+    let domain = Domain::new();
+    let base_name = Atom::known("base");
+    let overlay_name = Atom::known("updated");
+    let nested_name = Atom::known("nested");
+    let leaf_name = Atom::known("leaf");
+    let nested_store = Arc::new(
+        PersistentMapStore::from_hamt_pairs_last_wins(
+            domain.vm.clone(),
+            (0..40)
+                .map(|value| (persistent_small(value), persistent_small(value)))
+                .chain([(
+                    PersistentRoot::inline(PortableImmediate::atom(leaf_name.clone())),
+                    persistent_small(53),
+                )])
+                .collect(),
+        )
+        .unwrap(),
+    );
+    let nested_value = PersistentRoot::from_nested_store_edge(
+        PersistentNestedStoreEdge::from_shared(nested_store),
+    );
+    let base = Arc::new(
+        PersistentMapStore::from_hamt_pairs_last_wins(
+            domain.vm.clone(),
+            vec![
+                (
+                    PersistentRoot::inline(PortableImmediate::atom(base_name.clone())),
+                    persistent_small(41),
+                ),
+                (
+                    PersistentRoot::inline(PortableImmediate::atom(nested_name.clone())),
+                    nested_value,
+                ),
+            ],
+        )
+        .unwrap(),
+    );
+    let overlay_key = PersistentRoot::inline(PortableImmediate::atom(overlay_name.clone()));
+    let hash = base.map_update_hash_for_test(&overlay_key).unwrap();
+    let (resource_ref, _, drops) = resource_fixture(None);
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![
+                Some(ResidentDescriptorInput::MapOrigin(
+                    ResidentMapOriginDescriptor::new([
+                        ExecutionWord::atom(atom_registry::intern_atom(&overlay_name).index())
+                            .unwrap(),
+                        external_word(2),
+                    ]),
+                )),
+                Some(resource(resource_ref)),
+            ]
+            .into_boxed_slice(),
+            hamt_descriptors: vec![hybrid_hamt_descriptor_for_store_origin_hash(
+                base, 2, 1, hash,
+            )]
+            .into_boxed_slice(),
+            descriptor_capacity: 3,
+        },
+    )
+    .unwrap();
+    let mut roots = vec![external_word(3)];
+    for collect in [false, true] {
+        if collect {
+            owner
+                .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+                .unwrap();
+        }
+        owner
+            .with_term_ref(&domain.lease, roots[0], |map| {
+                assert_eq!(
+                    map.with_atom_map_value(&base_name, 2, |value| value.as_small())
+                        .unwrap(),
+                    Some(Some(41))
+                );
+                map.with_atom_map_value(&nested_name, 2, |nested| {
+                    assert_eq!(
+                        nested
+                            .with_atom_map_value(&leaf_name, 2, |value| value.as_small())
+                            .unwrap(),
+                        Some(Some(53))
+                    );
+                })
+                .unwrap()
+                .unwrap();
+                assert_eq!(
+                    map.with_atom_map_value(&overlay_name, 2, |value| {
+                        assert!(!value.is_nil());
+                        assert_eq!(value.as_i64().unwrap(), None);
+                    })
+                    .unwrap(),
+                    Some(())
+                );
+                assert!(
+                    map.with_binary_map_value(overlay_name.as_str().as_bytes(), 2, |_| ())
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(
+                    map.with_atom_map_value(&Atom::known("absent"), 2, |_| ())
+                        .unwrap()
+                        .is_none()
+                );
+            })
+            .unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+    }
+    owner.close();
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+    let values = [
+        i64::MIN,
+        -(1_i64 << 60) - 1,
+        -(1_i64 << 60),
+        (1_i64 << 60) - 1,
+        1_i64 << 60,
+        i64::MAX,
+    ];
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let fields = values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                builder.signed_integer(*value).map(|value| {
+                    (
+                        Atom::from_utf8(format!("n{index}").as_bytes()).unwrap(),
+                        value,
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let map = builder.ordered_atom_map(&fields)?;
+        builder.select_result(map)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let installed = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+    owner
+        .with_term_ref(&domain.lease, installed.exported_root, |map| {
+            for (index, expected) in values.iter().enumerate() {
+                let key = Atom::from_utf8(format!("n{index}").as_bytes()).unwrap();
+                assert_eq!(
+                    map.with_atom_map_value(&key, values.len(), |value| value.as_i64())
+                        .unwrap(),
+                    Some(Ok(Some(*expected)))
+                );
+            }
+        })
+        .unwrap();
+    owner.close();
+}
+
+#[test]
+fn activated_module_literal_import_freezes_flat_order_and_builds_hamt() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let flat = EtfTerm::Map(vec![
+        (EtfTerm::SmallInteger(2), EtfTerm::SmallInteger(20)),
+        (EtfTerm::SmallInteger(1), EtfTerm::SmallInteger(10)),
+    ]);
+    let hamt = EtfTerm::Map(
+        (0_u8..33)
+            .rev()
+            .map(|key| (EtfTerm::SmallInteger(key), EtfTerm::SmallInteger(key + 1)))
+            .collect(),
+    );
+    let before = domain.lease.fragment_lifecycle_snapshot_for_test();
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[
+                ModuleLiteralInput::etf(&flat),
+                ModuleLiteralInput::etf(&hamt),
+            ],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    assert_eq!(cohort.roles().len(), 2);
+
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let (existing_fragment, _) = fragments.sealed_tuple(&[41]);
+    let existing = owner
+        .install_fragment_root_batch(
+            &domain.lease,
+            Box::new([]),
+            existing_fragment,
+            1,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let stale_existing = existing.exported_roots[0];
+
+    let prepared = prepare_module_literal_batch(&cohort, &[0], &domain.lease);
+    let installed_flat = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([stale_existing]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let rewritten_existing = installed_flat.rewritten_existing_roots.as_ref().unwrap()[0];
+    assert!(
+        owner
+            .with_term_ref(&domain.lease, stale_existing, |_| ())
+            .is_err()
+    );
+    owner
+        .with_term_ref(&domain.lease, rewritten_existing, |term| {
+            assert_eq!(term.tuple_arity().unwrap(), Some(1));
+        })
+        .unwrap();
+    let flat_root = installed_flat.exported_roots[0];
+    let after_flat = owner_projection_state(&owner);
+    let DescriptorProjectionState::FlatMap {
+        pair_count,
+        order,
+        children,
+        ..
+    } = &after_flat.descriptors[0]
+    else {
+        panic!("a small activated literal must install as FlatMap");
+    };
+    assert_eq!(*pair_count, 2);
+    assert_eq!(*order, FlatMapPhysicalOrder::CanonicalAtBuild);
+    let flat_values = children
+        .iter()
+        .map(|word| match word.decode().unwrap() {
+            DecodedExecutionWord::Small(value) => value,
+            _ => panic!("the flat fixture contains only small values"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(flat_values, [1, 10, 2, 20]);
+
+    let prepared = prepare_module_literal_batch(&cohort, &[1], &domain.lease);
+    let installed_hamt = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([rewritten_existing, flat_root]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(installed_hamt.report.exported_roots, 1);
+    assert_eq!(installed_hamt.report.imported_young_binary_words, 0);
+    assert_eq!(installed_hamt.report.imported_young_binary_leases, 0);
+    let after_hamt = owner_projection_state(&owner);
+    assert_eq!(after_hamt.descriptors.len(), 2);
+    assert!(matches!(
+        after_hamt.descriptors[1],
+        DescriptorProjectionState::HamtMap { .. }
+    ));
+    for root in installed_hamt
+        .rewritten_existing_roots
+        .as_ref()
+        .unwrap()
+        .iter()
+        .copied()
+        .chain(installed_hamt.exported_roots.iter().copied())
+    {
+        owner.with_term_ref(&domain.lease, root, |_| ()).unwrap();
+    }
+    let after = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(after.live_registrations, before.live_registrations + 1);
+    drop(cohort);
+    // The installed HAMT retains its semantic forest and the forest's
+    // fragment roots until the resident owner releases that descriptor.
+    assert_eq!(
+        domain
+            .lease
+            .fragment_lifecycle_snapshot_for_test()
+            .live_registrations,
+        before.live_registrations + 1
+    );
+    owner
+        .with_term_ref(&domain.lease, installed_hamt.exported_roots[0], |_| ())
+        .unwrap();
+    owner.close();
+    let retired = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(retired.live_registrations, before.live_registrations);
+    assert_eq!(retired.retirements, before.retirements + 1);
+}
+
+#[test]
+fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
+    let domain = Domain::new();
+    let nested = EtfTerm::Map(
+        (0_u8..33)
+            .map(|key| (EtfTerm::SmallInteger(key), EtfTerm::SmallInteger(key + 1)))
+            .collect(),
+    );
+    let tuple = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(73)]);
+    let outer = EtfTerm::Map(
+        (0_u8..33)
+            .map(|key| {
+                let value = match key {
+                    0 => nested.clone(),
+                    1 => tuple.clone(),
+                    _ => EtfTerm::SmallInteger(key + 1),
+                };
+                (EtfTerm::SmallInteger(key), value)
+            })
+            .collect(),
+    );
+    let before = domain.lease.fragment_lifecycle_snapshot_for_test();
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&outer)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let mut first_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let first_commit = first_owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let first_state = owner_projection_state(&first_owner);
+    let DescriptorProjectionState::HamtMap {
+        store_address: first_store,
+        observation: first_observation,
+        ..
+    } = &first_state.descriptors[0]
+    else {
+        panic!("the outer literal must install as HAMT");
+    };
+    first_owner
+        .with_term_ref(&domain.lease, first_commit.exported_roots[0], |_| ())
+        .unwrap();
+
+    let mut second_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let second_commit = second_owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let second_state = owner_projection_state(&second_owner);
+    let DescriptorProjectionState::HamtMap {
+        store_address: second_store,
+        observation: second_observation,
+        ..
+    } = &second_state.descriptors[0]
+    else {
+        panic!("the second literal must install as HAMT");
+    };
+    assert_eq!(*first_store, *second_store);
+    assert_eq!(*first_observation, *second_observation);
+    second_owner
+        .with_term_ref(&domain.lease, second_commit.exported_roots[0], |_| ())
+        .unwrap();
+    let retained = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(retained.live_registrations, before.live_registrations + 1);
+
+    first_owner.close();
+    assert_eq!(
+        domain
+            .lease
+            .fragment_lifecycle_snapshot_for_test()
+            .live_registrations,
+        before.live_registrations + 1
+    );
+    second_owner.close();
+    drop(cohort);
+    let retired = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(retired.live_registrations, before.live_registrations);
+    assert_eq!(retired.retirements, before.retirements + 1);
+}
+
+#[test]
+fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
+    let domain = Domain::new();
+    let literal = EtfTerm::Tuple(vec![
+        EtfTerm::SmallInteger(73),
+        EtfTerm::List {
+            elements: vec![
+                EtfTerm::Tuple(vec![EtfTerm::SmallInteger(7), EtfTerm::SmallInteger(9)]),
+                EtfTerm::SmallInteger(11),
+            ],
+            tail: Box::new(EtfTerm::Tuple(vec![EtfTerm::SmallInteger(13)])),
+        },
+        EtfTerm::Binary(vec![0x12, 0x34, 0x56]),
+        EtfTerm::BitBinary(erly_etf::BitBinary::new(vec![0xa0], 3).unwrap()),
+    ]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[
+                ModuleLiteralInput::etf(&literal),
+                ModuleLiteralInput::etf(&EtfTerm::SmallInteger(7)),
+                ModuleLiteralInput::etf(&EtfTerm::Atom(Atom::known("inline_literal_atom"))),
+                ModuleLiteralInput::etf(&EtfTerm::Nil),
+            ],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let mut inline_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let inline_before = owner_projection_state(&inline_owner);
+    assert_eq!(
+        inline_owner.requested_bytes().unwrap(),
+        size_of::<B5Header>()
+    );
+    let prepared = prepare_module_literal_batch(&cohort, &[1, 2, 3], &domain.lease);
+    let (prepared, failure) = inline_owner
+        .try_install_prepared_direct_module_literal_batch_inner(
+            &domain.lease,
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+            OwnedTermImportBatchFaultSelector::selected(
+                OwnedTermImportBatchFaultPoint::BeforeOutputScratch,
+            ),
+            |_| {},
+        )
+        .err()
+        .expect("the all-inline source still observes output-scratch refusal");
+    assert!(!failure.retirement_incident);
+    assert_eq!(owner_projection_state(&inline_owner), inline_before);
+    let inline = match inline_owner.try_install_prepared_direct_module_literal_batch(
+        &domain.lease,
+        prepared,
+        RegionSetFragmentInstallVHeapBase {
+            young_binary_words: 41,
+            old_binary_words: 43,
+        },
+        |_| {},
+    ) {
+        Ok(Ok(commit)) => commit,
+        _ => panic!("inline literals fit a header-only owner without backing"),
+    };
+    assert!(inline.rewritten_existing_roots.is_none());
+    assert!(!inline.retirement_incident);
+    assert_eq!(inline.exported_roots.len(), 3);
+    assert_eq!(inline.exported_roots[0], ExecutionWord::small(7).unwrap());
+    assert_eq!(
+        inline.exported_roots[1],
+        ExecutionWord::atom(
+            atom_registry::intern_atom(&Atom::known("inline_literal_atom")).index()
+        )
+        .unwrap()
+    );
+    assert_eq!(inline.exported_roots[2], ExecutionWord::nil());
+    assert_eq!(inline.report.replacement_young_binary_words, 41);
+    assert_eq!(inline.report.replacement_old_binary_words, 43);
+    assert_eq!(owner_projection_state(&inline_owner), inline_before);
+    inline_owner.close();
+    let fixture = binary_graph_fixture(&domain);
+    let descriptor = LiveB5Source::open(&fixture.owner).unwrap().descriptor;
+    let grown = match fixture.owner.grow_stopped(
+        fixture.roots,
+        B5Growth {
+            young_capacity: descriptor.young_capacity + 32,
+            old_capacity: descriptor.old_capacity,
+            cold_capacity: descriptor.cold_capacity,
+        },
+    ) {
+        Ok(grown) => grown,
+        Err(failure) => panic!("fixture growth refused: {:?}", failure.rejection),
+    };
+    let mut owner = grown.owner;
+    let roots = grown.roots;
+    let base = owner.scan_binary_vheap(&roots).unwrap();
+    let before = owner_projection_state(&owner);
+    // A foreign destination retains the exact batch for its original VM.
+    let foreign = Domain::new();
+    let batch = prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease);
+    let (batch, refusal) = owner
+        .try_install_prepared_direct_module_literal_batch(
+            &foreign.lease,
+            batch,
+            RegionSetFragmentInstallVHeapBase::default(),
+            |_| {},
+        )
+        .err()
+        .expect("a foreign destination must refuse");
+    assert_eq!(
+        refusal.rejection,
+        RegionSetFragmentInstallRejection::SourceVmMismatch
+    );
+    assert!(!refusal.retirement_incident);
+    assert_eq!(batch.len(), 2);
+    assert_eq!(owner_projection_state(&owner), before);
+    assert!(!batch.retire_contained());
+
+    // Capacity refusal preserves the source for the ordinary complete-root
+    // transaction. This separate owner genuinely has no resident roots.
+    let mut empty = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let empty_before = owner_projection_state(&empty);
+    let batch = prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease);
+    let batch = match empty.try_install_prepared_direct_module_literal_batch(
+        &domain.lease,
+        batch,
+        RegionSetFragmentInstallVHeapBase::default(),
+        |_| {},
+    ) {
+        Ok(Err(batch)) => batch,
+        _ => panic!("an empty owner needs the ordinary capacity fallback"),
+    };
+    assert_eq!(owner_projection_state(&empty), empty_before);
+    assert_eq!(batch.len(), 2);
+    let fallback = empty
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            batch,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        fallback.exported_roots[0].raw(),
+        fallback.exported_roots[1].raw()
+    );
+    empty
+        .with_term_ref(&domain.lease, fallback.exported_roots[0], |_| ())
+        .unwrap();
+    empty.close();
+
+    for fault in [
+        FragmentHeapCopyFaultPoint::AfterPlanning,
+        FragmentHeapCopyFaultPoint::AfterImportedWord(1),
+        FragmentHeapCopyFaultPoint::AfterImportedWord(22),
+        FragmentHeapCopyFaultPoint::AfterImportedStartByte(1),
+        FragmentHeapCopyFaultPoint::AfterExportedRoot(1),
+        FragmentHeapCopyFaultPoint::AfterCandidateValidation,
+        FragmentHeapCopyFaultPoint::BeforeFinalMatch,
+        FragmentHeapCopyFaultPoint::BeforeSwap,
+    ] {
+        let batch = prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease);
+        let (batch, failure) = owner
+            .try_install_prepared_direct_module_literal_batch_inner(
+                &domain.lease,
+                batch,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: base.young_words,
+                    old_binary_words: base.old_words,
+                },
+                OwnedTermImportBatchFaultSelector::selected(OwnedTermImportBatchFaultPoint::Copy(
+                    fault,
+                )),
+                |_| {},
+            )
+            .err()
+            .unwrap_or_else(|| panic!("direct shortcut must refuse at {fault:?}"));
+        assert!(!failure.retirement_incident);
+        assert_eq!(owner_projection_state(&owner), before);
+        assert_eq!(batch.len(), 2);
+        // Retry the same returned receipt through the ordinary transaction.
+        assert!(
+            owner
+                .install_prepared_same_vm_module_literal_batch_with_fault(
+                    &domain.lease,
+                    roots.clone(),
+                    batch,
+                    RegionSetFragmentInstallVHeapBase {
+                        young_binary_words: base.young_words,
+                        old_binary_words: base.old_words,
+                    },
+                    OwnedTermImportBatchFaultPoint::Copy(fault),
+                )
+                .is_err()
+        );
+        assert_eq!(owner_projection_state(&owner), before);
+        assert!(
+            owner
+                .install_prepared_same_vm_module_literal_batch_with_fault(
+                    &domain.lease,
+                    roots.clone(),
+                    prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease),
+                    RegionSetFragmentInstallVHeapBase {
+                        young_binary_words: base.young_words,
+                        old_binary_words: base.old_words,
+                    },
+                    OwnedTermImportBatchFaultPoint::Copy(fault),
+                )
+                .is_err(),
+            "direct graph import must refuse at {fault:?}"
+        );
+        assert_eq!(owner_projection_state(&owner), before);
+    }
+    let prepared = prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease);
+    let commit = owner
+        .try_install_prepared_direct_module_literal_batch(
+            &domain.lease,
+            prepared,
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: base.young_words,
+                old_binary_words: base.old_words,
+            },
+            |_| {},
+        )
+        .unwrap_or_else(|(_, failure)| panic!("direct install refused: {failure:?}"))
+        .unwrap_or_else(|_| panic!("the reserved direct tail must fit"));
+    assert!(commit.rewritten_existing_roots.is_none());
+    let after = owner_projection_state(&owner);
+    assert_eq!(after.base_address, before.base_address);
+    assert_eq!(after.requested_bytes, before.requested_bytes);
+    assert_eq!(after.descriptors, before.descriptors);
+    assert_eq!(after.descriptor.cold_len, before.descriptor.cold_len);
+    assert_eq!(after.descriptor.young_len, before.descriptor.young_len + 22);
+    for (previous, current) in before.direct_words.iter().zip(after.direct_words.iter()) {
+        if previous.0 == DirectSpace::Old || previous.1 < before.descriptor.young_len {
+            assert_eq!(previous, current);
+        }
+    }
+    for root in roots.iter().copied() {
+        owner.with_term_ref(&domain.lease, root, |_| ()).unwrap();
+    }
+    assert_eq!(commit.exported_roots.len(), 2);
+    assert_eq!(commit.exported_roots[0], commit.exported_roots[1]);
+    assert_eq!(
+        commit.report.replacement_young_binary_words,
+        base.young_words
+    );
+    assert_eq!(commit.report.replacement_old_binary_words, base.old_words);
+    assert_eq!(commit.report.imported_young_binary_words, 0);
+    assert_eq!(commit.report.imported_young_binary_leases, 0);
+    assert_eq!(commit.report.imported_allocation_words, 0);
+    owner
+        .with_owner_term_ref(commit.exported_roots[0], |tuple| {
+            assert_eq!(tuple.tuple_arity().unwrap(), Some(4));
+            tuple
+                .with_tuple_element(2, |binary| {
+                    assert_eq!(binary.bitstring_bit_len().unwrap(), Some(24));
+                    let mut bytes = [0; 3];
+                    assert!(binary.copy_binary_window(0, &mut bytes).unwrap());
+                    assert_eq!(bytes, [0x12, 0x34, 0x56]);
+                })
+                .unwrap()
+                .unwrap();
+            tuple
+                .with_tuple_element(3, |bits| {
+                    assert_eq!(bits.bitstring_bit_len().unwrap(), Some(3));
+                    let mut builder = BinaryBuilder::try_with_bit_capacity(3).unwrap();
+                    assert_eq!(
+                        bits.push_bitstring_into(&mut builder, None, 1)
+                            .unwrap()
+                            .unwrap(),
+                        3
+                    );
+                    assert_eq!(builder.finish_bits(), (vec![0xa0], 3));
+                })
+                .unwrap()
+                .unwrap();
+            tuple
+                .with_tuple_element(0, |value| assert_eq!(value.as_small(), Some(73)))
+                .unwrap()
+                .unwrap();
+            tuple
+                .with_tuple_element(1, |list| {
+                    list.with_cons(|head, tail| {
+                        assert_eq!(head.tuple_arity().unwrap(), Some(2));
+                        head.with_tuple_element(0, |value| assert_eq!(value.as_small(), Some(7)))
+                            .unwrap()
+                            .unwrap();
+                        head.with_tuple_element(1, |value| assert_eq!(value.as_small(), Some(9)))
+                            .unwrap()
+                            .unwrap();
+                        tail.with_cons(|head, tail| {
+                            assert_eq!(head.as_small(), Some(11));
+                            assert_eq!(tail.tuple_arity().unwrap(), Some(1));
+                            tail.with_tuple_element(0, |value| {
+                                assert_eq!(value.as_small(), Some(13))
+                            })
+                            .unwrap()
+                            .unwrap();
+                        })
+                        .unwrap()
+                        .unwrap();
+                    })
+                    .unwrap()
+                    .unwrap();
+                })
+                .unwrap()
+                .unwrap();
+        })
+        .unwrap();
+    assert_eq!(owner.scan_binary_vheap(&roots).unwrap(), base);
+    let origins = owner.live_header().unwrap().literal_origins.clone();
+    assert!(!origins.is_empty());
+    let original_root_count = roots.len();
+    let mut all_roots = roots.into_vec();
+    all_roots.extend(commit.exported_roots.iter().copied());
+    let mut collected = owner
+        .collect_stopped(all_roots.into_boxed_slice())
+        .ok()
+        .expect("complete roots preserve literal origins through collection");
+    assert_eq!(collected.retirement_incident, None);
+    assert_eq!(
+        collected.roots[original_root_count],
+        collected.roots[original_root_count + 1]
+    );
+    let forwarded = &collected.owner.live_header().unwrap().literal_origins;
+    assert_eq!(forwarded.len(), origins.len());
+    for origin in &origins {
+        let current = forwarded
+            .iter()
+            .find(|current| {
+                current.origin.same_source(&origin.origin)
+                    && current.source_root == origin.source_root
+            })
+            .expect("each surviving exact source coordinate is forwarded");
+        collected
+            .owner
+            .with_term_ref(&domain.lease, current.word, |_| ())
+            .expect("forwarded metadata names the current owner");
+    }
+    // The surviving origin qualifies the same immutable graph after GC.
+    // Reimport must reuse its forwarded coordinate without any allocation
+    // debit or change to the physical young and cold inventories.
+    let before_reimport = owner_projection_state(&collected.owner);
+    let forwarded_root = collected.roots[original_root_count];
+    let borrowed = collected
+        .owner
+        .try_reuse_activated_module_literals(
+            &domain.lease,
+            2,
+            |_| {
+                cohort
+                    .select_role(&cohort.roles()[0])
+                    .ok_or(crate::ModuleLiteralValueBatchPreparationRejection::InvalidRole)
+            },
+            |_| {},
+        )
+        .unwrap()
+        .expect("forwarded original origins need no import preparation");
+    assert_eq!(borrowed.as_ref(), &[forwarded_root, forwarded_root]);
+    assert_eq!(owner_projection_state(&collected.owner), before_reimport);
+    for fault in [
+        FragmentHeapCopyFaultPoint::AfterPlanning,
+        FragmentHeapCopyFaultPoint::AfterExportedRoot(1),
+        FragmentHeapCopyFaultPoint::BeforeFinalMatch,
+        FragmentHeapCopyFaultPoint::BeforeSwap,
+    ] {
+        let refusal = collected
+            .owner
+            .try_reuse_activated_module_literals_inner(
+                &domain.lease,
+                2,
+                |_| {
+                    cohort
+                        .select_role(&cohort.roles()[0])
+                        .ok_or(crate::ModuleLiteralValueBatchPreparationRejection::InvalidRole)
+                },
+                |_| {},
+                OwnedTermImportBatchFaultSelector::selected(OwnedTermImportBatchFaultPoint::Copy(
+                    fault,
+                )),
+            )
+            .unwrap_err();
+        assert_eq!(
+            refusal.rejection,
+            RegionSetFragmentInstallRejection::PreparationPanicked
+        );
+        assert_eq!(owner_projection_state(&collected.owner), before_reimport);
+    }
+    let missing = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let missing_before = owner_projection_state(&missing);
+    assert!(
+        missing
+            .try_reuse_activated_module_literals(
+                &domain.lease,
+                2,
+                |_| cohort
+                    .select_role(&cohort.roles()[0])
+                    .ok_or(crate::ModuleLiteralValueBatchPreparationRejection::InvalidRole),
+                |_| {},
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(owner_projection_state(&missing), missing_before);
+    missing.close();
+    let foreign = Domain::new();
+    let refusal = collected
+        .owner
+        .try_reuse_activated_module_literals(
+            &foreign.lease,
+            2,
+            |_| {
+                cohort
+                    .select_role(&cohort.roles()[0])
+                    .ok_or(crate::ModuleLiteralValueBatchPreparationRejection::InvalidRole)
+            },
+            |_| {},
+        )
+        .unwrap_err();
+    assert!(matches!(
+        refusal.rejection,
+        RegionSetFragmentInstallRejection::TermDomain(_)
+            | RegionSetFragmentInstallRejection::SourceVmMismatch
+    ));
+    assert_eq!(owner_projection_state(&collected.owner), before_reimport);
+    let prepared = prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease);
+    let reimport = collected
+        .owner
+        .try_install_prepared_direct_module_literal_batch(
+            &domain.lease,
+            prepared,
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: base.young_words,
+                old_binary_words: base.old_words,
+            },
+            |_| {},
+        )
+        .unwrap_or_else(|(_, failure)| panic!("forwarded literal reuse refused: {failure:?}"))
+        .unwrap_or_else(|_| panic!("forwarded literal reuse requires no tail capacity"));
+    assert!(reimport.rewritten_existing_roots.is_none());
+    assert_eq!(
+        reimport.exported_roots.as_ref(),
+        &[forwarded_root, forwarded_root]
+    );
+    assert_eq!(reimport.report.imported_allocation_words, 0);
+    assert_eq!(reimport.report.imported_young_binary_words, 0);
+    assert_eq!(owner_projection_state(&collected.owner), before_reimport);
+    drop(cohort);
+
+    let original_roots = collected.roots[..original_root_count]
+        .to_vec()
+        .into_boxed_slice();
+    let collected = collected
+        .owner
+        .collect_stopped(original_roots)
+        .ok()
+        .expect("dropping literal roots collects their weak origins");
+    assert_eq!(collected.retirement_incident, None);
+    assert!(
+        collected
+            .owner
+            .live_header()
+            .unwrap()
+            .literal_origins
+            .is_empty()
+    );
+    collected.owner.close();
+
+    // The ordinary Move literal contains a tuple and two distinct empty
+    // map objects. Their direct and cold tails publish together.
+    let empty_maps = EtfTerm::Tuple(vec![EtfTerm::Map(Vec::new()), EtfTerm::Map(Vec::new())]);
+    let nonempty_map = EtfTerm::Map(vec![(
+        EtfTerm::SmallInteger(0),
+        EtfTerm::List {
+            elements: vec![EtfTerm::SmallInteger(0)],
+            tail: Box::new(EtfTerm::Nil),
+        },
+    )]);
+    let external_fun = EtfTerm::Export(erly_etf::Export {
+        module: Atom::known("maps"),
+        function: Atom::known("remove"),
+        arity: 2,
+    });
+    let mixed_literal = EtfTerm::Tuple(vec![nonempty_map.clone(), external_fun.clone()]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[
+                ModuleLiteralInput::etf(&empty_maps),
+                ModuleLiteralInput::etf(&nonempty_map),
+                ModuleLiteralInput::etf(&external_fun),
+                ModuleLiteralInput::etf(&mixed_literal),
+            ],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    for literal_index in 0..4 {
+        let faults = if literal_index == 0 {
+            vec![None, Some(FragmentHeapCopyFaultPoint::BeforeSwap)]
+        } else if literal_index == 1 {
+            vec![
+                None,
+                Some(FragmentHeapCopyFaultPoint::BeforeFlatMapDestinationChildrenBox),
+                Some(FragmentHeapCopyFaultPoint::AfterImportedFlatMapChild { map: 1, child: 2 }),
+                Some(FragmentHeapCopyFaultPoint::BeforeSwap),
+            ]
+        } else {
+            vec![
+                None,
+                Some(FragmentHeapCopyFaultPoint::BeforeFunDestinationChildrenBox),
+                Some(FragmentHeapCopyFaultPoint::BeforeSwap),
+            ]
+        };
+        for fault in faults {
+            let refuse_before_swap = fault.is_some();
+            let fixture = binary_graph_fixture(&domain);
+            let descriptor = LiveB5Source::open(&fixture.owner).unwrap().descriptor;
+            // Ordinary growth reserves typed record bytes as well as cold slots.
+            let grown = match fixture.owner.grow_stopped(
+                fixture.roots,
+                B5Growth {
+                    young_capacity: descriptor.young_capacity + 5,
+                    old_capacity: descriptor.old_capacity,
+                    cold_capacity: descriptor.cold_capacity + 2,
+                },
+            ) {
+                Ok(grown) => grown,
+                Err(failure) => {
+                    panic!("literal fixture growth refused: {:?}", failure.rejection)
+                }
+            };
+            let mut owner = grown.owner;
+            let roots = grown.roots;
+            let base = owner.scan_binary_vheap(&roots).unwrap();
+            let binary_base = RegionSetFragmentInstallVHeapBase {
+                young_binary_words: base.young_words,
+                old_binary_words: base.old_words,
+            };
+            let before = owner_projection_state(&owner);
+            let prepared = prepare_module_literal_batch(
+                &cohort,
+                &[literal_index, literal_index],
+                &domain.lease,
+            );
+            let commit = if refuse_before_swap {
+                let (prepared, failure) = owner
+                    .try_install_prepared_direct_module_literal_batch_inner(
+                        &domain.lease,
+                        prepared,
+                        binary_base,
+                        OwnedTermImportBatchFaultSelector::selected(
+                            OwnedTermImportBatchFaultPoint::Copy(
+                                fault.expect("the refusal case selects one precommit fault"),
+                            ),
+                        ),
+                        |_| {},
+                    )
+                    .err()
+                    .expect("the combined literal tail observes its selected precommit fault");
+                assert!(!failure.retirement_incident);
+                assert_eq!(prepared.len(), 2);
+                assert_eq!(owner_projection_state(&owner), before);
+                owner
+                    .install_prepared_same_vm_module_literal_batch(
+                        &domain.lease,
+                        roots.clone(),
+                        prepared,
+                        binary_base,
+                    )
+                    .unwrap()
+            } else {
+                let commit = owner
+                    .try_install_prepared_direct_module_literal_batch(
+                        &domain.lease,
+                        prepared,
+                        binary_base,
+                        |_| {},
+                    )
+                    .unwrap_or_else(|(_, failure)| panic!("combined literal refused: {failure:?}"))
+                    .unwrap_or_else(|_| panic!("the reserved combined literal tail fits"));
+                assert!(commit.rewritten_existing_roots.is_none());
+                commit
+            };
+            assert!(!commit.retirement_incident);
+            let after = owner_projection_state(&owner);
+            if !refuse_before_swap {
+                assert_eq!(after.base_address, before.base_address);
+                assert_eq!(after.requested_bytes, before.requested_bytes);
+                assert_eq!(
+                    after.descriptor.young_len,
+                    before.descriptor.young_len + [3, 2, 0, 5][literal_index]
+                );
+                assert_eq!(
+                    after.descriptor.cold_len,
+                    before.descriptor.cold_len + [2, 1, 1, 2][literal_index]
+                );
+                assert_eq!(
+                    &after.descriptors[..before.descriptors.len()],
+                    before.descriptors.as_ref()
+                );
+                let retained_words: Vec<_> = after
+                    .direct_words
+                    .iter()
+                    .filter(|word| {
+                        word.0 == DirectSpace::Old || word.1 < before.descriptor.young_len
+                    })
+                    .copied()
+                    .collect();
+                let initialized_before: Vec<_> = before
+                    .direct_words
+                    .iter()
+                    .filter(|word| {
+                        word.0 == DirectSpace::Old || word.1 < before.descriptor.young_len
+                    })
+                    .copied()
+                    .collect();
+                assert_eq!(retained_words, initialized_before);
+            }
+            let current_roots = if refuse_before_swap {
+                commit
+                    .rewritten_existing_roots
+                    .as_deref()
+                    .expect("the complete-root fallback returns rewritten roots")
+            } else {
+                roots.as_ref()
+            };
+            assert_eq!(current_roots.len(), roots.len());
+            assert_eq!(current_roots[0], current_roots[1]);
+            for root in current_roots.iter().copied() {
+                owner.with_term_ref(&domain.lease, root, |_| ()).unwrap();
+            }
+            owner
+                .with_term_ref(&domain.lease, current_roots[0], |tuple| {
+                    assert_eq!(tuple.tuple_arity().unwrap(), Some(4));
+                })
+                .unwrap();
+            assert_eq!(owner.scan_binary_vheap(current_roots).unwrap(), base);
+            assert_eq!(
+                commit.report.replacement_young_binary_words,
+                base.young_words
+            );
+            assert_eq!(commit.report.replacement_old_binary_words, base.old_words);
+            assert_eq!(commit.report.imported_young_binary_words, 0);
+            assert_eq!(commit.exported_roots.len(), 2);
+            assert_eq!(commit.exported_roots[0], commit.exported_roots[1]);
+            owner.with_owner_term_ref(commit.exported_roots[0], |value| {
+                if literal_index == 0 {
+                    assert_eq!(value.tuple_arity().unwrap(), Some(2));
+                    for index in 0..2 {
+                        value.with_tuple_element(index, |map| {
+                            assert!(matches!(map.external_descriptor().unwrap(),
+                                Some(ResidentDescriptorView::FlatMap(map)) if map.pair_count == 0 && map.children.slots.is_empty()));
+                        }).unwrap().unwrap();
+                    }
+                } else if literal_index == 1 {
+                    let Some(ResidentDescriptorView::FlatMap(map)) = value.external_descriptor().unwrap() else {
+                        panic!("the frozen nonempty map retains its Flat descriptor");
+                    };
+                    assert_eq!(map.pair_count, 1);
+                    assert_eq!(map.children.slots[0], ExecutionWord::small(0).unwrap());
+                    owner.with_owner_term_ref(map.children.slots[1], |list| {
+                        list.with_cons(|head, tail| {
+                            assert_eq!(head.as_small(), Some(0));
+                            assert!(tail.is_nil());
+                        }).unwrap().unwrap();
+                    }).unwrap();
+                } else {
+                    let fun_word = if literal_index == 3 {
+                        assert_eq!(value.tuple_arity().unwrap(), Some(2));
+                        value.with_tuple_element(0, |map| {
+                            let Some(ResidentDescriptorView::FlatMap(map)) = map.external_descriptor().unwrap() else {
+                                panic!("the mixed literal retains its Flat map");
+                            };
+                            assert_eq!(map.pair_count, 1);
+                            assert_eq!(map.children.slots[0], ExecutionWord::small(0).unwrap());
+                            owner.with_owner_term_ref(map.children.slots[1], |list| {
+                                list.with_cons(|head, tail| {
+                                    assert_eq!(head.as_small(), Some(0));
+                                    assert!(tail.is_nil());
+                                }).unwrap().unwrap();
+                            }).unwrap();
+                        }).unwrap().unwrap();
+                        value.tuple_element_word(1).unwrap().unwrap()
+                    } else {
+                        commit.exported_roots[0]
+                    };
+                    owner.with_owner_term_ref(fun_word, |fun| {
+                        let Some(fun) = fun.fun_metadata().unwrap() else {
+                            panic!("the literal retains its external fun descriptor");
+                        };
+                        assert_eq!(fun.kind, FunKind::External);
+                        assert_eq!(fun.module.atom().as_str(), "maps");
+                        assert_eq!(fun.function.atom().as_str(), "remove");
+                        assert_eq!(fun.arity, 2);
+                        assert_eq!(fun.environment_len, 0);
+                        assert!(fun.creator.is_none());
+                        assert!(fun.new_uniq.is_none());
+                        assert_eq!(fun.fun_label, u32::MAX);
+                        assert_eq!((fun.index, fun.old_index, fun.old_uniq), (0, 0, 0));
+                    }).unwrap();
+                }
+            }).unwrap();
+            owner.close();
+        }
+    }
+    drop(cohort);
+
+    // Exact object-start qualification includes scalar and binary descendants,
+    // which are valid origins even though they are not term containers.
+    let mixed = EtfTerm::Tuple(vec![
+        EtfTerm::Float(erly_etf::EtfFloat::try_from(1.25).unwrap()),
+        EtfTerm::Binary(vec![7; 80]),
+    ]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&mixed)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let installed = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let origins = owner.live_header().unwrap().literal_origins.len();
+    assert_eq!(origins, 3);
+    let detached = owner
+        .detach_fragment_root_batch(&domain.lease, &installed.exported_roots)
+        .expect("non-container literal origins remain valid on detach");
+    assert_eq!(
+        detached
+            .report
+            .literal_origin_metadata_requested_allocations,
+        1
+    );
+    drop(detached);
+    owner.close();
+}
+
+#[test]
+fn activated_empty_map_import_reuses_its_exact_literal_alias() {
+    let domain = Domain::new();
+    let literal = EtfTerm::Map(Vec::new());
+    // The unselected sibling gives the literal source a retained HAMT
+    // cohort edge, which must retire inside the same selected terminal.
+    let sibling = EtfTerm::Map(
+        (0_u8..33)
+            .map(|key| (EtfTerm::SmallInteger(key), EtfTerm::SmallInteger(key + 1)))
+            .collect(),
+    );
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[
+                ModuleLiteralInput::etf(&literal),
+                ModuleLiteralInput::etf(&sibling),
+            ],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let fixture = binary_graph_fixture(&domain);
+    let descriptor = LiveB5Source::open(&fixture.owner).unwrap().descriptor;
+    let grown = match fixture.owner.grow_stopped(
+        fixture.roots,
+        B5Growth {
+            young_capacity: descriptor.young_capacity,
+            old_capacity: descriptor.old_capacity,
+            cold_capacity: descriptor.cold_capacity + 4,
+        },
+    ) {
+        Ok(grown) => grown,
+        Err(failure) => panic!("fixture growth refused: {:?}", failure.rejection),
+    };
+    let mut owner = grown.owner;
+    let roots = grown.roots;
+    let base = owner.scan_binary_vheap(&roots).unwrap();
+    let before = owner_projection_state(&owner);
+    for fault in [
+        FragmentHeapCopyFaultPoint::AfterPlanning,
+        FragmentHeapCopyFaultPoint::BeforeFlatMapDestinationChildrenBox,
+        FragmentHeapCopyFaultPoint::AfterImportedRecord(1),
+        FragmentHeapCopyFaultPoint::AfterImportedSlot(1),
+        FragmentHeapCopyFaultPoint::AfterCandidateValidation,
+        FragmentHeapCopyFaultPoint::BeforeFinalMatch,
+        FragmentHeapCopyFaultPoint::BeforeSwap,
+    ] {
+        assert!(
+            owner
+                .install_prepared_same_vm_module_literal_batch_with_fault(
+                    &domain.lease,
+                    roots.clone(),
+                    prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease),
+                    RegionSetFragmentInstallVHeapBase {
+                        young_binary_words: base.young_words,
+                        old_binary_words: base.old_words
+                    },
+                    OwnedTermImportBatchFaultPoint::Copy(fault),
+                )
+                .is_err(),
+            "empty-map import must refuse at {fault:?}"
+        );
+        assert_eq!(owner_projection_state(&owner), before);
+    }
+    let commit = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            roots.clone(),
+            prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: base.young_words,
+                old_binary_words: base.old_words,
+            },
+        )
+        .unwrap();
+    let after = owner_projection_state(&owner);
+    assert_eq!(after.base_address, before.base_address);
+    assert_eq!(after.requested_bytes, before.requested_bytes);
+    assert_eq!(after.direct_words, before.direct_words);
+    assert_eq!(after.descriptor.cold_len, before.descriptor.cold_len + 1);
+    assert_eq!(
+        &after.descriptors[..before.descriptors.len()],
+        before.descriptors.as_ref()
+    );
+    assert_eq!(
+        commit.rewritten_existing_roots.as_deref(),
+        Some(roots.as_ref())
+    );
+    assert_eq!(commit.exported_roots.len(), 2);
+    assert_eq!(commit.exported_roots[0], commit.exported_roots[1]);
+    assert_eq!(
+        commit.report.replacement_young_binary_words,
+        base.young_words
+    );
+    assert_eq!(commit.report.replacement_old_binary_words, base.old_words);
+    assert_eq!(commit.report.imported_young_binary_words, 0);
+    assert!(
+        matches!(after.descriptors.last(), Some(DescriptorProjectionState::FlatMap {
+            pair_count: 0, order: FlatMapPhysicalOrder::CanonicalAtBuild, children, ..
+        }) if children.is_empty())
+    );
+    let prepared = prepare_module_literal_batch(&cohort, &[0], &domain.lease);
+    // Leave the admitted source as the final literal owner so the fault
+    // observes retirement inside the selected installation terminal.
+    drop(cohort);
+    // Native execution checks the contained panic incident. Strict Miri
+    // checks actual final-source release without its intentionally
+    // forgotten panic payload triggering the interpreter's leak check.
+    let faults = if cfg!(miri) {
+        OwnedTermImportBatchFaultSelector::default()
+    } else {
+        OwnedTermImportBatchFaultSelector::selected(OwnedTermImportBatchFaultPoint::Copy(
+            FragmentHeapCopyFaultPoint::PanicOnSourceRetirement,
+        ))
+    };
+    let next = owner
+        .install_prepared_same_vm_module_literal_batch_inner(
+            &domain.lease,
+            roots,
+            prepared,
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: base.young_words,
+                old_binary_words: base.old_words,
+            },
+            faults,
+        )
+        .unwrap();
+    // The same activated literal origin preserves its existing alias.
+    assert_eq!(next.exported_roots[0], commit.exported_roots[0]);
+    assert_eq!(owner_projection_state(&owner), after);
+    assert_eq!(next.retirement_incident, !cfg!(miri));
+    for root in [commit.exported_roots[0], next.exported_roots[0]] {
+        owner.with_owner_term_ref(root, |_| ()).unwrap();
+    }
+    owner.close();
+}
+
+#[test]
+fn activated_module_literal_hamt_faults_retire_temporary_stores_atomically() {
+    for fault in [
+        FragmentHeapCopyFaultPoint::AfterPlanning,
+        FragmentHeapCopyFaultPoint::AfterImportedRecord(1),
+        FragmentHeapCopyFaultPoint::AfterImportedSlot(1),
+        FragmentHeapCopyFaultPoint::AfterCandidateValidation,
+        FragmentHeapCopyFaultPoint::BeforeFinalMatch,
+        FragmentHeapCopyFaultPoint::BeforeSwap,
+    ] {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let literal = EtfTerm::Map(
+            (0_u8..33)
+                .map(|key| {
+                    (
+                        EtfTerm::SmallInteger(key),
+                        EtfTerm::Tuple(vec![EtfTerm::SmallInteger(key + 1)]),
+                    )
+                })
+                .collect(),
+        );
+        let lifecycle_before = domain.lease.fragment_lifecycle_snapshot_for_test();
+        let cohort = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&literal)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let prepared = prepare_module_literal_batch(&cohort, &[0], &domain.lease);
+
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let (existing_fragment, _) = fragments.sealed_tuple(&[41]);
+        let installed = owner
+            .install_fragment_root_batch(
+                &domain.lease,
+                Box::new([]),
+                existing_fragment,
+                1,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        let existing = installed.exported_roots[0];
+        let owner_before = owner_projection_state(&owner);
+        let failure = owner
+            .install_prepared_same_vm_module_literal_batch_with_fault(
+                &domain.lease,
+                Box::new([existing]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 7,
+                    old_binary_words: 11,
+                },
+                OwnedTermImportBatchFaultPoint::Copy(fault),
+            )
+            .unwrap_err();
+        assert_eq!(
+            failure.rejection,
+            RegionSetFragmentInstallRejection::PreparationPanicked
+        );
+        assert!(!failure.retirement_incident);
+        assert_eq!(owner_projection_state(&owner), owner_before);
+        owner
+            .with_term_ref(&domain.lease, existing, |term| {
+                assert_eq!(term.tuple_arity().unwrap(), Some(1));
+            })
+            .unwrap();
+        let retained = domain.lease.fragment_lifecycle_snapshot_for_test();
+        assert_eq!(
+            retained.live_registrations,
+            lifecycle_before.live_registrations + 1
+        );
+        drop(cohort);
+        let retired = domain.lease.fragment_lifecycle_snapshot_for_test();
+        assert_eq!(
+            retired.live_registrations,
+            lifecycle_before.live_registrations
+        );
+        assert_eq!(retired.retirements, lifecycle_before.retirements + 1);
+        owner.close();
+    }
+}
+
+#[test]
+fn production_same_vm_owned_binary_install_preserves_shared_source_and_vheap() {
+    use core::convert::Infallible;
+
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let bytes: Arc<[u8]> = Arc::from(vec![0x4d; 65]);
+    let mut terms = fragments
+        .sealed_leased_binary(
+            BinaryStorage::ordinary(Arc::clone(&bytes)),
+            ObjectKind::Binary,
+            520,
+            0,
+            1,
+        )
+        .into_owned_roots()
+        .unwrap()
+        .into_terms();
+    let owned = terms.next().unwrap();
+    assert!(terms.next().is_none());
+    let surviving = owned.clone();
+    assert_eq!(Arc::strong_count(&bytes), 2);
+
+    let base = RegionSetFragmentInstallVHeapBase {
+        young_binary_words: 11,
+        old_binary_words: usize::MAX,
+    };
+    let mut first = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let first_commit = first
+        .install_prepared_same_vm_owned_term(
+            &domain.lease,
+            Box::new([]),
+            owned
+                .prepare_same_vm_process_install(|_| -> Result<AtomIndex, Infallible> {
+                    unreachable!("a shared root never resolves an atom")
+                })
+                .unwrap(),
+            base,
+        )
+        .unwrap();
+    let imported_words = 65 / BEAM_WORD_BYTES;
+    assert_eq!(
+        first_commit.report.replacement_young_binary_words,
+        base.young_binary_words + imported_words
+    );
+    assert_eq!(
+        first_commit.report.replacement_old_binary_words,
+        base.old_binary_words
+    );
+    assert_eq!(
+        first_commit.report.imported_young_binary_words,
+        imported_words
+    );
+    assert_eq!(first_commit.report.imported_young_binary_leases, 1);
+    assert_eq!(
+        first
+            .scan_binary_vheap(&[first_commit.exported_root])
+            .unwrap(),
+        B5BinaryVHeapScan {
+            young_words: imported_words,
+            old_words: 0,
+            young_leases: 1,
+            old_leases: 0,
+        }
+    );
+    assert_eq!(Arc::strong_count(&bytes), 3);
+
+    let mut second = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let second_commit = second
+        .install_prepared_same_vm_owned_term(
+            &domain.lease,
+            Box::new([]),
+            surviving
+                .prepare_same_vm_process_install(|_| -> Result<AtomIndex, Infallible> {
+                    unreachable!("a shared root never resolves an atom")
+                })
+                .unwrap(),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        second_commit.report.imported_young_binary_words,
+        imported_words
+    );
+    assert_eq!(second_commit.report.imported_young_binary_leases, 1);
+    assert_eq!(Arc::strong_count(&bytes), 3);
+
+    first.close();
+    assert_eq!(Arc::strong_count(&bytes), 2);
+    second.close();
+    assert_eq!(Arc::strong_count(&bytes), 1);
+}
+
+#[test]
+fn production_same_vm_owned_binary_cohort_retires_source_and_output_fault_rolls_back() {
+    use core::convert::Infallible;
+
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let bytes: Arc<[u8]> = Arc::from(vec![0x71; 65]);
+    let source_before = fragments.fragment_domain.lifecycle_snapshot();
+    let terms = fragments
+        .sealed_leased_binary(
+            BinaryStorage::ordinary(Arc::clone(&bytes)),
+            ObjectKind::Binary,
+            520,
+            0,
+            2,
+        )
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .collect::<Vec<_>>();
+    let cohort = OwnedTermCohort::new(terms).unwrap();
+    let prepared = cohort
+        .prepare_same_vm_process_cohort_install(|_| -> Result<AtomIndex, Infallible> {
+            unreachable!("a shared root never resolves an atom")
+        })
+        .unwrap();
+    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let base = RegionSetFragmentInstallVHeapBase {
+        young_binary_words: 17,
+        old_binary_words: usize::MAX,
+    };
+    let commit = receiver
+        .install_prepared_same_vm_owned_term_cohort(&domain.lease, Box::new([]), prepared, base)
+        .unwrap();
+    let imported_words = 65 / BEAM_WORD_BYTES;
+    assert_eq!(commit.exported_roots.len(), 2);
+    assert_eq!(commit.exported_roots[0], commit.exported_roots[1]);
+    assert_eq!(commit.report.imported_young_binary_words, imported_words);
+    assert_eq!(commit.report.imported_young_binary_leases, 1);
+    assert_eq!(
+        commit.report.replacement_young_binary_words,
+        base.young_binary_words + imported_words
+    );
+    assert_eq!(
+        commit.report.replacement_old_binary_words,
+        base.old_binary_words
+    );
+    assert_eq!(
+        fragments.fragment_domain.lifecycle_snapshot().retirements,
+        source_before.retirements + 1
+    );
+    assert_eq!(Arc::strong_count(&bytes), 2);
+    receiver.close();
+    assert_eq!(Arc::strong_count(&bytes), 1);
+
+    let fault_bytes: Arc<[u8]> = Arc::from(vec![0x72; 65]);
+    let mut terms = fragments
+        .sealed_leased_binary(
+            BinaryStorage::ordinary(Arc::clone(&fault_bytes)),
+            ObjectKind::BitBinary,
+            513,
+            7,
+            2,
+        )
+        .into_owned_roots()
+        .unwrap()
+        .into_terms();
+    let survivor = terms.next().unwrap();
+    let cohort = OwnedTermCohort::new(vec![survivor.clone(), terms.next().unwrap()]).unwrap();
+    assert!(terms.next().is_none());
+    let prepared = cohort
+        .prepare_same_vm_process_cohort_install(|_| -> Result<AtomIndex, Infallible> {
+            unreachable!("a shared root never resolves an atom")
+        })
+        .unwrap();
+    let mut rejected_receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let receiver_before = owner_projection_state(&rejected_receiver);
+    let lifecycle_before = fragments.fragment_domain.lifecycle_snapshot();
+    arm_exact_box_overcapacity_fault();
+    let failure = rejected_receiver
+        .install_prepared_same_vm_owned_term_cohort(
+            &domain.lease,
+            Box::new([ExecutionWord::nil()]),
+            prepared,
+            base,
+        )
+        .unwrap_err();
+    assert_eq!(
+        failure.rejection,
+        RegionSetFragmentInstallRejection::AllocationFailure
+    );
+    assert!(!failure.retirement_incident);
+    assert_eq!(owner_projection_state(&rejected_receiver), receiver_before);
+    assert_eq!(
+        fragments.fragment_domain.lifecycle_snapshot().retirements,
+        lifecycle_before.retirements
+    );
+    assert_eq!(Arc::strong_count(&fault_bytes), 2);
+    drop(survivor);
+    assert_eq!(
+        fragments.fragment_domain.lifecycle_snapshot().retirements,
+        lifecycle_before.retirements + 1
+    );
+    assert_eq!(Arc::strong_count(&fault_bytes), 1);
+    rejected_receiver.close();
+}
+
+#[test]
+fn ordinary_owned_inbox_fit_preserves_roots_aliases_and_refused_source() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let (fragment, _) = fragments.sealed_two_root_alias_graph();
+    let terms = fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .collect::<Vec<_>>();
+    let mut owned = Some(vec![terms[0].clone(), terms[0].clone(), terms[1].clone()]);
+    let original_seat = owned.as_ref().unwrap().as_ptr();
+    let mut empty = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let empty_before = owner_projection_state(&empty);
+    assert!(
+        empty
+            .try_install_same_vm_owned_term_import_batch(
+                &domain.lease,
+                &mut owned,
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(owned.as_ref().unwrap().as_ptr(), original_seat);
+    assert_eq!(owner_projection_state(&empty), empty_before);
+    empty.close();
+
+    let fixture = binary_graph_fixture(&domain);
+    let descriptor = LiveB5Source::open(&fixture.owner).unwrap().descriptor;
+    let grown = fixture
+        .owner
+        .grow_stopped(
+            fixture.roots,
+            B5Growth {
+                young_capacity: descriptor.young_capacity + 32,
+                old_capacity: descriptor.old_capacity,
+                cold_capacity: descriptor.cold_capacity,
+            },
+        )
+        .unwrap_or_else(|_| panic!("the original fixture grows"));
+    let mut owner = grown.owner;
+    let roots = grown.roots;
+    let identity = owner.root_scan_identity(&domain.lease).unwrap();
+    let before = owner_projection_state(&owner);
+    let totals = owner.scan_binary_vheap(&roots).unwrap();
+    let base = RegionSetFragmentInstallVHeapBase {
+        young_binary_words: totals.young_words,
+        old_binary_words: totals.old_words,
+    };
+    let failure = owner
+        .try_install_same_vm_owned_term_import_batch_inner(
+            &domain.lease,
+            &mut owned,
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            base,
+            OwnedTermImportBatchFaultSelector::selected(OwnedTermImportBatchFaultPoint::Copy(
+                FragmentHeapCopyFaultPoint::BeforeSwap,
+            )),
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        failure.rejection,
+        RegionSetFragmentInstallRejection::PreparationPanicked
+    );
+    assert_eq!(owned.as_ref().unwrap().as_ptr(), original_seat);
+    assert_eq!(owner_projection_state(&owner), before);
+    let commit = owner
+        .try_install_same_vm_owned_term_import_batch(
+            &domain.lease,
+            &mut owned,
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            base,
+        )
+        .unwrap()
+        .unwrap()
+        .expect("the complete ordinary alias graph fits");
+    assert!(owned.is_none());
+    assert!(commit.rewritten_existing_roots.is_none());
+    assert!(
+        owner
+            .root_scan_identity(&domain.lease)
+            .unwrap()
+            .same_publication(&identity)
+    );
+    for root in roots.iter().copied() {
+        owner.shallow_validate_root_word(&identity, root).unwrap();
+    }
+    assert_eq!(commit.exported_roots[0], commit.exported_roots[1]);
+    assert_ne!(commit.exported_roots[0], commit.exported_roots[2]);
+    assert_eq!(commit.report.imported_allocation_words, 4);
+    assert_eq!(
+        commit.report.replacement_young_binary_words,
+        base.young_binary_words
+    );
+    assert_eq!(
+        commit.report.replacement_old_binary_words,
+        base.old_binary_words
+    );
+    owner.close();
+}
+
+#[test]
+fn production_owned_import_batch_commits_distinct_backings_and_same_backing_alias_once() {
+    use core::convert::Infallible;
+
+    let domain = Domain::new();
+    // A zero-source root export is a typed refusal, whereas a public
+    // all-inline owned batch publishes without physical object backing.
+    let empty = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let before = owner_projection_state(&empty);
+    let base = RegionSetFragmentInstallVHeapBase {
+        young_binary_words: 41,
+        old_binary_words: 43,
+    };
+    let refusal = match empty.install_multi_fragment_copy_inner(
+        &domain.lease,
+        Box::new([]),
+        Vec::new(),
+        0,
+        base,
+        &OwnedTermImportBatchFaultSelector::default(),
+    ) {
+        Err(failure) => failure,
+        Ok(_) => panic!("zero-source root export must refuse"),
+    };
+    assert_eq!(refusal.rejection, FragmentHeapCopyRejection::InvalidRoot);
+    assert!(refusal.retirement_incident.is_none());
+    let mut empty = refusal.owner;
+    assert_eq!(owner_projection_state(&empty), before);
+    let inline = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![OwnedTerm::portable_small(37).unwrap()],
+        |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let inline = empty
+        .install_prepared_same_vm_owned_term_import_batch(&domain.lease, Box::new([]), inline, base)
+        .unwrap();
+    assert_eq!(
+        inline.exported_roots.as_ref(),
+        [ExecutionWord::small(37).unwrap()]
+    );
+    assert!(inline.rewritten_existing_roots.is_none());
+    assert_eq!(inline.report.replacement_young_binary_words, 41);
+    assert_eq!(inline.report.replacement_old_binary_words, 43);
+    assert!(!inline.retirement_incident);
+    assert_eq!(owner_projection_state(&empty), before);
+    empty.close();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let (existing_fragment, _) = fragments.sealed_two_root_alias_graph();
+    let existing_transit = owner
+        .prepare_fragment_heap_copy_transit(&domain.lease, existing_fragment)
+        .unwrap();
+    let existing = owner
+        .install_fragment_copy(&domain.lease, Box::new([]), existing_transit)
+        .unwrap_or_else(|_| panic!("direct destination roots must install"));
+    let mut receiver = existing.owner;
+    let stale_existing = existing.exported_roots.clone();
+
+    let first_bytes: Arc<[u8]> = Arc::from(vec![0x81; 65]);
+    let second_bytes: Arc<[u8]> = Arc::from(vec![0x82; 65]);
+    let mut first_terms = fragments
+        .sealed_leased_binary(
+            BinaryStorage::ordinary(Arc::clone(&first_bytes)),
+            ObjectKind::Binary,
+            520,
+            0,
+            1,
+        )
+        .into_owned_roots()
+        .unwrap()
+        .into_terms();
+    let first = first_terms.next().unwrap();
+    assert!(first_terms.next().is_none());
+    let first_survivor = first.clone();
+    let first_alias = first.clone();
+    let mut second_terms = fragments
+        .sealed_leased_binary(
+            BinaryStorage::ordinary(Arc::clone(&second_bytes)),
+            ObjectKind::BitBinary,
+            513,
+            7,
+            1,
+        )
+        .into_owned_roots()
+        .unwrap()
+        .into_terms();
+    let second = second_terms.next().unwrap();
+    assert!(second_terms.next().is_none());
+    let second_survivor = second.clone();
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![
+            first,
+            second,
+            first_alias,
+            OwnedTerm::portable_small(37).unwrap(),
+        ],
+        |_| -> Result<AtomIndex, Infallible> {
+            unreachable!("the fixture contains no portable atom")
+        },
+    )
+    .unwrap();
+    let base = RegionSetFragmentInstallVHeapBase {
+        young_binary_words: 19,
+        old_binary_words: usize::MAX,
+    };
+    let commit = receiver
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            existing.exported_roots,
+            prepared,
+            base,
+        )
+        .unwrap();
+    assert_eq!(commit.exported_roots.len(), 4);
+    assert_eq!(commit.exported_roots[0], commit.exported_roots[2]);
+    assert_ne!(commit.exported_roots[0], commit.exported_roots[1]);
+    assert_eq!(
+        commit.exported_roots[3].decode().unwrap(),
+        DecodedExecutionWord::Small(37)
+    );
+    assert_eq!(commit.report.exported_roots, 3);
+    assert_eq!(commit.report.imported_young_binary_leases, 2);
+    assert_eq!(
+        commit.report.imported_young_binary_words,
+        2 * (65 / BEAM_WORD_BYTES)
+    );
+    assert_eq!(
+        commit.report.replacement_young_binary_words,
+        base.young_binary_words + 2 * (65 / BEAM_WORD_BYTES)
+    );
+    assert_eq!(
+        commit.report.replacement_old_binary_words,
+        base.old_binary_words
+    );
+    let rewritten = commit.rewritten_existing_roots.as_ref().unwrap();
+    assert_eq!(rewritten.len(), 2);
+    let identity = receiver.root_scan_identity(&domain.lease).unwrap();
+    for root in rewritten.iter().copied() {
+        receiver
+            .shallow_validate_root_word(&identity, root)
+            .unwrap();
+    }
+    for root in stale_existing {
+        assert!(
+            receiver
+                .shallow_validate_root_word(&identity, root)
+                .is_err()
+        );
+    }
+    assert_eq!(Arc::strong_count(&first_bytes), 3);
+    assert_eq!(Arc::strong_count(&second_bytes), 3);
+    receiver.close();
+    assert_eq!(Arc::strong_count(&first_bytes), 2);
+    assert_eq!(Arc::strong_count(&second_bytes), 2);
+
+    let mut first_receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    first_receiver
+        .install_prepared_same_vm_owned_term(
+            &domain.lease,
+            Box::new([]),
+            first_survivor
+                .prepare_same_vm_process_install(|_| -> Result<AtomIndex, Infallible> {
+                    unreachable!("a shared root never resolves an atom")
+                })
+                .unwrap(),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let mut second_receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    second_receiver
+        .install_prepared_same_vm_owned_term(
+            &domain.lease,
+            Box::new([]),
+            second_survivor
+                .prepare_same_vm_process_install(|_| -> Result<AtomIndex, Infallible> {
+                    unreachable!("a shared root never resolves an atom")
+                })
+                .unwrap(),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    first_receiver.close();
+    second_receiver.close();
+    assert_eq!(Arc::strong_count(&first_bytes), 1);
+    assert_eq!(Arc::strong_count(&second_bytes), 1);
+}
+
+#[test]
+fn production_owned_import_batch_faults_retire_every_source_before_publication() {
+    use core::convert::Infallible;
+
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let (existing_fragment, _) = fragments.sealed_two_root_alias_graph();
+    let existing_transit = owner
+        .prepare_fragment_heap_copy_transit(&domain.lease, existing_fragment)
+        .unwrap();
+    let existing = owner
+        .install_fragment_copy(&domain.lease, Box::new([]), existing_transit)
+        .unwrap_or_else(|_| panic!("direct destination roots must install"));
+    let mut receiver = existing.owner;
+    let existing_roots = existing.exported_roots;
+    let base = RegionSetFragmentInstallVHeapBase {
+        young_binary_words: 43,
+        old_binary_words: usize::MAX,
+    };
+    let faults = [
+        OwnedTermImportBatchFaultPoint::BeforeOutputScratch,
+        OwnedTermImportBatchFaultPoint::BeforeSourceTransitScratch,
+        OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(2),
+        OwnedTermImportBatchFaultPoint::AfterSourcePlan(1),
+        OwnedTermImportBatchFaultPoint::AfterSourcePlan(2),
+        OwnedTermImportBatchFaultPoint::AfterCumulativeLayout,
+        OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::AfterExportedRoot(2)),
+        OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::AfterCandidateValidation),
+        OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::BeforeFinalMatch),
+        OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::BeforeSwap),
+    ];
+
+    for (fault_index, fault) in faults.into_iter().enumerate() {
+        let first_bytes: Arc<[u8]> = Arc::from(vec![0x91; 65]);
+        let second_bytes: Arc<[u8]> = Arc::from(vec![0x92; 65]);
+        let first = fragments
+            .sealed_leased_binary(
+                BinaryStorage::ordinary(Arc::clone(&first_bytes)),
+                ObjectKind::Binary,
+                520,
+                0,
+                1,
+            )
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let second = fragments
+            .sealed_leased_binary(
+                BinaryStorage::ordinary(Arc::clone(&second_bytes)),
+                ObjectKind::BitBinary,
+                513,
+                7,
+                1,
+            )
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let first_survivor = first.clone();
+        let second_survivor = second.clone();
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+            vec![first, second],
+            |_| -> Result<AtomIndex, Infallible> {
+                unreachable!("the fixture contains no portable atom")
+            },
+        )
+        .unwrap();
+        let owner_before = owner_projection_state(&receiver);
+        let roots_before = existing_roots.clone();
+        let lifecycle_before = fragments.fragment_domain.lifecycle_snapshot();
+        let failure = match receiver.install_prepared_same_vm_owned_term_import_batch_with_fault(
+            &domain.lease,
+            existing_roots.clone(),
+            prepared,
+            base,
+            fault,
+        ) {
+            Ok(_) => panic!("fault row {fault_index} committed unexpectedly: {fault:?}"),
+            Err(failure) => failure,
+        };
+        assert!(matches!(
+            failure.rejection,
+            RegionSetFragmentInstallRejection::AllocationFailure
+                | RegionSetFragmentInstallRejection::PreparationPanicked
+        ));
+        assert_eq!(
+            owner_projection_state(&receiver),
+            owner_before,
+            "fault row {fault_index} changed the destination owner"
+        );
+        assert_eq!(existing_roots, roots_before);
+        let lifecycle_after = fragments.fragment_domain.lifecycle_snapshot();
+        assert_eq!(
+            lifecycle_after.retirements, lifecycle_before.retirements,
+            "fault row {fault_index} retired a surviving source backing"
+        );
+        assert_eq!(
+            lifecycle_after.live_registrations,
+            lifecycle_before.live_registrations
+        );
+        assert_eq!(
+            lifecycle_after.live_backing_requested_bytes,
+            lifecycle_before.live_backing_requested_bytes
+        );
+        assert_eq!(
+            lifecycle_after.live_manifest_retained_binary_bytes,
+            lifecycle_before.live_manifest_retained_binary_bytes
+        );
+        assert_eq!(Arc::strong_count(&first_bytes), 2);
+        assert_eq!(Arc::strong_count(&second_bytes), 2);
+        drop((first_survivor, second_survivor));
+        assert_eq!(Arc::strong_count(&first_bytes), 1);
+        assert_eq!(Arc::strong_count(&second_bytes), 1);
+    }
+
+    let projection_before_portable = owner_projection_state(&receiver);
+    let portable = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![
+            OwnedTerm::portable_small(7).unwrap(),
+            OwnedTerm::portable_nil(),
+        ],
+        |_| -> Result<AtomIndex, Infallible> { unreachable!("small and nil do not resolve atoms") },
+    )
+    .unwrap();
+    let portable_commit = receiver
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            existing_roots.clone(),
+            portable,
+            base,
+        )
+        .unwrap();
+    assert!(portable_commit.rewritten_existing_roots.is_none());
+    assert_eq!(portable_commit.report.exported_roots, 0);
+    assert_eq!(portable_commit.report.replacement_young_binary_words, 43);
+    assert_eq!(
+        portable_commit.report.replacement_old_binary_words,
+        usize::MAX
+    );
+    assert_eq!(
+        portable_commit.exported_roots[0].decode().unwrap(),
+        DecodedExecutionWord::Small(7)
+    );
+    assert_eq!(
+        portable_commit.exported_roots[1].decode().unwrap(),
+        DecodedExecutionWord::Nil
+    );
+    assert_eq!(
+        owner_projection_state(&receiver),
+        projection_before_portable
+    );
+
+    let hostile_first = fragments
+        .sealed_tuple(&[71])
+        .0
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let hostile_second = fragments
+        .sealed_tuple(&[72])
+        .0
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let hostile_lifecycle_before = fragments.fragment_domain.lifecycle_snapshot();
+    let hostile = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![hostile_first, hostile_second],
+        |_| -> Result<AtomIndex, Infallible> {
+            unreachable!("the fixture contains no portable atom")
+        },
+    )
+    .unwrap();
+    let hostile_commit = receiver
+        .install_prepared_same_vm_owned_term_import_batch_with_fault(
+            &domain.lease,
+            existing_roots,
+            hostile,
+            base,
+            OwnedTermImportBatchFaultPoint::Copy(
+                FragmentHeapCopyFaultPoint::PanicOnSourceRetirement,
+            ),
+        )
+        .unwrap();
+    assert!(hostile_commit.retirement_incident);
+    assert_eq!(
+        fragments.fragment_domain.lifecycle_snapshot().retirements,
+        hostile_lifecycle_before.retirements + 2
+    );
+    receiver.close();
+}
