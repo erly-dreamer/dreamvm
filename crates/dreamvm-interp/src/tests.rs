@@ -7623,10 +7623,18 @@ fn real_call_ext_promoted_build_rewrites_operands_before_replay() {
         replay_invocations, 0,
         "same-IP settlement does not replay the BIF body"
     );
+    // OTP charges a direct call of an ordinary light BIF once, at the call
+    // instruction: `list_to_tuple/1` costs one reduction more than the loop
+    // around it (measured on the pinned OTP with `process_info(reductions)`
+    // over 400k calls). The authored `CallExt` owns that entry, and the BIF's
+    // declared cost excludes it (`BifTable::external_call_body_cost`), so the
+    // list_to_tuple body adds nothing and the settled call debits `CallExt`
+    // and `Return` only. The assertion read 3 while the entry baseline was
+    // charged twice.
     assert_eq!(
         100 - final_fcalls,
-        3,
-        "CallExt, list_to_tuple, and Return debit once"
+        2,
+        "CallExt and Return debit once; the BIF entry is the CallExt's"
     );
     let (outer_arity, tuple_arity, first, last) = heap.with_term_scope(|mut scope| {
         let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
