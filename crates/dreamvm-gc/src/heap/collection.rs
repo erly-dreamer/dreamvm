@@ -823,7 +823,13 @@ impl ProcessHeap {
                 self.young_limit = if kind == RegionSetCollectionKind::Hibernate {
                     hibernate_region_set_young_limit(young_after)
                 } else {
-                    adjust_after_fullsweep(self.young_limit, young_after, min_heap_size)
+                    full_collection_young_limit(
+                        heap_before.young_words,
+                        heap_before.old_words,
+                        heap_after.young_words,
+                        min_heap_size,
+                        capacity,
+                    )
                 };
                 self.binary_vheap_policy = self
                     .binary_vheap_policy

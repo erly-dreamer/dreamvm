@@ -542,25 +542,13 @@ pub(super) fn size_max_heap_limits_after_region_collection(
         }
         RegionSetCollectionKind::Full => {
             limits.old = 0;
-            // OTP first constructs the replacement from the original occupied
-            // generations, then adjusts that block from the surviving need.
-            // The triggering allocation participates only in post-sweep need.
-            // Physical doubled growth does not select either semantic block.
-            let replacement = next_heap_size(
-                young_before
-                    .saturating_add(old_before)
-                    .saturating_add(capacity.stack_and_guard_words)
-                    .max(min_heap_size),
-                0,
+            limits.young = full_collection_young_limit(
+                young_before,
+                old_before,
+                young_after,
+                min_heap_size,
+                capacity,
             );
-            let needed = young_after.saturating_add(capacity.reserved_young_words);
-            limits.young = if needed > replacement {
-                next_heap_size(needed.max(min_heap_size), 0)
-            } else if needed.saturating_mul(4) < replacement && replacement > min_heap_size {
-                next_heap_size(needed.saturating_mul(2).max(min_heap_size), 0).min(replacement)
-            } else {
-                replacement
-            };
         }
         RegionSetCollectionKind::Hibernate => {
             limits.old = 0;
@@ -574,83 +562,38 @@ pub(super) fn size_max_heap_limits_after_region_collection(
     }
 }
 
-/// Resize the young (new) heap after a major (fullsweep) collection, mirroring
-/// OTP's `adjust_after_fullsweep`. Shared by the snapshot and arena major
-/// paths.
+/// Size a Full collection from its original occupied generations, then live
+/// need. Both the running allocation cap and mailbox-adjusted max-heap history
+/// use this transition; independent B5 backing headroom remains unchanged.
 ///
-/// OTP's `major_collection` ("Major collection. DISCARD the old heap") sweeps
-/// all live data, both young and old, into a single fresh young heap and frees
-/// the old heap outright (`OLD_HEAP = OLD_HTOP = OLD_HEND = NULL`). So the
-/// post-fullsweep survivors live in the young heap, and it is `HEAP_SIZE(p)`
-/// (the young block) that `adjust_after_fullsweep` grows or shrinks.
-/// `heap_size` here is DREAM's `young_limit` (the OTP `HEAP_SIZE` analogue);
-/// `need_after` is the post-sweep young occupancy (the true live survivors).
-///
-/// OTP's function has three branches. DREAM matches one exactly, deviates on
-/// one, and omits one:
-///
-/// - **Grow** when survivors meet or exceed the limit. **DREAM deviates here.**
-///   OTP snaps to `next_heap_size(p, need_after, 0)` -- the survivor count
-///   *undoubled*. DREAM snaps to `next_heap_size(2 * need_after, 0)`, so it
-///   reserves roughly double OTP's post-fullsweep headroom. The reason on
-///   record is that a tight one-table-step grow made a monotonically-growing
-///   live structure thrash major collections; that observation has not been
-///   measured against OTP's exact rule, and OTP itself does not thrash on the
-///   same shape. This physical collection policy remains unfinished in
-///   `docs/reference/otp-parity-gaps.md`. The separate process-owned
-///   max-heap limits use the semantic replacement and undoubled need instead;
-///   copying this physical headroom there changes observable limit kills.
-/// - **Postpone** when survivors need more than 75% of the current limit
-///   (`3 * HEAP_SIZE(p) < 4 * need_after`): OTP sets `F_HEAP_GROW` so the *next*
-///   collection grows instead. **DREAM has no analogue** and simply leaves the
-///   limit alone in that band, which shifts when growth happens rather than
-///   whether it does.
-/// - **Shrink** when survivors need under 25% of the limit, toward
-///   `2 * need_after` snapped to a table entry, floored at `INITIAL_HEAP_SIZE`
-///   (OTP's `H_MIN_SIZE`), committed only when it actually reduces the limit.
-///   **This matches OTP exactly.** (OTP's own comment notes the pre-rewrite
-///   collector used `4 * need_after` here.) It collapses the young limit back
-///   after a long-running garbage allocator's fullsweep reclaims its promoted
-///   garbage.
-pub(super) fn adjust_after_fullsweep(
-    heap_size: usize,
-    need_after: usize,
+/// OTP erl_gc.c major_collection rounds the original occupied words plus
+/// stopped stack and guard before copying. adjust_after_fullsweep then fits
+/// the surviving allocation need or shrinks that replacement. Comparing live
+/// words against the obsolete original young block instead doubles headroom
+/// and delays the next source-level capacity check.
+/// Deferred F_HEAP_GROW and frame-reserve compatibility remain separate.
+pub(super) fn full_collection_young_limit(
+    young_before: usize,
+    old_before: usize,
+    young_after: usize,
     min_heap_size: usize,
+    capacity: ProcessRegionCollectionCapacity,
 ) -> usize {
-    // Saturate rather than wrap. The multipliers are compared against a heap
-    // limit, so a saturated product reads as "far larger than the limit" and
-    // picks the same branch an infinitely-wide product would; wrapping would
-    // read as "far smaller" and shrink the limit below the live survivors.
-    let double = need_after.saturating_mul(2);
-    let quadruple = need_after.saturating_mul(4);
-    let adjusted = if need_after >= heap_size {
-        // DEVIATION from OTP, which passes `need_after` undoubled here. DREAM
-        // grows with ~2x headroom so a still-growing live set runs minor GCs
-        // between fullsweeps instead of escalating to a major almost every slot.
-        // Unmeasured against OTP's exact rule; see the doc comment above and the
-        // max_heap_size row in the parity register before changing this.
-        // `grow_to_fit` guarantees the result fits the occupancy and never drops
-        // below the current limit.
-        grow_to_fit(heap_size, double)
-    } else if quadruple < heap_size && heap_size > min_heap_size {
-        // Survivors need under 25% of capacity: shrink toward `2 * need_after`,
-        // snapped to a table entry, floored at the minimum heap size. OTP only
-        // commits the shrink when it actually reduces the limit.
-        let wanted = double;
-        let shrunk = if wanted < min_heap_size {
-            min_heap_size
-        } else {
-            next_heap_size(wanted, 0)
-        };
-        if shrunk < heap_size {
-            shrunk
-        } else {
-            heap_size
-        }
+    let replacement = next_heap_size(
+        young_before
+            .saturating_add(old_before)
+            .saturating_add(capacity.stack_and_guard_words)
+            .max(min_heap_size),
+        0,
+    );
+    let needed = young_after.saturating_add(capacity.reserved_young_words);
+    if needed > replacement {
+        next_heap_size(needed.max(min_heap_size), 0)
+    } else if needed.saturating_mul(4) < replacement && replacement > min_heap_size {
+        next_heap_size(needed.saturating_mul(2).max(min_heap_size), 0).min(replacement)
     } else {
-        heap_size
-    };
-    adjusted.max(min_heap_size)
+        replacement
+    }
 }
 
 #[cfg(test)]
@@ -820,12 +763,11 @@ mod selected_max_heap_limit_tests {
     }
 
     #[test]
-    fn semantic_full_capacity_does_not_copy_physical_growth_headroom() {
+    fn full_capacity_uses_original_generations_without_doubled_headroom() {
         // The original on-heap mailbox law reaches this Full after two minors.
-        // Its semantic replacement must retain the block that holds the
-        // original 2200 words and stopped stack, without the physical
-        // collector's doubled survivor headroom. Otherwise the next parked
-        // Full kills 3000 queued words under the original 8192-word limit.
+        // Both running capacity and max-heap history retain the block that
+        // holds the original 2200 words and stopped stack. B5 backing may have
+        // separate reserve; it cannot delay the next original heap check.
         let mut limits = MaxHeapSizeLimits {
             young: 987,
             old: 987,
@@ -846,9 +788,15 @@ mod selected_max_heap_limit_tests {
         assert_eq!(limits.young, 2_586);
         assert_eq!(limits.old, 0);
         assert_eq!(
-            adjust_after_fullsweep(987, 2_200, INITIAL_HEAP_SIZE),
-            6_772,
-            "physical growth does not select the semantic max-heap block",
+            full_collection_young_limit(
+                1_000,
+                1_200,
+                2_200,
+                INITIAL_HEAP_SIZE,
+                ProcessRegionCollectionCapacity::new(2, 2, 0),
+            ),
+            2_586,
+            "running allocation capacity follows the same original Full transition",
         );
     }
 

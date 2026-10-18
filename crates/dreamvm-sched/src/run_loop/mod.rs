@@ -10640,9 +10640,10 @@ impl Scheduler {
                         // occupancy and stack to round that block with the process
                         // minimum heap floor, including when the mailbox is empty.
                         // Both original blocks' unused space remains charged.
-                        // F_HEAP_GROW and complete Minor geometry remain open.
-                        // Minor retains the existing root-count surcharge, which
-                        // is only a surrogate and does not measure message graphs.
+                        // Minor uses the same original-generation quantities and
+                        // prospective block charge from the collection result.
+                        // F_HEAP_GROW, complete cold occupancy and first-refused
+                        // collection-phase admission remain open.
                         // Off-heap mailbox-only storage remains excluded by the
                         // selected collection's exact reachability attribution.
 

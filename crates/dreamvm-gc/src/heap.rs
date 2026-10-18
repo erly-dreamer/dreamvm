@@ -123,7 +123,7 @@ pub use sizing::{
 };
 use sizing::{
     MaxHeapCollectionSizing, MaxHeapSizeLimits, ProcessBinaryVHeapPolicy,
-    RegionSetCollectionPolicy, adjust_after_fullsweep, grow_to_fit,
+    RegionSetCollectionPolicy, full_collection_young_limit, grow_to_fit,
     hibernate_region_set_young_limit, old_binary_vheap_is_full, size_limits_after_minor,
     size_max_heap_limits_after_region_collection,
 };

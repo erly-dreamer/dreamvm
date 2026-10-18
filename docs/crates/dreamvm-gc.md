@@ -524,8 +524,9 @@ The scheduler installs a process's current young occupancy, logical BEAM-stack
 words, and limit on context-in, then clears them on context-out. DREAM keeps the
 Y stack in separate Rust storage, but capacity checks still charge its slots,
 one saved continuation word per Allocate frame, and OTP's one-word heap/stack
-guard against the same logical block. The counter changes only at frame
-boundaries; term allocation reads it in O(1). The heap seeds occupancy from physical words.
+guard against the same logical block. The stack quantity changes at frame
+boundaries; term allocation reads it in O(1). The heap seeds occupancy from
+physical words.
 A combined request that ends exactly at the limit fits.
 Crossing the limit requests an early yield so collection can run at the slot
 boundary. Ordinary builders do not yet keep that count fresh throughout
@@ -559,9 +560,10 @@ collections. The scheduler admits the original executed-GC replies before
 collection, preserves their request roots on admission refusal, and applies the
 limit to the stopped inventory. A limit kill marks the target exiting before
 publishing the executed collection's `true` reply, then drives the common
-`killed` exit after restoring the resident lease. Minor accounting retains the
-existing running-path root surcharge; reproducing the complete OTP prospective
-old-generation geometry remains separate unfinished work.
+`killed` exit after restoring the resident lease. Running and parked checks
+consume the same original-generation quantities and prospective block charge
+from the collection result. First-refused-phase admission and complete cold
+occupancy remain unfinished.
 
 ### Collection cost is a resilience property
 
@@ -859,14 +861,16 @@ occupancy, unused space in both original blocks, and the prospective young
 block rounded through OTP's heap table with the process minimum heap floor.
 The original process's semantic capacity history supplies unused space. The
 base already charges stopped stack and guard words once; the shared GC helper
-subtracts them from unused young space. A successful Full replaces semantic
-capacity from the original occupied generations and stopped stack, then
+subtracts them from unused young space. A successful Full replaces both the
+running allocation cap and semantic capacity from the original occupied
+generations and stopped stack, then
 applies the undoubled surviving need, complete allocation reservation and
 shrink rule. The collection input retains stopped stack and guard separately
 from the existing combined reservation, which already sums the requesting
 stack, guard and allocation. The original GC_TEST additional need survives
 separately, so a changed current stack requires no guessed subtraction. Physical
-B5 growth headroom does not enter that max-heap capacity history.
+B5 backing reserve remains independent of those logical capacities. It cannot
+delay the next original heap check by doubling the surviving live need.
 
 Minor checks charge original young occupancy, the existing or potential old
 block and a prospective young block. The original young unused interval,
