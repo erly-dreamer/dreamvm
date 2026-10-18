@@ -4,9 +4,10 @@
 
 **Idea:** Replace the per-connection ordered `Vec<DistLocalMonitorEntry>` in
 `dreamvm-distribution` with an insertion-ordered `IndexMap` keyed by the
-monitor reference. This removes linear membership/position scans and avoids
-shifting the suffix on removal, but makes the larger table representation the
-default even when a connection has no monitors or only one.
+monitor reference. This removes linear membership/position scans, but the
+candidate's order-preserving `shift_remove` still shifts the suffix on removal
+and makes the larger table representation the default even when a connection
+has no monitors or only one.
 
 **Verdict:** `slower` on the measured empty and singleton cases; reject this
 uniform-default variant. The populated rows show substantial gains, so this
@@ -26,15 +27,26 @@ x86-64 Linux 7.2.2 with glibc 2.44; `perf` was version 7.2.2-1. Counters were
 userspace instructions, cycles, and `perf-task-clock` for the benchmark
 process, with a separate CPU 3 host observer.
 
-Each row performs 4096 fixed rounds over a preseeded population of 0, 1, 8,
-64, or 1024 entries. `tail` removes the expected last entry; `middle-churn`
-removes and reinserts the current midpoint when an interior entry exists.
-Population 0 is an empty control; population 1 has no interior entry. Setup,
-seeding, operations, oracle updates and assertions, complete drain/snapshot
-validation, and formatting are inside the measured command. Exact output and
-the logical snapshot digest matched across arms; 20 functional controls
-passed. This is an exclusive table-component workload, not node contention or
-whole-application throughput.
+The `dreamvm-distribution` `local_monitor_table` harness-free release bench
+accepts a fixed population and optional mode, for example `1024 middle-churn`.
+Each invocation performs 4096 rounds over a preseeded population of 0, 1, 8,
+64, or 1024 entries. `tail` inserts and removes a fresh entry each round.
+`middle-churn` removes and reinserts the expected-order midpoint when the
+table is nonempty; at population 0 it uses the insert/remove operation
+instead. Population 1 mutates its sole entry but has no interior removal,
+while larger populations exercise interior shifts. The measured command builds
+with `cargo build --release --locked -p dreamvm-distribution --bench
+local_monitor_table --message-format=json` (candidate adds
+`--features keyed-local-monitors`) and runs the frozen `perf-fixed-compare.py`
+protocol with `--baseline <A ELF> --candidate <B ELF> --cpu 2 --reps 7 -- <population> <mode>`.
+It performs two warm runs and seven A/A and seven interleaved A/B pairs per
+block. Setup, seeding, operations, oracle updates and assertions, complete
+drain/snapshot validation, and formatting are inside each measured invocation.
+Every arm's full output was checked against its own expected output; logical
+snapshot contents and digest matched across arms. `table_size_bytes` and
+`duplicate_key_bytes_lower_bound` intentionally differ. Twenty functional
+controls passed. This is an exclusive table-component workload, not node
+contention or whole-application throughput.
 
 The fixed comparator used two warm runs followed by seven A/A and seven
 interleaved A/B pairs per block. The three 0/1-entry rows received one
@@ -55,8 +67,8 @@ bootstrap interval from 20,000 resamples (seed 20261018; percentile indices
 | 8 / tail | 22,391,339 / 7,222,671 / 1.65 | 15,271,744 / 5,674,975 / 1.36 | -31.791756 / -21.738764 / -17.073171 | -18.404908 to -14.545455 |
 | 8 / middle-churn | 25,555,525 / 6,628,876 / 1.46 | 18,155,120 / 5,568,018 / 1.27 | -28.801286 / -15.305474 / -13.194444 | -15.068493 to -9.933775 |
 | 64 / tail | 128,197,063 / 33,143,459 / 6.50 | 16,988,852 / 6,294,156 / 1.50 | -86.743639 / -80.942525 / -76.970634 | -77.384615 to -76.615385 |
-| 64 / middle-churn | 150,063,789 / 36,493,231 / 7.16 | 24,090,570 / 7,843,972 / 1.71 | -83.949981 / -78.674196 / -76.569038 | -76.639344 to -75.214899 |
-| 1024 / tail | 2,017,491,021 / 479,699,374 / 91.39 | 37,102,389 / 13,736,044 / 3.10 | -98.160795 / -97.123795 / -96.593515 | -96.629829 to -96.525541 |
+| 64 / middle-churn | 150,063,789 / 36,493,231 / 7.16 | 24,090,570 / 7,843,972 / 1.71 | -83.949981 / -78.674196 / -76.569038 | -76.639344 to -75.214900 |
+| 1024 / tail | 2,017,491,021 / 479,699,374 / 91.39 | 37,102,389 / 13,736,044 / 3.10 | -98.160795 / -97.123795 / -96.593515 | -96.629828 to -96.525541 |
 | 1024 / middle-churn | 2,366,205,446 / 572,028,367 / 108.09 | 117,119,895 / 52,086,185 / 10.21 | -95.050645 / -90.721575 / -90.248566 | -90.632771 to -90.199395 |
 
 The separate A/A paired medians (instructions / cycles / task-clock) were:
@@ -82,11 +94,14 @@ reference key: at least 40 additional logical bytes per retained entry before
 bucket and spare-capacity costs. These figures describe type and key sizes,
 not allocation totals or RSS.
 
-**Source:** The baseline keeps ordered entries in a `Vec`, using linear
-lookups and `Vec::remove`. The measured candidate used an insertion-ordered
-`IndexMap<Ref, Entry>` and preserved the same ordered public iteration and
-drain behavior. It is the uniform representation change only; no small-table
-hybrid was measured or accepted.
+**Source:** The baseline stores entries in `Vec<LocalMonitorEntry>`, replaces
+with `retain` followed by `push`, finds with a linear scan, and removes with
+`Vec::remove`. The candidate used `IndexMap<Ref, LocalMonitorEntry>`:
+replacement called `shift_remove(&entry.ref_)` then `insert(entry.ref_.clone(),
+entry)`, keyed reads used `get`/`contains_key`, and ordered drains iterated
+`values()`. Removal used `shift_remove_entry`, which preserves insertion order
+by shifting subsequent entries. This temporary uniform variant is not in the
+current implementation; no small-table hybrid was measured or accepted.
 
 **Reopen when:** A bounded small/large-table policy is proposed with a
 measured empty/singleton control and a real grow-to-populated, drain-to-small
