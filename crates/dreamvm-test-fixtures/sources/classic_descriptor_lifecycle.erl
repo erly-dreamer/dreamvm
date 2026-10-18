@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, multi_pending_accept/0, wrapper_backend/0, accept/2, recv/3, invoke_accept/3, invoke_recv/4]).
+-export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, wrapper_backend/0, accept/2, recv/3, invoke_accept/3, invoke_recv/4]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -291,6 +291,29 @@ active_pending_accept(NextMode) ->
     end,
     ok=gen_tcp:send(A,<<"donor">>),Donor=gen_tcp:recv(C,0,3000),
     io:format("ACTIVE_ACCEPT_~p=~0p~n",[NextMode,{Before,Input,Next,Donor}]),
+    gen_tcp:close(OldC),clean(L,C,A).
+
+%% Fresh active input selects the replacement without withdrawing the old
+%% listener event. Passive restoration leaves that old event serving its token.
+active_rearm_pending_accept() ->
+    {ok,W}=gen_tcp:listen(0,[binary,{active,false}]),
+    {ok,P0}=inet:port(W),{ok,F0}=prim_inet:getfd(W),{L,C,A,F}=pair(),
+    {ok,Ref}=prim_inet:async_accept(W,1000),
+    [1]=port_control(W,16#03f1a30d,<<1,1,F:32,1:32>>),
+    ok=prim_inet:setopts(W,[{active,true}]),
+    ok=gen_tcp:send(A,<<"fresh">>),
+    Fresh=receive {tcp,W,B0} -> {tcp,B0}; Other0 -> {other,Other0}
+        after 3000 -> missing end,
+    {ok,OldC}=gen_tcp:connect({127,0,0,1},P0,[binary,{active,false}],3000),
+    ok=prim_inet:setopts(W,[{active,false}]),
+    [0|"ealready"]=port_control(W,16#03f1a32a,<<0:32,0:32>>),
+    ok=gen_tcp:send(A,<<"retained">>),
+    Retained=receive {inet_async,W,Ref,V} -> V; Other1 -> {other,Other1}
+        after 3000 -> missing end,
+    [1]=port_control(W,16#03f1a30d,<<1,1,F0:32,1:32>>),
+    prim_inet:close(W),
+    ok=gen_tcp:send(A,<<"donor">>),Donor=gen_tcp:recv(C,0,3000),
+    io:format("ACTIVE_REARM_ACCEPT=~0p~n",[{Fresh,Retained,Donor}]),
     gen_tcp:close(OldC),clean(L,C,A).
 
 %% Multi-accept timers retain their own callbacks after current-role FDOPEN.

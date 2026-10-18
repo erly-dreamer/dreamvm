@@ -809,6 +809,22 @@ fn linked_prim_inet_descriptor_roles_keep_accept_token_during_active_delivery() 
 }
 
 #[test]
+fn linked_prim_inet_active_rearm_retains_original_accept_selection() {
+    let stock = verdict(&run_descriptor_fixture(
+        "active_rearm_pending_accept",
+        false,
+    ));
+    assert_eq!(
+        stock,
+        "ACTIVE_REARM_ACCEPT={{tcp,<<\"fresh\">>},{ok,<<\"retained\">>},{ok,<<\"donor\">>}}"
+    );
+    assert_eq!(
+        verdict(&run_descriptor_fixture("active_rearm_pending_accept", true)),
+        stock
+    );
+}
+
+#[test]
 fn linked_prim_inet_descriptor_roles_preserve_multi_accept_timers() {
     let stock = verdict(&run_descriptor_fixture("multi_pending_accept", false));
     assert_eq!(
