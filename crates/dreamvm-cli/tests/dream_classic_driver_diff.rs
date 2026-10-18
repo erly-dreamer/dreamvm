@@ -826,7 +826,11 @@ fn classic_port_accept_and_receive_use_original_loaded_backend() {
     let stock = verdict(&run_descriptor_fixture("wrapper_backend", false));
     assert_eq!(
         stock,
-        "WRAPPER_BACKEND={{backend_accept,true,0},{backend_recv,true,2,0}}"
+        concat!(
+            "WRAPPER_BACKEND={{{backend_accept,true,0},{backend_recv,true,2,0}},",
+            "{{backend_accept,true,0},{backend_recv,true,2,0}},",
+            "{{backend_accept,true,0},{backend_recv,true,2,0}},{undef,undef},{undef,undef}}"
+        )
     );
     assert_eq!(
         verdict(&run_descriptor_fixture("wrapper_backend", true)),

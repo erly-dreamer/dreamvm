@@ -317,11 +317,49 @@ wrapper_backend() ->
     {ok,L}=gen_tcp:listen(0,[binary,{active,false}]),
     Original=erlang:port_get_data(L),
     true=erlang:port_set_data(L,?MODULE),
-    Accept=gen_tcp:accept(L,0),
-    Recv=gen_tcp:recv(L,2,0),
+    Direct={gen_tcp:accept(L,0),gen_tcp:recv(L,2,0)},
+    AcceptFun=fun gen_tcp:accept/2,
+    RecvFun=fun gen_tcp:recv/3,
+    Fun={AcceptFun(L,0),RecvFun(L,2,0)},
+    Dynamic={wrapper_apply(gen_tcp,accept,[L,0]),
+             wrapper_apply(gen_tcp,recv,[L,2,0])},
+    true=erlang:port_set_data(L,classic_descriptor_missing_backend),
+    Missing={missing_backend(accept,[L,0]),
+             missing_backend(recv,[L,2,0])},
     true=erlang:port_set_data(L,Original),
+    Paths=code:get_path(),
+    code:unstick_mod(gen_tcp),
+    code:delete(gen_tcp),
+    code:purge(gen_tcp),
+    true=code:set_path([]),
+    Absent=try
+        {missing_wrapper(accept,[L,0]),missing_wrapper(recv,[L,2,0])}
+    after
+        true=code:set_path(Paths)
+    end,
     ok=gen_tcp:close(L),
-    io:format("WRAPPER_BACKEND=~0p~n",[{Accept,Recv}]).
+    io:format("WRAPPER_BACKEND=~0p~n",[{Direct,Fun,Dynamic,Missing,Absent}]).
+
+wrapper_apply(Module,Function,Arguments) ->
+    erlang:apply(Module,Function,Arguments).
+
+missing_backend(Function,Arguments) ->
+    try wrapper_apply(gen_tcp,Function,Arguments) of
+        Unexpected -> {unexpected_return,Unexpected}
+    catch
+        error:undef:Stack ->
+            [{classic_descriptor_missing_backend,Function,Arguments,[]}|_]=Stack,
+            undef
+    end.
+
+missing_wrapper(Function,Arguments) ->
+    try wrapper_apply(gen_tcp,Function,Arguments) of
+        Unexpected -> {unexpected_return,Unexpected}
+    catch
+        error:undef:Stack ->
+            [{gen_tcp,Function,Arguments,[]}|_]=Stack,
+            undef
+    end.
 
 accept(Socket,Timeout) -> {backend_accept,is_port(Socket),Timeout}.
 recv(Socket,Length,Timeout) -> {backend_recv,is_port(Socket),Length,Timeout}.
