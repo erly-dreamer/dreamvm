@@ -324,6 +324,7 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
             base,
             Some(1),
             None,
+            None,
             FragmentHeapCopyFaultSelector::default(),
         )
         .unwrap_or_else(|failure| panic!("single resident import: {:?}", failure.rejection));
@@ -359,6 +360,7 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
             roots.into_boxed_slice(),
             transits,
             2,
+            None,
             base,
             &OwnedTermImportBatchFaultSelector::default(),
         )

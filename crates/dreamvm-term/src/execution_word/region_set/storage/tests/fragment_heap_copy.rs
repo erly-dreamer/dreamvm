@@ -5392,6 +5392,7 @@ fn fragment_heap_copy_pid_ref_fits_preserve_owner_roots_and_aliases() {
                     grown.roots,
                     transits,
                     10,
+                    None,
                     base,
                     &OwnedTermImportBatchFaultSelector::default(),
                 )
@@ -5411,6 +5412,7 @@ fn fragment_heap_copy_pid_ref_fits_preserve_owner_roots_and_aliases() {
                     grown.roots,
                     transits.pop().unwrap(),
                     base,
+                    None,
                     None,
                     None,
                     FragmentHeapCopyFaultSelector::default(),

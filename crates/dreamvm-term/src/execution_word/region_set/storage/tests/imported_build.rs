@@ -4425,6 +4425,7 @@ fn production_owned_import_batch_commits_distinct_backings_and_same_backing_alia
         Box::new([]),
         Vec::new(),
         0,
+        None,
         base,
         &OwnedTermImportBatchFaultSelector::default(),
     ) {

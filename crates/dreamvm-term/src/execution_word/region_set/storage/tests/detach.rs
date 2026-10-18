@@ -1294,6 +1294,7 @@ fn selected_binary_reply_excludes_unselected_manifest_owners_and_charge() {
             1,
             RegionSetFragmentInstallVHeapBase::default(),
             None,
+            None,
             FragmentHeapCopyFaultSelector::selected(
                 FragmentHeapCopyFaultPoint::AfterCandidateValidation,
             ),
