@@ -215,6 +215,7 @@ spinning_context() ->
     Pid = spawn_opt(?MODULE, spinning, [-7], [{scheduler, 2}]),
     receive {spin_ready, Pid, 2} -> ok after 5000 -> error(spin_ready_timeout) end,
     wait_function(Pid, {?MODULE, spin, 2}, erlang:monotonic_time(millisecond) + 5000),
+    Ref = monitor(process, Pid),
     true = erlang:suspend_process(Pid),
     {status, suspended} = process_info(Pid, status),
     Count = result(fun() -> erl_debugger:xregs_count(Pid) end),
@@ -225,9 +226,13 @@ spinning_context() ->
     Frames = result(fun() -> erl_debugger:stack_frames(Pid, 100) end),
     Frames = result(fun() -> erl_debugger:stack_frames(Pid, 100) end),
     io:format("spinning_raw=~0tp~n", [{Count, Registers, Frames}]),
-    Ref = monitor(process, Pid),
     exit(Pid, kill),
-    receive {'DOWN', Ref, process, Pid, killed} -> ok after 5000 -> error(spin_exit_timeout) end,
+    receive
+        {'DOWN', Ref, process, Pid, Reason} ->
+            io:format("spinning_exit=~0tp~n", [Reason]),
+            killed = Reason
+    after 5000 -> error(spin_exit_timeout)
+    end,
     halt().
 
 spinning(Marker) ->
