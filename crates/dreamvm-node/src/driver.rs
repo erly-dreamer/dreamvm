@@ -2083,8 +2083,13 @@ fn publish_selected_spawn_reply_lost(entry: PendingDistSpawnReply, scheduler: &m
         error_reason,
         link_setup,
         monitor_setup,
+        trace_token,
     } = entry;
     drop(error_reason);
+    if trace_token.is_some_and(|token| retire_selected_owned(token.into_wire_parts(to.clone()).0)) {
+        tracing::error!(target: "dreamvm_distribution::dist_spawn_reply",
+            "contained selected spawn reply label retirement incident");
+    }
     let Some(child) = result else {
         return;
     };

@@ -1355,7 +1355,7 @@ impl PendingDistUnlink {
 /// over the appropriate peer connection.
 ///
 /// OTP: the distribution-layer spawn-reply send path.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PendingDistSpawnReply {
     /// The remote node that sent the spawn request (and must receive the reply).
     /// Retained from the peer connection that carried the spawn request.
@@ -1377,12 +1377,14 @@ pub struct PendingDistSpawnReply {
     /// `request_id`) when this is `true`, mirroring the `link_setup` ->
     /// `dist_links` insert. Reply bit 1 (`ERTS_DIST_SPAWN_FLAG_MONITOR`).
     pub monitor_setup: bool,
+    /// Exact stamped reply token, with an immutable arbitrary label owner.
+    pub trace_token: Option<crate::OwnedSeqTraceToken>,
 }
 
 impl PendingDistSpawnReply {
     /// No collectable `Term`: node-string, pids, ref, an optional pid, a
     /// default-runtime reason `String` or selected canonical reason `Atom`, and
-    /// two bools. Exhaustive destructure follows the other pending-record
+    /// two bools plus the original immutable token label owner. Exhaustive destructure follows the other pending-record
     /// proofs.
     #[allow(
         dead_code,
@@ -1397,6 +1399,7 @@ impl PendingDistSpawnReply {
             error_reason,
             link_setup,
             monitor_setup,
+            trace_token,
         } = self;
         let _: &NodeName = peer_node;
         let _: &Pid = to;
@@ -1406,6 +1409,7 @@ impl PendingDistSpawnReply {
         let _: &erly_symbols::Atom = error_reason;
         let _: &bool = link_setup;
         let _: &bool = monitor_setup;
+        let _: &Option<crate::OwnedSeqTraceToken> = trace_token;
     }
 }
 
@@ -17434,6 +17438,7 @@ mod selected_tests {
             error_reason: Atom::known("undefined"),
             link_setup: true,
             monitor_setup: true,
+            trace_token: None,
         };
 
         let prepared = state

@@ -698,6 +698,7 @@ fn commit_selected_inbound_dist_spawn_rejection(
         error_reason: reason,
         link_setup: false,
         monitor_setup: false,
+        trace_token: None,
     });
     state.commit_selected_dist_spawn_reply(reply);
 }
@@ -8582,6 +8583,7 @@ impl Scheduler {
                         error_reason: Atom::known("undefined"),
                         link_setup: false,
                         monitor_setup: false,
+                        trace_token: None,
                     },
                     SpawnReplyResponse::Refused { reason } => PendingDistSpawnReply {
                         peer_node,
@@ -8592,6 +8594,7 @@ impl Scheduler {
                         error_reason: reason,
                         link_setup: false,
                         monitor_setup: false,
+                        trace_token: None,
                     },
                 };
                 self.kernel.state_mut().queue_dist_spawn_reply(reply);

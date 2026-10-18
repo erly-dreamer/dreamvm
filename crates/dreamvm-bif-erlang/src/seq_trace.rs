@@ -358,6 +358,18 @@ pub fn prepare_selected_receive_event(
     message: OwnedTerm,
     token: OwnedSeqTraceToken,
 ) -> Option<(Pid, ResidentSeqTraceReceiveRecipe)> {
+    prepare_selected_receive_event_for(vm, receiver.clone().into(), message, token)
+}
+
+/// Select an original process- or node-attributed receive event.
+/// Distributed-spawn refusal is attributed to the receiving node in OTP.
+#[doc(hidden)]
+pub fn prepare_selected_receive_event_for(
+    vm: &VmRegistries,
+    receiver: dreamvm_resources::SeqTraceSender,
+    message: OwnedTerm,
+    token: OwnedSeqTraceToken,
+) -> Option<(Pid, ResidentSeqTraceReceiveRecipe)> {
     if !token.is_current() {
         return None;
     }
@@ -375,13 +387,7 @@ pub fn prepare_selected_receive_event(
     Some((
         tracer,
         ResidentSeqTraceReceiveRecipe::new(
-            message,
-            label,
-            last_count,
-            serial,
-            sender,
-            receiver.clone(),
-            timestamp,
+            message, label, last_count, serial, sender, receiver, timestamp,
         )
         .with_generation(generation),
     ))

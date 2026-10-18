@@ -4903,6 +4903,7 @@ impl ResidentStore {
             error_reason: erly_symbols::Atom::known("undefined"),
             link_setup: link,
             monitor_setup: monitor,
+            trace_token: None,
         });
         state.commit_selected_dist_spawn_reply(reply);
         let _ = resident.commit();

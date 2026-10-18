@@ -3243,30 +3243,172 @@ struct PreparedSelectedSpawnSeqTrace {
     reply_metadata: dreamvm_process::inbox::ResidentSeqTraceMetadata,
 }
 
+/// Detached original trace roles prepared while the inbound event is retained.
 #[cfg(feature = "beam")]
-#[allow(clippy::too_many_arguments)] // Original request identities and detached source roles.
-fn prepare_selected_dist_spawn_send_trace(
+pub(crate) struct SelectedInboundDistSpawnTraceRoles {
+    pub(crate) request: OwnedTerm,
+    pub(crate) label: OwnedTerm,
+    pub(crate) metadata: dreamvm_process::ResidentSeqTraceMetadata,
+}
+
+/// Allocation-complete trace deliveries and original reply-token custody.
+#[cfg(feature = "beam")]
+pub(crate) struct PreparedSelectedInboundDistSpawnTrace {
+    pub(crate) events: PreparedSelectedRelationshipTrace,
+    pub(crate) reply_token: dreamvm_process::OwnedSeqTraceToken,
+}
+
+/// Prepare the exact wire receive, synthetic reply send, and consumed argument
+/// receive before publishing either the private child or a refusal reply.
+#[cfg(feature = "beam")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_selected_inbound_dist_spawn_trace(
     state: &mut ProcessState,
     vm: &dreamvm_bif_erlang::VmRegistries,
+    roles: &SelectedInboundDistSpawnTraceRoles,
+    receiver: dreamvm_resources::SeqTraceSender,
+    parent: &DreamPid,
+    reference: &DreamRef,
+    result: Result<&DreamPid, &erly_symbols::Atom>,
+    arguments: Option<&OwnedTerm>,
+) -> Result<PreparedSelectedInboundDistSpawnTrace, dreamvm_interp::ResidentStatelessBifFailure> {
+    use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+    let mut events =
+        PreparedSelectedRelationshipTrace::try_empty().map_err(|_| Failure::HolderAllocation)?;
+    events
+        .events
+        .try_reserve_exact(3)
+        .map_err(|_| Failure::HolderAllocation)?;
+    let reference = reference.clone();
+    let result = result.map(Clone::clone).map_err(Clone::clone);
+    let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+        let tag = builder.atom(erly_symbols::Atom::known("spawn_reply"))?;
+        let reference = builder.reference(reference)?;
+        let (status, value) = match result {
+            Ok(child) => (
+                builder.atom(erly_symbols::Atom::known("ok"))?,
+                builder.pid(child)?,
+            ),
+            Err(reason) => (
+                builder.atom(erly_symbols::Atom::known("error"))?,
+                builder.atom(reason)?,
+            ),
+        };
+        let reply = builder.tuple(&[tag, reference, status, value])?;
+        builder.select_result(reply)
+    })
+    .map_err(|_| Failure::HolderAllocation)?;
+    let atoms = state.arc_atom_table();
+    let reply = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+        state.term_domain_lease(),
+        Vec::new(),
+        plan,
+        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+    ) {
+        Ok((reply, false)) => reply,
+        Ok((reply, true)) => {
+            if let Some(incident) = retire_selected_send_values(reply) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return Err(Failure::TerminalInstall);
+        }
+        Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+            if let Some(incident) = retire_selected_send_values((owned, plan)) {
+                crate::host_attachment::retire_panic_contained(incident);
+                return Err(Failure::TerminalInstall);
+            }
+            return Err(Failure::HolderAllocation);
+        }
+        Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
+            retirement_incident,
+        }) => {
+            report_running_resident_stateless_build_retirement(
+                retirement_incident,
+                "distributed spawn trace reply",
+            );
+            return Err(Failure::TerminalInstall);
+        }
+    };
+    let header = roles.metadata.selected_dist_spawn_header();
+    let reply_metadata = header.selected_spawn_reply(receiver.clone());
+    if let Some((tracer, recipe)) =
+        dreamvm_bif_erlang::seq_trace::prepare_selected_receive_event_for(
+            vm,
+            receiver.clone(),
+            roles.request.clone(),
+            header.with_owned_label(roles.label.clone()),
+        )
+        && let Some(route) = state
+            .prepare_resident_delivery_route(&tracer)
+            .map_err(|_| Failure::HolderAllocation)?
+    {
+        let delivery = route
+            .prepare_seq_trace_receive(recipe)
+            .map_err(|_| Failure::HolderAllocation)?;
+        events
+            .events
+            .push(PreparedSelectedRelationshipTraceEvent::Process(delivery));
+    }
+    if let Some((tracer, recipe)) = dreamvm_bif_erlang::seq_trace::prepare_selected_send_event(
+        vm,
+        dreamvm_process::ResidentSeqTraceSendReceiver::Pid(parent.clone()),
+        reply,
+        reply_metadata.clone().with_owned_label(roles.label.clone()),
+    )
+    .map_err(|source| {
+        if let Some(incident) = retire_selected_send_values(source) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        Failure::TerminalInstall
+    })? && let Some(route) = state
+        .prepare_resident_delivery_route(&tracer)
+        .map_err(|_| Failure::HolderAllocation)?
+    {
+        let delivery = route
+            .prepare_seq_trace_send(recipe)
+            .map_err(|_| Failure::HolderAllocation)?;
+        events
+            .events
+            .push(PreparedSelectedRelationshipTraceEvent::Process(delivery));
+    }
+    if let Some(arguments) = arguments
+        && let Some((tracer, recipe)) =
+            dreamvm_bif_erlang::seq_trace::prepare_selected_receive_event_for(
+                vm,
+                receiver,
+                arguments.clone(),
+                roles.metadata.clone().with_owned_label(roles.label.clone()),
+            )
+        && let Some(route) = state
+            .prepare_resident_delivery_route(&tracer)
+            .map_err(|_| Failure::HolderAllocation)?
+    {
+        let delivery = route
+            .prepare_seq_trace_receive(recipe)
+            .map_err(|_| Failure::HolderAllocation)?;
+        events
+            .events
+            .push(PreparedSelectedRelationshipTraceEvent::Process(delivery));
+    }
+    Ok(PreparedSelectedInboundDistSpawnTrace {
+        events,
+        reply_token: reply_metadata.with_owned_label(roles.label.clone()),
+    })
+}
+
+#[cfg(feature = "beam")]
+#[allow(clippy::too_many_arguments)] // Exact request identity and original option role.
+fn build_selected_dist_spawn_trace_header(
+    state: &ProcessState,
     parent: DreamPid,
     group_leader: DreamPid,
     reference: DreamRef,
     module: erly_symbols::Atom,
     function: erly_symbols::Atom,
     arity: u32,
-    destination: erly_symbols::Atom,
-    arguments: &OwnedTerm,
     options: &OwnedTerm,
-    label: &OwnedTerm,
-    metadata: dreamvm_process::inbox::ResidentSeqTraceMetadata,
-) -> Result<PreparedSelectedRelationshipTrace, dreamvm_interp::ResidentStatelessBifFailure> {
+) -> Result<OwnedTerm, dreamvm_interp::ResidentStatelessBifFailure> {
     use dreamvm_interp::ResidentStatelessBifFailure as Failure;
-    let mut prepared =
-        PreparedSelectedRelationshipTrace::try_empty().map_err(|_| Failure::HolderAllocation)?;
-    prepared
-        .events
-        .try_reserve_exact(2)
-        .map_err(|_| Failure::HolderAllocation)?;
     let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
         let tag = builder.atom(erly_symbols::Atom::known("spawn_request"))?;
         let reference = builder.reference(reference)?;
@@ -3291,13 +3433,13 @@ fn prepare_selected_dist_spawn_send_trace(
         .map_err(|_| Failure::HolderAllocation)?;
     roots.push(options.clone());
     let atoms = state.arc_atom_table();
-    let request = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+    match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
         state.term_domain_lease(),
         roots,
         plan,
         |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
     ) {
-        Ok((built, false)) => built,
+        Ok((built, false)) => Ok(built),
         Ok((built, true)) => {
             if let Some(incident) = retire_selected_send_values(built) {
                 crate::host_attachment::retire_panic_contained(incident);
@@ -3319,7 +3461,43 @@ fn prepare_selected_dist_spawn_send_trace(
             );
             return Err(Failure::TerminalInstall);
         }
-    };
+    }
+}
+
+#[cfg(feature = "beam")]
+#[allow(clippy::too_many_arguments)] // Original request identities and detached source roles.
+fn prepare_selected_dist_spawn_send_trace(
+    state: &mut ProcessState,
+    vm: &dreamvm_bif_erlang::VmRegistries,
+    parent: DreamPid,
+    group_leader: DreamPid,
+    reference: DreamRef,
+    module: erly_symbols::Atom,
+    function: erly_symbols::Atom,
+    arity: u32,
+    destination: erly_symbols::Atom,
+    arguments: &OwnedTerm,
+    options: &OwnedTerm,
+    label: &OwnedTerm,
+    metadata: dreamvm_process::inbox::ResidentSeqTraceMetadata,
+) -> Result<PreparedSelectedRelationshipTrace, dreamvm_interp::ResidentStatelessBifFailure> {
+    use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+    let mut prepared =
+        PreparedSelectedRelationshipTrace::try_empty().map_err(|_| Failure::HolderAllocation)?;
+    prepared
+        .events
+        .try_reserve_exact(2)
+        .map_err(|_| Failure::HolderAllocation)?;
+    let request = build_selected_dist_spawn_trace_header(
+        state,
+        parent,
+        group_leader,
+        reference,
+        module,
+        function,
+        arity,
+        options,
+    )?;
     for (message, metadata) in [
         (request, metadata.selected_dist_spawn_header()),
         (arguments.clone(), metadata),
@@ -68508,6 +68686,100 @@ impl ProcessKernel {
             }
             _ => SelectedInboundExitRoleBuildFailure::Fatal,
         })
+    }
+
+    /// Build original request and label roles before private child admission.
+    /// Refusal leaves the immutable inbox event available for its exact retry.
+    #[cfg(feature = "beam")]
+    pub(crate) fn prepare_selected_inbound_dist_spawn_trace_roles(
+        &self,
+        trace: &dreamvm_resources::SelectedInboundDistSpawnTrace,
+        parent: &DreamPid,
+        group_leader: &DreamPid,
+        reference: &DreamRef,
+    ) -> Result<SelectedInboundDistSpawnTraceRoles, SelectedInboundExitRoleBuildFailure> {
+        use SelectedInboundExitRoleBuildFailure as Failure;
+        let (
+            label,
+            previous,
+            current,
+            send,
+            recv,
+            print,
+            timestamp,
+            monotonic,
+            strict_monotonic,
+            sender,
+        ) = trace.token.clone().into_parts();
+        let (label, label_incident) = self.build_selected_inbound_exit_role(&label)?;
+        if label_incident {
+            if let Some(incident) = retire_selected_send_values(label) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return Err(Failure::Fatal);
+        }
+        let options = match self.build_selected_inbound_exit_role(&trace.options) {
+            Ok((options, false)) => options,
+            Ok((options, true)) => {
+                if let Some(incident) = retire_selected_send_values((label, options)) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return Err(Failure::Fatal);
+            }
+            Err(failure) => {
+                if let Some(incident) = retire_selected_send_values(label) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    return Err(Failure::Fatal);
+                }
+                return Err(failure);
+            }
+        };
+        let request = build_selected_dist_spawn_trace_header(
+            &self.state,
+            parent.clone(),
+            group_leader.clone(),
+            reference.clone(),
+            trace.module.clone(),
+            trace.function.clone(),
+            trace.arity,
+            &options,
+        );
+        let option_incident = retire_selected_send_values(options);
+        match (request, option_incident) {
+            (Ok(request), None) => Ok(SelectedInboundDistSpawnTraceRoles {
+                request,
+                label,
+                metadata: dreamvm_process::ResidentSeqTraceMetadata::new_unadmitted(
+                    previous,
+                    current,
+                    send,
+                    recv,
+                    print,
+                    timestamp,
+                    monotonic,
+                    strict_monotonic,
+                    sender,
+                ),
+            }),
+            (request, incident) => {
+                let retry = matches!(
+                    request,
+                    Err(dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation)
+                ) && incident.is_none();
+                if let Some(incident) = incident {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                if let Some(incident) = retire_selected_send_values((request, label)) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    return Err(Failure::Fatal);
+                }
+                Err(if retry {
+                    Failure::Retry
+                } else {
+                    Failure::Fatal
+                })
+            }
+        }
     }
 
     #[cfg(feature = "beam")]
