@@ -238,7 +238,33 @@ impl PreparedSelectedPortCloseTrace {
         let domain = table.identity_domain().clone();
         let identity = dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain)
             .ok_or(None)?;
-        let mut prepared = Self::prepare_header()?;
+        let mut storage = Vec::new();
+        storage.try_reserve_exact(1).map_err(|_| None)?;
+        storage.push(SelectedPortCloseTraceState {
+            incident: None,
+            send_closed: None,
+            send_routes: None,
+            connect_receive: None,
+            connect_receive_routes: None,
+            event: None,
+            routes: None,
+            retirement: None,
+            unregister: None,
+            unregister_event: None,
+            closing_name_route: None,
+            links: Vec::new(),
+            downs: None,
+            closed_delivery: None,
+            connected_delivery: None,
+            control_send: None,
+            completion: None,
+            output_delivery: None,
+            close_sources: None,
+            connect: None,
+            input: None,
+            control_schedule: None,
+        });
+        let mut prepared = Self { storage };
         match sessions.selected_port_trace_routes(&identity, &domain, class) {
             Ok(routes) => prepared.storage[0].routes = Some(routes),
             Err(_) => return Err(Some(prepared)),
@@ -246,6 +272,7 @@ impl PreparedSelectedPortCloseTrace {
         Ok(prepared)
     }
 
+    #[cfg(feature = "port-read-header-reuse")]
     fn prepare_header() -> Result<Self, Option<Self>> {
         let mut storage = Vec::new();
         storage.try_reserve_exact(1).map_err(|_| None)?;
