@@ -406,9 +406,9 @@ impl PeerConnection {
                 match self.dist_monitors.try_reserve_insert(request_ref) {
                     Ok(should_insert) => should_insert,
                     Err(_) => {
-                        return Err(SelectedPreparedSpawnReplyCommitFailure::RelationshipStorage {
-                            frame,
-                        });
+                        return Err(
+                            SelectedPreparedSpawnReplyCommitFailure::RelationshipStorage { frame },
+                        );
                     }
                 }
             } else {

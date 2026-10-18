@@ -1066,16 +1066,8 @@ fn ascii_class_for(esc: u8, in_class: bool) -> &'static str {
         b'd' => ("0-9", "[0-9]", false),
         b'D' => ("0-9", "[^0-9]", true),
         // OTP/PCRE `\s` = HT, LF, VT, FF, CR, space.
-        b's' => (
-            r" \t\n\x0b\x0c\r",
-            r"[ \t\n\x0b\x0c\r]",
-            false,
-        ),
-        b'S' => (
-            r" \t\n\x0b\x0c\r",
-            r"[^ \t\n\x0b\x0c\r]",
-            true,
-        ),
+        b's' => (r" \t\n\x0b\x0c\r", r"[ \t\n\x0b\x0c\r]", false),
+        b'S' => (r" \t\n\x0b\x0c\r", r"[^ \t\n\x0b\x0c\r]", true),
         _ => unreachable!("ascii_class_for called with non-class escape"),
     };
     if in_class {
