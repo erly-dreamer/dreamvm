@@ -2407,17 +2407,16 @@ impl ProcessKernel {
         let local_node = state.local_node();
         let source_preparation =
             lease.with_rust_host_gc_scope(key, |process, mut heap_scope, mut store_roots| {
-                let Some(items) = process
+                let Some(request) = process
                     .rare_opt()
                     .and_then(|rare| rare.pending_introspect.first())
-                    .map(|request| request.items.clone())
                 else {
                     return Ok::<_, SelectedIntrospectTargetBuildFailure>(false);
                 };
                 if process.has_selected_taskless_introspect_source() {
                     return Ok(true);
                 }
-                let Some(source) = items.selected_owned_source() else {
+                let Some(source) = request.items.selected_owned_source() else {
                     return Ok(true);
                 };
                 let import_plan = PreparedTermBuildPlan::build(1, |builder, roots| {
