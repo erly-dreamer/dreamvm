@@ -2588,8 +2588,9 @@ stop through their actual selected process/stateless call holders. Embedded
 file reads qualify original virtual-path ownership before preparing their
 host-owned answer recipe. The original compatibility-build cohort retains that
 recipe before its prebody stop and process-value construction. A declined file
-export therefore reaches the original loaded BEAM admission instead of stopping merely because other
-exports in that module have intercepts. Other module-level intercept guards
+export therefore reaches the original loaded BEAM admission instead of
+stopping merely because other exports in that module have intercepts.
+Other module-level intercept guards
 can still stop an ordinary loaded fallback without an admitted callee extent;
 those library entries remain an explicit inspection gap.
 

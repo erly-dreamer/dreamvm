@@ -7988,7 +7988,11 @@ fn real_embedded_file_call_retains_its_original_prebody_cohort() {
         let holder = dispatcher.process.resident_stateless_bif.as_ref().unwrap();
         assert_eq!(holder.target, ResidentBifTarget::CompatibilityBuild);
         assert_eq!(holder.resume_ip, dispatcher.process.ip);
-        assert!(holder.owner.same_owner(dispatcher.cur_module.owner()));
+        assert!(
+            holder
+                .owner
+                .same_owner(dispatcher.process.dispatch_module.as_ref().unwrap())
+        );
         assert!(holder.opcode_paid);
         assert!(holder.prebody_request.is_some());
         assert!(
