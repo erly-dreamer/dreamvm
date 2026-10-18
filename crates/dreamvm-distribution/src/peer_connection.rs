@@ -329,6 +329,15 @@ impl PeerConnection {
         )
     }
 
+    /// Bound a selected reply token through the original negotiated adapter.
+    #[doc(hidden)]
+    pub fn selected_preencoded_spawn_reply_term_budget(
+        &self,
+        reply: &PreparedDistSpawnReply,
+    ) -> Result<usize, PreparedDistSpawnReplyFailureKind> {
+        self.conn.prepared_spawn_reply_term_budget(reply)
+    }
+
     /// Frame one segmented ETF send through this exact negotiated peer.
     #[doc(hidden)]
     #[allow(clippy::result_large_err)]

@@ -239,6 +239,20 @@ impl DistTransport {
         }
     }
 
+    /// Bound the optional reply token by this adapter's original write cap.
+    #[doc(hidden)]
+    pub fn prepared_spawn_reply_term_budget(
+        &self,
+        reply: &erly_erldist::PreparedDistSpawnReply,
+    ) -> Result<usize, erly_erldist::PreparedDistSpawnReplyFailureKind> {
+        match self {
+            DistTransport::Plain(connection, _) => {
+                connection.prepared_spawn_reply_term_budget(reply)
+            }
+            DistTransport::Tls(connection, _) => connection.prepared_spawn_reply_term_budget(reply),
+        }
+    }
+
     /// Admit, publish, and install one exact prepared FIFO head.
     #[doc(hidden)]
     #[allow(clippy::result_large_err)]

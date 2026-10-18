@@ -212,6 +212,7 @@ pub(crate) struct SelectedDistSendHead {
     stage: Option<SelectedDistSendStage>,
 }
 
+#[derive(Clone)]
 struct SelectedDistSpawnWireIdentity {
     peer: NodeName,
     request_id: erly_symbols::Ref,
@@ -223,6 +224,7 @@ struct SelectedDistSpawnWireIdentity {
 }
 
 struct SelectedDistSpawnRetainedSources {
+    identity: SelectedDistSpawnWireIdentity,
     options: OwnedTerm,
     arguments: OwnedTerm,
     token_label: Option<OwnedTerm>,
@@ -291,6 +293,7 @@ pub(crate) struct SelectedDistSpawnHead {
     >,
     stage: Option<SelectedDistSpawnStage>,
     trace_token: Option<SelectedSeqTokenParts>,
+    token_generation: Option<dreamvm_process::SeqTraceGenerationStamp>,
 }
 
 /// A claimed outbox signal, its send and spawn-link payloads detached.
@@ -1137,6 +1140,9 @@ impl SelectedDistSpawnHead {
             options,
             trace_token,
         } = request;
+        let token_generation = trace_token
+            .as_ref()
+            .and_then(|token| token.event_generation());
         let trace_token = trace_token.filter(|token| token.is_current()).map(|token| {
             let (label, flags, serial, sender, last_count) = token.into_wire_parts(from.clone());
             SelectedSeqTokenParts {
@@ -1159,6 +1165,7 @@ impl SelectedDistSpawnHead {
         Self {
             connection_epoch,
             trace_token,
+            token_generation,
             requester: from,
             request_ref,
             binding: None,
@@ -1617,6 +1624,7 @@ impl SelectedDistSpawnHead {
                         return self.fail_noconnection(scheduler);
                     }
                 };
+                let retained_identity = identity.clone();
                 let SelectedDistSpawnWireIdentity {
                     peer,
                     request_id,
@@ -1670,6 +1678,7 @@ impl SelectedDistSpawnHead {
                     peer,
                     request,
                     retained: SelectedDistSpawnRetainedSources {
+                        identity: retained_identity,
                         options: option_source,
                         arguments: argument_source,
                         token_label,
@@ -1742,7 +1751,24 @@ impl SelectedDistSpawnHead {
                         .expect("the original epoch is bound"),
                     frame,
                     &self.requester,
-                    || retained.publish_one_magic_reference(),
+                    || {
+                        if self
+                            .token_generation
+                            .as_ref()
+                            .is_some_and(|stamp| !stamp.is_current())
+                        {
+                            return Err(SelectedDistPublicationFailure::More);
+                        }
+                        retained.publish_one_magic_reference()?;
+                        if self
+                            .token_generation
+                            .as_ref()
+                            .is_some_and(|stamp| !stamp.is_current())
+                        {
+                            return Err(SelectedDistPublicationFailure::More);
+                        }
+                        Ok(())
+                    },
                 );
                 match commit {
                     Ok(()) => {
@@ -1798,11 +1824,23 @@ impl SelectedDistSpawnHead {
                             Failure::Precommit(PreparedFrameCommitFailure::Publication {
                                 error: SelectedDistPublicationFailure::More,
                                 frame,
-                            }) => SelectedDistSpawnStage::Prepared {
-                                peer,
-                                frame,
-                                retained,
-                            },
+                            }) => {
+                                if self
+                                    .token_generation
+                                    .as_ref()
+                                    .is_some_and(|stamp| !stamp.is_current())
+                                {
+                                    drop(frame);
+                                    self.token_generation = None;
+                                    retained.into_untraced_initial()
+                                } else {
+                                    SelectedDistSpawnStage::Prepared {
+                                        peer,
+                                        frame,
+                                        retained,
+                                    }
+                                }
+                            }
                             Failure::Precommit(PreparedFrameCommitFailure::Publication {
                                 error: SelectedDistPublicationFailure::Terminal { incident },
                                 frame,
@@ -2179,6 +2217,29 @@ impl SelectedDistRetainedSources {
 }
 
 impl SelectedDistSpawnRetainedSources {
+    fn into_untraced_initial(self) -> SelectedDistSpawnStage {
+        let Self {
+            identity,
+            options,
+            arguments,
+            token_label,
+            token_saves,
+            option_saves,
+            argument_saves,
+            retirement_incident,
+        } = self;
+        drop((token_saves, option_saves, argument_saves));
+        if token_label.is_some_and(retire_selected_owned) || retirement_incident {
+            tracing::error!(target: "dreamvm_distribution::dist_spawn_request",
+                "contained reset spawn token retirement incident");
+        }
+        SelectedDistSpawnStage::Initial {
+            identity,
+            options,
+            arguments,
+        }
+    }
+
     fn publish_one_magic_reference(&mut self) -> Result<(), SelectedDistPublicationFailure> {
         let step = publish_one_deferred(
             &mut [

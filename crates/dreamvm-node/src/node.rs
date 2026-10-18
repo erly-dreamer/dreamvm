@@ -909,6 +909,19 @@ impl DreamNode {
             .map_err(SelectedNodePreparedSpawnRequestFailure::Frame)
     }
 
+    pub(crate) fn selected_dist_spawn_reply_term_budget(
+        &self,
+        peer: &NodeName,
+        reply: &erly_erldist::PreparedDistSpawnReply,
+    ) -> Result<usize, erly_erldist::PreparedDistSpawnReplyFailureKind> {
+        let Some(connection) = self.pool.get(peer) else {
+            return Err(erly_erldist::PreparedDistSpawnReplyFailureKind::ConnectionClosed);
+        };
+        connection
+            .conn
+            .selected_preencoded_spawn_reply_term_budget(reply)
+    }
+
     #[allow(clippy::result_large_err)]
     pub(crate) fn prepare_selected_dist_spawn_reply(
         &mut self,
