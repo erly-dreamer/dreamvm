@@ -1141,6 +1141,66 @@ mod tests {
         flags & libc::FD_CLOEXEC != 0
     }
 
+    #[tokio::test]
+    async fn first_write_eagain_retains_original_event_before_replacement() {
+        use std::io::Read;
+        let (old, mut old_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (current, mut current_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let socket = ClassicSocket::new(old.as_raw_fd(), (5, 1)).unwrap();
+        socket
+            .descriptor()
+            .write_integer_option(libc::SOL_SOCKET, libc::SO_SNDBUF, 4096)
+            .unwrap();
+        let bytes = [3; 4096];
+        let mut filled = 0;
+        loop {
+            match socket.try_write(&bytes) {
+                Ok(n) => {
+                    assert!(n > 0);
+                    filled += n;
+                    assert!(filled <= 1 << 20);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                result => panic!("bounded physical fill: {result:?}"),
+            }
+        }
+        socket.replace(current.as_raw_fd(), (5, 1)).unwrap();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                std::future::poll_fn(|cx| socket.poll_write(cx, b"current", true)),
+            )
+            .await
+            .is_err(),
+            "current writable donor cannot replace the original EAGAIN event"
+        );
+        old_peer
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut drained = vec![0; filled];
+        old_peer.read_exact(&mut drained).unwrap();
+        assert!(drained.iter().all(|byte| *byte == 3));
+        assert_eq!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                std::future::poll_fn(|cx| socket.poll_write(cx, b"current", true)),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+            7
+        );
+        current_peer
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut result = [0; 7];
+        current_peer.read_exact(&mut result).unwrap();
+        assert_eq!(&result, b"current");
+        drop(socket);
+        assert!(old.peer_addr().is_ok());
+        assert!(current.peer_addr().is_ok());
+    }
+
     #[test]
     fn duplicated_descriptor_is_close_on_exec() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
