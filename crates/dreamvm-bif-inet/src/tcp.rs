@@ -4996,12 +4996,10 @@ fn tcp_setopt_active_from_original(
             } else if admit_reader {
                 let handle =
                     tokio::runtime::Handle::try_current().map_err(|_| atom_no_runtime())?;
+                let identity = crate::classic_port::socket_identity(resource);
+                let classic = matches!(&identity, socket_delivery::SocketIdentity::Port(_));
                 let delivery = deliveries
-                    .register(
-                        owner.clone(),
-                        crate::classic_port::socket_identity(resource),
-                        SocketKind::Tcp,
-                    )
+                    .register(owner.clone(), identity, SocketKind::Tcp)
                     .ok_or(atom_einval())?;
                 let (tx, rx) = std::sync::mpsc::channel();
                 if !deliveries.arm(delivery, mode, owner.clone(), Some(rx)) {
@@ -5009,13 +5007,30 @@ fn tcp_setopt_active_from_original(
                     return Err(atom_einval());
                 }
                 inner.arm_budget(mode);
-                socket
-                    .with_value(|state| state.set_delivery_id(delivery))
-                    .map_err(|_| {
-                        deliveries.deregister(delivery);
-                        atom_einval()
-                    })?;
-                reader = Some((tx, handle));
+                if classic {
+                    socket
+                        .with_value(|state| {
+                            state.set_classic_delivery(
+                                delivery,
+                                crate::resource::ClassicActiveDelivery {
+                                    sender: tx,
+                                    waker: deliveries.waker(),
+                                },
+                            )
+                        })
+                        .map_err(|_| {
+                            deliveries.deregister(delivery);
+                            atom_einval()
+                        })?;
+                } else {
+                    socket
+                        .with_value(|state| state.set_delivery_id(delivery))
+                        .map_err(|_| {
+                            deliveries.deregister(delivery);
+                            atom_einval()
+                        })?;
+                    reader = Some((tx, handle));
+                }
             }
             if connected && selection_changed {
                 let wake = {

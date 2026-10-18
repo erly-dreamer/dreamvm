@@ -248,7 +248,11 @@ socket. The peer receives the accepted physical prefix followed by EOF; the
 unsent driver tail is discarded. The same Port can then attach a borrowed
 connected descriptor through FDOPEN and exchange bytes again. Closing that
 wrapper leaves its donor usable. FDOPEN preserves the Port's existing
-once-only closed-notice state.
+once-only closed-notice state. Owned active timeout-close uses the same
+reply-before-closed ordering. With `exit_on_close` disabled, the original
+Port remains reusable after physical EOF; a later borrowed timeout does not
+repeat `tcp_closed`. With it enabled, the Port exits normally, unlinks its
+connected owner and notifies independently linked observers.
 
 A retained old writable event can complete CONNECT against the current
 FDOPEN descriptor. This can report `ok` even when `peername` still reports

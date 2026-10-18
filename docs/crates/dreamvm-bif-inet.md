@@ -2375,5 +2375,12 @@ The retirement receipt empties all custody before independently containing
 registration drop, fd close and the original waiter wakes. Its Drop settles
 abandoned custody too. The async descriptor future arms its source-retirement
 notification before polling the backend; no readiness loan crosses await.
-CLOSE_SENT remains lifetime-sticky across FDOPEN. Other pending-role,
-owned-active and active/exit combinations remain unqualified.
+CLOSE_SENT remains lifetime-sticky across FDOPEN. Lazy SETOPTS activation
+uses the same actual Port-versus-Resource identity as birth activation:
+canonical Ports retain their original delivery channel in SocketState for the
+bank lender, while native Resources retain their spawned reader. A native
+reader cannot take the canonical half and retire it after owned absence.
+The owned-active control qualifies both exit settings, physical prefix/EOF,
+normal owner unlink and observer exit, same-Port borrowed reuse and a second
+timeout without another Closed notice. Other pending-role and active/exit
+combinations remain unqualified.

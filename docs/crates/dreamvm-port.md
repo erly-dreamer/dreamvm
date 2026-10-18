@@ -1213,3 +1213,12 @@ This adds no timer or pending callback queue. A selected close marks the bank's
 old raw input discarded before the original completion publishes any wake or
 notice. Its preadmitted queue replacement uses the same history-fenced clear
 body as FDOPEN and terminal retirement.
+
+The owned active timeout-close control retains the original timeout reply
+before Closed through the same bank. Lazy canonical active registration
+stores the original channel with that bank instead of starting a native
+Resource reader. With exit disabled, actual physical EOF precedes same-Port
+FDOPEN reuse; the second borrowed timeout cannot repeat the lifetime Closed
+claim. With exit enabled, the original normal exit unlinks the connected owner
+and preserves independently linked observers. These controls do not qualify
+other pending-role, alarm, FORCE or sendfile flush combinations.
