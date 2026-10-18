@@ -29685,14 +29685,20 @@ mod tests {
 
     #[test]
     fn module_literal_map_lineage_source_guard_keeps_one_ownerless_authority() {
-        let store_source = include_str!("persistent_map_store.rs");
-        let lifecycle_source = include_str!("fragment_lifecycle.rs");
+        let store_source = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/execution_word/persistent_map_store.rs"
+        ));
+        let lifecycle_source = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/execution_word/fragment_lifecycle.rs"
+        ));
         let store_production = store_source
-            .split_once("\n#[cfg(test)]\nmod tests {")
+            .split_once("\n#[cfg(test)]\nmod tests")
             .unwrap()
             .0;
         let lifecycle_production = lifecycle_source
-            .split_once("\n#[cfg(test)]\nmod tests {")
+            .split_once("\n#[cfg(test)]\nmod tests")
             .unwrap()
             .0;
         let lineage_start = store_production
