@@ -40,9 +40,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::cross_sched::{OwnedMessageEnvelope, SelectedEtfExitEnvelope, SelectedEtfExitReason};
 use dreamvm_term::{Pid, Port, Ref, VmIdentityDomain};
 use erly_symbols::{Atom, NodeName};
-use crate::cross_sched::{OwnedMessageEnvelope, SelectedEtfExitEnvelope, SelectedEtfExitReason};
 
 #[cfg(test)]
 thread_local! {

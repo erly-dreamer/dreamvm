@@ -1230,9 +1230,7 @@ impl PeerConnection {
                     InboundRelationship::Link { local, remote } => {
                         links.insert_prepared(local, remote)
                     }
-                    InboundRelationship::Unlink { local, remote } => {
-                        links.remove(&local, &remote)
-                    }
+                    InboundRelationship::Unlink { local, remote } => links.remove(&local, &remote),
                     InboundRelationship::Monitor {
                         reference,
                         target,
