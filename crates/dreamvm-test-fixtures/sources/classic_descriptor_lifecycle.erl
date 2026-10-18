@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, wrapper_backend/0, accept/2, recv/3, invoke_accept/3, invoke_recv/4]).
+-export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, wrapper_backend/0, accept/2, recv/3, invoke_accept/3, invoke_recv/4]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -335,6 +335,29 @@ multi_pending_accept() ->
     io:format("MULTI_ROLE=~0p~n",[{First,Second,Status,Read,Donor}]),
     clean(L,C,A).
 
+
+%% Timeout preserves an incomplete frame; the donor observes no kernel bytes.
+setopts_input() -> setopts_input(buffered),setopts_input(once).
+setopts_input(Kind) ->
+    {L,C,A,F}=pair(),
+    {ok,W}=prim_inet:fdopen(tcp,inet,stream,F),
+    ok=prim_inet:setopts(W,[{mode,binary},{packet,line},{active,false}]),
+    ok=gen_tcp:send(A,<<"held">>),
+    {error,timeout}=prim_inet:recv(W,0,100),
+    {error,timeout}=gen_tcp:recv(C,0,0),
+    ok=prim_inet:setopts(W,[{active,true}]),
+    Before=receive {tcp,W,_} -> unexpected_frame after 0 -> quiet end,
+    case Kind of
+        buffered -> ok=prim_inet:setopts(W,[{packet,0}]);
+        once ->
+            ok=prim_inet:setopts(W,[{active,false},{packet,0}]),
+            ok=prim_inet:setopts(W,[{active,once}])
+    end,
+    Delivered=receive {tcp,W,Data} -> Data after 0 -> missing end,
+    Mode=prim_inet:getopts(W,[active]),
+    ok=prim_inet:close(W),
+    io:format("SETOPTS_~p=~0p~n",[Kind,{Before,Delivered,Mode}]),
+    clean(L,C,A).
 
 %% Canonical Port calls retain inet_db's current backend selection.
 wrapper_backend() ->
