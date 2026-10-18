@@ -1,0 +1,4593 @@
+//! Checked term references, walks and map value projection.
+
+#![forbid(unsafe_code)]
+
+use super::*;
+
+impl<'owner> RegionSetTermReadLoan<'owner> {
+    /// Borrow one original match context and its checked window until this
+    /// immutable reader ends. No heap or root ownership is retained.
+    ///
+    /// # Errors
+    /// Rejects stale context, source, backing or cursor storage.
+    #[doc(hidden)]
+    pub fn borrow_scalar_binary_context<'loan>(
+        &'loan self,
+        word: ExecutionWord,
+    ) -> Result<Option<RegionSetScalarBinaryMatch<'loan>>, RegionSetTermProjectionRejection> {
+        let decoded = word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let source = self
+            .source_for(decoded)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        let term = RegionSetTermRef {
+            owner: self.owner,
+            source: Some(source),
+            word,
+            _thread_bound: PhantomData,
+        };
+        let Some(view) = term.prepare_binary_match_source_with_window(source, &mut None)? else {
+            return Ok(None);
+        };
+        if !view.has_original_context_cursor() {
+            return Ok(None);
+        }
+        let DecodedExecutionWord::External(reference) = decoded else {
+            return Ok(None);
+        };
+        let context = source
+            .project_match_context((reference.owner_slot() - 1) as usize)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        Ok(Some(RegionSetScalarBinaryMatch {
+            word,
+            source: view,
+            cursor: &context.bit_position,
+        }))
+    }
+
+    fn source_for<'loan>(
+        &'loan self,
+        decoded: DecodedExecutionWord,
+    ) -> Result<Option<&'loan LiveB5Source<'owner>>, RegionSetTermRefRejection> {
+        if !matches!(
+            decoded,
+            DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_)
+        ) {
+            return Ok(None);
+        }
+        if self.source.get().is_none() {
+            let source = LiveB5Source::open_region_set_detach(self.owner)
+                .map_err(map_root_storage_rejection)
+                .map_err(RegionSetTermRefRejection::Root)?;
+            let _ = self.source.set(source);
+        }
+        Ok(self.source.get())
+    }
+
+    /// Lend one exact owner-joined word through this shared lexical source.
+    ///
+    /// The root is decoded and qualified on every call. Any yielded view is
+    /// confined to the callback and cannot outlive this loan.
+    #[doc(hidden)]
+    pub fn with_term_ref<R>(
+        &self,
+        word: ExecutionWord,
+        read: impl for<'view> FnOnce(RegionSetTermRef<'view>) -> R,
+    ) -> Result<R, RegionSetTermRefRejection> {
+        let decoded = word.decode().map_err(|error| {
+            RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
+        })?;
+        let source = self.source_for(decoded)?;
+        self.owner
+            .validate_decoded_owner_term_in_source(decoded, source)?;
+        Ok(read(RegionSetTermRef {
+            owner: self.owner,
+            word,
+            source,
+            _thread_bound: PhantomData,
+        }))
+    }
+
+    /// Lend two exact owner-joined words through one shared source.
+    ///
+    /// Validation preserves left-to-right order. Both yielded views are
+    /// confined to the callback and cannot outlive this loan.
+    #[doc(hidden)]
+    pub fn with_term_ref_pair<R>(
+        &self,
+        left: ExecutionWord,
+        right: ExecutionWord,
+        read: impl for<'view> FnOnce(RegionSetTermRef<'view>, RegionSetTermRef<'view>) -> R,
+    ) -> Result<R, RegionSetTermRefRejection> {
+        let left_decoded = left.decode().map_err(|error| {
+            RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
+        })?;
+        let left_source = self.source_for(left_decoded)?;
+        self.owner
+            .validate_decoded_owner_term_in_source(left_decoded, left_source)?;
+
+        let right_decoded = right.decode().map_err(|error| {
+            RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
+        })?;
+        let right_source = self.source_for(right_decoded)?;
+        self.owner
+            .validate_decoded_owner_term_in_source(right_decoded, right_source)?;
+
+        let source = self.source.get();
+        Ok(read(
+            RegionSetTermRef {
+                owner: self.owner,
+                word: left,
+                source,
+                _thread_bound: PhantomData,
+            },
+            RegionSetTermRef {
+                owner: self.owner,
+                word: right,
+                source,
+                _thread_bound: PhantomData,
+            },
+        ))
+    }
+}
+
+impl RegionSetOwner {
+    /// Run several lexical term reads under one lazily opened immutable source.
+    ///
+    /// Each word is decoded and qualified at its own read, while owner-backed
+    /// projections reuse the source opened by the first such read. The callback
+    /// cannot retain the loan, and the source is dropped before this method
+    /// returns.
+    #[doc(hidden)]
+    pub fn with_owner_term_read_loan<R>(
+        &self,
+        visit: impl for<'loan> FnOnce(&RegionSetTermReadLoan<'loan>) -> R,
+    ) -> R {
+        let loan = RegionSetTermReadLoan {
+            owner: self,
+            source: std::cell::OnceCell::new(),
+            _thread_bound: PhantomData,
+        };
+        visit(&loan)
+    }
+}
+
+impl RegionSetNumber {
+    /// Classify one numeric projection for `bs_create_bin` sizing.
+    #[must_use]
+    pub fn binary_size_integer(&self) -> RegionSetBinarySizeInteger {
+        match self {
+            Self::Small(value) if *value >= 0 => {
+                RegionSetBinarySizeInteger::Nonnegative(*value as u64)
+            }
+            Self::Small(_) => RegionSetBinarySizeInteger::Negative,
+            Self::BigInt(value) => match value.sign() {
+                NumBigIntSign::Minus => RegionSetBinarySizeInteger::Negative,
+                NumBigIntSign::NoSign => RegionSetBinarySizeInteger::Nonnegative(0),
+                NumBigIntSign::Plus => value.to_u64().map_or(
+                    RegionSetBinarySizeInteger::PositiveOverflow,
+                    RegionSetBinarySizeInteger::Nonnegative,
+                ),
+            },
+            Self::Float(_) => RegionSetBinarySizeInteger::NotInteger,
+        }
+    }
+}
+
+pub(super) fn map_live_semantic_rejection(
+    rejection: PersistentMapRejection,
+) -> RegionSetTermProjectionRejection {
+    match rejection {
+        PersistentMapRejection::Storage { .. }
+        | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
+            RegionSetTermProjectionRejection::Allocation
+        }
+        _ => RegionSetTermProjectionRejection::OwnerStorageMalformed,
+    }
+}
+
+impl RegionSetNativeRecordRef<'_> {
+    /// Canonical defining module identity.
+    #[must_use]
+    pub fn module(&self) -> &Atom {
+        self.descriptor.module.atom()
+    }
+
+    /// Canonical record name identity.
+    #[must_use]
+    pub fn name(&self) -> &Atom {
+        self.descriptor.name.atom()
+    }
+
+    /// Whether the source record is exported from its defining module.
+    #[must_use]
+    pub fn is_exported(&self) -> bool {
+        self.descriptor.is_exported
+    }
+
+    /// Exact number of value fields in the source instance.
+    #[must_use]
+    pub fn field_count(&self) -> usize {
+        self.descriptor.children.len()
+    }
+
+    /// Canonical field identity at one definition-order index.
+    #[must_use]
+    pub fn field_name(&self, index: usize) -> Option<&Atom> {
+        self.descriptor.field_names.get(index).map(AtomIndex::atom)
+    }
+
+    /// Resolve one canonical field identity to its zero-based value index.
+    #[must_use]
+    pub fn field_index(&self, field: &Atom) -> Option<usize> {
+        self.descriptor
+            .field_names
+            .iter()
+            .position(|name| name.atom() == field)
+    }
+}
+
+impl RegionSetFunMetadata {
+    /// Canonical defining module.
+    #[must_use]
+    pub fn module(&self) -> &AtomIndex {
+        &self.module
+    }
+
+    /// Canonical function name or wire-local placeholder.
+    #[must_use]
+    pub fn function(&self) -> &AtomIndex {
+        &self.function
+    }
+
+    /// Consume this metadata and return its canonical module and function names.
+    ///
+    /// The remaining metadata retires with this value. Captured environment
+    /// values remain in their original RegionSet owner.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn into_names(self) -> (AtomIndex, AtomIndex) {
+        (self.module, self.function)
+    }
+
+    /// Optional canonical creator identity.
+    #[must_use]
+    pub fn creator(&self) -> Option<&Pid> {
+        self.creator.as_ref()
+    }
+
+    /// Module digest carried by a local fun.
+    #[must_use]
+    pub const fn new_uniq(&self) -> Option<&[u8; 16]> {
+        self.new_uniq.as_ref()
+    }
+
+    /// Callable arity, excluding captured values.
+    #[must_use]
+    pub const fn arity(&self) -> u32 {
+        self.arity
+    }
+
+    /// Loaded lambda label or the unresolved wire sentinel.
+    #[must_use]
+    pub const fn fun_label(&self) -> u32 {
+        self.fun_label
+    }
+
+    /// Fun-table identity fields retained from the BEAM value.
+    #[must_use]
+    pub const fn index(&self) -> u32 {
+        self.index
+    }
+
+    /// Legacy fun-table index.
+    #[must_use]
+    pub const fn old_index(&self) -> i32 {
+        self.old_index
+    }
+
+    /// Legacy fun uniqueness value.
+    #[must_use]
+    pub const fn old_uniq(&self) -> u32 {
+        self.old_uniq
+    }
+
+    /// Whether this is a local closure or external function value.
+    #[must_use]
+    pub const fn kind(&self) -> FunKind {
+        self.kind
+    }
+
+    /// Number of captured values.
+    #[must_use]
+    pub const fn environment_len(&self) -> usize {
+        self.environment_len
+    }
+}
+
+impl From<RegionSetTermProjectionRejection> for RegionSetMapLookupRejection {
+    fn from(rejection: RegionSetTermProjectionRejection) -> Self {
+        Self::Projection(rejection)
+    }
+}
+
+impl<'key> LexicalMapKey<'key> {
+    fn scalar(self) -> SemanticScalar<'key> {
+        match self {
+            Self::Atom(atom) => SemanticScalar::Atom(atom),
+            Self::Binary(data) => SemanticScalar::Binary(SemanticBinary::Borrowed {
+                data,
+                bit_start: 0,
+                bit_len: data.len() as u64 * 8,
+            }),
+        }
+    }
+
+    fn matches(self, candidate: &SemanticValue<'_, SocketMessageObject<'_>>) -> bool {
+        match (self, candidate) {
+            (Self::Atom(key), SemanticValue::Scalar(SemanticScalar::Atom(candidate))) => {
+                *candidate == key
+            }
+            (Self::Binary(key), SemanticValue::Scalar(SemanticScalar::Binary(binary))) => {
+                binary.bit_len() == key.len() as u64 * 8
+                    && key.iter().enumerate().all(|(index, byte)| {
+                        binary
+                            .chunk_bits(index as u64 * 8)
+                            .is_some_and(|(bits, width)| width >= 8 && (bits >> 56) as u8 == *byte)
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+
+impl RegionSetMapValueRef<'_> {
+    /// Project a small integer.
+    pub fn as_small(&self) -> Option<i64> {
+        match &self.value {
+            SemanticValue::Scalar(SemanticScalar::Small(value)) => Some(value.value()),
+            _ => None,
+        }
+    }
+
+    /// Project an exact signed 64-bit integer, including boxed word-boundary values.
+    ///
+    /// # Errors
+    /// Returns a malformed-source rejection if a canonical integer lacks its limb.
+    pub fn as_i64(&self) -> Result<Option<i64>, RegionSetTermProjectionRejection> {
+        let SemanticValue::Scalar(SemanticScalar::BigInt(value)) = &self.value else {
+            return Ok(self.as_small());
+        };
+        if value.limb_count() != 1 {
+            return Ok(None);
+        }
+        let magnitude = value
+            .limb(0)
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if value.negative() {
+            if magnitude == 1_u64 << 63 {
+                return Ok(Some(i64::MIN));
+            }
+            Ok(i64::try_from(magnitude).ok().and_then(i64::checked_neg))
+        } else {
+            Ok(i64::try_from(magnitude).ok())
+        }
+    }
+
+    /// Project an atom without retaining the source backing.
+    ///
+    /// # Errors
+    /// Returns a malformed-source rejection for an invalid atom name.
+    pub fn as_atom(&self) -> Result<Option<Atom>, RegionSetTermProjectionRejection> {
+        match &self.value {
+            SemanticValue::Scalar(SemanticScalar::Atom(value)) => Atom::from_utf8(value.as_bytes())
+                .map(Some)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed),
+            _ => Ok(None),
+        }
+    }
+
+    /// Test nil without traversing the source.
+    pub fn is_nil(&self) -> bool {
+        matches!(self.value, SemanticValue::Scalar(SemanticScalar::Nil))
+    }
+
+    /// Test the exact map shape without enumerating fields.
+    ///
+    /// # Errors
+    /// Returns the original source projection rejection.
+    pub fn is_map(&self) -> Result<bool, RegionSetTermProjectionRejection> {
+        let SemanticValue::Object(object) = &self.value else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            self.source
+                .object_header(*object)
+                .map_err(map_live_semantic_rejection)?,
+            SemanticObjectHeader::Map { .. }
+        ))
+    }
+
+    /// Lend whole binary bytes. Only this field is copied when needed.
+    ///
+    /// # Errors
+    /// Returns the original projection or allocation rejection.
+    pub fn with_binary_bytes<R>(
+        &self,
+        read: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let SemanticValue::Scalar(SemanticScalar::Binary(binary)) = &self.value else {
+            return Ok(None);
+        };
+        if !binary.bit_len().is_multiple_of(8) {
+            return Ok(None);
+        }
+        let (bytes, _) = crate::execution_word::persistent_map_store::copy_semantic_binary(*binary)
+            .map_err(map_live_semantic_rejection)?;
+        Ok(Some(read(&bytes)))
+    }
+
+    /// Lend one tuple child under the same original source.
+    ///
+    /// # Errors
+    /// Returns a malformed-source or tuple-index rejection.
+    pub fn with_tuple_element<R>(
+        &self,
+        index: usize,
+        read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let SemanticValue::Object(object) = &self.value else {
+            return Ok(None);
+        };
+        let SemanticObjectHeader::Tuple { arity } = self
+            .source
+            .object_header(*object)
+            .map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(None);
+        };
+        if index >= arity {
+            return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds { index, arity });
+        }
+        let value = self
+            .source
+            .object_field_value(*object, index)
+            .map_err(map_live_semantic_rejection)?;
+        Ok(Some(read(RegionSetMapValueRef {
+            source: self.source,
+            value,
+            _thread_bound: PhantomData,
+        })))
+    }
+
+    /// Lend a cons head and tail without detaching either.
+    ///
+    /// # Errors
+    /// Returns the original source projection rejection.
+    pub fn with_cons<R>(
+        &self,
+        read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>, RegionSetMapValueRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let SemanticValue::Object(object) = &self.value else {
+            return Ok(None);
+        };
+        if !matches!(
+            self.source
+                .object_header(*object)
+                .map_err(map_live_semantic_rejection)?,
+            SemanticObjectHeader::Cons
+        ) {
+            return Ok(None);
+        }
+        let head = self
+            .source
+            .object_field_value(*object, 0)
+            .map_err(map_live_semantic_rejection)?;
+        let tail = self
+            .source
+            .object_field_value(*object, 1)
+            .map_err(map_live_semantic_rejection)?;
+        Ok(Some(read(
+            RegionSetMapValueRef {
+                source: self.source,
+                value: head,
+                _thread_bound: PhantomData,
+            },
+            RegionSetMapValueRef {
+                source: self.source,
+                value: tail,
+                _thread_bound: PhantomData,
+            },
+        )))
+    }
+
+    /// Look up one exact atom key under a caller-supplied map bound.
+    ///
+    /// # Errors
+    /// Returns a limit refusal before excess candidate work, or a source rejection.
+    pub fn with_atom_map_value<R>(
+        &self,
+        key: &Atom,
+        pair_limit: usize,
+        read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetMapLookupRejection> {
+        self.with_map_value(pair_limit, LexicalMapKey::Atom(key.as_str()), read)
+    }
+
+    /// Look up one exact binary key; atom keys never match binary names.
+    ///
+    /// # Errors
+    /// Returns a limit refusal before excess candidate work, or a source rejection.
+    pub fn with_binary_map_value<R>(
+        &self,
+        key: &[u8],
+        pair_limit: usize,
+        read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetMapLookupRejection> {
+        self.with_map_value(pair_limit, LexicalMapKey::Binary(key), read)
+    }
+
+    fn with_store_value<R>(
+        &self,
+        store: &PersistentMapStore,
+        key: LexicalMapKey<'_>,
+        limit: usize,
+        read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetMapLookupRejection> {
+        let hash = hash_scalar(
+            &FixedMapKeyState,
+            &key.scalar(),
+            &mut SemanticWork::default(),
+        )
+        .map_err(map_live_semantic_rejection)?;
+        let route = store
+            .prepare_map_update_query_route(MapKeyHash64::from_raw(hash))
+            .map_err(map_live_semantic_rejection)?;
+        let count = route.candidate_count();
+        if count > limit {
+            return Err(RegionSetMapLookupRejection::Limit {
+                pair_count: count,
+                limit,
+            });
+        }
+        for index in 0..count {
+            let candidate = self
+                .source
+                .persistent_value(
+                    route
+                        .candidate_key(index)
+                        .map_err(map_live_semantic_rejection)?,
+                )
+                .map_err(map_live_semantic_rejection)?;
+            if key.matches(&candidate) {
+                let value = self
+                    .source
+                    .persistent_value(
+                        route
+                            .candidate_value(index)
+                            .map_err(map_live_semantic_rejection)?,
+                    )
+                    .map_err(map_live_semantic_rejection)?;
+                return Ok(Some(read(RegionSetMapValueRef {
+                    source: self.source,
+                    value,
+                    _thread_bound: PhantomData,
+                })));
+            }
+        }
+        Ok(None)
+    }
+
+    fn with_map_value<R>(
+        &self,
+        limit: usize,
+        key: LexicalMapKey<'_>,
+        read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetMapLookupRejection> {
+        let SemanticValue::Object(map) = &self.value else {
+            return Ok(None);
+        };
+        let SemanticObjectHeader::Map { pair_count, .. } = self
+            .source
+            .object_header(*map)
+            .map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(None);
+        };
+        // Immutable base Stores follow their original hash route. Resident
+        // origins remain owner-qualified and use their bounded overlay below.
+        if let SocketMessageObject::Persistent(SocketPersistentObject::Map(store)) = map {
+            return self.with_store_value(store, key, limit, read);
+        }
+        if let SocketMessageObject::Live(LiveSemanticObject::Resident(
+            LiveResidentSemanticObject::Descriptor(reference),
+        )) = map
+            && reference.kind == DescriptorRecordKind::HamtMap
+        {
+            let descriptor = self
+                .source
+                .live
+                .owner
+                .project_hamt_descriptor(*reference)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let base = descriptor.store.len();
+            let origins = pair_count - base;
+            if origins > limit {
+                return Err(RegionSetMapLookupRejection::Limit {
+                    pair_count: origins,
+                    limit,
+                });
+            }
+            for entry in descriptor.origins.entries() {
+                let candidate = self
+                    .source
+                    .origin_value(descriptor, *entry.key(), ResidentMapOriginRole::Key)
+                    .map_err(map_live_semantic_rejection)?;
+                if key.matches(&candidate) {
+                    let value = self
+                        .source
+                        .origin_value(descriptor, *entry.value(), ResidentMapOriginRole::Value)
+                        .map_err(map_live_semantic_rejection)?;
+                    return Ok(Some(read(RegionSetMapValueRef {
+                        source: self.source,
+                        value,
+                        _thread_bound: PhantomData,
+                    })));
+                }
+            }
+            return self.with_store_value(&descriptor.store, key, limit - origins, read);
+        }
+        if pair_count > limit {
+            return Err(RegionSetMapLookupRejection::Limit { pair_count, limit });
+        }
+        for index in 0..pair_count {
+            let candidate = self
+                .source
+                .object_field_value(*map, index)
+                .map_err(map_live_semantic_rejection)?;
+            if key.matches(&candidate) {
+                let value = self
+                    .source
+                    .object_field_value(*map, pair_count + index)
+                    .map_err(map_live_semantic_rejection)?;
+                return Ok(Some(read(RegionSetMapValueRef {
+                    source: self.source,
+                    value,
+                    _thread_bound: PhantomData,
+                })));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl core::ops::Deref for RegionSetPinnedRootScratch {
+    type Target = [ExecutionWord];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'owner> RegionSetTermRef<'owner> {
+    fn semantic_source(&self) -> Result<LiveRegionSemanticSource<'_>, PersistentMapRejection> {
+        match self.source {
+            Some(source) => {
+                LiveRegionSemanticSource::from_open_source(self.owner, source, self.word)
+            }
+            None => LiveRegionSemanticSource::new(self.owner, self.word),
+        }
+    }
+
+    /// Compare two owner-joined values by their exact BEAM execution word.
+    ///
+    /// This is the physical identity predicate used by
+    /// `erts_debug:same/2`, not semantic term equality. The words remain
+    /// private and both views must belong to the same resident owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OwnerStorageMalformed` if the two views belong to different
+    /// resident owners.
+    pub fn same_tagged_word(
+        &self,
+        other: &RegionSetTermRef<'_>,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        if !core::ptr::eq(self.owner, other.owner) {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
+        Ok(self.word == other.word)
+    }
+
+    /// Capture this value for one later terminal build in the same call.
+    ///
+    /// The returned pin is opaque and move-only. Rejoining it validates the
+    /// exact term domain, owner generation, scope epoch, and captured root.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection only if the borrowed owner marker is
+    /// unexpectedly unavailable.
+    pub fn pin(&self) -> Result<RegionSetPinnedTerm, RegionSetTermProjectionRejection> {
+        let stamp = self
+            .owner
+            .publication_marker()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            .pin_receipt();
+        Ok(RegionSetPinnedTerm {
+            stamp,
+            word: self.word,
+            _thread_bound: PhantomData,
+        })
+    }
+
+    /// Return the bounded structural length used by size-sensitive callers.
+    ///
+    /// Whole binaries, tuples, and maps retain exact constant-time lengths.
+    /// Lists have no cached length, so only `cons_cell_limit` spine cells are
+    /// examined. Proper and improper lists count the same number of cons
+    /// cells. Nil, partial bitstrings, and every other value family return the
+    /// nonzero fallback `1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when the root or a traversed list cell
+    /// is malformed for this exact owner.
+    pub fn bounded_structural_len(
+        &self,
+        cons_cell_limit: u32,
+    ) -> Result<u32, RegionSetTermProjectionRejection> {
+        // The lexical loan already joins the root to this published owner.
+        // Qualify only the selected shape and traversed cons coordinates.
+        fn saturating_u32(value: usize) -> u32 {
+            u32::try_from(value).unwrap_or(u32::MAX)
+        }
+
+        match self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::Nil => Ok(1),
+            DecodedExecutionWord::NonValue => {
+                Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+            }
+            DecodedExecutionWord::Direct(reference) => match reference.kind() {
+                DirectKind::Cons => {
+                    let source = LiveB5Source::open_region_set_detach(self.owner)
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let mut count = 0_u32;
+                    let mut word = self.word;
+                    while count < cons_cell_limit {
+                        let DecodedExecutionWord::Direct(reference) = word
+                            .decode()
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                        else {
+                            break;
+                        };
+                        if reference.kind() != DirectKind::Cons {
+                            break;
+                        }
+                        let (space, start, kind) = source
+                            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                        if kind != DirectKind::Cons {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        }
+                        word = source
+                            .word(space, start + 1)
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                            .decode_execution()
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                        count += 1;
+                    }
+                    Ok(count)
+                }
+                DirectKind::Boxed => {
+                    let source = LiveB5Source::open_region_set_detach(self.owner)
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let (space, start, kind) = source
+                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    if kind != DirectKind::Boxed {
+                        return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                    }
+                    let header = match source
+                        .word(space, start)
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                        .decode_control()
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                    {
+                        ObjectStorageControl::Header(header) => header,
+                        _ => {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        }
+                    };
+                    match header.kind() {
+                        ObjectKind::Tuple => usize::try_from(header.payload_words())
+                            .map(saturating_u32)
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed),
+                        ObjectKind::Binary => {
+                            let window = source
+                                .validate_binary_window(space, start, header)
+                                .map_err(|_| {
+                                    RegionSetTermProjectionRejection::OwnerStorageMalformed
+                                })?;
+                            if !window.bit_len.is_multiple_of(8) {
+                                return Err(
+                                    RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                                );
+                            }
+                            Ok(u32::try_from(window.bit_len / 8).unwrap_or(u32::MAX))
+                        }
+                        ObjectKind::BitBinary => Ok(1),
+                        _ => Ok(1),
+                    }
+                }
+            },
+            DecodedExecutionWord::External(reference) => {
+                let source = LiveB5Source::open_region_set_detach(self.owner)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                source
+                    .validate_external(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let one_based_slot = NonZeroU32::new(reference.owner_slot())
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let qualified = self
+                    .owner
+                    .descriptor_reference_in_source(one_based_slot, Some(&source))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                match qualified.kind {
+                    DescriptorRecordKind::ResidentFlatMap => {
+                        let ResidentDescriptorView::FlatMap(map) = self
+                            .owner
+                            .project_descriptor_in_source(qualified, Some(&source))
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                        else {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        };
+                        Ok(saturating_u32(map.pair_count))
+                    }
+                    DescriptorRecordKind::HamtMap => {
+                        let descriptor = self
+                            .owner
+                            .project_hamt_descriptor_in_source(qualified, Some(&source))
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                        descriptor
+                            .logical_len()
+                            .map(saturating_u32)
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                    }
+                    _ => Ok(1),
+                }
+            }
+        }
+    }
+
+    /// Project the BEAM-visible family without exposing resident storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the owner-joined source is malformed
+    /// or semantic projection scratch cannot be allocated.
+    pub fn class(&self) -> Result<LexicalTermClass, RegionSetTermProjectionRejection> {
+        if let Some(class) = qualified_immediate_term_class(self.owner, self.word, self.source)
+            .map_err(map_live_semantic_rejection)?
+        {
+            return Ok(class);
+        }
+        if let Some(source) = self.source {
+            source.marker().validate_domain_liveness().map_err(|_| {
+                map_live_semantic_rejection(PersistentMapRejection::InvalidFragmentProjection)
+            })?;
+            if let Some(class) = self
+                .class_in_open_source(source)
+                .map_err(map_live_semantic_rejection)?
+            {
+                return Ok(class);
+            }
+        }
+        let source = self
+            .semantic_source()
+            .map_err(map_live_semantic_rejection)?;
+        crate::execution_word::persistent_map_store::lexical_term_class(&source)
+            .map_err(map_live_semantic_rejection)
+    }
+
+    // Classification retains the same root and payload validators while avoiding
+    // wire identity normalization, which only semantic identity operations need.
+    fn class_in_open_source(
+        &self,
+        source: &LiveB5Source<'_>,
+    ) -> Result<Option<LexicalTermClass>, PersistentMapRejection> {
+        let invalid = || PersistentMapRejection::InvalidFragmentProjection;
+        let class = match self
+            .word
+            .decode()
+            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
+        {
+            DecodedExecutionWord::Direct(reference) => {
+                let (space, start, kind) = source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| invalid())?;
+                if kind == DirectKind::Cons {
+                    LexicalTermClass::ListCell
+                } else {
+                    let header = LiveRegionSemanticSource::direct_header(source, space, start)?;
+                    match header.kind() {
+                        ObjectKind::Tuple => LexicalTermClass::Tuple {
+                            arity: usize::try_from(header.payload_words())
+                                .map_err(|_| PersistentMapRejection::CounterOverflow)?,
+                        },
+                        ObjectKind::Binary | ObjectKind::BitBinary => LexicalTermClass::Binary {
+                            bit_len: source
+                                .validate_binary_window(space, start, header)
+                                .map_err(|_| invalid())?
+                                .bit_len,
+                        },
+                        _ => return Err(invalid()),
+                    }
+                }
+            }
+            DecodedExecutionWord::External(reference) => {
+                let qualified =
+                    LiveRegionSemanticSource::qualified_descriptor(self.owner, source, reference)?;
+                if qualified.kind == DescriptorRecordKind::HamtMap {
+                    // Detached semantic roots retain their original projection.
+                    return Ok(None);
+                }
+                if qualified.kind == DescriptorRecordKind::ResidentFun {
+                    self.owner
+                        .project_fun_descriptor_in_source(qualified, Some(source))
+                        .map_err(|_| invalid())?;
+                    return Ok(Some(LexicalTermClass::Function));
+                }
+                match self
+                    .owner
+                    .project_descriptor_in_source(qualified, Some(source))
+                    .map_err(|_| invalid())?
+                {
+                    ResidentDescriptorView::BigInt(value) => {
+                        CanonicalBigInt::from_borrowed(
+                            value.sign == ResidentBigIntSign::Negative,
+                            &value.limbs,
+                        )?;
+                        LexicalTermClass::Integer
+                    }
+                    ResidentDescriptorView::Float(value) => {
+                        ExactFiniteFloat::from_bits(value.bits)?;
+                        LexicalTermClass::Float
+                    }
+                    ResidentDescriptorView::Ref(value) => {
+                        SemanticLocalIdentity::reference(value.identity.ids())?;
+                        LexicalTermClass::Reference
+                    }
+                    ResidentDescriptorView::MagicRef(value) => {
+                        SemanticLocalIdentity::reference(value.identity.ids())?;
+                        LexicalTermClass::Reference
+                    }
+                    ResidentDescriptorView::Pid(_) => LexicalTermClass::Pid,
+                    ResidentDescriptorView::Port(_) => LexicalTermClass::Port,
+                    ResidentDescriptorView::Resource(_) => LexicalTermClass::Resource,
+                    ResidentDescriptorView::FlatMap(map) => {
+                        if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
+                            return Err(PersistentMapRejection::SemanticContract {
+                                message: "live resident flat map is not canonical at build",
+                            });
+                        }
+                        LexicalTermClass::Map {
+                            pairs: map.pair_count,
+                        }
+                    }
+                    ResidentDescriptorView::NativeRecord(record) => {
+                        LexicalTermClass::NativeRecord {
+                            fields: record.children.len(),
+                        }
+                    }
+                    ResidentDescriptorView::BinaryLease(_)
+                    | ResidentDescriptorView::MatchContext(_) => return Err(invalid()),
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(class))
+    }
+
+    /// Project the exact OTP lexical role used by UTF construction sizing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the owner-joined source is malformed
+    /// or semantic projection scratch cannot be allocated.
+    pub fn otp_utf_sizing_role(
+        &self,
+    ) -> Result<crate::execution_word::OtpUtfSizingRole, RegionSetTermProjectionRejection> {
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        lexical_otp_utf_sizing_role(&source).map_err(map_live_semantic_rejection)
+    }
+
+    /// Read native-resource map fields under this exact lexical owner.
+    ///
+    /// Keys name owner, resource, optional buffer and numeric fields in that
+    /// order. The callback debits observed map and numeric work before source
+    /// traversal or fallible output storage. The source remains rooted while
+    /// each exact existing resource identity is cloned.
+    ///
+    /// # Errors
+    /// Returns a projection refusal for malformed storage or numeric capacity.
+    #[doc(hidden)]
+    pub fn owner_resource_map_fields(
+        &self,
+        expected: &crate::Pid,
+        keys: [&Atom; 4],
+        read_number: bool,
+        mut charge: impl FnMut(usize),
+    ) -> Result<
+        Option<crate::execution_word::persistent_map_store::RegionSetOwnerResourceMapFields>,
+        RegionSetTermProjectionRejection,
+    > {
+        let source = self
+            .semantic_source()
+            .map_err(map_live_semantic_rejection)?;
+        crate::execution_word::persistent_map_store::lexical_owner_resource_map_fields(
+            &source,
+            expected,
+            keys,
+            read_number,
+            &mut charge,
+        )
+        .map_err(map_live_semantic_rejection)
+    }
+
+    /// Lend a map field selected by exact atom identity.
+    ///
+    /// # Errors
+    /// Returns a limit refusal before excess candidate work, or a source rejection.
+    pub fn with_atom_map_value<R>(
+        &self,
+        key: &Atom,
+        pair_limit: usize,
+        read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetMapLookupRejection> {
+        let source = SocketMessageSource {
+            live: self
+                .semantic_source()
+                .map_err(map_live_semantic_rejection)?,
+        };
+        let value = source.root_value().map_err(map_live_semantic_rejection)?;
+        RegionSetMapValueRef {
+            source: &source,
+            value,
+            _thread_bound: PhantomData,
+        }
+        .with_atom_map_value(key, pair_limit, read)
+    }
+
+    /// Lend a map field selected by exact binary bytes.
+    ///
+    /// # Errors
+    /// Returns a limit refusal before excess candidate work, or a source rejection.
+    pub fn with_binary_map_value<R>(
+        &self,
+        key: &[u8],
+        pair_limit: usize,
+        read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetMapLookupRejection> {
+        let source = SocketMessageSource {
+            live: self
+                .semantic_source()
+                .map_err(map_live_semantic_rejection)?,
+        };
+        let value = source.root_value().map_err(map_live_semantic_rejection)?;
+        RegionSetMapValueRef {
+            source: &source,
+            value,
+            _thread_bound: PhantomData,
+        }
+        .with_binary_map_value(key, pair_limit, read)
+    }
+
+    /// Project one exact atom-keyed map value as an atom, a small integer, or
+    /// another scalar family without exposing resident storage.
+    ///
+    /// `pair_limit` is checked before any key is inspected. The nested option
+    /// distinguishes a missing key (`None`) from an existing non-atom,
+    /// non-small value (`Some((None, None))`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the owner-joined source is malformed
+    /// or semantic projection scratch cannot be allocated.
+    #[allow(
+        clippy::type_complexity,
+        reason = "nested options distinguish absent key, atom value, small integer and other scalar families"
+    )]
+    pub fn atom_map_scalar(
+        &self,
+        key: &Atom,
+        pair_limit: usize,
+    ) -> Result<Option<(Option<Atom>, Option<i64>)>, RegionSetTermProjectionRejection> {
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        lexical_atom_map_scalar(&source, key.as_str(), pair_limit)
+            .map_err(map_live_semantic_rejection)
+    }
+
+    /// Audit prototype: project an immediate-key flat-map field into a slot.
+    ///
+    /// `None` declines another representation, lifecycle order, or a compound
+    /// key encountered during search. A failed probe leaves the original
+    /// query responsible for deciding absence, without changing the output.
+    ///
+    /// # Errors
+    /// Returns the ordinary resident projection rejection for malformed data.
+    #[doc(hidden)]
+    pub fn project_immediate_flat_map_field_into(
+        &self,
+        key: &RegionSetExactImmediate,
+        output: &mut ExecutionWord,
+    ) -> Result<Option<bool>, RegionSetTermProjectionRejection> {
+        // The general descriptor projector intentionally rejects HAMT store
+        // descriptors. Decline those before entering the resident view route.
+        if self.owner.map_update_flat_descriptor(self.word).is_none() {
+            return Ok(None);
+        }
+        let Some(ResidentDescriptorView::FlatMap(map)) = self.external_descriptor()? else {
+            return Ok(None);
+        };
+        if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
+            return Ok(None);
+        }
+        self.with_published_source(|source| {
+            let semantic =
+                LiveRegionSemanticSource::from_open_source(self.owner, source, self.word)
+                    .map_err(map_live_semantic_rejection)?;
+            let requested = match key {
+                RegionSetExactImmediate::Small(value) => SemanticScalar::Small(
+                    CanonicalSmall::new(*value).map_err(map_live_semantic_rejection)?,
+                ),
+                RegionSetExactImmediate::Atom(atom) => SemanticScalar::Atom(atom.as_str()),
+                RegionSetExactImmediate::Nil => SemanticScalar::Nil,
+            };
+            let mut left = 0usize;
+            let mut right = map.pair_count;
+            while left < right {
+                let middle = left + (right - left) / 2;
+                let pair = &map.children.slots[middle * 2..middle * 2 + 2];
+                let entry = RegionSetTermRef {
+                    owner: self.owner,
+                    word: pair[0],
+                    source: Some(source),
+                    _thread_bound: PhantomData,
+                };
+                let order = if let (Some(value), RegionSetExactImmediate::Small(requested)) =
+                    (entry.as_small(), key)
+                {
+                    value.cmp(requested)
+                } else {
+                    let SemanticValue::Scalar(stored) = semantic
+                        .word_value(pair[0])
+                        .map_err(map_live_semantic_rejection)?
+                    else {
+                        break;
+                    };
+                    compare_scalars(&stored, &requested)
+                };
+                if order == Ordering::Less {
+                    left = middle + 1;
+                } else if order == Ordering::Greater {
+                    right = middle;
+                } else {
+                    let value = pair[1];
+                    let decoded = value
+                        .decode()
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    self.owner
+                        .validate_decoded_owner_term_in_source(decoded, Some(source))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    *output = value;
+                    return Ok(Some(true));
+                }
+            }
+            // Atom order differs between loader literals and runtime builds.
+            // A successful exact scan needs no ordering claim or rooted pair
+            // continuation. Missing keys still use the original query.
+            if let RegionSetExactImmediate::Atom(requested) = key {
+                for pair in map.children.slots.chunks_exact(2) {
+                    let DecodedExecutionWord::Atom(index) = pair[0]
+                        .decode()
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                    else {
+                        continue;
+                    };
+                    let stored = crate::atom_registry::resolve(index)
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    if stored.name() != requested.as_str() {
+                        continue;
+                    }
+                    let value = pair[1];
+                    let decoded = value
+                        .decode()
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    self.owner
+                        .validate_decoded_owner_term_in_source(decoded, Some(source))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    *output = value;
+                    return Ok(Some(true));
+                }
+            }
+            // A failed ordered probe cannot certify absence in imported maps.
+            Ok(None)
+        })
+    }
+
+    /// Visit one atom-keyed map list through this exact owner. Each callback
+    /// receives only a scalar or bounded small-tuple projection; no nested
+    /// owner, execution word, or detached root escapes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed storage or allocation
+    /// failure. Missing keys and non-map inputs return `None`; improper and
+    /// cyclic lists retain their distinct visit outcome.
+    pub fn visit_atom_map_list(
+        &self,
+        key: &Atom,
+        tuple_limit: usize,
+        mut visit: impl FnMut(LexicalBoundedMapField) -> bool,
+    ) -> Result<Option<RegionSetListVisit>, RegionSetTermProjectionRejection> {
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        let SemanticValue::Object(map) =
+            source.root_value().map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(None);
+        };
+        let SemanticObjectHeader::Map { pair_count, .. } = source
+            .object_header(map)
+            .map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(None);
+        };
+        if let LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(reference)) = map
+            && reference.kind == DescriptorRecordKind::HamtMap
+        {
+            let descriptor = self
+                .owner
+                .project_hamt_descriptor(reference)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let mut checkpoint = PersistentMapSnapshotCheckpoint::Initial;
+            loop {
+                match descriptor
+                    .store
+                    .representation_snapshot_borrowed_entry(
+                        checkpoint,
+                        PersistentMapSnapshotDirection::Forward,
+                    )
+                    .map_err(map_live_semantic_rejection)?
+                {
+                    PersistentMapSnapshotBorrowedSelection::End { .. } => break,
+                    PersistentMapSnapshotBorrowedSelection::Selected {
+                        key: candidate,
+                        value,
+                        next_checkpoint,
+                        ..
+                    } => {
+                        if matches!(lexical_bounded_persistent_root(candidate, 0).map_err(map_live_semantic_rejection)?,
+                            LexicalBoundedMapField::Atom(candidate) if candidate == *key)
+                        {
+                            return lexical_visit_persistent_list(value, tuple_limit, &mut visit)
+                                .map(Some)
+                                .map_err(map_live_semantic_rejection);
+                        }
+                        checkpoint = next_checkpoint;
+                    }
+                }
+            }
+            let live = LiveB5Source::open(self.owner)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            for entry in descriptor.origins.entries() {
+                let role_word = |token, role| {
+                    let qualified = live
+                        .qualify_resident_map_origin(
+                            descriptor,
+                            token,
+                            role,
+                            RelocationWordLocation::Root(0),
+                        )
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    qualified
+                        .descriptor
+                        .child(qualified.offset)
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                };
+                let candidate = RegionSetTermRef {
+                    owner: self.owner,
+                    word: role_word(*entry.key(), ResidentMapOriginRole::Key)?,
+                    source: None,
+                    _thread_bound: PhantomData,
+                };
+                if candidate.as_atom()?.as_ref() != Some(key) {
+                    continue;
+                }
+                let value_source = LiveRegionSemanticSource::new(
+                    self.owner,
+                    role_word(*entry.value(), ResidentMapOriginRole::Value)?,
+                )
+                .map_err(map_live_semantic_rejection)?;
+                return lexical_visit_projected_list(
+                    &value_source,
+                    value_source
+                        .root_value()
+                        .map_err(map_live_semantic_rejection)?,
+                    tuple_limit,
+                    &mut visit,
+                )
+                .map(Some)
+                .map_err(map_live_semantic_rejection);
+            }
+            return Ok(None);
+        }
+        for index in 0..pair_count {
+            if matches!(source.object_field_value(map, index).map_err(map_live_semantic_rejection)?,
+                SemanticValue::Scalar(SemanticScalar::Atom(candidate)) if candidate == key.as_str())
+            {
+                return lexical_visit_projected_list(
+                    &source,
+                    source
+                        .object_field_value(map, pair_count + index)
+                        .map_err(map_live_semantic_rejection)?,
+                    tuple_limit,
+                    &mut visit,
+                )
+                .map(Some)
+                .map_err(map_live_semantic_rejection);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Copy one named map value's iodata into initialized bytes.
+    ///
+    /// Missing keys, non-map roots, invalid iodata and cyclic list paths return
+    /// `None`. Shared list tails remain valid. Immutable Store values and
+    /// resident overlays are read under this exact owner without exporting a
+    /// child word or nested owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed owner storage or failure
+    /// to allocate traversal scratch or output bytes.
+    pub fn atom_map_iodata(
+        &self,
+        key: &Atom,
+    ) -> Result<Option<Vec<u8>>, RegionSetTermProjectionRejection> {
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        let SemanticValue::Object(map) =
+            source.root_value().map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(None);
+        };
+        let SemanticObjectHeader::Map { pair_count, .. } = source
+            .object_header(map)
+            .map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(None);
+        };
+        if let LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(reference)) = map
+            && reference.kind == DescriptorRecordKind::HamtMap
+        {
+            let descriptor = self
+                .owner
+                .project_hamt_descriptor(reference)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let mut checkpoint = PersistentMapSnapshotCheckpoint::Initial;
+            loop {
+                match descriptor
+                    .store
+                    .representation_snapshot_borrowed_entry(
+                        checkpoint,
+                        PersistentMapSnapshotDirection::Forward,
+                    )
+                    .map_err(map_live_semantic_rejection)?
+                {
+                    PersistentMapSnapshotBorrowedSelection::End { .. } => break,
+                    PersistentMapSnapshotBorrowedSelection::Selected {
+                        key: candidate,
+                        value,
+                        next_checkpoint,
+                        ..
+                    } => {
+                        if matches!(lexical_bounded_persistent_root(candidate, 0).map_err(map_live_semantic_rejection)?,
+                            LexicalBoundedMapField::Atom(candidate) if candidate == *key)
+                        {
+                            return lexical_project_persistent_iodata(value)
+                                .map_err(map_live_semantic_rejection);
+                        }
+                        checkpoint = next_checkpoint;
+                    }
+                }
+            }
+            let live = LiveB5Source::open(self.owner)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            for entry in descriptor.origins.entries() {
+                let role_word = |token, role| {
+                    let qualified = live
+                        .qualify_resident_map_origin(
+                            descriptor,
+                            token,
+                            role,
+                            RelocationWordLocation::Root(0),
+                        )
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    qualified
+                        .descriptor
+                        .child(qualified.offset)
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                };
+                let candidate = RegionSetTermRef {
+                    owner: self.owner,
+                    word: role_word(*entry.key(), ResidentMapOriginRole::Key)?,
+                    source: None,
+                    _thread_bound: PhantomData,
+                };
+                if candidate.as_atom()?.as_ref() != Some(key) {
+                    continue;
+                }
+                let value_source = LiveRegionSemanticSource::new(
+                    self.owner,
+                    role_word(*entry.value(), ResidentMapOriginRole::Value)?,
+                )
+                .map_err(map_live_semantic_rejection)?;
+                return lexical_project_iodata(
+                    &value_source,
+                    value_source
+                        .root_value()
+                        .map_err(map_live_semantic_rejection)?,
+                )
+                .map_err(map_live_semantic_rejection);
+            }
+            return Ok(None);
+        }
+        for index in 0..pair_count {
+            if matches!(source.object_field_value(map, index).map_err(map_live_semantic_rejection)?,
+                SemanticValue::Scalar(SemanticScalar::Atom(candidate)) if candidate == key.as_str())
+            {
+                return lexical_project_iodata(
+                    &source,
+                    source
+                        .object_field_value(map, pair_count + index)
+                        .map_err(map_live_semantic_rejection)?,
+                )
+                .map_err(map_live_semantic_rejection);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Project the optional address of a socket send message into host facts.
+    ///
+    /// The result distinguishes an absent address from invalid grammar. No
+    /// nested owner, word, or source coordinate leaves this borrow.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed owner or manifest joins,
+    /// or failure to allocate output and traversal scratch.
+    pub fn socket_message_address(
+        &self,
+    ) -> Result<LexicalSocketField<LexicalSocketAddress>, RegionSetTermProjectionRejection> {
+        let source = SocketMessageSource {
+            live: LiveRegionSemanticSource::new(self.owner, self.word)
+                .map_err(map_live_semantic_rejection)?,
+        };
+        lexical_socket_address(&source).map_err(map_live_semantic_rejection)
+    }
+
+    /// Project a socket send message's optional control list into host facts.
+    ///
+    /// Proper lists preserve their order; invalid grammar and active cycles
+    /// report `Invalid`. Values retain the complete signed 64-bit range.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed owner or manifest joins,
+    /// or failure to allocate output and traversal scratch.
+    pub fn socket_message_controls(
+        &self,
+    ) -> Result<
+        LexicalSocketField<Vec<LexicalSocketControlMessage>>,
+        RegionSetTermProjectionRejection,
+    > {
+        let source = SocketMessageSource {
+            live: LiveRegionSemanticSource::new(self.owner, self.word)
+                .map_err(map_live_semantic_rejection)?,
+        };
+        lexical_socket_controls(&source).map_err(map_live_semantic_rejection)
+    }
+
+    /// Project the bounded binary I/O-vector prefix of one socket message.
+    ///
+    /// The original message remains under this RegionSet borrow. The result
+    /// carries initialized bytes only, and distinguishes a missing `iov`
+    /// field from invalid list or binary grammar.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed owner joins or failure
+    /// to reserve bounded output storage.
+    pub fn socket_message_iov_prefix(
+        &self,
+        max_cells: usize,
+    ) -> Result<LexicalSocketField<LexicalSocketIovPrefix>, RegionSetTermProjectionRejection> {
+        let source = SocketMessageSource {
+            live: LiveRegionSemanticSource::new(self.owner, self.word)
+                .map_err(map_live_semantic_rejection)?,
+        };
+        lexical_socket_iov_prefix(&source, max_cells).map_err(map_live_semantic_rejection)
+    }
+
+    /// Project at most `pair_limit` map pairs into source-free scalar roles.
+    ///
+    /// Hybrid maps are read from their immutable Store base and their
+    /// owner-qualified resident overlay under the same borrowed RegionSet.
+    /// Tuple fields are retained only when every element is a small integer
+    /// and the arity fits `tuple_small_limit`. All other values become `Other`.
+    /// No word, Fragment root, or owner reference leaves this call.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the map or a selected field is
+    /// malformed for this owner, or bounded projection storage cannot be
+    /// allocated. Exceeding the pair limit returns `Limit` instead.
+    pub fn bounded_map_pairs(
+        &self,
+        pair_limit: usize,
+        tuple_small_limit: usize,
+    ) -> Result<RegionSetBoundedMapProjection, RegionSetTermProjectionRejection> {
+        let project_resident = |word| {
+            let source = LiveRegionSemanticSource::new(self.owner, word)
+                .map_err(map_live_semantic_rejection)?;
+            lexical_bounded_map_field(
+                &source,
+                source.root_value().map_err(map_live_semantic_rejection)?,
+                tuple_small_limit,
+            )
+            .map_err(map_live_semantic_rejection)
+        };
+
+        if let DecodedExecutionWord::External(reference) = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            let live = LiveB5Source::open(self.owner)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            live.validate_external(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let slot = NonZeroU32::new(reference.owner_slot())
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let qualified = self
+                .owner
+                .descriptor_reference(slot)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if qualified.kind == DescriptorRecordKind::HamtMap {
+                let descriptor = self
+                    .owner
+                    .project_hamt_descriptor(qualified)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                descriptor
+                    .validate_vm(live.marker())
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let pair_count = descriptor
+                    .logical_len()
+                    .map_err(map_live_semantic_rejection)?;
+                if pair_count > pair_limit {
+                    return Ok(RegionSetBoundedMapProjection::Limit { pair_count });
+                }
+                let mut pairs = Vec::new();
+                pairs
+                    .try_reserve_exact(pair_count)
+                    .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                let mut checkpoint = PersistentMapSnapshotCheckpoint::Initial;
+                loop {
+                    match descriptor
+                        .store
+                        .representation_snapshot_borrowed_entry(
+                            checkpoint,
+                            PersistentMapSnapshotDirection::Forward,
+                        )
+                        .map_err(map_live_semantic_rejection)?
+                    {
+                        PersistentMapSnapshotBorrowedSelection::End { .. } => break,
+                        PersistentMapSnapshotBorrowedSelection::Selected {
+                            key,
+                            value,
+                            next_checkpoint,
+                            ..
+                        } => {
+                            let key = lexical_bounded_persistent_root(key, tuple_small_limit)
+                                .map_err(map_live_semantic_rejection)?;
+                            let value = lexical_bounded_persistent_root(value, tuple_small_limit)
+                                .map_err(map_live_semantic_rejection)?;
+                            pairs.push((key, value));
+                            checkpoint = next_checkpoint;
+                        }
+                    }
+                }
+                for entry in descriptor.origins.entries() {
+                    let role_word = |token, role| {
+                        let qualified = live
+                            .qualify_resident_map_origin(
+                                descriptor,
+                                token,
+                                role,
+                                RelocationWordLocation::Root(0),
+                            )
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                        qualified
+                            .descriptor
+                            .child(qualified.offset)
+                            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                    };
+                    let key =
+                        project_resident(role_word(*entry.key(), ResidentMapOriginRole::Key)?)?;
+                    let value =
+                        project_resident(role_word(*entry.value(), ResidentMapOriginRole::Value)?)?;
+                    pairs.push((key, value));
+                }
+                if pairs.len() != pair_count {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+                return Ok(RegionSetBoundedMapProjection::Pairs(pairs));
+            }
+        }
+
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        let SemanticValue::Object(map) =
+            source.root_value().map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(RegionSetBoundedMapProjection::NotMap);
+        };
+        let SemanticObjectHeader::Map { pair_count, .. } = source
+            .object_header(map)
+            .map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(RegionSetBoundedMapProjection::NotMap);
+        };
+        if pair_count > pair_limit {
+            return Ok(RegionSetBoundedMapProjection::Limit { pair_count });
+        }
+        let mut pairs = Vec::new();
+        pairs
+            .try_reserve_exact(pair_count)
+            .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+        for index in 0..pair_count {
+            let key = source
+                .object_field_value(map, index)
+                .map_err(map_live_semantic_rejection)?;
+            let value = source
+                .object_field_value(map, pair_count + index)
+                .map_err(map_live_semantic_rejection)?;
+            pairs.push((
+                lexical_bounded_map_field(&source, key, tuple_small_limit)
+                    .map_err(map_live_semantic_rejection)?,
+                lexical_bounded_map_field(&source, value, tuple_small_limit)
+                    .map_err(map_live_semantic_rejection)?,
+            ));
+        }
+        Ok(RegionSetBoundedMapProjection::Pairs(pairs))
+    }
+
+    /// Lend one exact resident native-record layout without exposing words.
+    ///
+    /// This projection performs no allocation. The higher-ranked callback
+    /// keeps the descriptor and every borrowed atom inside the current owner
+    /// read, while callers may retain cheap canonical [`Atom`] clones and
+    /// scalar field indices as transaction input.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when an external resident descriptor is
+    /// malformed for this exact owner.
+    pub fn with_native_record<R>(
+        &self,
+        read: impl for<'record> FnOnce(RegionSetNativeRecordRef<'record>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        Ok(match self.external_descriptor()? {
+            Some(ResidentDescriptorView::NativeRecord(descriptor)) => {
+                Some(read(RegionSetNativeRecordRef { descriptor }))
+            }
+            Some(
+                ResidentDescriptorView::BigInt(_)
+                | ResidentDescriptorView::Float(_)
+                | ResidentDescriptorView::Ref(_)
+                | ResidentDescriptorView::MagicRef(_)
+                | ResidentDescriptorView::Port(_)
+                | ResidentDescriptorView::Resource(_)
+                | ResidentDescriptorView::Pid(_)
+                | ResidentDescriptorView::FlatMap(_)
+                | ResidentDescriptorView::BinaryLease(_)
+                | ResidentDescriptorView::MatchContext(_),
+            )
+            | None => None,
+        })
+    }
+
+    /// Lend one native-record value field under this exact owner borrow.
+    ///
+    /// A non-record or absent field returns `None`. The child execution word
+    /// stays inside the lexical callback and is validated before the read.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OwnerStorageMalformed` if the record descriptor or selected
+    /// child word is invalid for this exact owner.
+    pub fn with_native_record_field<R>(
+        &self,
+        field: &Atom,
+        read: impl for<'child> FnOnce(RegionSetTermRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let Some(ResidentDescriptorView::NativeRecord(record)) = self.external_descriptor()? else {
+            return Ok(None);
+        };
+        let Some(index) = record
+            .field_names
+            .iter()
+            .position(|candidate| candidate.atom() == field)
+        else {
+            return Ok(None);
+        };
+        let word = record.children.slots[index];
+        self.owner
+            .validate_owner_term_word(word)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        Ok(Some(read(RegionSetTermRef {
+            owner: self.owner,
+            word,
+            source: None,
+            _thread_bound: PhantomData,
+        })))
+    }
+
+    /// Test one tuple's exact arity and leading canonical atom.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the owner-joined source is malformed
+    /// or semantic projection scratch cannot be allocated.
+    pub fn is_tagged_tuple(
+        &self,
+        arity: usize,
+        tag: &AtomIndex,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        let source = self
+            .semantic_source()
+            .map_err(map_live_semantic_rejection)?;
+        lexical_is_tagged_tuple(&source, arity, tag.atom().as_str())
+            .map_err(map_live_semantic_rejection)
+    }
+
+    /// Project only an exact finite floating-point value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the owner-joined source is malformed
+    /// or semantic projection scratch cannot be allocated.
+    pub fn exact_f64(&self) -> Result<Option<f64>, RegionSetTermProjectionRejection> {
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        lexical_exact_f64(&source).map_err(map_live_semantic_rejection)
+    }
+
+    /// Qualify an existing match context without retaining its binary backing.
+    /// Ordinary binaries and other term families return false.
+    ///
+    /// # Errors
+    /// Returns the exact descriptor or cursor qualification rejection. Backing
+    /// windows are qualified by the operation that reads or advances the cursor.
+    #[doc(hidden)]
+    pub fn is_binary_match_context(&self) -> Result<bool, RegionSetTermProjectionRejection> {
+        let decoded = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let DecodedExecutionWord::External(reference) = decoded else {
+            return Ok(false);
+        };
+        self.with_published_source(|source| {
+            source
+                .validate_external(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let slot = NonZeroU32::new(reference.owner_slot())
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let qualified = self
+                .owner
+                .descriptor_reference_in_source(slot, Some(source))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if qualified.kind == DescriptorRecordKind::ResidentMatchContext {
+                // validate_external checks the typed record and cursor. A type
+                // test consumes no backing bytes or source-relative position.
+                return Ok(true);
+            }
+            // Detached fun and HAMT records have their own typed projectors;
+            // the generic descriptor projector deliberately refuses them.
+            match qualified.kind {
+                DescriptorRecordKind::ResidentFun => {
+                    self.owner
+                        .project_fun_descriptor_in_source(qualified, Some(source))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    return Ok(false);
+                }
+                DescriptorRecordKind::HamtMap => {
+                    self.owner
+                        .project_hamt_descriptor_in_source(qualified, Some(source))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    return Ok(false);
+                }
+                _ => {}
+            }
+            // Other descriptor families retain the original type-query path.
+            self.binary_match_position_in_source(source)
+                .map(|position| position.is_some())
+        })
+    }
+
+    /// Read the qualified source-relative match cursor without retaining or
+    /// freezing its backing. An ordinary binary or bitstring has position zero.
+    ///
+    /// # Errors
+    /// Returns a typed rejection when the context, source window, or backing
+    /// lease does not satisfy the current owner's projection contract.
+    #[doc(hidden)]
+    pub fn binary_match_position(&self) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
+        if self.source.is_none() {
+            let source = LiveB5Source::open_region_set_detach(self.owner)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            return self.binary_match_position_in_source(&source);
+        }
+        self.with_published_source(|source| self.binary_match_position_in_source(source))
+    }
+
+    /// Update an opaque VM match cursor after successful operation preparation.
+    ///
+    /// Ordinary values and positions beyond the checked context end return
+    /// false. The source edge and backing remain unchanged; all aliases to
+    /// this context observe the same position. Snapshot builders stay immutable.
+    ///
+    /// # Errors
+    /// Returns a projection rejection if the context or source cannot be read.
+    #[doc(hidden)]
+    pub fn set_binary_match_position(
+        &self,
+        position: u64,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.with_published_source(|source| {
+            let DecodedExecutionWord::External(reference) = self
+                .word
+                .decode()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            else {
+                return Ok(false);
+            };
+            source
+                .validate_external(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let slot = NonZeroU32::new(reference.owner_slot())
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let qualified = self
+                .owner
+                .descriptor_reference_in_source(slot, Some(source))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let ResidentDescriptorView::MatchContext(context) = self
+                .owner
+                .project_descriptor_in_source(qualified, Some(source))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            else {
+                return Ok(false);
+            };
+            source
+                .validate_match_context_source(context, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if position > context.bit_end {
+                return Ok(false);
+            }
+            context.bit_position.set(position);
+            Ok(true)
+        })
+    }
+
+    fn binary_match_position_in_source(
+        &self,
+        source: &LiveB5Source<'_>,
+    ) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
+        let source_word = self.word;
+        if let DecodedExecutionWord::External(reference) = source_word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            source
+                .validate_external(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let one_based_slot = NonZeroU32::new(reference.owner_slot())
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let qualified = self
+                .owner
+                .descriptor_reference_in_source(one_based_slot, Some(source))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let ResidentDescriptorView::MatchContext(context) = self
+                .owner
+                .project_descriptor_in_source(qualified, Some(source))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            else {
+                return Ok(None);
+            };
+            source
+                .validate_match_context_source(context, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            // The checked context window includes the exact backing lease and
+            // cursor bounds. No source edge changes during this borrow.
+            return Ok(Some(context.bit_position.get()));
+        }
+
+        let DecodedExecutionWord::Direct(reference) = source_word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Ok(None);
+        };
+        let (space, object_start, kind) = source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if kind != DirectKind::Boxed {
+            return Ok(None);
+        }
+        let header = match source
+            .word(space, object_start)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            .decode_control()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            ObjectStorageControl::Header(header)
+                if matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) =>
+            {
+                header
+            }
+            ObjectStorageControl::Header(_) => return Ok(None),
+            _ => return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
+        };
+        let window = source
+            .validate_binary_window(space, object_start, header)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let (bit_position, bit_end) = (0, window.bit_len);
+        if bit_end > window.bit_len || bit_position > bit_end {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
+        match (window.bit_start, window.lease) {
+            (Some(_), Some(lease)) => {
+                let one_based_slot = u32::try_from(lease.slot_index)
+                    .ok()
+                    .and_then(|slot| slot.checked_add(1))
+                    .and_then(NonZeroU32::new)
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let qualified = self
+                    .owner
+                    .descriptor_reference_in_source(one_based_slot, Some(source))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                if qualified.generation != lease.slot_generation
+                    || qualified.kind != DescriptorRecordKind::ResidentBinaryLease
+                {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+                let ResidentDescriptorView::BinaryLease(descriptor) = self
+                    .owner
+                    .project_descriptor_in_source(qualified, Some(source))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                else {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                };
+                if descriptor.generation != lease.generation
+                    || descriptor.retained_words() != lease.retained_words
+                {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+            }
+            (None, None) if window.bit_len <= BINARY_INLINE_BITS_LIMIT => {}
+            _ => return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
+        }
+        Ok(Some(bit_position))
+    }
+
+    /// Capture only a match context's immutable backing and current cursor.
+    /// Ordinary binary arguments retain their original identity.
+    ///
+    /// # Errors
+    /// Returns a typed source qualification or allocation rejection.
+    #[doc(hidden)]
+    pub fn prepare_match_context_source(
+        &self,
+    ) -> Result<Option<PreparedResidentBinaryMatchSource>, RegionSetTermProjectionRejection> {
+        if !matches!(self.word.decode(), Ok(DecodedExecutionWord::External(_))) {
+            return Ok(None);
+        }
+        self.prepare_binary_match_source()
+    }
+
+    /// Capture one binary, bitstring, or match context for selected matching.
+    ///
+    /// Inline bytes copy at most the fixed resident threshold. A leased value
+    /// keeps an immutable typed lease, while the returned cursor and end are
+    /// source-relative scalars. No execution word or owner coordinate escapes.
+    #[doc(hidden)]
+    ///
+    /// # Errors
+    ///
+    /// Returns `OwnerStorageMalformed` if the source, binary window, or match
+    /// cursor does not satisfy this owner's checked projection contract.
+    pub fn prepare_binary_match_source(
+        &self,
+    ) -> Result<Option<PreparedResidentBinaryMatchSource>, RegionSetTermProjectionRejection> {
+        if self.source.is_none() {
+            let source = LiveB5Source::open_region_set_detach(self.owner)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            return self.prepare_binary_match_source_in_source(&source);
+        }
+        self.with_published_source(|source| self.prepare_binary_match_source_in_source(source))
+    }
+
+    /// Evaluate a scalar match against the original borrowed source and commit
+    /// its cursor only after the callback prepares every output.
+    ///
+    /// The callback cannot retain a source view. A missing cursor leaves the
+    /// original context unchanged, including after mismatch or scalar refusal.
+    ///
+    /// # Errors
+    /// Rejects malformed source storage or a cursor outside the checked context.
+    #[doc(hidden)]
+    pub fn with_scalar_binary_match_source<R>(
+        &self,
+        prepare: impl for<'source> FnOnce(
+            Option<ResidentBinaryMatchSource<'source>>,
+        )
+            -> Result<(R, Option<u64>), RegionSetTermProjectionRejection>,
+    ) -> Result<R, RegionSetTermProjectionRejection> {
+        self.with_published_source(|source| {
+            let mut qualification = None;
+            let view = self.prepare_binary_match_source_with_window(source, &mut qualification)?;
+            let (result, position) = prepare(view)?;
+            if let Some(position) = position {
+                let (_, _, Some((_, end))) =
+                    qualification.ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                else {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                };
+                if position > end {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+                let DecodedExecutionWord::External(reference) = self
+                    .word
+                    .decode()
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                else {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                };
+                let context = source
+                    .project_match_context((reference.owner_slot() - 1) as usize)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                context.bit_position.set(position);
+            }
+            Ok(result)
+        })
+    }
+
+    fn prepare_binary_match_source_in_source(
+        &self,
+        source: &LiveB5Source<'_>,
+    ) -> Result<Option<PreparedResidentBinaryMatchSource>, RegionSetTermProjectionRejection> {
+        self.prepare_binary_match_source_with_window(source, &mut None)?
+            .map(ResidentBinaryMatchSource::into_owned)
+            .transpose()
+    }
+
+    pub(super) fn prepare_binary_match_source_with_window<'source>(
+        &self,
+        source: &'source LiveB5Source<'_>,
+        qualification: &mut Option<BinaryMatchSourceQualification>,
+    ) -> Result<Option<ResidentBinaryMatchSource<'source>>, RegionSetTermProjectionRejection>
+    where
+        'owner: 'source,
+    {
+        let source_word = self.word;
+        let mut binary_word = source_word;
+        let mut context_window = None;
+        let mut cursor = None;
+        if let DecodedExecutionWord::External(reference) = source_word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            source
+                .validate_external(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let one_based_slot = NonZeroU32::new(reference.owner_slot())
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let qualified = self
+                .owner
+                .descriptor_reference_in_source(one_based_slot, Some(source))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            // Detached Fun and HAMT descriptors require typed projection,
+            // even for a non-match answer. Keep their payload validation;
+            // private map-origin descriptors still fail external validation.
+            match qualified.kind {
+                DescriptorRecordKind::ResidentFun => {
+                    self.owner
+                        .project_fun_descriptor_in_source(qualified, Some(source))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    return Ok(None);
+                }
+                DescriptorRecordKind::HamtMap => {
+                    self.owner
+                        .project_hamt_descriptor_in_source(qualified, Some(source))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    return Ok(None);
+                }
+                _ => {}
+            }
+            let ResidentDescriptorView::MatchContext(context) = self
+                .owner
+                .project_descriptor_in_source(qualified, Some(source))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            else {
+                return Ok(None);
+            };
+            context_window = Some(
+                source
+                    .validated_match_context_window(context, RelocationWordLocation::Root(0))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?,
+            );
+            cursor = Some((context.bit_position.get(), context.bit_end));
+            binary_word = context.source;
+        }
+
+        let (space, object_start, window) = if let Some(window) = context_window {
+            window
+        } else {
+            let DecodedExecutionWord::Direct(reference) = source_word
+                .decode()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            else {
+                return Ok(None);
+            };
+            let (space, object_start, kind) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if kind != DirectKind::Boxed {
+                return Ok(None);
+            }
+            let header = match source
+                .word(space, object_start)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                .decode_control()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            {
+                ObjectStorageControl::Header(header)
+                    if matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) =>
+                {
+                    header
+                }
+                ObjectStorageControl::Header(_) => return Ok(None),
+                _ => return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
+            };
+            let window = source
+                .validate_binary_window(space, object_start, header)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            (space, object_start, window)
+        };
+        let (bit_position, bit_end) = cursor.unwrap_or((0, window.bit_len));
+        if bit_end > window.bit_len || bit_position > bit_end {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
+        let mut root_alias_eligible = false;
+        let backing = match (window.bit_start, window.lease) {
+            (Some(bit_start), Some(lease)) => {
+                let one_based_slot = u32::try_from(lease.slot_index)
+                    .ok()
+                    .and_then(|slot| slot.checked_add(1))
+                    .and_then(NonZeroU32::new)
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let qualified = self
+                    .owner
+                    .descriptor_reference_in_source(one_based_slot, Some(source))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                if qualified.generation != lease.slot_generation
+                    || qualified.kind != DescriptorRecordKind::ResidentBinaryLease
+                {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+                let ResidentDescriptorView::BinaryLease(descriptor) = self
+                    .owner
+                    .project_descriptor_in_source(qualified, Some(source))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                else {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                };
+                if descriptor.generation != lease.generation
+                    || descriptor.retained_words() != lease.retained_words
+                {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+                root_alias_eligible =
+                    !descriptor.writable_active && window.active_writable_epoch.is_none();
+                PreparedResidentBinaryMatchBacking::Leased {
+                    descriptor: BinaryMatchLease::Borrowed(descriptor),
+                    bit_start,
+                }
+            }
+            (None, None) if window.bit_len <= BINARY_INLINE_BITS_LIMIT => {
+                let byte_len = usize::try_from(window.bit_len.div_ceil(8))
+                    .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(byte_len)
+                    .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                bytes.resize(byte_len, 0);
+                for (index, byte) in bytes.iter_mut().enumerate() {
+                    let word_index = object_start
+                        .checked_add(3)
+                        .and_then(|data| data.checked_add(index / BEAM_WORD_BYTES))
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let word = source
+                        .word(space, word_index)
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                        .raw();
+                    *byte = (word >> (56 - (index % BEAM_WORD_BYTES) * 8)) as u8;
+                }
+                PreparedResidentBinaryMatchBacking::Inline(OwnedBinaryBytes::from_vec(bytes))
+            }
+            _ => return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
+        };
+        *qualification = Some((binary_word, window, cursor));
+        Ok(Some(ResidentBinaryMatchSource {
+            root_alias_eligible,
+            original_context_cursor: cursor,
+            backing,
+            bit_len: window.bit_len,
+            bit_position,
+            bit_end,
+        }))
+    }
+
+    /// Apply OTP's numeric to floating-point conversion without allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the owner-joined source is malformed
+    /// or semantic projection scratch cannot be allocated.
+    pub fn fconv_f64(&self) -> Result<LexicalFconvF64, RegionSetTermProjectionRejection> {
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        lexical_fconv_f64(&source).map_err(map_live_semantic_rejection)
+    }
+
+    /// Project the callable arity of one function value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the owner-joined source is malformed
+    /// or semantic projection scratch cannot be allocated.
+    pub fn callable_arity(&self) -> Result<Option<u32>, RegionSetTermProjectionRejection> {
+        if let Ok(DecodedExecutionWord::External(reference)) = self.word.decode() {
+            let opened;
+            let source = match self.source {
+                Some(source) => source,
+                None => {
+                    opened = LiveB5Source::open_region_set_detach(self.owner).map_err(|_| {
+                        map_live_semantic_rejection(
+                            PersistentMapRejection::InvalidFragmentProjection,
+                        )
+                    })?;
+                    &opened
+                }
+            };
+            source.marker().validate_domain_liveness().map_err(|_| {
+                map_live_semantic_rejection(PersistentMapRejection::InvalidFragmentProjection)
+            })?;
+            let qualified =
+                LiveRegionSemanticSource::qualified_descriptor(self.owner, source, reference)
+                    .map_err(map_live_semantic_rejection)?;
+            if qualified.kind == DescriptorRecordKind::ResidentFun {
+                let fun = self
+                    .owner
+                    .project_fun_descriptor_in_source(qualified, Some(source))
+                    .map_err(|_| {
+                        map_live_semantic_rejection(
+                            PersistentMapRejection::InvalidFragmentProjection,
+                        )
+                    })?;
+                return Ok(Some(fun.arity));
+            }
+        }
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        lexical_callable_arity(&source).map_err(map_live_semantic_rejection)
+    }
+
+    /// Project rootless callable identity and scalar metadata.
+    ///
+    /// Captured values remain owner-internal. Callers that need to enter the
+    /// closure copy them into already inventoried roots through the owning
+    /// RegionSet transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OwnerStorageMalformed` if the callable descriptor is invalid
+    /// for this exact owner.
+    pub fn fun_metadata(
+        &self,
+    ) -> Result<Option<RegionSetFunMetadata>, RegionSetTermProjectionRejection> {
+        let DecodedExecutionWord::External(reference) = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Ok(None);
+        };
+        let opened;
+        let source = match self.source {
+            Some(source) => source,
+            None => {
+                opened = LiveB5Source::open_region_set_detach(self.owner)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                &opened
+            }
+        };
+        self.fun_metadata_in_source(reference, source)
+    }
+
+    fn fun_metadata_in_source(
+        &self,
+        reference: ExternalReference,
+        source: &LiveB5Source<'_>,
+    ) -> Result<Option<RegionSetFunMetadata>, RegionSetTermProjectionRejection> {
+        source
+            .validate_external(reference, RelocationWordLocation::Root(0))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let one_based_slot = NonZeroU32::new(reference.owner_slot())
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        // Qualify only this descriptor through the immutable checked source.
+        // Its slot, record extent and payload remain checked at each projection.
+        let qualified = self
+            .owner
+            .descriptor_reference_in_source(one_based_slot, Some(source))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if qualified.kind != DescriptorRecordKind::ResidentFun {
+            return Ok(None);
+        }
+        let descriptor = self
+            .owner
+            .project_fun_descriptor_in_source(qualified, Some(source))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        Ok(Some(RegionSetFunMetadata {
+            module: descriptor.module.clone(),
+            function: descriptor.function.clone(),
+            creator: descriptor.creator.cloned(),
+            new_uniq: descriptor.new_uniq.copied(),
+            arity: descriptor.arity,
+            fun_label: descriptor.fun_label,
+            index: descriptor.index,
+            old_index: descriptor.old_index,
+            old_uniq: descriptor.old_uniq,
+            kind: descriptor.kind,
+            environment_len: descriptor.environment.len(),
+        }))
+    }
+
+    /// Classify one `is_function/2` arity operand without retaining its source.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the owner-joined source is malformed
+    /// or semantic projection scratch cannot be allocated.
+    pub fn function_arity_argument(
+        &self,
+    ) -> Result<LexicalFunctionArityArgument, RegionSetTermProjectionRejection> {
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        lexical_function_arity_argument(&source).map_err(map_live_semantic_rejection)
+    }
+
+    /// Project a signed small integer.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if this owner-joined view contains a structurally malformed
+    /// execution word, which its safe constructor forbids.
+    #[must_use]
+    pub fn as_small(&self) -> Option<i64> {
+        match self
+            .word
+            .decode()
+            .expect("a joined word remains structurally valid")
+        {
+            DecodedExecutionWord::Small(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Project canonical atom identity without exposing its registry index.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when an atom immediate names no
+    /// canonical registry entry.
+    pub fn as_atom(&self) -> Result<Option<Atom>, RegionSetTermProjectionRejection> {
+        let Some(index) = self.atom_registry_index() else {
+            return Ok(None);
+        };
+        crate::atom_registry::resolve(index)
+            .map(|entry| Some(entry.atom_index().atom().clone()))
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+    }
+
+    /// Compare an immediate atom name without cloning canonical identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OwnerStorageMalformed` if the atom immediate names no canonical
+    /// registry entry.
+    pub fn atom_name_is(&self, expected: &str) -> Result<bool, RegionSetTermProjectionRejection> {
+        let Some(index) = self.atom_registry_index() else {
+            return Ok(false);
+        };
+        crate::atom_registry::resolve(index)
+            .map(|entry| entry.name() == expected)
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+    }
+
+    /// Project one finite number into host-owned scalar vocabulary.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when a resident numeric descriptor is
+    /// malformed or its owned projection cannot be allocated.
+    pub fn as_number(&self) -> Result<Option<RegionSetNumber>, RegionSetTermProjectionRejection> {
+        if let Some(value) = self.as_small() {
+            return Ok(Some(RegionSetNumber::Small(value)));
+        }
+        let Some(descriptor) = self.external_descriptor()? else {
+            return Ok(None);
+        };
+        match descriptor {
+            ResidentDescriptorView::BigInt(value) => {
+                let digit_count = value
+                    .limbs
+                    .len()
+                    .checked_mul(2)
+                    .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+                let mut digits = Vec::new();
+                digits
+                    .try_reserve_exact(digit_count)
+                    .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                for limb in value.limbs.iter().copied() {
+                    digits.push(limb as u32);
+                    digits.push((limb >> 32) as u32);
+                }
+                while digits.last() == Some(&0) {
+                    digits.pop();
+                }
+                let sign = match value.sign {
+                    ResidentBigIntSign::Positive => NumBigIntSign::Plus,
+                    ResidentBigIntSign::Negative => NumBigIntSign::Minus,
+                };
+                Ok(Some(RegionSetNumber::BigInt(NumBigInt::from_slice(
+                    sign, &digits,
+                ))))
+            }
+            ResidentDescriptorView::Float(value) => {
+                Ok(Some(RegionSetNumber::Float(f64::from_bits(value.bits))))
+            }
+            ResidentDescriptorView::Ref(_)
+            | ResidentDescriptorView::MagicRef(_)
+            | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Resource(_)
+            | ResidentDescriptorView::Pid(_)
+            | ResidentDescriptorView::FlatMap(_)
+            | ResidentDescriptorView::BinaryLease(_)
+            | ResidentDescriptorView::MatchContext(_)
+            | ResidentDescriptorView::NativeRecord(_) => Ok(None),
+        }
+    }
+
+    /// Classify one integer without allocating an owned bignum.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when a resident descriptor is malformed.
+    pub fn integer_sign_magnitude(
+        &self,
+    ) -> Result<RegionSetIntegerSignMagnitude, RegionSetTermProjectionRejection> {
+        if let Some(value) = self.as_small() {
+            return Ok(if value.is_negative() {
+                RegionSetIntegerSignMagnitude::Negative(value.unsigned_abs())
+            } else {
+                RegionSetIntegerSignMagnitude::Nonnegative(value as u64)
+            });
+        }
+        Ok(match self.external_descriptor()? {
+            Some(ResidentDescriptorView::BigInt(value)) => {
+                let Some(magnitude) = (value.limbs.len() == 1).then(|| value.limbs[0]) else {
+                    return Ok(match value.sign {
+                        ResidentBigIntSign::Positive => {
+                            RegionSetIntegerSignMagnitude::PositiveOverflow
+                        }
+                        ResidentBigIntSign::Negative => {
+                            RegionSetIntegerSignMagnitude::NegativeOverflow
+                        }
+                    });
+                };
+                match value.sign {
+                    ResidentBigIntSign::Positive => {
+                        RegionSetIntegerSignMagnitude::Nonnegative(magnitude)
+                    }
+                    ResidentBigIntSign::Negative => {
+                        RegionSetIntegerSignMagnitude::Negative(magnitude)
+                    }
+                }
+            }
+            Some(ResidentDescriptorView::Float(_)) => RegionSetIntegerSignMagnitude::Float,
+            Some(
+                ResidentDescriptorView::Ref(_)
+                | ResidentDescriptorView::MagicRef(_)
+                | ResidentDescriptorView::Port(_)
+                | ResidentDescriptorView::Resource(_)
+                | ResidentDescriptorView::Pid(_)
+                | ResidentDescriptorView::FlatMap(_)
+                | ResidentDescriptorView::BinaryLease(_)
+                | ResidentDescriptorView::MatchContext(_)
+                | ResidentDescriptorView::NativeRecord(_),
+            )
+            | None => RegionSetIntegerSignMagnitude::NotInteger,
+        })
+    }
+
+    /// Copy a bounded little-endian magnitude window from one integer.
+    ///
+    /// The returned length is the complete limb count. A caller may request
+    /// windows of that retained value across reductions without allocating a
+    /// host-owned bignum or exposing its resident descriptor. A noninteger
+    /// returns `None`, and a window past the end copies no limbs.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the resident descriptor is malformed.
+    pub fn copy_integer_limb_window(
+        &self,
+        start: usize,
+        destination: &mut [u64],
+    ) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+        if let Some(value) = self.as_small() {
+            if start == 0 && !destination.is_empty() {
+                destination[0] = value.unsigned_abs();
+            }
+            return Ok(Some(1));
+        }
+        let Some(ResidentDescriptorView::BigInt(value)) = self.external_descriptor()? else {
+            return Ok(None);
+        };
+        let limbs = value.limbs.as_ref();
+        if let Some(remaining) = limbs.get(start..) {
+            let copied = remaining.len().min(destination.len());
+            destination[..copied].copy_from_slice(&remaining[..copied]);
+        }
+        Ok(Some(limbs.len()))
+    }
+
+    pub(super) fn is_positive_integer(&self) -> Result<bool, RegionSetTermProjectionRejection> {
+        if let Some(value) = self.as_small() {
+            return Ok(value > 0);
+        }
+        Ok(matches!(
+            self.external_descriptor()?,
+            Some(ResidentDescriptorView::BigInt(value))
+                if value.sign == ResidentBigIntSign::Positive
+        ))
+    }
+
+    /// Project the process-wide atom registry index encoded by an immediate.
+    ///
+    /// The index is not canonical atom identity. The caller must join it to
+    /// its exact atom-table context before using atom equality or ordering.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if this owner-joined view contains a structurally malformed
+    /// execution word, which its safe constructor forbids.
+    #[must_use]
+    pub fn atom_registry_index(&self) -> Option<u32> {
+        match self
+            .word
+            .decode()
+            .expect("a joined word remains structurally valid")
+        {
+            DecodedExecutionWord::Atom(index) => Some(index),
+            _ => None,
+        }
+    }
+
+    /// Whether this term is the empty list immediate.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if this owner-joined view contains a structurally malformed
+    /// execution word, which its safe constructor forbids.
+    #[must_use]
+    pub fn is_nil(&self) -> bool {
+        matches!(
+            self.word
+                .decode()
+                .expect("a joined word remains structurally valid"),
+            DecodedExecutionWord::Nil
+        )
+    }
+
+    /// Project the canonical port identity from this exact resident owner.
+    ///
+    /// The identity is cloned from the validated resident descriptor. No raw
+    /// execution word, descriptor coordinate, or owner capability escapes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when an external resident descriptor is
+    /// malformed for this owner.
+    pub fn as_port(&self) -> Result<Option<Port>, RegionSetTermProjectionRejection> {
+        Ok(match self.external_descriptor()? {
+            Some(ResidentDescriptorView::Port(descriptor)) => Some(descriptor.identity.clone()),
+            Some(
+                ResidentDescriptorView::BigInt(_)
+                | ResidentDescriptorView::Float(_)
+                | ResidentDescriptorView::Ref(_)
+                | ResidentDescriptorView::MagicRef(_)
+                | ResidentDescriptorView::Resource(_)
+                | ResidentDescriptorView::Pid(_)
+                | ResidentDescriptorView::FlatMap(_)
+                | ResidentDescriptorView::BinaryLease(_)
+                | ResidentDescriptorView::MatchContext(_)
+                | ResidentDescriptorView::NativeRecord(_),
+            )
+            | None => None,
+        })
+    }
+
+    /// Project one opaque resource handle from this exact resident owner.
+    ///
+    /// The returned handle clones only the resource's reference-counted
+    /// allocation identity. It exposes no descriptor coordinate or owner
+    /// capability, and it preserves the resource's current open or closed
+    /// state.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when an external resident descriptor is
+    /// malformed for this owner.
+    pub fn as_resource_ref(&self) -> Result<Option<ResourceRef>, RegionSetTermProjectionRejection> {
+        Ok(match self.external_descriptor()? {
+            Some(ResidentDescriptorView::Resource(descriptor)) => Some(descriptor.resource.clone()),
+            Some(
+                ResidentDescriptorView::BigInt(_)
+                | ResidentDescriptorView::Float(_)
+                | ResidentDescriptorView::Ref(_)
+                | ResidentDescriptorView::MagicRef(_)
+                | ResidentDescriptorView::Port(_)
+                | ResidentDescriptorView::Pid(_)
+                | ResidentDescriptorView::FlatMap(_)
+                | ResidentDescriptorView::BinaryLease(_)
+                | ResidentDescriptorView::MatchContext(_)
+                | ResidentDescriptorView::NativeRecord(_),
+            )
+            | None => None,
+        })
+    }
+
+    /// Lend one opaque resource payload without cloning its owner handle.
+    ///
+    /// The callback sees only the diagnostic type name and the erased payload
+    /// borrow. It receives no `ResourceRef`, descriptor coordinate, or close
+    /// authority, and its higher-ranked borrow cannot escape.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when an external resident descriptor is
+    /// malformed for this owner.
+    pub fn with_resource_view<R>(
+        &self,
+        read: impl for<'resource> FnOnce(&'static str, &'resource dyn Any) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        Ok(match self.external_descriptor()? {
+            Some(ResidentDescriptorView::Resource(descriptor)) => Some(read(
+                descriptor.resource.type_name(),
+                descriptor.resource.as_erased_any(),
+            )),
+            Some(
+                ResidentDescriptorView::BigInt(_)
+                | ResidentDescriptorView::Float(_)
+                | ResidentDescriptorView::Ref(_)
+                | ResidentDescriptorView::MagicRef(_)
+                | ResidentDescriptorView::Port(_)
+                | ResidentDescriptorView::Pid(_)
+                | ResidentDescriptorView::FlatMap(_)
+                | ResidentDescriptorView::BinaryLease(_)
+                | ResidentDescriptorView::MatchContext(_)
+                | ResidentDescriptorView::NativeRecord(_),
+            )
+            | None => None,
+        })
+    }
+
+    /// Compare one resident source with a validator-admitted `select_val` case.
+    ///
+    /// OTP admits homogeneous integer, float, or atom case tables. This narrow
+    /// comparison reads only immediate fields or one checked resident numeric
+    /// descriptor. It allocates no semantic traversal workspace. Integer and
+    /// atom equality is exact, while finite floats preserve OTP's exact signed
+    /// zero distinction.
+    ///
+    /// `Ok(None)` means the proposed case is outside the validator-admitted
+    /// scalar families. A source outside the case's family is an ordinary
+    /// `Ok(Some(false))` miss.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when either resident descriptor is
+    /// malformed for its exact owner.
+    pub fn select_val_exact_scalar_equal(
+        &self,
+        case: &RegionSetTermRef<'_>,
+    ) -> Result<Option<bool>, RegionSetTermProjectionRejection> {
+        let source = self.select_val_scalar()?;
+        let case = case.select_val_scalar()?;
+        let equal = match case {
+            ResidentSelectValScalar::Small(case) => match source {
+                ResidentSelectValScalar::Small(source) => source == case,
+                ResidentSelectValScalar::BigInt(_)
+                | ResidentSelectValScalar::Float(_)
+                | ResidentSelectValScalar::Atom(_)
+                | ResidentSelectValScalar::Other => false,
+            },
+            ResidentSelectValScalar::BigInt(case) => match source {
+                ResidentSelectValScalar::BigInt(source) => {
+                    source.sign == case.sign && source.limbs == case.limbs
+                }
+                ResidentSelectValScalar::Small(_)
+                | ResidentSelectValScalar::Float(_)
+                | ResidentSelectValScalar::Atom(_)
+                | ResidentSelectValScalar::Other => false,
+            },
+            ResidentSelectValScalar::Float(case) => match source {
+                ResidentSelectValScalar::Float(source) => source == case,
+                ResidentSelectValScalar::Small(_)
+                | ResidentSelectValScalar::BigInt(_)
+                | ResidentSelectValScalar::Atom(_)
+                | ResidentSelectValScalar::Other => false,
+            },
+            ResidentSelectValScalar::Atom(case) => match source {
+                ResidentSelectValScalar::Atom(source) => source == case,
+                ResidentSelectValScalar::Small(_)
+                | ResidentSelectValScalar::BigInt(_)
+                | ResidentSelectValScalar::Float(_)
+                | ResidentSelectValScalar::Other => false,
+            },
+            ResidentSelectValScalar::Other => return Ok(None),
+        };
+        Ok(Some(equal))
+    }
+
+    fn select_val_scalar(
+        &self,
+    ) -> Result<ResidentSelectValScalar<'_>, RegionSetTermProjectionRejection> {
+        if let Some(value) = self.as_small() {
+            return Ok(ResidentSelectValScalar::Small(value));
+        }
+        if let Some(index) = self.atom_registry_index() {
+            return Ok(ResidentSelectValScalar::Atom(index));
+        }
+        Ok(match self.external_descriptor()? {
+            Some(ResidentDescriptorView::BigInt(value)) => ResidentSelectValScalar::BigInt(value),
+            Some(ResidentDescriptorView::Float(value)) => {
+                ResidentSelectValScalar::Float(value.bits)
+            }
+            Some(
+                ResidentDescriptorView::Ref(_)
+                | ResidentDescriptorView::MagicRef(_)
+                | ResidentDescriptorView::Port(_)
+                | ResidentDescriptorView::Resource(_)
+                | ResidentDescriptorView::Pid(_)
+                | ResidentDescriptorView::FlatMap(_)
+                | ResidentDescriptorView::BinaryLease(_)
+                | ResidentDescriptorView::MatchContext(_)
+                | ResidentDescriptorView::NativeRecord(_),
+            )
+            | None => ResidentSelectValScalar::Other,
+        })
+    }
+
+    /// Compare two lexical resident roots with BEAM `=:=` semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when either resident graph is malformed
+    /// or the bounded semantic workspace cannot be prepared.
+    pub fn exact_equal(
+        &self,
+        other: &RegionSetTermRef<'_>,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.semantic_equal(other, SemanticEquality::Exact)
+    }
+
+    /// Compare one resident root with one activated value using BEAM `=:=`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if either graph is malformed or the
+    /// bounded semantic workspace cannot be prepared.
+    pub fn exact_equal_activated(
+        &self,
+        other: &ActivatedModuleLiteralTermRef<'_>,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.semantic_equal_activated(other, SemanticEquality::Exact)
+    }
+
+    /// Compare two lexical resident roots with BEAM `==` semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when either resident graph is malformed
+    /// or the bounded semantic workspace cannot be prepared.
+    pub fn equivalent_equal(
+        &self,
+        other: &RegionSetTermRef<'_>,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.semantic_equal(other, SemanticEquality::Equivalent)
+    }
+
+    /// Compare one resident root with one activated value using BEAM `==`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if either graph is malformed or the
+    /// bounded semantic workspace cannot be prepared.
+    pub fn equivalent_equal_activated(
+        &self,
+        other: &ActivatedModuleLiteralTermRef<'_>,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.semantic_equal_activated(other, SemanticEquality::Equivalent)
+    }
+
+    /// Compare two resident values under the BEAM total-term order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when either resident graph is malformed
+    /// or the bounded semantic workspace cannot be prepared.
+    pub fn total_cmp(
+        &self,
+        other: &RegionSetTermRef<'_>,
+    ) -> Result<core::cmp::Ordering, RegionSetTermProjectionRejection> {
+        let operation = PreparedSemanticOperation::try_prepare(|_budget| {
+            Ok((self.semantic_source()?, other.semantic_source()?))
+        })
+        .map_err(map_live_semantic_rejection)?;
+        semantic_compare_prepared_operation(&operation)
+            .map(|(order, _)| order)
+            .map_err(map_live_semantic_rejection)
+    }
+
+    /// Compare one resident root with one activated value under BEAM order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if either graph is malformed or the
+    /// bounded semantic workspace cannot be prepared.
+    pub fn total_cmp_activated(
+        &self,
+        other: &ActivatedModuleLiteralTermRef<'_>,
+    ) -> Result<core::cmp::Ordering, RegionSetTermProjectionRejection> {
+        let operation =
+            PreparedSemanticOperation::try_prepare(|_budget| Ok((self.semantic_source()?, other)))
+                .map_err(map_live_semantic_rejection)?;
+        semantic_compare_prepared_operation(&operation)
+            .map(|(ordering, _)| ordering)
+            .map_err(map_live_semantic_rejection)
+    }
+
+    /// Compare numeric equivalence before the BEAM total-term tie-break.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if either graph is malformed or the
+    /// bounded semantic workspace cannot be prepared.
+    pub fn arithmetic_cmp_activated(
+        &self,
+        other: &ActivatedModuleLiteralTermRef<'_>,
+    ) -> Result<core::cmp::Ordering, RegionSetTermProjectionRejection> {
+        if self.equivalent_equal_activated(other)? {
+            Ok(core::cmp::Ordering::Equal)
+        } else {
+            self.total_cmp_activated(other)
+        }
+    }
+
+    /// Lend one whole-byte resident binary for this callback invocation.
+    ///
+    /// A byte-aligned lease is borrowed directly from its exact retained
+    /// owner. An unaligned lease is copied into call-local aligned storage.
+    /// Inline binary bytes use bounded call-local storage because they are
+    /// packed into semantic words. A whole-byte match-context view uses
+    /// call-local aligned storage. Partial bitstrings and non-binary values
+    /// return `Ok(None)` without invoking `read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection before invoking `read` when resident
+    /// storage is malformed or its byte extent cannot fit the host address
+    /// space.
+    pub fn with_binary_bytes<R>(
+        &self,
+        read: impl for<'bytes> FnOnce(&'bytes [u8]) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        self.with_binary_slice(0, None, read)
+    }
+
+    /// Lend one exact byte window from a whole-byte resident binary.
+    ///
+    /// An overflowing or out-of-range request returns `Ok(None)` without
+    /// invoking `read`. A valid zero-length request invokes `read` with an
+    /// empty slice. Unaligned backing bits are copied into call-local aligned
+    /// storage. A whole-byte match-context view also uses call-local aligned
+    /// storage. Partial bitstrings and non-binary values return `Ok(None)`
+    /// without invocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection before invoking `read` when resident
+    /// storage is malformed or its byte extent cannot fit the host address
+    /// space.
+    pub fn with_binary_window<R>(
+        &self,
+        start: usize,
+        len: usize,
+        read: impl for<'bytes> FnOnce(&'bytes [u8]) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        self.with_binary_slice(start, Some(len), read)
+    }
+
+    fn with_binary_slice<R>(
+        &self,
+        requested_start: usize,
+        requested_len: Option<usize>,
+        read: impl for<'bytes> FnOnce(&'bytes [u8]) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let decoded = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let reference = match decoded {
+            DecodedExecutionWord::Direct(reference) => reference,
+            DecodedExecutionWord::External(reference) => {
+                self.with_published_source(|source| {
+                    source
+                        .validate_external(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                })?;
+                return self
+                    .prepare_binary_match_source()?
+                    .map(|source| source.copy_aligned_window(requested_start, requested_len))
+                    .transpose()
+                    .map(|window| window.flatten().map(|bytes| read(&bytes)));
+            }
+            DecodedExecutionWord::NonValue => {
+                return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+            }
+            DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::Nil => return Ok(None),
+        };
+
+        self.with_published_source(|source| {
+            let (space, object_start, kind) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if kind != DirectKind::Boxed {
+                return Ok(None);
+            }
+            let header = match source
+                .word(space, object_start)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                .decode_control()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            {
+                ObjectStorageControl::Header(header) => header,
+                _ => return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
+            };
+            if !matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) {
+                return Ok(None);
+            }
+            let (window, descriptor) = source
+                .validate_binary_window_with_lease(space, object_start, header)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if header.kind() != ObjectKind::Binary || !window.bit_len.is_multiple_of(8) {
+                return Ok(None);
+            }
+
+            let byte_len = usize::try_from(window.bit_len / 8)
+                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+            let len = requested_len.unwrap_or(byte_len);
+            let Some(requested_end) = requested_start.checked_add(len) else {
+                return Ok(None);
+            };
+            if requested_end > byte_len {
+                return Ok(None);
+            }
+
+            if let (Some(bit_start), Some(descriptor)) = (window.bit_start, descriptor) {
+                if !bit_start.is_multiple_of(8) {
+                    let requested_bit_start = u64::try_from(requested_start)
+                        .ok()
+                        .and_then(|start| start.checked_mul(8))
+                        .and_then(|start| bit_start.checked_add(start))
+                        .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+                    let requested_bits = u64::try_from(len)
+                        .ok()
+                        .and_then(|len| len.checked_mul(8))
+                        .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+                    #[cfg(any(test, feature = "test-observability"))]
+                    if crate::binary_window_allocation_fault::refuse_normalization_reserve(len) {
+                        return Err(RegionSetTermProjectionRejection::Allocation);
+                    }
+                    let mut aligned = Vec::new();
+                    aligned
+                        .try_reserve_exact(len)
+                        .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                    aligned.resize(len, 0);
+                    copy_bits(
+                        &mut aligned,
+                        0,
+                        descriptor.owner.accessible_bytes(),
+                        requested_bit_start,
+                        requested_bits,
+                    );
+                    return Ok(Some(read(&aligned)));
+                }
+                let value_start = usize::try_from(bit_start / 8)
+                    .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                let backing_start = value_start
+                    .checked_add(requested_start)
+                    .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+                let backing_end = backing_start
+                    .checked_add(len)
+                    .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+                let bytes = descriptor
+                    .owner
+                    .accessible_bytes()
+                    .get(backing_start..backing_end)
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                return Ok(Some(read(bytes)));
+            }
+            if window.bit_start.is_some() || window.lease.is_some() || byte_len > 64 {
+                return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+            }
+
+            let mut inline = [0_u8; 64];
+            for (index, byte) in inline.iter_mut().take(byte_len).enumerate() {
+                let word_index = object_start
+                    .checked_add(3)
+                    .and_then(|data_start| data_start.checked_add(index / 8))
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let word = source
+                    .word(space, word_index)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                    .raw();
+                *byte = (word >> (56 - (index % 8) * 8)) as u8;
+            }
+            Ok(Some(read(&inline[requested_start..requested_end])))
+        })
+    }
+
+    /// Copy one whole-byte resident binary into host-owned bytes.
+    ///
+    /// Partial bitstrings and non-binary values return `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when storage is malformed, byte extent
+    /// conversion overflows, or the output buffer cannot be allocated.
+    pub fn as_binary_bytes(&self) -> Result<Option<Vec<u8>>, RegionSetTermProjectionRejection> {
+        self.with_binary_bytes(|source| {
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(source.len())
+                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+            bytes.extend_from_slice(source);
+            Ok(bytes)
+        })?
+        .transpose()
+    }
+
+    /// Copy a whole-byte bitstring view into aligned host-owned bytes.
+    ///
+    /// The backing bit offset may be unaligned. Partial-byte and non-bitstring
+    /// values return `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the source window is malformed, or
+    /// an allocation rejection if the aligned byte buffer cannot be prepared.
+    pub fn copy_aligned_bitstring_bytes(
+        &self,
+    ) -> Result<Option<Vec<u8>>, RegionSetTermProjectionRejection> {
+        self.prepare_binary_match_source()?
+            .map(|source| source.copy_aligned_bytes())
+            .transpose()
+            .map(|bytes| bytes.flatten())
+    }
+
+    /// Return the exact bit extent of one resident binary, bitstring, or
+    /// match context's remaining window.
+    ///
+    /// This sizing-only projection copies no payload and exposes no owner or
+    /// storage coordinate.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the binary or match-context source is
+    /// malformed for this owner, or semantic projection preparation fails.
+    pub fn bitstring_bit_len(&self) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
+        if let DecodedExecutionWord::External(reference) = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            let one_based_slot = NonZeroU32::new(reference.owner_slot())
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let qualified = self
+                .owner
+                .descriptor_reference(one_based_slot)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if qualified.kind == DescriptorRecordKind::ResidentMatchContext {
+                let source = LiveB5Source::open(self.owner)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                source
+                    .validate_external(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let ResidentDescriptorView::MatchContext(context) = self
+                    .owner
+                    .project_descriptor(qualified)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                else {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                };
+                source
+                    .validate_match_context_source(context, RelocationWordLocation::Root(0))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                return context
+                    .bit_end
+                    .checked_sub(context.bit_position.get())
+                    .map(Some)
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+            }
+        }
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        lexical_binary_bit_len(&source).map_err(map_live_semantic_rejection)
+    }
+
+    /// Classify this binary's source layout for OTP's iovec payload split.
+    ///
+    /// The result contains no resident word, lease, or backing coordinate.
+    /// A non-bitstring value returns `None`. Allocation refusal leaves the
+    /// original source intact for a yielding caller to retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the binary or match-context source is
+    /// malformed for this owner, or semantic projection preparation fails.
+    pub fn etf_iovec_scattered_payload(
+        &self,
+    ) -> Result<Option<bool>, RegionSetTermProjectionRejection> {
+        let Some(bit_len) = self.bitstring_bit_len()? else {
+            return Ok(None);
+        };
+        if bit_len <= BINARY_INLINE_BITS_LIMIT {
+            return Ok(Some(false));
+        }
+        Ok(self
+            .prepare_binary_match_source()?
+            .map(|source| source.etf_iovec_scattered_payload()))
+    }
+
+    /// Observe whether a bitstring uses inline heap storage.
+    ///
+    /// Inline bitstrings correspond to OTP heap binaries. Leased windows and
+    /// match contexts correspond to OTP sub binaries, including short writable
+    /// windows. This observes qualified storage, not the visible byte length.
+    /// Non-bitstrings return `None`; no owner or descriptor escapes the borrow.
+    ///
+    /// # Errors
+    /// Returns a projection rejection if the current owner, window or descriptor
+    /// does not satisfy its canonical storage contract.
+    pub fn bitstring_is_inline(&self) -> Result<Option<bool>, RegionSetTermProjectionRejection> {
+        self.with_published_source(|source| {
+            let decoded = self
+                .word
+                .decode()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let reference = match decoded {
+                DecodedExecutionWord::Direct(reference) => reference,
+                DecodedExecutionWord::External(reference) => {
+                    source
+                        .validate_external(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let slot = NonZeroU32::new(reference.owner_slot())
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let qualified = self
+                        .owner
+                        .descriptor_reference_in_source(slot, Some(source))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let ResidentDescriptorView::MatchContext(context) = self
+                        .owner
+                        .project_descriptor_in_source(qualified, Some(source))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                    else {
+                        return Ok(None);
+                    };
+                    source
+                        .validate_match_context_source(context, RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    return Ok(Some(false));
+                }
+                DecodedExecutionWord::NonValue => {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+                _ => return Ok(None),
+            };
+            let (space, start, kind) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if kind != DirectKind::Boxed {
+                return Ok(None);
+            }
+            let header = match source
+                .word(space, start)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                .decode_control()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            {
+                ObjectStorageControl::Header(header)
+                    if matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) =>
+                {
+                    header
+                }
+                ObjectStorageControl::Header(_) => return Ok(None),
+                _ => return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
+            };
+            let window = source
+                .validate_binary_window(space, start, header)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            Ok(Some(window.lease.is_none()))
+        })
+    }
+
+    /// Return the byte size of the allocation referenced by a bitstring.
+    ///
+    /// OTP reports the retained BinRef allocation for a leased window, even
+    /// when its visible slice is shorter. An inline bitstring has no BinRef,
+    /// so its complete-byte count excludes a partial final byte. The result
+    /// carries no lease or owner coordinate outside this lexical borrow.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OwnerStorageMalformed` if the binary window, match context, or
+    /// retained lease does not satisfy this owner's projection contract.
+    pub fn bitstring_referenced_byte_size(
+        &self,
+    ) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
+        let source = LiveB5Source::open(self.owner)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let mut source_word = self.word;
+        if let DecodedExecutionWord::External(reference) = source_word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            source
+                .validate_external(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let slot = NonZeroU32::new(reference.owner_slot())
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let qualified = self
+                .owner
+                .descriptor_reference(slot)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let ResidentDescriptorView::MatchContext(context) = self
+                .owner
+                .project_descriptor(qualified)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            else {
+                return Ok(None);
+            };
+            source
+                .validate_match_context_source(context, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            source_word = context.source;
+        }
+        let DecodedExecutionWord::Direct(reference) = source_word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Ok(None);
+        };
+        let (space, object_start, kind) = source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if kind != DirectKind::Boxed {
+            return Ok(None);
+        }
+        let header = match source
+            .word(space, object_start)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            .decode_control()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            ObjectStorageControl::Header(header)
+                if matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) =>
+            {
+                header
+            }
+            ObjectStorageControl::Header(_) => return Ok(None),
+            _ => return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
+        };
+        let window = source
+            .validate_binary_window(space, object_start, header)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let Some(lease) = window.lease else {
+            return Ok(Some(window.bit_len / 8));
+        };
+        let slot = u32::try_from(lease.slot_index)
+            .ok()
+            .and_then(|slot| slot.checked_add(1))
+            .and_then(NonZeroU32::new)
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let qualified = self
+            .owner
+            .descriptor_reference(slot)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if qualified.generation != lease.slot_generation
+            || qualified.kind != DescriptorRecordKind::ResidentBinaryLease
+        {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
+        let ResidentDescriptorView::BinaryLease(descriptor) = self
+            .owner
+            .project_descriptor(qualified)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        };
+        if descriptor.generation != lease.generation
+            || descriptor.retained_words() != lease.retained_words
+        {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
+        u64::try_from(descriptor.owner.retained_byte_charge())
+            .map(Some)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)
+    }
+
+    /// Stream one selected resident bitstring prefix into reserved tail bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an outer projection rejection if the source is malformed or
+    /// semantic scratch cannot be prepared. The inner result reports binary
+    /// builder input and capacity errors.
+    pub fn push_bitstring_into(
+        &self,
+        builder: &mut BinaryBuilder,
+        size_bits: Option<usize>,
+        unit: u32,
+    ) -> Result<Result<u64, BuildError>, RegionSetTermProjectionRejection> {
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        lexical_push_binary(&source, builder, size_bits, unit).map_err(map_live_semantic_rejection)
+    }
+
+    /// Stream one selected resident integer into reserved tail bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an outer projection rejection if the source is malformed or
+    /// semantic scratch cannot be prepared. The inner result reports binary
+    /// builder input and capacity errors.
+    pub fn push_integer_into(
+        &self,
+        builder: &mut BinaryBuilder,
+        bits: usize,
+        flags: BuildFlags,
+    ) -> Result<Result<(), BuildError>, RegionSetTermProjectionRejection> {
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        lexical_push_integer(&source, builder, bits, flags).map_err(map_live_semantic_rejection)
+    }
+
+    /// Stream one selected resident number as a float into reserved tail bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an outer projection rejection if the source is malformed or
+    /// semantic scratch cannot be prepared. The inner result reports binary
+    /// builder input and capacity errors.
+    pub fn push_float_into(
+        &self,
+        builder: &mut BinaryBuilder,
+        bits: usize,
+        flags: BuildFlags,
+    ) -> Result<Result<(), BuildError>, RegionSetTermProjectionRejection> {
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        lexical_push_float(&source, builder, bits, flags).map_err(map_live_semantic_rejection)
+    }
+
+    /// Return the byte length of one whole-byte resident binary view.
+    ///
+    /// This includes a byte-aligned match context's remaining window. Partial
+    /// bitstrings and every non-binary family return `Ok(None)`. No backing,
+    /// lease identity, or owner capability escapes the projection.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when resident storage is malformed or
+    /// the byte extent cannot fit the host address space.
+    pub fn binary_len(&self) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        let SemanticValue::Scalar(SemanticScalar::Binary(binary)) =
+            source.root_value().map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(None);
+        };
+        if !binary.bit_len().is_multiple_of(8) {
+            return Ok(None);
+        }
+        usize::try_from(binary.bit_len() / 8)
+            .map(Some)
+            .map_err(|_| RegionSetTermProjectionRejection::Allocation)
+    }
+
+    /// Copy one exact resident binary byte window into a caller-owned buffer.
+    ///
+    /// `Ok(false)` means the root is not a whole-byte binary view or the
+    /// requested window is outside its exact extent. The destination remains
+    /// byte-for-byte unchanged on every false or error result. Work and scratch
+    /// allocation are bounded by the inline representation limit. Leased
+    /// windows copy directly from their retained backing without scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when resident storage is malformed.
+    pub fn copy_binary_window(
+        &self,
+        start: usize,
+        destination: &mut [u8],
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.with_binary_window(start, destination.len(), |source| {
+            destination.copy_from_slice(source);
+        })
+        .map(|window| window.is_some())
+    }
+
+    /// Hash this lexical root under the same exact law used by resident
+    /// equality buckets.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when the resident graph is malformed or
+    /// the bounded semantic workspace cannot be prepared.
+    pub fn exact_hash(&self) -> Result<u64, RegionSetTermProjectionRejection> {
+        self.exact_hash_with_limit(MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES)
+    }
+
+    pub(super) fn exact_hash_with_limit(
+        &self,
+        configured_known_payload_bytes: usize,
+    ) -> Result<u64, RegionSetTermProjectionRejection> {
+        let operation = PreparedSemanticOperation::try_prepare_with_limit(
+            |_budget| self.semantic_source(),
+            configured_known_payload_bytes,
+        )
+        .map_err(map_live_semantic_rejection)?;
+        semantic_hash_prepared_operation(&operation)
+            .map(|(hash, _)| hash)
+            .map_err(map_live_semantic_rejection)
+    }
+
+    fn semantic_equal(
+        &self,
+        other: &RegionSetTermRef<'_>,
+        relation: SemanticEquality,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        if core::ptr::eq(self.owner, other.owner)
+            && let Some(equal) = self.borrowed_word_equal(other, relation)?
+        {
+            return Ok(equal);
+        }
+        self.semantic_equal_with_limit(other, relation, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES)
+    }
+
+    // Audit counterfactual: retain words in traversal state and project rich
+    // scalars only for families that need them. The source remains immutable;
+    // no word or address escapes into a suspension or a different owner.
+    fn borrowed_word_equal(
+        &self,
+        other: &RegionSetTermRef<'_>,
+        relation: SemanticEquality,
+    ) -> Result<Option<bool>, RegionSetTermProjectionRejection> {
+        enum Task {
+            Values(ExecutionWord, ExecutionWord),
+            Finish(ExecutionWord, ExecutionWord),
+        }
+        let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+        self.with_published_source(|source| {
+            let semantic =
+                LiveRegionSemanticSource::from_open_source(self.owner, source, self.word)
+                    .map_err(map_live_semantic_rejection)?;
+            let mut tasks = Vec::new();
+            let mut seen = HashMap::new();
+            tasks
+                .try_reserve(1)
+                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+            tasks.push(Task::Values(self.word, other.word));
+            let mut work = 0usize;
+            while let Some(task) = tasks.pop() {
+                let (left, right) = match task {
+                    Task::Finish(left, right) => {
+                        seen.insert(
+                            (left.raw(), right.raw()),
+                            PreparedLexicalSemanticPairVisit::Done,
+                        );
+                        continue;
+                    }
+                    Task::Values(left, right) => (left, right),
+                };
+                work += 1;
+                if work > 1_000_000 {
+                    return Ok(None);
+                }
+                let left_decoded = left.decode().map_err(|_| malformed())?;
+                let right_decoded = right.decode().map_err(|_| malformed())?;
+                match (left_decoded, right_decoded) {
+                    (DecodedExecutionWord::Small(left), DecodedExecutionWord::Small(right)) => {
+                        if left != right {
+                            return Ok(Some(false));
+                        }
+                        continue;
+                    }
+                    (DecodedExecutionWord::Nil, DecodedExecutionWord::Nil) => continue,
+                    _ => {}
+                }
+                if let (
+                    DecodedExecutionWord::Direct(left_ref),
+                    DecodedExecutionWord::Direct(right_ref),
+                ) = (left_decoded, right_decoded)
+                {
+                    let (left_space, left_start, left_kind) = source
+                        .direct_coordinate(left_ref, RelocationWordLocation::Root(0))
+                        .map_err(|_| malformed())?;
+                    let (right_space, right_start, right_kind) = source
+                        .direct_coordinate(right_ref, RelocationWordLocation::Root(0))
+                        .map_err(|_| malformed())?;
+                    let shape = match (left_kind, right_kind) {
+                        (DirectKind::Cons, DirectKind::Cons) => Some((left_start, right_start, 2)),
+                        (DirectKind::Boxed, DirectKind::Boxed) => {
+                            let left_header = LiveRegionSemanticSource::direct_header(
+                                source, left_space, left_start,
+                            )
+                            .map_err(map_live_semantic_rejection)?;
+                            let right_header = LiveRegionSemanticSource::direct_header(
+                                source,
+                                right_space,
+                                right_start,
+                            )
+                            .map_err(map_live_semantic_rejection)?;
+                            if left_header.kind() == ObjectKind::Tuple
+                                && right_header.kind() == ObjectKind::Tuple
+                            {
+                                if left_header.payload_words() != right_header.payload_words() {
+                                    return Ok(Some(false));
+                                }
+                                let count = usize::try_from(left_header.payload_words())
+                                    .map_err(|_| malformed())?;
+                                Some((left_start + 1, right_start + 1, count))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some((left_offset, right_offset, count)) = shape {
+                        let key = (left.raw(), right.raw());
+                        match seen.get(&key) {
+                            Some(PreparedLexicalSemanticPairVisit::Done) => continue,
+                            Some(PreparedLexicalSemanticPairVisit::Active) => {
+                                return Err(malformed());
+                            }
+                            None => {}
+                        }
+                        if count > 1_000_000 {
+                            return Ok(None);
+                        }
+                        seen.try_reserve(1)
+                            .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                        tasks
+                            .try_reserve(count + 1)
+                            .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                        seen.insert(key, PreparedLexicalSemanticPairVisit::Active);
+                        tasks.push(Task::Finish(left, right));
+                        for index in (0..count).rev() {
+                            let left = source
+                                .word(left_space, left_offset + index)
+                                .map_err(|_| malformed())?
+                                .decode_execution()
+                                .map_err(|_| malformed())?;
+                            let right = source
+                                .word(right_space, right_offset + index)
+                                .map_err(|_| malformed())?
+                                .decode_execution()
+                                .map_err(|_| malformed())?;
+                            tasks.push(Task::Values(left, right));
+                        }
+                        continue;
+                    }
+                }
+                let left = semantic
+                    .word_value(left)
+                    .map_err(map_live_semantic_rejection)?;
+                let right = semantic
+                    .word_value(right)
+                    .map_err(map_live_semantic_rejection)?;
+                match (left, right) {
+                    (SemanticValue::Scalar(left), SemanticValue::Scalar(right)) => {
+                        if !crate::execution_word::persistent_map_store::scalar_equal_with(
+                            &left, &right, relation,
+                        ) {
+                            return Ok(Some(false));
+                        }
+                    }
+                    (SemanticValue::Scalar(_), SemanticValue::Object(_))
+                    | (SemanticValue::Object(_), SemanticValue::Scalar(_)) => {
+                        return Ok(Some(false));
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            Ok(Some(true))
+        })
+    }
+
+    pub(super) fn semantic_equal_with_limit(
+        &self,
+        other: &RegionSetTermRef<'_>,
+        relation: SemanticEquality,
+        configured_known_payload_bytes: usize,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        let operation = PreparedSemanticOperation::try_prepare_with_limit(
+            |_budget| Ok((self.semantic_source()?, other.semantic_source()?)),
+            configured_known_payload_bytes,
+        )
+        .map_err(map_live_semantic_rejection)?;
+        semantic_equal_prepared_operation(&operation, relation)
+            .map(|(equal, _)| equal)
+            .map_err(map_live_semantic_rejection)
+    }
+
+    fn semantic_equal_activated(
+        &self,
+        other: &ActivatedModuleLiteralTermRef<'_>,
+        relation: SemanticEquality,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        let operation =
+            PreparedSemanticOperation::try_prepare(|_budget| Ok((self.semantic_source()?, other)))
+                .map_err(map_live_semantic_rejection)?;
+        semantic_equal_prepared_operation(&operation, relation)
+            .map(|(equal, _)| equal)
+            .map_err(map_live_semantic_rejection)
+    }
+
+    /// Project the arity of one direct tuple.
+    ///
+    /// Returns `Ok(None)` for every other term family.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when the root or tuple descriptor is
+    /// malformed for this exact owner.
+    pub fn tuple_arity(&self) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+        let decoded = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let DecodedExecutionWord::Direct(reference) = decoded else {
+            return Ok(None);
+        };
+        if reference.kind() != DirectKind::Boxed {
+            return Ok(None);
+        }
+        self.with_published_source(|source| {
+            Ok(self
+                .direct_tuple_in_source(source, reference)?
+                .map(|(_, _, arity)| arity))
+        })
+    }
+
+    /// Lend one direct tuple element inside this exact owner borrow.
+    ///
+    /// Returns `Ok(None)` for every other term family. The child view cannot
+    /// escape the higher-ranked callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed tuple storage or an index
+    /// outside the tuple's exact arity.
+    pub fn with_tuple_element<R>(
+        &self,
+        index: usize,
+        read: impl for<'child> FnOnce(RegionSetTermRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let decoded = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let DecodedExecutionWord::Direct(reference) = decoded else {
+            return Ok(None);
+        };
+        if reference.kind() != DirectKind::Boxed {
+            return Ok(None);
+        }
+        self.with_published_source(|source| {
+            let Some((space, start, arity)) = self.direct_tuple_in_source(source, reference)?
+            else {
+                return Ok(None);
+            };
+            if index >= arity {
+                return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
+                    index,
+                    arity,
+                });
+            }
+            let stored = source
+                .word(space, start + 1 + index)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let word = stored
+                .decode_execution()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            Ok(Some(read(RegionSetTermRef {
+                owner: self.owner,
+                word,
+                source: Some(source),
+                _thread_bound: PhantomData,
+            })))
+        })
+    }
+
+    /// Copy one tuple child into an unpublished slot under this exact read loan.
+    ///
+    /// The original published source qualifies the selected child's locus and
+    /// backing before the output changes. No child word or source borrow is
+    /// returned, and rejection leaves the output unchanged.
+    ///
+    /// # Errors
+    /// Returns the original tuple, index or child qualification rejection.
+    #[doc(hidden)]
+    pub fn project_tuple_element_into(
+        &self,
+        index: usize,
+        output_slot: &mut ExecutionWord,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.with_tuple_element(index, |child| {
+            child.with_published_source(|source| {
+                match child
+                    .word
+                    .decode()
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                {
+                    DecodedExecutionWord::Small(_)
+                    | DecodedExecutionWord::Atom(_)
+                    | DecodedExecutionWord::Nil => {}
+                    DecodedExecutionWord::NonValue => {
+                        return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                    }
+                    DecodedExecutionWord::Direct(reference) => {
+                        source
+                            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    }
+                    DecodedExecutionWord::External(reference) => {
+                        source
+                            .validate_external(reference, RelocationWordLocation::Root(0))
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    }
+                }
+                *output_slot = child.word;
+                Ok(())
+            })
+        })?
+        .transpose()
+        .map(|selected| selected.is_some())
+    }
+
+    /// Hash a pair of atoms when its complete lexical work fits this slice.
+    ///
+    /// Returns the digest and the ordinary lexical hash work charge. Other
+    /// shapes and insufficient budgets return `None` without hashing names.
+    ///
+    /// # Errors
+    ///
+    /// Returns the existing scoped tuple or atom projection rejection.
+    pub fn try_exact_hash_atom_pair(
+        &self,
+        work_budget: usize,
+    ) -> Result<Option<(u64, usize)>, RegionSetTermProjectionRejection> {
+        let work_budget = work_budget.min(64);
+        // Root value, tuple header, two child dispatch/value/feed transitions,
+        // and tuple finalization precede the two bounded atom byte streams.
+        if work_budget < 11 || self.tuple_arity()? != Some(2) {
+            return Ok(None);
+        }
+        let left = self.with_tuple_element(0, |child| child.as_atom())?;
+        let right = self.with_tuple_element(1, |child| child.as_atom())?;
+        let (Some(left), Some(right)) = (left.transpose()?.flatten(), right.transpose()?.flatten())
+        else {
+            return Ok(None);
+        };
+        let chunks = |atom: &Atom| atom.as_str().len().div_ceil(64).max(1);
+        let work_charged = 9 + chunks(&left) + chunks(&right);
+        if work_charged > work_budget {
+            return Ok(None);
+        }
+        let mut tuple = lexical_tuple_hasher(2);
+        crate::exact_hash_atom(&left).hash(&mut tuple);
+        crate::exact_hash_atom(&right).hash(&mut tuple);
+        Ok(Some((tuple.finish(), work_charged)))
+    }
+
+    /// Lend the head and tail of one direct cons cell.
+    ///
+    /// Returns `Ok(None)` for every other term family. Both child views share
+    /// this exact owner borrow and cannot escape the higher-ranked callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when the cons root or either child word
+    /// is malformed for this exact owner.
+    pub fn with_cons<R>(
+        &self,
+        read: impl for<'child> FnOnce(RegionSetTermRef<'child>, RegionSetTermRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let DecodedExecutionWord::Direct(reference) = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Ok(None);
+        };
+        if reference.kind() != DirectKind::Cons {
+            return Ok(None);
+        }
+        self.with_published_source(|source| {
+            let (space, start, kind) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if kind != DirectKind::Cons {
+                return Ok(None);
+            }
+            let head = source
+                .word(space, start)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                .decode_execution()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let tail = source
+                .word(space, start + 1)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                .decode_execution()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            Ok(Some(read(
+                RegionSetTermRef {
+                    owner: self.owner,
+                    word: head,
+                    source: Some(source),
+                    _thread_bound: PhantomData,
+                },
+                RegionSetTermRef {
+                    owner: self.owner,
+                    word: tail,
+                    source: Some(source),
+                    _thread_bound: PhantomData,
+                },
+            )))
+        })
+    }
+
+    /// Lend one list spine sequentially without exposing a resident word.
+    ///
+    /// Every element and an optional improper tail remain inside one
+    /// higher-ranked callback invocation. The walk is iterative, retains the
+    /// exact owner borrow, detects an actual repeated cons coordinate, and
+    /// stops at `element_limit`. Returning `false` from the visitor stops
+    /// before inspecting another spine cell.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when a traversed cons cell is malformed
+    /// for the exact owner.
+    pub fn visit_list(
+        &self,
+        element_limit: usize,
+        mut visit: impl for<'child> FnMut(RegionSetListItem<'child>) -> bool,
+    ) -> Result<RegionSetListVisit, RegionSetTermProjectionRejection> {
+        let mut word = self.word;
+        let mut elements = 0usize;
+        let mut visited = HashSet::new();
+        let mut opened = None;
+
+        loop {
+            match word
+                .decode()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            {
+                DecodedExecutionWord::Nil => {
+                    return Ok(RegionSetListVisit::Proper { elements });
+                }
+                DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Cons => {
+                    if elements == element_limit {
+                        return Ok(RegionSetListVisit::Limit { elements });
+                    }
+                    let source = if let Some(source) = self.source {
+                        source
+                    } else {
+                        if opened.is_none() {
+                            opened =
+                                Some(LiveB5Source::open_region_set_detach(self.owner).map_err(
+                                    |_| RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                                )?);
+                        }
+                        opened
+                            .as_ref()
+                            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                    };
+                    let (space, start, kind) = source
+                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    if kind != DirectKind::Cons {
+                        return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                    }
+                    visited
+                        .try_reserve(1)
+                        .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                    if !visited.insert((space, start)) {
+                        return Ok(RegionSetListVisit::Cycle { elements });
+                    }
+                    let head = source
+                        .word(space, start)
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                        .decode_execution()
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let tail = source
+                        .word(space, start + 1)
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                        .decode_execution()
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    elements += 1;
+                    if !visit(RegionSetListItem::Element(RegionSetTermRef {
+                        owner: self.owner,
+                        word: head,
+                        source: Some(source),
+                        _thread_bound: PhantomData,
+                    })) {
+                        return Ok(RegionSetListVisit::Stopped { elements });
+                    }
+                    word = tail;
+                }
+                _ => {
+                    let tail = RegionSetTermRef {
+                        owner: self.owner,
+                        word,
+                        source: self.source.or(opened.as_ref()),
+                        _thread_bound: PhantomData,
+                    };
+                    if !visit(RegionSetListItem::ImproperTail(tail)) {
+                        return Ok(RegionSetListVisit::Stopped { elements });
+                    }
+                    return Ok(RegionSetListVisit::Improper { elements });
+                }
+            }
+        }
+    }
+
+    /// Walk caller-selected tuple and list edges with no semantic depth cap.
+    ///
+    /// The lower owner keeps every execution word and direct coordinate
+    /// private. `visit` receives only higher-ranked lexical values and owned
+    /// structural roles. The work stack and active-path set reserve before
+    /// mutation. A repeated owner-validated compound coordinate reports
+    /// [`RegionSetTermWalkVisit::Cycle`]; shared acyclic descendants remain
+    /// valid after their first path leaves.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed owner storage, allocation
+    /// failure, an invalid tuple ordinal, or a child directive that does not
+    /// match the current value.
+    pub fn walk_selected(
+        &self,
+        mut visit: impl for<'child> FnMut(RegionSetTermWalkEvent<'child>) -> RegionSetTermWalkControl,
+    ) -> Result<RegionSetTermWalkVisit, RegionSetTermProjectionRejection> {
+        let mut stack = Vec::new();
+        stack
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+        stack.push(RegionSetTermWalkFrame::Enter {
+            word: self.word,
+            edge: RegionSetTermWalkEdge::Root,
+        });
+        let mut active = HashSet::new();
+        let mut entered = 0usize;
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                RegionSetTermWalkFrame::Enter { word, edge } => {
+                    entered = entered
+                        .checked_add(1)
+                        .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+                    let value = RegionSetTermRef {
+                        owner: self.owner,
+                        word,
+                        source: None,
+                        _thread_bound: PhantomData,
+                    };
+                    let control = visit(RegionSetTermWalkEvent::Enter { edge, value });
+                    match control {
+                        RegionSetTermWalkControl::Skip => {}
+                        RegionSetTermWalkControl::Stop => {
+                            return Ok(RegionSetTermWalkVisit::Stopped { entered });
+                        }
+                        RegionSetTermWalkControl::TupleElement { index } => {
+                            let current = RegionSetTermRef {
+                                owner: self.owner,
+                                word,
+                                source: None,
+                                _thread_bound: PhantomData,
+                            };
+                            let child = current.tuple_element_word(index)?.ok_or(
+                                RegionSetTermProjectionRejection::TraversalControlMismatch,
+                            )?;
+                            let identity = current.walk_direct_identity(DirectKind::Boxed)?;
+                            active
+                                .try_reserve(1)
+                                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                            if !active.insert(identity) {
+                                return Ok(RegionSetTermWalkVisit::Cycle { entered });
+                            }
+                            stack
+                                .try_reserve(2)
+                                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                            stack.push(RegionSetTermWalkFrame::Leave { edge, identity });
+                            stack.push(RegionSetTermWalkFrame::Enter {
+                                word: child,
+                                edge: RegionSetTermWalkEdge::TupleElement { index },
+                            });
+                        }
+                        RegionSetTermWalkControl::ListCell => {
+                            let current = RegionSetTermRef {
+                                owner: self.owner,
+                                word,
+                                source: None,
+                                _thread_bound: PhantomData,
+                            };
+                            let (head, tail) = current.cons_words()?.ok_or(
+                                RegionSetTermProjectionRejection::TraversalControlMismatch,
+                            )?;
+                            let identity = current.walk_direct_identity(DirectKind::Cons)?;
+                            active
+                                .try_reserve(1)
+                                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                            if !active.insert(identity) {
+                                return Ok(RegionSetTermWalkVisit::Cycle { entered });
+                            }
+                            stack
+                                .try_reserve(3)
+                                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                            stack.push(RegionSetTermWalkFrame::Leave { edge, identity });
+                            stack.push(RegionSetTermWalkFrame::Enter {
+                                word: tail,
+                                edge: RegionSetTermWalkEdge::ListTail,
+                            });
+                            stack.push(RegionSetTermWalkFrame::Enter {
+                                word: head,
+                                edge: RegionSetTermWalkEdge::ListHead,
+                            });
+                        }
+                    }
+                }
+                RegionSetTermWalkFrame::Leave { edge, identity } => {
+                    if !active.remove(&identity) {
+                        return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                    }
+                    match visit(RegionSetTermWalkEvent::Leave { edge }) {
+                        RegionSetTermWalkControl::Skip => {}
+                        RegionSetTermWalkControl::Stop => {
+                            return Ok(RegionSetTermWalkVisit::Stopped { entered });
+                        }
+                        RegionSetTermWalkControl::TupleElement { .. }
+                        | RegionSetTermWalkControl::ListCell => {
+                            return Err(RegionSetTermProjectionRejection::TraversalControlMismatch);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(RegionSetTermWalkVisit::Complete { entered })
+    }
+
+    fn walk_direct_identity(
+        &self,
+        expected: DirectKind,
+    ) -> Result<(DirectSpace, usize), RegionSetTermProjectionRejection> {
+        let DecodedExecutionWord::Direct(reference) = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Err(RegionSetTermProjectionRejection::TraversalControlMismatch);
+        };
+        if reference.kind() != expected {
+            return Err(RegionSetTermProjectionRejection::TraversalControlMismatch);
+        }
+        let source = LiveB5Source::open_region_set_detach(self.owner)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let (space, start, kind) = source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if kind != expected {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
+        Ok((space, start))
+    }
+
+    fn cons_words(
+        &self,
+    ) -> Result<Option<(ExecutionWord, ExecutionWord)>, RegionSetTermProjectionRejection> {
+        let DecodedExecutionWord::Direct(reference) = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Ok(None);
+        };
+        if reference.kind() != DirectKind::Cons {
+            return Ok(None);
+        }
+        let source = LiveB5Source::open_region_set_detach(self.owner)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let (space, start, kind) = source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if kind != DirectKind::Cons {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
+        let head = source
+            .word(space, start)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            .decode_execution()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let tail = source
+            .word(space, start + 1)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            .decode_execution()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        Ok(Some((head, tail)))
+    }
+
+    /// Lend one ordinary reference identity inside this exact owner borrow.
+    ///
+    /// Payload-bearing MagicRef and every other family return `Ok(None)`.
+    /// The identity cannot escape the higher-ranked callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when the external reference or its
+    /// owner-joined descriptor is malformed.
+    pub fn with_ordinary_ref<R>(
+        &self,
+        read: impl for<'identity> FnOnce(&'identity Ref) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let Some(descriptor) = self.external_descriptor()? else {
+            return Ok(None);
+        };
+        match descriptor {
+            ResidentDescriptorView::Ref(descriptor) => Ok(Some(read(&descriptor.identity))),
+            ResidentDescriptorView::MagicRef(_)
+            | ResidentDescriptorView::BigInt(_)
+            | ResidentDescriptorView::Float(_)
+            | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Resource(_)
+            | ResidentDescriptorView::Pid(_)
+            | ResidentDescriptorView::FlatMap(_)
+            | ResidentDescriptorView::BinaryLease(_)
+            | ResidentDescriptorView::MatchContext(_)
+            | ResidentDescriptorView::NativeRecord(_) => Ok(None),
+        }
+    }
+
+    /// Lend one payload-bearing reference shell inside this exact owner borrow.
+    ///
+    /// Ordinary references and every non-reference family return `Ok(None)`.
+    /// Neither the identity nor its opaque payload can escape the
+    /// higher-ranked callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when the external reference or its
+    /// owner-joined descriptor is malformed.
+    pub fn with_magic_ref<R>(
+        &self,
+        read: impl for<'reference> FnOnce(&'reference Ref, &'reference MagicPayload) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let Some(descriptor) = self.external_descriptor()? else {
+            return Ok(None);
+        };
+        match descriptor {
+            ResidentDescriptorView::MagicRef(descriptor) => {
+                Ok(Some(read(&descriptor.identity, &descriptor.payload)))
+            }
+            ResidentDescriptorView::Ref(_)
+            | ResidentDescriptorView::BigInt(_)
+            | ResidentDescriptorView::Float(_)
+            | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Resource(_)
+            | ResidentDescriptorView::Pid(_)
+            | ResidentDescriptorView::FlatMap(_)
+            | ResidentDescriptorView::BinaryLease(_)
+            | ResidentDescriptorView::MatchContext(_)
+            | ResidentDescriptorView::NativeRecord(_) => Ok(None),
+        }
+    }
+
+    /// Lend one canonical PID identity inside this exact owner borrow.
+    ///
+    /// Ports, references (including aliases), and every non-PID family return
+    /// `Ok(None)` without invoking `read`. The identity cannot escape the
+    /// higher-ranked callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection before invoking `read` when the external
+    /// descriptor or its owner-joined storage is malformed.
+    pub fn with_pid<R>(
+        &self,
+        read: impl for<'identity> FnOnce(&'identity Pid) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let Some(descriptor) = self.external_descriptor()? else {
+            return Ok(None);
+        };
+        match descriptor {
+            ResidentDescriptorView::Pid(descriptor) => Ok(Some(read(&descriptor.identity))),
+            ResidentDescriptorView::Ref(_)
+            | ResidentDescriptorView::MagicRef(_)
+            | ResidentDescriptorView::BigInt(_)
+            | ResidentDescriptorView::Float(_)
+            | ResidentDescriptorView::Port(_)
+            | ResidentDescriptorView::Resource(_)
+            | ResidentDescriptorView::FlatMap(_)
+            | ResidentDescriptorView::BinaryLease(_)
+            | ResidentDescriptorView::MatchContext(_)
+            | ResidentDescriptorView::NativeRecord(_) => Ok(None),
+        }
+    }
+
+    pub(super) fn external_descriptor(
+        &self,
+    ) -> Result<Option<ResidentDescriptorView<'_>>, RegionSetTermProjectionRejection> {
+        let DecodedExecutionWord::External(reference) = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Ok(None);
+        };
+        let opened;
+        let source = match self.source {
+            Some(source) => source,
+            None => {
+                // Standalone views retain their original complete-source
+                // opening and its refusal precedence.
+                opened = LiveB5Source::open(self.owner)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                &opened
+            }
+        };
+        source
+            .validate_external(reference, RelocationWordLocation::Root(0))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let one_based_slot = NonZeroU32::new(reference.owner_slot())
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let qualified = self
+            .owner
+            .descriptor_reference_in_source(one_based_slot, Some(source))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        self.owner
+            .project_descriptor_in_source(qualified, Some(source))
+            .map(Some)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)
+    }
+
+    pub(super) fn tuple_element_word(
+        &self,
+        index: usize,
+    ) -> Result<Option<ExecutionWord>, RegionSetTermProjectionRejection> {
+        let decoded = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let DecodedExecutionWord::Direct(reference) = decoded else {
+            return Ok(None);
+        };
+        if reference.kind() != DirectKind::Boxed {
+            return Ok(None);
+        }
+        self.with_published_source(|source| {
+            let Some((space, start, arity)) = self.direct_tuple_in_source(source, reference)?
+            else {
+                return Ok(None);
+            };
+            if index >= arity {
+                return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
+                    index,
+                    arity,
+                });
+            }
+            source
+                .word(space, start + 1 + index)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                .decode_execution()
+                .map(Some)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)
+        })
+    }
+
+    pub(super) fn detached_message_role(
+        &self,
+    ) -> Result<RegionSetDetachedMessageRolePlan, RegionSetTermProjectionRejection> {
+        match self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            DecodedExecutionWord::Small(value) => Ok(RegionSetDetachedMessageRolePlan::Inline(
+                DetachedInlineTerm::Small(value),
+            )),
+            DecodedExecutionWord::Atom(index) => {
+                let atom = crate::atom_registry::resolve(index)
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                    .atom_index()
+                    .clone();
+                Ok(RegionSetDetachedMessageRolePlan::Inline(
+                    DetachedInlineTerm::Atom(atom),
+                ))
+            }
+            DecodedExecutionWord::Nil => Ok(RegionSetDetachedMessageRolePlan::Inline(
+                DetachedInlineTerm::Nil,
+            )),
+            DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => {
+                Ok(RegionSetDetachedMessageRolePlan::Compound(self.word))
+            }
+            DecodedExecutionWord::NonValue => {
+                Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+            }
+        }
+    }
+
+    /// Prepare a cons for an immediate Store key or value without importing
+    /// an immutable graph. Admitted roots are the exact map and accumulator.
+    /// Noninline selections retain the ordinary snapshot import path.
+    #[doc(hidden)]
+    pub fn prepare_persistent_map_inline_snapshot_plan(
+        &self,
+        checkpoint: RegionSetPersistentMapSnapshotCheckpoint,
+        role: RegionSetPersistentMapSnapshotRole,
+        mut charge: impl FnMut(usize),
+    ) -> Result<
+        Option<(
+            PreparedTermBuildPlan,
+            RegionSetPersistentMapSnapshotCheckpoint,
+        )>,
+        RegionSetTermProjectionRejection,
+    > {
+        if role == RegionSetPersistentMapSnapshotRole::Association {
+            return Ok(None);
+        }
+        // Qualification and decoding are charged even when selection refuses.
+        charge(8);
+        self.with_published_source(|source| {
+            let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+            let DecodedExecutionWord::External(reference) =
+                self.word.decode().map_err(|_| malformed())?
+            else {
+                return Err(malformed());
+            };
+            if reference.kind() != ExternalKind::Boxed || reference.word_offset() != 0 {
+                return Err(malformed());
+            }
+            source
+                .validate_external(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| malformed())?;
+            let slot = NonZeroU32::new(reference.owner_slot()).ok_or_else(malformed)?;
+            let qualified = self
+                .owner
+                .descriptor_reference_in_source(slot, Some(source))
+                .map_err(|_| malformed())?;
+            let descriptor = self
+                .owner
+                .project_hamt_descriptor_in_source(qualified, Some(source))
+                .map_err(|_| malformed())?;
+            descriptor
+                .validate_vm(source.marker())
+                .map_err(|_| malformed())?;
+            let route_work = match checkpoint.inner {
+                PersistentMapSnapshotCheckpoint::Flat { .. } => 32,
+                PersistentMapSnapshotCheckpoint::Hamt(_) => {
+                    OtpHamtCursorCheckpoint::snapshot_route_work_bound()
+                }
+                // Ready Store entries retain normalized current-entry checkpoints.
+                PersistentMapSnapshotCheckpoint::Initial
+                | PersistentMapSnapshotCheckpoint::Complete { .. } => {
+                    return Err(malformed());
+                }
+            };
+            let selection = match descriptor.store.representation_snapshot_borrowed_entry(
+                checkpoint.inner,
+                PersistentMapSnapshotDirection::Forward,
+            ) {
+                Ok(selection) => selection,
+                Err(failure) => {
+                    let collision =
+                        if matches!(checkpoint.inner, PersistentMapSnapshotCheckpoint::Hamt(_)) {
+                            OtpHamtCursorCheckpoint::snapshot_collision_work_bound()
+                        } else {
+                            0
+                        };
+                    charge(route_work + collision);
+                    return Err(map_live_semantic_rejection(failure));
+                }
+            };
+            let PersistentMapSnapshotBorrowedSelection::Selected {
+                key,
+                value,
+                checkpoint: observed,
+                next_checkpoint,
+                ..
+            } = selection
+            else {
+                charge(route_work);
+                return Ok(None);
+            };
+            let collision_endpoint = |checkpoint| match checkpoint {
+                PersistentMapSnapshotCheckpoint::Hamt(checkpoint) => {
+                    checkpoint.snapshot_is_collision().map_err(|_| malformed())
+                }
+                _ => Ok(false),
+            };
+            let collision = match (
+                collision_endpoint(observed),
+                collision_endpoint(next_checkpoint),
+            ) {
+                (Ok(current), Ok(next)) => current || next,
+                _ => {
+                    charge(route_work + OtpHamtCursorCheckpoint::snapshot_collision_work_bound());
+                    return Err(malformed());
+                }
+            };
+            charge(
+                route_work
+                    + if collision {
+                        OtpHamtCursorCheckpoint::snapshot_collision_work_bound()
+                    } else {
+                        0
+                    },
+            );
+            if observed != checkpoint.inner {
+                return Err(malformed());
+            }
+            let selected = match role {
+                RegionSetPersistentMapSnapshotRole::Key => key,
+                RegionSetPersistentMapSnapshotRole::Value => value,
+                RegionSetPersistentMapSnapshotRole::Association => unreachable!(),
+            };
+            let Some(immediate) = selected.as_inline() else {
+                return Ok(None);
+            };
+            let plan = PreparedTermBuildPlan::build(2, |builder, roots| {
+                let item = if let Some(value) = immediate.as_small() {
+                    builder.small(value)?
+                } else if let Some(atom) = immediate.as_atom() {
+                    builder.atom(atom.clone())?
+                } else if immediate.is_nil() {
+                    builder.nil()?
+                } else {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                };
+                let accumulator = builder.existing(
+                    roots
+                        .get(1)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let output = builder.cons(item, accumulator)?;
+                builder.select_result(output)
+            })
+            .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+            Ok(Some((
+                plan,
+                RegionSetPersistentMapSnapshotCheckpoint {
+                    inner: next_checkpoint,
+                },
+            )))
+        })
+    }
+
+    fn with_published_source<R>(
+        &self,
+        read: impl FnOnce(&LiveB5Source<'_>) -> Result<R, RegionSetTermProjectionRejection>,
+    ) -> Result<R, RegionSetTermProjectionRejection> {
+        if let Some(source) = self.source {
+            read(source)
+        } else {
+            let source = LiveB5Source::open_region_set_detach(self.owner)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            read(&source)
+        }
+    }
+
+    fn direct_tuple_in_source(
+        &self,
+        source: &LiveB5Source<'_>,
+        reference: DirectReference,
+    ) -> Result<Option<(DirectSpace, usize, usize)>, RegionSetTermProjectionRejection> {
+        // The caller decodes this same immutable view before lending its source.
+        // Exact owner coordinates and the current header remain qualified below.
+        if reference.kind() != DirectKind::Boxed {
+            return Ok(None);
+        }
+        let (space, start, kind) = source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if kind != DirectKind::Boxed {
+            return Ok(None);
+        }
+        let header = match source
+            .word(space, start)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            .decode_control()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            ObjectStorageControl::Header(header) if header.kind() == ObjectKind::Tuple => header,
+            _ => return Ok(None),
+        };
+        let arity = usize::try_from(header.payload_words())
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        Ok(Some((space, start, arity)))
+    }
+}
