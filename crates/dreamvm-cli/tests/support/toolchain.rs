@@ -1,0 +1,199 @@
+//! Toolchain discovery and the pinned reference programs.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use dreamvm_test_toolchain::{ElixirInstallation, OtpInstallation};
+
+/// The pinned C BEAM installation for an optional differential, or `None`
+/// (after one SKIP line) when no OTP is installed.
+///
+/// A selected-but-wrong installation panics rather than skips: a wrong
+/// release, DREAM answering as the oracle, or a bad `DREAM_OTP_ROOT`. A test
+/// that must run (rather than skip) calls `.expect(..)` on the result; there
+/// is one policy and "required" is the caller's.
+pub fn canonical_otp() -> Option<OtpInstallation> {
+    let otp = match std::env::var_os("DREAM_OTP_ROOT") {
+        Some(root) => OtpInstallation::from_root(root)
+            .unwrap_or_else(|error| panic!("invalid DREAM_OTP_ROOT: {error}")),
+        None => match OtpInstallation::discover() {
+            Ok(otp) => otp,
+            Err(error) if error.is_absent() => {
+                eprintln!("SKIP: {error}");
+                return None;
+            }
+            Err(error) => panic!("OTP discovery failed: {error}"),
+        },
+    };
+    otp.require_pinned_version()
+        .unwrap_or_else(|error| panic!("oracle must be the workspace OTP pin: {error}"));
+    otp.require_canonical_beam()
+        .unwrap_or_else(|error| panic!("oracle must be C BEAM: {error}"));
+    for tool in ["erl", "escript"] {
+        otp.executable(tool)
+            .unwrap_or_else(|error| panic!("invalid selected OTP installation: {error}"));
+    }
+    otp.ebin_dirs()
+        .unwrap_or_else(|error| panic!("invalid selected OTP installation: {error}"));
+    Some(otp)
+}
+
+/// The root of [`canonical_otp`].
+pub fn otp_root() -> Option<PathBuf> {
+    canonical_otp().map(|otp| otp.root().to_path_buf())
+}
+
+/// Write each `(module, source)` as `<module>.erl` in `out_dir` and compile
+/// them with one pinned `erlc` run.
+pub fn erlc(erlc: &Path, out_dir: &Path, sources: &[(&str, &str)]) {
+    let paths: Vec<PathBuf> = sources
+        .iter()
+        .map(|(module, source)| {
+            let path = out_dir.join(format!("{module}.erl"));
+            std::fs::write(&path, source)
+                .unwrap_or_else(|error| panic!("write {module} source: {error}"));
+            path
+        })
+        .collect();
+    let output = Command::new(erlc)
+        .arg("-o")
+        .arg(out_dir)
+        .args(&paths)
+        .output()
+        .expect("run pinned erlc");
+    assert!(
+        output.status.success(),
+        "pinned erlc failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Discover the Elixir installation used by an optional differential test.
+pub fn elixir_root() -> Option<PathBuf> {
+    let installation = if let Some(root) = std::env::var_os("DREAM_ELIXIR_ROOT") {
+        ElixirInstallation::from_root(root)
+            .unwrap_or_else(|error| panic!("invalid DREAM_ELIXIR_ROOT: {error}"))
+    } else {
+        match ElixirInstallation::discover() {
+            Ok(installation) => installation,
+            Err(error) => {
+                eprintln!("SKIP: {error}");
+                return None;
+            }
+        }
+    };
+    installation
+        .ebin_dirs()
+        .unwrap_or_else(|error| panic!("invalid selected Elixir installation: {error}"));
+    for executable in ["elixir", "mix"] {
+        tool_bin(installation.root(), executable);
+    }
+    Some(installation.root().to_path_buf())
+}
+
+/// Resolve a required executable inside a selected toolchain root.
+pub fn tool_bin(root: &Path, name: &str) -> PathBuf {
+    let path = root.join("bin").join(name);
+    assert!(
+        path.is_file(),
+        "selected toolchain root {} has no bin/{name}",
+        root.display()
+    );
+    path
+}
+
+/// Put a selected toolchain's `bin` directory first on `PATH`.
+///
+/// Some OTP launchers find sibling programs such as `erlexec` through
+/// `PATH`. Keeping the selected installation first prevents an ambient OTP
+/// installation from being mixed into a differential run.
+pub fn toolchain_path(root: &Path) -> std::ffi::OsString {
+    toolchains_path(&[root])
+}
+
+/// Put several selected toolchains' `bin` directories first on `PATH`.
+///
+/// Roots retain their input order. This matters for Elixir launchers, which
+/// find `erl` through `PATH`: callers can select the OTP installation first,
+/// then the matching Elixir installation, without relying on an ambient mise
+/// activation.
+pub fn toolchains_path(roots: &[&Path]) -> std::ffi::OsString {
+    let existing = std::env::var_os("PATH").unwrap_or_default();
+    let mut parts = roots
+        .iter()
+        .map(|root| root.join("bin"))
+        .collect::<Vec<_>>();
+    parts.extend(std::env::split_paths(&existing));
+    std::env::join_paths(parts).expect("join toolchain PATH")
+}
+
+/// Discover the Python 3 interpreter used by optional PTY tests.
+///
+/// An explicit `PYTHON3` path is a selection, not a hint, so a bad override
+/// fails loudly. Without an override, an unavailable interpreter produces one
+/// actionable skip reason.
+pub fn python3() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PYTHON3") {
+        let path = PathBuf::from(path);
+        assert!(
+            path.is_file(),
+            "PYTHON3 selects a missing executable: {}",
+            path.display()
+        );
+        return Some(path);
+    }
+
+    let path = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|directory| directory.join("python3"))
+            .find(|candidate| candidate.is_file())
+    });
+    if path.is_none() {
+        eprintln!("SKIP: python3 is unavailable; install Python 3 or set PYTHON3");
+    }
+    path
+}
+
+/// The `dreamvm` CLI binary under test. Only resolvable from a
+/// `dreamvm-cli` integration test (Cargo sets `CARGO_BIN_EXE_dreamvm` for
+/// the package that builds that binary target).
+pub fn dream_bin() -> PathBuf {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
+    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
+    bin
+}
+
+/// Run `escript <script> <args...>` under the given OTP root, returning
+/// combined stdout+stderr (escript's warnings and a script's own output both
+/// matter to a differential assertion, so callers get both streams joined).
+pub fn run_otp_escript(otp_root: &Path, script: &Path, args: &[&str]) -> String {
+    let out = Command::new(tool_bin(otp_root, "escript"))
+        .arg(script)
+        .args(args)
+        .output()
+        .expect("spawn OTP escript");
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// Run `dreamvm escript <script> <args...>` against the given OTP root
+/// (DREAM consumes the OTP stdlib `.beam`s from `DREAM_OTP_ROOT`), returning
+/// combined stdout+stderr.
+pub fn run_dream_escript(otp_root: &Path, script: &Path, args: &[&str]) -> String {
+    let out = Command::new(dream_bin())
+        .arg("escript")
+        .arg(script)
+        .args(args)
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("RUST_LOG", "off")
+        .output()
+        .expect("spawn dreamvm escript");
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}

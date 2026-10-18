@@ -2,56 +2,12 @@
 //! children: drain pipes while the child runs, reap its whole process group,
 //! and report a deadline as a deadline.
 
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
-struct Run {
-    stdout: String,
-    stderr: String,
-    code: i32,
-    timed_out: bool,
-    elapsed: Duration,
-}
+mod support;
 
-impl Run {
-    fn code(&self) -> i32 {
-        self.code
-    }
-}
-
-// Verbatim shape of the per-file runner the fleet copied (undrained pipes,
-// direct-child kill only), kept here until the shared runner replaces it so the
-// tests below can be seen failing against the defect they pin.
-fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
-    let start = Instant::now();
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
-
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll bounded command") {
-            Some(_) => break,
-            None if start.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
-
-    let out = child.wait_with_output().expect("collect bounded command");
-    Run {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        code: out.status.code().unwrap_or(-1),
-        timed_out,
-        elapsed: start.elapsed(),
-    }
-}
+use support::run_bounded;
 
 fn sh(script: &str) -> Command {
     let mut command = Command::new("sh");
