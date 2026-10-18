@@ -1145,6 +1145,13 @@ impl PortTable {
         use crate::ResidentPortCommandError as Error;
         use SelectedPortSendBusyAdmission as Admission;
         let id = self.require_local_port(port).map_err(|_| Error::Badarg)?;
+        if let Some(ClassicPortSeat::Live { resource, .. }) = self.classic_ports.get(&id) {
+            return Ok(match resource.selected_busy_output() {
+                None => Admission::NotBusy,
+                Some(_) if nosuspend => Admission::NoSuspend,
+                Some(busy) => Admission::Drain(Box::pin(busy.drained())),
+            });
+        }
         let Some(original) = self.ports.get(&id) else {
             return Ok(Admission::NotBusy);
         };

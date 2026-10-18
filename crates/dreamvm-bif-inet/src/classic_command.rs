@@ -198,7 +198,13 @@ impl PreparedClassicTcpCommand {
         let Some(start) = self.caller_tag_end else {
             return Ok(());
         };
-        let TcpCommandBacking::Connected { inner, packet, .. } = &self.backing else {
+        let TcpCommandBacking::Connected {
+            inner,
+            packet,
+            timeout_ms,
+            ..
+        } = &self.backing
+        else {
             return Ok(());
         };
         let body = &self.command[start..];
@@ -215,7 +221,11 @@ impl PreparedClassicTcpCommand {
             payload.extend_from_slice(&length[length.len() - header..]);
         }
         payload.extend_from_slice(body);
-        self.sending = Some(PreparedClassicSocketSend::prepare(inner.clone(), payload));
+        self.sending = Some(PreparedClassicSocketSend::prepare(
+            inner.clone(),
+            payload,
+            *timeout_ms == Some(0),
+        ));
         Ok(())
     }
     async fn run(self) -> ClassicDriverCommandDisposition {

@@ -413,13 +413,13 @@ pub(crate) struct SocketInner {
 ///
 /// Revocation receipt shared by the original ordinary output holders.
 #[derive(Debug, Default)]
-pub(super) struct SocketOutputCohort {
+pub(crate) struct SocketOutputCohort {
     revoked: std::sync::atomic::AtomicBool,
-    changed: tokio::sync::Notify,
+    pub(crate) changed: tokio::sync::Notify,
 }
 
 impl SocketOutputCohort {
-    fn is_revoked(&self) -> bool {
+    pub(crate) fn is_revoked(&self) -> bool {
         self.revoked.load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -475,6 +475,7 @@ impl PreparedSocketOutputClear {
                 return;
             }
             let old = std::mem::replace(&mut history.output_cohort, self.next);
+            history.output_busy = false;
             // The same history lock also fences every synchronous ordinary
             // syscall. A ready write arm cannot bypass this revocation.
             old.revoked
@@ -506,12 +507,22 @@ struct PendingSocketSend {
     socket: Option<Arc<SocketDescriptor>>,
     remaining: u64,
     cohort: Arc<SocketOutputCohort>,
-    wait_for_low: bool,
+    had_pending: bool,
+    reply: ClassicSendReply,
+    options: Option<Arc<std::sync::Mutex<SoftOpts>>>,
+}
+
+#[derive(Clone, Copy)]
+enum ClassicSendReply {
+    Immediate,
+    LowWatermark,
+    Timeout,
 }
 
 #[derive(Default)]
 struct PendingOutputDrain {
     retired: Option<crate::socket_descriptor::QueuedWriteRetirement>,
+    wake: Option<Arc<SocketOutputCohort>>,
     deferred: Option<PreparedDeferredShutdown>,
     first: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
     batches: Option<Vec<stats::OutputSubscriptionBatch>>,
@@ -526,15 +537,33 @@ impl PendingOutputDrain {
         // Clear all custody before effects: finish may unwind, and Drop must
         // not repeat a notice or run another effect during that unwind.
         let retired = self.retired.take();
+        let wake = self.wake.take();
         let deferred = self.deferred.take();
         let first = self.first.take();
         let batches = self.batches.take();
         let incident =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retired))).err();
+        let wake_incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(wake) = wake {
+                wake.changed.notify_waiters();
+            }
+        }))
+        .err();
         let later = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             publish_output_drain(deferred, first, batches);
         }))
         .err();
+        let incident = match (incident, wake_incident) {
+            (Some(first), Some(later)) => {
+                if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(later)))
+                {
+                    std::mem::forget(secondary);
+                }
+                Some(first)
+            }
+            (first, later) => first.or(later),
+        };
         match (incident, later) {
             (Some(incident), Some(later)) => {
                 if let Err(secondary) =
@@ -558,20 +587,26 @@ impl Drop for PendingOutputDrain {
 
 impl PendingSocketSend {
     fn admit(inner: &SocketInner, bytes: usize) -> Result<Self, std::io::Error> {
-        Self::admit_from_stats(
+        let mut pending = Self::admit_from_stats(
             Arc::clone(&inner.stats),
             Some(Arc::clone(&inner.socket_fd)),
             bytes,
             None,
-        )
+        )?;
+        pending.options = Some(Arc::clone(&inner.soft_opts));
+        Ok(pending)
     }
 
-    fn admit_classic(inner: &SocketInner, bytes: usize) -> Result<Self, std::io::Error> {
+    fn admit_classic(
+        inner: &SocketInner,
+        bytes: usize,
+        timeout_zero: bool,
+    ) -> Result<Self, std::io::Error> {
         Self::admit_from_stats(
             Arc::clone(&inner.stats),
             Some(Arc::clone(&inner.socket_fd)),
             bytes,
-            Some(&inner.soft_opts),
+            Some((&inner.soft_opts, timeout_zero)),
         )
     }
 
@@ -584,7 +619,7 @@ impl PendingSocketSend {
         stats: Arc<SocketStats>,
         socket: Option<Arc<SocketDescriptor>>,
         bytes: usize,
-        options: Option<&std::sync::Mutex<SoftOpts>>,
+        options: Option<(&Arc<std::sync::Mutex<SoftOpts>>, bool)>,
     ) -> Result<Self, std::io::Error> {
         let bytes =
             u64::try_from(bytes).map_err(|_| std::io::Error::other("send backlog overflow"))?;
@@ -603,11 +638,21 @@ impl PendingSocketSend {
         // inet_output_count precedes the queue/write attempt, including framed
         // header bytes and accepted zero-length output.
         stats.record_send_locked(&mut history, bytes as usize);
-        let wait_for_low = previous != 0
-            && options.is_some_and(|options| {
+        let reply = if previous != 0
+            && options.is_some_and(|(options, _)| {
                 let options = options.lock().expect("soft options mutex poisoned");
                 previous + bytes >= u64::from(options.high_watermark)
-            });
+            }) {
+            if options.is_some_and(|(_, zero)| zero) {
+                // tcp_sendv enqueues, then replies timeout without setting busy.
+                ClassicSendReply::Timeout
+            } else {
+                history.output_busy = true;
+                ClassicSendReply::LowWatermark
+            }
+        } else {
+            ClassicSendReply::Immediate
+        };
         let cohort = history.output_cohort.clone();
         drop(history);
         Ok(Self {
@@ -615,7 +660,9 @@ impl PendingSocketSend {
             socket,
             remaining: bytes,
             cohort,
-            wait_for_low,
+            had_pending: previous != 0,
+            reply,
+            options: options.map(|(options, _)| Arc::clone(options)),
         })
     }
     fn written(&mut self, bytes: usize) -> bool {
@@ -647,6 +694,7 @@ impl PendingSocketSend {
             .stats
             .pending_send
             .fetch_sub(bytes, std::sync::atomic::Ordering::SeqCst);
+        let wake = self.release_busy(&mut history, previous - bytes);
         let notices = if previous == bytes {
             if let Some(socket) = self.socket.as_ref() {
                 retired = socket.clear_queued_write();
@@ -664,12 +712,36 @@ impl PendingSocketSend {
             true,
             PendingOutputDrain {
                 retired,
+                wake,
                 deferred: notices.0,
                 first: notices.1,
                 batches: notices.2,
             },
         )
     }
+    fn release_busy(
+        &self,
+        history: &mut stats::SocketStatsHistory,
+        remaining: u64,
+    ) -> Option<Arc<SocketOutputCohort>> {
+        if history.output_busy
+            && self.options.as_ref().is_some_and(|options| {
+                remaining
+                    <= u64::from(
+                        options
+                            .lock()
+                            .expect("soft options mutex poisoned")
+                            .low_watermark,
+                    )
+            })
+        {
+            history.output_busy = false;
+            Some(Arc::clone(&self.cohort))
+        } else {
+            None
+        }
+    }
+
     fn preflight(&self, inner: &SocketInner) -> Result<bool, std::io::Error> {
         let history = self
             .stats
@@ -770,6 +842,7 @@ impl Drop for PendingSocketSend {
             .pending_send
             .fetch_sub(remaining, std::sync::atomic::Ordering::SeqCst);
         self.remaining = 0;
+        let wake = self.release_busy(&mut history, previous - remaining);
         let notices = if previous == remaining {
             if remaining != 0
                 && let Some(socket) = self.socket.as_ref()
@@ -785,8 +858,14 @@ impl Drop for PendingSocketSend {
             (None, None, None)
         };
         drop(history);
-        drop(retired);
-        publish_output_drain(notices.0, notices.1, notices.2);
+        PendingOutputDrain {
+            retired,
+            wake,
+            deferred: notices.0,
+            first: notices.1,
+            batches: notices.2,
+        }
+        .finish();
     }
 }
 

@@ -2141,10 +2141,18 @@ serialization position. Native Resource sends retain physical-completion
 semantics. Deferred empty-output effects retire independently of selected
 waker destruction under the existing first-incident containment discipline.
 
-This remains an incomplete consumer checkpoint: classic Port busy admission,
-explicit zero-timeout disposition and the complete CONNECT differential are
-not qualified by the focused real-socket admission laws. The original full
-role/token/timer/output boundary remains open.
+Classic Port busy admission now reads the original send-history state before
+flattening command data. Its drain future arms the same output-cohort and
+close notifications before checking the durable busy state. Queue admission
+samples the original shared high watermark; actual drain samples its current
+low watermark. A high-watermark append with zero send timeout returns timeout
+without setting busy or attempting a physical write. Native Resource sends
+continue to wait for physical completion.
+
+The complete CONNECT differential and FDOPEN's distinction between driver
+state BUSY and the Port busy flag remain unqualified by these real-socket
+admission laws. The original full role/token/timer/output boundary remains
+open.
 
 Ordinary output cancellation can revoke the current cohort under the same
 SocketStats history that admits its pending-byte total. A prepared clear

@@ -6,14 +6,15 @@ use super::*;
 // serializes counters and preadmitted output-empty associations. Notice
 // publication and wake callbacks run only after releasing this lock.
 #[derive(Debug, Default)]
-pub(super) struct SocketStatsHistory {
+pub(crate) struct SocketStatsHistory {
     recv_avg: f64,
     recv_dvi: f64,
     send_avg: f64,
     pub(super) deferred_shutdown: Option<PreparedDeferredShutdown>,
     pub(super) empty_out_first: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
     pub(super) empty_out_batches: Option<Vec<OutputSubscriptionBatch>>,
-    pub(super) output_cohort: Arc<SocketOutputCohort>,
+    pub(crate) output_cohort: Arc<SocketOutputCohort>,
+    pub(crate) output_busy: bool,
 }
 
 // Original weak resource avoids a Stats -> SocketInner -> Stats ownership cycle.
@@ -333,7 +334,7 @@ pub(super) fn publish_empty_out_notices(
 /// atomics remain the compatibility projections used by existing observers.
 #[derive(Debug)]
 pub(crate) struct SocketStats {
-    pub(super) history: std::sync::Mutex<SocketStatsHistory>,
+    pub(crate) history: std::sync::Mutex<SocketStatsHistory>,
     pub(super) pending_send: std::sync::atomic::AtomicU64,
     io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     pub(crate) recv_oct: std::sync::atomic::AtomicU64,

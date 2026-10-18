@@ -11,6 +11,7 @@ pub(crate) struct PreparedClassicSocketSend {
     inner: SocketInner,
     data: Vec<u8>,
     writer: WriterLoan,
+    timeout_zero: bool,
     admitted: Option<ClassicSocketSendAdmission>,
 }
 
@@ -24,12 +25,13 @@ struct ClassicSocketSendAdmission {
 }
 
 impl PreparedClassicSocketSend {
-    pub(crate) fn prepare(inner: SocketInner, data: Vec<u8>) -> Self {
+    pub(crate) fn prepare(inner: SocketInner, data: Vec<u8>, timeout_zero: bool) -> Self {
         let writer = Box::pin(Arc::clone(&inner.write_half).lock_owned());
         Self {
             inner,
             data,
             writer,
+            timeout_zero,
             admitted: None,
         }
     }
@@ -54,6 +56,7 @@ impl PreparedClassicSocketSend {
             admission.pending = Some(PendingSocketSend::admit_classic(
                 &self.inner,
                 self.data.len(),
+                self.timeout_zero,
             )?);
             // This typed poll only registers the original Tokio FIFO mutex
             // position. It does not poll an arbitrary callback or reactor.
@@ -63,6 +66,10 @@ impl PreparedClassicSocketSend {
             };
             admission.half = Some(half);
             let pending = admission.pending.as_mut().expect("same admitted output");
+            if pending.had_pending {
+                // tcp_sendv appends to an existing driver queue without a syscall.
+                return Ok(());
+            }
             if !pending.preflight(&self.inner)? {
                 return Ok(());
             }
@@ -130,21 +137,22 @@ impl PreparedClassicSocketSend {
             return Err(error);
         }
         let pending = admission.pending.as_ref().expect("same admitted output");
-        let waits_for_low = pending.wait_for_low;
+        let reply = pending.reply;
         self.admitted = Some(admission);
-        if !waits_for_low {
-            return Ok(());
+        match reply {
+            ClassicSendReply::Immediate => return Ok(()),
+            ClassicSendReply::Timeout => return Err(std::io::ErrorKind::TimedOut.into()),
+            ClassicSendReply::LowWatermark => {}
         }
         loop {
             let pending = self.admitted.as_ref().unwrap().pending.as_ref().unwrap();
-            let low = self
-                .inner
-                .soft_opts
+            let busy = pending
+                .stats
+                .history
                 .lock()
-                .expect("soft options mutex poisoned")
-                .low_watermark;
-            if pending.cohort.is_revoked() || pending.stats.pending_output_bytes() <= u64::from(low)
-            {
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .output_busy;
+            if pending.cohort.is_revoked() || !busy {
                 return Ok(());
             }
             match self.step().await {
@@ -258,7 +266,8 @@ mod tests {
             }
         }
         drop(writer);
-        let mut command = PreparedClassicSocketSend::prepare(inner.clone(), b"alive".to_vec());
+        let mut command =
+            PreparedClassicSocketSend::prepare(inner.clone(), b"alive".to_vec(), false);
         command.admit();
         tokio::time::timeout(Duration::from_secs(3), command.until_reply())
             .await
@@ -282,7 +291,10 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut tail = [0; 5];
-        peer.read_exact(&mut tail).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), peer.read_exact(&mut tail))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(&tail, b"alive");
     }
 
@@ -296,11 +308,15 @@ mod tests {
         });
         let inner = state.clone_inner();
         let held = Arc::clone(&inner.write_half).lock_owned().await;
-        let mut first = PreparedClassicSocketSend::prepare(inner.clone(), b"first".to_vec());
+        let mut first = PreparedClassicSocketSend::prepare(inner.clone(), b"first".to_vec(), false);
         first.admit();
-        let mut second = PreparedClassicSocketSend::prepare(inner.clone(), b"second".to_vec());
+        let mut second =
+            PreparedClassicSocketSend::prepare(inner.clone(), b"second".to_vec(), false);
         second.admit();
-        first.until_reply().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), first.until_reply())
+            .await
+            .unwrap()
+            .unwrap();
         let mut reply = Box::pin(second.until_reply());
         assert!(std::future::poll_fn(|cx| Poll::Ready(reply.as_mut().poll(cx).is_pending())).await);
         drop(held);
@@ -316,10 +332,60 @@ mod tests {
             inner.write_half.try_lock().is_err(),
             "low-water reply retains the same loan"
         );
-        second.finish().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), second.finish())
+            .await
+            .unwrap()
+            .unwrap();
         let mut bytes = [0; 11];
-        peer.read_exact(&mut bytes).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), peer.read_exact(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(&bytes, b"firstsecond");
         assert_eq!(inner.stats.pending_output_bytes(), 0);
+    }
+    #[tokio::test]
+    async fn zero_timeout_enqueues_without_busy_or_physical_attempt() {
+        let (sender, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let state = socket(sender);
+        state.update_soft_opts(|options| {
+            options.high_watermark = 1;
+            options.low_watermark = 0;
+        });
+        let inner = state.clone_inner();
+        let held = Arc::clone(&inner.write_half).lock_owned().await;
+        let mut first = PreparedClassicSocketSend::prepare(inner.clone(), b"a".to_vec(), false);
+        first.admit();
+        let mut second = PreparedClassicSocketSend::prepare(inner.clone(), b"b".to_vec(), true);
+        second.admit();
+        assert!(!inner.stats.history.lock().unwrap().output_busy);
+        let reply = tokio::time::timeout(Duration::from_secs(3), second.until_reply())
+            .await
+            .unwrap();
+        assert_eq!(reply.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(inner.stats.pending_output_bytes(), 2);
+        let mut bytes = [0; 2];
+        assert!(
+            peer.try_read(&mut bytes)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        tokio::time::timeout(Duration::from_secs(3), first.until_reply())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(3), first.finish())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), second.finish())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), peer.read_exact(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&bytes, b"ab");
     }
 }

@@ -6,7 +6,8 @@ pub(crate) use dreamvm_node_substrate::selected_port_home::{
 use std::sync::Arc;
 
 /// The same dormant worker latch as selected OS port commands. Dropping an
-/// unpublished latch leaves the worker to retire original sources offlease.
+/// unpublished latch retires its owned source at the existing offlease owner.
+/// A failed start returns that same admitted command for contained retirement.
 pub(crate) struct PreparedClassicDatagramCallback {
     start: Option<tokio::sync::oneshot::Sender<dreamvm_bif_inet::PreparedClassicDriverCommand>>,
     command: Option<dreamvm_bif_inet::PreparedClassicDriverCommand>,
@@ -17,11 +18,17 @@ impl PreparedClassicDatagramCallback {
     pub(crate) fn commit(mut self) {
         let mut command = self.command.take().expect("one original callback source");
         command.admit_callback();
-        let _ = self
+        if let Err(command) = self
             .start
             .take()
             .expect("one original callback latch")
-            .send(command);
+            .send(command)
+        {
+            // commit is called inside the original offlease containment. This
+            // retains any accepted prefix/accounting and retires its same
+            // pending output, selected wait and captured notices once.
+            drop(command);
+        }
     }
 }
 

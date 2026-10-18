@@ -112,14 +112,13 @@ pub struct SoftOpts {
     /// Zero selects port output; any nonzero raw word selects term output.
     /// Typed option setters publish only zero or one. Default `term`.
     pub deliver_term: i32,
-    /// `{high_watermark, N}` -- send-queue high watermark. Store-only against a
-    /// tokio stream (DREAM does not model the driver's busy-port flow control).
-    /// Default 8192, matching the inet driver.
+    /// `{high_watermark, N}`: canonical classic output enters busy on an
+    /// already nonempty queue at or above this limit. Default 8192.
     ///
     /// OTP: `INET_LOPT_TCP_HIWTRMRK` (`inet_drv.c`); default `INET_HIGH_WATERMARK`.
     pub high_watermark: u32,
-    /// `{low_watermark, N}` -- send-queue low watermark. Store-only; default
-    /// 4096, matching the inet driver.
+    /// `{low_watermark, N}`: canonical classic output releases busy when
+    /// its queue drains to this limit or below. Default 4096.
     ///
     /// OTP: `INET_LOPT_TCP_LOWTRMRK` (`inet_drv.c`); default `INET_LOW_WATERMARK`.
     pub low_watermark: u32,

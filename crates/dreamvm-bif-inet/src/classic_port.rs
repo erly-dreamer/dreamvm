@@ -226,7 +226,62 @@ impl PreparedClassicDatagramConnect {
     }
 }
 
+/// Original classic TCP busy observation, with no accepted command payload.
+#[doc(hidden)]
+pub struct ClassicTcpBusyOutput {
+    inner: crate::resource::SocketInner,
+    cohort: std::sync::Arc<crate::resource::SocketOutputCohort>,
+}
+
+impl ClassicTcpBusyOutput {
+    /// Wait for this same busy cohort to drain, close or be revoked.
+    pub async fn drained(self) {
+        loop {
+            let changed = self.cohort.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let closed = self.inner.shutdown.notified();
+            tokio::pin!(closed);
+            closed.as_mut().enable();
+            let busy = self
+                .inner
+                .stats
+                .history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .output_busy;
+            if !busy
+                || self.cohort.is_revoked()
+                || self.inner.closed.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return;
+            }
+            tokio::select! { () = &mut changed => {}, () = &mut closed => {} }
+        }
+    }
+}
+
 impl ClassicPortResource {
+    /// Capture only the original current TCP busy flag before command decoding.
+    #[must_use]
+    pub fn selected_busy_output(&self) -> Option<ClassicTcpBusyOutput> {
+        let ClassicResource::Connected(socket) = &self.resource else {
+            return None;
+        };
+        let inner = socket.with_value(SocketState::clone_inner).ok()?;
+        let history = inner
+            .stats
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !history.output_busy {
+            return None;
+        }
+        let cohort = std::sync::Arc::clone(&history.output_cohort);
+        drop(history);
+        Some(ClassicTcpBusyOutput { inner, cohort })
+    }
+
     /// Prepare linked UDP CONNECT without executing or resolving another socket.
     #[doc(hidden)]
     #[allow(
