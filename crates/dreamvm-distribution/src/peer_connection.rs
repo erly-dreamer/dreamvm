@@ -1340,7 +1340,7 @@ impl PeerConnection {
                 Some(Inbound::MonitorPName { .. }),
             ) => {
                 monitors
-                    .try_reserve_named_insert()
+                    .try_reserve_named_insert(ref_)
                     .map_err(|_| DistError::InboundStorageCapacity)?;
                 InboundRelationship::NamedMonitor {
                     reference: ref_.clone(),

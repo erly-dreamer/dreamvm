@@ -30,6 +30,8 @@ use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 use erly_erldist_tokio::{DistMessage, MonitorTarget};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
+#[cfg(feature = "indexed-inbound-monitors")]
+use std::collections::HashMap;
 use indexmap::IndexMap;
 use indexmap::{Equivalent, IndexSet};
 use rustc_hash::FxBuildHasher;
@@ -510,6 +512,15 @@ impl DistLinkTable {
 #[derive(Debug, Default)]
 pub struct DistMonitorTable {
     monitors: Vec<RemoteMonitorEntry>,
+    #[cfg(feature = "indexed-inbound-monitors")]
+    first_by_ref: HashMap<ErlRef, InboundMonitorRefIndex>,
+}
+
+#[cfg(feature = "indexed-inbound-monitors")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InboundMonitorRefIndex {
+    first: usize,
+    count: usize,
 }
 
 #[derive(Debug)]
@@ -533,6 +544,8 @@ impl DistMonitorTable {
 
     /// Record a monitor placed by `watcher_pid` on `local_pid` under `ref_`.
     pub fn insert(&mut self, ref_: ErlRef, local_pid: DreamPid, watcher_pid: ErlPid) {
+        #[cfg(feature = "indexed-inbound-monitors")]
+        let index = self.monitors.len();
         let wire_target = MonitorTarget::Pid(local_pid.to_erly());
         self.monitors.push(RemoteMonitorEntry {
             ref_,
@@ -540,13 +553,15 @@ impl DistMonitorTable {
             wire_target,
             remote_watcher: watcher_pid,
         });
+        #[cfg(feature = "indexed-inbound-monitors")]
+        Self::record_indexed_append(&mut self.first_by_ref, &self.monitors[index].ref_, index);
     }
 
-    /// Reserve the exact storage needed to insert one monitor without
-    /// allocating. An already-recorded reference is idempotent and needs no
-    /// additional seat. The return value records whether publication should
-    /// append an entry, so the exclusive caller need not repeat this scan at
-    /// its synchronous commit point.
+    /// Reserve the storage needed to insert one monitor before publication.
+    /// An already-recorded reference is idempotent and needs no additional
+    /// seat. The return value records whether publication should append an
+    /// entry, so the exclusive caller need not repeat this scan at its
+    /// synchronous commit point.
     pub(crate) fn try_reserve_insert(
         &mut self,
         ref_: &ErlRef,
@@ -554,6 +569,8 @@ impl DistMonitorTable {
         let should_insert = !self.contains(ref_);
         if should_insert {
             self.monitors.try_reserve(1)?;
+            #[cfg(feature = "indexed-inbound-monitors")]
+            self.first_by_ref.try_reserve(1)?;
         }
         Ok(should_insert)
     }
@@ -573,6 +590,10 @@ impl DistMonitorTable {
             return;
         }
         debug_assert!(self.monitors.len() < self.monitors.capacity());
+        #[cfg(feature = "indexed-inbound-monitors")]
+        debug_assert!(self.first_by_ref.len() < self.first_by_ref.capacity());
+        #[cfg(feature = "indexed-inbound-monitors")]
+        let index = self.monitors.len();
         let wire_target = MonitorTarget::Pid(local_pid.to_erly());
         self.monitors.push(RemoteMonitorEntry {
             ref_,
@@ -580,13 +601,25 @@ impl DistMonitorTable {
             wire_target,
             remote_watcher: watcher_pid,
         });
+        #[cfg(feature = "indexed-inbound-monitors")]
+        Self::record_indexed_append(
+            &mut self.first_by_ref,
+            &self.monitors[index].ref_,
+            index,
+        );
     }
 
     /// Reserve one registered-name monitor request without changing its order.
     pub(crate) fn try_reserve_named_insert(
         &mut self,
+        ref_: &ErlRef,
     ) -> Result<(), std::collections::TryReserveError> {
-        self.monitors.try_reserve(1)
+        self.monitors.try_reserve(1)?;
+        #[cfg(feature = "indexed-inbound-monitors")]
+        if !self.first_by_ref.contains_key(ref_) {
+            self.first_by_ref.try_reserve(1)?;
+        }
+        Ok(())
     }
 
     /// Commit one name monitor after reserving its reference seat.
@@ -597,42 +630,82 @@ impl DistMonitorTable {
         watcher_pid: ErlPid,
     ) {
         debug_assert!(self.monitors.len() < self.monitors.capacity());
+        #[cfg(feature = "indexed-inbound-monitors")]
+        debug_assert!(self.first_by_ref.contains_key(&ref_)
+            || self.first_by_ref.len() < self.first_by_ref.capacity());
+        #[cfg(feature = "indexed-inbound-monitors")]
+        let index = self.monitors.len();
         self.monitors.push(RemoteMonitorEntry {
             ref_,
             local_target: None,
             wire_target: MonitorTarget::Name(name),
             remote_watcher: watcher_pid,
         });
+        #[cfg(feature = "indexed-inbound-monitors")]
+        Self::record_indexed_append(
+            &mut self.first_by_ref,
+            &self.monitors[index].ref_,
+            index,
+        );
     }
 
     /// Record an inbound registered-name monitor before the scheduler resolves
     /// the name. The ref reserves the connection entry immediately, so a
     /// same-poll DEMONITOR_P can cancel it before name resolution completes.
     pub fn insert_named(&mut self, ref_: ErlRef, name: erly_symbols::Atom, watcher_pid: ErlPid) {
+        #[cfg(feature = "indexed-inbound-monitors")]
+        let index = self.monitors.len();
         self.monitors.push(RemoteMonitorEntry {
             ref_,
             local_target: None,
             wire_target: MonitorTarget::Name(name),
             remote_watcher: watcher_pid,
         });
+        #[cfg(feature = "indexed-inbound-monitors")]
+        Self::record_indexed_append(
+            &mut self.first_by_ref,
+            &self.monitors[index].ref_,
+            index,
+        );
     }
 
     /// Bind an unresolved name monitor to the process selected when MONITOR_P
     /// was applied. Returns false when the ref was already demonitored.
     pub fn bind_named(&mut self, ref_: &ErlRef, local_pid: DreamPid) -> bool {
-        let Some(entry) = self.monitors.iter_mut().find(|entry| &entry.ref_ == ref_) else {
-            return false;
-        };
-        if !matches!(entry.wire_target, MonitorTarget::Name(_)) {
-            return false;
+        #[cfg(feature = "indexed-inbound-monitors")]
+        {
+            let Some(index) = self.first_by_ref.get(ref_) else {
+                return false;
+            };
+            let Some(entry) = self.monitors.get_mut(index.first) else {
+                debug_assert!(false, "inbound monitor index points past the Vec");
+                return false;
+            };
+            debug_assert_eq!(&entry.ref_, ref_);
+            if !matches!(entry.wire_target, MonitorTarget::Name(_)) {
+                return false;
+            }
+            entry.local_target = Some(local_pid);
+            true
         }
-        entry.local_target = Some(local_pid);
-        true
+        #[cfg(not(feature = "indexed-inbound-monitors"))]
+        {
+            let Some(entry) = self.monitors.iter_mut().find(|entry| &entry.ref_ == ref_) else {
+                return false;
+            };
+            if !matches!(entry.wire_target, MonitorTarget::Name(_)) {
+                return false;
+            }
+            entry.local_target = Some(local_pid);
+            true
+        }
     }
 
     /// Remove a monitor by reference (e.g. on `DEMONITOR_P`).
     pub fn remove(&mut self, ref_: &ErlRef) {
         self.monitors.retain(|entry| &entry.ref_ != ref_);
+        #[cfg(feature = "indexed-inbound-monitors")]
+        self.rebuild_reference_index();
     }
 
     /// Remove every monitor entry whose monitored process is `local_pid`
@@ -644,11 +717,20 @@ impl DistMonitorTable {
                 .as_ref()
                 .is_none_or(|target| target != local_pid)
         });
+        #[cfg(feature = "indexed-inbound-monitors")]
+        self.rebuild_reference_index();
     }
 
     /// Whether the table holds a monitor under `ref_`.
     pub fn contains(&self, ref_: &ErlRef) -> bool {
-        self.monitors.iter().any(|entry| &entry.ref_ == ref_)
+        #[cfg(feature = "indexed-inbound-monitors")]
+        {
+            self.first_by_ref.contains_key(ref_)
+        }
+        #[cfg(not(feature = "indexed-inbound-monitors"))]
+        {
+            self.monitors.iter().any(|entry| &entry.ref_ == ref_)
+        }
     }
 
     /// The `DOP_MONITOR_P_EXIT` messages to send when `local_pid` exits.
@@ -723,8 +805,16 @@ impl DistMonitorTable {
         reason: EtfTerm,
         exit_payload: bool,
     ) -> Option<DistMessage> {
+        #[cfg(feature = "indexed-inbound-monitors")]
+        let (index, count) = self
+            .first_by_ref
+            .get(ref_)
+            .map(|entry| (entry.first, entry.count))?;
+        #[cfg(not(feature = "indexed-inbound-monitors"))]
         let index = self.monitors.iter().position(|entry| &entry.ref_ == ref_)?;
         let entry = self.monitors.swap_remove(index);
+        #[cfg(feature = "indexed-inbound-monitors")]
+        self.update_index_after_swap_remove(ref_, index, count);
         Some(monitor_exit_signal(
             exit_payload,
             entry.wire_target,
@@ -732,6 +822,115 @@ impl DistMonitorTable {
             entry.ref_,
             reason,
         ))
+    }
+
+    #[cfg(feature = "indexed-inbound-monitors")]
+    fn record_indexed_append(
+        first_by_ref: &mut HashMap<ErlRef, InboundMonitorRefIndex>,
+        ref_: &ErlRef,
+        index: usize,
+    ) {
+        if let Some(entry) = first_by_ref.get_mut(ref_) {
+            entry.count += 1;
+            debug_assert!(entry.first <= index);
+        } else {
+            first_by_ref.insert(
+                ref_.clone(),
+                InboundMonitorRefIndex {
+                    first: index,
+                    count: 1,
+                },
+            );
+        }
+    }
+
+    #[cfg(feature = "indexed-inbound-monitors")]
+    fn rebuild_reference_index(&mut self) {
+        self.first_by_ref.clear();
+        for (index, monitor) in self.monitors.iter().enumerate() {
+            Self::record_indexed_append(&mut self.first_by_ref, &monitor.ref_, index);
+        }
+        #[cfg(debug_assertions)]
+        self.debug_assert_reference_index_matches_rows();
+    }
+
+    #[cfg(feature = "indexed-inbound-monitors")]
+    fn update_index_after_swap_remove(
+        &mut self,
+        removed_ref: &ErlRef,
+        index: usize,
+        old_count: usize,
+    ) {
+        let new_len = self.monitors.len();
+        let moved_ref_is_removed = index < new_len && &self.monitors[index].ref_ == removed_ref;
+        if old_count == 1 {
+            let removed = self.first_by_ref.remove(removed_ref);
+            debug_assert!(removed.is_some());
+        } else {
+            let first = if moved_ref_is_removed {
+                index
+            } else {
+                self.monitors
+                    .iter()
+                    .position(|entry| &entry.ref_ == removed_ref)
+                    .expect("remaining duplicate monitor exists after first removal")
+            };
+            let entry = self
+                .first_by_ref
+                .get_mut(removed_ref)
+                .expect("duplicate monitor index remains present");
+            entry.first = first;
+            entry.count = old_count - 1;
+            #[cfg(debug_assertions)]
+                self.debug_assert_ref_index_matches_rows(removed_ref);
+        }
+
+        if index < new_len {
+            let moved_ref = &self.monitors[index].ref_;
+            if moved_ref != removed_ref {
+                let moved = self
+                    .first_by_ref
+                    .get_mut(moved_ref)
+                    .expect("the moved monitor ref remains indexed");
+                if moved.first > index {
+                    moved.first = index;
+                }
+                #[cfg(debug_assertions)]
+                self.debug_assert_ref_index_matches_rows(moved_ref);
+            }
+        }
+        #[cfg(debug_assertions)]
+        self.debug_assert_ref_index_matches_rows(removed_ref);
+    }
+
+    #[cfg(all(feature = "indexed-inbound-monitors", debug_assertions))]
+    fn debug_assert_ref_index_matches_rows(&self, ref_: &ErlRef) {
+        let first = self.monitors.iter().position(|entry| &entry.ref_ == ref_);
+        let count = self
+            .monitors
+            .iter()
+            .filter(|entry| &entry.ref_ == ref_)
+            .count();
+        match (self.first_by_ref.get(ref_), first) {
+            (Some(index), Some(first)) => {
+                debug_assert_eq!(index.first, first);
+                debug_assert_eq!(index.count, count);
+            }
+            (None, None) => {}
+            (index, first) => debug_assert!(
+                false,
+                "inbound monitor index disagrees with rows: {index:?}, {first:?}"
+            ),
+        }
+    }
+
+    #[cfg(all(feature = "indexed-inbound-monitors", debug_assertions))]
+    fn debug_assert_reference_index_matches_rows(&self) {
+        let mut actual = HashMap::with_capacity(self.first_by_ref.len());
+        for (index, monitor) in self.monitors.iter().enumerate() {
+            Self::record_indexed_append(&mut actual, &monitor.ref_, index);
+        }
+        debug_assert_eq!(self.first_by_ref, actual);
     }
 
     /// Borrow each original inbound monitor's wire target and optional bound pid.
@@ -2334,5 +2533,70 @@ mod tests {
             t.take_down(&ref_, reason, false),
             Some(DistMessage::MonitorPExit { .. })
         ));
+    }
+
+    #[cfg(feature = "indexed-inbound-monitors")]
+    #[test]
+    fn inbound_monitor_index_preserves_duplicate_and_swap_remove_laws() {
+        let domain = VmIdentityDomain::new();
+        let local = local_pid(&domain, 1);
+        let a = mref(1);
+        let b = mref(2);
+        let moved = mref(3);
+        let first_watcher = pid("peer@host", 10);
+        let name_watcher = pid("peer@host", 11);
+        let moved_first_watcher = pid("peer@host", 12);
+        let duplicate_watcher = pid("peer@host", 13);
+        let moved_tail_watcher = pid("peer@host", 14);
+        let name = "worker".parse::<ErlAtom>().unwrap();
+
+        let mut table = DistMonitorTable::new();
+        table.insert(a.clone(), local.clone(), first_watcher.clone());
+        table
+            .try_reserve_named_insert(&b)
+            .expect("prepared name monitor reserves its Vec and index seat");
+        table.insert_named_prepared(b.clone(), name.clone(), name_watcher.clone());
+        table.insert(moved.clone(), local.clone(), moved_first_watcher);
+        table.insert_named(a.clone(), name.clone(), duplicate_watcher.clone());
+        table.insert(moved.clone(), local.clone(), moved_tail_watcher.clone());
+
+        assert!(!table.bind_named(&a, local.clone()), "the first PID row wins");
+        #[cfg(debug_assertions)]
+        table.debug_assert_reference_index_matches_rows();
+
+        let noproc = EtfTerm::Atom(ErlAtom::from_utf8(b"noproc").unwrap());
+        let first = table
+            .take_down(&a, noproc.clone(), false)
+            .expect("the first duplicate row is removed");
+        assert!(matches!(first, DistMessage::MonitorPExit { to, .. } if to == first_watcher));
+        assert!(table.bind_named(&a, local.clone()), "the remaining name row binds");
+        assert_eq!(
+            table.first_by_ref.get(&a),
+            Some(&InboundMonitorRefIndex { first: 3, count: 1 })
+        );
+        assert_eq!(
+            table.first_by_ref.get(&moved),
+            Some(&InboundMonitorRefIndex { first: 0, count: 2 }),
+            "a tail row moved ahead of an earlier row for the same different ref"
+        );
+        #[cfg(debug_assertions)]
+        table.debug_assert_reference_index_matches_rows();
+
+        let moved_first = table
+            .take_down(&moved, noproc.clone(), false)
+            .expect("the moved tail row is now first for its ref");
+        assert!(matches!(moved_first, DistMessage::MonitorPExit { to, .. } if to == moved_tail_watcher));
+        #[cfg(debug_assertions)]
+        table.debug_assert_reference_index_matches_rows();
+
+        table.remove(&a);
+        assert!(!table.contains(&a), "remove deletes every duplicate ref row");
+        assert!(table.contains(&b));
+        table.remove_local(&local);
+        assert!(!table.contains(&moved));
+        assert!(table.contains(&b), "unresolved name rows survive local removal");
+        assert_eq!(table.len(), 1);
+        #[cfg(debug_assertions)]
+        table.debug_assert_reference_index_matches_rows();
     }
 }

@@ -172,6 +172,17 @@ node-down and watcher-exit fan-outs retain their existing order. Demotion
 preserves entry order and releases duplicate map-key references in the caller's
 context.
 
+The inbound remote-monitor table keeps its `Vec` as the row and ordering
+authority. The private, default-off `indexed-inbound-monitors` comparison adds
+only a derived per-reference first-row/count map for membership, first-match
+name binding, and queued terminal lookup. Public append and prepared PID
+idempotence remain distinct; duplicate name rows, remove-all, stable local
+retirement, swap-remove order, and wire fan-out order remain defined by the
+`Vec`. Prepared insertions reserve both containers before inbox publication;
+stable removals rebuild the derived map while retaining its existing capacity.
+This direct-crate comparison is maintainer-only and does not change the product
+default.
+
 The per-peer local-origin link table uses a small vector and promotes to an
 ordered index set at 32 entries, then attempts to demote at two or fewer.
 Promotion and demotion are best-effort: a reservation failure keeps the
