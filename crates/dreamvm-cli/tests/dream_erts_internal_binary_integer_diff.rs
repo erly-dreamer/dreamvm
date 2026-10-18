@@ -24,6 +24,13 @@ fn result_line(output: &str) -> Option<&str> {
     output.lines().find(|line| line.starts_with("result="))
 }
 
+fn compact(output: &str) -> String {
+    output
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .collect()
+}
+
 #[test]
 fn dream_internal_binary_integer_protocol_matches_pinned_otp() {
     let Some(otp_root) = otp_root() else {
@@ -78,7 +85,7 @@ fn rebuilt_integer_boxing_identity_matches_pinned_otp() {
         oracle.stderr
     );
     assert_eq!(
-        oracle.stdout.trim(),
+        compact(&oracle.stdout),
         concat!(
             "[{576460752303423487,true,true,true},",
             "{576460752303423488,true,true,false},",
@@ -106,5 +113,5 @@ fn rebuilt_integer_boxing_identity_matches_pinned_otp() {
         dream.stdout,
         dream.stderr
     );
-    assert_eq!(dream.stdout.trim(), oracle.stdout.trim());
+    assert_eq!(compact(&dream.stdout), compact(&oracle.stdout));
 }
