@@ -9363,7 +9363,7 @@ fn module_literal_map_lineage_source_guard_keeps_one_ownerless_authority() {
         .find("pub(super) fn build_module_literal_hamt_store(")
         .unwrap();
     let literal_store_end = store_production[literal_store_start..]
-        .find("\n#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]")
+        .find("\n}\n")
         .map(|offset| literal_store_start + offset)
         .unwrap();
     let literal_store = &store_production[literal_store_start..literal_store_end];
