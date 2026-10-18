@@ -244,8 +244,8 @@ mod selected_call_trace;
 #[doc(hidden)]
 pub mod selected_trace_expression {
     pub use super::selected_call_trace::{
-        ExpressionBuild, ExpressionContext, ExpressionPrimitive, Failure, Progress, SourceCache,
-        SourceRequest, SourceRequestTransfer,
+        ExpressionBuild, ExpressionBuildTransfer, ExpressionContext, ExpressionPrimitive, Failure,
+        Progress, SourceCache, SourceRequest, SourceRequestTransfer,
     };
 }
 mod selected_trace_primitive;

@@ -13,8 +13,8 @@ use dreamvm_ets::{
     SelectedTraceMatchEvaluationWorkspace, SelectedTraceMatchProgram,
 };
 use dreamvm_interp::selected_trace_expression::{
-    ExpressionBuild, ExpressionContext, ExpressionPrimitive, Failure, Progress, SourceCache,
-    SourceRequest,
+    ExpressionBuild, ExpressionBuildTransfer, ExpressionContext, ExpressionPrimitive, Failure,
+    Progress, SourceCache, SourceRequest, SourceRequestTransfer,
 };
 use dreamvm_term::{OwnedTerm, Pid, SchedulerTermLease};
 
@@ -464,7 +464,10 @@ pub(crate) struct PendingMessageTraceEvaluation {
     pub(crate) process_dump: Vec<u8>,
     pub(crate) trace_action: MessageTraceAction,
     arguments: OwnedTerm,
-    source: Option<SourceRequest>,
+    // Rests in transfer form: the live request is thread-bound, and a pending
+    // send carries this evaluation across scheduler threads in migration. It
+    // is restored only inside the steps below, on the owning scheduler.
+    source: Option<SourceRequestTransfer>,
     cache: SourceCache,
     result: Option<OwnedTerm>,
     pub(crate) primitive: Option<PendingMessageTracePrimitive>,
@@ -521,9 +524,8 @@ impl PendingMessageTraceEvaluation {
     }
 
     pub(crate) fn take_primitive(&mut self) -> Result<ExpressionPrimitive, Failure> {
-        self.source
-            .as_mut()
-            .and_then(SourceRequest::take_expression_primitive)
+        self.with_source(SourceRequest::take_expression_primitive)
+            .flatten()
             .ok_or(Failure::Semantic)
     }
 
@@ -531,10 +533,15 @@ impl PendingMessageTraceEvaluation {
         &mut self,
         result: Result<OwnedTerm, ()>,
     ) -> Result<(), Failure> {
-        self.source
-            .as_mut()
+        self.with_source(|source| source.finish_expression_primitive(result))
             .ok_or(Failure::Semantic)?
-            .finish_expression_primitive(result)
+    }
+
+    fn with_source<R>(&mut self, f: impl FnOnce(&mut SourceRequest) -> R) -> Option<R> {
+        let mut live = self.source.take()?.restore();
+        let result = f(&mut live);
+        self.source = Some(live.into_transfer());
+        Some(result)
     }
 
     pub(crate) fn prepare_primitive(
@@ -748,10 +755,25 @@ impl PendingMessageTraceEvaluation {
         dump: &[u8],
         budget: usize,
     ) -> Result<MessageTraceEvaluationStep, Failure> {
+        let mut live = self.source.take().map(SourceRequestTransfer::restore);
+        let step = self.advance_live(&mut live, lease, atoms, tracee, dump, budget);
+        self.source = live.map(SourceRequest::into_transfer);
+        step
+    }
+
+    fn advance_live(
+        &mut self,
+        live: &mut Option<SourceRequest>,
+        lease: &SchedulerTermLease,
+        atoms: &AtomTable,
+        tracee: &Pid,
+        dump: &[u8],
+        budget: usize,
+    ) -> Result<MessageTraceEvaluationStep, Failure> {
         if budget == 0 {
             return Err(Failure::Semantic);
         }
-        if let Some(source) = self.source.as_mut() {
+        if let Some(source) = live.as_mut() {
             if let Some(build) = source.take_expression_build() {
                 let ExpressionBuild { sources, plan } = build;
                 return match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
@@ -877,7 +899,7 @@ impl PendingMessageTraceEvaluation {
                     self.workspace
                         .accept_reply(reply)
                         .map_err(|_| Failure::Semantic)?;
-                    self.source = None;
+                    *live = None;
                     return Ok(MessageTraceEvaluationStep::Pending {
                         work_charged,
                         allocation_retry: false,
@@ -923,7 +945,7 @@ impl PendingMessageTraceEvaluation {
                 work_charged,
                 request,
             } => {
-                self.source = Some(SourceRequest::new(request, self.arguments.clone())?);
+                *live = Some(SourceRequest::new(request, self.arguments.clone())?);
                 Ok(MessageTraceEvaluationStep::Pending {
                     work_charged,
                     allocation_retry: false,
@@ -953,11 +975,13 @@ pub(crate) struct PendingMessageTracePrimitive {
         dreamvm_process::selected_message_trace_roots::SelectedMessageTraceRootRequest,
     pub(crate) next_argument: usize,
     pub(crate) invoked: bool,
-    pub(crate) start: Option<dreamvm_error::YieldingBifStart>,
+    // `start` and `build` rest in transfer form for the same reason as the
+    // evaluation's source: their live forms are thread-bound.
+    pub(crate) start: Option<dreamvm_error::YieldingBifStartTransfer>,
     pub(crate) continuation: Option<Box<dyn dreamvm_error::YieldingBifContinuation>>,
     pub(crate) seed_arguments: Vec<(dreamvm_error::YieldingRootId, usize)>,
     pub(crate) ready: Option<Result<OwnedTerm, ()>>,
-    pub(crate) build: Option<ExpressionBuild>,
+    pub(crate) build: Option<ExpressionBuildTransfer>,
     pub(crate) awaiting_detach: bool,
     pub(crate) allocation_retry: bool,
 }
@@ -1006,12 +1030,21 @@ impl PendingMessageTracePrimitive {
         bank: &mut dreamvm_process::selected_message_trace_roots::SelectedMessageTraceRoots,
         nil: dreamvm_term::ExecutionWord,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        let mut start = self.start.take().map(|transfer| transfer.restore());
+        let bound = self.bind_start(&mut start, bank, nil);
+        self.start = start.map(dreamvm_error::YieldingBifStart::into_transfer);
+        bound
+    }
+
+    fn bind_start(
+        &mut self,
+        start: &mut Option<dreamvm_error::YieldingBifStart>,
+        bank: &mut dreamvm_process::selected_message_trace_roots::SelectedMessageTraceRoots,
+        nil: dreamvm_term::ExecutionWord,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         use dreamvm_error::{YieldingResumeFailure, YieldingRootSeed};
-        let start = self
-            .start
-            .as_ref()
-            .ok_or(YieldingResumeFailure::InvalidRoot)?;
-        let count = start.root_seed_count();
+        let seed = start.as_ref().ok_or(YieldingResumeFailure::InvalidRoot)?;
+        let count = seed.root_seed_count();
         self.seed_arguments
             .try_reserve_exact(count)
             .map_err(|_| YieldingResumeFailure::Allocation)?;
@@ -1020,7 +1053,7 @@ impl PendingMessageTracePrimitive {
             .try_reserve_exact(count)
             .map_err(|_| YieldingResumeFailure::Allocation)?;
         for index in 0..count {
-            arguments.push(match start.root_seed(index) {
+            arguments.push(match seed.root_seed(index) {
                 Some(YieldingRootSeed::Argument(argument)) if argument < self.arguments.len() => {
                     Some(argument)
                 }
@@ -1028,7 +1061,7 @@ impl PendingMessageTracePrimitive {
                 _ => return Err(YieldingResumeFailure::InvalidRoot),
             });
         }
-        let (continuation, roots) = bank.prepare_yielding(&mut self.start, nil)?;
+        let (continuation, roots) = bank.prepare_yielding(start, nil)?;
         assert_eq!(
             roots.len(),
             arguments.len(),
@@ -1102,7 +1135,7 @@ impl PendingMessageTracePrimitive {
             .ok_or(Failure::StaleRequest)?;
         let (terminal, mut retained_pins) = match invocation {
             Invocation::Yielding(start) => {
-                self.start = Some(start);
+                self.start = Some(start.into_transfer());
                 return Ok(());
             }
             Invocation::Synchronous {
@@ -1170,10 +1203,13 @@ impl PendingMessageTracePrimitive {
                 plan,
             } => {
                 if arguments.is_empty() && pins.is_empty() {
-                    self.build = Some(ExpressionBuild {
-                        sources: Vec::new(),
-                        plan,
-                    });
+                    self.build = Some(
+                        ExpressionBuild {
+                            sources: Vec::new(),
+                            plan,
+                        }
+                        .into_transfer(),
+                    );
                     return Ok(());
                 }
                 let bank = process
@@ -1380,8 +1416,11 @@ impl PendingMessageTracePrimitive {
         atoms: &AtomTable,
     ) -> Result<usize, (dreamvm_interp::SelectedCallTraceEmissionFailure, usize)> {
         use dreamvm_interp::SelectedCallTraceEmissionFailure as Failure;
-        let ExpressionBuild { sources, plan } =
-            self.build.take().ok_or((Failure::StaleRequest, 0))?;
+        let ExpressionBuild { sources, plan } = self
+            .build
+            .take()
+            .ok_or((Failure::StaleRequest, 0))?
+            .restore();
         match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
             lease,
             sources,
@@ -1394,10 +1433,13 @@ impl PendingMessageTracePrimitive {
             }
             Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
                 self.allocation_retry = true;
-                self.build = Some(ExpressionBuild {
-                    sources: owned,
-                    plan,
-                });
+                self.build = Some(
+                    ExpressionBuild {
+                        sources: owned,
+                        plan,
+                    }
+                    .into_transfer(),
+                );
                 Ok(1)
             }
             Ok((_, true))

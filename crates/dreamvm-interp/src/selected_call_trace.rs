@@ -7,7 +7,8 @@ use dreamvm_ets::selected_literal_build as literal;
 #[path = "selected_call_trace_expression.rs"]
 mod expression;
 pub use expression::{
-    Context as ExpressionContext, OwnedBuild as ExpressionBuild, Primitive as ExpressionPrimitive,
+    Context as ExpressionContext, OwnedBuild as ExpressionBuild,
+    OwnedBuildTransfer as ExpressionBuildTransfer, Primitive as ExpressionPrimitive,
 };
 
 use dreamvm_ets::{

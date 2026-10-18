@@ -9273,7 +9273,7 @@ fn service_selected_message_trace_evaluation(
                 match start {
                     Ok(start) => {
                         primitive.invoked = true;
-                        primitive.start = Some(start);
+                        primitive.start = Some(start.into_transfer());
                     }
                     Err(
                         dreamvm_bif_traits::ExceptionSpec::SystemLimit

@@ -12807,6 +12807,15 @@ const _: fn() = || {
     let _ = <CloseTransaction<'static> as AmbiguousIfSend<_>>::probe;
 };
 
+// The owner flight crosses scheduler threads in migration, so it must be
+// `Send` by construction. Thread-bound custody (for example a restored
+// `YieldingBifStart`) must stay in its transfer form while it rests here.
+#[cfg(feature = "beam")]
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<ResidentBodyOwnerTransfer>();
+};
+
 #[cfg(feature = "beam")]
 impl ResidentBodyOwnerTransfer {
     fn prepare_pending_rebindings(
