@@ -1420,6 +1420,14 @@ claims that the behavior is permanently out of scope.
   use the current donor directly. IGNOREFD gates active and passive receive,
   and unignore wakes the same parked operation. Accepted replacement retains
   its supplied family/type for GETTYPE, including the unbound header form.
+  The same SocketInner owns its current Open or connected input role, shared
+  with the actual read half. Synchronous input and replacement take role
+  before descriptor selection; SETOPTS may already hold option_callback,
+  which neither path acquires after role. No guard crosses suspension.
+  An Open replacement parks the original read wait without a syscall;
+  restoring a connected role wakes only an already admitted wait after
+  releasing its guards. Current status and fresh receive/shutdown admission
+  consult that role rather than inferring it from the original allocation.
   Post-timeout old-event buffering and accounting remain a separate
   compatibility obligation. Open, listener and datagram replacement
   transitions remain incomplete,
