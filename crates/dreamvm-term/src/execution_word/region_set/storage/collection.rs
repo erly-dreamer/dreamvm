@@ -86,6 +86,7 @@ impl RegionSetOwner {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn collect_stopped_inner(
         self,
         lease: Option<&SchedulerTermLease>,

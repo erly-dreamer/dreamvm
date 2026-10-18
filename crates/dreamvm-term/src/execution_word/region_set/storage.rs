@@ -2139,6 +2139,10 @@ struct FragmentHeapCopyTransitFailure {
     retirement_incident: Option<B5RetirementIncident>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one synchronous return moves the original inline collection report; boxing adds a fallible allocation after publication"
+)]
 enum B5CollectionOutcome {
     Collected(B5CollectionSuccess),
     Refused {
