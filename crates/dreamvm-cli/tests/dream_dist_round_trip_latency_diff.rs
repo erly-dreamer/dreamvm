@@ -34,7 +34,7 @@ const COOKIE: &str = "dist_round_trip_latency_cookie";
 /// Largest average round trip DREAM may take. It is not passed through
 /// [`scaled`]: the cost being bounded is waiting, which does not grow with the
 /// build profile, and a scaled bound would hide exactly that.
-const MAX_AVERAGE_ROUND_TRIP: Duration = Duration::from_millis(45);
+const MAX_AVERAGE_ROUND_TRIP: Duration = Duration::from_millis(20);
 
 const ECHO_EVAL: &str = "register(echo, spawn(fun Loop() -> receive {P, M} -> P ! M, Loop() end end)), \
                          receive after infinity -> ok end.";

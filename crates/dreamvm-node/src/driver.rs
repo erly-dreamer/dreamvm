@@ -445,6 +445,27 @@ impl SelectedDistSendHead {
         }
     }
 
+    fn stage_kind(&self) -> Option<std::mem::Discriminant<SelectedDistSendStage>> {
+        self.stage.as_ref().map(std::mem::discriminant)
+    }
+
+    fn is_terminal_receipt(&self) -> bool {
+        matches!(
+            self.stage,
+            Some(SelectedDistSendStage::TerminalReceipt { .. })
+        )
+    }
+
+    fn is_encoding(&self) -> bool {
+        matches!(
+            self.stage,
+            Some(
+                SelectedDistSendStage::EncodingMessage { .. }
+                    | SelectedDistSendStage::EncodingTokenLabel { .. }
+            )
+        )
+    }
+
     fn drive(mut self, node: &mut DreamNode, scheduler: &mut Scheduler) -> SelectedDistHeadDrive {
         if !matches!(
             self.stage,
@@ -3386,6 +3407,9 @@ fn request_autoconnect_for_pending_dist_sends(node: &DreamNode, scheduler: &Sche
 
 const SELECTED_DIST_ETF_WORK_BUDGET: usize = 64;
 
+/// Turns a send head may take in one drive call while each turn advances it.
+const SELECTED_DIST_SEND_TURNS_PER_DRIVE: usize = 8;
+
 impl DreamNode {
     /// Whether an original outbound head or suffix needs another driver turn.
     ///
@@ -3591,10 +3615,7 @@ impl DreamNode {
             return;
         };
         self.selected_dist_head = match head {
-            SelectedDistHead::Send(head) => match head.drive(self, scheduler) {
-                SelectedDistHeadDrive::Pending(head) => Some(SelectedDistHead::Send(head)),
-                SelectedDistHeadDrive::Complete => None,
-            },
+            SelectedDistHead::Send(head) => self.drive_selected_dist_send_head(head, scheduler),
             SelectedDistHead::GroupLeader(control) => self
                 .drive_selected_dist_group_leader_once(control, scheduler)
                 .map(SelectedDistHead::GroupLeader),
@@ -3609,6 +3630,35 @@ impl DreamNode {
                 SelectedDistSpawnReplyDrive::Complete => None,
             },
         };
+    }
+
+    /// Take consecutive turns of a send head while each one advances it.
+    ///
+    /// A send passes through several stages (encode, frame source, prepared
+    /// frame, installed). Each stage is still one bounded turn, but a turn that
+    /// moved the head to another stage leaves nothing to wait for, so the next
+    /// turn follows at once instead of costing a whole drive cycle. A turn that
+    /// leaves the stage unchanged is a refusal or a wait on the transport and
+    /// ends the run, as does the turn cap, so other work is never starved.
+    /// Encoding stages advance their session within one stage and so count as
+    /// progress until the cap. The terminal receipt is the publication of the
+    /// original sender's acknowledgement and stays a turn of its own.
+    fn drive_selected_dist_send_head(
+        &mut self,
+        mut head: SelectedDistSendHead,
+        scheduler: &mut Scheduler,
+    ) -> Option<SelectedDistHead> {
+        for _ in 0..SELECTED_DIST_SEND_TURNS_PER_DRIVE {
+            let before = head.stage_kind();
+            head = match head.drive(self, scheduler) {
+                SelectedDistHeadDrive::Complete => return None,
+                SelectedDistHeadDrive::Pending(head) => head,
+            };
+            if head.is_terminal_receipt() || (head.stage_kind() == before && !head.is_encoding()) {
+                break;
+            }
+        }
+        Some(SelectedDistHead::Send(head))
     }
 
     /// Advance exactly one canonical control while preserving resource refusals.
