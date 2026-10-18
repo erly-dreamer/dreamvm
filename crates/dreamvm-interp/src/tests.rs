@@ -3822,6 +3822,87 @@ fn selected_bif0_process_hint_validates_slot_before_destination_or_effects() {
     }
 }
 
+/// Constructed prebody handoff: exhausted admission retains the original
+/// expanded prefix and outer inputs without publishing a trap future or body.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn prebody_process_call_keeps_expanded_apply_roots_without_a_future() {
+    let bifs = BifTable::new();
+    let providers = ProcessBifTable::new();
+    let index = providers
+        .lookup("erlang", "is_process_alive", 1)
+        .and_then(|index| providers.selected_index(index))
+        .unwrap();
+    let module = minimal_module(vec![Instruction::Return]);
+    let mut process = make_process();
+    let word = |value| dreamvm_term::execution_word_proof().small(value).unwrap();
+    let outer = [word(11), word(12), word(13)];
+    let target = word(41);
+    process.x_regs[..3].copy_from_slice(&outer);
+    let mut dispatcher =
+        test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None).with_preemptible(true);
+    dispatcher
+        .push_selected_dynamic_apply_outer(outer, 3)
+        .unwrap();
+    dispatcher.process.x_regs[0] = target;
+    dispatcher.process.fcalls = 0;
+    let original_bank = dispatcher.process.x_regs.clone();
+    let call = dispatcher
+        .process
+        .prepare_direct_process_bif_call(
+            index,
+            ResidentStatelessBifSite::CallExt,
+            Register::X(0),
+            Label::NO_FAIL,
+            false,
+            dispatcher.cur_module.owner().dispatch_borrow(),
+            1,
+        )
+        .unwrap();
+    let mut retained = Some(call);
+    let fallback = ProcessBifMfaFallback {
+        module: AtomIndex::pack(Atom::known("erlang"), 0, 0),
+        function: AtomIndex::pack(Atom::known("is_process_alive"), 0, 0),
+        arity: 1,
+        site: DispatchSite::Apply3 { is_tail: false },
+    };
+    let step =
+        dispatcher.dispatch_direct_process_bif_retaining_call(&mut retained, true, Some(fallback));
+    assert!(matches!(step, Ok(DispatchStep::Yield { resume_ip: 0 })));
+    assert!(retained.is_none(), "the original call moves into its phase");
+    assert_eq!(dispatcher.process.fcalls, 0, "prebody has no body debit");
+    assert_eq!(dispatcher.process.x_regs, original_bank);
+    assert!(!dispatcher.process.has_parked_direct_process_bif_trap());
+    dispatcher.finish_selected_dynamic_apply_outer(&step);
+    assert!(dispatcher.process.pending_dynamic_apply_replay);
+    assert_eq!(dispatcher.process.pending_dynamic_apply_outer.len(), 1);
+    assert_eq!(
+        dispatcher.process.pending_dynamic_apply_outer[0].roots,
+        outer
+    );
+    let holder = dispatcher
+        .process
+        .parked_direct_process_bif_trap
+        .as_ref()
+        .unwrap();
+    assert_eq!(holder.stage, ParkedResidentProcessBifTrapStage::BeforeBody);
+    assert_eq!(holder.call.bif, index);
+    assert!(holder.fallback.is_some());
+    dispatcher.save_dispatch_module();
+    let holder = dispatcher
+        .process
+        .parked_direct_process_bif_trap
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        dispatcher
+            .process
+            .direct_process_bif_argument_word(&holder.call, 0)
+            .unwrap(),
+        target
+    );
+}
+
 /// Constructed direct-call handoff: the scheduler still reads the target
 /// prefix before a same-IP yield restores the original dynamic apply roots.
 #[cfg(target_pointer_width = "64")]
