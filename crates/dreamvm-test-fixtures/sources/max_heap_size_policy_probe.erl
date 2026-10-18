@@ -12,7 +12,8 @@
          integer_identity/0, rebuild_integer/1, shared_map_binary_age/0,
          copied_map_aliases/0, persistent_map_binary_origin/0, remote_kill_phase/0,
          persistent_snapshot_binary_origin/0,
-         persistent_retained_value_origin/0, running_kill_phase/0]).
+         persistent_retained_value_origin/0, running_kill_phase/0,
+         running_minor_kill_phase/0, running_minor_fallback_phase/0]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -472,3 +473,67 @@ running_kill_phase() ->
     Events = receive {events, Tracer, E} -> E
              after 5000 -> error(tracer_timeout) end,
     {Reason, Before =:= After, kill_event_shape(Pid, Events)}.
+
+%% Keep first-Minor refusal and an accepted-Minor/Full fallback separate.
+running_minor_kill_phase() -> running_minor_kill_phase(5000).
+running_minor_fallback_phase() -> running_minor_kill_phase(8192).
+
+running_minor_kill_phase(Limit) ->
+    process_flag(min_heap_size, 100000),
+    true = erlang:garbage_collect(),
+    Parent = self(),
+    Tracer = spawn_opt(fun() -> collect_kill_events([]) end,
+                       [{min_heap_size, 10000}]),
+    {Pid, Monitor} = spawn_monitor(fun() ->
+        Data = lists:seq(1, 1500),
+        process_flag(max_heap_size,
+                     #{size => Limit, kill => true, error_logger => false}),
+        Parent ! {ready, self()},
+        receive collect -> ok after 5000 -> error(collect_timeout) end,
+        true = erts_internal:garbage_collect(minor),
+        retain(Data)
+    end),
+    receive {ready, Pid} -> ok after 5000 -> error(ready_timeout) end,
+    1 = erlang:trace(Pid, true, [garbage_collection, {tracer, Tracer}]),
+    Before = erlang:statistics(garbage_collection),
+    Pid ! collect,
+    Reason = receive {'DOWN', Monitor, process, Pid, R} -> R
+             after 5000 -> error(down_timeout) end,
+    Barrier = erlang:trace_delivered(Pid),
+    receive {trace_delivered, Pid, Barrier} -> ok
+    after 5000 -> error(barrier_timeout) end,
+    After = erlang:statistics(garbage_collection),
+    Tracer ! {finish, Parent},
+    Events = receive {events, Tracer, E} -> E
+             after 5000 -> error(tracer_timeout) end,
+    {Reason, Before =:= After, minor_kill_event_shape(Pid, Events)}.
+
+minor_kill_event_shape(Pid, [{trace, Pid, gc_minor_start, Start},
+                            {trace, Pid, gc_max_heap_size, Max}]) ->
+    [{wordsize, 0} | Info] = Start,
+    Keys = [old_heap_block_size, heap_block_size, mbuf_size, recent_size,
+            stack_size, old_heap_size, heap_size, bin_vheap_size,
+            bin_vheap_block_size, bin_old_vheap_size, bin_old_vheap_block_size],
+    Keys = [Key || {Key, _} <- Info],
+    Keys = [Key || {Key, _} <- Max],
+    true = lists:all(fun({_, N}) -> is_integer(N) andalso N >= 0 end,
+                     Info ++ Max),
+    Same = fun({heap_block_size, _}) -> false;
+              ({old_heap_block_size, _}) -> false;
+              (_) -> true end,
+    true = lists:filter(Same, Info) =:= lists:filter(Same, Max),
+    {heap_block_size, YoungBefore} = lists:keyfind(heap_block_size, 1, Info),
+    {heap_block_size, YoungMax} = lists:keyfind(heap_block_size, 1, Max),
+    {old_heap_block_size, OldBefore} = lists:keyfind(old_heap_block_size, 1, Info),
+    {old_heap_block_size, OldMax} = lists:keyfind(old_heap_block_size, 1, Max),
+    true = YoungMax >= YoungBefore andalso OldMax >= OldBefore,
+    true = YoungMax + OldMax > YoungBefore + OldBefore,
+    [gc_minor_start, gc_max_heap_size];
+minor_kill_event_shape(Pid, [{trace, Pid, gc_minor_start, Start},
+                            {trace, Pid, gc_minor_end, Start},
+                            {trace, Pid, gc_major_start, Start},
+                            {trace, Pid, gc_max_heap_size, Max}]) ->
+    [gc_major_start, gc_max_heap_size] = kill_event_shape(Pid,
+        [{trace, Pid, gc_major_start, Start}, {trace, Pid, gc_max_heap_size, Max}]),
+    [gc_minor_start, gc_minor_end, gc_major_start, gc_max_heap_size];
+minor_kill_event_shape(_, Other) -> {unexpected_events, Other}.

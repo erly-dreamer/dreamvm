@@ -178,3 +178,20 @@ fn running_max_heap_kill_refuses_before_collection_completion() {
         "{killed,true,[gc_major_start,gc_max_heap_size]}",
     );
 }
+
+#[test]
+fn running_minor_max_heap_kill_preserves_the_first_refused_phase() {
+    compare_entry(
+        "running_minor_kill_phase",
+        "{killed,true,[gc_minor_start,gc_max_heap_size]}",
+    );
+}
+
+#[test]
+#[ignore = "known parity gap in docs/reference/otp-parity-gaps.md: max_heap_size collection geometry"]
+fn running_minor_old_space_fallback_matches_otp() {
+    compare_entry(
+        "running_minor_fallback_phase",
+        "{killed,true,[gc_minor_start,gc_minor_end,gc_major_start,gc_max_heap_size]}",
+    );
+}
