@@ -1741,6 +1741,7 @@ dependencies = [
  "indexmap",
  "num-bigint",
  "rcgen",
+ "rustc-hash",
  "rustls",
  "rustls-pemfile",
  "thiserror",

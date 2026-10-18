@@ -34,6 +34,8 @@ use indexmap::IndexMap;
 #[cfg(feature = "indexed-dist-links")]
 use indexmap::{Equivalent, IndexSet};
 #[cfg(feature = "indexed-dist-links")]
+use rustc_hash::FxBuildHasher;
+#[cfg(feature = "indexed-dist-links")]
 use std::hash::{Hash, Hasher};
 
 #[cfg(feature = "indexed-dist-links")]
@@ -137,7 +139,8 @@ const DIST_LINK_DEMOTE_LEN: usize = 2;
 #[derive(Debug)]
 enum IndexedDistLinks {
     Small(Vec<(DreamPid, ErlPid)>),
-    Indexed(IndexSet<(DreamPid, ErlPid)>),
+    /// Fx hashing is an internal performance choice, not a collision-resistance boundary.
+    Indexed(IndexSet<(DreamPid, ErlPid), FxBuildHasher>),
 }
 
 #[cfg(feature = "indexed-dist-links")]
@@ -225,7 +228,7 @@ impl DistLinkTable {
     fn promote_if_populated(&mut self) {
         let promotion = match &mut self.links {
             IndexedDistLinks::Small(entries) if entries.len() >= DIST_LINK_PROMOTE_LEN => {
-                let mut indexed = IndexSet::new();
+                let mut indexed = IndexSet::with_hasher(FxBuildHasher);
                 if indexed.try_reserve(entries.len()).is_err() {
                     return;
                 }
