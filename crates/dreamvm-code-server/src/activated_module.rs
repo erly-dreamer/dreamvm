@@ -1,8 +1,12 @@
 //! VM-qualified executable module generation.
 
 use std::num::NonZeroU64;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use arc_swap::ArcSwapOption;
+
+use crate::CallableGenerationLease;
+use crate::CallableGenerationObserver;
 use dreamvm_ir::{DreamModule, ModuleAtomIndex};
 use dreamvm_ir::{ModuleTermIndex, ModuleValue};
 use dreamvm_term::{
@@ -80,6 +84,19 @@ pub struct ActivatedExecutionModule {
     nifs: Box<[ActivatedNifDescriptor]>,
     code_server_id: NonZeroU64,
     generation: NonZeroU64,
+    /// Resolved fully qualified call targets, one slot per instruction offset
+    /// of this module, filled by the interpreter on first use.
+    remote_call_sites: OnceLock<Box<[ArcSwapOption<RemoteCallTarget>]>>,
+}
+
+/// What a call site resolved to, valid while the callable epoch it was
+/// resolved under is current.
+///
+/// It holds the target generation only weakly.
+struct RemoteCallTarget {
+    epoch: u64,
+    observer: CallableGenerationObserver,
+    entry_ip: usize,
 }
 
 /// One lexical operand selected through an exact activated generation.
@@ -263,7 +280,61 @@ impl ActivatedExecutionModule {
             nifs: nifs.into_boxed_slice(),
             code_server_id,
             generation,
+            remote_call_sites: OnceLock::new(),
         }))
+    }
+
+    /// The target a fully qualified call at instruction offset `ip` resolved to
+    /// under callable epoch `epoch`, admitted for a new activation.
+    ///
+    /// A miss is any difference in epoch, a slot never filled, or a target
+    /// generation that is no longer owned. The caller then resolves through the
+    /// code server, which stays the only authority.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn cached_remote_target(
+        &self,
+        ip: usize,
+        epoch: u64,
+    ) -> Option<(CallableGenerationLease, usize)> {
+        let slot = self.remote_call_sites.get()?.get(ip)?;
+        let guard = slot.load();
+        let target = guard.as_deref()?;
+        if target.epoch != epoch {
+            return None;
+        }
+        Some((target.observer.upgrade()?, target.entry_ip))
+    }
+
+    /// Remember that the call at `ip` resolved to `entry_ip` in `target` under
+    /// callable epoch `epoch`.
+    ///
+    /// `epoch` must have been read before the resolution it describes, so that
+    /// a change racing the resolution can only make the entry look older than it
+    /// is. Only positive results belong here: a missing export, an absent
+    /// module, `error_handler`, `on_load` and autoload all stay on the
+    /// code-server path.
+    #[doc(hidden)]
+    pub fn cache_remote_target(
+        &self,
+        ip: usize,
+        epoch: u64,
+        target: &CallableGenerationLease,
+        entry_ip: usize,
+    ) {
+        let slots = self.remote_call_sites.get_or_init(|| {
+            (0..self.module.instructions.len())
+                .map(|_| ArcSwapOption::empty())
+                .collect()
+        });
+        if let Some(slot) = slots.get(ip) {
+            slot.store(Some(Arc::new(RemoteCallTarget {
+                epoch,
+                observer: target.observe(),
+                entry_ip,
+            })));
+        }
     }
 
     /// Borrow the portable executable IR without recovering its owning Arc.

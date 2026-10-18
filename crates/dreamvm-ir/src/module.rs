@@ -1,7 +1,6 @@
 //! The lowered module: instruction stream, label table, metadata, and
 //! the lookup caches built over them.
 
-use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use dreamvm_loader::BeamSourceIdentity;
@@ -457,20 +456,6 @@ pub struct DreamModule {
     /// Two functions sharing one entry offset resolve to the earlier of them,
     /// matching the scan's strictly-greater (`entry_off > prev`) update rule.
     pub(crate) entry_ip_index: OnceLock<Vec<(usize, usize)>>,
-    /// Per-instruction export-entry cache for static external user calls.
-    ///
-    /// OTP's external-call path reaches an export entry instead of resolving an
-    /// MFA against the module table on every call. DREAM still needs module-
-    /// local instruction offsets, so the interpreter records the resolved target
-    /// module generation and entry offset on the caller instruction after the
-    /// ordered intercept / BIF chain has fallen through to user code.
-    ///
-    /// Cache hits validate both the VM's code-load epoch and the caller's
-    /// module-table snapshot identity. A code load / delete swaps module-table
-    /// snapshots and bumps the epoch; either change rejects the old hit. The
-    /// target module is held weakly so a stale callsite does not keep purged old
-    /// code alive.
-    pub(crate) export_call_cache: OnceLock<Arc<[ExportCallCacheSlot]>>,
     /// Per-instruction "the leaf JIT declared this callee-entry / call_ext callsite
     /// `InterpreterOnly`" flags, indexed by offset into `instructions`. Lazily
     /// allocated on the first skip mark (empty/untouched in non-`unsafe-jit` builds).
@@ -750,7 +735,6 @@ impl DreamModule {
             function_index: OnceLock::new(),
             exported_function_index: OnceLock::new(),
             entry_ip_index: OnceLock::new(),
-            export_call_cache: OnceLock::new(),
             jit_skip: OnceLock::new(),
             records: Vec::new(),
         }
@@ -878,99 +862,6 @@ impl DreamModule {
         self.select_val_indices
             .get(slot as usize)
             .map(|index| index.lookup(value))
-    }
-
-    fn export_call_cache_slots(&self) -> &Arc<[ExportCallCacheSlot]> {
-        self.export_call_cache.get_or_init(|| {
-            (0..self.instructions.len())
-                .map(|_| ExportCallCacheSlot::default())
-                .collect()
-        })
-    }
-
-    /// Resolve a static external user-code call through this module's callsite
-    /// cache, returning the cached target entry offset on a hit.
-    ///
-    /// `ip` is the caller instruction offset. `code_epoch` is the VM-global
-    /// code-load epoch observed by the interpreter, and `module_table_id` is the
-    /// identity of the module-table snapshot it is dispatching against. Both must
-    /// match the cached slot for the offset to be trusted. The caller then
-    /// re-derives the target module from the same snapshot.
-    #[inline]
-    pub fn export_call_cache_get(
-        &self,
-        ip: usize,
-        code_epoch: u64,
-        module_table_id: usize,
-    ) -> Option<usize> {
-        use std::sync::atomic::Ordering;
-        let slot = self.export_call_cache.get()?.get(ip)?;
-        // Seqlock read: bracket the payload loads with two `seq` observations.
-        let s1 = slot.seq.load(Ordering::Acquire);
-        if s1 & 1 != 0 {
-            return None; // a writer is mid-update -- treat as a miss.
-        }
-        let cached_epoch = slot.code_epoch.load(Ordering::Relaxed);
-        let cached_table_id = slot.module_table_id.load(Ordering::Relaxed);
-        let cached_entry_ip = slot.entry_ip.load(Ordering::Relaxed);
-        std::sync::atomic::fence(Ordering::Acquire);
-        if slot.seq.load(Ordering::Relaxed) != s1 {
-            return None; // a write raced the payload reads -- discard the triple.
-        }
-        if cached_epoch != code_epoch || cached_table_id != module_table_id {
-            return None;
-        }
-        Some(cached_entry_ip)
-    }
-
-    /// Store a resolved static external user-code call for this caller
-    /// instruction.
-    ///
-    /// Only the resolved entry offset and its `(epoch, module-table)` validation
-    /// keys are recorded -- no module reference, so a stale slot can never pin
-    /// purged code. Writers are serialised by the seqlock's odd/even guard;
-    /// a writer that finds another mid-update simply skips, since racing writers
-    /// can only install an equivalent resolution for the same callsite and keys.
-    pub fn export_call_cache_put(
-        &self,
-        ip: usize,
-        code_epoch: u64,
-        module_table_id: usize,
-        entry_ip: usize,
-    ) {
-        use std::sync::atomic::Ordering;
-        let Some(slot) = self.export_call_cache_slots().get(ip) else {
-            return;
-        };
-        let s = slot.seq.load(Ordering::Relaxed);
-        if s & 1 != 0 {
-            return; // another writer holds the slot; it installs an entry.
-        }
-        // Claim the slot: even -> odd. A lost race means a peer is installing an
-        // equivalent entry, so bail rather than contend.
-        if slot
-            .seq
-            .compare_exchange(s, s.wrapping_add(1), Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-        {
-            return;
-        }
-        // The odd claim must become visible BEFORE any payload store: without
-        // this fence the relaxed payload stores may be reordered above the
-        // relaxed CAS, letting a reader observe a half-new triple under a
-        // stable even `seq` (both seq reads == old even) and dispatch a stale
-        // offset validated by fresh keys. Pairs with the reader's Acquire
-        // fence: release-fence -> payload store, read by payload load ->
-        // acquire-fence establishes the odd claim happens-before the reader's
-        // second seq load, so the torn read is discarded. Free on x86-64
-        // (compiler barrier only).
-        std::sync::atomic::fence(Ordering::Release);
-        slot.code_epoch.store(code_epoch, Ordering::Relaxed);
-        slot.module_table_id
-            .store(module_table_id, Ordering::Relaxed);
-        slot.entry_ip.store(entry_ip, Ordering::Relaxed);
-        std::sync::atomic::fence(Ordering::Release);
-        slot.seq.store(s.wrapping_add(2), Ordering::Relaxed); // release: even again.
     }
 
     /// Has the leaf-JIT permanently marked the call site at instruction
@@ -1259,41 +1150,3 @@ pub struct FunctionIr {
     /// The label that marks this function's entry point.
     pub entry: Label,
 }
-// ---------------------------------------------------------------------------
-// ExportCallCache
-// ---------------------------------------------------------------------------
-
-/// A per-callsite export-resolution cache slot.
-///
-/// Stores the resolved target *entry offset* plus the `(code-epoch,
-/// module-table-snapshot)` pair it was resolved under: all three plain
-/// integers, no module reference. On a hit the caller re-derives the target
-/// `Arc<DreamModule>` from its own module-table snapshot: a snapshot-identity
-/// match guarantees the same table, hence the same target generation and a
-/// still-valid entry offset. Holding no module reference means the cache can
-/// never pin purged code.
-///
-/// The three payload words are published together under a seqlock so a reader
-/// never validates a fresh `(epoch, module_table_id)` against a stale
-/// `entry_ip` (a torn triple would dispatch to the wrong offset). Because the
-/// payload is POD, the torn-read hazard a seqlock cannot handle for smart
-/// pointers does not arise.
-///
-/// `seq` even == stable, odd == a writer is mid-update. An untouched slot has
-/// `module_table_id == 0`, which never matches a live table's pointer, so it
-/// reads as a clean miss.
-#[derive(Default)]
-pub(crate) struct ExportCallCacheSlot {
-    seq: std::sync::atomic::AtomicU64,
-    code_epoch: std::sync::atomic::AtomicU64,
-    module_table_id: std::sync::atomic::AtomicUsize,
-    entry_ip: std::sync::atomic::AtomicUsize,
-}
-
-impl fmt::Debug for ExportCallCacheSlot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ExportCallCacheSlot")
-    }
-}
-
-// ---------------------------------------------------------------------------

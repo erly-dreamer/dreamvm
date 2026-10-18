@@ -19,6 +19,7 @@ dreamvm-boot-image = { path = "../dreamvm-boot-image" }
 dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
 dreamvm-resources = { path = "../dreamvm-resources" }
+arc-swap = { workspace = true }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 # Release-artifact parsers (ADR 0010): .boot via erly-boot-script (migration

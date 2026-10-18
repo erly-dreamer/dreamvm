@@ -1997,3 +1997,95 @@ fn callable_epoch_advances_on_every_callable_write_and_only_then() {
         "a load after a delete installs a callable"
     );
 }
+
+/// A portable module with `instructions` no-op instructions, so a test has
+/// instruction offsets to hang per-site state on.
+fn module_with_instructions(name: &str, instructions: u32) -> (Arc<DreamModule>, LoadedModuleInfo) {
+    let module_atom = atom(name);
+    let atom_image = dreamvm_ir::PortableModuleAtomImage::new(vec![module_atom.clone()])
+        .expect("portable atom image");
+    let locus = atom_image.locus_of(&module_atom).expect("module locus");
+    let module = Arc::new(DreamModule::with_defaults(
+        atom_image,
+        locus,
+        vec![],
+        (1..=instructions)
+            .map(|n| dreamvm_ir::Instruction::Label { n })
+            .collect(),
+        dreamvm_ir::LabelOffsets::new(),
+    ));
+    let info = module.loaded_info();
+    (module, info)
+}
+
+/// The remote-call cache serves a positive result only under the epoch it was
+/// resolved at, and holds its target only weakly.
+#[test]
+
+fn remote_call_cache_hits_only_under_its_epoch_and_never_pins_a_generation() {
+    let mut harness = ActivationHarness::new();
+    let caller_name = atom("cache_caller");
+    let target = atom("cache_target");
+    let (caller_module, caller_info) = module_with_instructions("cache_caller", 6);
+    activate_portable_and_commit(&mut harness, caller_module, caller_info);
+    activate_and_commit(&mut harness, "cache_target", "first");
+    let caller_lease = harness.server.admit_current_module(&caller_name).unwrap();
+    let caller = caller_lease.module();
+    assert!(
+        caller.module().instructions.len() > 3,
+        "the fixture caller has instruction slots to cache into"
+    );
+    let epoch_handle = Arc::clone(harness.server.callable_epoch());
+    let epoch = || epoch_handle.load(std::sync::atomic::Ordering::Acquire);
+    let site = 2;
+
+    assert!(
+        caller.cached_remote_target(site, epoch()).is_none(),
+        "an empty site misses"
+    );
+    let first = harness.server.admit_current_module(&target).unwrap();
+    let first_epoch = epoch();
+    caller.cache_remote_target(site, first_epoch, &first, 7);
+    let (hit, entry_ip) = caller
+        .cached_remote_target(site, first_epoch)
+        .expect("the epoch it was resolved under hits");
+    assert_eq!(entry_ip, 7);
+    assert!(first.observe().matches(&hit));
+    drop(hit);
+    assert!(
+        caller.cached_remote_target(site + 1, first_epoch).is_none(),
+        "another site misses"
+    );
+
+    activate_and_commit(&mut harness, "cache_target", "second");
+    assert!(epoch() > first_epoch);
+    assert!(
+        caller.cached_remote_target(site, epoch()).is_none(),
+        "a load advances the epoch past the cached entry"
+    );
+
+    // The old generation is purged once its leases go. The slot held it only
+    // weakly, so the purge is not blocked, and even a caller that still
+    // presents the old epoch cannot revive it.
+    drop(first);
+    let PrepareCallablePurge::Prepared(token) = prepare_fixture_purge(&mut harness.server, &target)
+    else {
+        panic!("a cached call site permits old purge admission")
+    };
+    let crate::CodePermissionAdmission::Acquired(permission) = harness
+        .server
+        .try_code_permission(crate::CodePermissionPurpose::Mutation)
+    else {
+        panic!("isolated cache law acquires purge permission")
+    };
+    harness
+        .server
+        .complete_old_callable_purge(&permission, &mut Some(token))
+        .expect("a cached call site does not block the exact old purge");
+    permission.release().expect("release purge permission");
+    assert!(!harness.server.has_old_code(&target));
+    assert!(
+        caller.cached_remote_target(site, first_epoch).is_none(),
+        "a purged generation cannot be upgraded back to a lease"
+    );
+}

@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use erly_symbols::{Atom, Mfa};
 
 use super::*;
@@ -277,118 +275,6 @@ fn dense_select_val_index_declines_a_full_i64_span() {
     assert_eq!(module.select_val_index_lookup(0, i64::MIN), None);
 }
 
-fn cache_test_module(name: &str, index: u32) -> Arc<DreamModule> {
-    let _ = index;
-    let atom: Atom = name.parse().expect("valid atom");
-    let atom_image = PortableModuleAtomImage::new(vec![atom.clone()]).unwrap();
-    let name = atom_image.locus_of(&atom).unwrap();
-    Arc::new(DreamModule::with_defaults(
-        atom_image,
-        name,
-        vec![],
-        vec![Instruction::Label { n: 1 }],
-        LabelOffsets::new(),
-    ))
-}
-
-#[test]
-fn export_call_cache_validates_epoch_and_module_table() {
-    let caller = cache_test_module("caller", 1);
-
-    caller.export_call_cache_put(0, 7, 11, 42);
-
-    assert_eq!(
-        caller.export_call_cache_get(0, 7, 11),
-        Some(42),
-        "matching epoch and module table should hit"
-    );
-    assert!(
-        caller.export_call_cache_get(0, 8, 11).is_none(),
-        "code epoch mismatch must miss"
-    );
-    assert!(
-        caller.export_call_cache_get(0, 7, 12).is_none(),
-        "module-table snapshot mismatch must miss"
-    );
-}
-
-#[test]
-fn export_call_cache_misses_before_first_write() {
-    let caller = cache_test_module("caller", 1);
-    // An untouched slot carries module_table_id 0, which never matches a
-    // live table's Arc pointer, so it reads as a clean miss for any real
-    // dispatch keys.
-    assert!(
-        caller.export_call_cache_get(0, 7, 11).is_none(),
-        "never-written slot must miss"
-    );
-    // An offset past the instruction table is a miss, not a panic.
-    assert!(
-        caller.export_call_cache_get(999_999, 7, 11).is_none(),
-        "out-of-range offset must miss"
-    );
-}
-
-#[test]
-fn export_call_cache_seqlock_reads_are_never_torn() {
-    // Every stored triple ties entry_ip to its (epoch, module_table_id) via
-    // `stamp`. A torn seqlock read -- fresh keys validated against a stale
-    // offset -- would surface as a hit whose entry_ip disagrees with the
-    // keys the reader queried. Hammer one shared slot with racing writers
-    // cycling distinct triples and readers asserting that invariant.
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    fn stamp(epoch: u64, table_id: usize) -> usize {
-        (epoch as usize)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .wrapping_add(table_id.wrapping_mul(0xD1B5_4A32_D192_ED03))
-    }
-
-    let caller = cache_test_module("caller", 1);
-    let stop = Arc::new(AtomicBool::new(false));
-    // A handful of (epoch, module_table_id) pairs; module_table_id is
-    // nonzero so it can never collide with an untouched slot.
-    let keys: [(u64, usize); 4] = [(1, 101), (2, 202), (3, 303), (4, 404)];
-
-    std::thread::scope(|scope| {
-        for w in 0..4 {
-            let caller = Arc::clone(&caller);
-            let stop = Arc::clone(&stop);
-            scope.spawn(move || {
-                let mut i = w;
-                while !stop.load(Ordering::Relaxed) {
-                    let (e, m) = keys[i % keys.len()];
-                    caller.export_call_cache_put(0, e, m, stamp(e, m));
-                    i = i.wrapping_add(1);
-                }
-            });
-        }
-        // Readers run to completion while the writers contend, then we stop
-        // the writers so the scope can join them.
-        let readers: Vec<_> = (0..4)
-            .map(|r| {
-                let caller = Arc::clone(&caller);
-                scope.spawn(move || {
-                    for n in 0..200_000usize {
-                        let (e, m) = keys[(n + r) % keys.len()];
-                        if let Some(entry_ip) = caller.export_call_cache_get(0, e, m) {
-                            assert_eq!(
-                                entry_ip,
-                                stamp(e, m),
-                                "torn read: entry_ip does not match its validation keys"
-                            );
-                        }
-                    }
-                })
-            })
-            .collect();
-        for reader in readers {
-            reader.join().expect("reader thread panicked (torn read)");
-        }
-        stop.store(true, Ordering::Relaxed);
-    });
-}
-
 mod instruction_size {
     use super::*;
 
@@ -431,7 +317,7 @@ mod instruction_size {
         );
         assert_eq!(
             std::mem::size_of::<DreamModule>(),
-            704,
+            680,
             "the module retains one branded source image, one appended portable-root vector, \
              and the native process-entry origin flag"
         );

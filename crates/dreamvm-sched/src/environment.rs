@@ -1215,6 +1215,8 @@ impl Environment {
             None => CodeServer::new(identity_domain.clone(), Arc::clone(&atom_table)),
         };
 
+        let code_server = code_server.with_callable_epoch(modules.code_load_epoch().shared_atomic());
+
         #[cfg(feature = "test-observability")]
         let code_service_observation =
             Arc::new(dreamvm_interp::code_service_observation::CodeServiceObservation::default());

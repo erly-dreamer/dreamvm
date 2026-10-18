@@ -3192,7 +3192,6 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
             label_count,
             exported_function_index: std::sync::OnceLock::new(),
             entry_ip_index: std::sync::OnceLock::new(),
-            export_call_cache: std::sync::OnceLock::new(),
             jit_skip: std::sync::OnceLock::new(),
             records,
         };
@@ -4150,7 +4149,6 @@ mod tests {
             select_val_indices,
             exported_function_index: std::sync::OnceLock::new(),
             entry_ip_index: std::sync::OnceLock::new(),
-            export_call_cache: std::sync::OnceLock::new(),
             jit_skip: std::sync::OnceLock::new(),
             records: Vec::new(),
         }

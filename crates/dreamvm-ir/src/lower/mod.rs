@@ -392,7 +392,6 @@ pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<Dre
         function_index: std::sync::OnceLock::new(),
         exported_function_index: std::sync::OnceLock::new(),
         entry_ip_index: std::sync::OnceLock::new(),
-        export_call_cache: std::sync::OnceLock::new(),
         jit_skip: std::sync::OnceLock::new(),
         records,
     })

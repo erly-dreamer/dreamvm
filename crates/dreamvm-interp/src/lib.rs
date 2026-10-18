@@ -8104,7 +8104,7 @@ fn dispatch_shard(module: &AtomIndex) -> usize {
 ///
 /// Readers observe the new epoch with Acquire ordering after publication.
 #[derive(Debug, Default)]
-pub struct CodeLoadEpoch(std::sync::atomic::AtomicU64);
+pub struct CodeLoadEpoch(Arc<std::sync::atomic::AtomicU64>);
 
 impl CodeLoadEpoch {
     /// Construct a fresh epoch for one VM or standalone interpreter context.
@@ -8130,57 +8130,21 @@ impl CodeLoadEpoch {
         &self.0
     }
 
+    /// The shared counter itself, for the code server that advances it from
+    /// inside its own lock on every change to what a module name resolves to.
+    #[inline]
+    pub fn shared_atomic(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.0)
+    }
+
     /// Address used by generated `CallExt` guards.
     ///
     /// Generated code may embed this address only while its cache retains the
     /// owning `Arc<CodeLoadEpoch>`.
     #[inline]
     pub fn atomic_addr(&self) -> usize {
-        &self.0 as *const std::sync::atomic::AtomicU64 as usize
+        Arc::as_ptr(&self.0) as usize
     }
-}
-
-fn resolve_export_call_cached(
-    caller_module: &ActiveExecutionModule,
-    caller_ip: usize,
-    module_table: &Arc<ModuleDispatchTable>,
-    code_load_epoch: &CodeLoadEpoch,
-    dest: &ExtFunc,
-) -> (bool, Option<(Arc<ActivatedExecutionModule>, usize)>) {
-    let code_epoch = code_load_epoch.load();
-    let module_table_id = Arc::as_ptr(module_table) as usize;
-
-    // The target module is needed on both hit and miss (the cache stores only
-    // the resolved entry offset, not a module reference). Fetch it once: a
-    // matching `module_table_id` guarantees this same snapshot resolved the
-    // cached offset, so the module found here is the generation that offset
-    // belongs to.
-    let caller_ir = caller_module.owner().module();
-    let target_name = caller_module
-        .owner()
-        .activated_module()
-        .atom(dest.module)
-        .expect("an executable external-call module locus was activated");
-    let target_function = caller_ir
-        .atom(dest.function)
-        .expect("an executable external-call function locus belongs to its module image");
-    let Some(target_mod) = module_table.get(target_name) else {
-        return (false, None);
-    };
-
-    if let Some(entry_ip) = caller_ir.export_call_cache_get(caller_ip, code_epoch, module_table_id)
-    {
-        return (true, Some((Arc::clone(target_mod), entry_ip)));
-    }
-
-    let Some(entry_ip) = target_mod
-        .module()
-        .resolve_exported_function(target_function, dest.arity)
-    else {
-        return (true, None);
-    };
-    caller_ir.export_call_cache_put(caller_ip, code_epoch, module_table_id, entry_ip);
-    (true, Some((Arc::clone(target_mod), entry_ip)))
 }
 
 /// Exact generation outcome for one ordinary direct-MFA user-module call.
@@ -8251,50 +8215,63 @@ fn resolve_direct_mfa_target(
     let target_module = caller_module.atom(dest.module);
     let target_function = caller_module.atom(dest.function);
     if let Some(server) = code_server {
-        let current = server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .admit_current_module(target_module.atom());
+        // Read the epoch before taking the lock. A change that lands after this
+        // read can only make what is stored below look older than it is, so a
+        // later call misses and resolves again.
+        let epoch = code_load_epoch.load();
+        let caller = caller_module.owner().activated_module();
+        if let Some((callable, entry_ip)) = caller.cached_remote_target(caller_ip, epoch) {
+            return DirectMfaTargetResolution::CurrentExport {
+                owner: ExecutionModuleOwner::callable(callable),
+                entry_ip,
+            };
+        }
+        let (current, epoch_is_servers) = {
+            let server = server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // The cache is only as good as the epoch's tie to the server. A
+            // server that advances some other counter is resolved every time.
+            let tied =
+                Arc::as_ptr(server.callable_epoch()) as usize == code_load_epoch.atomic_addr();
+            (server.admit_current_module(target_module.atom()), tied)
+        };
         return match current {
             Some(callable) => {
-                let owner = ExecutionModuleOwner::callable(callable);
-                match owner
+                match callable
+                    .module()
                     .module()
                     .resolve_exported_function(target_function.atom(), dest.arity)
                 {
-                    Some(entry_ip) => DirectMfaTargetResolution::CurrentExport { owner, entry_ip },
-                    None => DirectMfaTargetResolution::CurrentMissingExport { owner },
+                    Some(entry_ip) => {
+                        if epoch_is_servers {
+                            caller.cache_remote_target(caller_ip, epoch, &callable, entry_ip);
+                        }
+                        DirectMfaTargetResolution::CurrentExport {
+                            owner: ExecutionModuleOwner::callable(callable),
+                            entry_ip,
+                        }
+                    }
+                    None => DirectMfaTargetResolution::CurrentMissingExport {
+                        owner: ExecutionModuleOwner::callable(callable),
+                    },
                 }
             }
             None => DirectMfaTargetResolution::Absent,
         };
     }
 
-    let Some(module_table) = module_table else {
+    let Some(module) = module_table.and_then(|table| table.get(target_module)) else {
         return DirectMfaTargetResolution::Absent;
     };
-    let (module_present, target) = resolve_export_call_cached(
-        caller_module,
-        caller_ip,
-        module_table,
-        code_load_epoch,
-        dest,
-    );
-    if let Some((module, entry_ip)) = target {
-        return DirectMfaTargetResolution::CurrentExport {
-            owner: ExecutionModuleOwner::activated(module),
-            entry_ip,
-        };
+    let owner = ExecutionModuleOwner::activated(Arc::clone(module));
+    match module
+        .module()
+        .resolve_exported_function(target_function.atom(), dest.arity)
+    {
+        Some(entry_ip) => DirectMfaTargetResolution::CurrentExport { owner, entry_ip },
+        None => DirectMfaTargetResolution::CurrentMissingExport { owner },
     }
-    if module_present {
-        let module = module_table
-            .get(target_module)
-            .expect("a present direct-MFA module remains in its exact snapshot");
-        return DirectMfaTargetResolution::CurrentMissingExport {
-            owner: ExecutionModuleOwner::activated(Arc::clone(module)),
-        };
-    }
-    DirectMfaTargetResolution::Absent
 }
 
 /// Whether `m` is sticky in OTP's sense: `module_loaded(M) andalso flagged`.

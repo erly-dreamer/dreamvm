@@ -47,7 +47,10 @@ fn independent_vms_do_not_share_code_load_epochs() {
     a.activate_portable_module(module(&a, "epoch_a"))
         .expect("activate exact epoch owner");
 
-    assert_eq!(a_epoch.load(), a_start + 1);
+    assert!(
+        a_epoch.load() > a_start,
+        "a load advances its own VM's epoch"
+    );
     assert_eq!(b_epoch.load(), b_start);
 }
 
@@ -64,7 +67,10 @@ fn scheduler_siblings_share_the_vm_epoch() {
     primary
         .activate_portable_module(module(&primary, "sibling_visible"))
         .expect("activate exact sibling-visible owner");
-    assert_eq!(sibling_epoch.load(), start + 1);
+    assert!(
+        sibling_epoch.load() > start,
+        "a load on one scheduler advances the epoch its sibling reads"
+    );
 }
 
 #[test]
@@ -77,7 +83,7 @@ fn recreated_vm_starts_with_a_fresh_epoch() {
         scheduler
             .activate_portable_module(module(&scheduler, "old_vm"))
             .expect("activate exact old-VM owner");
-        assert_eq!(epoch.load(), fresh_generation + 1);
+        assert!(epoch.load() > fresh_generation);
         (epoch, fresh_generation)
     };
 

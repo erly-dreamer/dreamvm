@@ -100,7 +100,10 @@ impl CallableGenerationLease {
 
 /// Passive identity and lifetime observation of an original callable generation.
 ///
-/// This weak observation cannot recover a module or admit execution.
+/// This weak observation holds no generation resident. [`Self::upgrade`] is the
+/// one way back to a lease, and it succeeds only while some owner still holds
+/// the generation, so an observer kept in a cache can never pin old code or
+/// delay a purge.
 #[doc(hidden)]
 pub struct CallableGenerationObserver {
     pub(super) record: Weak<CallableGenerationRecord>,
@@ -110,6 +113,18 @@ impl CallableGenerationObserver {
     /// Compare with the exact allocation retained by an admitted activation.
     pub fn matches(&self, lease: &CallableGenerationLease) -> bool {
         core::ptr::eq(self.record.as_ptr(), Arc::as_ptr(&lease.record))
+    }
+
+    /// Admit a new activation of this exact generation if it is still owned.
+    ///
+    /// The caller is responsible for knowing the generation is still the one it
+    /// wants: the observer says only that it has not been dropped. The remote
+    /// call cache proves that with the callable epoch before it asks.
+    #[must_use]
+    pub fn upgrade(&self) -> Option<CallableGenerationLease> {
+        Some(CallableGenerationLease {
+            record: self.record.upgrade()?,
+        })
     }
 
     /// Observe whether the original generation still has a strong owner.
