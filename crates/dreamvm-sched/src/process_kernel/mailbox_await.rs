@@ -348,14 +348,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
 
         let caller = self.process().pid.clone();
-        let target = completion.target.clone();
+        let target = &completion.target;
         let mut publish_noproc = None;
         let established = match &mut completion.monitor {
             Monitor::Resident { noproc } => {
                 let established = ResidentCallbackContext::monitor(
                     &mut self.context,
                     &caller,
-                    &target,
+                    target,
                     completion.monitor_ref.clone(),
                     None,
                 )
@@ -373,7 +373,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 None => {
                     self.process_mut().commit_selected_process_monitor_origin(
                         completion.monitor_ref.clone(),
-                        target.clone(),
+                        completion.target.clone(),
                     );
                     publish_noproc = noproc.take();
                     false
@@ -381,7 +381,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Some(delivery) => {
                     self.process_mut().commit_selected_process_monitor_origin(
                         completion.monitor_ref.clone(),
-                        target.clone(),
+                        completion.target.clone(),
                     );
                     match dreamvm_process::commit_prepared_resident_signal_delivery(
                         &mut self.context,
@@ -414,7 +414,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
                 self.process_mut().commit_selected_process_monitor_origin(
                     completion.monitor_ref.clone(),
-                    target.clone(),
+                    completion.target.clone(),
                 );
                 self.context.state.commit_selected_dist_monitor(admission);
                 true
