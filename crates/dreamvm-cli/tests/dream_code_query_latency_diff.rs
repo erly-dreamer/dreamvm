@@ -47,8 +47,8 @@ mod support;
 use support::{otp_root, tempdir};
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 /// How many queries the probe issues.
 ///
@@ -62,7 +62,15 @@ const QUERIES: usize = 2_000;
 /// Boot dominates it: the probe's own work is milliseconds on a healthy
 /// engine. The defect needed 40+ s for the query loop alone, so this separates
 /// the two cleanly without being sensitive to host load.
-const WALL: Duration = Duration::from_secs(90);
+/// Wall bound for the pinned OTP leg. Flat: DREAM's build profile does not
+/// touch it. Measured about 0.2 s in a debug build on an idle host.
+const ORACLE_WALL: Duration = Duration::from_secs(10);
+
+/// Base wall bound for the DREAM leg, scaled by [`support::scaled`]. Measured
+/// about 2.7 s in a debug build on an idle host; the scaled bound keeps the previous
+/// 90 s debug-build budget, and the two legs together stay under nextest's
+/// 180 s default cap, so a hang reports as a failure naming the leg.
+const DREAM_WALL_BASE: Duration = Duration::from_secs(9);
 
 /// Print the elapsed microseconds for each query kind.
 ///
@@ -83,43 +91,6 @@ main() ->
     io:format("done~n"),
     halt(0).
 "#;
-
-struct Run {
-    text: String,
-    timed_out: bool,
-    elapsed: Duration,
-}
-
-fn run_bounded(mut command: Command) -> Run {
-    let started = Instant::now();
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn probe");
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll probe") {
-            Some(_) => break,
-            None if started.elapsed() >= WALL => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(100)),
-        }
-    }
-    let out = child.wait_with_output().expect("collect probe");
-    Run {
-        text: format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ),
-        timed_out,
-        elapsed: started.elapsed(),
-    }
-}
 
 /// The microsecond total the probe printed for one line prefix.
 fn micros(text: &str, prefix: &str) -> u64 {
@@ -179,19 +150,18 @@ fn dream_code_queries_answer_at_event_latency() {
     // The oracle establishes that the probe measures something both engines
     // can do quickly, so a failure below is DREAM's rather than the probe
     // asking for the impossible.
-    let oracle = run_bounded(erl_command(
-        otp_root.join("bin").join("erl"),
-        false,
-        &otp_root,
-        &dir,
-    ));
+    let oracle = support::run_bounded(
+        erl_command(otp_root.join("bin").join("erl"), false, &otp_root, &dir),
+        ORACLE_WALL,
+    );
     assert!(
         !oracle.timed_out,
         "the OTP oracle must not hang (took {:?}):\n{}",
-        oracle.elapsed, oracle.text
+        oracle.elapsed,
+        oracle.combined()
     );
     for prefix in ["which_us", "ensure_us"] {
-        let per_query = micros(&oracle.text, prefix) / QUERIES as u64;
+        let per_query = micros(&oracle.combined(), prefix) / QUERIES as u64;
         assert!(
             per_query <= CEILING_US_PER_QUERY,
             "the oracle itself exceeded the ceiling for {prefix} ({per_query} us/query); the \
@@ -199,16 +169,21 @@ fn dream_code_queries_answer_at_event_latency() {
         );
     }
 
-    let dream = run_bounded(erl_command(support::dream_bin(), true, &otp_root, &dir));
+    let dream_wall = support::scaled(DREAM_WALL_BASE);
+    let dream = support::run_bounded(
+        erl_command(support::dream_bin(), true, &otp_root, &dir),
+        dream_wall,
+    );
     assert!(
         !dream.timed_out,
-        "DREAM must answer {QUERIES} code queries within {WALL:?}; a return to poll latency \
+        "DREAM must answer {QUERIES} code queries within its wall bound; a return to poll latency \
          shows up here first (took {:?}):\n{}",
-        dream.elapsed, dream.text
+        dream.elapsed,
+        dream.combined()
     );
 
     for prefix in ["which_us", "ensure_us"] {
-        let per_query = micros(&dream.text, prefix) / QUERIES as u64;
+        let per_query = micros(&dream.combined(), prefix) / QUERIES as u64;
         assert!(
             per_query <= CEILING_US_PER_QUERY,
             "`{prefix}` cost {per_query} us/query on DREAM, over the {CEILING_US_PER_QUERY} us \
@@ -217,7 +192,7 @@ fn dream_code_queries_answer_at_event_latency() {
              waiting out a poll interval instead -- check that the boot driver's idle loop still \
              parks for a local trap with `park_for_io`, and still checks for one before the \
              speculative cross-scheduler wait.\n{}",
-            dream.text
+            dream.combined()
         );
     }
 }
