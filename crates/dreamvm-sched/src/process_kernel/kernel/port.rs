@@ -20,8 +20,7 @@ impl ProcessKernel {
         if self.residents.claim_current_thread().is_err() {
             return Ok(false);
         }
-        let caller = completion.caller.clone();
-        let Some(mut lease) = (match self.residents.lease_pid(&caller) {
+        let Some(mut lease) = (match self.residents.lease_pid(&completion.caller) {
             Ok(lease) => lease,
             Err(_) => return Ok(false),
         }) else {
