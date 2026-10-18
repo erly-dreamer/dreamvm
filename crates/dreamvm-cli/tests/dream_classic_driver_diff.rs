@@ -957,7 +957,7 @@ fn classic_tcp_active_timeout_close_preserves_notice_and_exit_contract() {
         concat!(
             "TIMEOUT_ACTIVE_false={[{reply,{error,timeout}},closed],{error,timeout},false,true}\n",
             "TIMEOUT_ACTIVE_DONOR_false=true\n",
-            "TIMEOUT_ACTIVE_true={[{reply,{error,timeout}},closed,{down,normal}],normal,true,true}\n",
+            "TIMEOUT_ACTIVE_true={[{reply,{error,timeout}},closed,{down,normal}],normal,true,true,true}\n",
             "TIMEOUT_ACTIVE_DONOR_true=true",
         )
     );

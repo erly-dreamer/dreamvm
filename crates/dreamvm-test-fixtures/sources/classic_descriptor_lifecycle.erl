@@ -671,7 +671,8 @@ timeout_active(Exit) ->
                 after 3000->error(observer_did_not_retire) end,
             Bytes=timeout_active_drain(A,<<>>,Total+5),
             Discarded=(Bytes=:=binary:copy(<<113>>,Physical)),
-            io:format("TIMEOUT_ACTIVE_true=~0p~n",[{Events,LinkedExit,Gone,Discarded}])
+            OwnerUnlinked=receive {'EXIT',W,_}->false after 0->true end,
+            io:format("TIMEOUT_ACTIVE_true=~0p~n",[{Events,LinkedExit,Gone,Discarded,OwnerUnlinked}])
     end,
     {ok,F}=prim_inet:getfd(C),ok=gen_tcp:send(C,<<"donor">>),
     {ok,<<"donor">>}=gen_tcp:recv(A,5,3000),
