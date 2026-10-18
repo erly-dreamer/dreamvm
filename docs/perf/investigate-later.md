@@ -38,6 +38,15 @@ scans and branch overhead on short names. Adopt a faster or equal and clearer
 result; record a measured rejection in the owning performance ledger otherwise.
 This candidate has not been compared against current code and is not rejected.
 
+## Compile throughput
+
+Compiling an Erlang module in DREAM executes about 24 times the reductions of
+OTP and costs about 1,850 instructions per reduction. The
+[measurement](runs/compile-throughput-operation-costs-2026-10-18.md) attributes
+the gap to compound-key map and set lookups, allocation, non-local calls, the
+native-BIF boundary, X-register clearing and one unattributed large copy, and
+ranks six leads with their source locations. None is implemented or rejected.
+
 ## Native argument and result ownership
 
 Inspect the current lexical callback, decode, promotion, and result boundary

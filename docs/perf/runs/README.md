@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Compile throughput and per-operation costs, 2026-10-18](compile-throughput-operation-costs-2026-10-18.md)
+
 - [Lazy scheduler child-request cleanup sender, 2026-10-15](sched-child-request-lazy-sender-2026-10-15.md)
 
 - [Scheduler host-sender capture qualification, 2026-10-15](sched-host-op-capture-2026-10-15.md)
