@@ -30,7 +30,6 @@ use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 use erly_erldist_tokio::{DistMessage, MonitorTarget};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
-#[cfg(feature = "keyed-local-monitors")]
 use indexmap::IndexMap;
 
 /// Build a link-death / spawn-link-reject exit control message, selecting the
@@ -574,32 +573,24 @@ impl DistMonitorTable {
 /// fan-out keys on, so DREAM keeps them separate.
 #[derive(Debug, Default)]
 pub struct DistLocalMonitorTable {
-    #[cfg(not(feature = "keyed-local-monitors"))]
-    monitors: Vec<LocalMonitorEntry>,
-    #[cfg(feature = "keyed-local-monitors")]
     monitors: LocalMonitorStorage,
 }
 
-#[cfg(feature = "keyed-local-monitors")]
 const LOCAL_MONITOR_PROMOTE_LEN: usize = 32;
-#[cfg(feature = "keyed-local-monitors")]
 const LOCAL_MONITOR_DEMOTE_LEN: usize = 2;
 
-#[cfg(feature = "keyed-local-monitors")]
 #[derive(Debug)]
 enum LocalMonitorStorage {
     Small(Vec<LocalMonitorEntry>),
     Indexed(IndexMap<DreamRef, LocalMonitorEntry>),
 }
 
-#[cfg(feature = "keyed-local-monitors")]
 impl Default for LocalMonitorStorage {
     fn default() -> Self {
         Self::Small(Vec::new())
     }
 }
 
-#[cfg(feature = "keyed-local-monitors")]
 impl LocalMonitorStorage {
     fn len(&self) -> usize {
         match self {
@@ -651,13 +642,11 @@ pub struct DistLocalMonitorEntry {
 
 type LocalMonitorEntry = DistLocalMonitorEntry;
 
-#[cfg(feature = "keyed-local-monitors")]
 enum LocalMonitorEntries<'a> {
     Small(std::slice::Iter<'a, LocalMonitorEntry>),
     Indexed(indexmap::map::Values<'a, DreamRef, LocalMonitorEntry>),
 }
 
-#[cfg(feature = "keyed-local-monitors")]
 impl<'a> Iterator for LocalMonitorEntries<'a> {
     type Item = &'a LocalMonitorEntry;
 
@@ -676,7 +665,6 @@ impl<'a> Iterator for LocalMonitorEntries<'a> {
     }
 }
 
-#[cfg(feature = "keyed-local-monitors")]
 impl ExactSizeIterator for LocalMonitorEntries<'_> {}
 
 impl DistLocalMonitorTable {
@@ -752,34 +740,25 @@ impl DistLocalMonitorTable {
     }
 
     fn insert_entry(&mut self, entry: LocalMonitorEntry) {
-        #[cfg(not(feature = "keyed-local-monitors"))]
-        {
-            self.monitors.retain(|existing| existing.ref_ != entry.ref_);
-            self.monitors.push(entry);
-        }
-        #[cfg(feature = "keyed-local-monitors")]
-        {
-            let promote = match &mut self.monitors {
-                LocalMonitorStorage::Small(entries) => {
-                    entries.retain(|existing| existing.ref_ != entry.ref_);
-                    entries.push(entry);
-                    entries.len() >= LOCAL_MONITOR_PROMOTE_LEN
-                }
-                LocalMonitorStorage::Indexed(entries) => {
-                    // Vec replacement removes the old entry and appends the new
-                    // one. Shift removal preserves that observable order.
-                    entries.shift_remove(&entry.ref_);
-                    entries.insert(entry.ref_.clone(), entry);
-                    false
-                }
-            };
-            if promote {
-                self.promote_if_populated();
+        let promote = match &mut self.monitors {
+            LocalMonitorStorage::Small(entries) => {
+                entries.retain(|existing| existing.ref_ != entry.ref_);
+                entries.push(entry);
+                entries.len() >= LOCAL_MONITOR_PROMOTE_LEN
             }
+            LocalMonitorStorage::Indexed(entries) => {
+                // Vec replacement removes the old entry and appends the new
+                // one. Shift removal preserves that observable order.
+                entries.shift_remove(&entry.ref_);
+                entries.insert(entry.ref_.clone(), entry);
+                false
+            }
+        };
+        if promote {
+            self.promote_if_populated();
         }
     }
 
-    #[cfg(feature = "keyed-local-monitors")]
     fn promote_if_populated(&mut self) {
         let promotion = match &mut self.monitors {
             LocalMonitorStorage::Small(entries) if entries.len() >= LOCAL_MONITOR_PROMOTE_LEN => {
@@ -802,7 +781,6 @@ impl DistLocalMonitorTable {
         }
     }
 
-    #[cfg(feature = "keyed-local-monitors")]
     fn demote_if_sparse(&mut self) {
         let demotion = match &mut self.monitors {
             LocalMonitorStorage::Indexed(entries) if entries.len() <= LOCAL_MONITOR_DEMOTE_LEN => {
@@ -837,100 +815,60 @@ impl DistLocalMonitorTable {
     /// Inbound `MONITOR_P_EXIT` uses the returned recipient to distinguish a
     /// process `DOWN` from an off-VM channel completion.
     pub fn remove_entry(&mut self, ref_: &DreamRef) -> Option<DistLocalMonitorEntry> {
-        #[cfg(not(feature = "keyed-local-monitors"))]
-        {
-            let index = self.monitors.iter().position(|entry| &entry.ref_ == ref_)?;
-            Some(self.monitors.remove(index))
-        }
-        #[cfg(feature = "keyed-local-monitors")]
-        {
-            let removed = match &mut self.monitors {
-                LocalMonitorStorage::Small(entries) => {
-                    let index = entries.iter().position(|entry| &entry.ref_ == ref_)?;
-                    Some(entries.remove(index))
-                }
-                LocalMonitorStorage::Indexed(entries) => {
-                    entries.shift_remove_entry(ref_).map(|(_, entry)| entry)
-                }
-            };
-            self.demote_if_sparse();
-            removed
-        }
+        let removed = match &mut self.monitors {
+            LocalMonitorStorage::Small(entries) => {
+                let index = entries.iter().position(|entry| &entry.ref_ == ref_)?;
+                Some(entries.remove(index))
+            }
+            LocalMonitorStorage::Indexed(entries) => {
+                entries.shift_remove_entry(ref_).map(|(_, entry)| entry)
+            }
+        };
+        self.demote_if_sparse();
+        removed
     }
 
     /// Borrow the exact connection-owned monitor under `ref_`.
     pub fn entry(&self, ref_: &DreamRef) -> Option<&DistLocalMonitorEntry> {
-        #[cfg(not(feature = "keyed-local-monitors"))]
-        {
-            self.monitors.iter().find(|entry| &entry.ref_ == ref_)
-        }
-        #[cfg(feature = "keyed-local-monitors")]
-        {
-            match &self.monitors {
-                LocalMonitorStorage::Small(entries) => {
-                    entries.iter().find(|entry| &entry.ref_ == ref_)
-                }
-                LocalMonitorStorage::Indexed(entries) => entries.get(ref_),
-            }
+        match &self.monitors {
+            LocalMonitorStorage::Small(entries) => entries.iter().find(|entry| &entry.ref_ == ref_),
+            LocalMonitorStorage::Indexed(entries) => entries.get(ref_),
         }
     }
 
     /// Retire a channel-owned monitor, leaving process monitors untouched.
     pub fn remove_channel_entry(&mut self, ref_: &DreamRef) -> Option<DistLocalMonitorEntry> {
-        #[cfg(not(feature = "keyed-local-monitors"))]
-        {
-            let index = self.monitors.iter().position(|entry| {
-                &entry.ref_ == ref_
-                    && matches!(
-                        entry.recipient,
-                        DistLocalMonitorRecipient::ChannelAlias { .. }
-                    )
-            })?;
-            Some(self.monitors.remove(index))
-        }
-        #[cfg(feature = "keyed-local-monitors")]
-        {
-            let removed = match &mut self.monitors {
-                LocalMonitorStorage::Small(entries) => {
-                    let index = entries.iter().position(|entry| {
-                        &entry.ref_ == ref_
-                            && matches!(
-                                entry.recipient,
-                                DistLocalMonitorRecipient::ChannelAlias { .. }
-                            )
-                    })?;
-                    Some(entries.remove(index))
+        let removed = match &mut self.monitors {
+            LocalMonitorStorage::Small(entries) => {
+                let index = entries.iter().position(|entry| {
+                    &entry.ref_ == ref_
+                        && matches!(
+                            entry.recipient,
+                            DistLocalMonitorRecipient::ChannelAlias { .. }
+                        )
+                })?;
+                Some(entries.remove(index))
+            }
+            LocalMonitorStorage::Indexed(entries) => {
+                let is_channel = matches!(
+                    entries.get(ref_).map(|entry| &entry.recipient),
+                    Some(DistLocalMonitorRecipient::ChannelAlias { .. })
+                );
+                if !is_channel {
+                    return None;
                 }
-                LocalMonitorStorage::Indexed(entries) => {
-                    let is_channel = matches!(
-                        entries.get(ref_).map(|entry| &entry.recipient),
-                        Some(DistLocalMonitorRecipient::ChannelAlias { .. })
-                    );
-                    if !is_channel {
-                        return None;
-                    }
-                    entries.shift_remove_entry(ref_).map(|(_, entry)| entry)
-                }
-            };
-            self.demote_if_sparse();
-            removed
-        }
+                entries.shift_remove_entry(ref_).map(|(_, entry)| entry)
+            }
+        };
+        self.demote_if_sparse();
+        removed
     }
 
     /// Whether the table holds a monitor under `ref_`.
     pub fn contains(&self, ref_: &DreamRef) -> bool {
-        #[cfg(not(feature = "keyed-local-monitors"))]
-        {
-            self.monitors.iter().any(|entry| &entry.ref_ == ref_)
-        }
-        #[cfg(feature = "keyed-local-monitors")]
-        {
-            match &self.monitors {
-                LocalMonitorStorage::Small(entries) => {
-                    entries.iter().any(|entry| &entry.ref_ == ref_)
-                }
-                LocalMonitorStorage::Indexed(entries) => entries.contains_key(ref_),
-            }
+        match &self.monitors {
+            LocalMonitorStorage::Small(entries) => entries.iter().any(|entry| &entry.ref_ == ref_),
+            LocalMonitorStorage::Indexed(entries) => entries.contains_key(ref_),
         }
     }
 
@@ -945,20 +883,11 @@ impl DistLocalMonitorTable {
     pub fn entries_on_nodedown_borrowed(
         &self,
     ) -> impl ExactSizeIterator<Item = DistLocalMonitorEntry> + '_ {
-        #[cfg(not(feature = "keyed-local-monitors"))]
-        {
-            self.monitors.iter().cloned()
-        }
-        #[cfg(feature = "keyed-local-monitors")]
-        {
-            let entries = match &self.monitors {
-                LocalMonitorStorage::Small(entries) => LocalMonitorEntries::Small(entries.iter()),
-                LocalMonitorStorage::Indexed(entries) => {
-                    LocalMonitorEntries::Indexed(entries.values())
-                }
-            };
-            entries.cloned()
-        }
+        let entries = match &self.monitors {
+            LocalMonitorStorage::Small(entries) => LocalMonitorEntries::Small(entries.iter()),
+            LocalMonitorStorage::Indexed(entries) => LocalMonitorEntries::Indexed(entries.values()),
+        };
+        entries.cloned()
     }
 
     /// Drain all entries where the watcher is `watcher_pid`.
@@ -969,9 +898,8 @@ impl DistLocalMonitorTable {
     /// `monitors_in` entry rather than holding a stale monitor forever.
     pub fn drain_by_watcher(&mut self, watcher_pid: &DreamPid) -> Vec<(DreamRef, MonitorTarget)> {
         let mut drained = Vec::new();
-        #[cfg(not(feature = "keyed-local-monitors"))]
-        {
-            self.monitors.retain(|entry| {
+        match &mut self.monitors {
+            LocalMonitorStorage::Small(entries) => entries.retain(|entry| {
                 let matches_process = matches!(
                     &entry.recipient,
                     DistLocalMonitorRecipient::Process(watcher) if watcher == watcher_pid
@@ -982,63 +910,32 @@ impl DistLocalMonitorTable {
                 } else {
                     true
                 }
-            });
+            }),
+            LocalMonitorStorage::Indexed(entries) => entries.retain(|_, entry| {
+                let matches_process = matches!(
+                    &entry.recipient,
+                    DistLocalMonitorRecipient::Process(watcher) if watcher == watcher_pid
+                );
+                if matches_process {
+                    drained.push((entry.ref_.clone(), entry.wire_target.clone()));
+                    false
+                } else {
+                    true
+                }
+            }),
         }
-        #[cfg(feature = "keyed-local-monitors")]
-        {
-            match &mut self.monitors {
-                LocalMonitorStorage::Small(entries) => entries.retain(|entry| {
-                    let matches_process = matches!(
-                        &entry.recipient,
-                        DistLocalMonitorRecipient::Process(watcher) if watcher == watcher_pid
-                    );
-                    if matches_process {
-                        drained.push((entry.ref_.clone(), entry.wire_target.clone()));
-                        false
-                    } else {
-                        true
-                    }
-                }),
-                LocalMonitorStorage::Indexed(entries) => entries.retain(|_, entry| {
-                    let matches_process = matches!(
-                        &entry.recipient,
-                        DistLocalMonitorRecipient::Process(watcher) if watcher == watcher_pid
-                    );
-                    if matches_process {
-                        drained.push((entry.ref_.clone(), entry.wire_target.clone()));
-                        false
-                    } else {
-                        true
-                    }
-                }),
-            }
-            self.demote_if_sparse();
-        }
+        self.demote_if_sparse();
         drained
     }
 
     /// Number of recorded local-origin monitors (for tests and diagnostics).
     pub fn len(&self) -> usize {
-        #[cfg(not(feature = "keyed-local-monitors"))]
-        {
-            self.monitors.len()
-        }
-        #[cfg(feature = "keyed-local-monitors")]
-        {
-            self.monitors.len()
-        }
+        self.monitors.len()
     }
 
     /// Whether the table is empty.
     pub fn is_empty(&self) -> bool {
-        #[cfg(not(feature = "keyed-local-monitors"))]
-        {
-            self.monitors.is_empty()
-        }
-        #[cfg(feature = "keyed-local-monitors")]
-        {
-            self.monitors.is_empty()
-        }
+        self.monitors.is_empty()
     }
 }
 
@@ -1542,9 +1439,8 @@ mod tests {
         assert!(!table.contains(&channel_ref));
     }
 
-    #[cfg(feature = "keyed-local-monitors")]
     #[test]
-    fn keyed_local_monitor_storage_preserves_order_across_hysteresis() {
+    fn local_monitor_storage_preserves_order_across_hysteresis() {
         let mut table = DistLocalMonitorTable::new();
         let domain = VmIdentityDomain::new();
         let watcher = local_pid(&domain, 1);
@@ -1657,9 +1553,8 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "keyed-local-monitors")]
     #[test]
-    fn keyed_local_monitor_full_drain_demotes_and_reuses_empty_table() {
+    fn local_monitor_full_drain_demotes_and_reuses_empty_table() {
         let mut table = DistLocalMonitorTable::new();
         let domain = VmIdentityDomain::new();
         let watcher = local_pid(&domain, 1);

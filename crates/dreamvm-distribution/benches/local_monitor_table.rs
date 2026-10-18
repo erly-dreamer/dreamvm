@@ -181,11 +181,7 @@ fn finish_row(
     assert_eq!(remaining, expected_remaining);
 
     let stable_result = format!("{snapshot:?}{expected_drained:?}{remaining:?}");
-    let hypothetical_indexed_ref_key_inline_bytes = if cfg!(feature = "keyed-local-monitors") {
-        size_of::<DreamRef>() * snapshot.len()
-    } else {
-        0
-    };
+    let hypothetical_indexed_ref_key_inline_bytes = size_of::<DreamRef>() * snapshot.len();
     println!(
         "population={population} mode={} rounds={} workload_hit_queries={} absent_key_contains={} absent_key_entry_lookups={} inserts={} removals={} interior_removals={} drain_count={} remaining={} digest={:016x} table_size_bytes={} logical_entry_bytes={} hypothetical_indexed_ref_key_inline_bytes={}",
         mode.label(),
