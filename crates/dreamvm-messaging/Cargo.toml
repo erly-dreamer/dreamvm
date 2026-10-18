@@ -7,7 +7,8 @@ license.workspace = true
 description = "Typed mailbox protocols and request/reply messages for native DREAM processes"
 
 [features]
-# Compare same-backing list-tail owners with root-relative metadata paths.
+# Private direct candidate for selected node/pg list decoding; its maintained
+# ordinary consumer is in dreamvm-bif-pg and is not forwarded by a facade.
 selected-metadata-list-tail-cursor = []
 
 [dependencies]

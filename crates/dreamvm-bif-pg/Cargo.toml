@@ -6,6 +6,10 @@ publish.workspace = true
 license.workspace = true
 description = "Native process-group operations for Erlang's pg application on DREAM"
 
+[features]
+# Common owner-side workload selector; the Messaging candidate stays direct.
+selected-pg-fiber-tail-consumer = []
+
 # Layer 8 per crates/xtask/src/main.rs::layer_map. Depends on dreamvm-etf
 # (layer 5) for canonical detached-source and result conversion. See docs/crates/dreamvm-bif-pg.md.
 
@@ -26,6 +30,18 @@ dreamvm-process = { path = "../dreamvm-process" }
 erly-symbols = { workspace = true }
 erly-etf = { workspace = true }
 inventory = { workspace = true }
+
+[dev-dependencies]
+# The maintained tail-cursor consumer drives the actual selected PG host
+# through the scheduler and a Fiber receive. These stay test/bench-only, so
+# this high-layer crate adds no runtime dependency edge back to the scheduler.
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+dreamvm-fiber = { path = "../dreamvm-fiber" }
+dreamvm-messaging = { path = "../dreamvm-messaging" }
+dreamvm-sched = { path = "../dreamvm-sched", default-features = false, features = ["beam"] }
+dreamvm-rust-process = { path = "../dreamvm-rust-process" }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

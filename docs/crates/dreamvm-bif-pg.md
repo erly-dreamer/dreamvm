@@ -56,6 +56,18 @@ The committed `tests/oracles/pg_oracle.toml` remains input to the pinned OTP
 oracle generator; the deleted raw-dispatch test is not current runtime
 evidence.
 
+The private selected-message list-tail cursor comparison has one maintained
+owning consumer here. Its fixed-work host-runtime consumer sends real
+join/leave batches through `PgHostHandle`, the installed
+`SelectedPgService`, scheduler notification delivery, and a Fiber's ordinary
+`recv`/PG classification path. Empty-batch controls assert the host's
+no-notification behavior. Scheduler and Fiber are test/benchmark-only
+dependencies; candidate selection stays directly on `dreamvm-messaging` and
+is not forwarded through this crate or a facade. The owner-side
+`selected-pg-fiber-tail-consumer` feature identifies this maintained consumer
+without selecting the Messaging candidate. This private consumer changes no
+PG API or membership semantics.
+
 Current runtime evidence is the existing real-BEAM CLI differential
 `dream_pg_demonitor_flush_diff`, real host-runtime subscriber/member lifecycle
 cases, node `pg_host_wiring` and `pg_cross_node_convergence`, and acceptance

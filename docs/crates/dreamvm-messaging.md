@@ -71,6 +71,14 @@ that checks the final counters and normal service termination before drained
 scheduler shutdown. The measurement includes runtime and service setup and
 teardown rather than timing envelope parsing alone.
 
+The direct default-off `selected-metadata-list-tail-cursor` feature is a
+private implementation comparison for selected node and pg list decoding.
+Its maintained pg consumer is in `dreamvm-bif-pg`: real `PgHost` join/leave
+notifications pass through the installed `SelectedPgService`, scheduler
+mailbox delivery, and `Fiber::recv`. It adds no scheduler or host-runtime
+dependency to this data crate. The experiment does not alter message
+vocabulary, budgets, refusal, or source-retirement contracts.
+
 ## OTP wire and reply routing
 
 The classifier accepts the three `gen:reply_tag()` forms used by OTP:
