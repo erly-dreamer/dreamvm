@@ -1000,7 +1000,7 @@ impl ProcessKernel {
     }
 
     #[cfg(not(feature = "beam"))]
-    fn enforce_pending_limits(&mut self) -> bool {
+    pub(in crate::process_kernel) fn enforce_pending_limits(&mut self) -> bool {
         let defaults = self.state().pending_work_defaults().get();
         if defaults.is_empty() && !self.has_pending_work_limited_residents() {
             return false;

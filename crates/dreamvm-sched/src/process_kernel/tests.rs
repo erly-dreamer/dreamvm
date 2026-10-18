@@ -21,6 +21,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::*;
 
+#[cfg(not(feature = "beam"))]
+use super::owner_exit::PreparedResidentTerminal;
+
 /// This is a custody control: the peer owns actual routed frames but does
 /// not execute a driver. The CLI oracle separately executes file output.
 #[cfg(feature = "beam")]
@@ -9903,7 +9906,9 @@ fn local_name_on_node_call_resolves_in_the_native_process_kernel() {
         .unwrap_or_else(|_| panic!("the call request encodes its scalar"));
     let park = kernel.start_fiber_gen_call(&caller, destination, request, None);
     assert!(
-        matches!(park, NativeFiberPark::GenCallAdmission(ref pending) if pending.server == resident)
+        matches!(park, NativeFiberPark::GenCallAdmission(ref pending) if
+            pending.server() == &resident
+        )
     );
 }
 

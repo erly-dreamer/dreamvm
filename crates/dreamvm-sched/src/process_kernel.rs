@@ -155,9 +155,7 @@ pub(crate) use mailbox_publication::{
 pub(crate) use native_fiber::NativeFiber;
 #[cfg(not(feature = "beam"))]
 pub(crate) use native_fiber::NativeFiberEntry;
-#[cfg(test)]
-pub(crate) use native_fiber::NativeFiberPark;
-#[cfg(not(feature = "beam"))]
+#[cfg(any(test, not(feature = "beam")))]
 pub(crate) use native_fiber::NativeFiberPark;
 pub(crate) use native_fiber::{
     DetachedTerminalAttachment, NativeFiberRegistry, PreparedResidentAttachment,

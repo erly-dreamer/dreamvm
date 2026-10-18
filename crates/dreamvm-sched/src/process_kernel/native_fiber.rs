@@ -937,6 +937,13 @@ pub(crate) struct PendingNativeGenCallAdmission {
     continuation: NativeCallAdmissionContinuation,
 }
 
+#[cfg(all(test, not(feature = "beam")))]
+impl PendingNativeGenCallAdmission {
+    pub(super) fn server(&self) -> &DreamPid {
+        &self.server
+    }
+}
+
 #[cfg(not(feature = "beam"))]
 pub(crate) struct PendingNativeFiberSend {
     dest: dreamvm_messaging::Dest,
@@ -5198,7 +5205,7 @@ impl ProcessKernel {
     /// Detach the next native fiber message while its exact resident and heap
     /// are jointly lent to the selected mailbox terminal.
     #[cfg(not(feature = "beam"))]
-    fn take_selected_native_fiber_message(
+    pub(super) fn take_selected_native_fiber_message(
         &mut self,
         pid: &DreamPid,
     ) -> Result<Option<OwnedTerm>, dreamvm_process::ResidentNativeMailboxTakeFailure> {
@@ -6587,7 +6594,7 @@ impl ProcessKernel {
     }
 
     #[cfg(not(feature = "beam"))]
-    fn start_fiber_gen_call(
+    pub(super) fn start_fiber_gen_call(
         &mut self,
         caller: &DreamPid,
         server: dreamvm_messaging::Dest,

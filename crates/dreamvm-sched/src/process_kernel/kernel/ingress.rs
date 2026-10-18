@@ -136,7 +136,7 @@ impl ProcessKernel {
                                 action.complete();
                             }
                             return Step::Terminal(ResidentStagedDrainOutcome::Fatal(
-                                contain_failed_resident_staged_front(&pid, retired, None),
+                                contain_failed_resident_staged_front(target, retired, None),
                             ));
                         }
                     };
@@ -184,7 +184,7 @@ impl ProcessKernel {
                                     }
                                     Step::Terminal(ResidentStagedDrainOutcome::Fatal(
                                         contain_failed_resident_staged_front(
-                                            &pid,
+                                            target,
                                             retired,
                                             system_task_failure,
                                         ),
