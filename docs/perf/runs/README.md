@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Per-instruction large copies and X-register clearing, 2026-10-18](dispatch-copies-and-x-register-clearing-2026-10-18.md)
+
 - [Compile throughput and per-operation costs, 2026-10-18](compile-throughput-operation-costs-2026-10-18.md)
 
 - [Lazy scheduler child-request cleanup sender, 2026-10-15](sched-child-request-lazy-sender-2026-10-15.md)
