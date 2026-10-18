@@ -353,18 +353,33 @@ impl DistributionRuntime {
 
     /// Settle the original supervised child's claim on configured transport.
     ///
-    /// The launcher has already bound this node before the boot supervisor
-    /// starts. This consumes its native child's original request without
-    /// creating another listener or process. Call between scheduler slots,
-    /// including while the original supervisor is shutting down.
+    /// The transport is already bound when this settles its native child's
+    /// original request. Call between scheduler slots, including while the
+    /// original supervisor is shutting down.
     #[doc(hidden)]
     pub async fn service_configured_net_kernel(&mut self, scheduler: &mut Scheduler) {
-        use dreamvm_bif_erlang::lifecycle::{
-            drain_net_kernel_start_requests, drain_net_kernel_stop_requests,
-        };
-        use dreamvm_bif_erlang::{NetKernelStartError, NetKernelStopError};
+        let requests = dreamvm_bif_erlang::lifecycle::drain_net_kernel_start_requests(
+            &scheduler.net_kernel_start_queue(),
+        );
+        self.service_configured_net_kernel_requests(scheduler, requests)
+            .await;
+    }
 
-        for request in drain_net_kernel_start_requests(&scheduler.net_kernel_start_queue()) {
+    /// Withdraw the first admissible original configured-child request.
+    ///
+    /// Refused prefixes settle through their original replies. The returned
+    /// request and untouched iterator retain their ownership while a launcher
+    /// publishes the listener. Settlement requalifies that same request after
+    /// acquisition; no readiness state is retained beside its original source.
+    #[doc(hidden)]
+    pub fn prepare_configured_net_kernel_start(
+        &self,
+        scheduler: &Scheduler,
+        requests: &mut impl Iterator<Item = dreamvm_bif_erlang::lifecycle::NetKernelStartReq>,
+    ) -> Option<dreamvm_bif_erlang::lifecycle::NetKernelStartReq> {
+        use dreamvm_bif_erlang::NetKernelStartError;
+
+        for request in requests {
             let local = self.node.local_name().as_str();
             let name_matches = request.name == local
                 || (!request.name.contains('@')
@@ -380,17 +395,43 @@ impl DistributionRuntime {
                 .init_args()
                 .node_name_mode()
                 .is_some_and(|mode| mode.is_long() == request.opts.longnames);
-            let result = if !self.accepting
+            let refusal = if !self.accepting
                 || !current
                 || request.lifecycle.is_stopping()
                 || !name_matches
                 || !domain_matches
                 || request.registrar.as_str() != self.node.effective_epmd_module()
             {
-                Err(NetKernelStartError::Failure("nodistribution".to_owned()))
+                Some(NetKernelStartError::Failure("nodistribution".to_owned()))
             } else if let Some((pid, _)) = &self.configured_kernel {
-                Err(NetKernelStartError::AlreadyStarted(pid.clone()))
-            } else if let Err(error) = self.node.apply_kernel_tick_configuration(
+                Some(NetKernelStartError::AlreadyStarted(pid.clone()))
+            } else {
+                None
+            };
+            if let Some(refusal) = refusal {
+                let _ = request.reply.send(Err(refusal));
+            } else {
+                return Some(request);
+            }
+        }
+        None
+    }
+
+    /// Settle the same withdrawn configured-child requests after transport
+    /// acquisition, then service the original stop queue.
+    #[doc(hidden)]
+    pub async fn service_configured_net_kernel_requests(
+        &mut self,
+        scheduler: &mut Scheduler,
+        requests: impl IntoIterator<Item = dreamvm_bif_erlang::lifecycle::NetKernelStartReq>,
+    ) {
+        use dreamvm_bif_erlang::lifecycle::drain_net_kernel_stop_requests;
+        use dreamvm_bif_erlang::{NetKernelStartError, NetKernelStopError};
+
+        let mut requests = requests.into_iter();
+        while let Some(request) = self.prepare_configured_net_kernel_start(scheduler, &mut requests)
+        {
+            let result = if let Err(error) = self.node.apply_kernel_tick_configuration(
                 Duration::from_millis(request.opts.net_ticktime_ms),
                 request.opts.net_tickintensity,
             ) {

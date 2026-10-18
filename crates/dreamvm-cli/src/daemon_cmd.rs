@@ -1852,8 +1852,7 @@ async fn run_node(
                 {
                     return Err(DaemonError::usage(format!(
                         "selected pg startup with custom BEAM epmd_module {} is not \
-                         supported: pg must bind its final node identity before the \
-                         OTP boot script can invoke pg; use erl_epmd or ERL_DIST_PORT",
+                         supported by configured distribution; use erl_epmd or ERL_DIST_PORT",
                         config.dist.effective_epmd_module()
                     )));
                 }

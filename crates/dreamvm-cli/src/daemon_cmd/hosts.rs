@@ -230,10 +230,10 @@ pub(super) fn install_native_global_host(scheduler: &mut Scheduler) {
 
 /// Install the native `net_kernel` query host before distribution admission.
 ///
-/// Static and dynamic configured distribution call this before boot scripts
-/// and applications run. Existing registered services retain ownership;
-/// application boot reuses this host rather than starting a second process.
-/// One scheduler slot settles the name registration before the listener opens.
+/// Bare launches, dynamic remote shells and custom scripts without kernel
+/// startup use this host. Existing registered services retain ownership;
+/// scripted kernel boot seats its own supervised child instead. One scheduler
+/// slot settles the name registration before the listener opens.
 pub(super) fn install_native_net_kernel_host(
     scheduler: &mut Scheduler,
     node_name_str: &str,

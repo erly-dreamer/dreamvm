@@ -927,10 +927,16 @@ workers and receive waits. Missing timeout keeps the original bypass;
 explicit infinity waits for mandatory and optional peers. There is no native
 synchronization projection or parallel wait loop.
 
-This early static path supports ordinary `erl_epmd` discovery and
-`ERL_DIST_PORT`. A custom BEAM `epmd_module` is rejected clearly unless fixed
-port bypass makes its callbacks irrelevant, because those callbacks cannot run
-before the OTP boot executor exists.
+Configured startup supports ordinary `erl_epmd` discovery and
+`ERL_DIST_PORT`. Eager master and bare startup cannot run BEAM registrar
+callbacks before the boot executor exists. Deferred ordinary named startup
+retains the explicit custom-registrar refusal too: the current node callback
+bridge would invoke `start_link/0` again and apply transport callbacks through
+isolated callers. It has not been joined to the original `net_sup` registrar
+and the admitted kernel child's callback context. That original-child
+callback and admission contract remains required; registering the supervised
+module alone does not qualify its transport callbacks. Fixed-port bypass
+makes those callbacks irrelevant and remains supported.
 
 On Unix, `erl -man [MANOPT...] PAGE` follows erlexec's host-tool contract. It
 sets `MANPATH` to the `man/` directory of the DREAM installation and replaces

@@ -172,6 +172,10 @@ and outbound distribution deadlines and the value reported by
 `net_kernel:get_net_ticktime/0`. The original supervised kernel's selected
 intensity also controls the wire divisor. Its configured-node claim applies
 both values to the same node, dialer, and existing pool before readiness.
+The configured startup consumer qualifies each original request's generation,
+lifecycle, name domain and registrar before scripted listener publication,
+then requalifies that same retained request before its startup reply. A
+cancelled or stale queued claim cannot activate an otherwise dormant identity.
 Every completed handshake receives that current configuration before pool
 publication, including a detached preboot listener's result. Runtime changes
 preserve the selected divisor for rounding, report an in-progress target,

@@ -353,10 +353,36 @@ impl BootDistribution {
                     )),
                 Some(dreamvm_process::RegName::Pid(_))
             );
-            if !registered || scheduler.net_kernel_start_queue().is_empty() {
+            if !registered {
                 return Ok(());
             }
-            self.publish(scheduler).await?;
+            let mut requests = dreamvm_bif_erlang::lifecycle::drain_net_kernel_start_requests(
+                &scheduler.net_kernel_start_queue(),
+            )
+            .into_iter();
+            let Some(request) = self
+                .runtime
+                .prepare_configured_net_kernel_start(scheduler, &mut requests)
+            else {
+                return Ok(());
+            };
+            let requests = std::iter::once(request).chain(requests);
+            if let Err(error) = self.publish(scheduler).await {
+                // These original waits have left the queue. Refuse them here;
+                // the boot hook closes admission for any later requests.
+                for request in requests {
+                    let _ =
+                        request
+                            .reply
+                            .send(Err(dreamvm_bif_erlang::NetKernelStartError::Failure(
+                                "nodistribution".to_owned(),
+                            )));
+                }
+                return Err(error);
+            }
+            self.runtime
+                .service_configured_net_kernel_requests(scheduler, requests)
+                .await;
         }
         serve_master_distribution_boot_step(&mut self.runtime, scheduler).await;
         Ok(())
