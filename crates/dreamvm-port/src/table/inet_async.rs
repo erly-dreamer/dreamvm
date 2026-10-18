@@ -346,9 +346,11 @@ impl PreparedLinkedInetControl {
                     accepts.io.capacity() > 0,
                     "original receive storage is admitted"
                 );
-                accepts
-                    .io
-                    .push(self.operation.take().expect("original prepared receive"));
+                let mut operation = self.operation.take().expect("original prepared receive");
+                // OTP TCP_REQ_RECV attempts tcp_recv before returning its token.
+                // Poll this same host operation once, never a second receive.
+                let _ = operation.poll_host();
+                accepts.io.push(operation);
                 table.installed_classic_io += 1;
                 self.reply.push(1);
                 self.reply.extend_from_slice(&reference.to_be_bytes());
@@ -1204,10 +1206,20 @@ impl PortTable {
 
     /// Observe a completed setup still waiting in its original descriptor seat.
     #[doc(hidden)]
-    pub fn linked_setup_is_pending(&self, port: &DreamPort, operation: u32) -> bool {
+    pub fn linked_setup_is_pending(&self, port: &DreamPort, operation: u32, reply: &[u8]) -> bool {
         let Ok(key) = self.require_local_port(port) else {
             return false;
         };
+        if operation == 0x03f1_a32a {
+            let [1, high, low] = reply else {
+                return false;
+            };
+            let reference = u16::from_be_bytes([*high, *low]);
+            return matches!(self.classic_ports.get(&key), Some(ClassicPortSeat::Live { port: actual, resource, accepts })
+                if actual == port && accepts.io.first().is_some_and(|pending|
+                    &pending.port == port && pending.reference == Some(reference) && pending.future.is_some())
+                && resource.tcp_receive_admission_pending());
+        }
         matches!(self.inet_drivers.get(&key), Some((_, actual, _, Some(pending)))
             if actual == port && &pending.port == port && pending.reference.is_none()
                 && matches!((operation, &pending.outcome),
@@ -1224,11 +1236,29 @@ impl PortTable {
         &self,
         port: &DreamPort,
         operation: u32,
+        reply: &[u8],
     ) -> Result<bool, crate::ResidentPortControlError> {
         use crate::ResidentPortControlError as Error;
         let key = self.require_local_port(port).map_err(|_| Error::Badarg)?;
-        if self.linked_setup_is_pending(port, operation) {
+        if self.linked_setup_is_pending(port, operation, reply) {
             return Ok(false);
+        }
+        if operation == 0x03f1_a32a {
+            let [1, high, low] = reply else {
+                return Err(Error::Badarg);
+            };
+            let reference = u16::from_be_bytes([*high, *low]);
+            return match self.classic_ports.get(&key) {
+                Some(ClassicPortSeat::Live {
+                    port: actual,
+                    accepts,
+                    ..
+                }) if actual == port && accepts.next_reference == reference.wrapping_add(1) => {
+                    Ok(true)
+                }
+                _ if !self.port_exists(key) => Ok(true),
+                _ => Err(Error::Badarg),
+            };
         }
         match self.classic_ports.get(&key) {
             Some(ClassicPortSeat::Live {

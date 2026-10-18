@@ -468,13 +468,26 @@ impl ClassicPortResource {
     pub fn matches_linked_setup(&self, operation: u32) -> bool {
         matches!(
             (operation, &self.resource),
-            (0x03f1_a303 | 0x03f1_a30d, ClassicResource::Connected(_))
-                | (
-                    0x03f1_a306 | 0x03f1_a303 | 0x03f1_a30d,
-                    ClassicResource::Datagram(_)
-                )
-                | (0x03f1_a31b, ClassicResource::Listener(_))
+            (
+                0x03f1_a303 | 0x03f1_a30d | 0x03f1_a32a,
+                ClassicResource::Connected(_)
+            ) | (
+                0x03f1_a306 | 0x03f1_a303 | 0x03f1_a30d,
+                ClassicResource::Datagram(_)
+            ) | (0x03f1_a31b, ClassicResource::Listener(_))
         )
+    }
+
+    /// Keep the original TCP receive reply behind its first actual read attempt.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn tcp_receive_admission_pending(&self) -> bool {
+        match &self.resource {
+            ClassicResource::Connected(socket) => socket
+                .with_value(|state| state.inner().socket_fd.read_admission_pending())
+                .unwrap_or(false),
+            _ => false,
+        }
     }
 
     /// Observe the same live backing's owner, driver counters, and output queue.

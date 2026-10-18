@@ -178,8 +178,6 @@ struct SocketSelection {
     read_wait: Option<SocketWait>,
     write_wait: Option<SocketWait>,
     ignored: bool,
-    ignored_read: Option<std::task::Waker>,
-    ignored_write: Option<std::task::Waker>,
 }
 
 // Registered setup retains its existing allocation until the setup row retires.
@@ -192,6 +190,7 @@ enum SocketOwner {
 struct SocketWait {
     queue: std::sync::Arc<tokio::io::unix::AsyncFd<Readiness>>,
     first_attempt: Option<Nonowning>,
+    waker: Option<std::task::Waker>,
 }
 
 /// Retires the exact passive selection before its original slot is released.
@@ -260,8 +259,6 @@ impl ClassicSocket {
                 read_wait: None,
                 write_wait: None,
                 ignored: false,
-                ignored_read: None,
-                ignored_write: None,
             }),
         }))
     }
@@ -286,8 +283,18 @@ impl ClassicSocket {
         state.read_wait = Some(SocketWait {
             queue: state.read.clone(),
             first_attempt: Some(state.descriptor),
+            waker: None,
         });
         ClassicReadSelection(self.clone())
+    }
+
+    pub(crate) fn read_admission_pending(&self) -> bool {
+        let state = self.selection.lock().expect("classic selection poisoned");
+        !state.ignored
+            && state
+                .read_wait
+                .as_ref()
+                .is_some_and(|wait| wait.first_attempt.is_some())
     }
 
     /// Commit the validated FDOPEN callback without closing the overwritten fd.
@@ -331,9 +338,10 @@ impl ClassicSocket {
             if ignored {
                 (None, None)
             } else {
-                state.read_wait = None;
-                state.write_wait = None;
-                (state.ignored_read.take(), state.ignored_write.take())
+                (
+                    state.read_wait.take().and_then(|wait| wait.waker),
+                    state.write_wait.take().and_then(|wait| wait.waker),
+                )
             }
         };
         if let Some(waker) = read {
@@ -391,14 +399,14 @@ impl ClassicSocket {
                 state.read.clone()
             },
             first_attempt: Some(state.descriptor),
+            waker: None,
         });
+        wait.waker = Some(cx.waker().clone());
         loop {
             if state.ignored && (!write || wait.first_attempt.is_none()) {
                 if write {
-                    state.ignored_write = Some(cx.waker().clone());
                     state.write_wait = Some(wait);
                 } else {
-                    state.ignored_read = Some(cx.waker().clone());
                     state.read_wait = Some(wait);
                 }
                 return Poll::Pending;
@@ -420,12 +428,7 @@ impl ClassicSocket {
                             if !wait.queue.get_ref().ready()? {
                                 ready.clear_ready();
                                 drop(ready);
-                                if write {
-                                    state.write_wait = Some(wait);
-                                } else {
-                                    state.read_wait = Some(wait);
-                                }
-                                return Poll::Pending;
+                                continue;
                             }
                         }
                     }
@@ -722,5 +725,86 @@ mod tests {
         let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let accepted = Nonowning(listener.as_raw_fd()).accept().unwrap();
         assert!(close_on_exec(accepted.as_raw_fd()));
+    }
+    fn pair() -> (std::net::TcpStream, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (server, client)
+    }
+
+    fn parked_read(
+        socket: std::sync::Arc<ClassicSocket>,
+    ) -> (
+        tokio::task::JoinHandle<io::Result<Vec<u8>>>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut started = Some(started);
+            let mut bytes = [0; 32];
+            let length = std::future::poll_fn(|cx| {
+                let result = socket.poll_read(cx, &mut bytes);
+                if result.is_pending()
+                    && let Some(started) = started.take()
+                {
+                    let _ = started.send(());
+                }
+                result
+            })
+            .await?;
+            Ok(bytes[..length].to_vec())
+        });
+        (task, ready)
+    }
+
+    #[tokio::test]
+    async fn stale_readiness_rearms_the_original_waiter() {
+        use std::io::{Read, Write};
+        let (mut donor, mut peer) = pair();
+        let socket = ClassicSocket::new(donor.as_raw_fd()).unwrap();
+        let queue = socket.selection.lock().unwrap().read.clone();
+        peer.write_all(b"first").unwrap();
+        // Keep AsyncFd's cached readiness while draining the actual event and
+        // donor. The next read must clear the stale cache AND register again.
+        let cached = queue.readable().await.unwrap();
+        assert!(queue.get_ref().ready().unwrap());
+        let mut bytes = [0; 5];
+        assert_eq!(donor.read(&mut bytes).unwrap(), 5);
+        assert!(!queue.get_ref().ready().unwrap());
+        drop(cached);
+        let (reader, parked) = parked_read(socket);
+        parked.await.unwrap();
+        peer.write_all(b"second").unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), reader)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            b"second"
+        );
+    }
+
+    #[tokio::test]
+    async fn unignore_wakes_an_already_blocked_replaced_selection() {
+        use std::io::Write;
+        let (old, _old_peer) = pair();
+        let (replacement, mut peer) = pair();
+        let socket = ClassicSocket::new(old.as_raw_fd()).unwrap();
+        let (reader, parked) = parked_read(socket.clone());
+        parked.await.unwrap();
+        socket.set_ignored(true).unwrap();
+        socket.replace(replacement.as_raw_fd()).unwrap();
+        peer.write_all(b"replacement").unwrap();
+        socket.set_ignored(false).unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), reader)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            b"replacement"
+        );
     }
 }

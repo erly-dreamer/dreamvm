@@ -7936,7 +7936,7 @@ impl Scheduler {
                 result,
                 incident,
             } => {
-                let ready = self.io.port_table.linked_setup_is_ready(&port, operation);
+                let ready = self.io.port_table.linked_setup_is_ready(&port, operation, &result);
                 if matches!(ready, Ok(false)) {
                     self.kernel.retain_pending_port_home(
                         dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
@@ -8031,7 +8031,7 @@ impl Scheduler {
                 let result = match result {
                     dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult::Control {
                         result: Ok(result), binary_reply: false,
-                    } if self.io.port_table.linked_setup_is_pending(&port, operation) => {
+                    } if self.io.port_table.linked_setup_is_pending(&port, operation, &result) => {
                         let incident = crate::process_kernel::ProcessKernel::port_receive_input_incident(input, incident);
                         self.kernel.retain_pending_port_home(
                             dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
