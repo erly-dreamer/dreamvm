@@ -585,7 +585,7 @@ fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
     let domain = Domain::new();
     let build = || {
         let mut young = FreshDirectInput::empty();
-        young.capacity = 64;
+        young.capacity = 128;
         RegionSetOwner::build(
             &domain.lease,
             FreshB5Input {
@@ -629,10 +629,11 @@ fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
     );
     let source_before = owner_projection_state(&sender);
     for (roots, free, expected_fragment) in [
-        (&[root][..], 24, 23),
-        (&[root][..], 43, 23),
+        (&[root][..], 24, 43),
+        (&[root][..], 43, 43),
         (&[root][..], 44, 0),
-        (&[root, root][..], 44, 23),
+        (&[root, root][..], 44, 86),
+        (&[root, root][..], 87, 0),
     ] {
         let mut receiver = build();
         let before = owner_projection_state(&receiver);
@@ -652,7 +653,7 @@ fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
             )
             .unwrap();
         assert_eq!(owner_projection_state(&receiver), before);
-        receiver
+        let mut commit = receiver
             .with_prepared_resident_graph_copy(
                 &sender,
                 &domain.lease,
@@ -662,11 +663,45 @@ fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
                 |loan| loan.unwrap().commit().unwrap(),
             )
             .unwrap();
+        let copied_words = 43 * roots.len();
+        assert_eq!(commit.constructed_words, copied_words);
+        assert_eq!(commit.allocation_words, copied_words);
+        let outputs = commit.take_cohort_outputs().unwrap();
+        if outputs.len() == 2 {
+            assert_ne!(outputs[0], outputs[1]);
+        }
+        for output in outputs {
+            let mut left = ExecutionWord::nil();
+            let mut right = ExecutionWord::nil();
+            assert!(
+                receiver
+                    .project_owner_tuple_element_into(output, 0, &mut left)
+                    .unwrap()
+            );
+            assert!(
+                receiver
+                    .project_owner_tuple_element_into(output, 1, &mut right)
+                    .unwrap()
+            );
+            assert_ne!(left, right);
+            receiver
+                .with_term_ref(&domain.lease, left, |first| {
+                    receiver
+                        .with_term_ref(&domain.lease, right, |second| {
+                            assert!(first.exact_equal(&second).unwrap());
+                        })
+                        .unwrap();
+                })
+                .unwrap();
+        }
         let after = receiver.heap_word_observation();
-        assert_eq!(after.young_words, 23);
+        assert_eq!(after.young_words, copied_words);
         assert_eq!(after.young_fragment_words, expected_fragment);
         assert_eq!(after.young_survivor_words, 0);
-        assert_eq!(receiver.young_heap_word_len(), 23 - expected_fragment);
+        assert_eq!(
+            receiver.young_heap_word_len(),
+            copied_words - expected_fragment
+        );
         assert_eq!(
             owner_projection_state(&receiver).base_address,
             before.base_address
