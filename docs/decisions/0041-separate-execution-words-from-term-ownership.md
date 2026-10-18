@@ -243,12 +243,16 @@ The low three bits select one class:
 | --- | --- | --- |
 | `000` | Direct boxed | Complete eight-aligned process address |
 | `001` | Direct cons | Complete eight-aligned process address |
-| `010` | Small integer | Signed i61 |
+| `010` | Small integer | Canonical signed i60 in a 61-bit physical payload |
 | `011` | Atom | Canonical 24-bit registry index, with canonical zero upper bits |
 | `100` | External boxed | 28-bit one-based owner slot and 33-bit word offset |
 | `101` | External cons | 28-bit one-based owner slot and 33-bit word offset |
 | `110` | Special | Exact nil or interpreter-private non-value code |
 | `111` | Heap control | Invalid as an execution value |
+
+Small admission follows OTP's `[-2^59, 2^59-1]` range. The remaining physical
+payload encodings are invalid, as specified by the canonical Small amendment
+in [ADR 0013](0013-narrow-term-representation.md). The tag layout is unchanged.
 
 The external owner field admits slots `1..=268435455`; slot zero is invalid.
 The offset field admits `0..=8589934591` words. Owner generation,
@@ -361,7 +365,7 @@ payloads are term-bearing fields. A float header has exactly one scanner-owned
 raw payload word, preserves signed-zero bits, and rejects infinities and NaNs.
 A bignum header is followed by a closed positive-or-negative sign word and one
 or more little-endian `u64` limbs. It rejects an invalid sign, zero or high-zero
-magnitude, and every value representable in the canonical i61 arm. Numeric and
+magnitude, and every value representable in the canonical i60 arm. Numeric and
 identity payload words are never decoded as term edges. NativeRecord validates
 the exact `3 + 2*N` layout, canonical module, name, and ordered field-name
 atoms, and one `0` or `1` export word; only its final values are graph children.

@@ -51,6 +51,10 @@ marshaling shim at every `enif_*` boundary: large, unsafe, and coupled to
 ADR 0013 internals precisely while the v0.7 perf program wants freedom to
 move them (the immediate-atoms/pids follow-on would move the shim's target).
 
+Those layout examples describe the original owning `Term`. The selected
+execution word now admits OTP's i60 Small range within its 61-bit physical
+payload, as amended in ADR 0013. This does not change the C-ABI decision.
+
 The options:
 
 - **(A) Full binary-compatible `erl_nif`**: existing `.so` files load
