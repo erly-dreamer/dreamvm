@@ -37,6 +37,52 @@ Preserving that immutable origin through process import remains unfinished;
 the fresh list and pair containers of `get/0` must remain distinct from their
 table-owned values. See the [parity register](../reference/otp-parity-gaps.md).
 
+## Global value lifetime
+
+OTP's `erl_bif_persistent.c` returns the original value for point lookup.
+`get/0` copies each key and allocates fresh pair and list containers, while
+retaining the original value. Its trap holds update permission until result
+construction finishes. A caller that already holds a value must therefore
+observe that same value through an overlapping snapshot; retirement must not
+split those aliases. DREAM's current immutable snapshot can overlap table
+mutation, so preserving the Fragment alone does not establish this contract.
+
+An equal put or unrelated table mutation retains the original value source.
+Replacement or erase ends that binding's publication, but does not make its
+physical backing immediately disposable. In OTP, `delete_tuple` queues a
+compound value's literal area for release. A release continuation must retain
+that source until its actual target operations finish. Queue ownership cannot
+also serve as evidence that the binding remains published, and weak-owner
+expiry cannot silently change resident heap charges or object age.
+
+The target operations have distinct copy purposes. `handle_cla` in
+`erl_proc_sig_queue.c` processes unread messages before the literal-copy signal
+and copies their retained literal objects into each message's own heap
+fragment. `erts_garbage_collect_literals` in `erl_gc.c` first performs an
+ordinary major collection, then copies retained resident literal objects into
+the old heap. An ordinary remote full collection is not this release operation.
+The same complete roots, source identity and binary leases must survive the
+transition, including refusal and process termination.
+
+Publication ordering must prevent a borrowed reference from arriving after its
+target has completed release. The selected message commit already lends its
+predicate under the exact ingress mutex or owner-local resident loan. Checking
+retirement there can order publication with the release request; checking
+before acquiring that loan cannot. A retired source needs actual copied
+message storage before a later publication. Target heap installation is
+serialized by its exclusive owner, including any retained marked collection.
+Release must defer behind that collection rather than changing its attribution.
+
+Selected BEAM spawn publishes its pending intent before importing arguments,
+so the release pass can encounter that live pending owner. Direct entry instead
+imports into a private heap before PID publication. That finite birth needs a
+publication recheck or permit joined to the actual directory commit, rather
+than a lifetime guard attached to an arbitrary detached result. The release
+consumer, snapshot-result fence and these late-admission joins remain
+unfinished; no general origin or collector authority is selected here.
+
+## Runtime integration
+
 Every Cargo composition uses this table authority. The crate has no heap
 migration feature or alternate callback and Store implementation.
 
