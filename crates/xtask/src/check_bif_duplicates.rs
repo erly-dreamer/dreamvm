@@ -24,9 +24,9 @@
 //!    signature that makes the macro emit a selected process registration.
 //!    The linked inventory is checked for duplicate MFAs.
 //!
-//! 4. **Interp-BIF overlap**: scans `dreamvm-interp/src/lib.rs` for the
-//!    hard-coded dispatch functions that intercept `erlang:*` and
-//!    `erts_internal:*` calls before the BIF table is consulted.  Any MFA that
+//! 4. **Interp-BIF overlap**: scans every source file of `dreamvm-interp` for
+//!    the hard-coded dispatch function that intercepts `erlang:*` and
+//!    `erts_internal:*` port calls before the BIF table is consulted.  Any MFA that
 //!    is both intercepted by the interp AND registered in the BIF table is a
 //!    "silent which-path-runs?" trap: the interp path always wins in normal
 //!    execution, so the BIF table entry is effectively dead code.  This is
@@ -614,9 +614,8 @@ fn extract_u32_field(block: &str, key: &str) -> Option<u32> {
 ///
 /// ## Hazard being detected
 ///
-/// `dreamvm-interp` contains several "runtime BIF" dispatch functions
-/// (`dispatch_erlang_runtime_bif`, `dispatch_erts_internal_bif`,
-/// `try_intercept_port`) that fire BEFORE the interpreter consults the
+/// `dreamvm-interp` contains "runtime BIF" dispatch functions
+/// (`try_intercept_port`) that fire BEFORE the interpreter consults the
 /// `BifTable`.  If a BIF author registers an MFA in the BIF table with
 /// `#[bif]` AND that MFA is already intercepted by one of those functions,
 /// the BIF table entry is silently unreachable from BEAM bytecode -- the
@@ -636,8 +635,10 @@ fn extract_u32_field(block: &str, key: &str) -> Option<u32> {
 ///
 /// ## Scan strategy
 ///
-/// 1. Read `crates/dreamvm-interp/src/lib.rs` and extract MFAs from the
-///    three known dispatch functions via a line-by-line state machine.
+/// 1. Read every `.rs` file under `crates/dreamvm-interp/src/` (sorted by
+///    path, concatenated) and extract MFAs from the known dispatch function
+///    via a line-by-line state machine.  A missing `try_intercept_port`
+///    marker is an error: an empty scan would pass vacuously.
 /// 2. Intersect against `BIF_REGISTRY` (module/function/arity triples).
 /// 3. For each overlap, scan all BIF source files in `crates/` for the
 ///    `// #[interp_override_ok]` marker adjacent to the relevant `#[bif]`
@@ -645,22 +646,7 @@ fn extract_u32_field(block: &str, key: &str) -> Option<u32> {
 /// 4. Unanknowledged overlaps are pushed to `errors`.
 fn check_interp_bif_overlap(errors: &mut Vec<String>) -> Result<(), String> {
     let workspace_root = workspace_root()?;
-    let interp_lib = workspace_root
-        .join("crates")
-        .join("dreamvm-interp")
-        .join("src")
-        .join("lib.rs");
-
-    if !interp_lib.exists() {
-        return Err(format!(
-            "check-bif-duplicates interp-overlap: cannot find \
-             dreamvm-interp/src/lib.rs at {}",
-            interp_lib.display()
-        ));
-    }
-
-    let interp_source = std::fs::read_to_string(&interp_lib)
-        .map_err(|e| format!("could not read {}: {e}", interp_lib.display()))?;
+    let interp_source = read_interp_sources(&workspace_root)?;
 
     // Step 1: extract interp-intercepted MFAs.
     let interp_mfas = extract_interp_intercept_mfas(&interp_source);
@@ -712,15 +698,48 @@ fn check_interp_bif_overlap(errors: &mut Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-/// Parse `crates/dreamvm-interp/src/lib.rs` and return all `(module, name,
-/// arity)` triples that are handled by the hard-coded interp dispatch functions:
+/// Read every `.rs` file under `crates/dreamvm-interp/src/`, sorted by path,
+/// and concatenate them.  The intercept functions live in several files, so
+/// the scanners read the whole crate source rather than `lib.rs` alone.
 ///
-/// - `dispatch_erlang_runtime_bif` (module = "erlang")
-/// - `dispatch_erts_internal_bif` (module = "erts_internal")
+/// Fails when the crate source is missing or does not contain
+/// `fn try_intercept_port(`: the scanners look for that marker, and a scan
+/// that cannot find it would report an empty intercept set and pass.
+pub(crate) fn read_interp_sources(workspace_root: &Path) -> Result<String, String> {
+    let dir = workspace_root
+        .join("crates")
+        .join("dreamvm-interp")
+        .join("src");
+    if !dir.is_dir() {
+        return Err(format!(
+            "cannot find the dreamvm-interp sources at {}",
+            dir.display()
+        ));
+    }
+    let mut files = crate::workspace::rust_files_where(&dir, |_| true)?;
+    files.sort();
+    let mut source = String::new();
+    for file in &files {
+        source.push_str(
+            &std::fs::read_to_string(file)
+                .map_err(|e| format!("could not read {}: {e}", file.display()))?,
+        );
+        source.push('\n');
+    }
+    if !source.contains("fn try_intercept_port(") {
+        return Err(format!(
+            "no `fn try_intercept_port(` in {}: the interp intercept scanners \
+             would pass vacuously",
+            dir.display()
+        ));
+    }
+    Ok(source)
+}
+
+/// Parse the `dreamvm-interp` sources and return all `(module, name, arity)`
+/// triples that are handled by the hard-coded interp dispatch function:
+///
 /// - `try_intercept_port` (module = "erlang", port BIFs only)
-///
-/// Uses a simple line-by-line state machine: detect function start by name,
-/// collect match arm patterns until `_ => None` (the catch-all), then stop.
 ///
 /// Match arm patterns have the form:
 /// ```text
@@ -733,64 +752,11 @@ fn check_interp_bif_overlap(errors: &mut Vec<String>) -> Result<(), String> {
 /// integer arity).  Novel patterns would need to extend this parser; the
 /// heuristic is documented here so the reader knows what is covered.
 pub(crate) fn extract_interp_intercept_mfas(source: &str) -> Vec<(String, String, u32)> {
-    let mut result = Vec::new();
-
-    // The three dispatch functions we care about and their module assignments.
-    // Each entry is (fn_name_substring, module_for_matched_mfas).
-    let targets: &[(&str, &str)] = &[
-        ("fn dispatch_erlang_runtime_bif(", "erlang"),
-        ("fn dispatch_erts_internal_bif(", "erts_internal"),
-    ];
-
-    for (fn_marker, module) in targets {
-        result.extend(extract_mfas_from_dispatch_fn(source, fn_marker, module));
-    }
-
-    // try_intercept_port uses a `matches!` macro form rather than a match
-    // expression; parse its explicit MFA list separately.
-    result.extend(extract_port_intercept_mfas(source));
-
+    // `try_intercept_port` uses a `matches!` macro form rather than a match
+    // expression; parse its explicit MFA list.
+    let mut result = extract_port_intercept_mfas(source);
     result.sort();
     result.dedup();
-    result
-}
-
-/// Extract MFAs from a `match (func_name, arity) { ... }` dispatch function.
-///
-/// Finds the function body by searching for `fn_marker` (a substring of the
-/// `fn` signature), then scans lines for match arms of the form
-/// `("name", arity) =>`.  Stops when it encounters `_ => None` (the catch-
-/// all arm that terminates every dispatch function).
-///
-/// Lines containing only comments or the catch-all are skipped.
-fn extract_mfas_from_dispatch_fn(
-    source: &str,
-    fn_marker: &str,
-    module: &str,
-) -> Vec<(String, String, u32)> {
-    let mut result = Vec::new();
-    let lines: Vec<&str> = source.lines().collect();
-
-    // Find the line index where the function begins.
-    let Some(start_idx) = lines.iter().position(|l| l.contains(fn_marker)) else {
-        return result;
-    };
-
-    // Scan from the function start until we see the catch-all arm `_ => None`.
-    for line in &lines[start_idx..] {
-        let trimmed = line.trim();
-
-        // Stop at the catch-all: `_ => None` (end of the match block).
-        if trimmed.starts_with("_ => None") {
-            break;
-        }
-
-        // Parse match arm patterns: `("name", N) =>` or
-        // `("name", N) | ("other", M) =>`.
-        // A line may contain multiple alternatives joined by ` | `.
-        result.extend(parse_match_arm_mfas(trimmed, module));
-    }
-
     result
 }
 
@@ -1000,55 +966,6 @@ mod tests {
     // -----------------------------------------------------------------------
     // extract_interp_intercept_mfas
     // -----------------------------------------------------------------------
-
-    /// Smoke test: the function correctly identifies MFAs from a minimal
-    /// synthetic interp source snippet containing both target dispatch
-    /// functions.
-    #[test]
-    fn extract_interp_intercept_mfas_smoke() {
-        let source = r#"
-fn dispatch_erlang_runtime_bif(
-    func_name: &str,
-) -> Option<()> {
-    match (func_name, arity) {
-        ("load_nif", 2) => { Some(()) }
-        ("system_info", 1) => { Some(()) }
-        _ => None,
-    }
-}
-
-fn dispatch_erts_internal_bif(
-    func_name: &str,
-) -> Option<()> {
-    match (func_name, arity) {
-        ("erase_persistent_terms", 0) => { Some(()) }
-        ("purge_module", 2) => { Some(()) }
-        _ => None,
-    }
-}
-"#;
-        let mfas = extract_interp_intercept_mfas(source);
-        assert!(
-            mfas.contains(&("erlang".to_string(), "load_nif".to_string(), 2)),
-            "expected erlang:load_nif/2 in intercepts, got: {mfas:?}"
-        );
-        assert!(
-            mfas.contains(&("erlang".to_string(), "system_info".to_string(), 1)),
-            "expected erlang:system_info/1, got: {mfas:?}"
-        );
-        assert!(
-            mfas.contains(&(
-                "erts_internal".to_string(),
-                "erase_persistent_terms".to_string(),
-                0
-            )),
-            "expected erts_internal:erase_persistent_terms/0, got: {mfas:?}"
-        );
-        assert!(
-            mfas.contains(&("erts_internal".to_string(), "purge_module".to_string(), 2)),
-            "expected erts_internal:purge_module/2, got: {mfas:?}"
-        );
-    }
 
     /// Multi-alternative match arm: `("f", 1) | ("g", 2) =>` produces two MFAs.
     #[test]

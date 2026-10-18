@@ -33,10 +33,9 @@
 //!    `BifEntry` struct-literal blocks and crate-default `bif_module!`
 //!    declarations.
 //!
-//! 2. **Interp dispatch intercepts** -- `dreamvm-interp/src/lib.rs` is
+//! 2. **Interp dispatch intercepts** -- the `dreamvm-interp/src/` sources are
 //!    scanned (using the same parser as `check-bif-duplicates`) for hard-coded
-//!    intercept functions (`dispatch_erlang_runtime_bif`,
-//!    `dispatch_erts_internal_bif`, `try_intercept_*`).  Modules handled
+//!    intercept functions (`try_intercept_*`).  Modules handled
 //!    exclusively via interp dispatch (e.g. `application`, `code`, `pg`) have
 //!    no BIF-registry entries but are still "natively implemented."
 //!
@@ -66,7 +65,7 @@ use crate::workspace::{rust_files_where, workspace_root};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use crate::check_bif_duplicates::extract_interp_intercept_mfas;
+use crate::check_bif_duplicates::{extract_interp_intercept_mfas, read_interp_sources};
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -342,39 +341,29 @@ pub(crate) fn collect_bif_modules(workspace_root: &Path) -> Result<HashSet<Strin
     Ok(modules)
 }
 
-/// Scan `dreamvm-interp/src/lib.rs` and return the set of module names whose
-/// functions are intercepted by the hard-coded dispatch functions.
+/// Scan the `dreamvm-interp/src/` sources and return the set of module names
+/// whose functions are intercepted by the hard-coded dispatch functions.
 ///
 /// This covers modules like `code`, `net_kernel`, and `init` that have no
 /// BIF-registry entries but are handled natively by the interp intercepts
-/// (`dispatch_erlang_runtime_bif`, `dispatch_erts_internal_bif`, or the
-/// `try_intercept_*` functions).
+/// (the `try_intercept_*` functions).
 ///
 /// Two strategies are combined:
 ///
 /// 1. `extract_interp_intercept_mfas` (from `check_bif_duplicates`) -- parses
-///    match arms in `dispatch_erlang_runtime_bif` and
-///    `dispatch_erts_internal_bif`.  Yields module names `erlang` and
-///    `erts_internal`.
+///    the port intercept's MFA list.  Yields module name `erlang`.
 ///
 /// 2. Module-name guard scan -- scans for `module_name != "X"` or
 ///    `module_name == "X"` guard patterns that appear at the top of
 ///    `try_intercept_*` functions.  These guards are the reliable indicator
 ///    that module `"X"` is intercepted.
 fn collect_interp_modules(workspace_root: &Path) -> Result<HashSet<String>, String> {
-    let interp_lib = workspace_root
-        .join("crates")
-        .join("dreamvm-interp")
-        .join("src")
-        .join("lib.rs");
-
-    if !interp_lib.exists() {
+    if !workspace_root.join("crates/dreamvm-interp/src").is_dir() {
         // Not an error -- the interp crate may be absent in minimal test setups.
         return Ok(HashSet::new());
     }
 
-    let source = std::fs::read_to_string(&interp_lib)
-        .map_err(|e| format!("could not read {}: {e}", interp_lib.display()))?;
+    let source = read_interp_sources(workspace_root)?;
 
     // Strategy 1: MFA match-arm parser (covers erlang + erts_internal).
     let mfas = extract_interp_intercept_mfas(&source);
