@@ -522,6 +522,8 @@ pub fn bif_crc32_2_selected<'call>(
 // ingress; continuations below report the original byte-based work. Context
 // initialization/finalization and checksum combination add no fixed charge.
 const CRC32_BYTES_PER_REDUCTION: usize = 10;
+/// OTP calibrates each reduction to one MD5 round, four bytes.
+const MD5_BYTES_PER_REDUCTION: usize = 4;
 const CRC32_REDUCTIONS_PER_SLICE: usize = 4_000;
 const CRC32_BYTES_PER_SLICE: usize = CRC32_BYTES_PER_REDUCTION * CRC32_REDUCTIONS_PER_SLICE;
 const CRC32_LIST_STAGING_BYTES: usize = 1_024;
@@ -574,14 +576,16 @@ impl SelectedChecksum {
         match self {
             // OTP admits four bytes per available reduction, rounded to a
             // 64-byte boundary, but BUMP_REDS receives the byte count.
-            Self::Md5Digest(_) | Self::Md5Context(_) => 4 * CRC32_REDUCTIONS_PER_SLICE,
+            Self::Md5Digest(_) | Self::Md5Context(_) => {
+                MD5_BYTES_PER_REDUCTION * CRC32_REDUCTIONS_PER_SLICE
+            }
             Self::Crc32(_) | Self::Adler(_) => CRC32_BYTES_PER_SLICE,
         }
     }
 
     fn charge_for(&self, bytes: usize) -> u32 {
         let reductions = match self {
-            Self::Md5Digest(_) | Self::Md5Context(_) => bytes,
+            Self::Md5Digest(_) | Self::Md5Context(_) => bytes.div_ceil(MD5_BYTES_PER_REDUCTION),
             Self::Crc32(_) | Self::Adler(_) => bytes / CRC32_BYTES_PER_REDUCTION,
         };
         reductions
@@ -1484,7 +1488,7 @@ mod selected_checksum_tests {
         let mut context = YieldingResumeContext::new(&mut destination);
         assert!(matches!(
             continuation.resume(&mut context).unwrap(),
-            YieldingBifStep::Yielded { reductions: 16_000 }
+            YieldingBifStep::Yielded { reductions: 4_000 }
         ));
         assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
 

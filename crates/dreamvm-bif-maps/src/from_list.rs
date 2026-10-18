@@ -231,9 +231,13 @@ impl YieldingBifContinuation for Construction {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        let mut reductions: u32 = 0;
-        while reductions < 256 {
-            reductions += 1;
+        // `work` bounds the slice; `billed` is what OTP charges the call, one
+        // reduction per association read. Sorting and merging are not billed
+        // again.
+        let mut work: u32 = 0;
+        let mut billed: u32 = 0;
+        while work < 256 {
+            work += 1;
             match self.phase {
                 Phase::ValidateMerge => {
                     // OTP erl_map.c::maps_merge_2 reports the first non-map
@@ -251,7 +255,7 @@ impl YieldingBifContinuation for Construction {
                                 let reason = builder.tuple(&[badmap, operand])?;
                                 builder.select_result(reason)
                             })?;
-                            return Ok(YieldingBifStep::Complete { reductions });
+                            return Ok(YieldingBifStep::Complete { reductions: billed });
                         }
                     }
                     self.phase = Phase::OpenMerge;
@@ -271,14 +275,11 @@ impl YieldingBifContinuation for Construction {
                 }
                 Phase::Snapshot => {
                     match context.advance_map_snapshot(self.snapshot.unwrap(), self.list)? {
-                        YieldingMapSnapshotStep::Pending { reductions: work } => {
-                            return Ok(YieldingBifStep::Yielded {
-                                reductions: reductions
-                                    .saturating_add(u32::try_from(work).unwrap_or(u32::MAX)),
-                            });
+                        YieldingMapSnapshotStep::Pending { .. } => {
+                            return Ok(YieldingBifStep::Yielded { reductions: billed });
                         }
                         YieldingMapSnapshotStep::Advanced { has_more: true } => {
-                            reductions = reductions.saturating_add(4);
+                            work = work.saturating_add(4);
                             self.phase = Phase::Read;
                         }
                         YieldingMapSnapshotStep::End
@@ -304,7 +305,7 @@ impl YieldingBifContinuation for Construction {
                             YieldingListCell::Cons { head } => self.item = Some(head),
                             YieldingListCell::Improper => {
                                 context.raise_badarg()?;
-                                return Ok(YieldingBifStep::Complete { reductions });
+                                return Ok(YieldingBifStep::Complete { reductions: billed });
                             }
                         }
                     }
@@ -316,7 +317,7 @@ impl YieldingBifContinuation for Construction {
                     // either result. from_keys retains each authored key directly.
                     if self.common.is_none() && context.tuple_arity(item)? != Some(2) {
                         context.raise_badarg()?;
-                        return Ok(YieldingBifStep::Complete { reductions });
+                        return Ok(YieldingBifStep::Complete { reductions: billed });
                     }
                     if self.key.is_none() {
                         self.key = Some(if self.common.is_some() {
@@ -339,6 +340,7 @@ impl YieldingBifContinuation for Construction {
                         value: self.value.take().unwrap(),
                         ordinal: self.rows.len(),
                     });
+                    billed = billed.saturating_add(1);
                 }
                 Phase::Sort => {
                     if self.width >= self.rows.len() {
@@ -386,10 +388,10 @@ impl YieldingBifContinuation for Construction {
                             context,
                             self.rows[self.left].key,
                             self.rows[self.right].key,
-                            &mut reductions,
+                            &mut work,
                         )?
                         else {
-                            return Ok(YieldingBifStep::Yielded { reductions });
+                            return Ok(YieldingBifStep::Yielded { reductions: billed });
                         };
                         // Stable equality preserves source ordinal order, so
                         // adjacent deduplication still selects the last value.
@@ -417,9 +419,8 @@ impl YieldingBifContinuation for Construction {
                     }
                     let row = self.rows[self.read];
                     if let Some(&(key, value)) = self.unique.last() {
-                        let Some(order) = Self::compare(context, key, row.key, &mut reductions)?
-                        else {
-                            return Ok(YieldingBifStep::Yielded { reductions });
+                        let Some(order) = Self::compare(context, key, row.key, &mut work)? else {
+                            return Ok(YieldingBifStep::Yielded { reductions: billed });
                         };
                         match order {
                             Ordering::Equal => {
@@ -447,10 +448,10 @@ impl YieldingBifContinuation for Construction {
                 }
                 Phase::Return => {
                     context.return_root(self.result)?;
-                    return Ok(YieldingBifStep::Complete { reductions });
+                    return Ok(YieldingBifStep::Complete { reductions: billed });
                 }
             }
         }
-        Ok(YieldingBifStep::Yielded { reductions })
+        Ok(YieldingBifStep::Yielded { reductions: billed })
     }
 }

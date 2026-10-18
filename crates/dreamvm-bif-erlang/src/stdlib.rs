@@ -6929,6 +6929,7 @@ impl YieldingBifSeed for ListToBinarySeed {
             singleton_binary: None,
             size: 0,
             pending_size_visits: 0,
+            pending_counts: 0,
             bit_size: 0,
             output: Vec::new(),
             output_bits: 0,
@@ -6977,6 +6978,9 @@ struct ListToBinaryContinuation {
     size: usize,
     // OTP size yield visits retained until a charged step commits.
     pending_size_visits: u64,
+    /// OTP's yield counts since the last reduction was billed: one per list
+    /// cell per pass, and one per 32 bytes copied.
+    pending_counts: u64,
     // Exact bits for Bitstring.
     bit_size: u64,
     output: Vec<u8>,
@@ -6985,8 +6989,25 @@ struct ListToBinaryContinuation {
 }
 
 impl ListToBinaryContinuation {
-    fn reductions(work: usize) -> u32 {
-        u32::try_from(work.div_ceil(32)).expect("one iolist slice has bounded work")
+    /// OTP spends `ERTS_IOLIST_SIZE_YIELDS_COUNT_PER_RED` (8) counts per
+    /// reduction in both its size and its copy pass.
+    const COUNTS_PER_REDUCTION: u64 = 8;
+
+    fn count_cell(&mut self) {
+        self.pending_counts = self.pending_counts.saturating_add(1);
+    }
+
+    fn count_bytes(&mut self, bytes: usize) {
+        // OTP's copy loop spends one count per 32 bytes.
+        self.pending_counts = self
+            .pending_counts
+            .saturating_add(u64::try_from(bytes / 32).unwrap_or(u64::MAX));
+    }
+
+    fn billed_reductions(&mut self) -> u32 {
+        let reductions = self.pending_counts / Self::COUNTS_PER_REDUCTION;
+        self.pending_counts %= Self::COUNTS_PER_REDUCTION;
+        u32::try_from(reductions).unwrap_or(u32::MAX)
     }
 
     fn append_bit_chunk(&mut self, value: u8, width: u8) -> Result<(), YieldingResumeFailure> {
@@ -7024,8 +7045,9 @@ impl ListToBinaryContinuation {
     }
 
     fn charged_reductions(&mut self, work: usize) -> u32 {
+        let _ = work;
         if self.result_form != IolistResultForm::Size {
-            return Self::reductions(work);
+            return self.billed_reductions();
         }
         let visits = std::mem::take(&mut self.pending_size_visits);
         u32::try_from(visits.max(1).div_ceil(8)).expect("checked size visit debit")
@@ -7272,6 +7294,7 @@ impl ListToBinaryContinuation {
                     }
                 }
                 work += take;
+                self.count_bytes(take);
                 continue;
             }
 
@@ -7450,6 +7473,7 @@ impl ListToBinaryContinuation {
                 }
             }
             work += 4;
+            self.count_cell();
         }
     }
 }

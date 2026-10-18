@@ -571,7 +571,7 @@ fn selected_split_options(
 struct SplitSeed {
     size: usize,
     options: SelectedSplitOptions,
-    scanner: SelectedMatchScanner,
+    scanner: BilledMatchScanner,
 }
 
 impl YieldingBifSeed for SplitSeed {
@@ -627,7 +627,7 @@ struct SplitContinuation {
     size: usize,
     cursor: usize,
     options: SelectedSplitOptions,
-    scanner: SelectedMatchScanner,
+    scanner: BilledMatchScanner,
     scan_mode: MatchScanMode,
     found: Vec<(usize, usize)>,
     building: bool,
@@ -702,7 +702,8 @@ impl SplitContinuation {
             self.prefix_done = true;
             processed += 1;
         }
-        let reductions = u32::try_from(processed).expect("bounded split build slice");
+        // OTP bills the parts it conses at one reduction per build slice.
+        let reductions = u32::from(processed > 0);
         if self.prefix_done {
             context.return_root(self.result)?;
             Ok(YieldingBifStep::Complete { reductions })
@@ -724,54 +725,68 @@ impl YieldingBifContinuation for SplitContinuation {
             self.finish_search();
             return self.build_slice(context);
         }
-        // Reserve before advancing the scanner. After it finds a match there
-        // is no fallible step between consuming bytes and saving its offsets.
-        self.found
-            .try_reserve(1)
-            .map_err(|_| YieldingResumeFailure::Allocation)?;
-        let count = (self.options.hi - self.cursor).min(MATCH_BYTES_PER_SLICE);
-        let final_window = self.cursor + count == self.options.hi;
-        let progress = context
-            .with_binary_window(self.subject, self.cursor, count, |bytes| {
-                (self.scanner)(
-                    bytes,
-                    self.cursor,
-                    final_window,
-                    std::mem::take(&mut self.scan_mode),
-                )
-            })?
-            .ok_or(YieldingResumeFailure::Projection)?;
-        let consumed = match &progress {
-            MatchWindow::Continue { consumed } | MatchWindow::Done { consumed, .. } => *consumed,
-        };
-        self.cursor += consumed;
-        let reductions = consumed.div_ceil(MATCH_BYTES_PER_REDUCTION) as u32;
-        match progress {
-            MatchWindow::Continue { .. } => Ok(YieldingBifStep::Yielded { reductions }),
-            MatchWindow::Done {
-                found: Some((position, length)),
-                ..
-            } => {
-                self.found.push((position, length));
-                if !self.options.global {
-                    self.finish_search();
-                } else {
-                    // The matcher may consume one lookahead byte when
-                    // settling a longest candidate. Search it again after
-                    // the nonoverlapping match.
+        // A slice scans up to one window of bytes however many matches it
+        // finds; see `MatchesContinuation::resume`.
+        let mut reductions = 0_u32;
+        let mut scanned = 0_usize;
+        loop {
+            // Reserve before advancing the scanner. After it finds a match
+            // there is no fallible step between consuming bytes and saving its
+            // offsets.
+            self.found
+                .try_reserve(1)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            let count = (self.options.hi - self.cursor).min(MATCH_BYTES_PER_SLICE - scanned);
+            let final_window = self.cursor + count == self.options.hi;
+            let (progress, billed) = context
+                .with_binary_window(self.subject, self.cursor, count, |bytes| {
+                    self.scanner.scan(
+                        bytes,
+                        self.cursor,
+                        final_window,
+                        std::mem::take(&mut self.scan_mode),
+                    )
+                })?
+                .ok_or(YieldingResumeFailure::Projection)?;
+            reductions = reductions.saturating_add(billed);
+            let consumed = match &progress {
+                MatchWindow::Continue { consumed } | MatchWindow::Done { consumed, .. } => {
+                    *consumed
+                }
+            };
+            self.cursor += consumed;
+            scanned += consumed;
+            match progress {
+                MatchWindow::Continue { .. } => break,
+                MatchWindow::Done {
+                    found: Some((position, length)),
+                    ..
+                } => {
+                    self.found.push((position, length));
+                    if !self.options.global {
+                        self.finish_search();
+                        break;
+                    }
+                    // The matcher may consume one lookahead byte when settling
+                    // a longest candidate. Search it again after the
+                    // nonoverlapping match.
                     self.cursor = position + length;
                     self.scan_mode = MatchScanMode::Restart;
                     if self.cursor == self.options.hi {
                         self.finish_search();
+                        break;
+                    }
+                    if scanned >= MATCH_BYTES_PER_SLICE {
+                        break;
                     }
                 }
-                Ok(YieldingBifStep::Yielded { reductions })
-            }
-            MatchWindow::Done { found: None, .. } => {
-                self.finish_search();
-                Ok(YieldingBifStep::Yielded { reductions })
+                MatchWindow::Done { found: None, .. } => {
+                    self.finish_search();
+                    break;
+                }
             }
         }
+        Ok(YieldingBifStep::Yielded { reductions })
     }
 }
 
@@ -806,7 +821,7 @@ fn selected_split_body<'call>(
         let compiled = args
             .with_term_ref(1, selected_match_pattern)
             .map_err(crate::arith::selected_access_exception)??;
-        let scanner = selected_match_scanner(compiled)?;
+        let scanner = BilledMatchScanner::new(compiled)?;
         Ok::<_, ExceptionSpec>(SplitSeed {
             size,
             options,
@@ -1075,6 +1090,58 @@ enum MatchScanMode {
 
 type SelectedMatchScanner = Box<dyn FnMut(&[u8], usize, bool, MatchScanMode) -> MatchWindow + Send>;
 
+/// A match scanner and the reductions OTP bills for what it scans.
+///
+/// OTP's single-pattern search finds candidates with `memchr`, one unit per
+/// eight bytes plus one per match, ten units to the reduction
+/// (`BM_LOOP_FACTOR`, `MC_LOOP_FACTOR` in `erl_bif_binary.c`). Its
+/// Aho-Corasick search measures at one reduction per fifty bytes on the pinned
+/// OTP. The remainder carries between windows so that a match every few bytes
+/// does not owe a reduction each.
+struct BilledMatchScanner {
+    scan: SelectedMatchScanner,
+    single_pattern: bool,
+    /// Units already spent toward the next reduction, in eighths of a unit.
+    carry: usize,
+}
+
+impl BilledMatchScanner {
+    const EIGHTHS_PER_REDUCTION: usize = 80;
+
+    fn new(compiled: CompiledPattern) -> Result<Self, ExceptionSpec> {
+        let single_pattern = compiled.tag == "bm";
+        Ok(Self {
+            scan: selected_match_scanner(compiled)?,
+            single_pattern,
+            carry: 0,
+        })
+    }
+
+    fn scan(
+        &mut self,
+        bytes: &[u8],
+        offset: usize,
+        final_window: bool,
+        mode: MatchScanMode,
+    ) -> (MatchWindow, u32) {
+        let window = (self.scan)(bytes, offset, final_window, mode);
+        let (consumed, found) = match &window {
+            MatchWindow::Continue { consumed } => (*consumed, false),
+            MatchWindow::Done { consumed, found } => (*consumed, found.is_some()),
+        };
+        let eighths = if self.single_pattern {
+            consumed + 8 * usize::from(found)
+        } else {
+            consumed * 8 / 5
+        };
+        let total = self.carry + eighths;
+        self.carry = total % Self::EIGHTHS_PER_REDUCTION;
+        let reductions = u32::try_from(total / Self::EIGHTHS_PER_REDUCTION)
+            .expect("one match window is bounded");
+        (window, reductions)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum MatchWindow {
     Continue {
@@ -1265,7 +1332,7 @@ mod scanner_reuse_tests {
 struct MatchSeed {
     lo: usize,
     hi: usize,
-    scanner: SelectedMatchScanner,
+    scanner: BilledMatchScanner,
 }
 
 impl YieldingBifSeed for MatchSeed {
@@ -1302,7 +1369,7 @@ struct MatchContinuation {
     subject: YieldingRootId,
     cursor: usize,
     hi: usize,
-    scanner: SelectedMatchScanner,
+    scanner: BilledMatchScanner,
 }
 
 impl MatchContinuation {
@@ -1340,14 +1407,15 @@ impl YieldingBifContinuation for MatchContinuation {
         let final_window = self.cursor + count == self.hi;
         let progress = context
             .with_binary_window(self.subject, self.cursor, count, |bytes| {
-                (self.scanner)(bytes, self.cursor, final_window, MatchScanMode::Continue)
+                self.scanner
+                    .scan(bytes, self.cursor, final_window, MatchScanMode::Continue)
             })?
             .ok_or(YieldingResumeFailure::Projection)?;
+        let (progress, reductions) = progress;
         let consumed = match &progress {
             MatchWindow::Continue { consumed } | MatchWindow::Done { consumed, .. } => *consumed,
         };
         self.cursor += consumed;
-        let reductions = consumed.div_ceil(MATCH_BYTES_PER_REDUCTION) as u32;
         match progress {
             MatchWindow::Continue { .. } => Ok(YieldingBifStep::Yielded { reductions }),
             MatchWindow::Done { found, .. } => Self::complete(context, found, reductions),
@@ -1380,7 +1448,7 @@ fn selected_match_body<'call>(
         let compiled = args
             .with_term_ref(1, selected_match_pattern)
             .map_err(crate::arith::selected_access_exception)??;
-        let scanner = selected_match_scanner(compiled)?;
+        let scanner = BilledMatchScanner::new(compiled)?;
         Ok::<_, ExceptionSpec>(MatchSeed { lo, hi, scanner })
     })();
     match prepared {
@@ -1416,7 +1484,7 @@ pub fn bif_binary_match_3_selected<'call>(
 struct MatchesSeed {
     lo: usize,
     hi: usize,
-    scanner: SelectedMatchScanner,
+    scanner: BilledMatchScanner,
 }
 
 impl YieldingBifSeed for MatchesSeed {
@@ -1463,7 +1531,7 @@ struct MatchesContinuation {
     result: YieldingRootId,
     cursor: usize,
     hi: usize,
-    scanner: SelectedMatchScanner,
+    scanner: BilledMatchScanner,
     scan_mode: MatchScanMode,
     found: Vec<(usize, usize)>,
     building: bool,
@@ -1502,7 +1570,7 @@ impl MatchesContinuation {
             })?;
             self.remaining = start;
         }
-        let reductions = u32::try_from(items.len() * 2).expect("bounded build slice");
+        let reductions = 0;
         if self.remaining == 0 {
             context.return_root(self.result)?;
             Ok(YieldingBifStep::Complete { reductions })
@@ -1524,50 +1592,63 @@ impl YieldingBifContinuation for MatchesContinuation {
             self.finish_search();
             return self.build_slice(context);
         }
-        // Reserve before the scanner advances, so an allocation refusal
-        // cannot consume a match that the next resume would need to replay.
-        self.found
-            .try_reserve(1)
-            .map_err(|_| YieldingResumeFailure::Allocation)?;
-        let count = (self.hi - self.cursor).min(MATCH_BYTES_PER_SLICE);
-        let final_window = self.cursor + count == self.hi;
-        let progress = context
-            .with_binary_window(self.subject, self.cursor, count, |bytes| {
-                (self.scanner)(
-                    bytes,
-                    self.cursor,
-                    final_window,
-                    std::mem::take(&mut self.scan_mode),
-                )
-            })?
-            .ok_or(YieldingResumeFailure::Projection)?;
-        let consumed = match progress {
-            MatchWindow::Continue { consumed } | MatchWindow::Done { consumed, .. } => consumed,
-        };
-        self.cursor += consumed;
-        let reductions = consumed.div_ceil(MATCH_BYTES_PER_REDUCTION) as u32;
-        match progress {
-            MatchWindow::Continue { .. } => Ok(YieldingBifStep::Yielded { reductions }),
-            MatchWindow::Done {
-                found: Some((position, length)),
-                ..
-            } => {
-                self.found.push((position, length));
-                // The NFA can read one lookahead byte to settle a longest
-                // candidate. Revisit that byte when scanning after the
-                // nonoverlapping match instead of silently skipping it.
-                self.cursor = position + length;
-                self.scan_mode = MatchScanMode::Restart;
-                if self.cursor == self.hi {
-                    self.finish_search();
+        // A slice scans up to one window of bytes however many matches it
+        // finds, so a match every few bytes does not make every match its own
+        // slice. Each slice that bills nothing still costs the scheduler one
+        // reduction.
+        let mut reductions = 0_u32;
+        let mut scanned = 0_usize;
+        loop {
+            // Reserve before the scanner advances, so an allocation refusal
+            // cannot consume a match that the next resume would need to replay.
+            self.found
+                .try_reserve(1)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            let count = (self.hi - self.cursor).min(MATCH_BYTES_PER_SLICE - scanned);
+            let final_window = self.cursor + count == self.hi;
+            let (progress, billed) = context
+                .with_binary_window(self.subject, self.cursor, count, |bytes| {
+                    self.scanner.scan(
+                        bytes,
+                        self.cursor,
+                        final_window,
+                        std::mem::take(&mut self.scan_mode),
+                    )
+                })?
+                .ok_or(YieldingResumeFailure::Projection)?;
+            reductions = reductions.saturating_add(billed);
+            let consumed = match progress {
+                MatchWindow::Continue { consumed } | MatchWindow::Done { consumed, .. } => consumed,
+            };
+            self.cursor += consumed;
+            scanned += consumed;
+            match progress {
+                MatchWindow::Continue { .. } => break,
+                MatchWindow::Done {
+                    found: Some((position, length)),
+                    ..
+                } => {
+                    self.found.push((position, length));
+                    // The NFA can read one lookahead byte to settle a longest
+                    // candidate. Revisit that byte when scanning after the
+                    // nonoverlapping match instead of silently skipping it.
+                    self.cursor = position + length;
+                    self.scan_mode = MatchScanMode::Restart;
+                    if self.cursor == self.hi {
+                        self.finish_search();
+                        break;
+                    }
+                    if scanned >= MATCH_BYTES_PER_SLICE {
+                        break;
+                    }
                 }
-                Ok(YieldingBifStep::Yielded { reductions })
-            }
-            MatchWindow::Done { found: None, .. } => {
-                self.finish_search();
-                Ok(YieldingBifStep::Yielded { reductions })
+                MatchWindow::Done { found: None, .. } => {
+                    self.finish_search();
+                    break;
+                }
             }
         }
+        Ok(YieldingBifStep::Yielded { reductions })
     }
 }
 
@@ -1596,7 +1677,7 @@ fn selected_matches_body<'call>(
         let compiled = args
             .with_term_ref(1, selected_match_pattern)
             .map_err(crate::arith::selected_access_exception)??;
-        let scanner = selected_match_scanner(compiled)?;
+        let scanner = BilledMatchScanner::new(compiled)?;
         Ok::<_, ExceptionSpec>(MatchesSeed { lo, hi, scanner })
     })();
     match prepared {

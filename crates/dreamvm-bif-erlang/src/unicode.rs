@@ -503,8 +503,12 @@ pub fn bif_characters_to_list_2_selected<'call>(
 }
 
 impl SelectedUnicodeContinuation {
+    /// A character costs this slice two work units. OTP spends one unit per
+    /// character converting and a fifth of a unit counting its size
+    /// (`LOOP_FACTOR_SIMPLE` is five times `LOOP_FACTOR`), ten units a
+    /// reduction: 1.2 units for the two work units, so 3 reductions per 50.
     fn reductions(work: usize) -> u32 {
-        u32::try_from(work.div_ceil(32)).expect("one Unicode slice has bounded work")
+        u32::try_from((work * 3).div_ceil(50)).expect("one Unicode slice has bounded work")
     }
 
     fn badarg(
