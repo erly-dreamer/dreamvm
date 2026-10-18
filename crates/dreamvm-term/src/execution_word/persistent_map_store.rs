@@ -17769,8 +17769,10 @@ impl PersistentMapStore {
     /// The Store remains borrowed until all ordering and output storage succeeds.
     pub(super) fn materialize_resident_copy_rows(
         &self,
-    ) -> Result<Vec<(u64, PersistentMapPairRoot, PersistentMapPairRoot)>, PersistentMapRejection>
-    {
+    ) -> Result<
+        Vec<(MapKeyHash64, PersistentMapPairRoot, PersistentMapPairRoot)>,
+        PersistentMapRejection,
+    > {
         let mut borrowed = PersistentMapBorrowedOrder::new(
             self,
             PersistentBorrowedOrderReserve::Materialization {
