@@ -21,8 +21,13 @@ the role and selection guards end. A changed active kind selects or withdraws
 only the current event. Changing a Multi packet count does not select a new
 fd. Physical registration is prepared before mode publication, and a new
 reader starts only after selection commits. The original bank lender retains
-this admitted phase instead of restarting it. The complete callback's
-packet-type-dependent first attempt and reply frontier remain unfinished.
+this admitted phase instead of restarting it. Raw option entries update the
+original mode and numeric passive notices in wire order. Only a successful
+complete callback selects input from its entry mode and packet type; a rejected
+suffix retains field effects without applying a fresh selection. Intermediate
+active changes cannot manufacture an event when the final mode is unchanged.
+The packet-only buffered trigger, physical first attempt and reply frontier
+remain unfinished with the canonical active delivery and byte consumer.
 Unchanged exclusive owned sockets retain
 their direct registration. Its role transitions use the same role mutex, with
 role before selection and no guard across suspension. A new Listening ACCEPT resets a

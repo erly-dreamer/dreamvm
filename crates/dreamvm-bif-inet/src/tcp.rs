@@ -4562,6 +4562,72 @@ pub(crate) fn selected_tcp_setopt_apply(
     )
 }
 
+/// The original raw callback's entry values, not a persistent mode owner.
+pub(crate) struct TcpActiveCallback {
+    changes_active: bool,
+    mode: ActiveMode,
+    packet: crate::resource::PacketMode,
+}
+
+pub(crate) fn begin_original_tcp_active_callback(
+    original: &crate::classic_port::ClassicResource,
+    deliveries: &socket_delivery::SocketDeliveryRegistry,
+    changes_active: bool,
+) -> Result<Option<TcpActiveCallback>, erly_symbols::Atom> {
+    let crate::classic_port::ClassicResource::Connected(socket) = original else {
+        return Ok(None);
+    };
+    socket
+        .with_value(|state| {
+            let inner = state.inner();
+            let role = inner.role.lock().expect("TCP role mutex poisoned");
+            if changes_active && *role == crate::resource::TcpRole::Connected {
+                inner
+                    .socket_fd
+                    .prepare_read_interest()
+                    .map_err(|error| classic_error_atom(&error))?;
+            }
+            Ok(Some(TcpActiveCallback {
+                changes_active,
+                mode: state.active_mode_with(|id| deliveries.active_mode(id)),
+                packet: inner
+                    .packet_mode
+                    .lock()
+                    .expect("packet_mode mutex poisoned")
+                    .clone(),
+            }))
+        })
+        .map_err(|_| atom_einval())?
+}
+
+pub(crate) fn finish_original_tcp_active_callback(
+    original: &crate::classic_port::ClassicResource,
+    resource: &dreamvm_term::ResourceRef,
+    deliveries: &socket_delivery::SocketDeliveryRegistry,
+    before: Option<&TcpActiveCallback>,
+) -> Result<(), erly_symbols::Atom> {
+    let (crate::classic_port::ClassicResource::Connected(socket), Some(before)) =
+        (original, before)
+    else {
+        return Ok(());
+    };
+    if !before.changes_active {
+        return Ok(());
+    }
+    let mode = socket
+        .with_value(|state| state.active_mode_with(|id| deliveries.active_mode(id)))
+        .map_err(|_| atom_einval())?;
+    tcp_setopt_active_from_original(
+        resource,
+        deliveries,
+        Some(socket),
+        None,
+        ParsedActiveOpt::Mode(mode),
+        None,
+        Some(before),
+    )
+}
+
 pub(crate) fn original_tcp_setopt_active_with_passive(
     original: &crate::classic_port::ClassicResource,
     resource: &dreamvm_term::ResourceRef,
@@ -4569,27 +4635,46 @@ pub(crate) fn original_tcp_setopt_active_with_passive(
     update: ParsedActiveOpt,
     passive: Option<&mut Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>>,
 ) -> Result<(), erly_symbols::Atom> {
-    match original {
-        crate::classic_port::ClassicResource::Connected(socket) => tcp_setopt_active_from_original(
-            resource,
-            deliveries,
-            Some(socket),
-            None,
-            update,
-            passive,
-        ),
-        crate::classic_port::ClassicResource::Listener(listener) => {
-            tcp_setopt_active_from_original(
-                resource,
-                deliveries,
-                None,
-                Some(listener),
-                update,
-                passive,
-            )
-        }
-        crate::classic_port::ClassicResource::Datagram(_) => Err(atom_einval()),
+    let crate::classic_port::ClassicResource::Connected(socket) = original else {
+        return match original {
+            crate::classic_port::ClassicResource::Listener(listener) => {
+                tcp_setopt_active_from_original(
+                    resource,
+                    deliveries,
+                    None,
+                    Some(listener),
+                    update,
+                    passive,
+                    None,
+                )
+            }
+            _ => Err(atom_einval()),
+        };
+    };
+    // inet_set_opts changes fields and numeric passive notices in wire order.
+    // Selection and its input trigger occur only after the full loop succeeds.
+    let notify = socket
+        .with_value(|state| {
+            let current = state.active_mode_with(|id| deliveries.active_mode(id));
+            let (mode, notify) =
+                transition_active_mode(current, update).map_err(|_| atom_einval())?;
+            if let Some(id) = state.delivery_id() {
+                if let Some(owner) = state.owner() {
+                    if !deliveries.arm(id, mode, owner, None) {
+                        return Err(atom_einval());
+                    }
+                }
+            } else {
+                state.set_unregistered_active(mode);
+            }
+            state.inner().arm_budget(mode);
+            Ok(notify)
+        })
+        .map_err(|_| atom_einval())??;
+    if notify && let Some(notice) = passive.and_then(Option::take) {
+        notice.commit();
     }
+    Ok(())
 }
 
 pub(crate) fn original_tcp_setopt_apply(
@@ -4616,6 +4701,7 @@ fn tcp_setopt_active_from_original(
     listener: Option<&Resource<ListenerState>>,
     update: ParsedActiveOpt,
     mut passive: Option<&mut Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>>,
+    before: Option<&TcpActiveCallback>,
 ) -> Result<(), erly_symbols::Atom> {
     if let Some(socket) = socket {
         let inner = socket
@@ -4645,9 +4731,21 @@ fn tcp_setopt_active_from_original(
         // turn a listener's stored active=true into a fresh read selection.
         // OTP compares the driver's active kind, not its multi packet count.
         // Extending an existing Multi budget does not select a replacement fd.
-        let selection_changed = std::mem::discriminant(&mode) != std::mem::discriminant(&current);
+        let old_mode = before.map_or(current, |before| before.mode);
+        let selection_changed = std::mem::discriminant(&mode) != std::mem::discriminant(&old_mode);
+        let same_packet = before.is_none_or(|before| {
+            let packet = inner
+                .packet_mode
+                .lock()
+                .expect("packet_mode mutex poisoned");
+            before.packet == *packet
+                || matches!((&before.packet, &*packet),
+                (crate::resource::PacketMode::Named(name), crate::resource::PacketMode::Size(0))
+                | (crate::resource::PacketMode::Size(0), crate::resource::PacketMode::Named(name))
+                if name == "raw")
+        });
         let admit_reader = connected && mode.is_active() && selection_changed;
-        if connected && selection_changed {
+        if before.is_none() && connected && selection_changed {
             inner
                 .socket_fd
                 .prepare_read_interest()
@@ -4696,7 +4794,9 @@ fn tcp_setopt_active_from_original(
                         .then(|| {
                             inner.socket_fd.set_read_interest(
                                 mode.is_active(),
-                                current == ActiveMode::Passive && mode != ActiveMode::True,
+                                old_mode == ActiveMode::Passive
+                                    && mode != ActiveMode::True
+                                    && same_packet,
                             )
                         })
                         .flatten()
@@ -4795,7 +4895,7 @@ fn tcp_setopt_from_original(
         }
         SelectedInetSetOpt::Action(action) => match action {
             SetoptsEntry::Active(update) => tcp_setopt_active_from_original(
-                resource, deliveries, socket, listener, *update, None,
+                resource, deliveries, socket, listener, *update, None, None,
             )?,
             SetoptsEntry::Soft(soft) => {
                 if let Some(socket) = socket {

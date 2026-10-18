@@ -89,6 +89,17 @@ impl PreparedClassicSetopts {
                 .lock()
                 .expect("socket option callback mutex poisoned")
         });
+        let active_before = if self.datagram {
+            None
+        } else {
+            crate::tcp::begin_original_tcp_active_callback(
+                &self.original_source,
+                &self.deliveries,
+                self.entries
+                    .iter()
+                    .any(|(option, _)| matches!(option, O::Action(A::Active(_)))),
+            )?
+        };
         for (option, notice) in &mut self.entries {
             match option {
                 O::Action(A::Soft(S::HighMsgqWatermark(limit) | S::LowMsgqWatermark(limit)))
@@ -166,7 +177,15 @@ impl PreparedClassicSetopts {
                 )?,
             }
         }
-        if self.malformed { Err(einval) } else { Ok(()) }
+        if self.malformed {
+            return Err(einval);
+        }
+        crate::tcp::finish_original_tcp_active_callback(
+            &self.original_source,
+            &self.resource,
+            &self.deliveries,
+            active_before.as_ref(),
+        )
     }
 }
 fn take_word(cursor: &mut &[u8]) -> Option<u32> {
@@ -651,5 +670,103 @@ pub(crate) fn packet_mode(value: i32) -> crate::resource::PacketMode {
         13 => crate::resource::PacketMode::Named("http_bin".into()),
         14 => crate::resource::PacketMode::Named("httph_bin".into()),
         _ => crate::resource::PacketMode::DriverWord(value),
+    }
+}
+
+#[cfg(test)]
+mod active_callback_tests {
+    use super::*;
+    use crate::resource::{AcceptedStream, SocketState, TcpRole};
+    use crate::socket_descriptor::ClassicSocket;
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn selection_uses_the_complete_successful_option_callback() {
+        for rejected in [true, false] {
+            let domain = dreamvm_term::VmIdentityDomain::new();
+            let owner = domain.mint_pid(1, 0).unwrap();
+            let port = domain.mint_port(1).unwrap();
+            let deliveries = Arc::new(SocketDeliveryRegistry::new(domain));
+            let old = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let destination = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let donor = std::net::TcpStream::connect(destination.local_addr().unwrap()).unwrap();
+            let (mut peer, _) = destination.accept().unwrap();
+            let descriptor = ClassicSocket::new(old.as_raw_fd(), (1, 1)).unwrap();
+            let state = SocketState::new_with_role(
+                AcceptedStream::External(descriptor.clone()),
+                Some(owner.clone()),
+                Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+                TcpRole::Listening,
+            )
+            .unwrap();
+            if !rejected {
+                state.set_unregistered_active(ActiveMode::True);
+            }
+            let inner = state.clone_inner();
+            let socket = dreamvm_resources::Resource::new_unregistered(state);
+            let resource = socket.as_resource_ref();
+            let mut input = crate::ClassicTcpInput::prepare(inner.clone()).unwrap();
+            input.admit_accept().unwrap();
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(input.poll_input(cx).is_pending())).await
+            );
+            {
+                let mut role = inner.role.lock().unwrap();
+                descriptor.replace(donor.as_raw_fd(), (1, 1)).unwrap();
+                *role = TcpRole::Connected;
+            }
+            // A rejected suffix retains fields without executing the final
+            // selection. An intermediate false followed by the original true
+            // likewise cannot create an event for the replacement descriptor.
+            let data: &[u8] = if rejected {
+                &[22, 0, 0, 0, 1, 255, 0, 0, 0, 0]
+            } else {
+                &[22, 0, 0, 0, 0, 22, 0, 0, 0, 1]
+            };
+            let mut callback = PreparedClassicSetopts::prepare(
+                resource,
+                crate::classic_port::ClassicResource::Connected(socket.clone()),
+                deliveries.clone(),
+                &port,
+                Some(owner),
+                false,
+                data,
+            )
+            .unwrap();
+            assert_eq!(callback.execute().is_err(), rejected);
+            assert!(
+                socket
+                    .with_value(
+                        |state| state.active_mode_with(|id| deliveries.active_mode(id))
+                            == ActiveMode::True
+                    )
+                    .unwrap()
+            );
+            peer.write_all(b"retained").unwrap();
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_millis(100),
+                    std::future::poll_fn(|cx| input.poll_input(cx))
+                )
+                .await
+                .is_err(),
+                "only the successful whole-callback delta can select current input"
+            );
+            let _ready = std::net::TcpStream::connect(old.local_addr().unwrap()).unwrap();
+            let event = tokio::time::timeout(
+                Duration::from_secs(2),
+                std::future::poll_fn(|cx| input.poll_input(cx)),
+            )
+            .await
+            .unwrap();
+            let crate::ClassicTcpInputEvent::Bytes(length) = event else {
+                panic!("the original selected event must still read the current descriptor");
+            };
+            assert_eq!(input.bytes(length), b"retained");
+            crate::resource::socket_close(&inner);
+        }
     }
 }
