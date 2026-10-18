@@ -4934,6 +4934,20 @@ impl Scheduler {
         crate::run_loop::set_surrender_slot_per_yielded_slice(on);
     }
 
+    /// Count the successful PID route resolutions this VM's directory has served.
+    ///
+    /// A scalar test projection: two readings bracket the lookups one workload
+    /// costs, whatever scheduler performed them.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_route_resolutions(&self) -> u64 {
+        self.kernel
+            .state()
+            .pid_directory_handle()
+            .lifecycle_observation()
+            .lookup_pin_acquisitions()
+    }
+
     /// Observe whether one selected BEAM task retains a resident yielding BIF.
     ///
     /// This scalar test projection exposes neither the interpreter nor task

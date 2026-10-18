@@ -1104,6 +1104,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // traces nothing; only the patterned MFA fires.
     // Ordinary signal boundaries compiled against the pinned OTP.
     "signal_drain_sites",
+    // A loop of erlang:yield/0 round trips, to count what a slot exit costs.
+    "slot_route_lookups",
     // Ordinary execution roots retained across explicit GC, compiled with pinned OTP.
     "observed_gc",
     "async_bif_trap",

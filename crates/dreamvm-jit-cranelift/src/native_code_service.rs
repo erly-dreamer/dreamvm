@@ -5983,6 +5983,98 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
     #[test]
+    fn real_scheduler_external_call_resolves_the_pid_route_a_bounded_number_of_times() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerSet};
+        // Route resolutions allowed for one generated external call, taken as
+        // the difference between a short and a long run of the same loop.
+        const MAX_ROUTE_RESOLUTIONS_PER_EXTERNAL_CALL: f64 = 6.0;
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let callee = lowered_fixture_module("jit_callext_b", &bifs);
+        let caller = lowered_fixture_module("jit_callext_native_a", &bifs);
+        let source = match caller.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            _ => panic!("real fixture source"),
+        };
+        let driver = lowered_fixture_module("jit_callext_native_drv", &bifs);
+        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+        let service = provider.upgrade().expect("original service owner");
+        assert!(matches!(
+            service.request_module(&callee, &bifs, declaration(plan.limits())),
+            NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions)
+        ));
+        let waiter = pending(service.request_module(&caller, &bifs, declaration(plan.limits())));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        drop(waiter);
+        drop(service);
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let primary = Scheduler::with_environment_and_native_code_service(
+            dreamvm_atom_table::AtomTable::default(),
+            bifs,
+            environment,
+            construction,
+        )
+        .expect("qualified real scheduler");
+        // PID routes exist only when more than one scheduler shares the
+        // directory, which is the default daemon shape.
+        let mut schedulers = SchedulerSet::build(primary, 2).into_schedulers();
+        let scheduler = &mut schedulers[0];
+        for module in [callee, caller] {
+            scheduler
+                .activate_portable_module(module)
+                .expect("module publication");
+        }
+        let driver = scheduler
+            .activate_portable_module(driver)
+            .expect("loop driver");
+        let mut run = |iterations: i64| -> u64 {
+            let function = scheduler.atom_table().intern("run").expect("run atom");
+            let entry = scheduler
+                .prepare_selected_direct_entry(
+                    function,
+                    &[erly_etf::Term::Integer(iterations as i32)],
+                )
+                .expect("original direct entry");
+            let before = scheduler.test_route_resolutions();
+            let pid = scheduler
+                .try_spawn_activated_boot_driver(Arc::clone(&driver), entry)
+                .expect("loop entry");
+            for _ in 0..(100 * iterations as usize + 10_000) {
+                match scheduler.run_one() {
+                    RunResult::Exited(owner, _, _) if owner == pid => {
+                        return scheduler.test_route_resolutions() - before;
+                    }
+                    RunResult::Exception(owner, error) if owner == pid => {
+                        panic!("loop raised {error:?}")
+                    }
+                    _ => {}
+                }
+            }
+            panic!("loop exceeded the original scheduler step bound");
+        };
+        execution_word_invocation::observation::begin(source, 256);
+        let short = run(20);
+        let long = run(220);
+        let counts = execution_word_invocation::observation::snapshot();
+        assert!(
+            counts.exits[3] > 0,
+            "the generated caller made external calls: {counts:?}"
+        );
+        // hot/1 makes four external calls per iteration.
+        let per_call = (long - short) as f64 / (200.0 * 4.0);
+        assert!(
+            per_call <= MAX_ROUTE_RESOLUTIONS_PER_EXTERNAL_CALL,
+            "{per_call} route resolutions per generated external call \
+             (short run {short}, long run {long})"
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
     fn real_scheduler_nested_external_callers_resume_once_from_deep_bank() {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
 
