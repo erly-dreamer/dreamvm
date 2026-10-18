@@ -386,6 +386,29 @@ impl<'scope> ProcessTermContext<'scope> {
             .project_fun_environment_into(fun, output_slots)
     }
 
+    /// Copy one selected resident fun environment child into a caller-owned
+    /// unpublished slot.
+    ///
+    /// The exact process owner validates the fun and selected child before
+    /// changing the output. Other environment children are not inspected. A
+    /// non-fun returns `Ok(false)` with the output untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for a stale or malformed fun, an
+    /// invalid selected child, or an out-of-range environment index.
+    #[doc(hidden)]
+    pub fn project_fun_environment_element_into(
+        &self,
+        fun: ExecutionWord,
+        index: usize,
+        output_slot: &mut ExecutionWord,
+    ) -> Result<bool, dreamvm_term::RegionSetFunEnvironmentProjectionRejection> {
+        self.heap
+            .borrow_mut()
+            .project_fun_environment_element_into(fun, index, output_slot)
+    }
+
     /// Copy named native-record fields into caller-owned unpublished slots.
     ///
     /// Every field and child is validated before any output changes. The

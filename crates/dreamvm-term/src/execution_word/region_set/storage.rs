@@ -3957,6 +3957,21 @@ pub enum RegionSetTermProjectionRejection {
     TraversalControlMismatch,
 }
 
+/// Why one selected resident fun environment child could not be projected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RegionSetFunEnvironmentProjectionRejection {
+    /// The immutable owner storage failed its checked projection contract.
+    OwnerStorageMalformed,
+    /// A selected environment ordinal lies outside the captured environment.
+    IndexOutOfBounds {
+        /// Requested zero-based captured-value ordinal.
+        index: usize,
+        /// Number of captured values in the fun environment.
+        environment_len: usize,
+    },
+}
+
 /// Exact record identity admitted by one selected field projection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]

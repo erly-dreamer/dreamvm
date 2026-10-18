@@ -1491,30 +1491,46 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .yielding_bif
             .as_mut()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
-        let word = wrapper.roots.word(root)?;
-        let env_len = scope
-            .with_term_ref(word, |term| {
-                term.fun_metadata()
-                    .map(|metadata| metadata.map(|metadata| metadata.environment_len()))
-            })
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
-            .ok_or(dreamvm_error::YieldingResumeFailure::Projection)?;
-        if index >= env_len {
-            return Err(dreamvm_error::YieldingResumeFailure::Projection);
-        }
-        let mut environment = Vec::new();
-        environment
-            .try_reserve_exact(env_len)
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
-        environment.resize(env_len, nil_word);
-        if !scope
-            .project_fun_environment_into(word, &mut environment)
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+        let fun_word = wrapper.roots.word(root)?;
+
+        #[cfg(feature = "selected-etf-fun-env-index")]
         {
-            return Err(dreamvm_error::YieldingResumeFailure::Projection);
+            let mut child = nil_word;
+            if !scope
+                .project_fun_environment_element_into(fun_word, index, &mut child)
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            {
+                return Err(dreamvm_error::YieldingResumeFailure::Projection);
+            }
+            wrapper.roots.insert(child)
         }
-        wrapper.roots.insert(environment[index])
+
+        #[cfg(not(feature = "selected-etf-fun-env-index"))]
+        {
+            let env_len = scope
+                .with_term_ref(fun_word, |term| {
+                    term.fun_metadata()
+                        .map(|metadata| metadata.map(|metadata| metadata.environment_len()))
+                })
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+                .ok_or(dreamvm_error::YieldingResumeFailure::Projection)?;
+            if index >= env_len {
+                return Err(dreamvm_error::YieldingResumeFailure::Projection);
+            }
+            let mut environment = Vec::new();
+            environment
+                .try_reserve_exact(env_len)
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+            environment.resize(env_len, nil_word);
+            if !scope
+                .project_fun_environment_into(fun_word, &mut environment)
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            {
+                return Err(dreamvm_error::YieldingResumeFailure::Projection);
+            }
+            wrapper.roots.insert(environment[index])
+        }
     }
 
     /// Project rootless definition-order native-record metadata.

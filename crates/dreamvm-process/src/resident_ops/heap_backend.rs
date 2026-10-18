@@ -187,6 +187,15 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
         self.project_fun_environment_into(fun, output_slots)
     }
 
+    fn project_fun_environment_element_into(
+        &mut self,
+        fun: ExecutionWord,
+        index: usize,
+        output_slot: &mut ExecutionWord,
+    ) -> Result<bool, dreamvm_term::RegionSetFunEnvironmentProjectionRejection> {
+        self.project_fun_environment_element_into(fun, index, output_slot)
+    }
+
     fn project_native_record_fields_into(
         &mut self,
         record: ExecutionWord,

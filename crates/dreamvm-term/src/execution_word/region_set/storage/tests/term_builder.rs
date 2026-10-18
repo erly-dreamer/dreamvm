@@ -1465,6 +1465,106 @@ fn direct_term_builder_installs_external_and_wire_local_funs() {
 }
 
 #[test]
+fn selected_fun_environment_projection_validates_only_the_selected_child() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let creator = domain.vm.mint_pid(0, 0).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+        assert!(roots.is_empty());
+        let first = builder.small(17)?;
+        let second = builder.small(29)?;
+        let fun = builder.local_fun(
+            Atom::from_utf8(b"selected_fun_env").unwrap(),
+            creator,
+            0,
+            1,
+            0,
+            0,
+            [0x5a; 16],
+            &[first, second],
+        )?;
+        builder.select_result(fun)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |atom| -> Result<AtomIndex, core::convert::Infallible> {
+            Ok(atom_registry::intern_atom(&atom))
+        },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let commit = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+
+    let untouched = ExecutionWord::small(71).unwrap();
+    let mut output = untouched;
+    assert!(
+        !owner
+            .project_owner_fun_environment_element_into(
+                ExecutionWord::small(3).unwrap(),
+                0,
+                &mut output,
+            )
+            .unwrap()
+    );
+    assert_eq!(output, untouched);
+    assert_eq!(
+        owner.project_owner_fun_environment_element_into(commit.exported_root, 2, &mut output),
+        Err(RegionSetFunEnvironmentProjectionRejection::IndexOutOfBounds {
+            index: 2,
+            environment_len: 2,
+        })
+    );
+    assert_eq!(output, untouched);
+
+    let DecodedExecutionWord::External(fun_reference) = commit.exported_root.decode().unwrap()
+    else {
+        panic!("the local fun must use a descriptor reference");
+    };
+    let slot = NonZeroU32::new(fun_reference.owner_slot()).unwrap();
+    let (_, kind, record) = owner.validated_descriptor_locus(slot).unwrap();
+    assert_eq!(kind, DescriptorRecordKind::ResidentFun);
+    // SAFETY: this test deliberately gives one selected descriptor child a
+    // well-formed external word whose slot is absent from this owner. The
+    // descriptor directory and owner allocation remain otherwise intact.
+    unsafe {
+        let descriptor = &mut *record.cast::<ResidentFunDescriptor>().as_ptr();
+        descriptor.children.slots[1] = ExecutionWord::external(
+            crate::execution_word::ExternalKind::Boxed,
+            crate::execution_word::MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
+            0,
+        )
+        .unwrap();
+    }
+
+    assert!(owner
+        .project_owner_fun_environment_element_into(commit.exported_root, 0, &mut output)
+        .unwrap());
+    assert_eq!(output, ExecutionWord::small(17).unwrap());
+
+    output = untouched;
+    assert_eq!(
+        owner.project_owner_fun_environment_element_into(commit.exported_root, 1, &mut output),
+        Err(RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)
+    );
+    assert_eq!(output, untouched);
+
+    let mut bulk_output = [untouched; 2];
+    assert_eq!(
+        owner.project_owner_fun_environment_into(commit.exported_root, &mut bulk_output),
+        Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+    );
+    assert_eq!(bulk_output, [untouched; 2]);
+    owner.close();
+}
+
+#[test]
 fn lexical_map_list_visits_hybrid_base_and_overlay_after_collection() {
     let domain = Domain::new();
     let base_key = atom("base_sources").atom().clone();

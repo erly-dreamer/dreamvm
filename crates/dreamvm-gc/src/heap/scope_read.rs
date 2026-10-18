@@ -452,6 +452,29 @@ impl ProcessTermScope<'_> {
             .project_owner_fun_environment_into(fun, output_slots)
     }
 
+    /// Copy one selected resident fun environment child into an unpublished
+    /// caller-owned slot.
+    ///
+    /// The owner and selected child are validated before the output changes;
+    /// unrelated environment children are not inspected. A non-fun returns
+    /// `Ok(false)` with the output untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for a stale or malformed fun, an
+    /// invalid selected child, or an out-of-range environment index.
+    #[doc(hidden)]
+    pub fn project_fun_environment_element_into(
+        &mut self,
+        fun: ExecutionWord,
+        index: usize,
+        output_slot: &mut ExecutionWord,
+    ) -> Result<bool, RegionSetFunEnvironmentProjectionRejection> {
+        self.heap
+            .region_set
+            .project_owner_fun_environment_element_into(fun, index, output_slot)
+    }
+
     /// Copy named resident native-record fields into pre-reserved outputs.
     ///
     /// The owner validates the complete field cohort before changing any

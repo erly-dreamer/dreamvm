@@ -15,6 +15,8 @@ map-update-effective-operands-consumer = []
 selected-call-trace-and-or-bench = []
 # Private owning-Harness consumer for the stacktrace-cap comparison.
 resident-stacktrace-capture-bench = []
+# Private direct-Interp candidate for selected ETF fun environment projection.
+selected-etf-fun-env-index = []
 # Private consumer wiring for the owning backend's scoped term component.
 # This admits no invocation without its exact ready sealed artifact.
 scoped-term-control-jit = []

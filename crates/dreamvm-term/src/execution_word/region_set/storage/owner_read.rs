@@ -750,6 +750,78 @@ impl RegionSetOwner {
         Ok(true)
     }
 
+    /// Atomically copy one selected child of a resident fun environment.
+    ///
+    /// The fun descriptor is qualified against this exact owner and the
+    /// selected child is validated before `output_slot` changes. Other
+    /// environment children are not inspected. A non-fun returns `Ok(false)`
+    /// with the output untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns `IndexOutOfBounds` when `index` is outside the
+    /// captured environment, or `OwnerStorageMalformed` when the fun or
+    /// selected child is invalid for this owner. Rejection leaves
+    /// `output_slot` unchanged.
+    #[doc(hidden)]
+    pub fn project_owner_fun_environment_element_into(
+        &self,
+        fun: ExecutionWord,
+        index: usize,
+        output_slot: &mut ExecutionWord,
+    ) -> Result<bool, RegionSetFunEnvironmentProjectionRejection> {
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(|_| RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)?;
+        let validate_word = |word: ExecutionWord| {
+            let decoded = word
+                .decode()
+                .map_err(|_| RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)?;
+            match decoded {
+                DecodedExecutionWord::Small(_)
+                | DecodedExecutionWord::Atom(_)
+                | DecodedExecutionWord::Nil => Ok(()),
+                DecodedExecutionWord::NonValue => {
+                    Err(RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)
+                }
+                DecodedExecutionWord::Direct(reference) => source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map(|_| ())
+                    .map_err(|_| RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed),
+                DecodedExecutionWord::External(reference) => source
+                    .validate_external(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed),
+            }
+        };
+        validate_word(fun)?;
+        let DecodedExecutionWord::External(reference) = fun
+            .decode()
+            .map_err(|_| RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Ok(false);
+        };
+        let one_based_slot = NonZeroU32::new(reference.owner_slot())
+            .ok_or(RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)?;
+        let qualified = self
+            .descriptor_reference_in_source(one_based_slot, Some(&source))
+            .map_err(|_| RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)?;
+        if qualified.kind != DescriptorRecordKind::ResidentFun {
+            return Ok(false);
+        }
+        let descriptor = self
+            .project_fun_descriptor_in_source(qualified, Some(&source))
+            .map_err(|_| RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)?;
+        let environment_len = descriptor.environment.len();
+        let child = descriptor.environment.get(index).copied().ok_or(
+            RegionSetFunEnvironmentProjectionRejection::IndexOutOfBounds {
+                index,
+                environment_len,
+            },
+        )?;
+        validate_word(child)?;
+        *output_slot = child;
+        Ok(true)
+    }
+
     /// Atomically copy named native-record fields into unpublished slots.
     ///
     /// Every requested field and child word is validated before any output
