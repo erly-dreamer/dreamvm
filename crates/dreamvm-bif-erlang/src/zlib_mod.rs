@@ -210,14 +210,14 @@ struct SelectedZlibInputChunk {
 }
 
 impl ZlibStreamResource {
-    fn new() -> Arc<Self> {
+    fn new(owner: Pid) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(StreamState::Uninit),
 
             selected_input: Mutex::new(VecDeque::new()),
 
             selected_stash: Mutex::new(None),
-            owner: Mutex::new(None),
+            owner: Mutex::new(Some(owner)),
         })
     }
 
@@ -292,8 +292,7 @@ pub fn bif_zlib_open_nif_selected<'call>(
     let Some(owner) = caller_pid() else {
         return selected_zlib_raise(call, ExceptionSpec::RustPanic);
     };
-    let stream = ZlibStreamResource::new();
-    *stream.owner.lock().unwrap_or_else(|p| p.into_inner()) = Some(owner);
+    let stream = ZlibStreamResource::new(owner);
     let resource = stream.into_resource_ref();
     match call.return_built(args, &[], move |builder| {
         let value = builder.resource(resource)?;
