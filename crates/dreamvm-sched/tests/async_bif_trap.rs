@@ -591,18 +591,6 @@ fn blocking_connect_traps_and_resumes_ok() {
     listener
         .set_nonblocking(true)
         .expect("bound accept polling");
-    let peer = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            match listener.accept() {
-                Ok((socket, _)) => return socket,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(error) => panic!("peer accept fails: {error}"),
-            }
-            assert!(Instant::now() < deadline, "peer connect deadline");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    });
     let (mut scheduler, module) = scheduler();
     let address = build_argument(
         &mut scheduler,
@@ -616,6 +604,21 @@ fn blocking_connect_traps_and_resumes_ok() {
         })
         .expect("prepare the OTP IPv4 address"),
     );
+    // Start the peer's accept deadline only now: scheduler and module setup
+    // above can take seconds on a loaded host, and the listener already
+    // queues the connection. The deadline only bounds a hang.
+    let peer = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match listener.accept() {
+                Ok((socket, _)) => return socket,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("peer accept fails: {error}"),
+            }
+            assert!(Instant::now() < deadline, "peer connect deadline");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
     let connector = spawn(
         &mut scheduler,
         &module,
