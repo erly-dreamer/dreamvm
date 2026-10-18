@@ -5611,7 +5611,7 @@ mod tests {
             OwnedTerm::portable_atom(Atom::known("trace_label")),
             17,
             19,
-            Some(local.clone()),
+            Some(dreamvm_resources::SeqTraceSender::Pid(local.clone())),
             true,
         );
         let admission = node.prepare_reverse_exit_fanout().unwrap();
@@ -5644,7 +5644,7 @@ mod tests {
             OwnedTerm::portable_atom(Atom::known("invalid_trace_label")),
             17,
             i64::MAX,
-            Some(local.clone()),
+            Some(dreamvm_resources::SeqTraceSender::Pid(local.clone())),
             true,
         );
         let admission = node.prepare_reverse_exit_fanout().unwrap();
