@@ -3827,6 +3827,16 @@ fn selected_bif0_process_hint_validates_slot_before_destination_or_effects() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn stateless_prebody_keeps_the_original_packet_and_paid_entry() {
+    struct RegistryRestore(Option<Arc<dreamvm_bif_erlang::VmRegistries>>);
+    impl Drop for RegistryRestore {
+        fn drop(&mut self) {
+            dreamvm_bif_erlang::restore_current_vm(self.0.take());
+        }
+    }
+    let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
+    dreamvm_bif_erlang::set_current_vm(Arc::new(
+        dreamvm_bif_erlang::VmRegistries::new().expect("qualified test VM clock"),
+    ));
     let bifs = BifTable::new();
     let module = activated_portable_test_module(
         [
