@@ -82,11 +82,9 @@ impl<T: RustProcess> Drop for RustProcessHost<T> {
     /// monitor DOWN delivery, table removal). This `Drop` is a last-resort
     /// safety net for unwind paths only.
     fn drop(&mut self) {
-        // `Resource::as_resource_ref()` produces a `ResourceRef` that shares
-        // the same `Arc`. `ResourceRef::close(&self)` calls `force_close` on
-        // the erased inner, which is idempotent: if `exit()` already closed it,
-        // this is a no-op.
-        self.resource.as_resource_ref().close();
+        // Closing the typed owner reaches the same idempotent force-close
+        // operation without constructing a temporary erased `ResourceRef`.
+        self.resource.close();
     }
 }
 
@@ -236,7 +234,7 @@ impl<T: RustProcess> DriveRustProcess for RustProcessHost<T> {
                 .with_value_mut(|impl_ref: &mut T| impl_ref.handle_exit_owned(reason))
                 .expect("a live scheduler host must hold an open RustProcess resource")
         };
-        self.resource.as_resource_ref().close();
+        self.resource.close();
         disposition
     }
 
@@ -246,7 +244,7 @@ impl<T: RustProcess> DriveRustProcess for RustProcessHost<T> {
                 .with_value_mut(|impl_ref: &mut T| impl_ref.handle_kill())
                 .expect("a live scheduler host holds an open RustProcess resource");
         }
-        self.resource.as_resource_ref().close();
+        self.resource.close();
     }
 
     fn shutdown(&mut self) -> ExitDisposition {
@@ -257,7 +255,7 @@ impl<T: RustProcess> DriveRustProcess for RustProcessHost<T> {
                 .with_value_mut(|implementation: &mut T| implementation.handle_shutdown())
                 .expect("a live scheduler host holds an open RustProcess resource")
         };
-        self.resource.as_resource_ref().close();
+        self.resource.close();
         disposition
     }
 
@@ -453,7 +451,7 @@ impl<T: RustProcess> RustProcessHost<T> {
             "RustProcess body panicked; isolating to a selected rust_panic exit"
         );
         let message = RustPanicMessage::new(payload_str);
-        self.resource.as_resource_ref().close();
+        self.resource.close();
         RustHostFatalExit::RustPanic(message)
     }
 
