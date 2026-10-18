@@ -946,6 +946,27 @@ fn classic_tcp_timeout_close_preserves_borrowed_descriptor_and_reuse() {
     );
 }
 
+/// Active timeout-close emits one closed notice per descriptor lifetime. A
+/// driver exit unlinks its connected owner and still signals other real links.
+#[cfg(target_os = "linux")]
+#[test]
+fn classic_tcp_active_timeout_close_preserves_notice_and_exit_contract() {
+    let stock = verdict(&run_descriptor_fixture("timeout_active", false));
+    assert_eq!(
+        stock,
+        concat!(
+            "TIMEOUT_ACTIVE_false={[{reply,{error,timeout}},closed],{error,timeout},false,true}\n",
+            "TIMEOUT_ACTIVE_DONOR_false=true\n",
+            "TIMEOUT_ACTIVE_true={[{reply,{error,timeout}},closed,{down,normal}],normal,true,true}\n",
+            "TIMEOUT_ACTIVE_DONOR_true=true",
+        )
+    );
+    assert_eq!(
+        verdict(&run_descriptor_fixture("timeout_active", true)),
+        stock
+    );
+}
+
 /// A first empty driver queue acknowledges EAGAIN; a later busy append waits
 /// for the original low watermark while preserving the accepted byte order.
 #[cfg(target_os = "linux")]

@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, connect_inherited_alarm/0, timeout_close/0, output_reply/0, output_command_trapped/0, output_command_killed/0, wrapper_backend/0, wrapper_udp_backend/0, accept/2, recv/2, recv/3, invoke_accept/3, invoke_recv/4, invoke_recv2/3]).
+-export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, connect_inherited_alarm/0, timeout_close/0, timeout_active/0, output_reply/0, output_command_trapped/0, output_command_killed/0, wrapper_backend/0, wrapper_udp_backend/0, accept/2, recv/2, recv/3, invoke_accept/3, invoke_recv/4, invoke_recv2/3]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -622,6 +622,103 @@ timeout_close() ->
     {ok,<<"donor">>}=gen_tcp:recv(A,5,3000),
     io:format("TIMEOUT_CLOSE_DONOR=~0p~n",[true]),
     gen_tcp:close(C),gen_tcp:close(A),gen_tcp:close(L),ok=file:delete(Path).
+
+%% Active timeout-close uses driver exit only when exit_on_close is true.
+%% Keep the original queue physically blocked until its timeout callback.
+timeout_active() ->
+    OldTrap=process_flag(trap_exit,true),
+    timeout_active(false),timeout_active(true),
+    process_flag(trap_exit,OldTrap),ok.
+timeout_active(Exit) ->
+    Total=1048576,
+    Path=filename:join(filename:dirname(code:which(?MODULE)),
+        "ta-"++integer_to_list(erlang:unique_integer([positive]))),
+    {ok,L}=gen_tcp:listen(0,[binary,{active,false},{buffer,Total},{ifaddr,{local,Path}}]),
+    {ok,C}=gen_tcp:connect({local,Path},0,[binary,{active,false}],3000),
+    {ok,A}=gen_tcp:accept(L,3000),{ok,F}=prim_inet:getfd(C),
+    {ok,W}=prim_inet:fdopen(tcp,local,stream,F),
+    M=monitor(port,W),
+    Observer=case Exit of true->timeout_active_observer(W);false->none end,
+    ok=prim_inet:setopts(W,[{mode,binary},{active,true},{sndbuf,1024},
+        {exit_on_close,Exit},{high_watermark,1},{low_watermark,0},
+        {send_timeout,1000},{send_timeout_close,true}]),
+    {ok,[{active,true},{exit_on_close,Exit}]}=prim_inet:getopts(W,[active,exit_on_close]),
+    Status=prim_inet:getstatus(W),
+    {R,Physical}=timeout_active_busy(W,Total),true=(Physical>0),
+    Events=timeout_active_events(W,R,M,case Exit of true->down;false->2 end,[]),
+    case Exit of
+        false ->
+            Same=(prim_inet:getfd(W)=:={ok,F}) andalso
+                (prim_inet:getstatus(W)=:=Status),
+            {R2,Physical2}=timeout_active_busy(W,Total),
+            Reply2=receive {inet_reply,W,V2,R2}->V2 after 3000->missing end,
+            ClosedAgain=receive {tcp_closed,W}->true after 3000->false end,
+            {queue_size,0}=erlang:port_info(W,queue_size),
+            ok=prim_inet:setopts(W,[{active,false},{send_timeout,infinity},
+                {send_timeout_close,false}]),
+            AliveRef=make_ref(),AliveTag=term_to_binary(AliveRef,[local]),
+            true=erlang:port_command(W,[<<(byte_size(AliveTag)):16,AliveTag/binary>>,<<"alive">>]),
+            ok=receive {inet_reply,W,V3,AliveRef}->V3 after 3000->missing end,
+            ok=timeout_close_bytes(A,<<>>,Physical+Physical2),
+            io:format("TIMEOUT_ACTIVE_false=~0p~n",[{Events,Reply2,ClosedAgain,Same}]),
+            ok=prim_inet:close(W);
+        true ->
+            Gone=(erlang:port_info(W)=:=undefined),
+            {ObserverPid,ObserverRef}=Observer,
+            LinkedExit=receive {active_timeout_exit,ObserverPid,Reason}->Reason
+                after 3000->missing end,
+            receive {'DOWN',ObserverRef,process,ObserverPid,normal}->ok
+                after 3000->error(observer_did_not_retire) end,
+            Bytes=timeout_active_drain(A,<<>>,Total+5),
+            Discarded=(Bytes=:=binary:copy(<<113>>,Physical)),
+            io:format("TIMEOUT_ACTIVE_true=~0p~n",[{Events,LinkedExit,Gone,Discarded}])
+    end,
+    {ok,F}=prim_inet:getfd(C),ok=gen_tcp:send(C,<<"donor">>),
+    {ok,<<"donor">>}=gen_tcp:recv(A,5,3000),
+    io:format("TIMEOUT_ACTIVE_DONOR_~p=~0p~n",[Exit,true]),
+    gen_tcp:close(C),gen_tcp:close(A),gen_tcp:close(L),ok=file:delete(Path).
+
+timeout_active_busy(W,Total) ->
+    FirstRef=make_ref(),FirstTag=term_to_binary(FirstRef,[local]),
+    true=erlang:port_command(W,[<<(byte_size(FirstTag)):16,FirstTag/binary>>,
+        binary:copy(<<113>>,Total)],[nosuspend]),
+    ok=receive {inet_reply,W,V1,FirstRef}->V1 after 3000->missing end,
+    {queue_size,Q}=erlang:port_info(W,queue_size),true=(Q>0 andalso Q=<Total),
+    R=make_ref(),Tag=term_to_binary(R,[local]),
+    true=erlang:port_command(W,[<<(byte_size(Tag)):16,Tag/binary>>,<<"stale">>],[nosuspend]),
+    false=erlang:port_command(W,<<>>,[nosuspend]),
+    {R,Total-Q}.
+
+timeout_active_events(_,_,_,0,Events) -> lists:reverse(Events);
+timeout_active_events(W,R,M,N,Events) ->
+    Event=receive
+        {inet_reply,W,V,R}->{reply,V};
+        {tcp_closed,W}->closed;
+        {'EXIT',W,Reason}->{exit,Reason};
+        {'DOWN',M,port,W,Reason}->{down,Reason}
+    after 3000 -> error({missing_active_timeout_event,N,lists:reverse(Events),erlang:port_info(W,links)}) end,
+    case {N,Event} of
+        {down,{down,_}}->lists:reverse([Event|Events]);
+        {down,_}->timeout_active_events(W,R,M,down,[Event|Events]);
+        _->timeout_active_events(W,R,M,N-1,[Event|Events])
+    end.
+
+%% driver_exit unlinks the connected owner. A separate real link remains.
+timeout_active_observer(W) ->
+    Parent=self(),
+    {P,M}=spawn_monitor(fun()->
+        process_flag(trap_exit,true),true=link(W),Parent!{active_timeout_linked,self()},
+        receive {'EXIT',W,Reason}->Parent!{active_timeout_exit,self(),Reason}
+        after 3000->exit(missing_linked_exit) end
+    end),
+    receive {active_timeout_linked,P}->{P,M} after 3000->error(observer_not_linked) end.
+
+timeout_active_drain(A,Acc,Expected) when byte_size(Acc)<Expected ->
+    case gen_tcp:recv(A,0,3000) of
+        {ok,B}->timeout_active_drain(A,<<Acc/binary,B/binary>>,Expected);
+        {error,timeout}->Acc
+    end;
+timeout_active_drain(_,Acc,_) -> Acc.
 
 timeout_close_bytes(A,Acc,Physical) ->
     case Acc of
