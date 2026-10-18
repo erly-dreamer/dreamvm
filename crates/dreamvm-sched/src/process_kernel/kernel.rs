@@ -6,6 +6,8 @@ mod drive;
 mod exit;
 mod ingress;
 #[cfg(feature = "beam")]
+mod owner_transfer;
+#[cfg(feature = "beam")]
 mod parked;
 mod port;
 mod publish;
