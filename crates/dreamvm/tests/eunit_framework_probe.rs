@@ -136,6 +136,8 @@ fn eunit_framework_driver_matches_otp_oracle() {
                 BootExecutor::new(&mut sched)
                     .run(&user_io_boot)
                     .expect("dreamvm_user_io:ensure_kernel_io must register the user io server");
+                dreamvm_sched::controllers::boot_executor::admit_boot_init_identity(&mut sched)
+                    .expect("original boot owner admits its init relay");
                 BootExecutor::new(&mut sched).run(&script)
             })
             .expect("spawn eunit-framework probe thread")
