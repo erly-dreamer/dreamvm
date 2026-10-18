@@ -6,7 +6,11 @@ runtime explicitly at Port Home admission, so no derived resource lookup or
 executing BIF TLS supplies listener authority. Timeout and completion retain
 the existing classic accept plan and dormant socket activation. An accept
 operation deadline reports timeout, as inet_drv tcp_inet_timeout does; an
-actual host ETIMEDOUT remains an independent errno result.
+actual host ETIMEDOUT remains an independent errno result. Successful raw
+acceptance reads the same listener's current soft options at completion, as
+`tcp_inet_copy` does. Its child starts passive; the loaded `prim_inet` wrapper
+owns subsequent active-mode inheritance. Retaining the listener Resource does
+not defer Port close, which closes and wakes the same listener cell explicitly.
 
 
 Canonical classic weak publication borrows the already reserved empty slot.

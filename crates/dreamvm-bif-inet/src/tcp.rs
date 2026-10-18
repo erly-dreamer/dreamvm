@@ -572,7 +572,7 @@ pub(crate) struct ClassicTcpBirthPlan(ClassicTcpBirthKind);
 enum ClassicTcpBirthKind {
     Listen(SelectedTcpListenOptions),
     Accept {
-        listener: crate::resource::ListenerCell,
+        listener: Resource<ListenerState>,
         meta: SelectedTcpAcceptMeta,
         timeout: Option<u64>,
     },
@@ -652,7 +652,13 @@ impl ClassicTcpBirthPlan {
             } => {
                 meta.identity = context.identity;
                 meta.activity = context.activity;
-                let operation = listener_accept(&listener);
+                let cell = match listener.with_value(ListenerState::clone_inner) {
+                    Ok(cell) => cell,
+                    Err(_) => {
+                        return ClassicTcpBirthReady(ClassicTcpBirthResult::Error(atom_closed()));
+                    }
+                };
+                let operation = listener_accept(&cell);
                 let io = match timeout {
                     None => operation.await,
                     Some(ms) => {
@@ -670,6 +676,20 @@ impl ClassicTcpBirthPlan {
                         }
                     }
                 };
+                if io.is_ok() {
+                    // inet_drv tcp_inet_copy reads the current listener options
+                    // at successful input, not when TCP_REQ_ACCEPT is admitted.
+                    // The raw child is passive; loaded prim_inet accept_opts
+                    // subsequently applies its requested active setting.
+                    meta.soft = match listener.with_value(ListenerState::soft_opts) {
+                        Ok(soft) => soft,
+                        Err(_) => {
+                            return ClassicTcpBirthReady(ClassicTcpBirthResult::Error(
+                                atom_closed(),
+                            ));
+                        }
+                    };
+                }
                 match selected_tcp_accept_completion(meta, io) {
                     SelectedTcpAcceptCompletion::Ready(value) => {
                         ClassicTcpBirthReady(ClassicTcpBirthResult::Connected(value))
@@ -763,15 +783,8 @@ pub(crate) fn classic_tcp_accept_plan(
     }
     let resource = Resource::<ListenerState>::from_resource_ref(listener)
         .map_err(|_| crate::classic_birth::ClassicBirthFailure::Raise(ExceptionSpec::Badarg))?;
-    let (listener, soft, active, accounting) = resource
-        .with_value(|value| {
-            (
-                value.clone_inner(),
-                value.soft_opts(),
-                value.listen_active(),
-                value.io_accounting(),
-            )
-        })
+    let accounting = resource
+        .with_value(ListenerState::io_accounting)
         .map_err(|_| crate::classic_birth::ClassicBirthFailure::Error(atom_closed()))?;
     let meta = SelectedTcpAcceptMeta {
         activity: None,
@@ -779,15 +792,15 @@ pub(crate) fn classic_tcp_accept_plan(
         deliveries: context.deliveries.clone(),
         registry: None,
         owner: context.owner.clone(),
-        soft,
-        active,
+        soft: crate::resource::SoftOpts::default(),
+        active: ActiveMode::Passive,
         notify_passive: false,
         accounting,
         handle: context.handle.clone(),
     };
     Ok((
         ClassicTcpBirthPlan(ClassicTcpBirthKind::Accept {
-            listener,
+            listener: resource,
             meta,
             timeout,
         }),

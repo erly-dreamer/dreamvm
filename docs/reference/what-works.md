@@ -153,6 +153,11 @@ Setting `line_delimiter` changes line framing, while querying it with
 An IPv4 UDP ancillary TOS value must fit in a byte; an out-of-range value
 returns `{error, einval}`.
 
+A raw asynchronous TCP accept inherits the listener's current framing and
+binary/list mode when acceptance succeeds. The raw child starts passive;
+`prim_inet:accept` applies the listener's active setting through its loaded
+wrapper.
+
 ## Classic descriptor attachment
 
 Attach a connected TCP descriptor without transferring its ownership:
