@@ -5807,7 +5807,14 @@ impl Scheduler {
             let result =
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback.execute()))
                 {
-                    Ok(reply) => terminal(Ok(reply), false),
+                    Ok((reply, input)) => {
+                        if let Some(input) = input {
+                            self.io
+                                .port_table
+                                .admit_classic_tcp_setopts_input(port, input);
+                        }
+                        terminal(Ok(reply), false)
+                    }
                     Err(payload) => {
                         retain_incident(&mut incident, payload);
                         ResultSource::IncidentOnly
@@ -7929,7 +7936,7 @@ impl Scheduler {
                 // its admitted first descriptor attempt finishes. Advance its
                 // same bank before testing readiness; the unrelated nominated
                 // scan and actual reply publication remain behind the cutoff.
-                if matches!(operation, 0x03f1_a31a | 0x03f1_a32a)
+                if matches!(operation, 0x03f1_a307 | 0x03f1_a31a | 0x03f1_a32a)
                     && self
                         .io
                         .port_table

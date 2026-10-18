@@ -85,6 +85,16 @@ pub(crate) async fn publish_classic_active_input(
     reader::publish_active_input(inner, result, buffer, &route.sender, &route.waker).await
 }
 
+pub(crate) async fn publish_classic_buffered_input(
+    inner: &SocketInner,
+    route: &ClassicActiveDelivery,
+) -> bool {
+    let Some(_activity) = reader::admit_active_reader_work(inner).await else {
+        return false;
+    };
+    reader::publish_buffered_input(inner, &route.sender, &route.waker).await
+}
+
 use sctp::unsupported_for_sctp;
 pub(crate) use sctp::{SctpDescriptor, SctpPendingConnectReceipt};
 pub(crate) use sendfile::{ClassicSendfileWorkerUnavailable, socket_sendfile_selected};

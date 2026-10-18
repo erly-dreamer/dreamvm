@@ -450,6 +450,13 @@ impl PendingClassicAsyncAccept {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ClassicTcpSetoptsPhase {
+    Buffered,
+    BufferedThenRead,
+    Read,
+}
+
 #[derive(Default)]
 pub(super) struct ClassicPortOperations {
     // Fallibly admitted storage for the sole passive IO operation, never a
@@ -465,9 +472,14 @@ pub(super) struct ClassicPortOperations {
     // A completed input stays here until the same bank selects its original
     // active delivery or passive token. It must never be read a second time.
     pub(super) tcp_input_event: Option<dreamvm_bif_inet::ClassicTcpInputEvent>,
+    pub(super) tcp_setopts: Option<ClassicTcpSetoptsPhase>,
 }
 
 impl ClassicPortOperations {
+    pub(super) fn setopts_input_pending(&self) -> bool {
+        self.tcp_setopts.is_some()
+    }
+
     pub(super) fn single_accept_pending(&self) -> bool {
         self.operations.iter().any(|operation| {
             operation.queue == ClassicAcceptQueue::Single && !operation.is_complete()
@@ -564,6 +576,12 @@ impl PreparedClassicOperationWork {
             &self.operations.io,
             &mut self.operations.tcp_alarm,
         );
+        if self.operations.tcp_setopts.is_some()
+            && let Some(wake) = self.operations.tcp_wake.as_ref()
+        {
+            wake.nominated.store(true, Ordering::Release);
+            wake.notify.notify_one();
+        }
         Some(cancelled)
     }
 
@@ -623,6 +641,10 @@ impl PreparedClassicOperationWork {
             operation.queue == ClassicAcceptQueue::Single && !operation.is_complete()
         });
         let passive_length = receive_length.or(single_accept.map(|_| 0));
+        let buffered_callback = matches!(
+            self.operations.tcp_setopts,
+            Some(ClassicTcpSetoptsPhase::Buffered | ClassicTcpSetoptsPhase::BufferedThenRead)
+        );
         let mut framing_pending = false;
         if let Some(length) = passive_length
             && !input.active_publication_pending()
@@ -666,7 +688,12 @@ impl PreparedClassicOperationWork {
             }
         }
         if !framing_pending && self.operations.tcp_input_event.is_none() {
-            if let Poll::Ready(event) = input.poll_input(&mut context) {
+            let polled = if buffered_callback {
+                input.poll_buffered_input(&mut context)
+            } else {
+                input.poll_input(&mut context)
+            };
+            if let Poll::Ready(event) = polled {
                 self.operations.tcp_input_event = Some(event);
             }
         }
@@ -685,6 +712,20 @@ impl PreparedClassicOperationWork {
             }
             event => event,
         };
+        if matches!(
+            event,
+            Some(ClassicTcpInputEvent::Active { .. } | ClassicTcpInputEvent::Error(_))
+        ) {
+            self.operations.tcp_setopts = match (self.operations.tcp_setopts, &event) {
+                (
+                    Some(ClassicTcpSetoptsPhase::BufferedThenRead),
+                    Some(ClassicTcpInputEvent::Active { alive: true }),
+                ) if !input.is_passive() && input.current_role() == TcpRole::Connected => {
+                    Some(ClassicTcpSetoptsPhase::Read)
+                }
+                _ => None,
+            };
+        }
         match event {
             Some(ClassicTcpInputEvent::Accepted(socket)) => {
                 let index = selected.expect("accepted input retains its original token");
@@ -802,6 +843,16 @@ impl PreparedClassicOperationWork {
                 }
             }
             None => {}
+        }
+        if matches!(
+            self.operations.tcp_setopts,
+            Some(ClassicTcpSetoptsPhase::Read)
+        ) && !input.active_publication_pending()
+            && (!input.admission_pending()
+                || input.is_passive()
+                || input.current_role() != TcpRole::Connected)
+        {
+            self.operations.tcp_setopts = None;
         }
         if !input.admission_pending()
             && let Some(index) = selected
@@ -1619,6 +1670,47 @@ impl PortTable {
                 .map_err(|_| PortIdentityError::Storage)?;
         }
         Ok(sources)
+    }
+
+    /// Retain the successful callback's input work in its original Port bank.
+    /// The original Home head prevents another control from overtaking it.
+    ///
+    /// # Panics
+    /// Panics if the already-qualified callback has lost its canonical bank.
+    #[doc(hidden)]
+    pub fn admit_classic_tcp_setopts_input(
+        &mut self,
+        port: &DreamPort,
+        trigger: dreamvm_bif_inet::ClassicTcpSetoptsInput,
+    ) {
+        let key = self
+            .require_local_port(port)
+            .expect("accepted SETOPTS keeps its original Port");
+        let Some(ClassicPortSeat::Live {
+            port: actual,
+            accepts: Some(bank),
+            ..
+        }) = self.classic_ports.get_mut(&key)
+        else {
+            panic!("accepted TCP SETOPTS keeps its original input bank");
+        };
+        assert_eq!(
+            actual, port,
+            "accepted SETOPTS keeps its full Port identity"
+        );
+        assert!(
+            bank.tcp_setopts.is_none(),
+            "one original Home callback input receipt"
+        );
+        bank.tcp_setopts = Some(match trigger {
+            dreamvm_bif_inet::ClassicTcpSetoptsInput::Buffered => ClassicTcpSetoptsPhase::Buffered,
+            dreamvm_bif_inet::ClassicTcpSetoptsInput::Read => {
+                ClassicTcpSetoptsPhase::BufferedThenRead
+            }
+        });
+        let wake = bank.tcp_wake.as_ref().expect("canonical TCP input wake");
+        wake.nominated.store(true, Ordering::Release);
+        wake.notify.notify_one();
     }
 
     // OTP tcp_close_check dispatches pending replies by the current role.

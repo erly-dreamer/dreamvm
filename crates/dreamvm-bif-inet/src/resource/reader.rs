@@ -177,25 +177,8 @@ pub fn spawn_socket_reader(
                 // parked. Re-frame any raw remainder now, before waiting for
                 // fresh network bytes, preserving the established ssh-critical
                 // active reactivation behavior.
-                let outcome = drain_active_frames_locked(&inner, &[], &tx).await;
-                if outcome.packet_error {
-                    inner.finish_packet_too_large(IoErrorDelivery::ActiveReader);
-                    let _ = publish_active_terminal(&inner, &tx);
-                    waker.wake();
-                    if inner
-                        .exit_on_close
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                        != 0
-                    {
-                        let _ = inner.write_half.lock().await.take();
-                    }
+                if !publish_buffered_input(&inner, &tx, &waker).await {
                     break 'reader;
-                }
-                if !outcome.alive {
-                    break 'reader;
-                }
-                if outcome.delivered {
-                    waker.wake();
                 }
                 if inner
                     .active_budget
@@ -252,21 +235,8 @@ pub fn spawn_socket_reader(
                 },
                 _ = rearm.notified() => {
                     let Some(_activity) = admit_active_reader_work(&inner).await else { break; };
-                    let outcome = drain_active_frames_locked(&inner, &[], &tx).await;
-                    if outcome.packet_error {
-                        inner.finish_packet_too_large(IoErrorDelivery::ActiveReader);
-                        let _ = publish_active_terminal(&inner, &tx);
-                        waker.wake();
-                        if inner.exit_on_close.load(std::sync::atomic::Ordering::Relaxed) != 0 {
-                            let _ = inner.write_half.lock().await.take();
-                        }
+                    if !publish_buffered_input(&inner, &tx, &waker).await {
                         break;
-                    }
-                    if !outcome.alive {
-                        break; // receiver dropped: socket deregistered.
-                    }
-                    if outcome.delivered {
-                        waker.wake();
                     }
                     continue;
                 }
@@ -386,6 +356,35 @@ pub(super) async fn publish_active_input(
             }
             return false;
         }
+    }
+    true
+}
+
+/// Deliver the original buffered stream without fabricating an EOF read.
+pub(super) async fn publish_buffered_input(
+    inner: &SocketInner,
+    tx: &std::sync::mpsc::Sender<dreamvm_resources::socket_delivery::SocketMessage>,
+    waker: &dreamvm_resources::socket_delivery::SocketDeliveryWaker,
+) -> bool {
+    let outcome = drain_active_frames_locked(inner, &[], tx).await;
+    if outcome.packet_error {
+        inner.finish_packet_too_large(IoErrorDelivery::ActiveReader);
+        let _ = publish_active_terminal(inner, tx);
+        waker.wake();
+        if inner
+            .exit_on_close
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0
+        {
+            let _ = inner.write_half.lock().await.take();
+        }
+        return false;
+    }
+    if !outcome.alive {
+        return false;
+    }
+    if outcome.delivered {
+        waker.wake();
     }
     true
 }

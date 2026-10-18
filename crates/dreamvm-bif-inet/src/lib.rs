@@ -250,3 +250,6 @@ pub use tcp::{ClassicTcpReceiveRequest, ClassicTcpRecvResult, PreparedClassicTcp
 
 #[doc(hidden)]
 pub use udp::{ClassicDatagramRecvResult, PreparedClassicDatagramReceive};
+
+#[doc(hidden)]
+pub use tcp::ClassicTcpSetoptsInput;

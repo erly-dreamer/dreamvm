@@ -234,6 +234,32 @@ impl ClassicTcpInput {
                 (buffer, alive)
             }));
         }
+        self.poll_active_publication(cx)
+    }
+
+    /// Settle a successful callback's buffered trigger without reading the fd.
+    pub fn poll_buffered_input(&mut self, cx: &mut Context<'_>) -> Poll<ClassicTcpInputEvent> {
+        drop(self.passive_framing.take());
+        if self.active_publication.is_none() {
+            let route = match self.resource.with_value(|state| state.classic_delivery()) {
+                Ok(Some(route)) => route,
+                _ => {
+                    return Poll::Ready(ClassicTcpInputEvent::Error(std::io::Error::other(
+                        "classic buffered input lacks its original delivery route",
+                    )));
+                }
+            };
+            let inner = self.inner.clone();
+            let buffer = std::mem::take(&mut self.buffer);
+            self.active_publication = Some(Box::pin(async move {
+                let alive = crate::resource::publish_classic_buffered_input(&inner, &route).await;
+                (buffer, alive)
+            }));
+        }
+        self.poll_active_publication(cx)
+    }
+
+    fn poll_active_publication(&mut self, cx: &mut Context<'_>) -> Poll<ClassicTcpInputEvent> {
         let (buffer, alive) = std::task::ready!(
             self.active_publication
                 .as_mut()

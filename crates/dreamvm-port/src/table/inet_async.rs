@@ -1466,6 +1466,11 @@ impl PortTable {
         let Ok(key) = self.require_local_port(port) else {
             return false;
         };
+        if operation == 0x03f1_a307 && reply == [1] {
+            return matches!(self.classic_ports.get(&key), Some(ClassicPortSeat::Live {
+                port: actual, accepts: Some(bank), ..
+            }) if actual == port && bank.setopts_input_pending());
+        }
         if operation == 0x03f1_a31a {
             let [1, high, low] = reply else {
                 return false;
@@ -1512,6 +1517,17 @@ impl PortTable {
         let key = self.require_local_port(port).map_err(|_| Error::Badarg)?;
         if self.linked_setup_is_pending(port, operation, reply) {
             return Ok(false);
+        }
+        if operation == 0x03f1_a307 && reply == [1] {
+            return match self.classic_ports.get(&key) {
+                Some(ClassicPortSeat::Live {
+                    port: actual,
+                    accepts: Some(_),
+                    ..
+                }) if actual == port => Ok(true),
+                _ if !self.port_exists(key) => Ok(true),
+                _ => Err(Error::Badarg),
+            };
         }
         if matches!(operation, 0x03f1_a31a | 0x03f1_a32a) {
             let [1, high, low] = reply else {

@@ -4738,6 +4738,27 @@ pub(crate) fn selected_tcp_setopt_apply(
     )
 }
 
+/// Input work selected by one successful raw TCP SETOPTS callback.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum ClassicTcpSetoptsInput {
+    /// Reframe retained bytes without selecting or reading a descriptor.
+    Buffered,
+    /// Reframe retained bytes, then attempt input if active credit remains.
+    Read,
+}
+
+fn same_packet_type(
+    left: &crate::resource::PacketMode,
+    right: &crate::resource::PacketMode,
+) -> bool {
+    left == right
+        || matches!((left, right),
+        (crate::resource::PacketMode::Named(name), crate::resource::PacketMode::Size(0))
+        | (crate::resource::PacketMode::Size(0), crate::resource::PacketMode::Named(name))
+        if name == "raw")
+}
+
 /// The original raw callback's entry values, not a persistent mode owner.
 pub(crate) struct TcpActiveCallback {
     changes_active: bool,
@@ -4781,27 +4802,51 @@ pub(crate) fn finish_original_tcp_active_callback(
     resource: &dreamvm_term::ResourceRef,
     deliveries: &socket_delivery::SocketDeliveryRegistry,
     before: Option<&TcpActiveCallback>,
-) -> Result<(), erly_symbols::Atom> {
+) -> Result<Option<ClassicTcpSetoptsInput>, erly_symbols::Atom> {
     let (crate::classic_port::ClassicResource::Connected(socket), Some(before)) =
         (original, before)
     else {
-        return Ok(());
+        return Ok(None);
     };
-    if !before.changes_active {
-        return Ok(());
-    }
-    let mode = socket
-        .with_value(|state| state.active_mode_with(|id| deliveries.active_mode(id)))
+    let (mode, connected, same_packet) = socket
+        .with_value(|state| {
+            let inner = state.inner();
+            (
+                state.active_mode_with(|id| deliveries.active_mode(id)),
+                *inner.role.lock().expect("TCP role mutex poisoned")
+                    == crate::resource::TcpRole::Connected,
+                same_packet_type(
+                    &before.packet,
+                    &inner
+                        .packet_mode
+                        .lock()
+                        .expect("packet_mode mutex poisoned"),
+                ),
+            )
+        })
         .map_err(|_| atom_einval())?;
-    tcp_setopt_active_from_original(
-        resource,
-        deliveries,
-        Some(socket),
-        None,
-        ParsedActiveOpt::Mode(mode),
-        None,
-        Some(before),
-    )
+    if before.changes_active {
+        tcp_setopt_active_from_original(
+            resource,
+            deliveries,
+            Some(socket),
+            None,
+            ParsedActiveOpt::Mode(mode),
+            None,
+            Some(before),
+        )?;
+    }
+    // inet_set_opts returns the trigger only after the whole wire loop succeeds.
+    // inet_ctl executes buffered delivery or tcp_inet_input before replying.
+    Ok(if !connected || !mode.is_active() {
+        None
+    } else if before.mode == ActiveMode::Passive && mode != ActiveMode::True && same_packet {
+        Some(ClassicTcpSetoptsInput::Read)
+    } else if before.mode == ActiveMode::Passive || !same_packet {
+        Some(ClassicTcpSetoptsInput::Buffered)
+    } else {
+        None
+    })
 }
 
 pub(crate) fn original_tcp_setopt_active_with_passive(
@@ -4914,11 +4959,7 @@ fn tcp_setopt_active_from_original(
                 .packet_mode
                 .lock()
                 .expect("packet_mode mutex poisoned");
-            before.packet == *packet
-                || matches!((&before.packet, &*packet),
-                (crate::resource::PacketMode::Named(name), crate::resource::PacketMode::Size(0))
-                | (crate::resource::PacketMode::Size(0), crate::resource::PacketMode::Named(name))
-                if name == "raw")
+            same_packet_type(&before.packet, &packet)
         });
         let admit_reader = connected && mode.is_active() && selection_changed;
         if before.is_none() && connected && selection_changed {

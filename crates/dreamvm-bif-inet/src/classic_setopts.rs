@@ -76,7 +76,7 @@ impl PreparedClassicSetopts {
             malformed,
         })
     }
-    fn execute(&mut self) -> Result<(), erly_symbols::Atom> {
+    fn execute(&mut self) -> Result<Option<crate::ClassicTcpSetoptsInput>, erly_symbols::Atom> {
         let einval = erly_symbols::Atom::known("einval");
         let callback = match &self.original_source {
             crate::classic_port::ClassicResource::Connected(socket) => socket
@@ -402,15 +402,19 @@ pub struct PreparedClassicSetoptsCallback {
 }
 impl PreparedClassicSetoptsCallback {
     /// Execute the original wire prefix once and transfer its admitted byte result.
-    pub fn execute(mut self) -> Vec<u8> {
+    pub fn execute(mut self) -> (Vec<u8>, Option<crate::ClassicTcpSetoptsInput>) {
+        let mut input = None;
         match self.callback.execute() {
-            Ok(()) => self.reply.push(1),
+            Ok(trigger) => {
+                self.reply.push(1);
+                input = trigger;
+            }
             Err(error) => {
                 self.reply.push(0);
                 self.reply.extend_from_slice(error.as_str().as_bytes());
             }
         }
-        self.reply
+        (self.reply, input)
     }
 }
 impl crate::classic_port::ClassicPortResource {
