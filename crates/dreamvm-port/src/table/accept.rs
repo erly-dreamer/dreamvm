@@ -585,6 +585,11 @@ impl Drop for PreparedClassicAsyncAcceptSlot {
             before != 0,
             "an async accept releases its original seat once"
         );
+        if before == 1 {
+            // A nominated cohort may have waited for this original detached
+            // seat. Releasing the last seat makes that same work eligible.
+            self.table.notify_one();
+        }
     }
 }
 
