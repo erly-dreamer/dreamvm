@@ -64,10 +64,15 @@
 //! callers may compare them, but cannot dereference them or supply them as
 //! execution addresses. A running or absent target returns `running`.
 //!
-//! Receive and hibernate stops, admitted local BEAM calls, and selected native
-//! call-source stops have inspection context. Other call, BIF continuation and
-//! internal-pressure stops still need their execution context retained at the
-//! original producer. Inspection across every suspended execution family is
+//! A process stopped before an external BIF reports that BIF as its current
+//! function. Its visible X registers contain the admitted BIF arguments, while
+//! its stack retains the original caller frame and saved slots.
+//!
+//! Receive and hibernate stops, admitted BEAM calls, selected native call-source
+//! stops and external stateless or process BIF prebody stops have inspection
+//! context. Other intercepted, trapped and internal-pressure stops still need
+//! their execution context retained at the original producer. Inspection
+//! across every suspended execution family is
 //! therefore incomplete; a register bank's capacity or GC root prefix does not
 //! define its observable X-register extent.
 //!

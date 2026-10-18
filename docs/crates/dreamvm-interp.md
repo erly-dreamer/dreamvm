@@ -2577,8 +2577,8 @@ owner or IP without consuming it. Inspection of an external stateless BIF
 borrows that validated holder's admitted argument slice and original table
 descriptor. Its current function names the selected BIF, while the stack
 keeps the actual caller PC and Y slots without an invented BIF frame. Inline
-Bif/GcBif, process-BIF, compatibility and asynchronous trap contexts still
-need their own authored save contract.
+Bif/GcBif, post-body process-BIF, compatibility and asynchronous trap
+contexts still need their own authored save contract.
 
 An exhausted external, fun or apply call retains its already paid source
 through the original same-IP preparation services. The receipt owns only its
@@ -2598,8 +2598,7 @@ host-owned answer recipe. The original compatibility-build cohort retains that
 recipe before its prebody stop and process-value construction. A declined file
 export therefore reaches the original loaded BEAM admission instead of
 stopping merely because other exports in that module have intercepts.
-Other module-level intercept guards
-can still stop an ordinary loaded fallback without an admitted callee extent;
+Other module-level intercept guards can still stop an ordinary loaded fallback without an admitted callee extent;
 those library entries remain an explicit inspection gap.
 
 A native external escape retains its original unadmitted call action.
@@ -2615,8 +2614,9 @@ Validated integer-native before-instruction publication still records its
 bounded source policy after restoring the original bank, source, debit and
 parents. The scalar-loop control proves actual native invocation, but cannot
 establish mixed-function native call admission. Native transport width and
-statepoint roots do not define the visible extent. Dynamic-call, trap,
-internal-pressure and instruction-limit stops remain unfinished. Their actual
+statepoint roots do not define the visible extent. Tail BIF frame/slot
+publication, remaining native dynamic-call transitions, traps, internal
+pressure and instruction-limit stops remain unfinished. Their actual
 admitted context, and the remaining native transitions, must be qualified
 before the complete inspection surface can be delivered.
 
