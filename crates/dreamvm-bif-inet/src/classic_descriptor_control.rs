@@ -28,6 +28,9 @@ impl PreparedClassicDescriptorControl {
         &self.activity
     }
     /// Execute once after caller and reply admission; refusal is a terminal reply.
+    ///
+    /// # Panics
+    /// Panics if an internal descriptor action has no admitted socket source.
     pub fn execute(mut self) -> Vec<u8> {
         let result = if self
             .closed
