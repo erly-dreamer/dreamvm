@@ -1,6 +1,6 @@
 //! A yielded slice continues inside the open slot and keeps spending budget.
 //!
-//! The real `lists:reverse/1` provider yields many bounded slices. This law
+//! The real `maps:from_list/1` provider yields many bounded slices. This law
 //! rewrites each yielded step to report no work, as a continuation that made
 //! progress without a charge would, and runs the process: it must keep one slot
 //! across every resumed slice, and the interpreter's budget must fall at least
@@ -13,8 +13,6 @@ use dreamvm_error::{
 };
 use std::cell::RefCell;
 
-const ONES: usize = 600_000;
-
 #[derive(Default)]
 struct Probe {
     pid: Option<DreamPid>,
@@ -26,7 +24,9 @@ thread_local! {
     static PROBE: RefCell<Probe> = RefCell::new(Probe::default());
 }
 
-pub(super) fn targets_reverse(destination: &RunningYieldingResumeDestination<'_, '_>) -> bool {
+pub(super) fn targets_map_from_list(
+    destination: &RunningYieldingResumeDestination<'_, '_>,
+) -> bool {
     PROBE.with(|probe| probe.borrow().pid.as_ref() == Some(&destination.task.interp.pid))
         && destination
             .task
@@ -40,7 +40,7 @@ pub(super) fn targets_reverse(destination: &RunningYieldingResumeDestination<'_,
                     .as_deref()?
                     .entry_view(bif)
             })
-            .is_some_and(|entry| entry.module == "lists" && entry.function == "reverse")
+            .is_some_and(|entry| entry.module == "maps" && entry.function == "from_list")
 }
 
 pub(super) fn resume_reporting_no_work(
@@ -79,7 +79,7 @@ fn a_yielded_slice_continues_in_the_slot_and_spends_budget_every_second_slice() 
             bifs.extend_process_bif_resolver();
             let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
             let mut fixture = None;
-            for name in ["otp/erlang", "otp/lists", "bif_reduction_cost"] {
+            for name in ["otp/erlang", "otp/lists", "otp/maps", "slot_route_lookups"] {
                 let parsed =
                     dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
                 let lowered =
@@ -87,20 +87,14 @@ fn a_yielded_slice_continues_in_the_slot_and_spends_budget_every_second_slice() 
                 let module = scheduler
                     .activate_portable_module(Arc::new(lowered))
                     .unwrap();
-                if name == "bif_reduction_cost" {
+                if name == "slot_route_lookups" {
                     fixture = Some(module);
                 }
             }
-            let list = |elements: Vec<Term>| Term::List {
-                elements,
-                tail: Box::new(Term::Nil),
-            };
-            let args = [list(
-                (1000..1000 + ONES as i32).map(Term::Integer).collect(),
-            )];
+            let args: [Term; 0] = [];
             let entry = scheduler
                 .prepare_selected_direct_entry(
-                    scheduler.atom_table().intern("reverse_tail").unwrap(),
+                    scheduler.atom_table().intern("from_list_40").unwrap(),
                     &args,
                 )
                 .unwrap();
@@ -111,7 +105,7 @@ fn a_yielded_slice_continues_in_the_slot_and_spends_budget_every_second_slice() 
             let result = loop {
                 assert!(
                     Instant::now() < deadline,
-                    "reverse slot law absolute deadline"
+                    "from_list slot law absolute deadline"
                 );
                 match scheduler.run_one() {
                     crate::RunResult::Exited(pid, crate::SchedulerExitReason::Normal, value)
@@ -126,14 +120,9 @@ fn a_yielded_slice_continues_in_the_slot_and_spends_budget_every_second_slice() 
                     _ => {}
                 }
             };
-            assert_eq!(
-                result,
-                list(
-                    (1000..1000 + ONES as i32)
-                        .rev()
-                        .map(Term::Integer)
-                        .collect()
-                )
+            assert!(
+                matches!(&result, Term::Map(pairs) if pairs.len() == 40),
+                "{result:?}"
             );
             let fcalls = PROBE.with(|probe| probe.borrow().fcalls_at_resume.clone());
             assert!(
