@@ -59,7 +59,7 @@ mod term_ref;
 #[cfg(test)]
 use collection::collected_descriptor_generation;
 use collection::{
-    direct_live_len, direct_object_end, scan_reachable_binary_leases, trace_b5_reachability,
+    direct_object_end, scan_reachable_binary_leases, trace_b5_reachability,
     trace_b5_reachability_charging_descriptor_suffix,
 };
 use detach::{
@@ -1763,12 +1763,49 @@ impl PackedDescriptorRecordLocator {
 struct ColdDescriptorSlot {
     generation: DescriptorSlotGeneration,
     locator: PackedDescriptorRecordLocator,
+    age: HeapObjectAge,
+}
+
+/// Allocation age within this process heap, independent of slot reuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum HeapObjectAge {
+    Fresh,
+    Survivor,
+    Old,
+}
+
+impl HeapObjectAge {
+    fn from_binary_generation(generation: BinaryLeaseGeneration) -> Self {
+        match generation {
+            BinaryLeaseGeneration::Young => Self::Fresh,
+            BinaryLeaseGeneration::Old => Self::Old,
+        }
+    }
+
+    fn after_collection(self, mode: B5CollectionMode) -> Self {
+        match mode {
+            B5CollectionMode::Preserve => self,
+            B5CollectionMode::Minor => match self {
+                Self::Fresh => Self::Survivor,
+                Self::Survivor | Self::Old => Self::Old,
+            },
+            B5CollectionMode::Full | B5CollectionMode::Hibernate => Self::Survivor,
+        }
+    }
+
+    fn binary_generation(self) -> BinaryLeaseGeneration {
+        match self {
+            Self::Fresh | Self::Survivor => BinaryLeaseGeneration::Young,
+            Self::Old => BinaryLeaseGeneration::Old,
+        }
+    }
 }
 
 const _: () = {
     assert!(size_of::<DescriptorSlotGeneration>() == 8);
     assert!(size_of::<PackedDescriptorRecordLocator>() == 8);
-    assert!(size_of::<ColdDescriptorSlot>() == 16);
+    assert!(size_of::<ColdDescriptorSlot>() == 24);
     assert!(align_of::<ColdDescriptorSlot>() == 8);
     assert!(size_of::<ResidentChildren>() == 16);
     assert!(size_of::<ResidentBigIntDescriptor>() == 24);
@@ -1798,6 +1835,8 @@ const _: () = {
 #[repr(C)]
 struct CanonicalDescriptor {
     young_len: usize,
+    // Original object-boundary ordinal, preserved across stopped growth.
+    young_survivor_words: usize,
     young_capacity: usize,
     old_len: usize,
     old_capacity: usize,
@@ -1858,7 +1897,7 @@ const _: () = {
     assert!(align_of::<PublicationTargetMarker>() == 8);
     assert!(size_of::<B5Header>() == 56);
     assert!(align_of::<B5Header>() == 8);
-    assert!(size_of::<CanonicalDescriptor>() == 48);
+    assert!(size_of::<CanonicalDescriptor>() == 56);
     assert!(align_of::<CanonicalDescriptor>() == 8);
 };
 
@@ -6101,22 +6140,48 @@ struct B5BinaryVHeapScan {
 }
 
 impl B5BinaryVHeapScan {
-    fn after_collection(self, mode: B5CollectionMode) -> Result<Self, B5RelocationRejection> {
+    fn checked_difference(self, before: Self) -> Result<Self, B5RelocationRejection> {
+        let subtract = |after: usize, before: usize| {
+            after
+                .checked_sub(before)
+                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)
+        };
+        Ok(Self {
+            young_words: subtract(self.young_words, before.young_words)?,
+            old_words: subtract(self.old_words, before.old_words)?,
+            young_leases: subtract(self.young_leases, before.young_leases)?,
+            old_leases: subtract(self.old_leases, before.old_leases)?,
+        })
+    }
+
+    fn after_collection(
+        self,
+        mode: B5CollectionMode,
+        young_survivors: Self,
+    ) -> Result<Self, B5RelocationRejection> {
         match mode {
             B5CollectionMode::Preserve => Ok(self),
             B5CollectionMode::Minor => Ok(Self {
-                young_words: 0,
-                old_words: self.old_words.checked_add(self.young_words).ok_or(
-                    B5RelocationRejection::BinaryVHeapAccountingOverflow {
+                young_words: self
+                    .young_words
+                    .checked_sub(young_survivors.young_words)
+                    .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
+                old_words: self
+                    .old_words
+                    .checked_add(young_survivors.young_words)
+                    .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
                         generation: BinaryLeaseGeneration::Old,
-                    },
-                )?,
-                young_leases: 0,
-                old_leases: self.old_leases.checked_add(self.young_leases).ok_or(
-                    B5RelocationRejection::BinaryVHeapAccountingOverflow {
+                    })?,
+                young_leases: self
+                    .young_leases
+                    .checked_sub(young_survivors.young_leases)
+                    .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
+                old_leases: self
+                    .old_leases
+                    .checked_add(young_survivors.young_leases)
+                    .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
                         generation: BinaryLeaseGeneration::Old,
-                    },
-                )?,
+                    })?,
             }),
             B5CollectionMode::Full | B5CollectionMode::Hibernate => Ok(Self {
                 young_words: self.young_words.checked_add(self.old_words).ok_or(
@@ -6143,6 +6208,7 @@ struct B5Reachability {
     descriptors: BuildVec<u8>,
     binary_charge_descriptor_start: usize,
     binary_vheap: B5BinaryVHeapScan,
+    young_binary_survivors: B5BinaryVHeapScan,
 }
 
 impl B5Reachability {
@@ -6459,6 +6525,9 @@ impl B5RetirementPlan {
 const COLLECTION_UNMAPPED: usize = usize::MAX;
 
 struct DirectCollectionPlan {
+    source_space: DirectSpace,
+    source_start: usize,
+    source_end: usize,
     destination_by_source_start: Vec<usize>,
     destination_starts: Vec<DirectStartShape>,
     destination_space: DirectSpace,
@@ -6474,7 +6543,8 @@ struct ColdCollectionPlan {
 }
 
 struct B5CollectionPlan {
-    young: DirectCollectionPlan,
+    young_survivors: DirectCollectionPlan,
+    young_allocations: DirectCollectionPlan,
     old: DirectCollectionPlan,
     cold: ColdCollectionPlan,
     mode: B5CollectionMode,
@@ -6752,6 +6822,7 @@ impl B5LayoutPlan {
 
         let descriptor = (!input.is_header_only()).then_some(CanonicalDescriptor {
             young_len: input.young.len(),
+            young_survivor_words: 0,
             young_capacity: input.young.capacity(),
             old_len: input.old.len(),
             old_capacity: input.old.capacity(),
@@ -6918,6 +6989,7 @@ impl B5LayoutPlan {
     fn canonical_descriptor(&self, input: &FreshB5Input) -> Option<CanonicalDescriptor> {
         self.descriptor_offset.map(|_| CanonicalDescriptor {
             young_len: input.young.len(),
+            young_survivor_words: 0,
             young_capacity: input.young.capacity(),
             old_len: input.old.len(),
             old_capacity: input.old.capacity(),
@@ -7515,10 +7587,10 @@ impl<'owner> LiveB5Source<'owner> {
                 })? {
                     DecodedExecutionWord::Direct(reference) => {
                         let (space, index, _) = self.direct_coordinate(reference, location)?;
-                        collection
-                            .direct(space)
+                        let direct = collection.direct(space, index);
+                        direct
                             .destination_by_source_start
-                            .get(index)
+                            .get(index - direct.source_start)
                             .copied()
                     }
                     DecodedExecutionWord::External(reference) => {
@@ -7591,6 +7663,57 @@ impl<'owner> LiveB5Source<'owner> {
                 error,
             }
         })
+    }
+
+    /// Lend an existing old cold allocation to the stopped collector.
+    /// Private support records retain their own typed child boundary rather
+    /// than becoming external BEAM roots.
+    fn implicit_old_cold_root(
+        &self,
+        index: usize,
+    ) -> Result<Option<ImplicitOldColdRoot>, B5RelocationRejection> {
+        let (slot, plan, record) = self.record_pointer(index)?;
+        if slot.age != HeapObjectAge::Old {
+            return Ok(None);
+        }
+        let root = match plan.kind {
+            DescriptorRecordKind::ResidentBinaryLease => {
+                // SAFETY: the exact live slot and record kind select this
+                // initialized lease for the immutable source loan.
+                let descriptor =
+                    unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() };
+                descriptor
+                    .validate()
+                    .map_err(DescriptorPayloadRejection::BinaryLease)?;
+                ImplicitOldColdRoot::BinaryLease(ValidatedBinaryLease {
+                    root_identity: descriptor.owner.root_identity(),
+                    writable_active: descriptor.writable_active,
+                    slot_index: index,
+                    slot_generation: slot.generation,
+                    retained_words: descriptor.retained_words(),
+                    generation: descriptor.generation,
+                    age: slot.age,
+                })
+            }
+            DescriptorRecordKind::ResidentMapOrigin => {
+                // SAFETY: the qualified private record contains only this
+                // fixed original child pair. The collector checks each child
+                // through the same pending traversal as ordinary roots.
+                let descriptor = unsafe { &*record.cast::<ResidentMapOriginDescriptor>().as_ptr() };
+                ImplicitOldColdRoot::MapOrigin(descriptor.children)
+            }
+            _ => {
+                let one_based_slot =
+                    u32::try_from(index + 1).map_err(|_| B5ProjectionRejection::SlotOutOfBounds)?;
+                let word = ExecutionWord::external(ExternalKind::Boxed, one_based_slot, 0)
+                    .map_err(|error| B5RelocationRejection::InvalidExecutionWord {
+                        location: RelocationWordLocation::Root(0),
+                        error,
+                    })?;
+                ImplicitOldColdRoot::Word(word)
+            }
+        };
+        Ok(Some(root))
     }
 
     fn marker(&self) -> &PublicationTargetMarker {
@@ -8295,6 +8418,7 @@ impl<'owner> LiveB5Source<'owner> {
                             slot_generation: expected_generation,
                             retained_words: lease.retained_words(),
                             generation: lease.generation,
+                            age: slot.age,
                         }),
                     },
                     Some(lease),
@@ -8421,10 +8545,10 @@ impl<'owner> LiveB5Source<'owner> {
         {
             DecodedExecutionWord::Direct(reference) => {
                 let (space, source_index, kind) = self.direct_coordinate(reference, location)?;
-                let direct = collection.direct(space);
+                let direct = collection.direct(space, source_index);
                 let destination_index = direct
                     .destination_by_source_start
-                    .get(source_index)
+                    .get(source_index - direct.source_start)
                     .copied()
                     .filter(|index| *index != COLLECTION_UNMAPPED)
                     .ok_or(
@@ -8582,6 +8706,9 @@ fn validate_canonical_descriptor(
     descriptor: CanonicalDescriptor,
 ) -> Result<(), B5ProjectionRejection> {
     if descriptor.young_len > descriptor.young_capacity {
+        return Err(B5ProjectionRejection::InvalidCanonicalDescriptor);
+    }
+    if descriptor.young_survivor_words > descriptor.young_len {
         return Err(B5ProjectionRejection::InvalidCanonicalDescriptor);
     }
     if descriptor.old_len > descriptor.old_capacity {
@@ -11196,11 +11323,13 @@ impl RegionSetOwner {
             generation: DescriptorSlotGeneration::INITIAL,
             locator: PackedDescriptorRecordLocator::new(result_plan.kind, result_plan.offset)
                 .expect("the prepared map record has a checked locator"),
+            age: HeapObjectAge::Fresh,
         };
         let origin_slot = origin_plan.map(|plan| ColdDescriptorSlot {
             generation: DescriptorSlotGeneration::INITIAL,
             locator: PackedDescriptorRecordLocator::new(plan.kind, plan.offset)
                 .expect("the prepared origin record has a checked locator"),
+            age: HeapObjectAge::Fresh,
         });
         let (_, descriptor_offset) = Layout::new::<B5Header>()
             .extend(Layout::new::<CanonicalDescriptor>())
@@ -11531,6 +11660,26 @@ impl RegionSetOwner {
             let input_index = input
                 .descriptor_input_index(index)
                 .ok_or(B5BuildRejection::MissingDescriptorInput)?;
+            // Initial inputs declare target-heap generations for owning
+            // fixtures. Production starts empty; foreign imports use their
+            // separate fresh-slot writers, regardless of source age.
+            let age = match input_index {
+                FreshDescriptorInputIndex::Resident(index) => {
+                    match input.resident_descriptors[index].as_ref() {
+                        Some(ResidentDescriptorInput::BinaryLease(descriptor)) => {
+                            HeapObjectAge::from_binary_generation(descriptor.generation)
+                        }
+                        _ => HeapObjectAge::Fresh,
+                    }
+                }
+                FreshDescriptorInputIndex::Hamt(index) => HeapObjectAge::from_binary_generation(
+                    input.hamt_descriptors[index]
+                        .descriptor
+                        .as_ref()
+                        .ok_or(B5BuildRejection::MissingDescriptorInput)?
+                        .generation,
+                ),
+            };
             match input_index {
                 FreshDescriptorInputIndex::Resident(input_index) => {
                     let record = input.resident_descriptors[input_index]
@@ -11559,6 +11708,7 @@ impl RegionSetOwner {
             let slot = ColdDescriptorSlot {
                 generation: DescriptorSlotGeneration::INITIAL,
                 locator,
+                age,
             };
             let slots_offset = draft
                 .plan
@@ -11653,6 +11803,7 @@ impl RegionSetOwner {
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let descriptor = CanonicalDescriptor {
             young_len,
+            young_survivor_words: source.descriptor.young_survivor_words,
             young_capacity: if young_len > source.descriptor.young_capacity {
                 Self::term_build_growth_capacity(source.descriptor, plan.direct_words)?
             } else {
@@ -13551,6 +13702,13 @@ struct ValidatedBinaryLease {
     slot_generation: DescriptorSlotGeneration,
     retained_words: usize,
     generation: BinaryLeaseGeneration,
+    age: HeapObjectAge,
+}
+
+enum ImplicitOldColdRoot {
+    Word(ExecutionWord),
+    BinaryLease(ValidatedBinaryLease),
+    MapOrigin([ExecutionWord; 2]),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14381,17 +14539,17 @@ fn initialize_collected_direct_space(
     draft: &mut B5Draft,
     source: &LiveB5Source<'_>,
     destination: &DirectLayout,
-    space: DirectSpace,
+    direct: &DirectCollectionPlan,
     collection: &B5CollectionPlan,
     faults: &RelocationFaultSelector,
     work: &mut B5RelocationWork,
 ) -> Result<(), B5RelocationRejection> {
-    let direct = collection.direct(space);
-    let mut source_index = 0_usize;
+    let space = direct.source_space;
+    let mut source_index = direct.source_start;
     let mut destination_index = direct.destination_offset;
-    while source_index < direct_live_len(source, space) {
+    while source_index < direct.source_end {
         let end = direct_object_end(source, space, source_index)?;
-        let mapped = direct.destination_by_source_start[source_index];
+        let mapped = direct.destination_by_source_start[source_index - direct.source_start];
         if mapped == COLLECTION_UNMAPPED {
             source_index = end;
             continue;
@@ -14858,6 +15016,9 @@ fn initialize_relocated_descriptors(
         let destination_generation = collection.map_or(source_slot.generation, |collection| {
             collection.cold.destination_generations[destination_index]
         });
+        let destination_age = collection.map_or(source_slot.age, |collection| {
+            source_slot.age.after_collection(collection.mode)
+        });
         if source_plan.kind == DescriptorRecordKind::HamtMap {
             // SAFETY: the validated source plan selects this complete detached
             // store edge for the duration of the source borrow.
@@ -14879,7 +15040,7 @@ fn initialize_relocated_descriptors(
                 source_descriptor.semantic.retain_for_relocation(),
                 origins,
                 collection.map_or(source_descriptor.generation, |collection| {
-                    collection.relocated_binary_generation(source_descriptor.generation)
+                    collection.relocated_binary_generation(source_slot.age)
                 }),
             );
             faults.check(RelocationFaultPoint::AfterDescriptorPayloadClone(
@@ -14899,6 +15060,7 @@ fn initialize_relocated_descriptors(
                 draft,
                 destination_index,
                 destination_generation,
+                destination_age,
                 destination_plan,
                 faults,
             )?;
@@ -15099,7 +15261,7 @@ fn initialize_relocated_descriptors(
                 ResidentDescriptorInput::BinaryLease(ResidentBinaryLeaseDescriptor {
                     owner: source_descriptor.owner.clone_exact(),
                     generation: collection.map_or(source_descriptor.generation, |collection| {
-                        collection.relocated_binary_generation(source_descriptor.generation)
+                        collection.relocated_binary_generation(source_slot.age)
                     }),
                     writable_epoch: source_descriptor.writable_epoch,
                     writable_active: source_descriptor.writable_active,
@@ -15214,6 +15376,7 @@ fn initialize_relocated_descriptors(
             draft,
             destination_index,
             destination_generation,
+            destination_age,
             destination_plan,
             faults,
         )?;
@@ -15321,11 +15484,13 @@ fn initialize_relocated_descriptor_slot(
     draft: &mut B5Draft,
     index: usize,
     generation: DescriptorSlotGeneration,
+    age: HeapObjectAge,
     destination_plan: DescriptorRecordPlan,
     faults: &RelocationFaultSelector,
 ) -> Result<(), B5RelocationRejection> {
     let slot = ColdDescriptorSlot {
         generation,
+        age,
         locator: PackedDescriptorRecordLocator::new(
             destination_plan.kind,
             destination_plan.offset,
@@ -15377,6 +15542,7 @@ fn initialize_fragment_descriptor(
         draft,
         index,
         DescriptorSlotGeneration::INITIAL,
+        HeapObjectAge::Fresh,
         record_plan,
         &RelocationFaultSelector::default(),
     )
@@ -15420,6 +15586,7 @@ fn initialize_fragment_hamt_descriptor(
         draft,
         index,
         DescriptorSlotGeneration::INITIAL,
+        HeapObjectAge::Fresh,
         record_plan,
         &RelocationFaultSelector::default(),
     )
@@ -16373,6 +16540,7 @@ fn install_initial_term_build_descriptor(
         draft,
         destination_index,
         DescriptorSlotGeneration::INITIAL,
+        HeapObjectAge::Fresh,
         destination_plan,
         faults,
     )
@@ -20441,6 +20609,7 @@ fn extend_b5_reachability(
                                             lease,
                                             &mut reachability.descriptors,
                                             &mut reachability.binary_vheap,
+                                            &mut reachability.young_binary_survivors,
                                         )?;
                                     } else {
                                         // Preserved leases still participate in reachability.
@@ -20480,7 +20649,7 @@ fn extend_b5_reachability(
                 if index >= source.descriptor.cold_len {
                     return Err(B5RelocationRejection::ExternalSlotOutOfBounds { location });
                 }
-                let (_, plan, record) = source.record_pointer(index)?;
+                let (slot, plan, record) = source.record_pointer(index)?;
                 match plan.kind {
                     DescriptorRecordKind::ResidentBinaryLease => {
                         return Err(B5RelocationRejection::BinaryLeaseEscaped { location });
@@ -20584,6 +20753,14 @@ fn extend_b5_reachability(
                                 observation.lease_count,
                                 &mut reachability.binary_vheap,
                             )?;
+                            if slot.age == HeapObjectAge::Survivor {
+                                fold_binary_lease_charge(
+                                    BinaryLeaseGeneration::Young,
+                                    observation.retained_words,
+                                    observation.lease_count,
+                                    &mut reachability.young_binary_survivors,
+                                )?;
+                            }
                         }
                         let mut events = descriptor.origins.map.physical_events();
                         while let Some(event) = events.next() {
@@ -20710,8 +20887,10 @@ fn extend_b5_reachability(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct B5ReachabilityTotals {
     young_direct_words: usize,
+    young_survivor_direct_words: usize,
     old_direct_words: usize,
     binary_vheap: B5BinaryVHeapScan,
+    young_binary_survivors: B5BinaryVHeapScan,
 }
 
 fn b5_trace_traversal_bound(
@@ -20855,6 +21034,7 @@ fn mark_reachable_binary_lease(
     lease: ValidatedBinaryLease,
     descriptor_visited: &mut [u8],
     report: &mut B5BinaryVHeapScan,
+    young_survivors: &mut B5BinaryVHeapScan,
 ) -> Result<(), B5RelocationRejection> {
     let visited = descriptor_visited
         .get_mut(lease.slot_index)
@@ -20862,7 +21042,16 @@ fn mark_reachable_binary_lease(
     if std::mem::replace(visited, 1) != 0 {
         return Ok(());
     }
-    fold_binary_lease_charge(lease.generation, lease.retained_words, 1, report)
+    fold_binary_lease_charge(lease.generation, lease.retained_words, 1, report)?;
+    if lease.age == HeapObjectAge::Survivor {
+        fold_binary_lease_charge(
+            BinaryLeaseGeneration::Young,
+            lease.retained_words,
+            1,
+            young_survivors,
+        )?;
+    }
+    Ok(())
 }
 
 fn fold_binary_lease_charge(

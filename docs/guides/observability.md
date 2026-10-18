@@ -216,6 +216,12 @@ remains unread.
 holding a large `Vec` looks small here, so instrument the Rust side for
 Rust-side allocation.
 
+Minor collection promotes objects retained from an earlier collection.
+Newer live allocations remain young. Full collection and hibernation return
+retained objects to the young generation; growing storage preserves their age.
+These generations describe process-owned data, separately from the shared
+binary backing and requested allocation blocks reported by VM-wide memory.
+
 The ordinary DREAM CLI supports VM-wide allocation categories through
 `erlang:memory/0` and `erlang:memory/1`:
 

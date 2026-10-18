@@ -1230,6 +1230,7 @@ fn b5_miri_stopped_growth_rewrites_aliases_and_shared_dag_from_new_provenance() 
             previous: before.descriptor,
             replacement: CanonicalDescriptor {
                 young_len: 4,
+                young_survivor_words: 0,
                 young_capacity: RELOCATION_GROWTH.young_capacity,
                 old_len: 2,
                 old_capacity: RELOCATION_GROWTH.old_capacity,
@@ -3172,9 +3173,11 @@ fn b5_binary_lease_scan_rejects_inexact_generation_totals() {
                     slot_generation: DescriptorSlotGeneration::INITIAL,
                     retained_words: usize::MAX,
                     generation,
+                    age: HeapObjectAge::from_binary_generation(generation),
                 },
                 &mut visited,
                 &mut report,
+                &mut B5BinaryVHeapScan::default(),
             ),
             Err(B5RelocationRejection::BinaryVHeapAccountingOverflow {
                 generation: observed,
@@ -4061,6 +4064,7 @@ fn b5_empty_first_growth_preserves_zero_live_lengths_and_canonical_spare_capacit
         first.report.replacement,
         CanonicalDescriptor {
             young_len: 0,
+            young_survivor_words: 0,
             young_capacity: 3,
             old_len: 0,
             old_capacity: 2,
@@ -5281,6 +5285,7 @@ proptest! {
             success.report.replacement,
             CanonicalDescriptor {
                 young_len,
+                young_survivor_words: 0,
                 young_capacity: growth.young_capacity,
                 old_len,
                 old_capacity: growth.old_capacity,

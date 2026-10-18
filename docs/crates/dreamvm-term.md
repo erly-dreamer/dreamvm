@@ -797,6 +797,24 @@ admitted record. This leaves the chosen word and slot capacities unchanged.
 Native allocation and scheduler precharge include those bytes; logical BEAM heap and
 binary limits do not. Fresh and detached owners retain their exact layout,
 and hibernate keeps only its initialized records.
+The direct young region retains the original survivor-prefix word ordinal.
+Cold slots carry fresh, survivor or old allocation age separately from their
+stale-reference generation. Fresh construction and imports start young; stopped
+growth and same-owner build replacement preserve existing ages. A minor moves
+only prior young survivors to old space and marks retained fresh allocations
+as young survivors. Full and hibernate collection reset retained objects to
+young survivors. Compaction translates the prefix through the existing source
+forwarding plan rather than retaining an address into retired storage.
+
+Minor collection retains original old cold records and traces their children
+through the same complete traversal as explicit roots. Private binary leases
+and map-origin pairs retain typed support projections, without becoming public
+BEAM values. Binary-vheap attribution and excluded-root totals use the same age
+transition and original alias marks. All changed age metadata belongs to the
+prepared replacement and publishes at the existing successful swap; refusal
+leaves source ages unchanged. Age is private coallocated metadata, not another
+heap owner, semantic occupancy counter or persistent artifact format.
+
 Sparse-live full collection preserves admitted young and cold capacities
 while retiring old-space capacity. Its compacted record section preserves only
 already unused record bytes; garbage removal does not replenish new worst-case

@@ -439,7 +439,13 @@ root, collection, and integration tests rather than a parallel shadow model.
 
 ## Collection and sizing
 
-A minor collection promotes live young data to old space. It escalates to a
+A minor collection promotes live survivors from the previous collection to
+old space. Newer live allocations remain young and become survivors for the
+next collection. Stopped growth preserves that boundary; full and hibernate
+collection reset retained objects to young survivors. This follows OTP's
+original high-water boundary, including the age of copied binary owners.
+Minor collection retains old direct and cold objects through their original
+children until a full collection can reclaim them. It escalates to a
 major collection when old space is full or `max_minor_gcs` has been reached.
 `minor_escalates_to_major` is that condition as a standalone predicate, and
 `ProcessHeapObservation::minor_escalates` publishes its answer. The scheduler
@@ -848,7 +854,8 @@ enter that max-heap capacity history. Existing reservations and off-heap
 exclusions retain their original owners. Deferred Full growth and
 compatibility with OTP's selected frame
 reserve remain unfinished. Minor unused-space and potential old-block
-geometry, cold occupancy and maturity remain unfinished.
+geometry, complete cold occupancy and construction capacity cadence remain
+unfinished.
 
 Process heap observation carries the exact requested layout extent of the
 sole published B5 allocation. It includes the coallocated header and reserved

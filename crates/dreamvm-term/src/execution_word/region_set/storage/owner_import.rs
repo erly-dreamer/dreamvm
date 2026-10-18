@@ -2997,6 +2997,7 @@ impl RegionSetOwner {
                     ColdDescriptorSlot {
                         generation: DescriptorSlotGeneration::INITIAL,
                         locator,
+                        age: HeapObjectAge::Fresh,
                     },
                 ));
                 ordinal += 1;
