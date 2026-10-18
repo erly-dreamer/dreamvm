@@ -665,6 +665,39 @@ mod selected_max_heap_limit_tests {
     }
 
     #[test]
+    fn semantic_full_capacity_does_not_copy_physical_growth_headroom() {
+        // The original on-heap mailbox law reaches this Full after two minors.
+        // Its semantic replacement must retain the block that holds the
+        // original 2200 words and stopped stack, without the physical
+        // collector's doubled survivor headroom. Otherwise the next parked
+        // Full kills 3000 queued words under the original 8192-word limit.
+        let mut limits = MaxHeapSizeLimits {
+            young: 987,
+            old: 987,
+        };
+        size_max_heap_limits_after_region_collection(
+            &mut limits,
+            MaxHeapCollectionSizing {
+                kind: RegionSetCollectionKind::Full,
+                young_before: 1_000,
+                young_kept: 1_000,
+                old_before: 1_200,
+                young_after: 2_200,
+                old_after: 0,
+                min_heap_size: INITIAL_HEAP_SIZE,
+                reserved_young_words: 2,
+            },
+        );
+        assert_eq!(limits.young, 2_586);
+        assert_eq!(limits.old, 0);
+        assert_eq!(
+            adjust_after_fullsweep(987, 2_200, INITIAL_HEAP_SIZE),
+            6_772,
+            "physical growth does not select the semantic max-heap block",
+        );
+    }
+
+    #[test]
     fn semantic_limit_reserves_the_allocation_that_triggered_collection() {
         let mut limits = MaxHeapSizeLimits {
             young: INITIAL_HEAP_SIZE,
