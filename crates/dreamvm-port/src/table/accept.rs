@@ -489,6 +489,16 @@ impl ClassicPortOperations {
             (None, Some(next)) => *alarm = Some(Box::pin(tokio::time::sleep_until(next))),
             (_, None) => *alarm = None,
         }
+        if let Some(pending) = operations
+            .iter()
+            .find(|operation| operation.ready().is_none())
+        {
+            // A fresh/reset Sleep must be polled to register its waker. Ready
+            // input also leaves level-triggered work for the next bounded
+            // turn. A table notification alone cannot nominate this cohort.
+            pending.wake.nominated.store(true, Ordering::Release);
+            pending.wake.notify.notify_one();
+        }
     }
 }
 
