@@ -2178,6 +2178,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 is_tail,
                 self.cur_module.owner().dispatch_borrow(),
                 1,
+                None,
             ));
         }
 

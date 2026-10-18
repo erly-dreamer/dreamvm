@@ -17612,9 +17612,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .get(self.process.ip)
                 .expect("validated direct process call source");
             let dest = match instruction {
-                Instruction::CallExt { dest, .. }
-                | Instruction::CallExtOnly { dest, .. }
-                | Instruction::CallExtLast { dest, .. } => dest,
+                Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => dest,
                 _ => unreachable!("direct optional provider retains its external source"),
             };
             assert_eq!(owner.atom(dest.module), &fallback.module);
