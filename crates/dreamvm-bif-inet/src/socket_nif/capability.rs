@@ -11,62 +11,70 @@ use std::sync::OnceLock;
 /// protocol number.
 pub(super) type ProtocolEntry = (Vec<String>, i32);
 
-/// Protocols the host knows, in the order OTP's `esock_supports_protocols`
-/// returns them: the built-in defaults first, then every entry of the host
-/// protocol database in reverse. OTP builds the list by prepending, so the
-/// defaults it prepends last come first, and a later `maps:from_list/1` lets a
-/// database entry override a default of the same name. Each entry's names are
-/// the protocol name followed by its aliases, last alias first. The sctp
+/// Protocols the host knows, as OTP's `esock_supports_protocols` reports them:
+/// built-in defaults followed by the reverse host enumeration. Duplicate
+/// numeric entries retain their name lists for prim_socket's merge. The sctp
 /// default exists only when the host can open an SCTP socket, as OTP's exists
-/// only in an SCTP build; `mptcp` is `IPPROTO_MPTCP` on Linux.
+/// only in an SCTP build.
 pub(super) fn host_protocols() -> &'static [ProtocolEntry] {
     static TABLE: OnceLock<Vec<ProtocolEntry>> = OnceLock::new();
     TABLE.get_or_init(|| {
+        let text = std::fs::read_to_string("/etc/protocols").unwrap_or_default();
         const IPPROTO_MPTCP: i32 = 262;
-        let mut entries = vec![
-            (vec!["mptcp".to_owned()], IPPROTO_MPTCP),
-            (vec!["igmp".to_owned()], libc::IPPROTO_IGMP),
+        let defaults = [
+            ("ip", libc::IPPROTO_IP),
+            ("ipv6", libc::IPPROTO_IPV6),
+            ("tcp", libc::IPPROTO_TCP),
+            ("udp", libc::IPPROTO_UDP),
+            ("sctp", IPPROTO_SCTP),
+            ("igmp", libc::IPPROTO_IGMP),
+            ("mptcp", IPPROTO_MPTCP),
         ];
-        if host_supports_sctp() {
-            entries.push((vec!["sctp".to_owned()], IPPROTO_SCTP));
-        }
-        entries.extend([
-            (vec!["udp".to_owned()], libc::IPPROTO_UDP),
-            (vec!["tcp".to_owned()], libc::IPPROTO_TCP),
-            (vec!["ipv6".to_owned()], libc::IPPROTO_IPV6),
-            (vec!["ip".to_owned()], libc::IPPROTO_IP),
-        ]);
-        let mut database =
-            parse_protocol_database(&std::fs::read_to_string("/etc/protocols").unwrap_or_default());
-        database.reverse();
-        entries.extend(database);
-        entries
+        protocol_table(
+            &text,
+            defaults
+                .into_iter()
+                .filter(|(name, _)| *name != "sctp" || host_supports_sctp()),
+        )
     })
 }
 
-fn parse_protocol_database(text: &str) -> Vec<ProtocolEntry> {
-    text.lines()
+fn protocol_table(
+    text: &str,
+    defaults: impl IntoIterator<Item = (&'static str, i32)>,
+) -> Vec<ProtocolEntry> {
+    let mut entries: Vec<_> = text
+        .lines()
         .filter_map(|line| {
             let mut fields = line.split('#').next()?.split_whitespace();
             let name = fields.next()?;
             let number = fields.next()?.parse().ok()?;
-            let mut aliases: Vec<&str> = fields.collect();
-            aliases.reverse();
             let names = std::iter::once(name)
-                .chain(aliases)
+                .chain(fields.rev())
                 .map(str::to_owned)
                 .collect();
             Some((names, number))
         })
-        .collect()
+        .collect();
+    // esock_supports_protocols prepends each host row and then each default.
+    // prim_socket:merge_values appends duplicate numeric name lists in this
+    // order, while the last duplicate atom-to-number mapping wins.
+    entries.reverse();
+    for (name, number) in defaults {
+        entries.insert(0, (vec![name.to_owned()], number));
+    }
+    entries
 }
 
 /// Every protocol name the host database or the defaults provide.
 pub(super) fn supported_protocols() -> Vec<String> {
-    host_protocols()
+    let mut names: Vec<_> = host_protocols()
         .iter()
         .flat_map(|(names, _)| names.iter().cloned())
-        .collect()
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 /// The result category is detached scalar metadata; the builder creates every
@@ -885,4 +893,26 @@ pub fn bif_ps_info_0_selected<'call>(
         builder.select(info)
     })
     .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+}
+
+#[cfg(test)]
+mod protocol_order_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_duplicate_host_aliases_keep_otp_merge_order() {
+        let table = protocol_table(
+            "first 7 a b\nsecond 7 c d\n",
+            [("default", 7), ("other", 9)],
+        );
+        assert_eq!(
+            table,
+            vec![
+                (vec!["other".to_owned()], 9),
+                (vec!["default".to_owned()], 7),
+                (vec!["second".to_owned(), "d".to_owned(), "c".to_owned()], 7),
+                (vec!["first".to_owned(), "b".to_owned(), "a".to_owned()], 7),
+            ]
+        );
+    }
 }

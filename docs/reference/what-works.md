@@ -177,6 +177,22 @@ OTP. Its supplied FDOPEN family and type remain visible through GETTYPE.
 Other descriptor-state transitions remain in the
 [linked-driver compatibility gaps](otp-parity-gaps.md).
 
+## Modern socket protocol names
+
+A local stream reports its default protocol through the same name table as
+other modern sockets:
+
+```erlang
+{ok, S} = socket:open(local, stream, default),
+#{protocol := ip} = socket:info(S),
+{ok, default} = socket:getopt(S, socket, protocol),
+ok = socket:close(S).
+```
+
+`socket:supports(protocols)` reports protocol names and aliases known to the
+host. A recognized protocol number can still fail to open for a particular
+domain, type, kernel configuration or set of process privileges.
+
 ## Batched socket receive
 
 `socket:recvmmsg/6` receives up to the requested number of available messages

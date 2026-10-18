@@ -967,8 +967,9 @@ to inbound associations without producing anything to accept, `accept` answers
 through `sendto` / `recvfrom` / `sendmsg` / `recvmsg`. A `raw` socket is
 likewise passed through, so an unprivileged open returns the host's `eperm`.
 `socket:supports(sctp)` follows a one-time kernel probe rather than a
-compile-time decision, so every protocol the capability queries name has a
-working open behind it.
+compile-time decision. The separate `supports(protocols)` query enumerates
+known protocol numbers and aliases; it does not promise that every protocol
+can open with the current kernel, domain, type or process privileges.
 
 The selected `prim_socket:supports/0,1,2` and `is_supported/1,2` entries read
 the same protocol, option, flag, and ioctl tables as the host operations.
@@ -980,6 +981,11 @@ raw tables consumed by OTP's `prim_socket:init/0` during boot. It returns
 numeric request, flag, protocol, message-flag, and option values under the
 calling process's destination owner. `prim_socket.erl` folds those lists into
 its `persistent_term` tables; the selected host does not store a second copy.
+The raw protocol rows retain OTP's prepend order for host entries, aliases and
+defaults, including duplicate numeric entries. The loaded wrapper appends their
+name lists and selects the first name for `info/1`; protocol zero therefore
+retains its default `ip` name ahead of a host `hopopt` alias. Public name
+queries deduplicate those names without changing the raw merge inputs.
 
 The selected private `prim_socket:nif_open/4` prepares a host descriptor and
 canonical local reference, then publishes the descriptor only after its
