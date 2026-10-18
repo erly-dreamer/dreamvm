@@ -214,6 +214,22 @@ spawn_request_control() ->
     after 2000 -> error(spawn_reply_timeout)
     end.
 
+%% A missing caller hold is rejected before an ordered target request. Already
+%% admitted asynchronous holds still count before the target's acknowledgement.
+suspension_control() ->
+    {Pid, Ref} = spawn_monitor(fun() -> receive release -> ok end end),
+    render(erlang, resume_process, [Pid]),
+    true = erlang:suspend_process(Pid, [asynchronous]),
+    true = erlang:suspend_process(Pid, [asynchronous]),
+    true = erlang:resume_process(Pid),
+    true = erlang:resume_process(Pid),
+    render(erlang, resume_process, [Pid]),
+    Pid ! release,
+    Reason = receive {'DOWN', Ref, process, Pid, DownReason} -> DownReason
+             after 2000 -> down_timeout end,
+    render(erlang, resume_process, [Pid]),
+    io:format("suspend_resume_order => ~p~n", [{nested, Reason}]).
+
 %% The rendered exception: what a user sees, and what the error_info map's
 %% marker and cause unlock.
 render(M, F, Args) ->
@@ -247,6 +263,7 @@ main() ->
     [render(erlang, F, A) || {F, A} <- trace_cases()],
     [render(erlang, F, A) || {F, A} <- hibernate_cases()],
     spawn_request_control(),
+    suspension_control(),
     [render(unicode, F, A) || {F, A} <- unicode_cases()],
     [render(os, F, A) || {F, A} <- os_cases()],
     [render(re, F, A) || {F, A} <- re_cases()],

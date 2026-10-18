@@ -110,6 +110,8 @@ fn dream_bif_error_info_maps_match_otp() {
         "*** argument 1: not a valid tracee specification",
         "in function  erlang:hibernate/3",
         "spawn_request_options => {true,low,normal}",
+        "*** argument 1: process is not suspended or is not alive",
+        "suspend_resume_order => {nested,normal}",
         "*** argument 2: invalid value for this system flag",
         // Validation the enumeration found missing outright.
         r#"*** argument 1: "=" characters is not allowed in environment variable names"#,
