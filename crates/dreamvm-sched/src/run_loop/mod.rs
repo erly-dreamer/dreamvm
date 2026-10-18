@@ -13558,19 +13558,45 @@ mod suspended_signal_service_tests {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DeferredGcOrigin {
+        SystemTask,
+        Running,
+        RunningMinorBeforeFull,
+    }
+
     #[test]
     fn deferred_system_gc_freezes_arrivals_and_retires_for_a_direct_kill() {
         on_beam_stack(|| {
-            deferred_gc_freezes_arrivals_and_retires_for_a_direct_kill_on_stack(false)
+            deferred_gc_freezes_arrivals_and_retires_for_a_direct_kill_on_stack(
+                DeferredGcOrigin::SystemTask,
+            )
         });
     }
 
     #[test]
     fn deferred_running_gc_progresses_freezes_arrivals_and_retires_for_a_direct_kill() {
-        on_beam_stack(|| deferred_gc_freezes_arrivals_and_retires_for_a_direct_kill_on_stack(true));
+        on_beam_stack(|| {
+            deferred_gc_freezes_arrivals_and_retires_for_a_direct_kill_on_stack(
+                DeferredGcOrigin::Running,
+            )
+        });
     }
 
-    fn deferred_gc_freezes_arrivals_and_retires_for_a_direct_kill_on_stack(running: bool) {
+    #[test]
+    fn deferred_running_first_minor_refusal_precedes_full_and_retires_for_kill() {
+        on_beam_stack(|| {
+            deferred_gc_freezes_arrivals_and_retires_for_a_direct_kill_on_stack(
+                DeferredGcOrigin::RunningMinorBeforeFull,
+            )
+        });
+    }
+
+    fn deferred_gc_freezes_arrivals_and_retires_for_a_direct_kill_on_stack(
+        origin: DeferredGcOrigin,
+    ) {
+        let running = origin != DeferredGcOrigin::SystemTask;
+        let first_minor = origin == DeferredGcOrigin::RunningMinorBeforeFull;
         use dreamvm_trace::registry::{
             SelectedTraceDestination, SelectedTraceeAssociation, SelectedTraceePublication,
         };
@@ -13618,10 +13644,93 @@ mod suspended_signal_service_tests {
                 process.flags.max_heap_size_kill = true;
                 process.flags.max_heap_size_error_logger = false;
                 if running {
-                    process.request_gc(GcRequest::Major);
+                    process.request_gc(if first_minor {
+                        GcRequest::Minor
+                    } else {
+                        GcRequest::Major
+                    });
                 }
             })
             .unwrap();
+        if first_minor {
+            // Supply the actual selected Full/check-Minor boundary explicitly.
+            // This owns phase ordering, not cross-engine capacity geometry.
+            let (_state, residents, _absence) =
+                sched.kernel.split_resident_gc_owner(&target).unwrap();
+            let mut lease = residents.lease_pid(&target).unwrap().unwrap();
+            lease.prevalidate_gc_root_scope().unwrap();
+            lease
+                .with_active_beam(|scope| {
+                    let (task, heap, _store, resident) = scope.into_parts();
+                    let before = heap.observation();
+                    let process = resident.process();
+                    let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                    let start_info = selected_gc_trace_info(before, task.interp.stack_words, 0);
+                    let snapshot = RunningGcSnapshot {
+                        contiguous_young_before_gc: before.young_contiguous_len,
+                        young_limit: before.young_limit,
+                        binary_vheap_full: before.bin_vheap > before.bin_vheap_size,
+                        cold_allocation_pressure: before.cold_allocation_pressure,
+                        minor_escalates: before.minor_escalates,
+                        gc_request: process.flags.gc_request,
+                        trace_flags: process.flags.effective_trace_flags(),
+                        max_heap_size: process.flags.max_heap_size,
+                        max_heap_size_kill: process.flags.max_heap_size_kill,
+                        max_heap_size_error_logger: process.flags.max_heap_size_error_logger,
+                        max_heap_size_include_shared_binaries: process
+                            .flags
+                            .max_heap_size_include_shared_binaries,
+                        min_heap_size: process.flags.min_heap_size,
+                        message_queue_data_off_heap: process.flags.message_queue_data_off_heap,
+                    };
+                    let stack_guard = task
+                        .interp
+                        .stack_words
+                        .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
+                    let request = dreamvm_gc::ProcessRegionCollectionRequest {
+                        kind: dreamvm_term::RegionSetCollectionKind::Full,
+                        min_heap_size: process.flags.min_heap_size,
+                        capacity: dreamvm_gc::ProcessRegionCollectionCapacity::new(
+                            stack_guard,
+                            0,
+                            0,
+                        ),
+                        max_heap: dreamvm_gc::ProcessRegionMaxHeapPolicy {
+                            limit: process.flags.max_heap_size,
+                            kill: process.flags.max_heap_size_kill,
+                            include_shared_binaries: process
+                                .flags
+                                .max_heap_size_include_shared_binaries,
+                            off_heap_mailbox: process.flags.message_queue_data_off_heap,
+                            check_minor_before_full: true,
+                        },
+                    };
+                    let mut seat = Box::new([None]);
+                    retain_post_dispatch_gc(
+                        &mut seat,
+                        resident.directory_generation(),
+                        Err(InterpError::WaitingForMessage {
+                            resume_ip: task.interp.ip,
+                        }),
+                        None,
+                        PostBeamSlotEffect::None,
+                        false,
+                        false,
+                        snapshot,
+                        x_extent,
+                        y_extent,
+                        false,
+                        None,
+                        None,
+                        start_info,
+                        Some(PendingSelectedGcPhase::CaptureStart(request)),
+                    );
+                    assert!(task.pending_post_dispatch_gc.is_none());
+                    task.pending_post_dispatch_gc = Some(seat);
+                })
+                .unwrap();
+            lease.restore_origin().unwrap();
+        }
         if running {
             // Drive the real receiver's original waiting outcome through the
             // running slot-boundary collector, without a system-task request.
@@ -13694,6 +13803,12 @@ mod suspended_signal_service_tests {
                             } => (phase, trace),
                         },
                     };
+                    if first_minor && let Some(PendingSelectedGcPhase::Max(deferred)) = phase {
+                        assert_eq!(
+                            deferred.stage,
+                            dreamvm_gc::ProcessRegionCollectionAdmissionStage::MinorBeforeFull
+                        );
+                    }
                     Some(
                         matches!(phase, Some(PendingSelectedGcPhase::Max(_)))
                             && trace
