@@ -3071,6 +3071,15 @@ impl<T> PreparedOwnedBatch<T> {
         self.entries.len()
     }
 
+    /// Visit the prepared entries mutably, oldest first.
+    ///
+    /// A producer stamps entries here at the moment of publication. This
+    /// operation performs no allocation and cannot change the batch census.
+    #[doc(hidden)]
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.entries.iter_mut()
+    }
+
     /// Withdraw the last unpublished entry while retaining its admitted seal.
     /// No destination has adopted this batch and no payload is destroyed.
     #[doc(hidden)]
@@ -3760,6 +3769,21 @@ mod owned_batch_tests {
         let mut queue = OwnedBatchQueue::new();
         queue.commit_prepared(batch);
         assert_eq!(queue.drain().collect::<Vec<_>>(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn prepared_entries_can_be_restamped_in_place_before_commit() {
+        let mut batch = PreparedOwnedBatch::try_from_vec(vec![1, 2, 3])
+            .expect("the focused fixture prepares its seal");
+        let census = batch.len();
+        for entry in batch.iter_mut() {
+            *entry *= 10;
+        }
+        assert_eq!(batch.len(), census);
+
+        let mut queue = OwnedBatchQueue::new();
+        queue.commit_prepared(batch);
+        assert_eq!(queue.drain().collect::<Vec<_>>(), vec![10, 20, 30]);
     }
 
     #[test]
