@@ -5486,16 +5486,16 @@ mod tests {
         ));
         let (inbox, _receiver) =
             dreamvm_resources::DistInbox::new_in_domain(node.identity_domain().clone());
-        crate::driver::flush_dist_exits(
+        crate::driver::flush_dist_exit(
             &mut node,
-            vec![dreamvm_process::PendingDistExit {
+            dreamvm_process::PendingDistExit {
                 target_node: peer,
                 from: from.clone(),
                 to: dreamvm_process::DistExitTarget::Pid(to.clone()),
                 reason: OwnedTerm::portable_atom(Atom::known("authored_priority")),
                 trace_token: None,
                 priority: true,
-            }],
+            },
             &inbox,
         )
         .await;
@@ -5830,7 +5830,7 @@ mod tests {
             priority: false,
         };
         let (inbox, receiver) = DistInbox::new_in_domain(node.identity_domain().clone());
-        crate::driver::flush_dist_exits(&mut node, vec![pending], &inbox).await;
+        crate::driver::flush_dist_exit(&mut node, pending, &inbox).await;
 
         assert!(!node.pool.contains_key(&peer));
         let events = receiver.drain();
