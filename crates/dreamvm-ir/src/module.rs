@@ -313,7 +313,7 @@ impl hashbrown::Equivalent<(Atom, u32)> for FunctionLookup<'_> {
 
 /// The post-lowering in-memory module.
 ///
-/// Produced by [`lower`]. Contains all instructions in code order plus
+/// Produced by [`crate::lower`]. Contains all instructions in code order plus
 /// the metadata the interpreter needs for label resolution and function
 /// dispatch, and the reflection metadata that `erlang:get_module_info`
 /// surfaces.
@@ -684,7 +684,7 @@ impl DreamModule {
     /// Convenience constructor for hand-synthesised test modules that do not
     /// need real `.beam`-sourced metadata (source identity, attributes,
     /// compile info, md5, exports). The production loader path goes through
-    /// [`lower`], which populates [`ModuleMetadata`] from
+    /// [`crate::lower`], which populates [`ModuleMetadata`] from
     /// `dreamvm_loader::ModuleRepr`.
     ///
     /// # Panics

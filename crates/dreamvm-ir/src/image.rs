@@ -71,7 +71,7 @@ impl ModuleAtomIndex {
     }
 }
 
-/// Complete immutable canonical atom image for one [`DreamModule`].
+/// Complete immutable canonical atom image for one [`crate::DreamModule`].
 ///
 /// Entries are unique canonical identities in first-occurrence order. Equal
 /// names reuse one locus, unlike term-image roots whose distinct source LitT
@@ -347,7 +347,7 @@ pub enum PortableModuleTermRef<'a> {
     LocalFun(&'a PortableLocalFun),
 }
 
-/// Complete immutable portable term image for one [`DreamModule`].
+/// Complete immutable portable term image for one [`crate::DreamModule`].
 ///
 /// The first entries preserve source LitT order exactly. Later entries are
 /// boxed non-LitT constants appended by the single lowering pass. Occurrences

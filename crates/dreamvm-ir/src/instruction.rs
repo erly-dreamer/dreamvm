@@ -382,7 +382,7 @@ pub const MAX_RECEIVE_TIMEOUT_MS: u64 = (1_u64 << 32) - 1;
 /// interpreter's match arms see the final typed values directly.
 ///
 /// Opcodes without a complete lowering surface as
-/// [`IrError::UnsupportedOpcode`] at lowering time. They are never accepted as
+/// [`crate::IrError::UnsupportedOpcode`] at lowering time. They are never accepted as
 /// silent no-ops merely to let a module load.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Instruction {
@@ -407,7 +407,7 @@ pub enum Instruction {
 
     /// `line {index}` -- source location marker.
     ///
-    /// The raw marker remains in the stream, while [`DreamModule::line_map`]
+    /// The raw marker remains in the stream, while [`crate::DreamModule::line_map`]
     /// holds its resolved file and line for stacktrace attribution.
     Line {
         /// Raw index into the module's line table.
@@ -933,7 +933,7 @@ pub enum Instruction {
     /// `[field_atom, value, ...]` pairs that set individual fields; missing
     /// fields take their default values from the record definition.
     ///
-    /// Creation consults the defining module's lowered [`RecordDef`] for field
+    /// Creation consults the defining module's lowered [`crate::RecordDef`] for field
     /// order, defaults, export visibility, and mandatory-field handling.
     /// Updates copy the existing self-describing record before applying the
     /// supplied values.

@@ -145,7 +145,7 @@ impl BreakpointLineTable {
 
     /// Record a breakpoint site on source `line` inside function `function`.
     ///
-    /// `function` indexes [`DreamModule::functions`]. Callers push in code
+    /// `function` indexes [`crate::DreamModule::functions`]. Callers push in code
     /// order.
     pub fn push(&mut self, function: u32, line: u32) {
         self.entries.push((function, line));

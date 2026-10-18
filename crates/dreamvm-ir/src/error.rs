@@ -31,7 +31,7 @@ pub enum IrError {
     ModuleTermImageStorage,
 
     /// The complete portable module term image cannot be named by
-    /// [`ModuleTermIndex`].
+    /// [`crate::ModuleTermIndex`].
     #[error("portable module term image exceeds the literal-index domain")]
     ModuleTermImageIndexOverflow,
 
