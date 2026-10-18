@@ -58,6 +58,7 @@ use crate::{
 };
 
 use crate::{FreshPidReservation, LocalPidKey, ProcessTable};
+mod ops_introspection;
 
 #[doc(hidden)]
 pub type VisitProcess<C> = fn(&C, &Pid, &mut dyn for<'resident> FnMut(Option<&'resident Process>));
@@ -229,9 +230,7 @@ declare_resident_semantic_callbacks! {
         fn insert_priority_alias(alias: DreamRef, owner: Pid) -> bool;
         fn remove_alias(alias: &DreamRef) -> Option<Pid>;
 
-
         fn publish_runtime_mailbox(pid: &Pid, reservation: FreshPidReservation) -> bool;
-
 
         fn link(left: &Pid, right: &Pid) -> bool;
         fn unlink(left: &Pid, right: &Pid) -> bool;
@@ -244,7 +243,6 @@ declare_resident_semantic_callbacks! {
         ) -> Option<MonitorRef>;
         fn mark_monitor_priority(observer: &Pid, monitor_ref: &DreamRef) -> ();
 
-
         fn record_dist_spawn_reply_state(
             requester: &Pid,
             request_ref: DreamRef,
@@ -256,7 +254,6 @@ declare_resident_semantic_callbacks! {
         ) -> Option<DistSpawnReplyState>;
         fn queue_dist_spawn_request(request: PendingDistSpawnRequest) -> ();
         fn cancel_queued_dist_spawn_request(requester: &Pid, request_ref: &DreamRef) -> bool;
-
 
         fn admit_next_selected_introspect(
             pid: &Pid
@@ -307,7 +304,6 @@ declare_resident_semantic_callbacks! {
         fn queue_dist_exit(pending: PendingDistExit) -> ();
         fn queue_dist_relationship_noproc(pending: PendingDistRelationshipNoproc) -> ();
         fn access_local_timer(timer_ref: &DreamRef, now: u64, cancel: bool) -> Option<u64>;
-
 
     }
 }
@@ -8825,177 +8821,6 @@ impl<'a> ResidentOps<'a> {
         }
     }
 
-    /// Return an owned snapshot of every resident pid.
-    #[must_use]
-    pub fn resident_pids(&self) -> Vec<Pid> {
-        self.backend.resident_pids()
-    }
-
-    /// Return an owned snapshot of every VM-wide live process identity.
-    ///
-    /// This is the enumeration answer for anything that asks about the node
-    /// rather than about one scheduler: `erlang:processes/0`, the
-    /// `processes_iterator/0` batch, and VM-wide fan-out such as code purge.
-    /// [`Self::resident_pids`] answers a strictly narrower question and gives
-    /// a caller that meant "the node" a plausible, silently short list.
-    #[must_use]
-    pub fn vm_live_pids(&self) -> Vec<Pid> {
-        self.backend.live_set_handle().snapshot()
-    }
-
-    /// Fallibly snapshot every live process identity in this exact VM.
-    ///
-    /// # Errors
-    ///
-    /// Returns scratch admission failure without publishing a partial list.
-    #[doc(hidden)]
-    pub fn try_vm_live_pids(&self) -> Result<Vec<Pid>, std::collections::TryReserveError> {
-        self.backend.live_set_handle().try_snapshot()
-    }
-
-    /// Scan a validated opaque process cursor over the canonical publication shards.
-    ///
-    /// # Errors
-    /// Returns scratch admission refusal without publishing a partial page.
-    #[doc(hidden)]
-    pub fn try_vm_process_iterator_pids(
-        &self,
-        cursor: u32,
-    ) -> Result<Vec<Pid>, std::collections::TryReserveError> {
-        self.backend
-            .live_set_handle()
-            .try_iterator_snapshot(cursor, self.process_limit())
-    }
-
-    /// Return the number of VM-wide live processes.
-    ///
-    /// The count peer of [`Self::vm_live_pids`], and what
-    /// `erlang:system_info(process_count)` reports. Counted from the same
-    /// publication shards, so it agrees with the snapshot's length up to
-    /// concurrent lifecycle changes between the two calls.
-    ///
-    /// This walks every shard rather than reading a counter, so it is linear
-    /// in the live process count where a per-scheduler `len()` was constant.
-    /// The VM does maintain an exact node-wide count in the `+P` admission
-    /// word, but that word is deliberately not a discovery surface; routing
-    /// this through it is a decision for whoever owns that boundary. Callers
-    /// that poll should sample, not spin.
-    #[must_use]
-    pub fn vm_live_count(&self) -> usize {
-        self.backend.live_set_handle().len()
-    }
-
-    /// Retain a read-only semantic exit probe for an async barrier.
-    #[must_use]
-    pub fn resident_exit_watch(&self) -> ResidentExitWatch {
-        ResidentExitWatch {
-            live_set: self.backend.live_set_handle(),
-        }
-    }
-
-    /// Return the number of current residents.
-    #[must_use]
-    pub fn resident_count(&self) -> usize {
-        self.backend.resident_count()
-    }
-
-    /// Return one resident's native-only metadata, if it is a native process.
-    #[must_use]
-    pub fn native_resident(&self, pid: &Pid) -> Option<NativeResidentSnapshot> {
-        self.read_process(pid, |process| {
-            process.and_then(NativeResidentSnapshot::capture)
-        })
-    }
-
-    /// Publish a preadmitted scalar snapshot through the caller's ordered ingress.
-    ///
-    /// # Errors
-    ///
-    /// Returns a contained publication panic if the destination ingress fails to publish.
-    pub fn publish_native_info_reply(
-        &mut self,
-        reply: crate::PreparedResidentSignalDelivery,
-        snapshot: Option<NativeResidentSnapshot>,
-    ) -> std::thread::Result<bool> {
-        self.backend.publish_native_info_reply(reply, snapshot)
-    }
-
-    /// Return native-only metadata for every native resident.
-    #[must_use]
-    pub fn native_residents(&self) -> Vec<NativeResidentSnapshot> {
-        self.backend
-            .resident_pids()
-            .into_iter()
-            .filter_map(|pid| self.native_resident(&pid))
-            .collect()
-    }
-
-    /// Return this VM's configured process admission limit.
-    #[must_use]
-    pub fn process_limit(&self) -> u32 {
-        self.backend.process_limit()
-    }
-
-    /// Return an owned crashdump snapshot of all residents.
-    #[must_use]
-    pub fn process_snapshots(&self) -> Vec<crate::ProcessSnapshot> {
-        let snapshots = self.backend.process_snapshots();
-
-        let mut snapshots = snapshots;
-
-        if let (Some(current), Some(heap)) = (self.current, self.current_heap) {
-            let current = current.pid.to_erly().to_string();
-            if let Some(snapshot) = snapshots
-                .iter_mut()
-                .find(|snapshot| snapshot.pid == current)
-            {
-                snapshot.stack_heap_words = heap.observation().live_words as u64;
-            }
-        }
-        snapshots
-    }
-
-    /// Return an owned typed summary of one resident.
-    #[must_use]
-    pub fn process_summary(&self, pid: &Pid) -> Option<dreamvm_bif_traits::ProcessSummary> {
-        let summary = self.backend.process_summary(pid)?;
-
-        let mut summary = summary;
-
-        if self.addresses_current(pid)
-            && let Some(heap) = self.current_heap
-        {
-            summary.heap_words = heap.observation().live_words;
-        }
-        Some(summary)
-    }
-
-    /// Return aggregate process memory statistics.
-    ///
-    /// # Panics
-    ///
-    /// Panics if adding the current resident heap words overflows the aggregate.
-    #[must_use]
-    pub fn memory_stats(&self) -> dreamvm_bif_traits::MemoryStats {
-        let stats = self.backend.memory_stats();
-
-        let mut stats = stats;
-
-        if let Some(heap) = self.current_heap {
-            stats.total_heap_words = stats
-                .total_heap_words
-                .checked_add(heap.observation().live_words)
-                .expect("resident heap-word aggregate overflow");
-        }
-        stats
-    }
-
-    /// Return an owned snapshot of VM spawn defaults.
-    #[must_use]
-    pub fn spawn_defaults(&self) -> crate::SpawnDefaults {
-        self.backend.spawn_defaults()
-    }
-
     /// Subscribe a resident to one native kernel signal source.
     pub fn subscribe_signal(&mut self, pid: Pid, signal: &str) {
         self.backend.subscribe_signal(pid, signal);
@@ -9074,20 +8899,6 @@ impl<'a> ResidentOps<'a> {
     /// Arm the immediate system-task yield obligation.
     pub fn arm_pending_self_system_task(&mut self) {
         self.backend.arm_pending_self_system_task();
-    }
-
-    /// Capture the layer-6 fields combined with live interpreter state.
-    #[must_use]
-    pub fn execution_snapshot(&self, pid: &Pid) -> Option<ResidentExecutionSnapshot> {
-        let gc_info = self.process_heap_observation(pid)?.gc_info;
-        self.read_process(pid, |process| {
-            let process = process?;
-            Some(ResidentExecutionSnapshot {
-                reductions: process.reductions,
-                gc_info,
-                sensitive: process.flags.sensitive,
-            })
-        })
     }
 
     /// Return one resident's effective error-handler module.
