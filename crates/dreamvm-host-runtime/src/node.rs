@@ -3485,7 +3485,7 @@ impl Node {
         spec.validate()?;
         let thread_pool = Arc::clone(&self.thread_pool);
         let scope = self.vm_scope_id();
-        let planned = spec.plan_top_level_with_thread_pool(
+        let planned = spec.plan_validated_top_level_with_thread_pool(
             &self
                 .runtime_handle()
                 .map_err(|source| SpecError::StartFailed {
@@ -3493,7 +3493,7 @@ impl Node {
                 })?,
             thread_pool,
             scope,
-        )?;
+        );
         let (plan, started_rx) = planned.into_parts();
         let receipt = self
             .run_child_plan(plan)
@@ -3573,7 +3573,7 @@ impl Node {
         spec.validate()?;
         let thread_pool = Arc::clone(&self.thread_pool);
         let scope = self.vm_scope_id();
-        let planned = spec.plan_top_level_with_thread_pool(
+        let planned = spec.plan_validated_top_level_with_thread_pool(
             &self
                 .runtime_handle()
                 .map_err(|source| SpecError::StartFailed {
@@ -3581,7 +3581,7 @@ impl Node {
                 })?,
             thread_pool,
             scope,
-        )?;
+        );
         let (plan, started_rx) = planned.into_parts();
         let receipt =
             self.run_child_plan_blocking(plan)

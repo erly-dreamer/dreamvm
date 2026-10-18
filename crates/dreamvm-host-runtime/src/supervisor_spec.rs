@@ -665,13 +665,16 @@ impl SupervisorSpec {
         ))
     }
 
-    pub(crate) fn plan_top_level_with_thread_pool(
+    /// Build the top-level plan after a public Node entry point has validated
+    /// the complete tree. Keep validation at that boundary so invalid-spec
+    /// errors retain precedence over runtime/start failures; do not walk the
+    /// immutable tree a second time here.
+    pub(crate) fn plan_validated_top_level_with_thread_pool(
         self,
         runtime: &Handle,
         thread_pool: Arc<ThreadTierPool>,
         scope: VmScopeId,
-    ) -> Result<crate::gen_supervisor_host::PlannedSupervisor, SpecError> {
-        self.validate()?;
+    ) -> crate::gen_supervisor_host::PlannedSupervisor {
         let max_seconds = self.restart_period.as_secs();
         let children = self.lower_children(runtime, Arc::clone(&thread_pool), scope.clone());
         let dynamic_runtime = runtime.clone();
@@ -692,7 +695,7 @@ impl SupervisorSpec {
         let max_restarts = self.max_restarts;
         let auto_shutdown = self.auto_shutdown;
         let runtime = runtime.clone();
-        Ok(crate::gen_supervisor_host::PlannedSupervisor::build(
+        crate::gen_supervisor_host::PlannedSupervisor::build(
             opts,
             move |admission, runtime_receiver| {
                 crate::gen_supervisor_host::seat_supervisor_initializing(
@@ -708,7 +711,7 @@ impl SupervisorSpec {
                     Some(dynamic_lowerer),
                 )
             },
-        ))
+        )
     }
 
     /// Lower each [`Child`] to a [`SupervisedChildSpec`] against `runtime`.
