@@ -1996,8 +1996,7 @@ impl Node {
         let (sender, rx) = completion_channel();
         match deadline
             .run(
-                self.eval
-                    .request(alias.clone(), sender, module, function, args),
+                self.eval.request(alias, sender, module, function, args),
             )
             .await
         {
@@ -2480,7 +2479,7 @@ impl Node {
         async move {
             let (alias, mut cancellation, envelope, sender, rx) = prepared?;
             match deadline
-                .run(eval.request_call(alias.clone(), sender, dest, envelope))
+                .run(eval.request_call(alias, sender, dest, envelope))
                 .await
             {
                 Some(Ok(())) => {}
@@ -2596,7 +2595,7 @@ impl Node {
         match deadline
             .run(
                 self.eval
-                    .materialize_call_request(alias.clone(), sender, source),
+                    .materialize_call_request(alias, sender, source),
             )
             .await
         {
@@ -2645,7 +2644,7 @@ impl Node {
         let source = OffVmCallSource::new(SelectedCallRequest(request));
         match deadline.run(
             self.eval
-                .materialize_call_request(alias.clone(), sender, source),
+                .materialize_call_request(alias, sender, source),
         ) {
             Some(Ok(())) => {}
             Some(Err(_)) => {
