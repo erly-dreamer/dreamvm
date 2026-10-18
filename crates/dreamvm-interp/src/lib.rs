@@ -2112,6 +2112,8 @@ impl ExecutionModuleCatchOwner {
 struct ExecutionModuleCatchContinuation {
     owner: ExecutionModuleCatchOwner,
     retained_y_ceiling: usize,
+    /// Original Y operand containing this handler's control slot.
+    y_register: u16,
 }
 
 impl ExecutionModuleCatchContinuation {
@@ -6139,6 +6141,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         frame: dreamvm_error::CatchFrame,
         owner: ExecutionModuleCatchOwner,
+        y_register: u16,
     ) {
         let y_depth = frame.y_stack_depth as usize;
         let retained_y_ceiling = self
@@ -6148,6 +6151,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let continuation = ExecutionModuleCatchContinuation {
             owner,
             retained_y_ceiling,
+            y_register,
         };
 
         self.catch_stack.push(frame);
@@ -19910,6 +19914,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 heap_top: 0, // GC heap tracking deferred to dreamvm-gc.
             },
             self.cur_module.owner().catch_owner(),
+            *y,
         );
         // Store the label number in Y[y] as a sentinel (matches OTP's
         // "Y = Fail" which stores the handler address in the stack slot).
@@ -20005,6 +20010,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 heap_top: 0,
             },
             self.cur_module.owner().catch_owner(),
+            *y,
         );
         let y_top = self.process.y_top;
         if y_idx < y_top {

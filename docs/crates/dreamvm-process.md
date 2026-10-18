@@ -1,5 +1,11 @@
 # dreamvm-process
 
+Suspended debugger queries select the same closed introspection effect as
+other target-owner observations. The lexical BIF validates mode, local
+nonself identity and scalar selection before choosing the effect. Target
+publication still follows durable trap admission; a retired reply defaults
+through the existing introspection wait rather than retaining caller roots.
+
 The original I/O trap records the exact selected busy-port send purpose beside
 its mailbox-wait purpose. Process-info snapshots report `suspended` while that
 busy send is parked. This does not create an explicit suspension hold or pause

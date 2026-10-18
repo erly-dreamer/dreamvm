@@ -3846,6 +3846,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .prepare_introspect_reply(ack)
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 let items = match request {
+                    dreamvm_process::SelectedIntrospectRequest::Debugger(query) => {
+                        dreamvm_resources::IntrospectItems::Debugger(query)
+                    }
                     dreamvm_process::SelectedIntrospectRequest::TraceInfo { session } => {
                         dreamvm_resources::IntrospectItems::TraceInfo { session }
                     }

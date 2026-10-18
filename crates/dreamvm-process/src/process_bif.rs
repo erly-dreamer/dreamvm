@@ -115,6 +115,7 @@ pub enum SelectedProcessSuspensionOperation {
 /// after the native terminal has passed validation.
 #[doc(hidden)]
 pub enum SelectedIntrospectRequest {
+    Debugger(dreamvm_resources::DebuggerInspection),
     TraceInfo {
         session: Option<u64>,
     },

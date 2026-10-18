@@ -1,0 +1,97 @@
+//! Inspect the original suspended target's registers and logical stack.
+
+mod support;
+
+use std::process::Command;
+use std::time::Duration;
+
+fn compare(entry: &str, enabled: bool) {
+    let Some(otp) = support::canonical_otp() else {
+        return;
+    };
+    let directory = support::tempdir("debugger-inspection");
+    std::fs::write(
+        directory.join("debugger_inspection_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("debugger_inspection_probe"),
+    )
+    .expect("stage only the committed inspection probe");
+    let run = |dream: bool| {
+        let mut command = if dream {
+            let mut command = Command::new(support::dream_bin());
+            command.arg("erl");
+            command
+        } else {
+            Command::new(otp.root().join("bin/erl"))
+        };
+        if enabled {
+            command.arg("+D");
+        }
+        command
+            .args(["+S", "1", "-noshell", "-pa"])
+            .arg(&directory)
+            .args(["-s", "debugger_inspection_probe", entry])
+            .env("DREAM_OTP_ROOT", otp.root())
+            .env("DREAM_LOG", "off")
+            .env("RUST_LOG", "off");
+        support::run_bounded(command, Duration::from_secs(30))
+    };
+    let stock = run(false);
+    assert!(
+        !stock.timed_out,
+        "pinned inspection timed out: {}",
+        stock.combined()
+    );
+    assert_eq!(stock.code(), 0, "pinned inspection: {}", stock.combined());
+    if entry == "flat_thresholds" {
+        assert_eq!(
+            stock.stdout.trim(),
+            "thresholds=[{large_flat,true,true},{literal_store,true,true},{hybrid,true,true},{nested_literal,true,true}]"
+        );
+    } else if enabled {
+        assert_eq!(stock.stdout.lines().count(), 9, "{}", stock.combined());
+        assert!(stock.stdout.contains("waiting=0\n"), "{}", stock.combined());
+        assert!(
+            stock.stdout.contains("indices=[{-4294967296,undefined},{-1,{error,badarg}},{0,undefined},{2147483648,{error,badarg}},{4294967296,undefined},{1152921504606846976,{error,badarg}}]"),
+            "{}", stock.combined()
+        );
+        assert!(
+            stock
+                .stdout
+                .contains("dead=[running,running,running,running]")
+        );
+        assert!(stock.stdout.contains("hibernate={3,[{value,debugger_inspection_probe},{value,finish},{value,[alpha,[1,2,3]]},undefined],{too_large,10},{value,[alpha,[1,2,3]]}"));
+    } else if entry == "disabled" {
+        assert_eq!(
+            stock.stdout.trim(),
+            "disabled=[{error,undef},{error,undef},{error,undef},{error,undef}]"
+        );
+    }
+    let actual = run(true);
+    assert!(
+        !actual.timed_out,
+        "DREAM inspection timed out: {}",
+        actual.combined()
+    );
+    assert_eq!(actual.code(), 0, "DREAM inspection: {}", actual.combined());
+    assert_eq!(
+        actual.stdout,
+        stock.stdout,
+        "DREAM inspection: {}",
+        actual.combined()
+    );
+}
+
+#[test]
+fn ordinary_suspended_registers_and_frames_match_pinned_otp() {
+    compare("main", true);
+}
+
+#[test]
+fn disabled_inspection_raises_undef_before_argument_validation() {
+    compare("disabled", false);
+}
+
+#[test]
+fn suspended_graph_caps_use_original_copied_geometry() {
+    compare("flat_thresholds", true);
+}

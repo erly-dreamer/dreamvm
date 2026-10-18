@@ -185,6 +185,7 @@ fn selected_caught_unwind_preserves_restore_ceiling_and_scrubs_only_dead_tail() 
             heap_top: 0,
         },
         owner.catch_owner(),
+        0,
     );
     process
         .prepare_resident_lexical_pair(
@@ -236,6 +237,7 @@ fn selected_caught_unwind_scrubs_abandoned_physical_y_tail() {
             heap_top: 0,
         },
         owner.catch_owner(),
+        0,
     );
 
     finish_test_caught_unwind(&mut process, 1);
@@ -1898,7 +1900,7 @@ fn catch_y_ceiling_tracks_nonmonotonic_push_pop_and_clear() {
     };
 
     for depth in [7, 2, 9, 4] {
-        process.push_catch_frame(frame(depth), owner.catch_owner());
+        process.push_catch_frame(frame(depth), owner.catch_owner(), 0);
     }
     assert_eq!(
         process
@@ -1986,7 +1988,7 @@ fn catch_y_ceiling_tracks_nonmonotonic_push_pop_and_clear() {
     assert_eq!(process.y_stack[1], word(1));
 
     for depth in [3, 1, 5] {
-        process.push_catch_frame(frame(depth), owner.catch_owner());
+        process.push_catch_frame(frame(depth), owner.catch_owner(), 0);
     }
     process.clear_catch_frames();
     assert!(process.catch_stack.is_empty());

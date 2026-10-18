@@ -158,11 +158,13 @@ pub struct SelectedIntrospectParsedRequest {
     pub pins: Vec<dreamvm_term::RegionSetPinnedTerm>,
     pub list_form: bool,
     pub omit_absent_registered_name: bool,
+    pub debugger: Option<dreamvm_resources::DebuggerInspection>,
 }
 
 /// Scalar and pinned execution state needed by one selected introspection build.
 #[doc(hidden)]
 pub struct SelectedIntrospectExecutionSnapshot {
+    pub debugger_plan: Option<PreparedTermBuildPlan>,
     pub current: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
     pub frames: Vec<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
     pub backtrace: Vec<u8>,
@@ -646,6 +648,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         };
         let omit_absent_registered_name = matches!(items, IntrospectItems::DefaultList);
         let list_form = match items {
+            IntrospectItems::Debugger(_) => false,
             IntrospectItems::TraceInfo { .. } => {
                 return Err(ResidentStatelessBifFailure::TerminalInstall);
             }
@@ -788,6 +791,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             pins,
             list_form,
             omit_absent_registered_name,
+            debugger: match items {
+                IntrospectItems::Debugger(query) => Some(*query),
+                _ => None,
+            },
         })
     }
 
@@ -800,7 +807,23 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         pins: &mut Vec<dreamvm_term::RegionSetPinnedTerm>,
         sensitive: bool,
         backtrace_depth: usize,
+        suspended: bool,
     ) -> Result<SelectedIntrospectExecutionSnapshot, ResidentStatelessBifFailure> {
+        if let Some(query) = parsed.debugger {
+            return Ok(SelectedIntrospectExecutionSnapshot {
+                debugger_plan: Some(
+                    self.prepare_debugger_inspection(scope, query, suspended, pins)?,
+                ),
+                current: None,
+                frames: Vec::new(),
+                backtrace: Vec::new(),
+                stack_size: 0,
+                catch_level: 0,
+                dictionary: Vec::new(),
+                label_pin: None,
+                lookup_value_pins: Vec::new(),
+            });
+        }
         let (current, frames, backtrace) = {
             let (mut wants_current, mut wants_stacktrace, mut wants_backtrace) =
                 (false, false, false);
@@ -936,6 +959,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let dictionary =
             prepare_process_dictionary_introspection(&self.pdict, scope, parsed, pins, sensitive)?;
         Ok(SelectedIntrospectExecutionSnapshot {
+            debugger_plan: None,
             current,
             frames,
             backtrace,

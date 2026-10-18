@@ -93,6 +93,159 @@ use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 
 use erly_symbols::Atom;
 
+use dreamvm_resources::DebuggerInspection;
+
+// erl_debugger.c accepts only an OTP Small, then narrows its signed value to
+// C int before rejecting negatives. Preserve both validation boundaries.
+fn inspection_index(args: BifArgs<'_>, index: usize) -> Option<usize> {
+    let value = args.with_term_ref(index, |value| value.as_small()).ok()??;
+    if !(-(1_i64 << 59)..(1_i64 << 59)).contains(&value) {
+        return None;
+    }
+    usize::try_from(value as i32).ok()
+}
+
+fn inspect_suspended<'call>(
+    caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+    query: impl FnOnce(BifArgs<'call>) -> Option<DebuggerInspection>,
+) -> NativeOutcome<'call> {
+    if !crate::vm_registries::with_current_or_fallback(|vm| vm.debugger_enabled()) {
+        return call
+            .raise(ExceptionSpec::ErrorName("undef"))
+            .expect("disabled inspection retains its exception terminal");
+    }
+    let target = match args.with_term_ref(0, |value| value.with_pid(Clone::clone)) {
+        Ok(Ok(Some(target))) if &target != caller && process.is_local_pid(&target) => target,
+        _ => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("invalid inspection retains its exception terminal");
+        }
+    };
+    let Some(query) = query(args) else {
+        return call
+            .raise(ExceptionSpec::Badarg)
+            .expect("invalid inspection index retains its exception terminal");
+    };
+    let wait = match process.select_introspection(
+        target,
+        dreamvm_process::SelectedIntrospectRequest::Debugger(query),
+    ) {
+        Ok(wait) => wait,
+        Err(()) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("refused inspection retains its exception terminal");
+        }
+    };
+    NativeOutcome::TrapFuture(Box::pin(async move {
+        match wait.await {
+            dreamvm_resources::ResidentIntrospectResult::Undefined => {
+                dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(
+                    |builder| {
+                        let value = builder.atom(Atom::known("running"))?;
+                        builder.select_result(value)
+                    },
+                ))
+            }
+            dreamvm_resources::ResidentIntrospectResult::Term(value) => {
+                dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_detached(value))
+            }
+            dreamvm_resources::ResidentIntrospectResult::TraceInfo(_) => {
+                panic!("debugger inspection receives its original result purpose")
+            }
+        }
+    }))
+}
+
+/// Return the suspended target's live X-register count. Requires `+D`.
+#[dreamvm_bif_macro::bif(
+    module = "erl_debugger",
+    name = "xregs_count",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_erl_debugger_xregs_count_selected<'call>(
+    caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    inspect_suspended(caller, call, args, process, |_| {
+        Some(DebuggerInspection::XCount)
+    })
+}
+
+/// Read a suspended X register, bounded by its flat copy size. Requires `+D`.
+#[dreamvm_bif_macro::bif(
+    module = "erl_debugger",
+    name = "peek_xreg",
+    arity = 3,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_erl_debugger_peek_xreg_selected<'call>(
+    caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    inspect_suspended(caller, call, args, process, |args| {
+        Some(DebuggerInspection::XRegister {
+            index: inspection_index(args, 1)?,
+            maximum_words: inspection_index(args, 2)?,
+        })
+    })
+}
+
+/// Return suspended stack frames with bounded slot values. Requires `+D`.
+#[dreamvm_bif_macro::bif(
+    module = "erl_debugger",
+    name = "stack_frames",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_erl_debugger_stack_frames_selected<'call>(
+    caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    inspect_suspended(caller, call, args, process, |args| {
+        Some(DebuggerInspection::StackFrames {
+            maximum_words: inspection_index(args, 1)?,
+        })
+    })
+}
+
+/// Read one suspended frame slot by its oldest-first ordinal. Requires `+D`.
+#[dreamvm_bif_macro::bif(
+    module = "erl_debugger",
+    name = "peek_stack_frame_slot",
+    arity = 4,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_erl_debugger_peek_stack_frame_slot_selected<'call>(
+    caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    inspect_suspended(caller, call, args, process, |args| {
+        Some(DebuggerInspection::StackSlot {
+            frame: inspection_index(args, 1)?,
+            slot: inspection_index(args, 2)?,
+            maximum_words: inspection_index(args, 3)?,
+        })
+    })
+}
+
 /// Report the debugger capability through the selected lexical BIF boundary.
 ///
 /// OTP starts with debugger support disabled and enables it with `+D`.

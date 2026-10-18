@@ -257,6 +257,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &mut pins,
                 process_snapshot.sensitive,
                 self.context.state.spawn_defaults().get().backtrace_depth,
+                process_snapshot.status == dreamvm_process::SelectedProcessInfoStatus::Suspended,
             )
             .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
         let include_messages = !process_snapshot.sensitive

@@ -2527,6 +2527,22 @@ restoration and owner-qualified retained replay. Rootless refusal results admit
 their canonical atoms fallibly before writing the return register.
 
 The selected debugger capability follows the VM's exact `+D` boot flag.
+Suspended inspection must use the saved execution context, not the allocated
+X-bank capacity or a consumed collection hint. OTP's scheduler saves the
+callee argument count at call preemption, zero at a receive wait, and an
+explicit continuation argument count at a BIF trap. DREAM's internal heap
+pressure and instruction-limit yields also need an exact context-save contract
+before exposing those registers. Hibernate's visible `M,F,Args` context can be
+reconstructed from its original target generation and retained argument roots;
+it must not be replaced by the target's argument prefix alone.
+
+Frame inspection retains the original catch Y operand beside its existing
+handler continuation. Its absolute slot follows from that operand and the
+saved Y watermark, including after logical trimming. Code coordinates name
+actual immutable instruction storage or an actual runtime continuation under
+the original generation owner. Inspection never accepts such an integer as an
+input pointer.
+
 `erl_debugger:supported/0` reports that value. Without `+D`, selected
 breakpoint and enumeration intercepts fall
 through to the preloaded `undef` body before argument validation, matching

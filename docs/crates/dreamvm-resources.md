@@ -1,5 +1,10 @@
 # dreamvm-resources
 
+Debugger inspections carry only validated register, frame, slot and flat-copy
+limit scalars through the existing introspection request. They retain no
+process word, register bank or target heap. The original target and requester
+routes keep their existing once-only admission and reply retirement.
+
 Selected receive-timeout controls carry only the original PID and canonical
 Ref. Recovering single-value admission uses the existing prepared queue
 segment and returns unchanged custody on allocation or receiver refusal.

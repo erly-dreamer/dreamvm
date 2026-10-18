@@ -1663,16 +1663,34 @@ impl std::future::Future for SelectedTimerAccessWait {
     }
 }
 
+/// Validated scalar selection for one suspended-target inspection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum DebuggerInspection {
+    XCount,
+    XRegister {
+        index: usize,
+        maximum_words: usize,
+    },
+    StackFrames {
+        maximum_words: usize,
+    },
+    StackSlot {
+        frame: usize,
+        slot: usize,
+        maximum_words: usize,
+    },
+}
+
 /// Which execution-state snapshot keys one process-info request asks its
 /// target to compute, the DREAM analogue of OTP's `item_ix[]` array.
 ///
 /// A process-owned stable signal carries this type and retains arbitrary key
 /// terms as `OwnedTerm`.
-///
-/// The variant is intentionally not `#[non_exhaustive]`; API hardening is
-/// deferred to the coordinated 1.0 review.
 #[derive(Clone, Debug)]
 pub enum IntrospectItems {
+    /// Inspect the original suspended target through its existing owner.
+    Debugger(DebuggerInspection),
     /// Ordered per-session trace state, or matching session enumeration.
     TraceInfo {
         /// Exact trace session to inspect, or `None` to enumerate sessions
@@ -1773,7 +1791,8 @@ impl IntrospectItems {
             Self::DictionaryKey(source) | Self::KeyList(source) | Self::OwnerRead(source) => {
                 Some(source.clone())
             }
-            Self::DefaultList
+            Self::Debugger(_)
+            | Self::DefaultList
             | Self::CurrentStacktrace
             | Self::Dictionary
             | Self::StackSize
@@ -1792,7 +1811,7 @@ impl IntrospectItems {
     #[doc(hidden)]
     pub fn assert_detached_root_contract(&self) {
         match self {
-            Self::DefaultList | Self::TraceInfo { .. } => {}
+            Self::Debugger(_) | Self::DefaultList | Self::TraceInfo { .. } => {}
             Self::CurrentStacktrace
             | Self::Dictionary
             | Self::StackSize

@@ -170,7 +170,7 @@ pub use cross_sched::{
 };
 #[doc(hidden)]
 pub use cross_sched::{
-    CrossSchedPortMonitorDown, CrossSchedPortMonitorObject, InetAsyncResult,
+    CrossSchedPortMonitorDown, CrossSchedPortMonitorObject, DebuggerInspection, InetAsyncResult,
     OwnedMessageBuildRecipe, OwnedMessageEnvelope, OwnedMessagePayload, OwnedSeqTraceToken,
     ProcessLivenessAck, ProcessLivenessReplyFence, ProcessLivenessWait, ProcessSuspensionAck,
     ProcessSuspensionReplyFence, ProcessSuspensionResult, ProcessSuspensionWait,

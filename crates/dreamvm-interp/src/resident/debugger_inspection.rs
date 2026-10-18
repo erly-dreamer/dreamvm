@@ -1,0 +1,584 @@
+//! Target-local debugger answer construction under the original heap loan.
+
+use crate::*;
+use dreamvm_resources::DebuggerInspection;
+use dreamvm_term::{BuiltTerm, TermBuildRootCohort, TermBuilder};
+
+enum Function {
+    Beam {
+        module: Atom,
+        function: Atom,
+        arity: u32,
+        line: Option<u32>,
+    },
+    Internal(&'static str),
+}
+
+enum Value {
+    Root(usize),
+    Atom(Atom),
+    Arguments(Vec<usize>),
+}
+
+enum Slot {
+    Value(Value),
+    TooLarge(usize),
+    Catch(Function),
+}
+
+struct Frame {
+    function: Function,
+    code: usize,
+    slots: Vec<Slot>,
+}
+
+enum Slots {
+    Y {
+        base: usize,
+        top: usize,
+        depth: usize,
+    },
+    SavedX {
+        start: usize,
+        live: usize,
+    },
+    Empty,
+}
+
+struct FrameSource {
+    function: Function,
+    code: usize,
+    slots: Slots,
+}
+
+enum Answer {
+    Atom(&'static str),
+    Count(usize),
+    Slot(Option<Slot>),
+    Frames(Vec<Frame>),
+}
+
+fn function_term<'build>(
+    function: &Function,
+    builder: &mut TermBuilder<'build>,
+) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    match function {
+        Function::Internal(name) => builder.atom(Atom::known(name)),
+        Function::Beam {
+            module,
+            function,
+            arity,
+            line,
+        } => {
+            let module = builder.atom(module.clone())?;
+            let function = builder.atom(function.clone())?;
+            let arity = builder.small(i64::from(*arity))?;
+            let mfa = builder.tuple(&[module, function, arity])?;
+            let line = match line {
+                Some(line) => builder.small(i64::from(*line))?,
+                None => builder.atom(Atom::known("undefined"))?,
+            };
+            builder.ordered_atom_map(&[(Atom::known("function"), mfa), (Atom::known("line"), line)])
+        }
+    }
+}
+
+fn root_term<'build>(
+    ordinal: usize,
+    builder: &mut TermBuilder<'build>,
+    roots: TermBuildRootCohort<'build>,
+) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    builder.existing(
+        roots
+            .get(ordinal)
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+    )
+}
+
+fn slot_term<'build>(
+    slot: &Slot,
+    builder: &mut TermBuilder<'build>,
+    roots: TermBuildRootCohort<'build>,
+) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    let (tag, value) = match slot {
+        Slot::TooLarge(words) => ("too_large", builder.unsigned_integer(*words as u64)?),
+        Slot::Catch(function) => ("catch", function_term(function, builder)?),
+        Slot::Value(value) => (
+            "value",
+            match value {
+                Value::Root(ordinal) => root_term(*ordinal, builder, roots)?,
+                Value::Atom(atom) => builder.atom(atom.clone())?,
+                Value::Arguments(ordinals) => {
+                    let mut list = builder.nil()?;
+                    for ordinal in ordinals.iter().rev() {
+                        let item = root_term(*ordinal, builder, roots)?;
+                        list = builder.cons(item, list)?;
+                    }
+                    list
+                }
+            },
+        ),
+    };
+    let tag = builder.atom(Atom::known(tag))?;
+    builder.tuple(&[tag, value])
+}
+
+impl Answer {
+    fn plan(self, pins: usize) -> Result<PreparedTermBuildPlan, ResidentStatelessBifFailure> {
+        PreparedTermBuildPlan::build(pins, move |builder, roots| {
+            let value = match &self {
+                Self::Atom(atom) => builder.atom(Atom::known(atom))?,
+                Self::Count(count) => builder.unsigned_integer(*count as u64)?,
+                Self::Slot(None) => builder.atom(Atom::known("undefined"))?,
+                Self::Slot(Some(slot)) => slot_term(slot, builder, roots)?,
+                Self::Frames(frames) => {
+                    let mut list = builder.nil()?;
+                    for (ordinal, frame) in frames.iter().rev().enumerate() {
+                        let mut slots = builder.nil()?;
+                        for slot in frame.slots.iter().rev() {
+                            let slot = slot_term(slot, builder, roots)?;
+                            slots = builder.cons(slot, slots)?;
+                        }
+                        let code = builder.unsigned_integer(frame.code as u64)?;
+                        let info = builder.ordered_atom_map(&[
+                            (Atom::known("code"), code),
+                            (Atom::known("slots"), slots),
+                        ])?;
+                        let function = function_term(&frame.function, builder)?;
+                        let ordinal = builder.unsigned_integer(ordinal as u64)?;
+                        let frame = builder.tuple(&[ordinal, function, info])?;
+                        list = builder.cons(frame, list)?;
+                    }
+                    list
+                }
+            };
+            builder.select_result(value)
+        })
+        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+    }
+}
+
+fn function_at(
+    owner: &ExecutionModuleDispatchBorrow,
+    ip: usize,
+    returning: bool,
+) -> Result<Function, ResidentStatelessBifFailure> {
+    let source_ip = if returning {
+        ip.checked_sub(1)
+            .ok_or(ResidentStatelessBifFailure::Dispatch)?
+    } else {
+        ip
+    };
+    let module = owner.module();
+    let function = module
+        .function_at_ip(source_ip)
+        .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+    Ok(Function::Beam {
+        module: owner.atom(module.name).atom().clone(),
+        function: owner.atom(function.name).atom().clone(),
+        arity: function.arity,
+        line: module
+            .line_map
+            .location_at_ip_borrowed(source_ip)
+            .map(|(_, line)| line),
+    })
+}
+
+// The retained activated generation owns an immutable instruction buffer.
+// This is its actual virtual instruction coordinate, never a fabricated native
+// address and never accepted as an input pointer by the runtime.
+fn instruction_code(
+    owner: &ExecutionModuleDispatchBorrow,
+    ip: usize,
+) -> Result<usize, ResidentStatelessBifFailure> {
+    owner
+        .module()
+        .instructions
+        .get(ip)
+        .map(|instruction| core::ptr::from_ref(instruction).addr())
+        .ok_or(ResidentStatelessBifFailure::Dispatch)
+}
+
+fn pin_slot(
+    scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    word: ProcessWord,
+    maximum_words: usize,
+    pins: &mut Vec<dreamvm_term::RegionSetPinnedTerm>,
+) -> Result<Slot, ResidentStatelessBifFailure> {
+    let (words, pin) = scope
+        .with_term_ref(word, |value| {
+            let words = value
+                .flat_copy_words()
+                .map_err(|_| ResidentStatelessBifFailure::ForeignOperand)?;
+            let words = usize::try_from(words)
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+            let pin = if words <= maximum_words {
+                Some(
+                    value
+                        .pin()
+                        .map_err(|_| ResidentStatelessBifFailure::ForeignOperand)?,
+                )
+            } else {
+                None
+            };
+            Ok::<_, ResidentStatelessBifFailure>((words, pin))
+        })
+        .map_err(|_| ResidentStatelessBifFailure::ForeignOperand)??;
+    match pin {
+        None => Ok(Slot::TooLarge(words)),
+        Some(pin) => {
+            pins.try_reserve(1)
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+            let ordinal = pins.len();
+            pins.push(pin);
+            Ok(Slot::Value(Value::Root(ordinal)))
+        }
+    }
+}
+
+impl<P: SchedulingPolicy> ProcessImpl<P> {
+    fn debugger_x_count(&self) -> Result<usize, ResidentStatelessBifFailure> {
+        if self.hibernate_park == Some(HibernateParkKind::Mfa) {
+            return Ok(3);
+        }
+        let owner = self
+            .dispatch_module
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::Dispatch)?
+            .dispatch_borrow();
+        let mut ip = self.ip;
+        while let Some(instruction) = owner.module().instructions.get(ip) {
+            match instruction {
+                Instruction::Label { .. }
+                | Instruction::Line { .. }
+                | Instruction::DebugLine { .. } => ip += 1,
+                Instruction::LoopRec { .. }
+                | Instruction::Wait { .. }
+                | Instruction::WaitTimeout { .. } => return Ok(0),
+                _ => break,
+            }
+        }
+        // Other execution stops still require their original context-save
+        // contract. Allocated bank length and consumed GC hints are not one.
+        Err(ResidentStatelessBifFailure::Dispatch)
+    }
+
+    fn debugger_x_slot(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        index: usize,
+        maximum_words: usize,
+        pins: &mut Vec<dreamvm_term::RegionSetPinnedTerm>,
+    ) -> Result<Option<Slot>, ResidentStatelessBifFailure> {
+        if index >= self.debugger_x_count()? {
+            return Ok(None);
+        }
+        let owner = self
+            .dispatch_module
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::Dispatch)?
+            .dispatch_borrow();
+        let function = owner
+            .module()
+            .function_at_ip(self.ip)
+            .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+        match index {
+            0 => Ok(Some(Slot::Value(Value::Atom(
+                owner.atom(owner.module().name).atom().clone(),
+            )))),
+            1 => Ok(Some(Slot::Value(Value::Atom(
+                owner.atom(function.name).atom().clone(),
+            )))),
+            2 => {
+                let arguments = self
+                    .x_regs
+                    .get(..function.arity as usize)
+                    .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                let mut words = arguments
+                    .len()
+                    .checked_mul(2)
+                    .ok_or(ResidentStatelessBifFailure::HolderAllocation)?;
+                for argument in arguments {
+                    let size = scope
+                        .with_term_ref(*argument, |value| value.flat_copy_words())
+                        .map_err(|_| ResidentStatelessBifFailure::ForeignOperand)?
+                        .map_err(|_| ResidentStatelessBifFailure::ForeignOperand)?;
+                    words = words
+                        .checked_add(
+                            usize::try_from(size)
+                                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?,
+                        )
+                        .ok_or(ResidentStatelessBifFailure::HolderAllocation)?;
+                }
+                if words > maximum_words {
+                    return Ok(Some(Slot::TooLarge(words)));
+                }
+                let mut ordinals = Vec::new();
+                ordinals
+                    .try_reserve_exact(arguments.len())
+                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                pins.try_reserve(arguments.len())
+                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                for argument in arguments {
+                    let pin = scope
+                        .with_term_ref(*argument, |value| value.pin())
+                        .map_err(|_| ResidentStatelessBifFailure::ForeignOperand)?
+                        .map_err(|_| ResidentStatelessBifFailure::ForeignOperand)?;
+                    ordinals.push(pins.len());
+                    pins.push(pin);
+                }
+                Ok(Some(Slot::Value(Value::Arguments(ordinals))))
+            }
+            _ => Err(ResidentStatelessBifFailure::Dispatch),
+        }
+    }
+
+    fn debugger_frame_slots(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        base: usize,
+        top: usize,
+        depth: usize,
+        maximum_words: usize,
+        pins: &mut Vec<dreamvm_term::RegionSetPinnedTerm>,
+    ) -> Result<Vec<Slot>, ResidentStatelessBifFailure> {
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(
+                top.checked_sub(base)
+                    .ok_or(ResidentStatelessBifFailure::Dispatch)?,
+            )
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        for index in (base..top).rev() {
+            let handler = self.catch_stack.iter().zip(&self.module_catch_stack).find(
+                |(frame, continuation)| {
+                    frame.stack_depth as usize == depth
+                        && (frame.y_stack_depth as usize)
+                            .checked_sub(usize::from(continuation.y_register) + 1)
+                            == Some(index)
+                },
+            );
+            let slot = if let Some((frame, continuation)) = handler {
+                let owner = ExecutionModuleDispatchBorrow(Arc::clone(&continuation.owner.0));
+                let handler_ip = resolve_label(owner.module(), Label(frame.label))
+                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                Slot::Catch(function_at(&owner, handler_ip, false)?)
+            } else {
+                pin_slot(
+                    scope,
+                    *self
+                        .y_stack
+                        .get(index)
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?,
+                    maximum_words,
+                    pins,
+                )?
+            };
+            slots.push(slot);
+        }
+        Ok(slots)
+    }
+
+    fn debugger_frame_sources(&self) -> Result<Vec<FrameSource>, ResidentStatelessBifFailure> {
+        let mut owner = self
+            .dispatch_module
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::Dispatch)?
+            .dispatch_borrow();
+        let mut ip = self.ip;
+        let mut returning = false;
+        let mut top = self.y_top;
+        let mut frames = Vec::new();
+        frames
+            .try_reserve(self.call_stack.len().saturating_mul(2).saturating_add(2))
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        if self.hibernate_park == Some(HibernateParkKind::Mfa) {
+            frames.push(FrameSource {
+                function: Function::Beam {
+                    module: Atom::known("erlang"),
+                    function: Atom::known("hibernate"),
+                    arity: 3,
+                    line: None,
+                },
+                code: instruction_code(&owner, ip)?,
+                slots: Slots::Empty,
+            });
+        } else {
+            let mut terminal_barrier = false;
+            for (depth, frame) in self.call_stack.iter().enumerate().rev() {
+                let base = frame
+                    .debugger_saved_x
+                    .map_or(frame.caller_y_top, |bank| bank.start + bank.live);
+                frames.push(FrameSource {
+                    function: function_at(&owner, ip, returning)?,
+                    code: instruction_code(&owner, ip)?,
+                    slots: Slots::Y {
+                        base,
+                        top,
+                        depth: depth + 1,
+                    },
+                });
+                if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
+                    terminal_barrier = true;
+                    break;
+                }
+                if let Some(bank) = frame.debugger_saved_x {
+                    frames.push(FrameSource {
+                        function: Function::Internal("<breakpoint>"),
+                        code: Dispatcher::<P>::op_return as *const () as usize,
+                        slots: Slots::SavedX {
+                            start: bank.start,
+                            live: bank.live,
+                        },
+                    });
+                }
+                if let Some(module) = &frame.return_module {
+                    owner = module.dispatch_borrow();
+                }
+                ip = frame.return_ip;
+                top = frame.caller_y_top;
+                returning = true;
+            }
+            if !terminal_barrier {
+                frames.push(FrameSource {
+                    function: function_at(&owner, ip, returning)?,
+                    code: instruction_code(&owner, ip)?,
+                    slots: Slots::Y {
+                        base: 0,
+                        top,
+                        depth: 0,
+                    },
+                });
+            }
+        }
+        frames.push(FrameSource {
+            function: Function::Internal("<terminate process normally>"),
+            code: Dispatcher::<P>::return_terminal as *const () as usize,
+            slots: Slots::Empty,
+        });
+        Ok(frames)
+    }
+
+    fn debugger_source_slot(
+        &self,
+        source: &Slots,
+        index: usize,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        maximum_words: usize,
+        pins: &mut Vec<dreamvm_term::RegionSetPinnedTerm>,
+    ) -> Result<Option<Slot>, ResidentStatelessBifFailure> {
+        match *source {
+            Slots::Empty => Ok(None),
+            Slots::SavedX { start, live } => {
+                if index >= live {
+                    return Ok(None);
+                }
+                let word = *self
+                    .y_stack
+                    .get(start + index)
+                    .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                pin_slot(scope, word, maximum_words, pins).map(Some)
+            }
+            Slots::Y { base, top, depth } => {
+                if index
+                    >= top
+                        .checked_sub(base)
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?
+                {
+                    return Ok(None);
+                }
+                // Read only the requested slot; another large Y value is not
+                // copied merely because a nearby slot was inspected.
+                self.debugger_frame_slots(
+                    scope,
+                    top - index - 1,
+                    top - index,
+                    depth,
+                    maximum_words,
+                    pins,
+                )
+                .map(|mut values| values.pop())
+            }
+        }
+    }
+
+    /// Prepare a debugger answer without releasing the original target loan.
+    ///
+    /// # Errors
+    /// Rejects stale code/slot ownership or refusal to prepare the complete
+    /// answer and its exact pins. No query publishes a partial result.
+    pub fn prepare_debugger_inspection(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        query: DebuggerInspection,
+        suspended: bool,
+        pins: &mut Vec<dreamvm_term::RegionSetPinnedTerm>,
+    ) -> Result<PreparedTermBuildPlan, ResidentStatelessBifFailure> {
+        if !suspended {
+            return Answer::Atom("running").plan(pins.len());
+        }
+        let answer = match query {
+            DebuggerInspection::XCount => Answer::Count(self.debugger_x_count()?),
+            DebuggerInspection::XRegister {
+                index,
+                maximum_words,
+            } => Answer::Slot(self.debugger_x_slot(scope, index, maximum_words, pins)?),
+            DebuggerInspection::StackSlot {
+                frame,
+                slot,
+                maximum_words,
+            } => {
+                let frames = self.debugger_frame_sources()?;
+                let selected = frames
+                    .len()
+                    .checked_sub(frame + 1)
+                    .and_then(|index| frames.get(index));
+                Answer::Slot(match selected {
+                    None => None,
+                    Some(frame) => {
+                        self.debugger_source_slot(&frame.slots, slot, scope, maximum_words, pins)?
+                    }
+                })
+            }
+            DebuggerInspection::StackFrames { maximum_words } => {
+                let sources = self.debugger_frame_sources()?;
+                let mut frames = Vec::new();
+                frames
+                    .try_reserve_exact(sources.len())
+                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                for source in sources {
+                    let count = match source.slots {
+                        Slots::Empty => 0,
+                        Slots::SavedX { live, .. } => live,
+                        Slots::Y { base, top, .. } => top
+                            .checked_sub(base)
+                            .ok_or(ResidentStatelessBifFailure::Dispatch)?,
+                    };
+                    let mut slots = Vec::new();
+                    slots
+                        .try_reserve_exact(count)
+                        .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                    for index in 0..count {
+                        slots.push(
+                            self.debugger_source_slot(
+                                &source.slots,
+                                index,
+                                scope,
+                                maximum_words,
+                                pins,
+                            )?
+                            .ok_or(ResidentStatelessBifFailure::Dispatch)?,
+                        );
+                    }
+                    frames.push(Frame {
+                        function: source.function,
+                        code: source.code,
+                        slots,
+                    });
+                }
+                Answer::Frames(frames)
+            }
+        };
+        answer.plan(pins.len())
+    }
+}

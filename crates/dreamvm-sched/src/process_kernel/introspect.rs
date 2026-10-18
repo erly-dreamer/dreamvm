@@ -315,6 +315,7 @@ pub(crate) fn parse_taskless_selected_introspect_request(
     };
     let omit_absent_registered_name = matches!(items, IntrospectItems::DefaultList);
     let list_form = match items {
+        IntrospectItems::Debugger(_) => false,
         IntrospectItems::TraceInfo { .. } => return Err(()),
         IntrospectItems::DefaultList => {
             for name in [
@@ -457,6 +458,10 @@ pub(crate) fn parse_taskless_selected_introspect_request(
         pins,
         list_form,
         omit_absent_registered_name,
+        debugger: match items {
+            IntrospectItems::Debugger(query) => Some(*query),
+            _ => None,
+        },
     })
 }
 
@@ -555,11 +560,19 @@ pub(crate) fn prepare_selected_introspect_plan(
     use dreamvm_process::{ProcessPriority, SelectedProcessInfoStatus};
     use dreamvm_term::OwnedBinaryBytes;
 
+    if parsed.debugger.is_some() {
+        return match execution.debugger_plan {
+            Some(plan) => Ok(plan),
+            None => prepare_selected_process_display_plan("running"),
+        };
+    }
+
     let dreamvm_interp::SelectedIntrospectParsedRequest {
         keys,
         pins: _,
         list_form,
         omit_absent_registered_name,
+        debugger: _,
     } = parsed;
     // OTP resolves a requested `messages` item before emitting any list
     // entries, independent of caller order. For a sensitive target that

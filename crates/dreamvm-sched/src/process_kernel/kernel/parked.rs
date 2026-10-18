@@ -2004,6 +2004,7 @@ impl ProcessKernel {
                     complete_selected_introspect_snapshot(&mut snapshot, &parsed, port_table, state)?;
                     let mut pins = std::mem::take(&mut parsed.pins);
                     let execution = dreamvm_interp::SelectedIntrospectExecutionSnapshot {
+                        debugger_plan: None,
                         current: None,
                         frames: Vec::new(),
                         backtrace: Vec::new(),
@@ -2309,6 +2310,7 @@ impl ProcessKernel {
                             &mut pins,
                             snapshot.sensitive,
                             state.spawn_defaults().get().backtrace_depth,
+                            snapshot.status == dreamvm_process::SelectedProcessInfoStatus::Suspended,
                         )
                         .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
                     let include_messages = !snapshot.sensitive

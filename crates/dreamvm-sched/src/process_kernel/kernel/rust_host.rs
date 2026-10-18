@@ -2560,6 +2560,7 @@ impl ProcessKernel {
                         process.native_process_dictionary(), &mut heap_scope, &parsed, &mut pins, snapshot.sensitive,
                     ).map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
                     let execution = dreamvm_interp::SelectedIntrospectExecutionSnapshot {
+                        debugger_plan: None,
                         current: None,
                         frames: Vec::new(),
                         backtrace: Vec::new(),
