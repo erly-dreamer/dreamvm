@@ -17052,6 +17052,109 @@ mod selected_tests {
     }
 
     #[test]
+    fn selected_owner_exit_retires_only_its_process_aliases() {
+        for abnormal in [false, true] {
+            let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+            let spawn = |table: &mut ProcessTable| {
+                let reserved = table
+                    .reserve_direct_process(SpawnOpts::default())
+                    .expect("the process reserves one resident seat");
+                let pid = reserved.pid().clone();
+                assert_eq!(reserved.publish(table), pid);
+                pid
+            };
+            let owner = spawn(&mut table);
+            let unrelated_owner = spawn(&mut table);
+            let domain = table.identity_domain().clone();
+            let owned_alias = domain.mint_ref([601, 0, 0]).unwrap();
+            let pending_alias = domain.mint_ref([602, 0, 0]).unwrap();
+            let unrelated_alias = domain.mint_ref([603, 0, 0]).unwrap();
+            let channel_alias = domain.mint_ref([604, 0, 0]).unwrap();
+
+            assert!(table.state.insert_alias(owned_alias.clone(), owner.clone()));
+            let stale = crate::reserve_selected_process_alias(
+                &table.state.alias_table,
+                pending_alias.clone(),
+                owner.clone(),
+            )
+            .expect("one unpublished process alias reserves");
+            assert!(table
+                .state
+                .insert_alias(unrelated_alias.clone(), unrelated_owner.clone()));
+            assert!(table.state.insert_channel_alias(
+                channel_alias.clone(),
+                crate::alias_registry::CompletionSender::new_owned(drop),
+            ));
+
+            let generation = table
+                .pid_directory
+                .directory_generation(&owner)
+                .expect("the exiting owner retains its live generation");
+            let reason = if abnormal {
+                ExitReason::Abnormal(crate::signal_queue::ResidentSignalRoot::unpublished(
+                    dreamvm_term::execution_word_proof()
+                        .small(73)
+                        .expect("one portable abnormal reason"),
+                ))
+            } else {
+                ExitReason::Normal
+            };
+            let mut trace_lifecycle = None;
+            let mut exit_traces = Vec::new();
+            let mut replacement = None;
+            let mut prepared = None;
+            assert!(prepare_selected_owner_exit(
+                &mut table,
+                &owner,
+                &reason,
+                generation,
+                SelectedOwnerExitSupplementalRoles::default(),
+                &mut trace_lifecycle,
+                &mut exit_traces,
+                &mut replacement,
+                None,
+                |_, request| {
+                    let (_, destination_arities, system_task_roots) = request.into_parts();
+                    assert!(system_task_roots.is_empty());
+                    let fanout = if destination_arities.is_empty() {
+                        None
+                    } else {
+                        Some(dreamvm_gc::fanout_replacement_owner_exit_reason(
+                            OwnedTerm::portable_small(73).expect("portable abnormal reason"),
+                            &destination_arities,
+                        )
+                        .expect("one portable owner-exit reason fans out"))
+                    };
+                    Ok::<_, std::convert::Infallible>(
+                        SelectedOwnerExitDetachedTerms::new(fanout, None),
+                    )
+                },
+                |owner_exit| prepared = Some(owner_exit),
+            )
+            .expect("the selected owner exit prepares"));
+            let mut prepared = prepared.expect("preparation retains the selected close");
+            commit_prepared_selected_owner_exit_lifecycle(&mut table, &mut prepared)
+                .expect("the selected lifecycle commits");
+            let (retirement, publication) = commit_selected_owner_exit(&mut table, prepared);
+            publication.expect("the selected exit publication completes");
+            table.complete_resident_retirement(retirement);
+
+            assert!(!table.contains(&owner));
+            assert_eq!(table.state.resolve_alias(&owned_alias), None);
+            assert_eq!(table.state.resolve_alias(&pending_alias), None);
+            assert!(!stale.commit(), "owner exit invalidates the reserved alias");
+            assert_eq!(
+                table.state.resolve_alias(&unrelated_alias),
+                Some(unrelated_owner.clone()),
+                "one owner's exit preserves another process's alias",
+            );
+            assert!(table.state.has_channel_alias(&channel_alias));
+            assert!(table.contains(&unrelated_owner));
+            assert!(table.state.take_channel_alias(&channel_alias).is_some());
+        }
+    }
+
+    #[test]
     fn owner_exit_publishes_a_demonitor_to_each_local_monitor_target() {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let spawn = |table: &mut ProcessTable| {
