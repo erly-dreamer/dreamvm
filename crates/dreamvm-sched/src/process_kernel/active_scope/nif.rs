@@ -491,8 +491,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
             let accounting = dreamvm_resources::blocking_pool::current()
                 .expect("an active native call has its blocking owner");
-            let admission = prepared.ok().and_then(|()| {
-                dreamvm_resources::blocking_pool::admit_tokio(Some(Arc::clone(&accounting))).ok()
+            let admission = prepared.ok().and_then(move |()| {
+                dreamvm_resources::blocking_pool::admit_tokio(Some(accounting)).ok()
             });
             let Some(admission) = admission else {
                 task.interp
