@@ -705,7 +705,9 @@ enum DraftKind<T> {
     },
 }
 
-/// Source-free selected delivery draft returned by the typed decoder.
+/// Selected delivery draft detached from the original root owner.
+///
+/// A draft may retain same-backing owners for selected child values.
 #[doc(hidden)]
 pub struct SelectedDeliveryDraft<T> {
     roles: Vec<OwnedTermRolePath>,
@@ -1049,7 +1051,12 @@ enum MetadataTask {
     },
     NodeValue {
         key: Atom,
-        value: MetadataValueSource,
+        value: OwnedTermRolePath,
+    },
+    #[cfg(feature = "selected-metadata-list-tail-cursor")]
+    NodeValueCursor {
+        key: Atom,
+        value: OwnedTerm,
     },
     PgList(OwnedTermRolePath),
     PgHead(OwnedTermRolePath),
@@ -1057,13 +1064,6 @@ enum MetadataTask {
     PgListCursor(OwnedTerm),
     #[cfg(feature = "selected-metadata-list-tail-cursor")]
     PgHeadCursor(OwnedTerm),
-}
-
-#[derive(Clone)]
-enum MetadataValueSource {
-    Path(OwnedTermRolePath),
-    #[cfg(feature = "selected-metadata-list-tail-cursor")]
-    Owned(OwnedTerm),
 }
 
 struct SelectedMetadata {
@@ -1141,16 +1141,13 @@ impl SelectedMetadata {
             | MetadataTask::PgList(path)
             | MetadataTask::PgHead(path) => Some(path.clone()),
             MetadataTask::NodeKey { key, .. } => Some(key.clone()),
-            MetadataTask::NodeValue { value, .. } => match value {
-                MetadataValueSource::Path(path) => Some(path.clone()),
-                #[cfg(feature = "selected-metadata-list-tail-cursor")]
-                MetadataValueSource::Owned(_) => None,
-            },
+            MetadataTask::NodeValue { value, .. } => Some(value.clone()),
             MetadataTask::NodeMap { .. } => None,
             #[cfg(feature = "selected-metadata-list-tail-cursor")]
             MetadataTask::NodeListCursor(_)
             | MetadataTask::NodePairCursor(_)
             | MetadataTask::NodeKeyCursor { .. }
+            | MetadataTask::NodeValueCursor { .. }
             | MetadataTask::PgListCursor(_)
             | MetadataTask::PgHeadCursor(_) => None,
         };
@@ -1174,10 +1171,9 @@ impl SelectedMetadata {
                     Some(read_metadata_root_header(key)?)
                 }
                 #[cfg(feature = "selected-metadata-list-tail-cursor")]
-                MetadataTask::NodeValue {
-                    value: MetadataValueSource::Owned(owner),
-                    ..
-                } => Some(read_metadata_root_header(owner)?),
+                MetadataTask::NodeValueCursor { value, .. } => {
+                    Some(read_metadata_root_header(value)?)
+                }
                 _ => unreachable!("metadata task without a source path has an owned cursor"),
             }
         };
@@ -1275,7 +1271,7 @@ impl SelectedMetadata {
                 {
                     next.push(MetadataTask::NodeValue {
                         key,
-                        value: MetadataValueSource::Path(value),
+                        value,
                     });
                 }
             }
@@ -1289,9 +1285,9 @@ impl SelectedMetadata {
                 {
                     let value_path = OwnedTermRolePath::root().tuple_field(1).map_err(storage)?;
                     let [value] = select_metadata_roles(&pair, [value_path])?;
-                    next.push(MetadataTask::NodeValue {
+                    next.push(MetadataTask::NodeValueCursor {
                         key: key_name,
-                        value: MetadataValueSource::Owned(value),
+                        value,
                     });
                 }
                 drop(key);
@@ -1335,18 +1331,55 @@ impl SelectedMetadata {
                                 NodeReasonDraft::ConnectionClosed
                             }
                             _ => {
-                                match value {
-                                    MetadataValueSource::Path(path) => {
-                                        let role = self.roles.len();
-                                        self.roles.push(path);
-                                        NodeReasonDraft::Foreign(role)
-                                    }
-                                    #[cfg(feature = "selected-metadata-list-tail-cursor")]
-                                    MetadataValueSource::Owned(reason) => {
-                                        NodeReasonDraft::ForeignOwned(reason)
-                                    }
-                                }
+                                let role = self.roles.len();
+                                self.roles.push(value);
+                                NodeReasonDraft::Foreign(role)
                             }
+                        })
+                    }
+                    _ => unreachable!("selected metadata key"),
+                }
+            }
+            #[cfg(feature = "selected-metadata-list-tail-cursor")]
+            MetadataTask::NodeValueCursor { key, value } => {
+                let MetadataKind::Node { info, .. } = &mut self.kind else {
+                    unreachable!("node metadata task");
+                };
+                match key.as_str() {
+                    "connection_id" => {
+                        info.connection_id = match header.unwrap() {
+                            EnvelopeHeader::Small(value) => u64::try_from(value).ok(),
+                            _ => None,
+                        }
+                    }
+                    "node_type" => {
+                        info.node_type = match header.unwrap() {
+                            EnvelopeHeader::Atom(atom) if atom.as_str() == "visible" => {
+                                Some(NodeType::Visible)
+                            }
+                            EnvelopeHeader::Atom(atom) if atom.as_str() == "hidden" => {
+                                Some(NodeType::Hidden)
+                            }
+                            _ => None,
+                        }
+                    }
+                    "nodedown_reason" => {
+                        info.reason = Some(match header.unwrap() {
+                            EnvelopeHeader::Atom(atom) if atom.as_str() == "disconnect" => {
+                                NodeReasonDraft::Disconnect
+                            }
+                            EnvelopeHeader::Atom(atom) if atom.as_str() == "net_tick_timeout" => {
+                                NodeReasonDraft::NetTickTimeout
+                            }
+                            EnvelopeHeader::Atom(atom)
+                                if atom.as_str() == "send_net_tick_failed" =>
+                            {
+                                NodeReasonDraft::SendNetTickFailed
+                            }
+                            EnvelopeHeader::Atom(atom) if atom.as_str() == "connection_closed" => {
+                                NodeReasonDraft::ConnectionClosed
+                            }
+                            _ => NodeReasonDraft::ForeignOwned(value),
                         })
                     }
                     _ => unreachable!("selected metadata key"),
@@ -1450,7 +1483,7 @@ fn select_metadata_roles<const N: usize>(
     roles: [OwnedTermRolePath; N],
 ) -> Result<[OwnedTerm; N], MetadataRejection> {
     let mut paths = Vec::new();
-    if paths.try_reserve_exact(N).is_err() {
+    if paths.try_reserve_exact(N).is_err() || paths.capacity() != N {
         return Err(MetadataRejection::Storage);
     }
     paths.extend(roles);
@@ -1589,7 +1622,7 @@ pub enum SelectedDeliveryProgress<T: Decode> {
     RoleSelectionFailed {
         /// Original source, paths, and typed rejection.
         failure: OwnedTermRoleSelectionFailure,
-        /// Source-free decoded delivery draft.
+        /// Draft detached from the original root owner, with any selected child owners retained.
         draft: SelectedDeliveryDraft<T>,
         /// Optional reply capability scope.
         scope: Option<ReplyScope>,
@@ -1600,8 +1633,8 @@ pub enum SelectedDeliveryProgress<T: Decode> {
     Ready {
         /// Decoded delivery.
         delivery: Delivery<T>,
-        /// Unselected original source to retire, when the delivery needed no
-        /// owned child role.
+        /// Original source left unselected by root-role selection. A selected
+        /// child owner in the delivery may still share its backing.
         retired_source: Option<OwnedTerm>,
         /// Work charged in the terminal slice.
         work_charged: usize,
