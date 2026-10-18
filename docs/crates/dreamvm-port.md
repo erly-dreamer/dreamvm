@@ -40,7 +40,7 @@ older event registration survives FDOPEN; restoring that old fd does not
 reselect output. Close then discards the original queued tail without closing
 or shutting down the donor. The complete original CONNECT differential now
 matches both readiness arms and cleanup. This does not qualify sticky linger,
-sendfile or kill flush policy, owned descriptor absence, or the remaining
+sendfile or kill flush policy, other owned-timeout transitions, or the remaining
 shared alarm and role transitions.
 
 The original cohort now polls selected output before current-role input. A
@@ -50,8 +50,9 @@ earlier timeout already consumed that token, its absent result settles in the
 same callback. Prebound Connecting timeout clears the same input buffer and
 ordinary output cohort, withdraws current selection, and preserves donor and
 Connecting state. Pending active publication or the original buffer loan must
-settle before this clear. Owned descriptor absence/reOPEN and complete retained
-multi-alarm mutation rules remain unfinished; no whole-role claim follows.
+settle before this clear. Owned Connecting-timeout cleanup and complete
+retained multi-alarm mutation rules remain unfinished; no whole-role claim
+follows.
 
 Canonical INET_REQ_ACCEPT operations retain the original TCP Resource,
 descriptor-local reference, caller generation, child admission and completion
@@ -1172,6 +1173,15 @@ reuse of the same Port and donor without its discarded logical tail. The active
 borrowed control qualifies once-only closed notification and the exit-on-close
 split: descriptor reuse when disabled, or normal Port exit with connected-owner
 unlink and surviving observer links when enabled. Both retain donor ownership.
+
+The passive owned timeout-close control also requires physical peer EOF after
+the exact accepted prefix, then raw FDOPEN and bidirectional reuse on that same
+Port. The original selection owner retains explicit descriptor absence without
+terminalizing the Resource or replacing the bank. Its completion deregisters
+the taken shared readiness backend before dropping the owned socket and waking
+old waits. Later FDOPEN installs borrowed readiness; old retired receipts cannot
+withdraw it, and wrapper close preserves the donor. Native sendfile lends the
+same source fence without changing its separate flush policy.
 
 Driver exit validates its prepared connected owner and surviving links under
 the same live-row mutex used by a selected ownership grant. Acceptance moves

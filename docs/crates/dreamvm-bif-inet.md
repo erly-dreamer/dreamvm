@@ -2330,7 +2330,7 @@ alarm reaching the same pending CONNECT after FDOPEN and infinity, with its
 exact original reference, pending old send reply, empty wrapper queue and
 complete donor cleanup. The passive borrowed timeout-close control below
 qualifies cohort revocation. Other alarm/role combinations,
-FORCE, sendfile and owned descriptor retirement remain open.
+FORCE, sendfile and other owned-timeout transitions remain open.
 Unused timer preparation retires at the original offloan publication frontier,
 without retaining capacity or notice credits behind blocked payload IO.
 
@@ -2354,5 +2354,23 @@ retain their original EOF and error behavior. The original scheduler close
 accepts its connected owner and surviving graph before publishing Closed, so
 an independently admitted controlling-process grant cannot retarget the
 accepted terminal. Descriptor-only closure keeps the original Live graph.
-Owned descriptor absence and other pending-role and active/exit combinations
-remain unqualified.
+The original passive owned timeout-close differential now qualifies physical
+fd release after the exact accepted prefix, followed by same-Port FDOPEN,
+bidirectional reuse and donor survival. Owned, borrowed and absent sources
+live in the original SocketSelection; Resource terminal closure is separate.
+A taken shared readiness backend deregisters before the owned fd drops, even
+when an old operation retains its Arc. Registration of an unregistered owned
+source preserves that same Arc. An absent source admits no read/write event.
+FDOPEN prepares new borrowed readiness before installing the replacement.
+
+Synchronous host callbacks lend their ordinal under the same selection loan
+as physical input/output. A retired original readiness source cannot target a
+later reopened descriptor, while live FDOPEN still preserves old-event input.
+Native sendfile and passive/connect retirement retain that original source
+capability, so stale completion or Drop cannot withdraw a new selection.
+The retirement receipt empties all custody before independently containing
+registration drop, fd close and the original waiter wakes. Its Drop settles
+abandoned custody too. The async descriptor future arms its source-retirement
+notification before polling the backend; no readiness loan crosses await.
+CLOSE_SENT remains lifetime-sticky across FDOPEN. Other pending-role,
+owned-active and active/exit combinations remain unqualified.

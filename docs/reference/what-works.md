@@ -238,6 +238,13 @@ notice. An ownership transfer already waiting at another process cannot
 retarget that accepted exit. When the timeout leaves the Port open, ownership
 can still transfer.
 
+On a passive owned TCP Port, `send_timeout_close` releases the physical
+socket. The peer receives the accepted physical prefix followed by EOF; the
+unsent driver tail is discarded. The same Port can then attach a borrowed
+connected descriptor through FDOPEN and exchange bytes again. Closing that
+wrapper leaves its donor usable. FDOPEN preserves the Port's existing
+once-only closed-notice state.
+
 A retained old writable event can complete CONNECT against the current
 FDOPEN descriptor. This can report `ok` even when `peername` still reports
 `enotconn`, matching OTP. Closing the wrapper discards its remaining queued
