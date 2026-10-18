@@ -317,7 +317,7 @@ fn resolve_registration_cost(
     (resolved.model, resolved.provenance)
 }
 
-/// Original OTP dispatch behavior consulted by saved-call activation only.
+/// Original OTP dispatch behavior for call entry and saved-call activation.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SavedCallDispatch {
@@ -739,8 +739,8 @@ impl BifTable {
 
     /// Inspect the original registered row, never a shared function address.
     ///
-    /// This private runtime contract is used only while refreshing saved-call
-    /// dispatch. A yield export remains an ordinary export at dynamic sites.
+    /// This private runtime contract selects original call-entry debits and
+    /// saved-call dispatch. A yield export remains ordinary at dynamic sites.
     #[doc(hidden)]
     pub fn saved_call_dispatch(&self, bif: BifRef) -> Option<SavedCallDispatch> {
         if let Some(entry) = self.entry_view(bif) {
