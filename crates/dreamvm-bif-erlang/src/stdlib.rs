@@ -4247,7 +4247,6 @@ pub fn bif_fun_info_2_selected<'call>(
             .map_err(crate::arith::selected_projection_exception)?
             .ok_or(ExceptionSpec::Badarg)?;
         let local = metadata.kind() == dreamvm_term::FunKind::Local;
-        let undefined = SelectedFunInfoValue::Atom(erly_symbols::Atom::known("undefined"));
         let value = match item.as_str() {
             "type" => SelectedFunInfoValue::Atom(erly_symbols::Atom::known(if local {
                 "local"
@@ -4285,9 +4284,11 @@ pub fn bif_fun_info_2_selected<'call>(
             "refc" if local => SelectedFunInfoValue::Small(1),
             "new_uniq" if local => match metadata.new_uniq().copied() {
                 Some(digest) => SelectedFunInfoValue::Digest(digest),
-                None => undefined,
+                None => SelectedFunInfoValue::Atom(erly_symbols::Atom::known("undefined")),
             },
-            "index" | "uniq" | "new_index" | "pid" | "refc" | "new_uniq" => undefined,
+            "index" | "uniq" | "new_index" | "pid" | "refc" | "new_uniq" => {
+                SelectedFunInfoValue::Atom(erly_symbols::Atom::known("undefined"))
+            }
             _ => return Err(ExceptionSpec::Badarg),
         };
         Ok::<_, ExceptionSpec>((item, value))
