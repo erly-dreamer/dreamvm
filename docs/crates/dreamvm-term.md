@@ -535,11 +535,15 @@ Callable arity and metadata projections borrow their term view's original
 published-source witness when present. Standalone views open the same reader;
 each projection retains its current-reference, liveness and payload checks.
 Arity classification still precedes metadata-dependent dispatch and exceptions.
-A callable environment projection likewise lends one immutable source for the
+The bulk callable-environment projection lends one immutable source for the
 fun and every captured child, qualifying each selected direct coordinate or
 cold record without scanning unrelated entries. It validates the exact output
 length and all children before copying any root, then drops the reader at the
-call boundary.
+call boundary. The indexed selected-child projection uses the same owner
+qualification but checks only the requested environment index and child; it
+writes the output slot only after those checks succeed. It does not validate
+unselected siblings or stand in for the bulk projection when a caller needs
+the complete environment.
 
 Direct lexical semantic pairs requalify their canonical roots on each advance.
 The yielding scheduler comparison uses one scoped root-bank loan over the same

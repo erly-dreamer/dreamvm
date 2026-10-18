@@ -475,6 +475,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "cons_ops_test",
     // Fun-call opcode coverage.
     "fun_call_test",
+    // Fixed-work real closure environment serialization for selected ETF
+    // projection. Source: sources/term_to_binary_fun_environment_test.erl.
+    "term_to_binary_fun_environment_test",
     // Wire-decoded fun apply: a closure round-tripped through
     // term_to_binary/binary_to_term then applied (the `erpc:call(Peer, Fun)`
     // resolution fix).
