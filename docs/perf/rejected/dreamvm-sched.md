@@ -805,3 +805,87 @@ or displaced equality checks occur often enough to repay the multiply on
 successful lookups, or a different cheaper finalizer qualifies on the same
 consumer. Preserve separate successful-hit and same-VM miss/churn evidence;
 do not infer natural weights from message counts or a bare-`HashMap` probe.
+
+## Skip RECEIVE route snapshots for message-free Port reads
+
+**Idea:** In `ProcessKernel::prepare_port_command_input`, skip the RECEIVE
+route lookup when the original Port-read readiness input carries no message.
+The candidate changed the private route factory from a concrete trace class to
+`Option<SelectedPortTraceClass>` and queried only for `Some`; message-bearing
+RECEIVE and SCHEDULE route handling stayed on their existing paths.
+
+**Verdict:** inconclusive. The SEND workload's small instruction reduction did
+not establish a CPU or cycle benefit, while its paired task-clock median moved
+against the candidate. The no-session row also remained inside measurement
+noise. Keep the concrete-class factory and unconditional RECEIVE lookup. This
+rejects the measured optional-class implementation; it does not close the
+underlying F-0298 opportunity.
+
+**Evidence:** Measured on 2026-10-18 on an Intel Core Ultra 9 285HX running
+Linux 7.2.2. Both peers built the same owning `dreamvm-sched` release bench,
+`host_op_capture`, with default features plus `host-op-capture-bench`; the
+candidate added only the direct-crate
+`port-read-no-message-receive-snapshot` feature. The captured Cargo graph had
+384 library artifacts in each peer, with `dreamvm_sched` at opt-level 3,
+debug info 0, assertions and overflow checks disabled, `test=false`, and no
+test-observability feature. Both builds used the same 462-record compiler
+artifact capture and the same harness-free bench target.
+
+Each invocation ran one owning Scheduler and 1,024 four-byte big-endian
+commands to a real `/bin/cat` Port, checking every full echoed payload. The
+no-session row used `DREAM_HOST_CAPTURE_PORT_TRACE=none`; the SEND row used
+`send` and checked each corresponding trace receipt. Both used
+`DREAM_HOST_CAPTURE_TOTAL=1024`, `DREAM_HOST_CAPTURE_PEER_TOTAL=1`,
+`DREAM_HOST_CAPTURE_CPUS=2`, and `LC_ALL=C`. Each measured phase had two warm
+runs, seven A/A pairs, then seven A/B pairs. The no-session row has seven A/B
+pairs; SEND combines two phases for fourteen A/B pairs. The 90 run records
+across those three phases comprise 84 measured invocations and six warmups;
+all were retained, with no timing exclusions. The host
+observer collected 312 one-second samples; no Cargo or nextest ran during the
+measurements, and recorded PSI and steal were zero. Those observations do not
+attribute the measured deltas to any host condition.
+
+Positive deltas mean the candidate cost more. Arm-median ratio compares the
+candidate and baseline medians; paired delta is the median of the pairwise
+percent changes. Intervals are 95% paired bootstrap intervals.
+
+| Trace mode | A/B pairs | Counter | Arm-median ratio % | Paired median % | Paired 95% interval % |
+| --- | ---: | --- | ---: | ---: | ---: |
+| none | 7 | instructions | +0.0064 | +0.1111 | [-0.9537, +0.3574] |
+| none | 7 | cycles | -0.7406 | +0.5182 | [-1.3377, +1.6643] |
+| none | 7 | task-clock | -2.7170 | +0.8901 | [-3.1618, +7.7643] |
+| SEND | 14 | instructions | -0.0853 | -0.0876 | [-0.4059, -0.0026] |
+| SEND | 14 | cycles | +0.2424 | +0.4754 | [-0.0856, +0.7784] |
+| SEND | 14 | task-clock | +0.3468 | +1.7343 | [-1.2340, +4.6932] |
+
+The SEND A/A paired control was +1.5716% task-clock and -0.2110% cycles; it
+is context and is not subtracted from the A/B result. The RECEIVE and
+RECEIVE-plus-`running_ports` fixture modes added during the experiment did not
+qualify against pinned OTP and were removed; they are not measured controls.
+The supported none and SEND exact-output controls passed for both peers. No
+allocation or RSS result was collected, and none is claimed.
+
+**Source:** The removed candidate made the message-free class optional and
+skipped the lookup:
+
+```rust
+class: Option<SelectedPortTraceClass>,
+if let Some(class) = class {
+    match sessions.selected_port_trace_routes(&identity, &domain, class) {
+        Ok(routes) => prepared.storage[0].routes = Some(routes),
+        Err(_) => return Err(Some(prepared)),
+    }
+}
+let receive_class = message
+    .is_some()
+    .then_some(SelectedPortTraceClass::Receive);
+```
+
+The retained implementation accepts a concrete `SelectedPortTraceClass` and
+always calls `selected_port_trace_routes`. The owning `host_op_capture`
+PortRead consumer keeps its supported no-session and SEND controls.
+
+**Reopen when:** A source-backed Port-read workload supports the relevant
+trace modes and a simpler implementation demonstrates a repeatable CPU or
+cycle benefit against the concrete-class lookup without weakening refusal or
+route semantics.

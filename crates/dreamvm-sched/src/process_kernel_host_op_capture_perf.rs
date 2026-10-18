@@ -217,8 +217,6 @@ pub(crate) fn run_from_env() {
         (work == Work::PortRead).then(|| match read("DREAM_HOST_CAPTURE_PORT_TRACE").as_str() {
             "none" => 0,
             "send" => 1,
-            "receive" => 2,
-            "receive-schedule" => 3,
             other => panic!("unknown port read trace mode: {other}"),
         });
     let total: usize = read("DREAM_HOST_CAPTURE_TOTAL").parse().unwrap();
@@ -318,7 +316,6 @@ pub(crate) fn run_from_env() {
                 start.recv_timeout(DEADLINE).unwrap();
                 let before = scheduler.logical_slot_clock;
                 let mut service_polls = 0;
-                let mut port_trace_counts = None;
                 let digest = match work {
                     Work::Empty => {
                         let restore = Cell::new(false);
@@ -368,33 +365,11 @@ pub(crate) fn run_from_env() {
                             &diagnostic,
                             None,
                         );
-                        match (port_trace_mode.unwrap(), &result) {
-                            (0 | 1, erly_etf::Term::Integer(count)) => {
-                                assert_eq!(*count, total as i32);
-                            }
-                            (0 | 1, erly_etf::Term::SmallInteger(count)) => {
-                                assert_eq!(usize::from(*count), total);
-                            }
-                            (2 | 3, erly_etf::Term::Tuple(items)) => {
-                                assert_eq!(items.len(), 4, "the fixture returns trace counts");
-                                let count = term_usize(&items[0]);
-                                let receives = term_usize(&items[1]);
-                                let schedule_ins = term_usize(&items[2]);
-                                let schedule_outs = term_usize(&items[3]);
-                                assert_eq!(count, total, "exact Port echo receipts");
-                                assert_eq!(receives, total, "exact Port RECEIVE messages");
-                                assert_eq!(schedule_ins, schedule_outs, "balanced SCHEDULE events");
-                                if port_trace_mode == Some(2) {
-                                    assert_eq!(schedule_ins, 0, "receive-only mode");
-                                } else {
-                                    assert!(schedule_ins > 0, "active Port SCHEDULE events");
-                                }
-                                port_trace_counts = Some((receives, schedule_ins, schedule_outs));
-                            }
-                            (_, other) => panic!(
-                                "the real Port echo/trace consumer returns the expected count shape: {other:?}"
-                            ),
-                        }
+                        assert!(
+                            matches!(result, erly_etf::Term::Integer(count) if count == total as i32)
+                                || matches!(result, erly_etf::Term::SmallInteger(count) if usize::from(count) == total),
+                            "the real Port echo/trace consumer returns its exact fixed count: {result:?}"
+                        );
                         format!("owner=0:port-command-echo-receipts={total}")
                     }
                 };
@@ -417,7 +392,7 @@ pub(crate) fn run_from_env() {
                 // No sibling drops its original routing receivers while another
                 // producer or peer is still completing actual service.
                 start.recv_timeout(DEADLINE).unwrap();
-                (digest, slots, service_polls, port_trace_counts)
+                (digest, slots, service_polls)
             }));
         }
         drop(report);
@@ -448,43 +423,22 @@ pub(crate) fn run_from_env() {
     if let Some(trace_mode) = port_trace_mode {
         println!(
             "port_trace_mode={}",
-            match trace_mode {
-                0 => "none",
-                1 => "send",
-                2 => "receive",
-                3 => "receive-schedule",
-                _ => unreachable!("validated port trace mode"),
-            }
+            if trace_mode == 0 { "none" } else { "send" }
         );
     }
     println!(
         "slots_and_service_polls={:?}",
         results
             .iter()
-            .map(|(_, slots, polls, _)| (*slots, *polls))
-            .collect::<Vec<_>>()
-    );
-    println!(
-        "port_trace_counts={:?}",
-        results
-            .iter()
-            .map(|(_, _, _, counts)| *counts)
+            .map(|(_, slots, polls)| (*slots, *polls))
             .collect::<Vec<_>>()
     );
     println!(
         "work_digest={}",
         results
             .iter()
-            .map(|(digest, _, _, _)| digest.as_str())
+            .map(|(digest, _, _)| digest.as_str())
             .collect::<Vec<_>>()
             .join(";")
     );
-}
-
-fn term_usize(term: &erly_etf::Term) -> usize {
-    match term {
-        erly_etf::Term::Integer(value) => usize::try_from(*value).expect("nonnegative trace count"),
-        erly_etf::Term::SmallInteger(value) => usize::from(*value),
-        other => panic!("trace count must be a small integer: {other:?}"),
-    }
 }
