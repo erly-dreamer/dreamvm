@@ -266,3 +266,181 @@ explicit boundary, two-sided conversion, retained-index, drain/reuse, and
 post-burst controls. The broader repeated-scan finding remains genuine; this
 measurement rejects the 8/2 policy, not keyed storage or every possible
 hysteresis policy.
+
+
+## Uniform indexed distribution-link set
+
+**Idea:** Replace the per-peer ordered `Vec<(DreamPid, ErlPid)>` in
+`DistLinkTable` with an insertion-ordered `IndexSet` of exact local/remote
+PID pairs. The index targets repeated membership and position scans, but
+makes the indexed representation unconditional even for empty and tiny
+tables.
+
+**Verdict:** `slower` for empty lookup and singleton/eight-entry lookup
+and steady mutation workloads; reject the uniform-default candidate. The
+empty no-op and short cohort-drain rows are uncertain, while the 64- and
+1024-entry rows show substantial gains. This is not an application-wide
+performance verdict and does not close the broader repeated-scan finding.
+
+**Evidence:** Measured on 2026-10-18 against the then-current ordered-Vec
+implementation. Both arms used Cargo default features; the candidate
+added only the direct `dreamvm-distribution/indexed-dist-links` feature.
+The ordinary artifact graphs each contained 180 artifacts and 158
+library/proc-macro records: 118 libraries at opt-level 3, 29 libraries
+at opt-level 0, and 11 proc macros at opt-level 0. Production DREAM
+libraries were opt-level 3 and `test=false`; test-observability,
+fault-injection, and diagnostic features were absent. Erasing the
+candidate feature made the complete artifact counters equal across
+arms. The benchmark target itself uses the normal bench profile.
+
+The peers were built with:
+
+```text
+CARGO_BUILD_JOBS=2 cargo build --release --locked -p dreamvm-distribution --bench dist_link_table --message-format=json
+CARGO_BUILD_JOBS=2 cargo build --release --locked -p dreamvm-distribution --bench dist_link_table --features indexed-dist-links --message-format=json
+```
+
+The maintained `harness = false` `dist_link_table` consumer ran on an
+Intel Core Ultra 9 285HX, x86-64 Linux 7.2.2-arch1-1 with glibc 2.44;
+`perf` was 7.2.2-1. The command was pinned to CPU 2 and a separate host observer
+used CPU 3. Each of the 20 rows combines a population of 0, 1, 8, 64, or
+1024 with `lookup`, `stable-middle`, `swap-exit`, or `cohort-drain`.
+Lookup, stable-middle, and swap-exit run 4096 rounds; cohort-drain
+walks the seeded local-owner cohorts once. Setup, seeding, complete
+operation checks, expected-order maintenance, final full-order digest,
+and output formatting are included in the measured child command. The
+controls validate duplicate insertion, hits/misses and transient pairs,
+stable removal/reinsertion order, exact exit-message identities and
+swap-removal order, and full cohort drain. All 40 arm invocations exited
+successfully with empty stderr and exact full expected output; semantic
+fields and complete order digests matched. Table size and feature labels
+are intentionally arm-specific. This measures the owning public table
+consumer, not `PeerConnection`, a network path, or an application.
+
+The fixed comparison used two warm calls followed by seven A/A and seven
+interleaved A/B pairs per block. The initial and one extra seven-pair
+block were pooled for 13 rows; the other seven rows remain at seven
+pairs. This produced 33 blocks, 990 raw records, 924 measured records, 66
+warm records, 231 A/A pairs, and 231 A/B pairs. No records were excluded.
+A/A is reported
+separately and never subtracted from A/B. For A/B, the paired value is
+the median of per-pair `100 * (B/A - 1)`; absolute arm medians are shown
+alongside it. The CPU interval is a paired 95% percentile bootstrap
+from 20,000 resamples with seed 20261018. Instructions and cycles are
+userspace counters; task-clock is whole-command milliseconds. Each row
+used the fixed comparison command:
+
+```text
+python3 perf-fixed-compare.py --baseline <A ELF> --candidate <B ELF> --cpu 2 --reps 7 --output <result.json> --env TMPDIR=<slot-on-disk-scratch> -- <population> <workload>
+```
+
+The host observer recorded 69 samples. CPU 2 steal deltas were zero;
+CPU PSI `some avg10` stayed at 0.00, one-minute load ranged from 0.08
+to 0.39, and observed CPU 2 frequency ranged from 800,000 to
+5,369,279 kHz. Sampling was every 250 ms, and short phases usually had
+only two samples, so this cannot exclude unobserved activity or attribute
+differences causally to host load.
+
+The table gives A/B absolute medians as `instructions / cycles /
+task-clock ms`, followed by paired A/B changes and the paired CPU 95%
+interval. Negative values favor the IndexSet candidate.
+
+| Population / workload | N pairs | A medians (I / C / ms) | B medians (I / C / ms) | A/B paired Δ% (I / C / ms) | CPU 95% interval |
+| --- | ---: | --- | --- | --- | --- |
+| 0 / lookup | 14 | 1,671,575 / 1,151,382 / 0.42 | 4,318,257.5 / 1,767,171.5 / 0.55 | +158.337003 / +53.444010 / +28.587635 | +25.000000 to +35.714286 |
+| 0 / stable-middle | 14 | 331,282.5 / 441,279 / 0.28 | 331,423 / 444,568 / 0.285 | +0.050892 / +1.199350 / +0.000000 | +0.000000 to +3.703704 |
+| 0 / swap-exit | 14 | 331,582.5 / 446,672 / 0.285 | 331,737.5 / 458,566.5 / 0.29 | +0.034356 / +4.481560 / +0.000000 | +0.000000 to +5.357143 |
+| 0 / cohort-drain | 14 | 332,609 / 444,322.5 / 0.29 | 332,961.5 / 453,567 / 0.29 | +0.093201 / +2.243875 / +3.390805 | -1.724138 to +6.896552 |
+| 1 / lookup | 14 | 3,203,237.5 / 1,680,750.5 / 0.53 | 12,145,754 / 3,393,602.5 / 0.85 | +279.181812 / +102.146708 / +60.744235 | +59.052975 to +63.461538 |
+| 1 / stable-middle | 14 | 1,518,820 / 1,248,147 / 0.45 | 4,125,296 / 1,830,257 / 0.55 | +171.608356 / +46.655075 / +23.333333 | +18.750000 to +28.888889 |
+| 1 / swap-exit | 14 | 4,607,543 / 3,047,646 / 0.79 | 7,123,673 / 3,634,494 / 0.9 | +54.607795 / +18.701591 / +14.646219 | +10.714286 to +16.883117 |
+| 1 / cohort-drain | 14 | 335,133 / 447,249 / 0.285 | 336,566.5 / 461,284 / 0.295 | +0.404471 / +4.090070 / +3.448276 | +0.000000 to +6.896552 |
+| 8 / lookup | 14 | 5,711,527.5 / 1,871,530 / 0.56 | 18,633,293.5 / 4,306,775.5 / 1.04 | +226.246142 / +130.301814 / +85.584416 | +80.560777 to +89.090909 |
+| 8 / stable-middle | 14 | 3,298,362.5 / 1,371,272.5 / 0.47 | 9,333,757.5 / 2,562,681 / 0.705 | +182.986514 / +86.540949 / +49.468085 | +44.215426 to +54.347826 |
+| 8 / swap-exit | 14 | 5,481,631 / 3,111,808 / 0.805 | 9,559,099.5 / 4,077,201 / 1 | +74.384099 / +30.195484 / +23.313761 | +19.277108 to +25.000000 |
+| 8 / cohort-drain | 14 | 350,239 / 468,682 / 0.29 | 357,555.5 / 477,026.5 / 0.31 | +2.051822 / +2.261638 / +1.666667 | +0.000000 to +10.344828 |
+| 64 / lookup | 7 | 25,262,540 / 8,393,075 / 1.84 | 19,035,726 / 4,571,246 / 1.1 | -24.649293 / -45.904610 / -39.226519 | -43.085106 to -38.121547 |
+| 64 / stable-middle | 7 | 17,511,671 / 4,983,314 / 1.18 | 15,712,794 / 3,547,249 / 0.91 | -10.271529 / -27.669203 / -21.929825 | -22.881356 to -16.521739 |
+| 64 / swap-exit | 7 | 11,556,222 / 4,586,135 / 1.1 | 9,961,776 / 4,169,029 / 1.03 | -13.795339 / -9.004910 / -8.108108 | -8.695652 to -3.738318 |
+| 64 / cohort-drain | 14 | 491,528.5 / 534,976.5 / 0.31 | 511,248.5 / 565,954.5 / 0.325 | +4.059917 / +6.061026 / +4.737903 | +0.000000 to +8.333333 |
+| 1024 / lookup | 7 | 368,435,991 / 114,802,907 / 21.87 | 25,865,189 / 7,008,729 / 1.6 | -92.979742 / -93.876955 / -92.645698 | -92.775492 to -92.542844 |
+| 1024 / stable-middle | 7 | 267,774,314 / 78,015,895 / 14.94 | 108,946,783 / 27,395,609 / 5.43 | -59.313953 / -64.884580 / -63.654618 | -65.335139 to -57.648631 |
+| 1024 / swap-exit | 7 | 123,714,171 / 39,547,222 / 7.9 | 16,790,700 / 6,562,681 / 1.55 | -86.427825 / -83.382028 / -80.303030 | -80.636943 to -80.253165 |
+| 1024 / cohort-drain | 7 | 10,892,059 / 4,209,419 / 1.06 | 2,992,409 / 1,977,775 / 0.63 | -72.527483 / -53.129608 / -40.000000 | -42.201835 to -38.679245 |
+
+
+The separate A/A table uses the same units and reports both labeled
+arm medians and paired effects. These calibration pairs are not
+subtracted from A/B.
+
+| Population / workload | N pairs | A/A A medians (I / C / ms) | A/A B-labeled medians (I / C / ms) | A/A paired Δ% (I / C / ms) |
+| --- | ---: | --- | --- | --- |
+| 0 / lookup | 14 | 1,671,664 / 1,163,812 / 0.43 | 1,671,645.5 / 1,142,343 / 0.43 | -0.000269 / -1.276605 / +0.000000 |
+| 0 / stable-middle | 14 | 331,264 / 462,510 / 0.3 | 331,231 / 457,581 / 0.305 | -0.035585 / -0.867811 / +0.000000 |
+| 0 / swap-exit | 14 | 331,428.5 / 442,325 / 0.28 | 331,349 / 439,314 / 0.28 | -0.001961 / -1.318068 / +0.000000 |
+| 0 / cohort-drain | 14 | 332,617 / 436,976.5 / 0.285 | 332,368.5 / 437,254.5 / 0.28 | -0.085837 / -0.053524 / +0.000000 |
+| 1 / lookup | 14 | 3,203,280 / 1,669,125.5 / 0.525 | 3,203,194.5 / 1,660,130 / 0.525 | -0.003231 / -0.776129 / +0.000000 |
+| 1 / stable-middle | 14 | 1,518,989.5 / 1,256,545.5 / 0.44 | 1,519,132 / 1,246,407.5 / 0.44 | +0.008262 / -0.760769 / +0.000000 |
+| 1 / swap-exit | 14 | 4,607,462 / 3,032,475.5 / 0.79 | 4,607,446.5 / 3,034,511.5 / 0.795 | -0.000098 / -0.158795 / -0.602410 |
+| 1 / cohort-drain | 14 | 335,096 / 444,186.5 / 0.28 | 334,953.5 / 443,928 / 0.285 | -0.044161 / -0.343445 / +0.000000 |
+| 8 / lookup | 14 | 5,711,586 / 1,879,123 / 0.56 | 5,711,739 / 1,871,556.5 / 0.565 | +0.002364 / -0.385888 / +0.877193 |
+| 8 / stable-middle | 14 | 3,298,308.5 / 1,356,636 / 0.47 | 3,298,353 / 1,350,090.5 / 0.46 | +0.002213 / -0.660645 / -2.105496 |
+| 8 / swap-exit | 14 | 5,481,615.5 / 3,118,047 / 0.81 | 5,481,780.5 / 3,105,727 / 0.815 | +0.001432 / +0.051740 / +1.242284 |
+| 8 / cohort-drain | 14 | 350,370 / 459,490 / 0.29 | 350,559 / 456,991.5 / 0.29 | +0.026843 / -0.212913 / -1.666667 |
+| 64 / lookup | 7 | 25,262,491 / 8,357,217 / 1.82 | 25,262,626 / 8,355,401 / 1.8 | +0.000586 / +0.313333 / -0.552486 |
+| 64 / stable-middle | 7 | 17,511,311 / 4,983,410 / 1.19 | 17,511,527 / 4,998,316 / 1.17 | +0.001159 / +0.230425 / -1.680672 |
+| 64 / swap-exit | 7 | 11,556,276 / 4,595,276 / 1.1 | 11,556,239 / 4,569,116 / 1.1 | -0.000320 / -0.474553 / +0.000000 |
+| 64 / cohort-drain | 14 | 491,343.5 / 533,228 / 0.315 | 491,437.5 / 528,447 / 0.305 | +0.000405 / -0.539622 / -3.128055 |
+| 1024 / lookup | 7 | 368,435,948 / 113,016,196 / 21.87 | 368,436,214 / 112,994,782 / 21.89 | +0.000054 / -0.230324 / +0.045641 |
+| 1024 / stable-middle | 7 | 267,774,223 / 77,899,384 / 14.92 | 267,774,189 / 78,005,820 / 14.97 | +0.000064 / +0.397121 / +0.398671 |
+| 1024 / swap-exit | 7 | 123,713,894 / 39,422,428 / 7.85 | 123,713,905 / 39,350,346 / 7.88 | +0.000048 / -0.161186 / -0.764331 |
+| 1024 / cohort-drain | 7 | 10,891,904 / 4,208,541 / 1.06 | 10,892,068 / 4,210,952 / 1.06 | -0.001570 / +0.103752 / +0.000000 |
+
+
+The costs are not confined to one operation: empty, singleton, and
+eight-entry lookup increased task-clock by 28.587635%, 60.744235%, and
+85.584416%, respectively, while the 64- and 1024-entry lookup rows
+decreased by 39.226519% and 92.645698%. Stable-middle and swap-exit
+follow the same broad small-versus-large split. Cohort-drain is a
+separate case: it rose by 1.666667% at eight and 4.737903% at 64, but
+fell by 40.000000% at 1024. The empty/singleton cohort drains are short
+and their CPU intervals include zero. The component rows do not establish
+how often an application has each number of links, so they do not support
+an aggregate application-speed claim.
+
+The table reports 24 bytes for the Vec-backed `DistLinkTable` and 72
+bytes for the indexed representation: a +48-byte inline increase,
+including when empty. The reported 56 logical bytes per link describe
+the pair type and are not a measurement of allocated heap, spare
+capacity, total memory, or RSS.
+
+**Source:** The baseline stores exact `(local_pid, remote_pid)` pairs in
+a Vec. Insert is idempotent by a linear exact-pair scan;
+`try_reserve_insert` checks membership then reserves before
+`insert_prepared` publishes, preserving the existing refusal boundary.
+`remove` and `remove_local` use stable `retain`; `take_exit` finds the
+pair and uses `swap_remove`, so the last entry fills the removed slot.
+The candidate uses an `IndexSet` and a borrowed `LinkPairRef` whose hash
+stream matches the stored tuple and whose equality checks both canonical
+PID identities. Its `try_reserve_insert` uses `IndexSet::try_reserve(1)`
+before the caller publishes the relation; the feature-selected reserve error
+is still returned before publication. `insert_prepared` rechecks for a
+duplicate before inserting. `remove` uses `shift_remove` for stable unlink,
+`remove_local` uses `retain`, and `take_exit` uses `swap_take` to preserve
+the baseline swap-removal order. The ordinary functional run did not inject
+allocator reservation failure, so this refusal contract is established by
+source inspection, not a fault-injection result. The named table controls
+are `lookup`, `stable-middle`, `swap-exit`, and `cohort-drain`; the focused
+source ordering control is
+`link_table_preserves_stable_and_swap_removal_order`. The default
+implementation remains Vec-backed and this private candidate has no facade
+forwarding.
+
+**Reopen when:** A separately reviewed bounded small-table policy is
+ready with explicit empty/singleton and tiny-table controls, a real
+small-to-large transition, large-cohort work, and drain/reuse behavior.
+That candidate must preserve exact pair identity, reserve-before-publish
+refusal, stable unlink/local-retirement order, and swap-exit order; it
+must price its own representation and transition costs. This entry
+rejects the uniform IndexSet default, not the broader repeated-scan
+finding or every future policy.
