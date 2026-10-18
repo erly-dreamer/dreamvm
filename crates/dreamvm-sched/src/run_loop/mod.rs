@@ -7875,10 +7875,6 @@ impl Scheduler {
                                 | InterpError::PutRecordMaterializationRequested { .. }
                                 | InterpError::ModuleInfoMaterializationRequested { .. }),
                             ) => {
-                                let diagnostic = std::env::var_os("DREAM_DEBUGGER_DIAGNOSTIC").is_some();
-                                if diagnostic {
-                                    eprintln!("DEBUGGER simple source pid={:?} ip={} fcalls={} error={error:?}", task.interp.pid, task.interp.ip, task.interp.fcalls);
-                                }
                                 let request = selected_simple_materialization_request(error);
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
@@ -7894,9 +7890,6 @@ impl Scheduler {
                                     request,
                                 ) {
                                     PendingResidentMaterializationAttempt::Installed => {
-                                        if diagnostic {
-                                            eprintln!("DEBUGGER simple installed pid={:?} ip={} fcalls={}", task.interp.pid, task.interp.ip, task.interp.fcalls);
-                                        }
                                         continue;
                                     }
                                     PendingResidentMaterializationAttempt::Retry(request) => {

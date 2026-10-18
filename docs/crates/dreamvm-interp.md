@@ -2536,6 +2536,12 @@ before exposing those registers. Hibernate's visible `M,F,Args` context can be
 reconstructed from its original target generation and retained argument roots;
 it must not be replaced by the target's argument prefix alone.
 
+The reduction-budget check does not interrupt zero-cost straight-line
+instructions after their selected preparation work. They reach the original
+next charged operation, call admission or restored Return continuation.
+Charged send/custom-op checks and the independent pressure and instruction
+limits retain their existing stop behavior.
+
 The suspended-inspection prototype retains a BEAM call's unfinished entry
 hooks only after its original trace, frame and target-IP transition commits.
 The retained continuation owns the exact admitted generation and argument
