@@ -2531,7 +2531,19 @@ impl Scheduler {
     }
 
     fn retire_arrival_notice(&mut self, notice: dreamvm_process::ArrivalWakeNotice) {
+        let target = notice.route().key().pid().clone();
         let retired = notice.retire_for_shutdown();
+        if retired.is_empty() {
+            return;
+        }
+        // Signals that arrived after the target stopped listening still owe
+        // their sender a noproc DOWN, EXIT, or unlink acknowledgement.
+        let (retired, settled) = self.kernel.with_resident_owner(|owner| {
+            dreamvm_process::settle_retired_staged_relationships(owner, &target, retired)
+        });
+        if let Err(incident) = settled {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
         if retired.is_empty() {
             return;
         }

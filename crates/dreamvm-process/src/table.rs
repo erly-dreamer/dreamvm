@@ -9003,6 +9003,141 @@ fn commit_selected_owner_exit_publication(
     }
 }
 
+/// Answer the relationship signals among `entries` that arrived for `target`
+/// after it could no longer act on them, and return the rest untouched.
+///
+/// OTP handles a late signal on an exiting or terminated process the same way
+/// as one queued at exit (`erl_proc_sig_queue.c`, signal-queue cleanup in
+/// `erts_proc_sig_handle_exit`): a monitor gets a `noproc` DOWN, a link gets a
+/// `noproc` exit signal, an unlink gets its acknowledgement, and a demonitor
+/// or unlink acknowledgement needs no reply. Dropping them leaves the sender
+/// waiting for a DOWN or EXIT that never comes.
+#[doc(hidden)]
+pub fn settle_retired_staged_relationships(
+    owner: &mut impl ResidentOwner,
+    target: &Pid,
+    entries: Vec<crate::StagedEntry>,
+) -> (Vec<crate::StagedEntry>, std::thread::Result<()>) {
+    let mut rest = Vec::new();
+    let mut first = None;
+    for entry in entries {
+        match entry.retire_selected_relationship() {
+            Ok(relationship) => {
+                answer_retired_relationship(owner, target, relationship, &mut first);
+            }
+            Err(entry) => rest.push(entry),
+        }
+    }
+    (rest, first.map_or(Ok(()), Err))
+}
+
+fn answer_retired_relationship(
+    owner: &mut impl ResidentOwner,
+    target: &Pid,
+    relationship: crate::inbox::SelectedQueuedExitRelationship,
+    first: &mut Option<Box<dyn std::any::Any + Send>>,
+) {
+    use crate::inbox::SelectedQueuedExitRelationship as Relationship;
+    let identity_domain = owner.state().identity_domain().clone();
+    let noproc = || {
+        let mut roles = OwnedTermCohort::reserve_exact_storage(1).ok()?;
+        roles.push(OwnedTerm::portable_atom(Atom::known("noproc")));
+        OwnedTermCohort::from_preallocated(roles).ok()
+    };
+    let (observer, recipe) = match relationship {
+        Relationship::Monitor {
+            ref_id,
+            by,
+            registered_name,
+        } => {
+            if by.local_parts(&identity_domain).is_none() {
+                let pending = PendingDistRelationshipNoproc::Monitor {
+                    local: target.clone(),
+                    watcher: by,
+                    ref_: ref_id,
+                };
+                if let Ok(prepared) = owner.state().prepare_dist_relationship_noproc(pending) {
+                    owner.state_mut().commit_dist_relationship_noproc(prepared);
+                }
+                return;
+            }
+            let object = registered_name.map_or_else(
+                || crate::MonitorObject::Pid(target.clone()),
+                |name| crate::MonitorObject::Name {
+                    name,
+                    node: AtomIndex::pack(owner.state().local_node().clone(), 0, 0),
+                },
+            );
+            let Some(roles) = noproc() else { return };
+            let Ok(recipe) = crate::ResidentSignalPublicationRecipe::down(ref_id, object, roles)
+            else {
+                return;
+            };
+            (by, recipe)
+        }
+        Relationship::Link { from } => {
+            if from.local_parts(&identity_domain).is_none() {
+                let pending = PendingDistRelationshipNoproc::Link {
+                    local: target.clone(),
+                    remote: from,
+                };
+                if let Ok(prepared) = owner.state().prepare_dist_relationship_noproc(pending) {
+                    owner.state_mut().commit_dist_relationship_noproc(prepared);
+                }
+                return;
+            }
+            let Some(roles) = noproc() else { return };
+            let Ok(recipe) = crate::ResidentSignalPublicationRecipe::abnormal_exit(
+                target.clone(),
+                roles,
+                None,
+                true,
+                false,
+                false,
+            ) else {
+                return;
+            };
+            (from, recipe)
+        }
+        Relationship::Unlink { from, id } => {
+            if from.local_parts(&identity_domain).is_none() {
+                return;
+            }
+            let Ok(route) = owner.state().prepare_resident_delivery_route(&from) else {
+                return;
+            };
+            let Some(route) = route else { return };
+            let Ok(batch) =
+                crate::inbox::PreparedResidentSignalBatch::try_identity(Signal::UnlinkAck {
+                    from: target.clone(),
+                    id,
+                })
+            else {
+                return;
+            };
+            let delivery = PreparedResidentSignalDelivery {
+                route: route.0,
+                batch: PreparedResidentDeliveryBatch::Signal(batch),
+            };
+            retain_first_selected_incident(
+                commit_prepared_resident_signal_delivery(owner, delivery).map(|_| ()),
+                first,
+            );
+            return;
+        }
+        Relationship::UnlinkAck | Relationship::Demonitor => return,
+    };
+    let Ok(Some(route)) = owner.state().prepare_resident_delivery_route(&observer) else {
+        return;
+    };
+    if let Ok(delivery) = route.prepare_signal_recipe_recover(recipe) {
+        retain_first_selected_incident(
+            commit_prepared_resident_signal_delivery(owner, delivery).map(|_| ()),
+            first,
+        );
+    }
+}
+
 fn retire_unpublished_selected_signal_entry(
     owner: &mut impl ResidentOwner,
     entry: crate::StagedEntry,
@@ -16617,6 +16752,90 @@ mod selected_tests {
             transferable.0,
             PreparedResidentDeliveryTarget::OwnerLocal(pid) if pid == target
         ));
+    }
+
+    /// Two live residents on a routes-disabled table, as `(table, observer, target)`.
+    fn table_with_observer_and_target() -> (ProcessTable, Pid, Pid) {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let spawn = |table: &mut ProcessTable| {
+            let reserved = table
+                .reserve_direct_process(SpawnOpts::default())
+                .expect("one resident seat");
+            let pid = reserved.pid().clone();
+            assert_eq!(reserved.publish(table), pid);
+            pid
+        };
+        let observer = spawn(&mut table);
+        let target = spawn(&mut table);
+        (table, observer, target)
+    }
+
+    fn retired_entry(signal: Signal) -> crate::StagedEntry {
+        crate::inbox::PreparedResidentSignalBatch::try_identity(signal)
+            .expect("the identity signal prepares")
+            .into_uncommitted_entry()
+            .expect("the prepared batch yields its entry")
+    }
+
+    #[test]
+    fn retired_monitor_signal_is_answered_with_a_noproc_down() {
+        let (mut table, observer, target) = table_with_observer_and_target();
+        let entry = retired_entry(Signal::Monitor {
+            ref_id: table.state.mint_ref(),
+            by: observer.clone(),
+            registered_name: None,
+        });
+        let (rest, result) = settle_retired_staged_relationships(&mut table, &target, vec![entry]);
+        result.expect("the answer publishes without an incident");
+        assert!(rest.is_empty(), "a monitor is fully settled");
+        assert!(
+            table.get(&observer).expect("observer").has_staged_arrival(),
+            "the observer is owed a DOWN"
+        );
+    }
+
+    #[test]
+    fn retired_link_signal_is_answered_with_a_noproc_exit() {
+        let (mut table, observer, target) = table_with_observer_and_target();
+        let entry = retired_entry(Signal::Link {
+            from: observer.clone(),
+            trace_inheritance: None,
+        });
+        let (rest, result) = settle_retired_staged_relationships(&mut table, &target, vec![entry]);
+        result.expect("the answer publishes without an incident");
+        assert!(rest.is_empty(), "a link is fully settled");
+        assert!(
+            table.get(&observer).expect("observer").has_staged_arrival(),
+            "the linker is owed an exit signal"
+        );
+    }
+
+    #[test]
+    fn retired_unlink_is_acknowledged_and_demonitor_needs_no_reply() {
+        let (mut table, observer, target) = table_with_observer_and_target();
+        let demonitor = retired_entry(Signal::Demonitor {
+            ref_id: table.state.mint_ref(),
+        });
+        let (rest, result) =
+            settle_retired_staged_relationships(&mut table, &target, vec![demonitor]);
+        result.expect("a demonitor settles quietly");
+        assert!(rest.is_empty());
+        assert!(
+            !table.get(&observer).expect("observer").has_staged_arrival(),
+            "a demonitor owes nobody a reply"
+        );
+
+        let unlink = retired_entry(Signal::Unlink {
+            from: observer.clone(),
+            id: 7,
+        });
+        let (rest, result) = settle_retired_staged_relationships(&mut table, &target, vec![unlink]);
+        result.expect("the acknowledgement publishes without an incident");
+        assert!(rest.is_empty());
+        assert!(
+            table.get(&observer).expect("observer").has_staged_arrival(),
+            "the unlinker is owed its acknowledgement"
+        );
     }
 
     #[test]

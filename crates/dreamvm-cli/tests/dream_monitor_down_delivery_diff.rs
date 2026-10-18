@@ -1,7 +1,7 @@
 //! `monitor/2,3` must deliver exactly one DOWN for every local target, however
 //! the target's exit races the monitor, against pinned OTP 29.0.5.
 //!
-//! Three shapes over thousands of iterations: a live target released after the
+//! Four shapes over thousands of iterations: a live target released after the
 //! monitor, a self-exiting target monitored immediately (the exit races the
 //! monitor), and a target that is already dead when monitored (`noproc`).
 //! OTP never loses a DOWN. With more than one scheduler DREAM can lose one when
@@ -21,10 +21,12 @@ const DRIVER: &str = r#"#!/usr/bin/env escript
 %%! -noshell +S 4:4
 main([N0]) ->
     N = list_to_integer(N0),
+    process_flag(trap_exit, true),
     Lost = [{live, count(N, fun live/0)},
             {racing, count(N, fun racing/0)},
             {dead, count(N, fun dead/0)},
-            {tagged, count(N, fun tagged/0)}],
+            {tagged, count(N, fun tagged/0)},
+            {linked, count(N, fun linked/0)}],
     io:format("LOST=~w~n", [Lost]).
 
 count(N, Shape) ->
@@ -51,6 +53,15 @@ tagged() ->
     P = spawn(fun() -> ok end),
     monitor(process, P, [{tag, {c, 1}}]),
     await().
+
+%% A link to an exiting or dead pid must still answer with an EXIT message
+%% (reason normal or noproc) for a trapping linker.
+linked() ->
+    P = spawn(fun() -> ok end),
+    link(P),
+    receive {'EXIT', P, _} -> 0
+    after 500 -> 1
+    end.
 
 await() ->
     receive {_, _, process, _, _} -> 0
@@ -95,7 +106,7 @@ fn every_local_monitor_delivers_its_down_like_otp() {
         .output()
         .expect("run DREAM escript");
 
-    let none = "LOST=[{live,0},{racing,0},{dead,0},{tagged,0}]";
+    let none = "LOST=[{live,0},{racing,0},{dead,0},{tagged,0},{linked,0}]";
     assert_eq!(lost_line(&otp, "OTP"), none, "OTP never loses a DOWN");
     assert_eq!(
         lost_line(&dream, "DREAM"),

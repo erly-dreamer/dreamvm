@@ -232,6 +232,43 @@ impl SelectedQueuedExitSystemTask {
 }
 
 impl StagedEntry {
+    /// Classify a retired entry that is a queued relationship signal.
+    ///
+    /// Link, unlink, monitor, and demonitor signals carry a sender that is owed
+    /// the same answer a queued signal gets at owner exit. Any other entry is
+    /// returned unchanged.
+    #[allow(
+        clippy::result_large_err,
+        reason = "a non-relationship entry returns exactly as it arrived"
+    )]
+    pub(crate) fn retire_selected_relationship(
+        self,
+    ) -> Result<SelectedQueuedExitRelationship, Self> {
+        let StagedEntry::Signal(signal) = self else {
+            return Err(self);
+        };
+        match signal.0 {
+            StagedSignalKind::Monitor {
+                ref_id,
+                by,
+                registered_name,
+            } => Ok(SelectedQueuedExitRelationship::Monitor {
+                ref_id,
+                by,
+                registered_name,
+            }),
+            StagedSignalKind::Link { from, .. } => {
+                Ok(SelectedQueuedExitRelationship::Link { from })
+            }
+            StagedSignalKind::Unlink { from, id } => {
+                Ok(SelectedQueuedExitRelationship::Unlink { from, id })
+            }
+            StagedSignalKind::UnlinkAck { .. } => Ok(SelectedQueuedExitRelationship::UnlinkAck),
+            StagedSignalKind::Demonitor { .. } => Ok(SelectedQueuedExitRelationship::Demonitor),
+            kind => Err(StagedEntry::Signal(Box::new(StagedSignal(kind)))),
+        }
+    }
+
     /// Whether this selected stable entry is one direct untrappable kill.
     pub(super) fn is_high_priority_signal(&self) -> bool {
         match self {
