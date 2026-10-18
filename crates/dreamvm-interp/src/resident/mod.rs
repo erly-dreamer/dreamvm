@@ -7,6 +7,7 @@ pub(crate) mod direct_prepare;
 pub(crate) mod ets;
 pub(crate) mod exception;
 pub(crate) mod introspect;
+pub(crate) mod lexical;
 pub(crate) mod map;
 pub(crate) mod module_activation;
 pub(crate) mod nif_init;
