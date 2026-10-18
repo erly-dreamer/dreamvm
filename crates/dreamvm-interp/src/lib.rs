@@ -17463,6 +17463,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         call: ResidentProcessBifCall,
     ) -> Result<DispatchStep, InterpError> {
+        self.dispatch_direct_process_bif_retaining_call(&mut Some(call))
+    }
+
+    /// Invoke the original selected call without consuming a declined owner.
+    /// Completed invocations move that same call into ordinary settlement;
+    /// NotHandled leaves it available to its original MFA fallback consumer.
+    fn dispatch_direct_process_bif_retaining_call(
+        &mut self,
+        retained: &mut Option<ResidentProcessBifCall>,
+    ) -> Result<DispatchStep, InterpError> {
+        let call = retained.as_ref().expect("original prepared process call");
         let current_owner = self.cur_module.owner().dispatch_borrow();
         if let Some(selected) = self
             .process
@@ -17470,7 +17481,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return Err(InterpError::ProcessBifSettlementReady {
                 completion: ResidentProcessBifCompletion {
-                    call,
+                    call: retained
+                        .take()
+                        .expect("the completed process call retains its owner"),
                     invocation: ResidentStatelessBifInvocation::Synchronous {
                         terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(
                             erly_symbols::Atom::known("ok"),
@@ -17489,7 +17502,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return Err(InterpError::ProcessBifSettlementReady {
                 completion: ResidentProcessBifCompletion {
-                    call,
+                    call: retained
+                        .take()
+                        .expect("the completed process call retains its owner"),
                     invocation,
                     effect: Some(effect),
                 },
@@ -17672,7 +17687,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 Err(InterpError::ProcessBifSettlementReady {
                     completion: ResidentProcessBifCompletion {
-                        call,
+                        call: retained
+                            .take()
+                            .expect("the completed process call retains its owner"),
                         invocation,
                         effect,
                     },
