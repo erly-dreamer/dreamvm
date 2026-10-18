@@ -7751,6 +7751,11 @@ fn real_recursive_external_entry_charges_each_invocation_once() {
     let mut process = make_process();
     process.ip = entry;
     process.seed_activated_dispatch_module(&module);
+    process.module_table = Some(Arc::new(
+        ModuleDispatchTable::default()
+            .try_insert_modules(&[(atoms.intern("debugger_inspection_probe").unwrap(), Arc::clone(&module))])
+            .expect("the original remote export is admitted in the dispatch table"),
+    ));
     for _ in 0..3 {
         process.fcalls = 1;
         let result =
