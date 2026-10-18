@@ -3983,6 +3983,177 @@ mod selected_tests {
         bifs
     }
 
+    #[test]
+    fn spawn_reset_retains_the_original_magic_save_prefix_and_tail() {
+        use std::sync::{Arc, Mutex};
+        struct Save {
+            id: u32,
+            calls: Arc<Mutex<Vec<u32>>>,
+        }
+        fn publish(
+            opaque: &Arc<dyn std::any::Any + Send + Sync>,
+            _: &DreamRef,
+        ) -> Result<(), dreamvm_term::MagicReferenceSaveError> {
+            let source = opaque
+                .downcast_ref::<Save>()
+                .expect("original hook payload");
+            source.calls.lock().expect("hook log").push(source.id);
+            Ok(())
+        }
+        fn encode(
+            state: &dreamvm_process::ProcessState,
+            ids: &[u32],
+            calls: &Arc<Mutex<Vec<u32>>>,
+        ) -> SelectedEncodedOwnedSource {
+            let sources = ids
+                .iter()
+                .map(|&id| {
+                    (
+                        state
+                            .identity_domain()
+                            .mint_ref([id, 0, 0])
+                            .expect("original magic identity"),
+                        dreamvm_term::MagicPayload::with_save_hook(
+                            Arc::new(Save {
+                                id,
+                                calls: Arc::clone(calls),
+                            }),
+                            publish,
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, _| {
+                let values = sources
+                    .into_iter()
+                    .map(|(reference, payload)| builder.magic_reference(reference, payload))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let value = builder.tuple(&values)?;
+                builder.select_result(value)
+            })
+            .expect("original magic graph plan");
+            let (source, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                state.term_domain_lease(),
+                plan,
+                |atom| state.arc_atom_table().intern(atom.as_str()),
+            )
+            .expect("original magic graph");
+            assert!(!incident);
+            let mut session = SelectedOwnedEtfEncodeSession::new_with_wire_limit(source, 4096);
+            for _ in 0..100 {
+                match session.resume(16) {
+                    SelectedOwnedEtfEncodeProgress::Pending { session: next, .. } => session = next,
+                    SelectedOwnedEtfEncodeProgress::NeedCapacity {
+                        session: mut next,
+                        required,
+                        ..
+                    } => {
+                        next.reserve_work_capacity(required)
+                            .expect("original encoder capacity");
+                        session = next;
+                    }
+                    SelectedOwnedEtfEncodeProgress::Ready { encoded, .. } => {
+                        let (source, chunks, saves) = encoded.into_parts();
+                        return SelectedEncodedOwnedSource {
+                            source,
+                            chunks,
+                            saves,
+                        };
+                    }
+                    SelectedOwnedEtfEncodeProgress::Failed { error, .. } => {
+                        panic!("original magic encode: {error:?}")
+                    }
+                }
+            }
+            panic!("finite magic graph encoding must complete");
+        }
+        for reset_after in [1, 4] {
+            let state = dreamvm_process::ProcessState::new_with_runtime_limits(
+                Arc::new(dreamvm_atom_table::AtomTable::default()),
+                Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+                Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
+                dreamvm_process::ProcessLimit::default(),
+            );
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let options = encode(&state, &[1, 2], &calls);
+            let token = encode(&state, &[3], &calls);
+            let arguments = encode(&state, &[4, 5], &calls);
+            assert!(calls.lock().expect("hook log").is_empty());
+            let sender = state
+                .identity_domain()
+                .mint_pid(1, 0)
+                .expect("original sender");
+            let connection = erly_erldist::Connection::establish(
+                erly_erldist::DFlags::default().set(erly_erldist::DFlag::Spawn),
+                1,
+                1,
+            );
+            let request = PreparedDistSpawnRequest::new(
+                state
+                    .identity_domain()
+                    .mint_ref([6, 0, 0])
+                    .expect("original request"),
+                sender.to_erly(),
+                sender.to_erly(),
+                erly_symbols::Atom::known("worker"),
+                erly_symbols::Atom::known("start"),
+                1,
+                PreencodedEtfTerm::try_from_segments(options.chunks).expect("options"),
+                PreencodedEtfTerm::try_from_segments(arguments.chunks).expect("arguments"),
+            )
+            .with_trace_token(PreencodedEtfTerm::try_from_segments(token.chunks).expect("token"));
+            let mut frame = connection
+                .prepare_preencoded_spawn_request(request)
+                .expect("original frame");
+            let mut retained = SelectedDistSpawnRetainedSources {
+                options: options.source,
+                arguments: arguments.source,
+                token_label: Some(token.source),
+                option_saves: options.saves.into_iter(),
+                token_saves: token.saves.into_iter(),
+                argument_saves: arguments.saves.into_iter(),
+                retirement_incident: false,
+            };
+            let generation = state.seq_trace_generation();
+            let mut metadata = dreamvm_process::ResidentSeqTraceMetadata::new_unadmitted(
+                7, 43, true, true, false, false, false, false, None,
+            );
+            metadata.admit_destination(&generation);
+            for _ in 0..reset_after {
+                assert!(matches!(
+                    retained.publish_one_magic_reference(),
+                    Err(SelectedDistPublicationFailure::More)
+                ));
+            }
+            generation.advance().expect("original reset");
+            assert!(!metadata.is_current());
+            retained.discard_obsolete_token(frame.take_trace_token_before_write());
+            for _ in 0..5 {
+                match retained.publish_one_magic_reference() {
+                    Ok(()) => break,
+                    Err(SelectedDistPublicationFailure::More) => continue,
+                    _ => panic!("original remaining hooks must publish"),
+                }
+            }
+            assert_eq!(
+                calls.lock().expect("hook log").as_slice(),
+                if reset_after == 1 {
+                    &[1, 2, 4, 5][..]
+                } else {
+                    &[1, 2, 3, 4, 5][..]
+                }
+            );
+            assert_eq!(
+                retained.option_saves.len()
+                    + retained.token_saves.len()
+                    + retained.argument_saves.len(),
+                0
+            );
+            drop(frame);
+            retained.retire();
+        }
+    }
+
     fn send_head(node: &DreamNode) -> Option<&SelectedDistSendHead> {
         match node.selected_dist_head.as_ref() {
             Some(SelectedDistHead::Send(head)) => Some(head),

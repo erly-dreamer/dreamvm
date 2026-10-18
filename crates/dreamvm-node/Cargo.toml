@@ -55,6 +55,7 @@ tracing = { workspace = true }
 futures-util = { workspace = true }
 
 [dev-dependencies]
+dreamvm-gc = { path = "../dreamvm-gc" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-code-server = { path = "../dreamvm-code-server" }
 dreamvm-etf = { path = "../dreamvm-etf" }
