@@ -13,7 +13,8 @@
          copied_map_aliases/0, persistent_map_binary_origin/0, remote_kill_phase/0,
          persistent_snapshot_binary_origin/0,
          persistent_retained_value_origin/0, running_kill_phase/0,
-         running_minor_kill_phase/0, running_minor_fallback_phase/0]).
+         running_minor_kill_phase/0, running_minor_fallback_phase/0,
+         heap_reservation_boundaries/0, heap_reservation_target/2]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -537,3 +538,63 @@ minor_kill_event_shape(Pid, [{trace, Pid, gc_minor_start, Start},
         [{trace, Pid, gc_major_start, Start}, {trace, Pid, gc_max_heap_size, Max}]),
     [gc_minor_start, gc_minor_end, gc_major_start, gc_max_heap_size];
 minor_kill_event_shape(_, Other) -> {unexpected_events, Other}.
+
+
+%% Bracket the initial 233-word block with the original 4/2/1 seq groups.
+%% An external MFA avoids a copied closure. The first traced Full establishes
+%% the actual empty young baseline before the one runtime allocation.
+heap_reservation_boundaries() ->
+    process_flag(min_heap_size, 100000),
+    true = erlang:garbage_collect(),
+    [{Count, heap_reservation_boundary(Count)} || Count <- [111,112,113,114,115,116]].
+
+heap_reservation_boundary(Count) ->
+    Parent = self(),
+    Tracer = spawn_opt(fun() -> collect_kill_events([]) end,
+                       [{min_heap_size, 10000}]),
+    {Pid, Monitor} = spawn_opt(?MODULE, heap_reservation_target, [Parent, Count],
+                               [monitor, {min_heap_size, 233}]),
+    1 = erlang:trace(Pid, true, [garbage_collection, {tracer, Tracer}]),
+    Pid ! go,
+    receive ready -> ok after 5000 -> error(reservation_ready_timeout) end,
+    Barrier = erlang:trace_delivered(Pid),
+    receive {trace_delivered, Pid, Barrier} -> ok
+    after 5000 -> error(reservation_barrier_timeout) end,
+    Tracer ! {finish, Parent},
+    Events = receive {events, Tracer, E} -> E
+             after 5000 -> error(reservation_trace_timeout) end,
+    Pid ! {finish, Parent},
+    receive {reservation_data, Pid, Data} ->
+        Data = lists:seq(1, Count)
+    after 5000 -> error(reservation_data_timeout) end,
+    receive {'DOWN', Monitor, process, Pid, normal} -> ok
+    after 5000 -> error(reservation_down_timeout) end,
+    heap_reservation_shape(Pid, Events).
+
+heap_reservation_target(Parent, Count) ->
+    receive go -> ok after 5000 -> error(reservation_go_timeout) end,
+    true = erlang:garbage_collect(),
+    Data = lists:seq(1, Count),
+    Parent ! ready,
+    heap_reservation_hold(Data).
+
+heap_reservation_hold(Data) ->
+    receive {finish, Parent} -> Parent ! {reservation_data, self(), Data}
+    after 5000 -> error(reservation_finish_timeout) end.
+
+heap_reservation_shape(Pid, [{trace, Pid, gc_major_start, Start},
+                             {trace, Pid, gc_major_end, End} | Rest]) ->
+    Keys = [wordsize, old_heap_block_size, heap_block_size, mbuf_size,
+            recent_size, stack_size, old_heap_size, heap_size, bin_vheap_size,
+            bin_vheap_block_size, bin_old_vheap_size, bin_old_vheap_block_size],
+    true = lists:all(fun({trace, Who, _, Info}) ->
+        Pid =:= Who andalso [Key || {Key, _} <- Info] =:= Keys
+            andalso lists:all(fun({_, V}) -> is_integer(V) andalso V >= 0 end, Info)
+    end, [{trace, Pid, gc_major_start, Start}, {trace, Pid, gc_major_end, End} | Rest]),
+    {heap_block_size, 233} = lists:keyfind(heap_block_size, 1, End),
+    {heap_size, 0} = lists:keyfind(heap_size, 1, End),
+    {recent_size, 0} = lists:keyfind(recent_size, 1, End),
+    {old_heap_size, 0} = lists:keyfind(old_heap_size, 1, End),
+    {stack_size, Stack} = lists:keyfind(stack_size, 1, End),
+    {Stack, [Tag || {trace, Pid, Tag, _} <- Rest]};
+heap_reservation_shape(_, Other) -> {unexpected_events, Other}.
