@@ -1162,3 +1162,12 @@ stream backing promotion; FDOPEN does not create another timer. The bank
 remains the only alarm poller. Busy-send timer and current caller publication
 have not yet moved from the original output workers, so the committed
 inherited-send-alarm differential remains red at that consumer join.
+
+Finite canonical requests now retain a move-only receipt to their actual
+callback-owned deadline entry. Multi entries are ordered independently of
+wrapped wire references; removal of the head immediately rearms the next
+original entry. Single-to-multi conversion reads the actual driver alarm's
+remaining deadline with OTP's minimum floor. The bank no longer reconstructs
+a minimum from duplicate request deadlines. Retirement retains the admitting
+runtime and the original bounded bank nomination path. Busy-send entries and
+CURRENT caller publication still require the output consumer cut above.

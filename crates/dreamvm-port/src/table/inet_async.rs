@@ -143,6 +143,18 @@ impl PendingClassicAsyncIo {
         }
     }
 
+    pub(super) fn bind_banked_tcp_timer(
+        &mut self,
+        callback: &Arc<dreamvm_bif_inet::ClassicTcpCallback>,
+    ) {
+        if let Some(ClassicIoWait::BankedTcpReceive { deadline, .. }) = self.future.as_mut() {
+            deadline.bind_multi(callback);
+        } else if let Some(ClassicIoWait::BankedTcpConnect { deadline, .. }) = self.future.as_mut()
+        {
+            deadline.bind_single(callback);
+        }
+    }
+
     pub(super) fn arm_banked_tcp_connect(&mut self, now: tokio::time::Instant) {
         if let Some(ClassicIoWait::BankedTcpConnect { deadline, .. }) = self.future.as_mut() {
             deadline.arm(now);
@@ -526,7 +538,8 @@ impl PreparedLinkedInetControl {
                 if !bank.io.is_empty() || bank.single_accept_pending() {
                     return Err(Error::SystemLimit);
                 }
-                let _runtime = operation.runtime.enter();
+                let runtime = operation.runtime.clone();
+                let _runtime = runtime.enter();
                 let request = operation
                     .banked_tcp_connect()
                     .expect("original CONNECT operands");
@@ -538,7 +551,6 @@ impl PreparedLinkedInetControl {
                 {
                     Ok(true) => self.reply.push(1),
                     Ok(false) => {
-                        drop(_runtime);
                         let now = tokio::time::Instant::now();
                         operation.arm_banked_tcp_connect(now);
                         if let Some(alarm) = alarm.as_mut() {
@@ -554,6 +566,8 @@ impl PreparedLinkedInetControl {
                         if alarm.is_some() {
                             bank.tcp_callback.set_alarm(alarm);
                         }
+                        operation.bind_banked_tcp_timer(&bank.tcp_callback);
+                        drop(_runtime);
                         bank.next_reference = bank.next_reference.wrapping_add(1);
                         bank.io
                             .push(self.operation.take().expect("same admitted CONNECT"));
@@ -1194,6 +1208,12 @@ impl PortTable {
             .io
             .try_reserve_exact(1)
             .map_err(|_| Error::SystemLimit)?;
+        if banked_request.is_some() {
+            accepts
+                .tcp_callback
+                .reserve_timers(1)
+                .map_err(|_| Error::SystemLimit)?;
+        }
         let reference = accepts.next_reference;
         let timeout = u32::from_be_bytes(data[..4].try_into().expect("timeout width"));
         let timeout = (timeout != u32::MAX).then_some(u64::from(timeout));
@@ -1845,6 +1865,9 @@ impl PortTable {
                     notify: Arc::clone(&self.data_notify),
                 })
             });
+            if let Some(wake) = &tcp_wake {
+                tcp_callback.bind_wake(std::task::Waker::from(Arc::clone(wake)));
+            }
             // Replace only the backing. Canonical Port membership, owner links,
             // monitors and opaque port data remain at their original identity.
             let old = self.inet_drivers.remove(&key).expect("same original row");

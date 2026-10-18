@@ -31,12 +31,14 @@ pub(super) enum ClassicAsyncAcceptState {
     TcpReceive(dreamvm_bif_inet::ClassicTcpRecvResult),
 }
 
-// Deadline data stays with the original request. The bank owns the descriptor's
-// single driver alarm; a role change does not create another timer.
+// An unarmed deadline stays with its original request. Admission moves that
+// deadline into the same callback owner; the request retains its unique receipt.
+// A role change does not create another timer.
 pub(super) enum ClassicAcceptDeadline {
     Infinite,
     Unarmed(u64),
     Armed(tokio::time::Instant),
+    Timer(dreamvm_bif_inet::ClassicTcpTimer),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,9 +55,42 @@ impl ClassicAcceptDeadline {
         }
     }
 
+    fn cancel(&mut self) {
+        *self = Self::Infinite;
+    }
+
+    pub(super) fn bind_single(&mut self, callback: &Arc<dreamvm_bif_inet::ClassicTcpCallback>) {
+        if let Self::Armed(deadline) = self {
+            let deadline = *deadline;
+            *self = Self::Timer(callback.single_timer(deadline));
+            callback.reset_alarm(Some(deadline));
+        }
+    }
+
+    pub(super) fn bind_multi(&mut self, callback: &Arc<dreamvm_bif_inet::ClassicTcpCallback>) {
+        if let Self::Armed(deadline) = self {
+            *self = Self::Timer(callback.multi_timer(*deadline));
+        }
+    }
+
+    fn convert_multi(
+        &mut self,
+        callback: &Arc<dreamvm_bif_inet::ClassicTcpCallback>,
+        now: tokio::time::Instant,
+    ) {
+        if matches!(self, Self::Infinite) {
+            return;
+        }
+        let remaining = callback.alarm_deadline().unwrap_or(now);
+        self.cancel();
+        *self = Self::Armed(remaining.max(now + std::time::Duration::from_millis(1)));
+        self.bind_multi(callback);
+    }
+
     pub(super) fn instant(&self) -> Option<tokio::time::Instant> {
         match self {
             Self::Armed(instant) => Some(*instant),
+            Self::Timer(timer) => Some(timer.deadline()),
             Self::Infinite | Self::Unarmed(_) => None,
         }
     }
@@ -383,7 +418,7 @@ impl PendingClassicAsyncAccept {
             delivery,
             runtime,
             state,
-            deadline: _,
+            deadline,
             queue: _,
             prepared_input,
             completion_credit,
@@ -395,6 +430,10 @@ impl PendingClassicAsyncAccept {
             wake,
         } = self;
         let mut first = None;
+        PortTable::retain_first_incident(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(deadline))),
+        );
         PortTable::retain_first_incident(
             &mut first,
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(completion_credit))),
@@ -494,22 +533,23 @@ impl ClassicPortOperations {
                 }))
     }
 
-    fn rearm_tcp_alarm(
-        operations: &[PendingClassicAsyncAccept],
-        io: &[PendingClassicAsyncIo],
-        callback: &dreamvm_bif_inet::ClassicTcpCallback,
+    fn settle_tcp_timers(
+        operations: &mut [PendingClassicAsyncAccept],
+        io: &mut [PendingClassicAsyncIo],
+        callback: &Arc<dreamvm_bif_inet::ClassicTcpCallback>,
     ) {
-        let next = operations
-            .iter()
-            .filter(|operation| !operation.is_complete())
-            .filter_map(|operation| operation.deadline.instant())
-            .chain(io.iter().filter_map(|operation| {
-                operation
-                    .banked_tcp_receive()
-                    .and_then(|(_, deadline)| deadline.instant())
-            }))
-            .min();
-        callback.reset_alarm(next);
+        for operation in operations.iter_mut() {
+            if operation.is_complete() {
+                operation.deadline.cancel();
+            } else if operation.queue == ClassicAcceptQueue::Multi {
+                operation.deadline.bind_multi(callback);
+            } else {
+                operation.deadline.bind_single(callback);
+            }
+        }
+        for operation in io {
+            operation.bind_banked_tcp_timer(callback);
+        }
         if let Some(pending) = operations
             .iter()
             .find(|operation| operation.ready().is_none())
@@ -554,7 +594,8 @@ impl PreparedClassicOperationWork {
         if let Some(wake) = self.operations.tcp_wake.as_ref() {
             wake.nominated.swap(false, Ordering::AcqRel);
         }
-        let cancelled = self.operations.operations.remove(index);
+        let mut cancelled = self.operations.operations.remove(index);
+        cancelled.deadline.cancel();
         let runtime = cancelled.runtime.clone();
         let _runtime = runtime.enter();
         if let Some(input) = self.operations.tcp_input.as_mut() {
@@ -563,9 +604,9 @@ impl PreparedClassicOperationWork {
             });
             input.finish_accept(remaining_multi);
         }
-        ClassicPortOperations::rearm_tcp_alarm(
-            &self.operations.operations,
-            &self.operations.io,
+        ClassicPortOperations::settle_tcp_timers(
+            &mut self.operations.operations,
+            &mut self.operations.io,
             &self.operations.tcp_callback,
         );
         if self.operations.tcp_setopts.is_some()
@@ -689,9 +730,9 @@ impl PreparedClassicOperationWork {
                                 .state = ClassicAsyncAcceptState::TcpReceive(result);
                             }
                             input.finish_receive();
-                            ClassicPortOperations::rearm_tcp_alarm(
-                                &self.operations.operations,
-                                &self.operations.io,
+                            ClassicPortOperations::settle_tcp_timers(
+                                &mut self.operations.operations,
+                                &mut self.operations.io,
                                 &self.operations.tcp_callback,
                             );
                             return true;
@@ -761,9 +802,9 @@ impl PreparedClassicOperationWork {
                     operation.queue == ClassicAcceptQueue::Multi && operation.ready().is_none()
                 });
                 input.finish_accept(remaining_multi);
-                ClassicPortOperations::rearm_tcp_alarm(
-                    &self.operations.operations,
-                    &self.operations.io,
+                ClassicPortOperations::settle_tcp_timers(
+                    &mut self.operations.operations,
+                    &mut self.operations.io,
                     &self.operations.tcp_callback,
                 );
                 return true;
@@ -777,9 +818,9 @@ impl PreparedClassicOperationWork {
                         .expect("original receive")
                         .complete_banked_tcp_receive(result);
                     input.finish_receive();
-                    ClassicPortOperations::rearm_tcp_alarm(
-                        &self.operations.operations,
-                        &self.operations.io,
+                    ClassicPortOperations::settle_tcp_timers(
+                        &mut self.operations.operations,
+                        &mut self.operations.io,
                         &self.operations.tcp_callback,
                     );
                     return true;
@@ -794,9 +835,9 @@ impl PreparedClassicOperationWork {
                     operation.queue == ClassicAcceptQueue::Multi && operation.ready().is_none()
                 });
                 input.finish_accept(remaining_multi);
-                ClassicPortOperations::rearm_tcp_alarm(
-                    &self.operations.operations,
-                    &self.operations.io,
+                ClassicPortOperations::settle_tcp_timers(
+                    &mut self.operations.operations,
+                    &mut self.operations.io,
                     &self.operations.tcp_callback,
                 );
                 return true;
@@ -832,9 +873,9 @@ impl PreparedClassicOperationWork {
                             .state = ClassicAsyncAcceptState::TcpReceive(result);
                         }
                         input.finish_receive();
-                        ClassicPortOperations::rearm_tcp_alarm(
-                            &self.operations.operations,
-                            &self.operations.io,
+                        ClassicPortOperations::settle_tcp_timers(
+                            &mut self.operations.operations,
+                            &mut self.operations.io,
                             &self.operations.tcp_callback,
                         );
                         return true;
@@ -873,9 +914,9 @@ impl PreparedClassicOperationWork {
             let operation = &mut self.operations.operations[index];
             if matches!(operation.deadline, ClassicAcceptDeadline::Unarmed(_)) {
                 operation.deadline.arm(now);
-                ClassicPortOperations::rearm_tcp_alarm(
-                    &self.operations.operations,
-                    &self.operations.io,
+                ClassicPortOperations::settle_tcp_timers(
+                    &mut self.operations.operations,
+                    &mut self.operations.io,
                     &self.operations.tcp_callback,
                 );
             }
@@ -885,9 +926,9 @@ impl PreparedClassicOperationWork {
                 operation.arm_banked_tcp_receive(tokio::time::Instant::now())
             })
         {
-            ClassicPortOperations::rearm_tcp_alarm(
-                &self.operations.operations,
-                &self.operations.io,
+            ClassicPortOperations::settle_tcp_timers(
+                &mut self.operations.operations,
+                &mut self.operations.io,
                 &self.operations.tcp_callback,
             );
         }
@@ -968,9 +1009,9 @@ impl PreparedClassicOperationWork {
                 .expect("original receive")
                 .complete_banked_tcp_receive(result);
             input.finish_receive();
-            ClassicPortOperations::rearm_tcp_alarm(
-                &self.operations.operations,
-                &self.operations.io,
+            ClassicPortOperations::settle_tcp_timers(
+                &mut self.operations.operations,
+                &mut self.operations.io,
                 &self.operations.tcp_callback,
             );
             return true;
@@ -990,9 +1031,9 @@ impl PreparedClassicOperationWork {
         }) {
             input.finish_last_multi_timeout();
         }
-        ClassicPortOperations::rearm_tcp_alarm(
-            &self.operations.operations,
-            &self.operations.io,
+        ClassicPortOperations::settle_tcp_timers(
+            &mut self.operations.operations,
+            &mut self.operations.io,
             &self.operations.tcp_callback,
         );
         true
@@ -1495,10 +1536,14 @@ impl PortTable {
             );
             operations.tcp_callback = input.callback();
             operations.tcp_input = Some(input);
-            operations.tcp_wake = Some(Arc::new(ClassicAsyncAcceptWake {
+            let wake = Arc::new(ClassicAsyncAcceptWake {
                 nominated: std::sync::atomic::AtomicBool::new(true),
                 notify: Arc::clone(&self.data_notify),
-            }));
+            });
+            operations
+                .tcp_callback
+                .bind_wake(std::task::Waker::from(Arc::clone(&wake)));
+            operations.tcp_wake = Some(wake);
         }
         admission.staged_backend_data =
             Some(OwnedTerm::portable_atom(erly_symbols::Atom::known(backend)));
@@ -2044,6 +2089,14 @@ impl PortTable {
             .operations
             .try_reserve(additional)
             .map_err(|_| PortIdentityError::Storage)?;
+        accepts
+            .tcp_callback
+            .reserve_timers(
+                additional
+                    .checked_add(1)
+                    .ok_or(PortIdentityError::Storage)?,
+            )
+            .map_err(|_| PortIdentityError::Storage)?;
         let reference = accepts.next_reference;
         // OTP inet_drv.c NEW_ASYNC_ID is descriptor-local op_ref++ & 0xffff.
         accepts.next_reference = accepts.next_reference.wrapping_add(1);
@@ -2098,6 +2151,8 @@ impl PortTable {
             accepts.operations.len() < accepts.operations.capacity(),
             "accept retains its original operation capacity"
         );
+        let runtime = operation.runtime.clone();
+        let _runtime = runtime.enter();
         if operation.queue == ClassicAcceptQueue::Unadmitted {
             let input = accepts
                 .tcp_input
@@ -2118,6 +2173,11 @@ impl PortTable {
             } else {
                 accepts.tcp_wake = Some(Arc::clone(&operation.wake));
             }
+            accepts
+                .tcp_callback
+                .bind_wake(std::task::Waker::from(Arc::clone(
+                    accepts.tcp_wake.as_ref().expect("original TCP wake"),
+                )));
             if previous == dreamvm_bif_inet::TcpRole::Listening {
                 operation.queue = ClassicAcceptQueue::Single;
             } else {
@@ -2127,12 +2187,7 @@ impl PortTable {
                         original.queue = ClassicAcceptQueue::Multi;
                         // driver_read_timer followed by add_multi_timer keeps
                         // the admitted remaining deadline, with a 1ms floor.
-                        original.deadline.arm(now);
-                        if let ClassicAcceptDeadline::Armed(deadline) = &mut original.deadline
-                            && *deadline <= now
-                        {
-                            *deadline = now + std::time::Duration::from_millis(1);
-                        }
+                        original.deadline.convert_multi(&accepts.tcp_callback, now);
                     }
                 }
                 operation.queue = ClassicAcceptQueue::Multi;
@@ -2140,16 +2195,12 @@ impl PortTable {
             }
         }
         let nominated = operation.is_nominated();
-        let runtime = operation.runtime.clone();
         accepts.operations.push(operation);
-        {
-            let _runtime = runtime.enter();
-            ClassicPortOperations::rearm_tcp_alarm(
-                &accepts.operations,
-                &accepts.io,
-                &accepts.tcp_callback,
-            );
-        }
+        ClassicPortOperations::settle_tcp_timers(
+            &mut accepts.operations,
+            &mut accepts.io,
+            &accepts.tcp_callback,
+        );
         {
             self.installed_classic_accepts += 1;
         }
