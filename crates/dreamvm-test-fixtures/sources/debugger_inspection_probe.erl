@@ -1,5 +1,5 @@
 -module(debugger_inspection_probe).
--export([main/0, disabled/0, outer/1, inner/1, hibernate/0, finish/2, flat_sizes/0, flat_thresholds/0, hibernate_value/1, spinning_context/0, spinning_shape/0, spinning/1, spin/2, inspect_spinning/1, native_spin/2, inspect_native_spinning/1, producer_context/1, producer_start/1, external_spin/2, fun_spin/3, apply_spin/4, external_shape/0, fun_shape/0, apply_shape/0, mixed_context/0, mixed_shape/0, mixed_start/0, mixed_left/2, mixed_right/3, recursive_external/0, inspect_external_spinning/1]).
+-export([main/0, disabled/0, outer/1, inner/1, hibernate/0, finish/2, flat_sizes/0, flat_thresholds/0, hibernate_value/1, spinning_context/0, spinning_shape/0, spinning/1, spin/2, inspect_spinning/1, native_spin/2, inspect_native_spinning/1, producer_context/1, producer_start/1, external_spin/2, fun_spin/3, apply_spin/4, external_shape/0, fun_shape/0, apply_shape/0, mixed_context/0, mixed_shape/0, mixed_start/0, mixed_left/2, mixed_right/3, recursive_external/0, inspect_external_spinning/1, file_fallback_context/0, file_fallback_start/0, file_fallback_spin/2]).
 -compile(nowarn_deprecated_catch).
 
 %% Ordinary suspension, not debugger registration or a breakpoint, grants
@@ -469,3 +469,56 @@ mixed_line(mixed_right) -> 463.
 recursive_external() -> ?MODULE:recursive_external().
 
 inspect_external_spinning(Pid) -> inspect_spinning(Pid, external_spin).
+
+%% A loaded file export which the native intercept chain genuinely declines.
+file_fallback_context() ->
+    register(?MODULE, self()),
+    0 = process_flag(scheduler, 1),
+    Pid = spawn_opt(?MODULE, file_fallback_start, [], [{scheduler, 2}]),
+    Ref = monitor(process, Pid),
+    receive {file_fallback_ready, Pid, 2} -> ok after 5000 -> error(file_fallback_ready_timeout) end,
+    wait_file_fallback(Pid, erlang:monotonic_time(millisecond) + 5000),
+    true = erlang:suspend_process(Pid),
+    {status, suspended} = process_info(Pid, status),
+    Current = process_info(Pid, current_function),
+    Count = result(fun() -> erl_debugger:xregs_count(Pid) end),
+    Registers = case Count of
+        N when is_integer(N) -> [erl_debugger:peek_xreg(Pid, I, 100) || I <- lists:seq(0, N - 1)];
+        Other -> Other
+    end,
+    case Count of
+        Live when is_integer(Live) ->
+            Registers = [erl_debugger:peek_xreg(Pid, I, 100) || I <- lists:seq(0, Live - 1)];
+        _ -> ok
+    end,
+    Frames = result(fun() -> erl_debugger:stack_frames(Pid, 100) end),
+    Frames = result(fun() -> erl_debugger:stack_frames(Pid, 100) end),
+    io:format("file_fallback_raw=~0tp~n", [{Current, Count, Registers, Frames}]),
+    exit(Pid, kill),
+    receive
+        {'DOWN', Ref, process, Pid, Reason} ->
+            io:format("file_fallback_exit=~0tp~n", [Reason]),
+            killed = Reason
+    after 5000 -> error(file_fallback_exit_timeout)
+    end,
+    true = unregister(?MODULE),
+    halt().
+
+wait_file_fallback(Pid, Deadline) ->
+    case process_info(Pid, current_function) of
+        {current_function, {?MODULE, file_fallback_spin, 2}} -> ok;
+        {current_function, {file, format_error, 1}} -> ok;
+        Other ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> receive after 1 -> wait_file_fallback(Pid, Deadline) end;
+                false -> error({file_fallback_function_timeout, Other})
+            end
+    end.
+
+file_fallback_start() ->
+    ?MODULE ! {file_fallback_ready, self(), erlang:system_info(scheduler_id)},
+    file_fallback_spin(-7, 0).
+
+file_fallback_spin(Marker, Count) ->
+    "bad argument" = file:format_error(badarg),
+    file_fallback_spin(Marker, Count + 1).
