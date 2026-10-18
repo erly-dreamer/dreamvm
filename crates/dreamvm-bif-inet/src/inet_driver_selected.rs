@@ -1158,11 +1158,32 @@ impl InetDriverPort {
                 self.backing_active_mode(),
             );
         }
-        let io = self
-            .register_original_descriptor()
-            .map_err(|_| crate::ClassicBirthFailure::Error(erly_symbols::Atom::known("einval")))?;
+        let socket = self.socket.take().ok_or_else(|| {
+            crate::ClassicBirthFailure::Error(erly_symbols::Atom::known("einval"))
+        })?;
+        let io = match socket {
+            InetDriverSocket::Plain(socket) => {
+                match crate::socket_descriptor::ClassicSocket::try_owned(socket) {
+                    Ok(io) => io,
+                    Err((socket, error)) => {
+                        self.socket = Some(InetDriverSocket::Plain(socket));
+                        return Err(crate::ClassicBirthFailure::Error(
+                            crate::classic_error::classic_error_atom(&error),
+                        ));
+                    }
+                }
+            }
+            original @ InetDriverSocket::Registered(_) => {
+                self.socket = Some(original);
+                return Err(crate::ClassicBirthFailure::Error(
+                    erly_symbols::Atom::known("einval"),
+                ));
+            }
+            InetDriverSocket::External(_) => unreachable!("existing shared source returned above"),
+        };
+        self.socket = Some(InetDriverSocket::External(std::sync::Arc::clone(&io)));
         crate::PreparedClassicBirth::linked_datagram(
-            crate::resource::DatagramSocket::Registered(io),
+            crate::resource::DatagramSocket::External(io),
             context,
             self.backing_soft_options(),
             self.backing_active_mode(),

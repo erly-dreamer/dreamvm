@@ -1628,7 +1628,7 @@ fn prepare_classic_udp_open(
         Ok(handle) => handle,
         Err(_) => return SelectedUdpOpenResult::Raise(ExceptionSpec::NoRuntime),
     };
-    let socket = match bind_selected_udp_socket(port, &options) {
+    let socket = match bind_selected_udp_socket(port, &options, identity.is_some()) {
         Ok(socket) => socket,
         Err(SelectedUdpOpenBindFailure::Reply(reason)) => {
             return SelectedUdpOpenResult::Error(reason);
@@ -1693,6 +1693,7 @@ fn prepare_classic_udp_open(
 fn bind_selected_udp_socket(
     port: u16,
     options: &OpenOpts,
+    canonical_port: bool,
 ) -> Result<DatagramSocket, SelectedUdpOpenBindFailure> {
     if matches!(&options.bind, UdpBindAddr::Unix(_)) || options.local_family {
         if port != 0 {
@@ -1725,6 +1726,11 @@ fn bind_selected_udp_socket(
         socket
             .set_nonblocking(true)
             .map_err(|error| SelectedUdpOpenBindFailure::Reply(classic_error_atom(&error)))?;
+        if canonical_port {
+            return crate::socket_descriptor::ClassicSocket::owned(socket.into())
+                .map(DatagramSocket::External)
+                .map_err(|error| SelectedUdpOpenBindFailure::Reply(classic_error_atom(&error)));
+        }
         return tokio::net::UnixDatagram::from_std(socket)
             .map(DatagramSocket::Unix)
             .map_err(|error| SelectedUdpOpenBindFailure::Reply(classic_error_atom(&error)));
@@ -1773,6 +1779,11 @@ fn bind_selected_udp_socket(
     socket
         .set_nonblocking(true)
         .map_err(|error| SelectedUdpOpenBindFailure::Reply(classic_error_atom(&error)))?;
+    if canonical_port {
+        return crate::socket_descriptor::ClassicSocket::owned(socket.into())
+            .map(DatagramSocket::External)
+            .map_err(|error| SelectedUdpOpenBindFailure::Reply(classic_error_atom(&error)));
+    }
     tokio::net::UdpSocket::from_std(socket)
         .map(DatagramSocket::Inet)
         .map_err(|error| {
@@ -4321,7 +4332,7 @@ pub(crate) fn apply_original_udp_setopt_with_passive(
         crate::tcp::SelectedInetSetOpt::Udp(option) => {
             // inet_drv does not propagate kernel failures for these writes.
             // AF_UNIX has no IP multicast TTL/loop state to update.
-            if matches!(&*inner.sock_handle, DatagramSocket::Unix(_))
+            if inner.sock_handle.is_unix()
                 && matches!(
                     option,
                     SelectedUdpSetOpt::MulticastTtl(_) | SelectedUdpSetOpt::MulticastLoop(_)
@@ -4418,7 +4429,7 @@ pub(crate) fn apply_original_udp_setopt_with_passive(
         crate::tcp::SelectedInetSetOpt::Kernel(kernel, soft) => {
             // These IP-level options propagate the kernel's rejection in
             // inet_drv. The shared best-effort setters cannot represent it.
-            if matches!(&*inner.sock_handle, DatagramSocket::Unix(_))
+            if inner.sock_handle.is_unix()
                 && matches!(
                     kernel,
                     crate::tcp::ConnectKernelOpt::Tos(_)
@@ -5454,7 +5465,6 @@ async fn send_classic_udp_controls(
         DatagramSocket::External(socket) => socket.as_raw_fd(),
         DatagramSocket::Inet(socket) => socket.as_raw_fd(),
         DatagramSocket::Unix(socket) => socket.as_raw_fd(),
-        DatagramSocket::Registered(socket) => socket.get_ref().as_raw_fd(),
         DatagramSocket::Sctp(_) => return Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
     };
     let send = || {
@@ -5575,6 +5585,58 @@ mod concurrent_active_tests {
     use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
     use dreamvm_term::VmIdentityDomain;
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[tokio::test]
+    async fn canonical_udp_birth_keeps_one_owned_source_and_native_provider() {
+        let options = OpenOpts::default();
+        let canonical = match bind_selected_udp_socket(0, &options, true) {
+            Ok(socket) => socket,
+            Err(_) => panic!("canonical UDP bind"),
+        };
+        let DatagramSocket::External(source) = &canonical else {
+            panic!("canonical Port retains mutable original descriptor")
+        };
+        assert!(
+            !source.prebound(),
+            "birth still owns its original descriptor"
+        );
+        let Some(Endpoint::Inet(address)) = canonical.local_endpoint() else {
+            panic!("original bound endpoint")
+        };
+        let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sender
+            .send_to(b"original", (Ipv4Addr::LOCALHOST, address.port()))
+            .await
+            .unwrap();
+        let mut bytes = [0; 32];
+        let (length, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            canonical.recv_from(&mut bytes),
+        )
+        .await
+        .expect("original receive deadline")
+        .expect("original descriptor receives");
+        assert_eq!(&bytes[..length], b"original");
+        assert!(matches!(
+            bind_selected_udp_socket(0, &options, false),
+            Ok(DatagramSocket::Inet(_))
+        ));
+
+        let local = OpenOpts {
+            local_family: true,
+            ..OpenOpts::default()
+        };
+        let canonical_local = match bind_selected_udp_socket(0, &local, true) {
+            Ok(socket) => socket,
+            Err(_) => panic!("canonical local UDP bind"),
+        };
+        assert!(canonical_local.is_unix());
+        assert!(matches!(canonical_local, DatagramSocket::External(_)));
+        assert!(matches!(
+            bind_selected_udp_socket(0, &local, false),
+            Ok(DatagramSocket::Unix(_))
+        ));
+    }
 
     /// Two processes set `{active, 2}` on a never-active socket at once. The
     /// socket keeps one registration and one reader, and the counts add up.

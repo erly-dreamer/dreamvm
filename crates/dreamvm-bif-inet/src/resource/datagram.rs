@@ -18,7 +18,6 @@ use super::*;
 pub(crate) enum DatagramSocket {
     External(Arc<crate::socket_descriptor::ClassicSocket>),
     Inet(UdpSocket),
-    Registered(Arc<tokio::io::unix::AsyncFd<socket2::Socket>>),
     Unix(UnixDatagram),
     /// A classic `gen_sctp` descriptor.
     ///
@@ -47,7 +46,6 @@ impl DatagramSocket {
         match self {
             Self::External(_) => None,
             Self::Inet(s) => Some(s.as_fd()),
-            Self::Registered(s) => Some(s.get_ref().as_fd()),
             Self::Unix(s) => Some(s.as_fd()),
             Self::Sctp(s) => Some(s.socket().as_fd()),
         }
@@ -92,6 +90,14 @@ impl DatagramSocket {
         }
     }
 
+    pub(crate) fn is_unix(&self) -> bool {
+        match self {
+            Self::External(io) => io.address_family() == Some(5),
+            Self::Unix(_) => true,
+            Self::Inet(_) | Self::Sctp(_) => false,
+        }
+    }
+
     pub(crate) fn is_inet(&self) -> bool {
         match self {
             Self::External(io) => io
@@ -99,10 +105,6 @@ impl DatagramSocket {
                 .address(false)
                 .is_ok_and(|address| address.as_socket().is_some()),
             Self::Inet(_) => true,
-            Self::Registered(io) => io
-                .get_ref()
-                .local_addr()
-                .is_ok_and(|address| address.as_socket().is_some()),
             Self::Unix(_) | Self::Sctp(_) => false,
         }
     }
@@ -110,13 +112,12 @@ impl DatagramSocket {
     pub(crate) async fn async_io<T>(
         &self,
         interest: tokio::io::Interest,
-        mut operation: impl FnMut() -> std::io::Result<T>,
+        operation: impl FnMut() -> std::io::Result<T>,
     ) -> std::io::Result<T> {
         match self {
             Self::External(io) => io.async_io(interest, operation).await,
             Self::Inet(io) => io.async_io(interest, operation).await,
             Self::Unix(io) => io.async_io(interest, operation).await,
-            Self::Registered(io) => io.async_io(interest, |_| operation()).await,
             Self::Sctp(_) => Err(unsupported_for_sctp()),
         }
     }
@@ -144,9 +145,6 @@ impl DatagramSocket {
                 .ok()
                 .and_then(socket2_endpoint),
             DatagramSocket::Inet(s) => s.local_addr().ok().map(Endpoint::Inet),
-            DatagramSocket::Registered(s) => {
-                s.get_ref().local_addr().ok().and_then(socket2_endpoint)
-            }
             DatagramSocket::Unix(s) => s
                 .local_addr()
                 .ok()
@@ -168,9 +166,6 @@ impl DatagramSocket {
                 s.descriptor().address(true).ok().and_then(socket2_endpoint)
             }
             DatagramSocket::Inet(s) => s.peer_addr().ok().map(Endpoint::Inet),
-            DatagramSocket::Registered(s) => {
-                s.get_ref().peer_addr().ok().and_then(socket2_endpoint)
-            }
             DatagramSocket::Unix(s) => s
                 .peer_addr()
                 .ok()
@@ -196,17 +191,6 @@ impl DatagramSocket {
                 .await
             }
             DatagramSocket::Inet(s) => s.recv(buf).await,
-            DatagramSocket::Registered(s) => {
-                s.async_io(tokio::io::Interest::READABLE, |socket| {
-                    nix::sys::socket::recv(
-                        socket.as_raw_fd(),
-                        buf,
-                        nix::sys::socket::MsgFlags::empty(),
-                    )
-                    .map_err(std::io::Error::from)
-                })
-                .await
-            }
             DatagramSocket::Unix(s) => s.recv(buf).await,
             // `gen_sctp` never takes the shared datagram receive path: an SCTP
             // message needs `recvmsg(2)` for its control data and notification
@@ -222,12 +206,6 @@ impl DatagramSocket {
             DatagramSocket::External(s) => {
                 s.async_io(tokio::io::Interest::READABLE, || {
                     recv_datagram_ordinal(s.as_raw_fd(), buf)
-                })
-                .await
-            }
-            DatagramSocket::Registered(s) => {
-                s.async_io(tokio::io::Interest::READABLE, |socket| {
-                    recv_datagram_ordinal(socket.as_raw_fd(), buf)
                 })
                 .await
             }
@@ -264,15 +242,6 @@ impl DatagramSocket {
                 rustix::net::sendto(s, data, rustix::net::SendFlags::empty(), addr)
                     .map_err(std::io::Error::from)
             }
-            (DatagramSocket::Registered(s), Endpoint::Inet(addr)) => {
-                let address = socket2::SockAddr::from(*addr);
-                s.get_ref().send_to(data, &address)
-            }
-            (DatagramSocket::Registered(s), Endpoint::Unix(path)) => {
-                let address = classic_unix_sockaddr(path)?;
-                rustix::net::sendto(s.get_ref(), data, rustix::net::SendFlags::empty(), &address)
-                    .map_err(std::io::Error::from)
-            }
             // Not `UnixDatagram::send_to`: its destination goes through `Path`,
             // which cannot express a Linux abstract address.
             (DatagramSocket::Unix(s), Endpoint::Unix(path)) => {
@@ -299,12 +268,6 @@ impl DatagramSocket {
             }
 
             (DatagramSocket::Inet(s), Endpoint::Inet(addr)) => s.connect(*addr).await,
-            (DatagramSocket::Registered(s), Endpoint::Inet(addr)) => {
-                s.get_ref().connect(&(*addr).into())
-            }
-            (DatagramSocket::Registered(s), Endpoint::Unix(path)) => {
-                rustix::net::connect(s.get_ref(), &classic_unix_sockaddr(path)?).map_err(Into::into)
-            }
             // `connect(2)` on a datagram socket only records the default peer,
             // so this stays synchronous; it goes through the shared address
             // builder so an abstract peer is expressible.

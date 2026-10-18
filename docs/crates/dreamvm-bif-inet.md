@@ -344,6 +344,14 @@ discarded without permitting handle-key reuse after `2^32` allocations.
   option fold borrows the resident list and retains only host values before
   binding; the `inet_udp` boot probe maps its no-runtime failure to the OTP
   fallback value.
+Canonical UDP Port births retain one owned `ClassicSocket` before publishing
+the original shared datagram allocation. Raw bound setup moves that same
+socket into the shared owner and restores it on registration refusal. Native
+Resource births retain their Inet or Unix provider. The former Registered
+datagram variant has no remaining constructor or consumer. This producer cut
+does not enable live UDP FDOPEN: its original pending receive and active
+selection handoff still require the current-descriptor callback join.
+
 - Selected connected UDP send flattens full iodata under the caller's lexical
   root with an iterative owner walk. The host future retains only bytes and a
   socket handle; its `ok` or `{error, Reason}` terminal is built after the
