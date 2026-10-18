@@ -15214,29 +15214,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 match holder.target {
                     ResidentBifTarget::Stateless(bif)
-                    | ResidentBifTarget::ProcessDictionary { bif, .. } => Some(bif),
+                    | ResidentBifTarget::ProcessDictionary { bif, .. } => {
+                        self.bif_table.saved_call_dispatch(bif)
+                    }
                     _ => None,
                 }
             })
             .or_else(|| match instruction {
-                Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => {
-                    dest.bif_ref().or_else(|| {
-                        self.bif_table.resolve_bif(
+                Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => dest
+                    .bif_ref()
+                    .and_then(|bif| self.bif_table.saved_call_dispatch(bif))
+                    .or_else(|| {
+                        self.selected_mfa_entry_dispatch(
                             owner.atom(dest.module).atom(),
                             owner.atom(dest.function).atom(),
                             dest.arity,
                         )
-                    })
-                }
+                    }),
                 Instruction::Apply { arity } | Instruction::ApplyLast { arity, .. } => {
                     let (module, function) =
                         self.project_selected_apply_target(*arity as usize).ok()??;
-                    self.bif_table
-                        .resolve_bif(module.atom(), function.atom(), *arity)
+                    self.selected_mfa_entry_dispatch(module.atom(), function.atom(), *arity)
                 }
                 Instruction::CallFun { arity } | Instruction::CallFunLast { arity, .. } => {
                     let word = *self.process.x_regs.get(*arity as usize)?;
-                    self.external_fun_entry_bif(word, *arity)
+                    self.external_fun_entry_dispatch(word, *arity)
                 }
                 Instruction::CallFun2 { arity, fun_reg }
                 | Instruction::CallFun2Last { arity, fun_reg, .. } => {
@@ -15247,20 +15249,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             *self.process.y_stack.get(offset)?
                         }
                     };
-                    self.external_fun_entry_bif(word, *arity)
+                    self.external_fun_entry_dispatch(word, *arity)
                 }
                 _ => None,
             });
-        if target.and_then(|bif| self.bif_table.saved_call_dispatch(bif))
-            == Some(dreamvm_bif_erlang::SavedCallDispatch::Ordinary)
-        {
+        if target == Some(dreamvm_bif_erlang::SavedCallDispatch::Ordinary) {
             0
         } else {
             ordinary
         }
     }
 
-    fn external_fun_entry_bif(&self, word: ProcessWord, arity: u32) -> Option<BifRef> {
+    fn external_fun_entry_dispatch(
+        &self,
+        word: ProcessWord,
+        arity: u32,
+    ) -> Option<dreamvm_bif_erlang::SavedCallDispatch> {
         let terms = self.proc_ctx.as_ref()?.term_context?;
         with_selected_resident_term(terms, word, |term| {
             let metadata = term.fun_metadata().map_err(|_| ())?;
@@ -15268,7 +15272,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if metadata.kind() != dreamvm_term::FunKind::External || metadata.arity() != arity {
                     return None;
                 }
-                self.bif_table.resolve_bif(
+                self.selected_mfa_entry_dispatch(
                     metadata.module().atom(),
                     metadata.function().atom(),
                     arity,
@@ -15277,6 +15281,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         })
         .ok()
         .flatten()
+    }
+
+    fn selected_mfa_entry_dispatch(
+        &self,
+        module: &Atom,
+        function: &Atom,
+        arity: u32,
+    ) -> Option<dreamvm_bif_erlang::SavedCallDispatch> {
+        if let Some(bif) = self.bif_table.resolve_bif(module, function, arity) {
+            return self.bif_table.saved_call_dispatch(bif);
+        }
+        // Send is an original native-entry intercept, not an inventory row.
+        // Reuse its actual descriptor rather than a second MFA naming list.
+        matches!(
+            native_entry_intercept_kind(module.as_str(), function.as_str(), arity),
+            Some(NativeEntryInterceptKind::Send)
+        )
+        .then_some(dreamvm_bif_erlang::SavedCallDispatch::Ordinary)
     }
 
     fn project_selected_apply_target(

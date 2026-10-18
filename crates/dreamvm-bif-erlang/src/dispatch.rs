@@ -765,14 +765,19 @@ impl BifTable {
         ))
     }
 
-    /// Exclude the entry baseline from an ordinary canonical BIF declaration.
+    /// Exclude the fixed-one entry baseline of an ordinary canonical BIF.
     ///
     /// The authored call instruction owns that entry. Continuation/body work
     /// is charged separately, and custom providers retain their full declared
-    /// cost. Fixed BIF opcodes do not use this external-call policy.
+    /// cost. Higher and dynamic declarations retain their full work charge.
+    /// Fixed BIF opcodes do not use this external-call policy.
     #[doc(hidden)]
     pub fn external_call_body_cost(&self, bif: BifRef, declared: u32) -> u32 {
-        if self.saved_call_dispatch(bif) == Some(SavedCallDispatch::Ordinary) {
+        if self.saved_call_dispatch(bif) == Some(SavedCallDispatch::Ordinary)
+            && self
+                .entry_view(bif)
+                .is_some_and(|entry| entry.cost_model.constant() == Some(1))
+        {
             declared.saturating_sub(1)
         } else {
             declared
