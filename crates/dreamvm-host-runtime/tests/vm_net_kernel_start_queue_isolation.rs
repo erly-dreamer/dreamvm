@@ -20,11 +20,16 @@ fn atom(name: &str) -> EtfTerm {
     EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).expect("atom"))
 }
 
-fn scheduler(runtime: &tokio::runtime::Runtime) -> Scheduler {
+fn bare_scheduler(runtime: &tokio::runtime::Runtime) -> Scheduler {
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let mut scheduler = Scheduler::new(AtomTable::default(), bifs).expect("qualified VM");
+    let scheduler = Scheduler::new(AtomTable::default(), bifs).expect("qualified VM");
     install_compiled_native_child_factories(&scheduler, runtime.handle());
+    scheduler
+}
+
+fn scheduler(runtime: &tokio::runtime::Runtime) -> Scheduler {
+    let mut scheduler = bare_scheduler(runtime);
     load_cookie_sync_stand_in(&mut scheduler);
     scheduler
 }
@@ -273,4 +278,54 @@ fn sibling_child_suspends_and_resumes_through_the_shared_queue() {
     );
     schedulers[0].net_kernel_start_queue().close();
     schedulers[0].net_kernel_stop_queue().close();
+}
+
+/// OTP's `start_protos` synchronizes the cookie through `auth:sync_cookie/0`.
+/// When that call cannot be resolved the call raises `undef`, `net_kernel`
+/// fails to start and the original requester receives an error. It must not
+/// wait forever on a child that already died of the exception.
+#[test]
+fn an_unresolvable_cookie_sync_fails_the_admitted_start_instead_of_hanging() {
+    let runtime = runtime();
+    let mut scheduler = bare_scheduler(&runtime);
+    let caller = spawn_start_caller(&mut scheduler, "queue_missing_auth");
+    let request = drive_until_request(&mut scheduler, &runtime, &caller);
+    let child = request.child.clone();
+    request
+        .reply
+        .send(Ok(child))
+        .expect("original readiness reaches the admitted child");
+
+    let result = drive_until_exit(&mut scheduler, &runtime, &caller);
+
+    assert!(
+        starts_with_error_tuple(&result),
+        "a start whose cookie sync is undefined must answer {{error, _}}, got {result:?}"
+    );
+}
+
+fn starts_with_error_tuple(result: &OwnedTerm) -> bool {
+    struct Head {
+        seen: usize,
+        is_error: bool,
+    }
+    impl OwnedTermVisitor for Head {
+        type Error = ();
+        fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), ()> {
+            match (self.seen, event) {
+                (0, OwnedTermVisitEvent::BeginTuple { arity: 2 }) => {}
+                (1, OwnedTermVisitEvent::Atom(atom)) => self.is_error = atom.as_str() == "error",
+                (1, _) | (0, _) => return Err(()),
+                _ => {}
+            }
+            self.seen += 1;
+            Ok(())
+        }
+    }
+    let mut head = Head {
+        seen: 0,
+        is_error: false,
+    };
+    let _ = result.clone().visit_consuming(&mut head);
+    head.is_error
 }
