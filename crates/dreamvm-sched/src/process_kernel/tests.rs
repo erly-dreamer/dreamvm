@@ -639,7 +639,7 @@ fn owner_local_direct_inbox_keeps_empty_frontier_and_older_arrival_order() {
                     resident
                         .context
                         .residents
-                        .with_stopped_peer_terms(&receiver, |process, _, _| {
+                        .with_stopped_peer_terms(&receiver, |process, _, _, _| {
                             assert_eq!(process.inbox.message_len(), usize::from(!older_arrival));
                             let mut roots = 0;
                             process
