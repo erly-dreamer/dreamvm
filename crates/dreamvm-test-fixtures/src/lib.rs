@@ -228,6 +228,10 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // tests can stage either generation as `delete_reload_target.beam`.
     "delete_reload_target",
     "delete_reload_target_v2",
+    // Synchronous and asynchronous self scans must observe the same live old
+    // return frame after this module replaces its own current generation.
+    "cpc_self_probe",
+    "cpc_self_probe_v2",
     // Loader basename candidate order and uncommon-error logger terminals.
     "compressed_loader",
     "factorial",
@@ -1481,6 +1485,7 @@ const SHARED_MODULE_FIXTURES: &[&str] = &[
     "convergence_fun_gen_v2",
     "convergence_mixed_target_v2",
     "crypto",
+    "cpc_self_probe_v2",
     "delete_reload_target_v2",
     "dreamvm_rolling_sentinel_v2",
     "jit_callext_b_v2",

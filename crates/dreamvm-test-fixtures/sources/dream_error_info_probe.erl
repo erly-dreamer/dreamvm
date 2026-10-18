@@ -129,6 +129,7 @@ erlang_cases() ->
      {decode_packet, [raw, <<>>, [{packet_size, -1}]]},
      {decode_packet, [raw, <<"body">>, []]},
      {decode_packet, [line, <<"hello\nrest">>, []]},
+     {check_process_code, [self(), {no, module}]},
      {system_flag, [bad_flag, some_value]},
      {system_flag, [{bad, flag}, whatever]},
      {system_flag, [42, whatever]},

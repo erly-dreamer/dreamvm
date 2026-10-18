@@ -7,6 +7,9 @@
 //! load/delete reconciliation preserves operation order: the last operation in
 //! the slot wins, and the next call loads generation 2. The pinned OTP release
 //! runs the same probe as the reference.
+//!
+//! A self-replacing module also compares synchronous and asynchronous code
+//! checks while its original return frame still belongs to the old generation.
 
 use std::process::Command;
 use std::time::Duration;
@@ -112,4 +115,62 @@ fn code_delete_same_slot_reload_dispatches_new_version_like_otp() {
          --- OTP ---\n{}\n--- DREAM ---\n{}",
         reference.stdout, actual.stdout
     );
+}
+
+#[test]
+fn self_code_check_observes_the_original_old_return_frame_like_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let scratch = support::tempdir("self code-check old frame");
+    for (file, fixture) in [
+        ("v1.beam", "cpc_self_probe"),
+        ("v2.beam", "cpc_self_probe_v2"),
+    ] {
+        std::fs::write(
+            scratch.join(file),
+            dreamvm_test_fixtures::fixture_bytes(fixture),
+        )
+        .expect("stage committed self-replacing code");
+    }
+    let eval = r#"{ok, V1} = file:read_file("v1.beam"),
+{ok, V2} = file:read_file("v2.beam"),
+{module, cpc_self_probe} = code:load_binary(cpc_self_probe, "v1", V1),
+io:format("CPC_SELF=~p~n", [cpc_self_probe:run(V2)]), halt()."#;
+
+    let run = |dream: bool| {
+        let mut command = Command::new(if dream {
+            dream_bin()
+        } else {
+            tool_bin(&otp_root, "erl")
+        });
+        if dream {
+            command.arg("erl");
+        }
+        command
+            .args(["-noshell", "-eval", eval])
+            .current_dir(&scratch)
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAM_LOG", "off")
+            .env("RUST_LOG", "off");
+        let output = run_bounded(command, Duration::from_secs(25));
+        assert!(
+            !output.timed_out && output.code == 0,
+            "{} self code-check failed (exit {}, timeout {}):\n{}\n{}",
+            if dream { "DREAM" } else { "OTP" },
+            output.code,
+            output.timed_out,
+            output.stdout,
+            output.stderr,
+        );
+        output
+            .stdout
+            .lines()
+            .find(|line| line.starts_with("CPC_SELF="))
+            .expect("self check prints both scan results")
+            .to_owned()
+    };
+    let expected = run(false);
+    assert_eq!(expected, "CPC_SELF={true,true,marker}");
+    assert_eq!(run(true), expected);
 }
