@@ -1,0 +1,20 @@
+#[path = "../tests/support/selected_pg_fiber.rs"]
+mod selected_pg_fiber;
+
+fn main() {
+    let row = std::env::var("DREAM_PG_TAIL_ROW")
+        .expect("set DREAM_PG_TAIL_ROW to one maintained PG workload");
+    let (batch_size, cycles) = match row.as_str() {
+        "single" => (1, 256),
+        "batch64" => (64, 16),
+        "batch1024" => (1024, 1),
+        _ => panic!("unknown PG workload row {row:?}"),
+    };
+    let summary = selected_pg_fiber::run(batch_size, cycles);
+    println!(
+        "selected-pg-fiber-tail row={row} batch={batch_size} cycles={cycles} events={} decoded_pids={} checksum={}",
+        summary.join_events + summary.leave_events,
+        summary.decoded_pids,
+        summary.checksum,
+    );
+}

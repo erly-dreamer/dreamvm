@@ -65,8 +65,9 @@ no-notification behavior. Scheduler and Fiber are test/benchmark-only
 dependencies; candidate selection stays directly on `dreamvm-messaging` and
 is not forwarded through this crate or a facade. The owner-side
 `selected-pg-fiber-tail-consumer` feature identifies this maintained consumer
-without selecting the Messaging candidate. This private consumer changes no
-PG API or membership semantics.
+without selecting the Messaging candidate. Its fixed-work bench covers one
+member over 256 cycles, 64 members over 16 cycles, and 1,024 members over one
+cycle. This private consumer changes no PG API or membership semantics.
 
 Current runtime evidence is the existing real-BEAM CLI differential
 `dream_pg_demonitor_flush_diff`, real host-runtime subscriber/member lifecycle

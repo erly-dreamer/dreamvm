@@ -43,5 +43,10 @@ dreamvm-sched = { path = "../dreamvm-sched", default-features = false, features 
 dreamvm-rust-process = { path = "../dreamvm-rust-process" }
 tokio = { workspace = true }
 
+[[bench]]
+name = "selected_pg_fiber_tail_cursor"
+harness = false
+required-features = ["selected-pg-fiber-tail-consumer"]
+
 [lints]
 workspace = true
