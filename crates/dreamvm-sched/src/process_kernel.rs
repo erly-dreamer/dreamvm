@@ -29952,8 +29952,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             ),
                         };
                         let future = prepared.take_return_trap(return_value);
-                        let caller = self.process().pid.clone();
-                        if !self.install_pending_trap(&caller, future) {
+                        if !self.install_pending_trap(&task.pid, future) {
                             task.interp.retain_resident_code_mutation_retirement(
                                 dreamvm_interp::ResidentCodeMutationRetirement::PortSources(
                                     prepared.into_retirement(),
