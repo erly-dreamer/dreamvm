@@ -185,5 +185,5 @@ failed:{{badmatch,2},[{erts_debug_SUITE,do_test_size,1,[{file,"erts_debug_SUITE.
 """
 classification = "DEFERRED"
 note = """
-The recorded original case remains failed until rerun. Current flat_size/1 and size_shared/1 providers are absent. Exact semantic BEAM word counts remain required; physical C1 extents and a finite non-negative approximation do not establish compatibility. A complete observer needs source-owned object identity and literal exclusion, including flat-map key-tuple provenance and merged HAMT node sharing across versions.
+The recorded original case remains failed until rerun. Canonical flat_size/1 is now available; the unique, literal-excluding size_shared/1 observer remains absent. Exact semantic BEAM word counts remain required; physical storage extents and a finite non-negative approximation do not establish compatibility. A complete unique observer needs source-owned object identity and literal exclusion, including flat-map key-tuple provenance and merged HAMT node sharing across versions.
 """
