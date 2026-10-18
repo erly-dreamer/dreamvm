@@ -36,7 +36,7 @@ rationale that the experiment tested rather than current production authority.
 `run_loop/drain.rs::holds_scheduler_bound_io`, verified against code):
 
 - ONE shared `Builder::new_multi_thread()` tokio runtime; scheduler threads only
-  `Handle::enter()` it (`daemon_cmd.rs:4223`). **No scheduler owns an I/O driver.**
+  `Handle::enter()` it (`daemon_cmd/serve.rs`, `drive_scheduler_until_signal`). **No scheduler owns an I/O driver.**
 - Every socket reader / accept / recv future is `handle.spawn`ed onto that shared
   runtime, independent of any scheduler.
 - Active-mode delivery (`socket_delivery_registry`) and async-accept completion

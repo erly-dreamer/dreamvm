@@ -60,7 +60,7 @@ BEAM process / scheduler loop is a tokio task); (c) a hybrid.
   `dreamvm_sched::BEAM_INTERP_STACK_SIZE`), `Handle::enter()`d into a
   multi-thread tokio runtime, while tokio's workers run the mio I/O
   driver and spawned trap tasks
-  (`crates/dreamvm-cli/src/daemon_cmd.rs::drive_scheduler_until_signal`,
+  (`crates/dreamvm-cli/src/daemon_cmd/serve.rs::drive_scheduler_until_signal`,
   the "Why the std::thread split (and not `block_in_place`)" comment:
   with the scheduler on the `block_on` thread, mio readiness never fired
   within the test budget; the dedicated-thread split works). `Scheduler`
@@ -320,7 +320,7 @@ maintained fairness workload demonstrates a gap. See
   `scheduler_wait` `erl_process.c:3452`; balance cadence
   `ERTS_RUNQ_CHECK_BALANCE_REDS_PER_SCHED` `erl_process.c:63`),
   `erl_vm.h:53` (`CONTEXT_REDS 4000`).
-- DREAM source: `dreamvm-cli::daemon_cmd::drive_scheduler_until_signal` and
+- DREAM source: `dreamvm-cli::daemon_cmd::serve::drive_scheduler_until_signal` and
   `dreamvm-host-runtime::SchedulerRuntime` (scheduler thread ownership),
   `dreamvm-sched::SchedulerSet` (construction and routing), the scheduler run
   loop (slot execution and trap resume), and
