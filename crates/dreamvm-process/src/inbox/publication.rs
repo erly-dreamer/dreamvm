@@ -1241,6 +1241,7 @@ impl PrevalidatedResidentInboxPublication {
             ResidentStagedMessageSource::SameOwner(arrival) => Some(arrival.clone()),
             _ => None,
         };
+        let diagnostic_owned = matches!(&source, ResidentStagedMessageSource::Owned(_));
         let retirement_incident = match source {
             ResidentStagedMessageSource::SameOwner(_) => {
                 if !matches!(token, ResidentInboxMsgToken::Nil)
@@ -1342,6 +1343,19 @@ impl PrevalidatedResidentInboxPublication {
                 commit.retirement_incident
             }
         };
+        let diagnostic_pair = heap.with_term_ref(payload, |term| {
+            if term.tuple_arity().ok().flatten() != Some(2) {
+                return None;
+            }
+            let first = term.tuple_element_word(0).ok().flatten()?;
+            let second = term.tuple_element_word(1).ok().flatten()?;
+            Some(first == second)
+        });
+        if let Ok(Some(same_child)) = diagnostic_pair {
+            eprintln!(
+                "HEAP_COPY_DIAGNOSTIC owned={diagnostic_owned} from={from:?} fit={incoming_message_allocation:?} same_child={same_child}"
+            );
+        }
         let publication_epoch = credit.reservation.epoch;
         credit.reservation.arm_postcommit();
         Ok(SchedulerResidentInboxPostcommitPublication {
