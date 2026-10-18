@@ -19,6 +19,7 @@
 
 pub(crate) mod binary;
 
+pub(crate) mod data;
 pub(crate) mod float;
 pub(crate) mod guards;
 pub(crate) mod records;
