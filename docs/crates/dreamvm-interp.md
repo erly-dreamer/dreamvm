@@ -2577,7 +2577,11 @@ entry hooks and routes with no further hook. The observable extent comes from
 that admitted generation's actual function metadata; native hook argument
 arity remains its original separate input. Actual target transitions,
 completed process-call handoffs and validated exception terminals consume the
-source receipt. Body and GC work keep their existing owners.
+source receipt. Body and GC work keep their existing owners. The current module-level
+intercept guard can also stop an ordinary loaded BEAM fallback in a module
+with unrelated intercepts. That source has no admitted callee extent yet and
+remains an explicit inspection gap; successful user-module controls do not
+qualify those library entries.
 
 Validated integer-native before-instruction publication still records its
 bounded source policy after restoring the original bank, source, debit and

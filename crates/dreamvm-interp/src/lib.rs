@@ -19108,7 +19108,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     native_caller: None,
                 });
                 self.process.ip = entry_ip;
-                true
+                return self.finish_resolved_beam_entry(dest_arity, entry_ip, None);
             } else {
                 false
             };
@@ -19412,7 +19412,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.enter_tail_module(target_owner);
                 self.push_tail_trace_return_frame(return_trace_mark);
                 self.process.ip = entry_ip;
-                true
+                return self.finish_resolved_beam_entry(dest_arity, entry_ip, None);
             } else {
                 false
             };
@@ -21557,7 +21557,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             native_caller: None,
                         });
                         self.process.ip = entry_ip;
-                        Ok(DispatchStep::Continue)
+                        self.finish_resolved_beam_entry(*arity, entry_ip, None)
                     }
                     DirectMfaTargetResolution::CurrentMissingExport { owner } => {
                         let dispatched = match self
@@ -21752,7 +21752,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.y_top = self.process.y_top.saturating_sub(*dealloc as usize);
                 self.process
                     .shrink_stack_words((*dealloc as usize).saturating_add(1));
-                Ok(DispatchStep::Continue)
+                self.finish_resolved_beam_entry(*arity, self.process.ip, None)
             }
         }
     }
