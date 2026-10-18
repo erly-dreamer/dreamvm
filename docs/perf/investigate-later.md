@@ -109,6 +109,25 @@ The old environment of owning Terms and boxed-allocation generation ledger are
 retired C1 implementations. Profile current cold records, manifests, and
 construction resources instead of reinstating their accounting or clone paths.
 
+## Large binaries in shell `-eval` expressions
+
+A `lists:foreach` or list comprehension in an `erl -eval` expression that sends
+a 64 KiB binary held in an `erl_eval` binding costs about 13 ms per send in a
+release build and about 4 CPU seconds for 200 sends. The same loop as a compiled
+module, over the same distribution path, costs about 0.39 ms per send. The
+`perf` profile of the slow form is term and region validation, not
+distribution or any wait: `validate_binary_window_with_lease`,
+`resume_lexical_scalar_pair`, `LiveRegionSemanticSource::word_value`,
+`resolve_route_key`. The binary is carried through `erl_eval` bindings and
+closures on each iteration.
+
+Reproduce with a compiled and an `-eval` form of the same send loop at
+`binary:copy(<<1>>, 65536)` and read the profile of the difference; the first
+question is why a binary reachable from a closure environment is revalidated
+per word rather than per window. This is probably the same per-word validation
+that the selected-arm perf review already attributes to compound term copies,
+so check that owner first.
+
 ## Cold module loading
 
 The maintained subsystem rig has no row for cold file, archive, and module
