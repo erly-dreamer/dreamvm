@@ -407,8 +407,9 @@ per-PID authority; the non-PID owner remains separate.
 
 ### P04. Inbox publication, NIF reservations, and owner drain (`MAPPED`)
 
-- **Current entries:** `crates/dreamvm-process/src/inbox.rs`: `Inbox`,
-  `InboxEntry`, `StagedEntry`, `StagedSignal`, `StagedToken`, `InboxProducer`,
+- **Current entries:** `crates/dreamvm-process/src/inbox.rs` and its
+  `inbox/` modules (`staged.rs` holds `StagedEntry` and `StagedSignal`):
+  `Inbox`, `InboxEntry`, `StagedEntry`, `StagedSignal`, `StagedToken`, `InboxProducer`,
   `NifSendReservation`,
   `InboxProducer::{stage_message, stage_priority_message, stage_message_token,
   try_stage_message_token, reserve_nif_send, stage_detached_message_token,
@@ -473,7 +474,7 @@ per-PID authority; the non-PID owner remains separate.
 - **VM and density risk:** retain lazy producer allocation, small empty inboxes,
   and O(1) pending counts. Do not add a mandatory mutex, `Arc`, or wake atomic to
   the one-scheduler local-send path.
-- **Evidence:** `inbox.rs`, `process.rs`, and `signals.rs`;
+- **Evidence:** `inbox.rs` and `inbox/`, `process.rs`, and `signals.rs`;
   `crates/dreamvm-process` inbox and signal unit tests, including producer
   close, NIF reservation, priority, FIFO, and selective-receive tests;
   `crates/dreamvm-sched/tests/signal_message_arrival_order.rs`;

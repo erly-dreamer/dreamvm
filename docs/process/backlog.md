@@ -980,7 +980,7 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
 - **Collapse the per-event resident publication copies in `dreamvm-process`.**
   One protocol is written once per trace/signal event kind and should become a
   generic over the per-event parts:
-  - `inbox.rs`: eight `PrevalidatedResident*Publication::install_for_scheduler_terminal`
+  - `inbox/publication.rs`: eight `PrevalidatedResident*Publication::install_for_scheduler_terminal`
     bodies and six `prepare_resident_*_publication` methods repeat the
     guarded term build, the Inventory / RootScratchAllocation / TermDomain
     retry-or-fatal mapping, and the postcommit construction. Replace them with
@@ -989,7 +989,7 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
     `PreparationFailure<T>`. The twin `PreparedResidentSignalCommit` and
     `PreparedResidentEntryCommit` structs differ only in which counters they
     bump.
-  - `inbox.rs`: `ResidentCallTraceRecipeKind` and `ResidentCallTraceShape` carry
+  - `inbox/trace_recipes.rs`: `ResidentCallTraceRecipeKind` and `ResidentCallTraceShape` carry
     the same variants (Shape swaps each `Option<OwnedTerm>` for a presence
     flag); `into_prepared_parts` / `from_prepared_parts` copy between them
     (about 300 lines). Store the shape plus `roots: Option<Vec<OwnedTerm>>` on
@@ -1006,8 +1006,7 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
     test through the `prepare_selected_owner_exit` harness: call
     `replace_deferred_reason` and assert fixed-recipe and noproc reasons stay
     unchanged while owner-reason recipes adopt the replacement.
-  Land these together in one lane after the `inbox.rs` decomposition, since the
-  decomposition moves the same code.
+  Land these together in one lane, since they touch the same publication code.
 
 - **`gen_tcp:recv/2,3` length wraps as an int32 in OTP.** `prim_inet.erl` (line
   821) and `inet_drv.c` (lines 12289 and 13129) carry `Length` as a C `int`, so

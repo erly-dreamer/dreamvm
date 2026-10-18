@@ -1757,6 +1757,27 @@ one mutable owner, the table installs both halves atomically and does not also
 queue a duplicate receiver-side link operation. Routed links use the ordered
 signal path because the target record belongs to another scheduler.
 
+### Where inbox code lives
+
+`src/inbox.rs` holds `InboxEntry`, the message and seq-trace tokens, the
+`Inbox` struct with its receive, scan, signal-queue, exit-settlement and
+root-visiting methods. Its other concerns live in children of `inbox`:
+
+- `inbox/signal_recipes.rs`: signal publication recipes and their prepared
+  targets.
+- `inbox/trace_recipes.rs`: trace and system-task reply recipes and their
+  term-build plans.
+- `inbox/staged.rs`: staged entries and staged signals awaiting publication.
+- `inbox/publication.rs`: the reservation and publication epoch protocol,
+  including the `Inbox` methods that reserve, prepare and publish.
+- `inbox/arrival.rs`: `ArrivalIngress` multi-scheduler arrival staging and the
+  `Inbox` same-owner arrival methods.
+- `inbox/migration_tests.rs`: owner-migration and publication tests for the
+  inbox.
+
+Every moved public item keeps its `dreamvm_process::inbox::` path through a
+re-export in `inbox.rs`.
+
 ## Lifecycle and wakeups
 
 `ProcessStatus` describes whether a process is new, runnable, running, waiting,
