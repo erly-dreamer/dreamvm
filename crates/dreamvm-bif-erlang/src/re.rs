@@ -1070,16 +1070,12 @@ fn push_ascii_class(out: &mut String, esc: u8, in_class: bool) {
         b'S' => (r" \t\n\x0b\x0c\r", true),
         _ => unreachable!("push_ascii_class called with non-class escape"),
     };
-    let expansion_len = if in_class {
-        body.len()
-    } else {
-        body.len() + 2 + usize::from(negated)
-    };
-    out.reserve(expansion_len);
     if in_class {
         debug_assert!(!negated, "negated class inside [...] not representable");
+        out.reserve(body.len());
         out.push_str(body);
     } else {
+        out.reserve(body.len() + 2 + usize::from(negated));
         out.push('[');
         if negated {
             out.push('^');
