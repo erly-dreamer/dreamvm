@@ -90,7 +90,9 @@ mod classic_tcp_input;
 #[doc(hidden)]
 pub use classic_descriptor_control::PreparedClassicDescriptorControl;
 #[doc(hidden)]
-pub use classic_tcp_callback::{ClassicTcpCallback, ClassicTcpTimer};
+pub use classic_tcp_callback::{
+    ClassicTcpCallback, ClassicTcpTimeout, ClassicTcpTimer, ClassicTcpTimerKey,
+};
 pub use classic_tcp_input::{
     ClassicTcpConnectRequest, ClassicTcpInput, ClassicTcpInputEvent, ClassicTcpOutputCompletion,
     ClassicTcpOutputEvent,

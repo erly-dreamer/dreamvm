@@ -18,6 +18,7 @@ pub(crate) struct PreparedClassicSocketSend {
     data: Vec<u8>,
     writer: WriterLoan,
     timeout_zero: bool,
+    timer: Option<(crate::classic_tcp_callback::PreparedClassicSendTimer, u64)>,
     admitted: Option<ClassicSocketSendAdmission>,
 }
 
@@ -38,8 +39,16 @@ impl PreparedClassicSocketSend {
             data,
             writer,
             timeout_zero,
+            timer: None,
             admitted: None,
         }
+    }
+
+    pub(crate) fn prepare_timer(
+        &mut self,
+        timer: Option<(crate::classic_tcp_callback::PreparedClassicSendTimer, u64)>,
+    ) {
+        self.timer = timer;
     }
 
     /// Admit the original mutex position and at most one nonblocking syscall.
@@ -75,6 +84,7 @@ impl PreparedClassicSocketSend {
                 self.data.len(),
                 self.timeout_zero,
                 caller,
+                &mut self.timer,
                 &mut admission.drain,
             )?);
             // This typed poll only registers the original Tokio FIFO mutex
@@ -102,6 +112,8 @@ impl PreparedClassicSocketSend {
                 Ok(bytes) if bytes != 0 || self.data.is_empty() => {
                     admission.written = bytes;
                     let (_, mut drain) = pending.written_deferred(bytes);
+                    drain.retired_timer = admission.drain.retired_timer.take();
+                    drain.timer_wake = admission.drain.timer_wake.take();
                     drain.retired_caller = admission.drain.retired_caller.take();
                     if admission.drain.reply.is_some() {
                         drain.reply = admission.drain.reply.take();
@@ -180,6 +192,8 @@ impl PreparedClassicSocketSend {
         };
         drop(history);
         PendingOutputDrain {
+            retired_timer: None,
+            timer_wake: None,
             reply: notice.map(|notice| (notice, result)),
             retired_caller: None,
             terminal: None,
@@ -343,6 +357,158 @@ mod tests {
         registry
             .prepare_inet_reply_notice(owner, port, tag)
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn busy_timer_storage_survives_other_admissions_and_finishes_current_caller() {
+        let (sender, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let state = socket(sender);
+        let inner = state.clone_inner();
+        inner
+            .tcp_callback
+            .bind_runtime(&tokio::runtime::Handle::current());
+        let registry = Arc::new(
+            dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(
+                dreamvm_term::VmIdentityDomain::new(),
+            ),
+        );
+        let owner = registry.identity_domain().mint_pid(1, 0).unwrap();
+        let current = registry.identity_domain().mint_pid(2, 0).unwrap();
+        let port = registry.identity_domain().mint_port(1).unwrap();
+        let notice = registry
+            .prepare_driver_failure_notice(owner.clone(), port.clone(), 0)
+            .unwrap();
+        let timer = inner.tcp_callback.prepare_send_timer(notice).unwrap();
+        // Another original request can consume its own storage while this
+        // prepared command still owns its reserved, unpublished timer slot.
+        inner.tcp_callback.reserve_timers(2).unwrap();
+        let later = tokio::time::Instant::now() + Duration::from_secs(60);
+        let first_timer = inner.tcp_callback.multi_timer(later);
+        let second_timer = inner.tcp_callback.multi_timer(later);
+        let held = inner.write_half.lock().await;
+        let mut first = PreparedClassicSocketSend::prepare(inner.clone(), b"one".to_vec(), false);
+        first.admit_caller(&mut Some(caller_notice(
+            &registry,
+            owner.clone(),
+            port.clone(),
+            1,
+        )));
+        first.publish_callback_effects();
+        assert_eq!(registry.drain().len(), 1);
+        {
+            let mut options = inner.soft_opts.lock().unwrap();
+            options.high_watermark = 1;
+            options.low_watermark = 0;
+        }
+        let mut busy = PreparedClassicSocketSend::prepare(inner.clone(), b"two".to_vec(), false);
+        busy.prepare_timer(Some((timer, 1)));
+        busy.admit_caller(&mut Some(caller_notice(&registry, owner, port.clone(), 2)));
+        busy.publish_callback_effects();
+        assert!(registry.drain().is_empty());
+        // init_caller replaces the reply independently of the payload whose
+        // busy transition installed the timer. The overwritten ref stays pending.
+        drop(inner.tcp_callback.replace_caller(Some(caller_notice(
+            &registry,
+            current.clone(),
+            port,
+            3,
+        ))));
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            std::future::poll_fn(|cx| inner.tcp_callback.poll_alarm(cx)),
+        )
+        .await
+        .unwrap();
+        let Some(crate::ClassicTcpTimeout::Send(failure)) = inner.tcp_callback.pop_multi() else {
+            panic!("the actual busy timer must precede the later request timers");
+        };
+        classic_send_timeout(&inner, failure);
+        inner.tcp_callback.finish_multi();
+        let replies = registry.drain();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].owner, current);
+        assert!(!inner.stats.history.lock().unwrap().output_busy);
+        assert_eq!(inner.stats.pending_output_bytes(), 6);
+        assert_eq!(inner.tcp_callback.alarm_deadline(), Some(later));
+        let Some(crate::ClassicTcpTimeout::Request(key)) = inner.tcp_callback.pop_multi() else {
+            panic!("the equal-deadline request entry must remain original");
+        };
+        assert!(second_timer.matches(&key));
+        assert!(!first_timer.matches(&key));
+        inner.tcp_callback.finish_multi();
+        drop((busy, first, held, second_timer, first_timer));
+    }
+
+    #[tokio::test]
+    async fn actual_low_water_removes_send_head_and_restores_original_request_alarm() {
+        let (sender, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let state = socket(sender);
+        let inner = state.clone_inner();
+        inner
+            .tcp_callback
+            .bind_runtime(&tokio::runtime::Handle::current());
+        let registry = Arc::new(
+            dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(
+                dreamvm_term::VmIdentityDomain::new(),
+            ),
+        );
+        let owner = registry.identity_domain().mint_pid(1, 0).unwrap();
+        let port = registry.identity_domain().mint_port(1).unwrap();
+        let held = inner.write_half.lock().await;
+        let mut first = PreparedClassicSocketSend::prepare(inner.clone(), b"one".to_vec(), false);
+        first.admit_caller(&mut Some(caller_notice(
+            &registry,
+            owner.clone(),
+            port.clone(),
+            1,
+        )));
+        first.publish_callback_effects();
+        assert_eq!(registry.drain().len(), 1);
+        {
+            let mut options = inner.soft_opts.lock().unwrap();
+            options.high_watermark = 1;
+            options.low_watermark = 0;
+        }
+        let failure = registry
+            .prepare_driver_failure_notice(owner.clone(), port.clone(), 0)
+            .unwrap();
+        let timer = inner.tcp_callback.prepare_send_timer(failure).unwrap();
+        let mut busy = PreparedClassicSocketSend::prepare(inner.clone(), b"two".to_vec(), false);
+        busy.prepare_timer(Some((timer, 30_000)));
+        busy.admit_caller(&mut Some(caller_notice(&registry, owner, port, 2)));
+        busy.publish_callback_effects();
+        inner.tcp_callback.reserve_timers(1).unwrap();
+        let remaining = tokio::time::Instant::now() + Duration::from_secs(60);
+        let request = inner.tcp_callback.multi_timer(remaining);
+        inner
+            .tcp_callback
+            .set_alarm(Some(Box::pin(tokio::time::sleep(Duration::from_secs(120)))));
+        drop(held);
+        let first = tokio::spawn(first.finish());
+        let busy = tokio::spawn(busy.finish());
+        let mut bytes = [0; 6];
+        tokio::time::timeout(Duration::from_secs(3), peer.read_exact(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), first)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), busy)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(&bytes, b"onetwo");
+        assert_eq!(registry.drain().len(), 1);
+        assert_eq!(inner.stats.pending_output_bytes(), 0);
+        // Removing the actual head, not a reconstructed minimum, replaces
+        // even an alarm previously overwritten by a finite CONNECT callback.
+        assert_eq!(inner.tcp_callback.alarm_deadline(), Some(remaining));
+        drop(request);
+        assert_eq!(inner.tcp_callback.alarm_deadline(), None);
     }
 
     #[tokio::test]

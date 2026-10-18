@@ -205,6 +205,7 @@ impl ClassicTcpInput {
         let inner = resource
             .with_value(crate::resource::SocketState::clone_inner)
             .map_err(|_| crate::ClassicBirthFailure::Error(erly_symbols::Atom::known("closed")))?;
+        inner.tcp_callback.bind_runtime(&runtime);
         let mut buffer = Vec::new();
         buffer.try_reserve_exact(4096).map_err(|_| {
             crate::ClassicBirthFailure::Raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
@@ -389,6 +390,11 @@ impl ClassicTcpInput {
             wake.wake();
         }
         Poll::Ready(true)
+    }
+
+    /// Invoke the original busy-send timer against this same current socket.
+    pub fn send_timeout(&self, failure: dreamvm_resources::socket_delivery::PreparedSocketNotice) {
+        crate::resource::classic_send_timeout(&self.inner, failure);
     }
 
     /// Observe the current framing budget under the original socket owner.

@@ -1097,7 +1097,16 @@ impl PortTable {
                 .map_err(|_| Error::Badarg)
         } else {
             let vector = crate::decode_owned_port_output_vector(data)?;
+            let owner = resource.owner().ok_or(Error::Badarg)?;
             dreamvm_bif_inet::prepare_classic_tcp_command(&source, vector.bytes, vector.windows)
+                .map(|command| {
+                    command.with_driver_home(
+                        resource.delivery_registry(),
+                        owner,
+                        port.clone(),
+                        self.original_home(),
+                    )
+                })
                 .map(dreamvm_bif_inet::PreparedClassicDriverCommand::from)
                 .map_err(|_| Error::Badarg)
         }

@@ -2,7 +2,6 @@
 
 use crate::resource::{
     ClassicSocketSendReply, FrameMode, PacketMode, PreparedClassicSocketSend, SocketInner,
-    socket_close_discarding,
 };
 use dreamvm_resources::port_profile::PortActivitySource;
 use dreamvm_term::ResourceRef;
@@ -192,7 +191,6 @@ enum TcpCommandBacking {
         inner: SocketInner,
         packet: PacketMode,
         timeout_ms: Option<u64>,
-        timeout_close: bool,
     },
     Listener,
 }
@@ -206,9 +204,35 @@ pub struct PreparedClassicTcpCommand {
     outputv_windows: Vec<dreamvm_term::RetainedBinaryRange>,
     caller_tag_end: Option<usize>,
     sending: Option<PreparedClassicSocketSend>,
+    failure_route: Option<ClassicTcpFailureRoute>,
+}
+
+struct ClassicTcpFailureRoute {
+    deliveries: std::sync::Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+    owner: dreamvm_term::Pid,
+    port: dreamvm_term::Port,
+    home: usize,
 }
 
 impl PreparedClassicTcpCommand {
+    /// Retain this Port's original Home failure route before payload admission.
+    #[must_use]
+    pub fn with_driver_home(
+        mut self,
+        deliveries: std::sync::Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+        owner: dreamvm_term::Pid,
+        port: dreamvm_term::Port,
+        home: usize,
+    ) -> Self {
+        self.failure_route = Some(ClassicTcpFailureRoute {
+            deliveries,
+            owner,
+            port,
+            home,
+        });
+        self
+    }
+
     fn caller_tag_bytes(&self) -> Option<&[u8]> {
         self.caller_tag_end.and_then(|end| self.command.get(2..end))
     }
@@ -242,11 +266,22 @@ impl PreparedClassicTcpCommand {
             payload.extend_from_slice(&length[length.len() - header..]);
         }
         payload.extend_from_slice(body);
-        self.sending = Some(PreparedClassicSocketSend::prepare(
-            inner.clone(),
-            payload,
-            *timeout_ms == Some(0),
-        ));
+        let timer = if let (Some(milliseconds), Some(route)) =
+            (*timeout_ms, self.failure_route.as_ref())
+            && milliseconds != 0
+        {
+            let notice = route
+                .deliveries
+                .prepare_driver_failure_notice(route.owner.clone(), route.port.clone(), route.home)
+                .map_err(|_| ())?;
+            Some((inner.tcp_callback.prepare_send_timer(notice)?, milliseconds))
+        } else {
+            None
+        };
+        let mut sending =
+            PreparedClassicSocketSend::prepare(inner.clone(), payload, *timeout_ms == Some(0));
+        sending.prepare_timer(timer);
+        self.sending = Some(sending);
         Ok(())
     }
     async fn run(self) -> ClassicDriverCommandDisposition {
@@ -256,52 +291,9 @@ impl PreparedClassicTcpCommand {
         }
         let result = match self.backing {
             TcpCommandBacking::Listener => Err(erly_symbols::Atom::known("enotconn")),
-            TcpCommandBacking::Connected {
-                inner,
-                timeout_ms,
-                timeout_close,
-                ..
-            } => {
+            TcpCommandBacking::Connected { .. } => {
                 let mut sending = self.sending.expect("original TCP payload was admitted");
-                let reply = match timeout_ms {
-                    Some(ms) => {
-                        match tokio::time::timeout(
-                            std::time::Duration::from_millis(ms),
-                            sending.until_reply(),
-                        )
-                        .await
-                        {
-                            Ok(reply) => reply,
-                            Err(_) => {
-                                sending.settle_current_reply(Err(erly_symbols::Atom::known(
-                                    "timeout",
-                                )));
-                                if timeout_close {
-                                    let active = inner
-                                        .active_budget
-                                        .load(std::sync::atomic::Ordering::SeqCst)
-                                        != 0;
-                                    let exit = inner
-                                        .exit_on_close
-                                        .load(std::sync::atomic::Ordering::Relaxed)
-                                        != 0;
-                                    socket_close_discarding(&inner);
-                                    return Disposition::Reply {
-                                        result: Err(erly_symbols::Atom::known("timeout")),
-                                        close: (active && exit)
-                                            .then(|| erly_symbols::Atom::known("normal")),
-                                        emit_closed: active,
-                                    };
-                                }
-                                return Disposition::ReplyAndContinue {
-                                    result: Err(erly_symbols::Atom::known("timeout")),
-                                    continuation: ClassicTcpCommandContinuation(sending),
-                                };
-                            }
-                        }
-                    }
-                    None => sending.until_reply().await,
-                };
+                let reply = sending.until_reply().await;
                 let result = match reply {
                     Ok(ClassicSocketSendReply::Ready) => Ok(()),
                     Ok(ClassicSocketSendReply::Timeout) => {
@@ -364,7 +356,6 @@ pub fn prepare_classic_tcp_command(
                             inner: state.clone_inner(),
                             packet: state.soft_opts().packet,
                             timeout_ms: state.send_timeout_ms(),
-                            timeout_close: state.send_timeout_close(),
                         },
                         activity,
                     )
@@ -401,5 +392,6 @@ pub fn prepare_classic_tcp_command(
         outputv_windows,
         caller_tag_end,
         sending: None,
+        failure_route: None,
     })
 }

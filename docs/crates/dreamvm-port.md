@@ -1159,9 +1159,12 @@ a physical controller resource or committed Port membership.
 The canonical TCP bank lends its actual driver alarm through the same callback
 owner as its descriptor. A raw setup descriptor retains that owner through
 stream backing promotion; FDOPEN does not create another timer. The bank
-remains the only alarm poller. Busy-send timer and current caller publication
-have not yet moved from the original output workers, so the committed
-inherited-send-alarm differential remains red at that consumer join.
+remains the only alarm poller. Busy-send callbacks insert their actual finite
+entry into the same list, and low water removes that entry. The original output
+worker retains payload and writer position without a second clock. The bank
+selects the actual popped request identity or send callback through its current
+role; current caller replacement is serialized by the original output history.
+The committed inherited-send-alarm differential awaits its actual after result.
 
 Finite canonical requests now retain a move-only receipt to their actual
 callback-owned deadline entry. Multi entries are ordered independently of
@@ -1169,5 +1172,7 @@ wrapped wire references; removal of the head immediately rearms the next
 original entry. Single-to-multi conversion reads the actual driver alarm's
 remaining deadline with OTP's minimum floor. The bank no longer reconstructs
 a minimum from duplicate request deadlines. Retirement retains the admitting
-runtime and the original bounded bank nomination path. Busy-send entries and
-CURRENT caller publication still require the output consumer cut above.
+runtime and the original bounded bank nomination path. Busy entries carry the
+original preadmitted Home failure route, not a socket or another caller owner.
+Stopped-bank retirement independently releases retained timer notices and the
+current caller after the callback loan ends.

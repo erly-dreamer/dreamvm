@@ -2319,5 +2319,11 @@ Payload and writer serialization stay in the original dormant worker.
 Its start message moves the same source and any native/UDP reply together,
 and a publication incident does not abandon already admitted output.
 The focused socket law qualifies stale reply/Drop across clear and replacement
-with exact new byte order and recipient. The inherited busy alarm differential
-still awaits moving its worker timer into the shared multi-timer owner.
+with exact new byte order and recipient. Busy callbacks now move their finite
+deadline into that same original multi-timer list. Preparation retains a real
+storage reservation until callback admission, so intervening request insertion
+cannot consume its slot. Low water removes the original send timer; its worker
+no longer owns an independent timeout. The bank pops one original entry before
+invoking its current-role callback, with current caller and timeout-close
+options. The committed inherited-alarm differential still requires its actual
+after result; FORCE, sendfile and owned descriptor retirement remain open.

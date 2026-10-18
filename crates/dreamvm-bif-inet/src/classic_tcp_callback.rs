@@ -16,10 +16,79 @@ pub struct ClassicTcpCallback {
 #[derive(Default)]
 struct CallbackState {
     alarm: Option<Pin<Box<tokio::time::Sleep>>>,
-    multi: Vec<Arc<tokio::time::Instant>>,
+    multi: Vec<MultiTimer>,
+    reserved: usize,
     wake: Option<Waker>,
     runtime: Option<tokio::runtime::Handle>,
     caller: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+}
+
+struct MultiTimer {
+    deadline: Arc<tokio::time::Instant>,
+    send: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+}
+
+/// Identity of a popped original request timer, independent of wrapped refs.
+#[doc(hidden)]
+pub struct ClassicTcpTimerKey(Arc<tokio::time::Instant>);
+
+/// The callback selected by the original driver alarm in a multi-timer role.
+#[doc(hidden)]
+pub enum ClassicTcpTimeout {
+    /// Complete the request holding this exact timer receipt.
+    Request(ClassicTcpTimerKey),
+    /// Run the original busy-send callback with its preadmitted Home route.
+    Send(dreamvm_resources::socket_delivery::PreparedSocketNotice),
+}
+
+// Storage custody only. Preparation can outlive another Home admission, so
+// its actual vector slot stays reserved until commit or abandoned preparation.
+pub(crate) struct PreparedClassicSendTimer {
+    callback: Arc<ClassicTcpCallback>,
+    notice: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+}
+
+impl Drop for PreparedClassicSendTimer {
+    fn drop(&mut self) {
+        if self.notice.is_some() {
+            let mut state = self
+                .callback
+                .state
+                .lock()
+                .expect("TCP callback mutex poisoned");
+            state.reserved -= 1;
+        }
+    }
+}
+
+impl PreparedClassicSendTimer {
+    pub(crate) fn commit(mut self, milliseconds: u64) -> Option<Waker> {
+        let deadline =
+            Arc::new(tokio::time::Instant::now() + std::time::Duration::from_millis(milliseconds));
+        let wake = {
+            let mut state = self
+                .callback
+                .state
+                .lock()
+                .expect("TCP callback mutex poisoned");
+            state.reserved -= 1;
+            let index = state
+                .multi
+                .partition_point(|entry| *entry.deadline < *deadline);
+            state.multi.insert(
+                index,
+                MultiTimer {
+                    deadline: Arc::clone(&deadline),
+                    send: self.notice.take(),
+                },
+            );
+            if index == 0 {
+                reset_alarm(&mut state, Some(*deadline));
+            }
+            state.wake.clone()
+        };
+        wake
+    }
 }
 
 /// The original request's unique timer receipt, independent of its wire ref.
@@ -37,6 +106,12 @@ impl ClassicTcpTimer {
     pub fn deadline(&self) -> tokio::time::Instant {
         *self.deadline
     }
+
+    /// Match the actual popped entry rather than its potentially wrapped wire ref.
+    #[must_use]
+    pub fn matches(&self, key: &ClassicTcpTimerKey) -> bool {
+        Arc::ptr_eq(&self.deadline, &key.0)
+    }
 }
 
 impl Drop for ClassicTcpTimer {
@@ -50,7 +125,7 @@ impl Drop for ClassicTcpTimer {
                 let Some(index) = state
                     .multi
                     .iter()
-                    .position(|entry| Arc::ptr_eq(entry, &self.deadline))
+                    .position(|entry| Arc::ptr_eq(&entry.deadline, &self.deadline))
                 else {
                     return;
                 };
@@ -58,7 +133,7 @@ impl Drop for ClassicTcpTimer {
                 if index != 0 {
                     return;
                 }
-                let next = state.multi.first().map(|entry| **entry);
+                let next = state.multi.first().map(|entry| *entry.deadline);
                 reset_alarm(&mut state, next);
             } else {
                 state.alarm = None;
@@ -71,6 +146,17 @@ impl Drop for ClassicTcpTimer {
             wake.wake()
         }
     }
+}
+
+fn pop_multi(state: &mut CallbackState) -> Option<ClassicTcpTimeout> {
+    if state.multi.is_empty() {
+        return None;
+    }
+    let timer = state.multi.remove(0);
+    Some(match timer.send {
+        Some(notice) => ClassicTcpTimeout::Send(notice),
+        None => ClassicTcpTimeout::Request(ClassicTcpTimerKey(timer.deadline)),
+    })
 }
 
 fn reset_alarm(state: &mut CallbackState, deadline: Option<tokio::time::Instant>) {
@@ -97,6 +183,13 @@ impl ClassicTcpCallback {
     #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub(crate) fn bind_runtime(&self, runtime: &tokio::runtime::Handle) {
+        let mut state = self.state.lock().expect("TCP callback mutex poisoned");
+        if state.runtime.is_none() {
+            state.runtime = Some(runtime.clone());
+        }
     }
 
     // Both operations run under the original output-history loan. This
@@ -152,11 +245,9 @@ impl ClassicTcpCallback {
         &self,
         additional: usize,
     ) -> Result<(), std::collections::TryReserveError> {
-        self.state
-            .lock()
-            .expect("TCP callback mutex poisoned")
-            .multi
-            .try_reserve(additional)
+        let mut state = self.state.lock().expect("TCP callback mutex poisoned");
+        let additional = additional.saturating_add(state.reserved);
+        state.multi.try_reserve(additional)
     }
 
     /// Retain the original bank wake before publishing this callback owner.
@@ -194,11 +285,19 @@ impl ClassicTcpCallback {
         let wake = {
             let mut state = self.state.lock().expect("TCP callback mutex poisoned");
             assert!(
-                state.multi.len() < state.multi.capacity(),
+                state.multi.len() + state.reserved < state.multi.capacity(),
                 "timer storage precedes admission"
             );
-            let index = state.multi.partition_point(|entry| **entry < *deadline);
-            state.multi.insert(index, Arc::clone(&deadline));
+            let index = state
+                .multi
+                .partition_point(|entry| *entry.deadline < *deadline);
+            state.multi.insert(
+                index,
+                MultiTimer {
+                    deadline: Arc::clone(&deadline),
+                    send: None,
+                },
+            );
             if index == 0 {
                 reset_alarm(&mut state, Some(*deadline));
             }
@@ -211,6 +310,128 @@ impl ClassicTcpCallback {
             deadline,
             callback: Arc::downgrade(self),
             multi: true,
+        }
+    }
+
+    pub(crate) fn prepare_send_timer(
+        self: &Arc<Self>,
+        notice: dreamvm_resources::socket_delivery::PreparedSocketNotice,
+    ) -> Result<PreparedClassicSendTimer, ()> {
+        let mut state = self.state.lock().expect("TCP callback mutex poisoned");
+        let additional = state.reserved.checked_add(1).ok_or(())?;
+        state.multi.try_reserve(additional).map_err(|_| ())?;
+        state.reserved = additional;
+        drop(state);
+        Ok(PreparedClassicSendTimer {
+            callback: Arc::clone(self),
+            notice: Some(notice),
+        })
+    }
+
+    pub(crate) fn remove_send_timer(
+        &self,
+    ) -> Option<(
+        dreamvm_resources::socket_delivery::PreparedSocketNotice,
+        Option<Waker>,
+    )> {
+        let (notice, wake) = {
+            let mut state = self.state.lock().expect("TCP callback mutex poisoned");
+            let index = state.multi.iter().position(|entry| entry.send.is_some())?;
+            let timer = state.multi.remove(index);
+            let wake = if index == 0 {
+                let next = state.multi.first().map(|entry| *entry.deadline);
+                reset_alarm(&mut state, next);
+                state.wake.clone()
+            } else {
+                None
+            };
+            (timer.send, wake)
+        };
+        notice.map(|notice| (notice, wake))
+    }
+
+    /// Poll and remove one original multi entry in the same callback loan.
+    /// A concurrent low-water removal cannot replace the alarm between its
+    /// readiness check and selection of the actual callback head.
+    ///
+    /// # Panics
+    /// Panics if the callback mutex is poisoned.
+    pub fn poll_multi(&self, cx: &mut Context<'_>) -> Poll<Option<ClassicTcpTimeout>> {
+        let mut state = self.state.lock().expect("TCP callback mutex poisoned");
+        match state.alarm.as_mut() {
+            Some(alarm) => {
+                std::task::ready!(alarm.as_mut().poll(cx));
+            }
+            None => return Poll::Pending,
+        }
+        state.alarm = None;
+        Poll::Ready(pop_multi(&mut state))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pop_multi(&self) -> Option<ClassicTcpTimeout> {
+        pop_multi(&mut self.state.lock().expect("TCP callback mutex poisoned"))
+    }
+
+    /// Rearm and nominate the same bank after one bounded multi callback.
+    ///
+    /// # Panics
+    /// Panics if the callback mutex is poisoned or its admitting runtime is absent.
+    pub fn finish_multi(&self) {
+        let wake = {
+            let mut state = self.state.lock().expect("TCP callback mutex poisoned");
+            let next = state.multi.first().map(|entry| *entry.deadline);
+            reset_alarm(&mut state, next);
+            state.wake.clone()
+        };
+        if let Some(wake) = wake {
+            wake.wake();
+        }
+    }
+
+    /// Retire the stopped driver's actual timers, wake and current caller.
+    /// Independent sources retire after the callback loan ends.
+    ///
+    /// # Panics
+    /// Resumes the first retirement incident after all original sources retire.
+    pub fn retire(&self) {
+        let (alarm, timers, caller, wake) = {
+            let mut state = self.state.lock().expect("TCP callback mutex poisoned");
+            (
+                state.alarm.take(),
+                std::mem::take(&mut state.multi),
+                state.caller.take(),
+                state.wake.take(),
+            )
+        };
+        let mut incident = None;
+        let mut retain = |result: std::thread::Result<()>| {
+            if let Err(payload) = result {
+                if incident.is_none() {
+                    incident = Some(payload);
+                } else if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+                {
+                    std::mem::forget(secondary);
+                }
+            }
+        };
+        retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(alarm),
+        )));
+        for timer in timers {
+            retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(timer),
+            )));
+        }
+        retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(caller),
+        )));
+        retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(wake),
+        )));
+        if let Some(incident) = incident {
+            std::panic::resume_unwind(incident);
         }
     }
 

@@ -499,6 +499,8 @@ impl PreparedSocketOutputClear {
             )
         };
         PendingOutputDrain {
+            retired_timer: None,
+            timer_wake: None,
             retired,
             wake: Some(old),
             deferred: None,
@@ -540,6 +542,8 @@ type PendingInetReply = (
 
 #[derive(Default)]
 struct PendingOutputDrain {
+    retired_timer: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+    timer_wake: Option<std::task::Waker>,
     retired_caller: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
     reply: Option<PendingInetReply>,
     terminal: Option<Arc<tokio::sync::Notify>>,
@@ -558,6 +562,8 @@ impl PendingOutputDrain {
     fn flush(&mut self) {
         // Clear every source before independent effects. Drop must not repeat
         // any publication or waker retirement if an earlier effect panics.
+        let retired_timer = self.retired_timer.take();
+        let timer_wake = self.timer_wake.take();
         let retired = self.retired.take();
         let retired_caller = self.retired_caller.take();
         let reply = self.reply.take();
@@ -567,6 +573,12 @@ impl PendingOutputDrain {
         let first = self.first.take();
         let batches = self.batches.take();
         let effects = [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retired_timer))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(wake) = timer_wake {
+                    wake.wake();
+                }
+            })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retired))),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retired_caller))),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -630,6 +642,7 @@ impl PendingSocketSend {
         bytes: usize,
         timeout_zero: bool,
         caller: Option<&mut Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>>,
+        timer: &mut Option<(crate::classic_tcp_callback::PreparedClassicSendTimer, u64)>,
         effects: &mut PendingOutputDrain,
     ) -> Result<Self, std::io::Error> {
         let mut history = inner
@@ -653,6 +666,12 @@ impl PendingSocketSend {
                 Some((&inner.soft_opts, timeout_zero)),
                 &mut history,
             )?;
+            if is_callback
+                && matches!(pending.reply, ClassicSendReply::LowWatermark)
+                && let Some((timer, milliseconds)) = timer.take()
+            {
+                effects.timer_wake = timer.commit(milliseconds);
+            }
             if is_callback {
                 pending.callback = Some(Arc::clone(&inner.tcp_callback));
             }
@@ -773,6 +792,14 @@ impl PendingSocketSend {
             .pending_send
             .fetch_sub(bytes, std::sync::atomic::Ordering::SeqCst);
         let wake = self.release_busy(&mut history, previous - bytes);
+        let removed_timer = wake
+            .as_ref()
+            .and(self.callback.as_ref())
+            .and_then(|callback| callback.remove_send_timer());
+        let (retired_timer, timer_wake) = match removed_timer {
+            Some((notice, wake)) => (Some(notice), wake),
+            None => (None, None),
+        };
         let reply = wake
             .as_ref()
             .and(self.callback.as_ref())
@@ -794,6 +821,8 @@ impl PendingSocketSend {
         (
             true,
             PendingOutputDrain {
+                retired_timer,
+                timer_wake,
                 retired,
                 wake,
                 reply,
@@ -865,6 +894,8 @@ impl PendingSocketSend {
             });
         drop(history);
         PendingOutputDrain {
+            retired_timer: None,
+            timer_wake: None,
             reply,
             terminal: wake.then(|| Arc::clone(&inner.shutdown)),
             retired_caller: None,
@@ -965,6 +996,8 @@ impl Drop for PendingSocketSend {
         };
         drop(history);
         PendingOutputDrain {
+            retired_timer: None,
+            timer_wake: None,
             retired,
             wake,
             reply: None,
@@ -1653,6 +1686,83 @@ pub fn socket_close(inner: &SocketInner) {
     inner.shutdown.notify_waiters();
     // The halves drop when the last Arc clone of SocketInner releases after
     // the resource table entry is removed by the caller.
+}
+
+fn retain_output_incidents(first: std::thread::Result<()>, second: std::thread::Result<()>) {
+    match (first, second) {
+        (Ok(()), Ok(())) => {}
+        (Err(incident), Ok(())) | (Ok(()), Err(incident)) => std::panic::resume_unwind(incident),
+        (Err(incident), Err(secondary)) => {
+            if let Err(retirement) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(secondary)))
+            {
+                std::mem::forget(retirement);
+            }
+            std::panic::resume_unwind(incident);
+        }
+    }
+}
+
+// The original bank invokes tcp_inet_send_timeout after removing its actual
+// multi entry. This reads current options/caller, never the old worker's copy.
+pub(crate) fn classic_send_timeout(
+    inner: &SocketInner,
+    failure: dreamvm_resources::socket_delivery::PreparedSocketNotice,
+) {
+    let (reply, wake, close) = {
+        let mut history = inner
+            .stats
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        history.output_busy = false;
+        let reply = inner
+            .tcp_callback
+            .take_caller()
+            .map(|notice| (notice, Err(erly_symbols::Atom::known("timeout"))));
+        let close = inner
+            .soft_opts
+            .lock()
+            .expect("soft options mutex poisoned")
+            .send_timeout_close
+            != 0;
+        (reply, Arc::clone(&history.output_cohort), close)
+    };
+    let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        PendingOutputDrain {
+            reply,
+            wake: Some(wake),
+            retired_timer: None,
+            timer_wake: None,
+            retired_caller: None,
+            terminal: None,
+            retired: None,
+            deferred: None,
+            first: None,
+            batches: None,
+        }
+        .finish();
+    }));
+    let close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if close {
+            let active = inner
+                .active_budget
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != 0;
+            let exit = inner
+                .exit_on_close
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0;
+            let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                socket_close_discarding(inner)
+            }));
+            let notice = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                failure.commit_driver_failure(None, active, active && exit)
+            }));
+            retain_output_incidents(closed, notice);
+        }
+    }));
+    retain_output_incidents(reply, close);
 }
 
 /// Close the canonical TCP Port using its original driver flush disposition.

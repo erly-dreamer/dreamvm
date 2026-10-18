@@ -87,6 +87,10 @@ impl ClassicAcceptDeadline {
         self.bind_multi(callback);
     }
 
+    fn matches(&self, key: &dreamvm_bif_inet::ClassicTcpTimerKey) -> bool {
+        matches!(self, Self::Timer(timer) if timer.matches(key))
+    }
+
     pub(super) fn instant(&self) -> Option<tokio::time::Instant> {
         match self {
             Self::Armed(instant) => Some(*instant),
@@ -932,15 +936,24 @@ impl PreparedClassicOperationWork {
                 &self.operations.tcp_callback,
             );
         }
-        let expired = self
-            .operations
-            .tcp_callback
-            .poll_alarm(&mut context)
-            .is_ready();
-        if !expired {
-            return false;
-        }
         let role = input.current_role();
+        let multi = matches!(role, TcpRole::MultiAccepting | TcpRole::Connected);
+        let multi_timeout = if multi {
+            match self.operations.tcp_callback.poll_multi(&mut context) {
+                Poll::Ready(timeout) => timeout,
+                Poll::Pending => return false,
+            }
+        } else {
+            if self
+                .operations
+                .tcp_callback
+                .poll_alarm(&mut context)
+                .is_pending()
+            {
+                return false;
+            }
+            None
+        };
         if role == TcpRole::Connecting {
             match input.poll_prebound_connect_timeout(&mut context) {
                 Poll::Pending | Poll::Ready(false) => return false,
@@ -959,47 +972,53 @@ impl PreparedClassicOperationWork {
             }
             return false;
         }
-        self.operations.tcp_callback.set_alarm(None);
-        let now = tokio::time::Instant::now();
-        let expired_request = self
-            .operations
-            .operations
-            .iter()
-            .enumerate()
-            .filter(|(_, operation)| {
-                operation.ready().is_none()
-                    && operation
-                        .deadline
-                        .instant()
-                        .is_some_and(|deadline| deadline <= now)
-                    && match role {
-                        TcpRole::Accepting => operation.queue == ClassicAcceptQueue::Single,
-                        TcpRole::MultiAccepting | TcpRole::Connected => {
-                            operation.queue == ClassicAcceptQueue::Multi
-                        }
-                        _ => false,
+        if !multi {
+            self.operations.tcp_callback.set_alarm(None);
+        }
+        let key = if multi {
+            match multi_timeout {
+                Some(dreamvm_bif_inet::ClassicTcpTimeout::Send(notice)) => {
+                    let mut incident = None;
+                    PortTable::retain_first_incident(
+                        &mut incident,
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            input.send_timeout(notice)
+                        })),
+                    );
+                    PortTable::retain_first_incident(
+                        &mut incident,
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            self.operations.tcp_callback.finish_multi()
+                        })),
+                    );
+                    if let Some(incident) = incident {
+                        std::panic::resume_unwind(incident);
                     }
-            })
-            .min_by_key(|(index, operation)| {
-                (operation.deadline.instant(), std::cmp::Reverse(*index))
-            })
-            .map(|(index, _)| index);
+                    return true;
+                }
+                Some(dreamvm_bif_inet::ClassicTcpTimeout::Request(key)) => Some(key),
+                None => return false,
+            }
+        } else {
+            None
+        };
+        let expired_request = self.operations.operations.iter().position(|operation| {
+            operation.ready().is_none()
+                && match &key {
+                    Some(key) => operation.deadline.matches(key),
+                    None => {
+                        role == TcpRole::Accepting && operation.queue == ClassicAcceptQueue::Single
+                    }
+                }
+        });
         if role == TcpRole::Connected
-            && self
-                .operations
-                .io
-                .first()
-                .and_then(|operation| operation.banked_tcp_receive())
-                .and_then(|(_, deadline)| deadline.instant())
-                .is_some_and(|deadline| {
-                    deadline <= now
-                        && expired_request.is_none_or(|index| {
-                            self.operations.operations[index]
-                                .deadline
-                                .instant()
-                                .is_some_and(|accept_deadline| deadline <= accept_deadline)
-                        })
-                })
+            && key.as_ref().is_some_and(|key| {
+                self.operations
+                    .io
+                    .first()
+                    .and_then(|operation| operation.banked_tcp_receive())
+                    .is_some_and(|(_, deadline)| deadline.matches(key))
+            })
         {
             let result =
                 input.passive_error(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"));
@@ -1014,9 +1033,13 @@ impl PreparedClassicOperationWork {
                 &mut self.operations.io,
                 &self.operations.tcp_callback,
             );
+            self.operations.tcp_callback.finish_multi();
             return true;
         }
         let Some(index) = expired_request else {
+            if multi {
+                self.operations.tcp_callback.finish_multi();
+            }
             // tcp_inet_timeout consumes an alarm in Open/Listening without
             // fabricating a timeout for its retained original async token.
             return false;
@@ -1036,6 +1059,9 @@ impl PreparedClassicOperationWork {
             &mut self.operations.io,
             &self.operations.tcp_callback,
         );
+        if multi {
+            self.operations.tcp_callback.finish_multi();
+        }
         true
     }
 
@@ -1081,7 +1107,7 @@ impl PreparedClassicOperationWork {
                 drop(self.operations.tcp_input.take())
             })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.operations.tcp_callback.set_alarm(None)
+                self.operations.tcp_callback.retire()
             })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(self.operations.tcp_input_event.take())
