@@ -1746,6 +1746,11 @@ mod tests {
         let mut sched =
             Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
         let _user_pid = bring_up_user_io(&mut sched);
+        // `~p` formats atoms through `erl_features`, which asks the loaded OTP
+        // `init` for its arguments. Only the admitted boot init process may
+        // project them, as in the daemon; otherwise its sink drops the query
+        // and the user io server waits on it forever.
+        admit_boot_init_identity(&mut sched).expect("the init sink is the boot init identity");
         // Loading `io_lib` ensures `badarg` comes from the `~s` bound rather
         // than an unavailable formatter.
         seed_otp_stdlib_code_path(&sched);
@@ -2034,8 +2039,8 @@ mod tests {
         erlc.is_file().then_some(erlc)
     }
 
-    /// Seed the scheduler's code path with the pinned OTP's `stdlib` + `kernel`
-    /// `ebin` dirs so on-demand loading can resolve real stdlib modules (e.g.
+    /// Seed the scheduler's code path with the pinned OTP's `stdlib` and `kernel`
+    /// `ebin` dirs, plus `init.beam`, so on-demand loading can resolve real stdlib modules (e.g.
     /// `io_lib`) in a unit harness. Without this an `apply(io_lib, format, _)`
     /// inside `dreamvm_user_io` raises `undef`, which the server catches and
     /// answers `{error, request}` -- a real `io:format` failure that a
@@ -2056,6 +2061,18 @@ mod tests {
                 let ebin = entry.path().join("ebin");
                 if ebin.is_dir() {
                     cp.add_pathz(ebin);
+                }
+            }
+            // Public `init:*` queries run through the loaded OTP `init` module
+            // (the registered relay serves its request/reply), and `~p` reaches
+            // it via `erl_scan` -> `erl_features:init_features/0`. Offer only
+            // `init.beam`: the rest of `erts` would shadow the harness's own
+            // runtime modules.
+            if name.starts_with("erts-") {
+                let init = entry.path().join("ebin").join("init.beam");
+                let only_init = unique_tmpdir("init-ebin");
+                if init.is_file() && std::fs::copy(&init, only_init.join("init.beam")).is_ok() {
+                    cp.add_pathz(only_init);
                 }
             }
         }
