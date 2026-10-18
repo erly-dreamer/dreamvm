@@ -47,7 +47,7 @@
          snapshot_target/2, snapshot_stack_target/2,
          snapshot_peer/1, snapshot_mark/1, snapshot_queries/4,
          port_relationship_target/1, port_relationship_close/2,
-         port_relationship_stop/2]).
+         port_relationship_stop/2, port_relationship_peer/0]).
 
 target(ReadyTo) ->
     ReadyTo ! {target_ready, self()},

@@ -432,6 +432,7 @@ fn run_pinned_otp_direct_continuations() -> Option<String> {
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
 }
 
+#[cfg(unix)]
 fn run_pinned_otp_port_relationship_oracle() -> Option<()> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().ok()?;
     otp.require_canonical_beam().ok()?;
@@ -1206,6 +1207,7 @@ fn direct_process_bif_non_tail_and_tail_continuations_resume_once() {
 }
 
 #[test]
+#[cfg(unix)]
 fn selected_process_info_includes_real_port_links_and_monitors_until_close() {
     if run_pinned_otp_port_relationship_oracle().is_none() {
         eprintln!("skipping pinned OTP Port comparison: OTP toolchain unavailable");
