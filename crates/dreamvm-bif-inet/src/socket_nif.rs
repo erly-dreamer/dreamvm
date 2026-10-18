@@ -71,22 +71,15 @@ use std::time::Duration;
 use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
 
 #[cfg(all(feature = "socket-exit-bench", target_os = "linux"))]
-#[path = "socket_exit_perf.rs"]
 pub(crate) mod socket_exit_perf;
 
 use crate::socket_descriptor;
 
-#[path = "socket_meta_selected.rs"]
 mod socket_meta_selected;
-#[path = "socket_options_selected.rs"]
 mod socket_options_selected;
-#[path = "socket_recvfrom_selected.rs"]
 mod socket_recvfrom_selected;
-#[path = "socket_sendfile_selected.rs"]
 mod socket_sendfile_selected;
-#[path = "socket_sendmmsg_selected.rs"]
 mod socket_sendmmsg_selected;
-#[path = "socket_setopt_host_selected.rs"]
 mod socket_setopt_host_selected;
 
 use dreamvm_bif_traits::{
