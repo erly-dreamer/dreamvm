@@ -5,63 +5,29 @@
 mod support;
 
 use std::path::Path;
-use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 const WALL: Duration = Duration::from_secs(60);
 
-struct ChildGuard(Option<Child>);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-fn run_bounded(label: &str, mut command: Command) -> Output {
-    let mut child = ChildGuard(Some(
-        command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap_or_else(|error| panic!("start {label}: {error}")),
-    ));
-    let deadline = Instant::now() + WALL;
-    let timed_out = loop {
-        let process = child.0.as_mut().expect("original child retained");
-        if process.try_wait().expect("poll memory fixture").is_some() {
-            break false;
-        }
-        if Instant::now() >= deadline {
-            let _ = process.kill();
-            break true;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    let output = child
-        .0
-        .take()
-        .expect("original child retained")
-        .wait_with_output()
-        .expect("collect memory fixture");
+fn run_ok(label: &str, command: Command, wall: Duration) -> support::Run {
+    let run = support::run_bounded(command, wall);
     assert!(
-        !timed_out && output.status.success(),
-        "{label} timed_out={timed_out}, status={}:\nstdout:\n{}\nstderr:\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+        !run.timed_out && run.status.success(),
+        "{label} timed_out={}, status={}:\nstdout:\n{}\nstderr:\n{}",
+        run.timed_out,
+        run.status,
+        run.stdout,
+        run.stderr,
     );
-    output
+    run
 }
 
-fn result(output: &Output) -> String {
+fn result(output: &support::Run) -> String {
     // This fixture returns only a list of atoms and booleans, so whitespace is
     // formatting rather than data. Keep every element and its original order.
-    String::from_utf8(output.stdout.clone())
-        .expect("memory result is UTF-8")
+    output
+        .stdout
         .chars()
         .filter(|character| !character.is_ascii_whitespace())
         .collect()
@@ -83,7 +49,7 @@ fn ordinary_run_memory_query_matches_pinned_otp() {
             "-eval",
             "io:format(\"~w~n\", [memory_query_parity:run()]), halt().",
         ]);
-    let expected = run_bounded("pinned OTP", oracle);
+    let expected = run_ok("pinned OTP", oracle, WALL);
 
     let mut dream = Command::new(support::dream_bin());
     dream
@@ -93,7 +59,7 @@ fn ordinary_run_memory_query_matches_pinned_otp() {
         .env("DREAM_OTP_ROOT", otp.root())
         .env("DREAM_LOG", "off")
         .env("RUST_LOG", "off");
-    let actual = run_bounded("ordinary DREAM CLI", dream);
+    let actual = run_ok("ordinary DREAM CLI", dream, WALL);
     assert_eq!(
         result(&actual),
         result(&expected),
