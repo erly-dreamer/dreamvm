@@ -171,7 +171,7 @@ static NEXT_CODE_SERVER_ID: AtomicU64 = AtomicU64::new(1);
 ///
 /// `CodeServer` itself carries no interior mutability or locking: it is a plain
 /// `HashMap<Atom, ModuleEntry>` whose generations retain exact activated
-/// execution owners with small [`LoadedModuleInfo`] values. Under the
+/// execution owners with small [`dreamvm_loader::LoadedModuleInfo`] values. Under the
 /// multi-scheduler runtime the
 /// scheduler threads share one instance as `Arc<Mutex<CodeServer>>` on the
 /// shared environment, and the mutex serialises every load, purge, rollback,
