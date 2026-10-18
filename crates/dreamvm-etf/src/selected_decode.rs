@@ -1502,7 +1502,14 @@ impl DirectRecipeDecoder {
     }
 
     fn resume(&mut self, budget: usize) -> Result<DirectRecipeProgress, SelectedEtfDecodeFailure> {
+        // `work_charged` bounds the slice. `billed` is the same walk in OTP's
+        // units: one per term read and unwound, one per string character, an
+        // eighth per binary byte, and nothing for the digits of a bignum, as
+        // `dec_term` bills them (`external.c`), plus the term's unit in the size
+        // pass (`decoded_size`). The caller bills what is returned, so a call
+        // reports up to two units for each unit of slice work.
         let mut work_charged = 0usize;
+        let mut billed = 0usize;
         while work_charged < budget {
             let phase = std::mem::replace(&mut self.phase, DirectDecodePhase::Complete);
             match phase {
@@ -1535,6 +1542,9 @@ impl DirectRecipeDecoder {
                         }
                     }
                     work_charged += 1;
+                    // The term's unit in OTP's size pass, then its unit in the
+                    // decode pass.
+                    billed += 2;
                 }
                 DirectDecodePhase::RecordHeader {
                     depth,
@@ -1553,15 +1563,23 @@ impl DirectRecipeDecoder {
                         field_names,
                     )?;
                     work_charged += 1;
+                    billed += 1;
                 }
                 DirectDecodePhase::LocalHash(hash) => {
                     let (phase, charged) = self.advance_local_hash(hash, budget - work_charged)?;
                     self.phase = phase;
                     work_charged += charged;
+                    billed += charged;
                 }
                 DirectDecodePhase::Scalar(scalar) => {
+                    let rate = match &scalar {
+                        DirectScalar::BigInt { .. } => 0,
+                        DirectScalar::Binary { .. } => 8,
+                        DirectScalar::String { .. } => 1,
+                    };
                     let (pending, charged) = self.advance_scalar(scalar, budget - work_charged)?;
                     work_charged += charged;
+                    billed += charged.checked_div(rate).unwrap_or(0);
                     let remains_pending = pending.is_some();
                     self.phase = match pending {
                         Some(scalar) => DirectDecodePhase::Scalar(scalar),
@@ -1574,17 +1592,24 @@ impl DirectRecipeDecoder {
                 DirectDecodePhase::Unwind => {
                     self.phase = self.unwind_one()?.unwrap_or(DirectDecodePhase::Unwind);
                     work_charged += 1;
+                    billed += 1;
                 }
                 DirectDecodePhase::Complete => {
                     self.phase = DirectDecodePhase::Complete;
-                    return Ok(DirectRecipeProgress::Complete { work_charged });
+                    return Ok(DirectRecipeProgress::Complete {
+                        work_charged: billed,
+                    });
                 }
             }
         }
         let progress = if matches!(self.phase, DirectDecodePhase::Complete) {
-            DirectRecipeProgress::Complete { work_charged }
+            DirectRecipeProgress::Complete {
+                work_charged: billed,
+            }
         } else {
-            DirectRecipeProgress::Pending { work_charged }
+            DirectRecipeProgress::Pending {
+                work_charged: billed,
+            }
         };
         Ok(progress)
     }
@@ -3471,7 +3496,7 @@ mod tests {
                     session: next,
                     work_charged,
                 } => {
-                    assert!(work_charged <= budget);
+                    assert!(work_charged <= budget * 2);
                     charges.push(work_charged);
                     session = next;
                 }
@@ -3479,7 +3504,7 @@ mod tests {
                     request,
                     work_charged,
                 } => {
-                    assert!(work_charged <= budget);
+                    assert!(work_charged <= budget * 2);
                     charges.push(work_charged);
                     let resolution = match request.effect() {
                         SelectedEtfDecodeEffect::RecoverMagic { reference } => {
@@ -3498,7 +3523,7 @@ mod tests {
                     decoded,
                     work_charged,
                 } => {
-                    assert!(work_charged <= budget);
+                    assert!(work_charged <= budget * 2);
                     charges.push(work_charged);
                     return (decoded, charges);
                 }
@@ -3581,6 +3606,45 @@ mod tests {
             &domain,
         );
         assert_eq!(decoded.consumed_width(), MIXED_TERM.len());
+    }
+
+    /// The work a decode reports is OTP's `dec_term` budget, which the BIF bills
+    /// at 128 units a reduction: a unit per term read and unwound, one per
+    /// string character, an eighth per binary byte, and nothing for the digits
+    /// of a bignum (`erts/emulator/beam/external.c`).
+    #[test]
+    fn decode_reports_otp_units_for_scalars() {
+        let domain = VmIdentityDomain::new();
+        let total = |bytes: &[u8]| -> usize {
+            let session = SelectedEtfDecodeSession::new(
+                Box::from(bytes),
+                SelectedEtfDecodeOptions::new(false, false),
+                domain.clone(),
+                SelectedEtfTermBuildLimits::new(1 << 20, 1 << 20),
+            );
+            let (_, charges) = drive_decode_with_budget(session, &domain, 1 << 20);
+            charges.iter().sum()
+        };
+        let mut bignum = vec![131, 110, 10, 0];
+        bignum.extend_from_slice(&[7; 10]);
+        let mut binary = vec![131, 109, 0, 0, 0, 16];
+        binary.extend_from_slice(&[9; 16]);
+        let mut string = vec![131, 107, 0, 100];
+        string.extend_from_slice(&[b'a'; 100]);
+        // A term costs two units when read, one when unwound, and finishing
+        // costs one more. Payload is billed on top of that.
+        let term = total(&[131, 97, 5]);
+        assert_eq!(term, 4, "small integer");
+        assert_eq!(total(&bignum), term, "ten digits are free");
+        assert_eq!(
+            total(&binary),
+            term + 16 / 8,
+            "sixteen bytes cost two units"
+        );
+        assert!(
+            (term + 100..=term + 102).contains(&total(&string)),
+            "a unit per character"
+        );
     }
 
     /// Malformed input is an error value, never a panic: every truncation and
@@ -3838,7 +3902,9 @@ mod tests {
         );
         assert_eq!(decoded.consumed_width(), expected_used);
         assert!(charges.len() > 64);
-        assert!(charges.iter().all(|charged| *charged <= BUDGET));
+        // Slice work is bounded by the budget; what a slice reports is OTP's
+        // units, at most two for each unit of work (a term's size and decode).
+        assert!(charges.iter().all(|charged| *charged <= 2 * BUDGET));
     }
 
     #[test]
