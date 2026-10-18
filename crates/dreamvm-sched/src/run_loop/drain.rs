@@ -14383,7 +14383,7 @@ impl Scheduler {
                     .socket_delivery_registry
                     .drain_where_with_driver_home(
                         |owner| kernel.drain_disposition(owner),
-                        Some(self.id.get() as usize),
+                        Some(self.io.port_table.original_home()),
                     ),
             ),
         };
@@ -19799,6 +19799,51 @@ mod resident_locality_tests {
             scheduler.io.pending_native_messages.len(),
             1,
             "the second message waits its turn instead of being refused"
+        );
+    }
+
+    #[test]
+    fn driver_failures_drain_only_on_the_ports_original_table_home() {
+        let primary = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        )
+        .expect("qualified test VM clock");
+        let mut schedulers = crate::SchedulerSet::build(primary, 2).into_schedulers();
+        let mut sibling = schedulers.pop().expect("second scheduler");
+        let mut primary = schedulers.pop().expect("first scheduler");
+        for scheduler in [&mut primary, &mut sibling] {
+            scheduler.kernel.claim_resident_home().unwrap();
+        }
+        let owner = primary.test_admit_resident(SpawnOpts::default());
+        let port = sibling
+            .io
+            .port_table
+            .register_ram_file(true, owner.clone())
+            .unwrap();
+        let home = sibling.io.port_table.original_home();
+        let registry = sibling.socket_delivery_registry();
+        // Only routing is under test here. The failure has no close or error
+        // effects; real linked TCP effects use the committed BEAM differential.
+        let notice = registry
+            .prepare_driver_failure_notice(owner.clone(), port.clone(), home)
+            .unwrap();
+        notice.commit_driver_failure(None, false, false);
+        primary.deliver_async_io_messages();
+        let retained = registry.drain_where_with_driver_home(|_| false.into(), Some(home));
+        assert_eq!(retained.len(), 1, "another Home leaves the original notice");
+        drop(retained);
+
+        let notice = registry
+            .prepare_driver_failure_notice(owner, port, home)
+            .unwrap();
+        notice.commit_driver_failure(None, false, false);
+        sibling.deliver_async_io_messages();
+        assert!(
+            registry
+                .drain_where_with_driver_home(|_| false.into(), Some(home))
+                .is_empty(),
+            "the Port Home drains even when the controlling process is elsewhere"
         );
     }
 
