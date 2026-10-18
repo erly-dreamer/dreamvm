@@ -53327,53 +53327,33 @@ struct RegionSetDetachHybridEntry {
     value: Option<PersistentRoot>,
 }
 
-struct RegionSetDetachHybridCurrent {
+struct RegionSetDetachHybridCurrentIn<C: PinCustody> {
     hybrid_ordinal: usize,
     node_ordinal: usize,
     position: usize,
     store: PersistentMapStore,
     lineage: Weak<ResidentMapOriginLineage>,
-    workspace: PreparedMapUpdateCandidateSemanticWorkspace,
+    workspace: PreparedMapUpdateCandidateSemanticWorkspaceIn<C>,
     semantic_roots: BuildVec<ExecutionWord>,
     pending_need: Option<(PreparedMapUpdateResidentSemanticRootNeed, Option<usize>)>,
     entry: Option<RegionSetDetachHybridEntry>,
 }
 
-/// Inert custody of the unchanged detach transaction and its original roots.
-/// Moving this value grants no projection or root remapping authority.
-struct RegionSetDetachHybridCurrentTransfer {
-    hybrid_ordinal: usize,
-    node_ordinal: usize,
-    position: usize,
-    store: PersistentMapStore,
-    lineage: Weak<ResidentMapOriginLineage>,
-    workspace: PreparedMapUpdateCandidateSemanticWorkspaceTransfer,
-    semantic_roots: BuildVec<ExecutionWord>,
-    pending_need: Option<(PreparedMapUpdateResidentSemanticRootNeed, Option<usize>)>,
-    entry: Option<RegionSetDetachHybridEntry>,
-}
+type RegionSetDetachHybridCurrent = RegionSetDetachHybridCurrentIn<Seated>;
+type RegionSetDetachHybridCurrentTransfer = RegionSetDetachHybridCurrentIn<Detached>;
 
-struct RegionSetDetachHybridMaterializer {
+struct RegionSetDetachHybridMaterializerIn<C: PinCustody> {
     order: BuildVec<usize>,
     cursor: usize,
-    current: Option<RegionSetDetachHybridCurrent>,
+    current: Option<RegionSetDetachHybridCurrentIn<C>>,
     replacements: BuildVec<RegionSetDetachHybridReplacement>,
     detached_roots: DetachMap<usize, PersistentRoot>,
     active_writable_slots: BuildVec<usize>,
     replacements_applied: bool,
 }
 
-/// Inert custody of the unchanged detach transaction and its original roots.
-/// Moving this value grants no projection or root remapping authority.
-struct RegionSetDetachHybridMaterializerTransfer {
-    order: BuildVec<usize>,
-    cursor: usize,
-    current: Option<RegionSetDetachHybridCurrentTransfer>,
-    replacements: BuildVec<RegionSetDetachHybridReplacement>,
-    detached_roots: DetachMap<usize, PersistentRoot>,
-    active_writable_slots: BuildVec<usize>,
-    replacements_applied: bool,
-}
+type RegionSetDetachHybridMaterializer = RegionSetDetachHybridMaterializerIn<Seated>;
+type RegionSetDetachHybridMaterializerTransfer = RegionSetDetachHybridMaterializerIn<Detached>;
 
 /// Move-only detach transaction retained between bounded Hybrid merge steps.
 ///
@@ -53382,25 +53362,35 @@ struct RegionSetDetachHybridMaterializerTransfer {
 /// [`Self::visit_roots_mut`]. No Fragment manifest is published by a progress
 /// step.
 #[doc(hidden)]
-pub struct RegionSetFragmentDetachSession {
+#[must_use = "a resumable session must resume, transfer, or retire"]
+pub struct RegionSetFragmentDetachSessionIn<C: PinCustody> {
     identity: RegionRootScanIdentity,
     roots: Vec<ExecutionWord>,
     traversal: RegionSetDetachTraversal,
-    hybrid: RegionSetDetachHybridMaterializer,
+    hybrid: RegionSetDetachHybridMaterializerIn<C>,
     cancellation_maps: BuildVec<Arc<PersistentMapStore>>,
 }
+
+#[doc(hidden)]
+pub type RegionSetFragmentDetachSession = RegionSetFragmentDetachSessionIn<Seated>;
 
 /// Inert custody of the unchanged detach transaction and its original roots.
 /// Moving this value grants no projection or root remapping authority.
 #[doc(hidden)]
-#[must_use = "detach custody must restore or retire"]
-pub struct RegionSetFragmentDetachSessionTransfer {
-    identity: RegionRootScanIdentity,
-    roots: Vec<ExecutionWord>,
-    traversal: RegionSetDetachTraversal,
-    hybrid: RegionSetDetachHybridMaterializerTransfer,
-    cancellation_maps: BuildVec<Arc<PersistentMapStore>>,
-}
+pub type RegionSetFragmentDetachSessionTransfer = RegionSetFragmentDetachSessionIn<Detached>;
+
+/// Empty detach conversion buffers. This grants no root or heap authority.
+#[doc(hidden)]
+pub struct RegionSetFragmentDetachSessionStorage<D: PinCustody>(
+    Option<PreparedMapUpdateCandidateSemanticWorkspaceStorage<D>>,
+);
+
+#[doc(hidden)]
+pub type RegionSetFragmentDetachSessionOwnerTransferStorage =
+    RegionSetFragmentDetachSessionStorage<Detached>;
+#[doc(hidden)]
+pub type RegionSetFragmentDetachSessionOwnerRestoreStorage =
+    RegionSetFragmentDetachSessionStorage<Seated>;
 
 const _: () = {
     const fn assert_send<T: Send>() {}
@@ -58142,261 +58132,6 @@ impl B5RetirementGuard {
 impl Drop for B5RetirementGuard {
     fn drop(&mut self) {
         self.drain();
-    }
-}
-
-/// Empty detach conversion buffers. This grants no root or heap authority.
-#[doc(hidden)]
-pub struct RegionSetFragmentDetachSessionOwnerTransferStorage(
-    Option<PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage>,
-);
-/// Empty source-local detach inverse buffers. This grants no root authority.
-#[doc(hidden)]
-pub struct RegionSetFragmentDetachSessionOwnerRestoreStorage(
-    Option<PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage>,
-);
-
-impl RegionSetFragmentDetachSession {
-    /// Admit all conversion storage before consuming any original state.
-    ///
-    /// # Errors
-    /// Returns allocation, lease, publication or pin refusal without consumption.
-    #[doc(hidden)]
-    pub fn prepare_owner_transfer_storage(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        RegionSetFragmentDetachSessionOwnerTransferStorage,
-        RegionSetSemanticWorkspaceTransferRejection,
-    > {
-        validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
-        self.hybrid
-            .current
-            .as_ref()
-            .map(|current| {
-                current
-                    .workspace
-                    .prepare_owner_transfer_storage(owner, lease)
-            })
-            .transpose()
-            .map(RegionSetFragmentDetachSessionOwnerTransferStorage)
-    }
-
-    /// Convert the unchanged source with its preadmitted buffers.
-    ///
-    /// # Panics
-    /// Panics if source shape differs from the prepared buffers.
-    #[doc(hidden)]
-    pub fn into_prepared_owner_transfer(
-        self,
-        storage: RegionSetFragmentDetachSessionOwnerTransferStorage,
-    ) -> RegionSetFragmentDetachSessionTransfer {
-        let Self {
-            identity,
-            roots,
-            traversal,
-            hybrid,
-            cancellation_maps,
-        } = self;
-        let RegionSetDetachHybridMaterializer {
-            order,
-            cursor,
-            current,
-            replacements,
-            detached_roots,
-            active_writable_slots,
-            replacements_applied,
-        } = hybrid;
-        let current = match (current, storage.0) {
-            (None, None) => None,
-            (Some(current), Some(storage)) => {
-                let RegionSetDetachHybridCurrent {
-                    hybrid_ordinal,
-                    node_ordinal,
-                    position,
-                    store,
-                    lineage,
-                    workspace,
-                    semantic_roots,
-                    pending_need,
-                    entry,
-                } = current;
-                Some(RegionSetDetachHybridCurrentTransfer {
-                    hybrid_ordinal,
-                    node_ordinal,
-                    position,
-                    store,
-                    lineage,
-                    workspace: workspace.into_prepared_owner_transfer(storage),
-                    semantic_roots,
-                    pending_need,
-                    entry,
-                })
-            }
-            _ => panic!("detach custody storage must match its unchanged source"),
-        };
-        let hybrid = RegionSetDetachHybridMaterializerTransfer {
-            order,
-            cursor,
-            current,
-            replacements,
-            detached_roots,
-            active_writable_slots,
-            replacements_applied,
-        };
-        RegionSetFragmentDetachSessionTransfer {
-            identity,
-            roots,
-            traversal,
-            hybrid,
-            cancellation_maps,
-        }
-    }
-}
-
-impl RegionSetFragmentDetachSessionTransfer {
-    /// Admit all conversion storage before consuming any original state.
-    ///
-    /// # Errors
-    /// Returns allocation, lease, publication or pin refusal without consumption.
-    #[doc(hidden)]
-    pub fn prepare_owner_restore_storage(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        RegionSetFragmentDetachSessionOwnerRestoreStorage,
-        RegionSetSemanticWorkspaceTransferRejection,
-    > {
-        validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
-        self.hybrid
-            .current
-            .as_ref()
-            .map(|current| {
-                current
-                    .workspace
-                    .prepare_owner_restore_storage(owner, lease)
-            })
-            .transpose()
-            .map(RegionSetFragmentDetachSessionOwnerRestoreStorage)
-    }
-
-    /// Convert the unchanged source with its preadmitted buffers.
-    ///
-    /// # Panics
-    /// Panics if source shape differs from the prepared buffers.
-    #[doc(hidden)]
-    pub fn into_prepared_owner_restore(
-        self,
-        storage: RegionSetFragmentDetachSessionOwnerRestoreStorage,
-    ) -> RegionSetFragmentDetachSession {
-        let Self {
-            identity,
-            roots,
-            traversal,
-            hybrid,
-            cancellation_maps,
-        } = self;
-        let RegionSetDetachHybridMaterializerTransfer {
-            order,
-            cursor,
-            current,
-            replacements,
-            detached_roots,
-            active_writable_slots,
-            replacements_applied,
-        } = hybrid;
-        let current = match (current, storage.0) {
-            (None, None) => None,
-            (Some(current), Some(storage)) => {
-                let RegionSetDetachHybridCurrentTransfer {
-                    hybrid_ordinal,
-                    node_ordinal,
-                    position,
-                    store,
-                    lineage,
-                    workspace,
-                    semantic_roots,
-                    pending_need,
-                    entry,
-                } = current;
-                Some(RegionSetDetachHybridCurrent {
-                    hybrid_ordinal,
-                    node_ordinal,
-                    position,
-                    store,
-                    lineage,
-                    workspace: workspace.into_prepared_owner_restore(storage),
-                    semantic_roots,
-                    pending_need,
-                    entry,
-                })
-            }
-            _ => panic!("detach custody storage must match its unchanged source"),
-        };
-        let hybrid = RegionSetDetachHybridMaterializer {
-            order,
-            cursor,
-            current,
-            replacements,
-            detached_roots,
-            active_writable_slots,
-            replacements_applied,
-        };
-        RegionSetFragmentDetachSession {
-            identity,
-            roots,
-            traversal,
-            hybrid,
-            cancellation_maps,
-        }
-    }
-}
-
-impl RegionSetFragmentDetachSession {
-    /// Admit empty inverse buffers while the complete source remains intact.
-    ///
-    /// # Errors
-    /// Returns allocation, lease, publication or pin refusal without consumption.
-    #[doc(hidden)]
-    pub fn prepare_owner_rollback_storage(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        RegionSetFragmentDetachSessionOwnerRestoreStorage,
-        RegionSetSemanticWorkspaceTransferRejection,
-    > {
-        validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
-        self.hybrid
-            .current
-            .as_ref()
-            .map(|current| {
-                current
-                    .workspace
-                    .prepare_owner_rollback_storage(owner, lease)
-            })
-            .transpose()
-            .map(RegionSetFragmentDetachSessionOwnerRestoreStorage)
-    }
-}
-impl RegionSetFragmentDetachSessionTransfer {
-    /// Revalidate exact custody without allocating inverse buffers.
-    ///
-    /// # Errors
-    /// Returns lease, publication or pin refusal without consumption.
-    #[doc(hidden)]
-    pub fn validate_owner_restore(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
-        validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
-        if let Some(current) = &self.hybrid.current {
-            current.workspace.validate_custody(owner, lease)?;
-        }
-        Ok(())
     }
 }
 

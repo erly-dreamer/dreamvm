@@ -720,3 +720,203 @@ impl PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
         self.into_custody(storage)
     }
 }
+
+impl<C: PinCustody> RegionSetDetachHybridCurrentIn<C> {
+    fn into_custody(
+        self,
+        storage: PreparedMapUpdateCandidateSemanticWorkspaceStorage<C::Other>,
+    ) -> RegionSetDetachHybridCurrentIn<C::Other> {
+        let Self {
+            hybrid_ordinal,
+            node_ordinal,
+            position,
+            store,
+            lineage,
+            workspace,
+            semantic_roots,
+            pending_need,
+            entry,
+        } = self;
+        RegionSetDetachHybridCurrentIn {
+            hybrid_ordinal,
+            node_ordinal,
+            position,
+            store,
+            lineage,
+            workspace: workspace.into_custody(storage),
+            semantic_roots,
+            pending_need,
+            entry,
+        }
+    }
+}
+
+impl<C: PinCustody> RegionSetDetachHybridMaterializerIn<C> {
+    fn into_custody(
+        self,
+        storage: Option<PreparedMapUpdateCandidateSemanticWorkspaceStorage<C::Other>>,
+    ) -> RegionSetDetachHybridMaterializerIn<C::Other> {
+        let Self {
+            order,
+            cursor,
+            current,
+            replacements,
+            detached_roots,
+            active_writable_slots,
+            replacements_applied,
+        } = self;
+        let current = match (current, storage) {
+            (None, None) => None,
+            (Some(current), Some(storage)) => Some(current.into_custody(storage)),
+            _ => panic!("detach custody storage must match its unchanged source"),
+        };
+        RegionSetDetachHybridMaterializerIn {
+            order,
+            cursor,
+            current,
+            replacements,
+            detached_roots,
+            active_writable_slots,
+            replacements_applied,
+        }
+    }
+}
+
+impl<C: PinCustody> RegionSetFragmentDetachSessionIn<C> {
+    pub(super) fn validate_custody(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
+        if let Some(current) = &self.hybrid.current {
+            current.workspace.validate_custody(owner, lease)?;
+        }
+        Ok(())
+    }
+
+    /// Validate, then admit empty storage for the destination side `D`.
+    pub(super) fn custody_storage<D: PinCustody>(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<RegionSetFragmentDetachSessionStorage<D>, RegionSetSemanticWorkspaceTransferRejection>
+    {
+        validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
+        self.hybrid
+            .current
+            .as_ref()
+            .map(|current| current.workspace.custody_storage::<D>(owner, lease))
+            .transpose()
+            .map(RegionSetFragmentDetachSessionStorage)
+    }
+
+    pub(super) fn into_custody(
+        self,
+        storage: RegionSetFragmentDetachSessionStorage<C::Other>,
+    ) -> RegionSetFragmentDetachSessionIn<C::Other> {
+        let Self {
+            identity,
+            roots,
+            traversal,
+            hybrid,
+            cancellation_maps,
+        } = self;
+        RegionSetFragmentDetachSessionIn {
+            identity,
+            roots,
+            traversal,
+            hybrid: hybrid.into_custody(storage.0),
+            cancellation_maps,
+        }
+    }
+}
+
+impl RegionSetFragmentDetachSession {
+    /// Admit all conversion storage before consuming any original state.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_transfer_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        RegionSetFragmentDetachSessionOwnerTransferStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.custody_storage(owner, lease)
+    }
+
+    /// Admit empty inverse buffers while the complete source remains intact.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_rollback_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        RegionSetFragmentDetachSessionOwnerRestoreStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.custody_storage(owner, lease)
+    }
+
+    /// Convert the unchanged source with its preadmitted buffers.
+    ///
+    /// # Panics
+    /// Panics if source shape differs from the prepared buffers.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_transfer(
+        self,
+        storage: RegionSetFragmentDetachSessionOwnerTransferStorage,
+    ) -> RegionSetFragmentDetachSessionTransfer {
+        self.into_custody(storage)
+    }
+}
+
+impl RegionSetFragmentDetachSessionTransfer {
+    /// Admit all conversion storage before consuming any original state.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_restore_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        RegionSetFragmentDetachSessionOwnerRestoreStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.custody_storage(owner, lease)
+    }
+
+    /// Revalidate exact custody without allocating inverse buffers.
+    ///
+    /// # Errors
+    /// Returns lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn validate_owner_restore(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        self.validate_custody(owner, lease)
+    }
+
+    /// Convert the unchanged source with its preadmitted buffers.
+    ///
+    /// # Panics
+    /// Panics if source shape differs from the prepared buffers.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_restore(
+        self,
+        storage: RegionSetFragmentDetachSessionOwnerRestoreStorage,
+    ) -> RegionSetFragmentDetachSession {
+        self.into_custody(storage)
+    }
+}
