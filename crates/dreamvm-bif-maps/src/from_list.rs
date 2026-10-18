@@ -408,6 +408,10 @@ impl YieldingBifContinuation for Construction {
                 }
                 Phase::Dedup => {
                     if self.read == self.rows.len() {
+                        // Build reads only `unique`; drop the sorted buffers
+                        // before destination admission, including across retries.
+                        self.rows = Vec::new();
+                        self.scratch = Vec::new();
                         self.phase = Phase::Build;
                         continue;
                     }
@@ -439,8 +443,6 @@ impl YieldingBifContinuation for Construction {
                     // The destination skips graph comparison and consumes once.
                     context.replace_root_with_ordered_canonical_map(self.result, &self.unique)?;
                     self.unique.clear();
-                    self.rows.clear();
-                    self.scratch.clear();
                     self.phase = Phase::Return;
                 }
                 Phase::Return => {
