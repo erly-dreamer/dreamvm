@@ -444,3 +444,221 @@ refusal, stable unlink/local-retirement order, and swap-exit order; it
 must price its own representation and transition costs. This entry
 rejects the uniform IndexSet default, not the broader repeated-scan
 finding or every future policy.
+
+## 32/2 distribution-link set with standard hasher
+
+**Idea:** Keep each peer's exact `(DreamPid, ErlPid)` links in an ordered
+`Vec` and best-effort promote at 32 or more entries to an insertion-ordered
+standard-hasher `IndexSet`; best-effort demote at two or fewer. A failed
+reservation retains the current representation. Sizes 3 through 31 are
+history-dependent, and reservation failure can also leave a Vec at 32 or
+more or an IndexSet at two or fewer. This tests the 32/2 hysteresis policy on
+the same repeated link-table scans as the uniform-index comparison above.
+
+**Verdict:** `slower` on the confirmed empty/small lookup rows and the named
+mutation and conversion rows below; reject this standard-hasher 32/2 policy
+as the default. The 64- and 1024-entry lookup, stable-middle, and swap-exit
+rows improve substantially. Several short no-op and cohort-drain rows remain
+uncertain, so the result does not say that every sparse workload is slower.
+These component workloads have no observed application population mix, and
+neither side supports an aggregate application-speed claim. The broader
+repeated-scan finding remains open.
+
+**Evidence:** Measured on 2026-10-18 against the then-current Vec-backed
+`DistLinkTable`. Both release peers used Cargo defaults; the candidate added
+only the direct `dreamvm-distribution/indexed-dist-links` feature. The
+`harness = false` `dist_link_table` bench was built at opt-level 3, with
+debug info, assertions, and overflow checks off; its bench profile has
+test=true. Full compiler-artifact graphs and copied executables were bound to
+the same source and dependency checkout; removing the candidate feature made
+the graphs equal. The candidate changes the table's standard `IndexSet`
+representation, not the hasher to `FxBuildHasher`.
+
+Each arm produced 158 library and proc-macro artifact records (29 `lib`
+opt-level 0, 118 `lib` opt-level 3, and 11 `proc-macro` opt-level 0); the
+full artifact graphs matched after erasing only the owning candidate feature.
+Production DREAM libraries used the ordinary opt-level 3, tests-off profile,
+with observer, fault, diagnostic, and acceptance features absent. Across 135
+monitor samples, one-minute load ranged from 0.12 to 0.51, no builder processes
+were observed, and CPU 2 steal deltas were zero. The observer sampled every
+250 ms and captured only two samples in most short phases, so it cannot rule
+out activity between samples.
+
+The peers were built with:
+
+```text
+CARGO_BUILD_JOBS=2 cargo build --release --locked -p dreamvm-distribution --bench dist_link_table --message-format=json
+CARGO_BUILD_JOBS=2 cargo build --release --locked -p dreamvm-distribution --bench dist_link_table --features indexed-dist-links --message-format=json
+```
+
+The 36-row matrix keeps the original populations 0, 1, 8, 64, and 1024 for
+`lookup`, `stable-middle`, `swap-exit`, and `cohort-drain`; adds populations
+31, 32, and 33 for those same four workloads; and adds
+`32-retained-index-31`, `2-threshold-cross`, `64-post-burst-one`, and
+`64-drain-reuse`. Each row passed both-arm functional validation with exact
+stdout, empty stderr, and successful exit status. Logical contents and the
+complete order digest matched across arms; `table_size_bytes` and feature
+labels are intentionally arm-specific. The table consumer validates exact
+PID-pair identity, idempotent insert, lookup/miss behavior, stable removals,
+swap-exit order, and full drain. It is a whole-command owning-table workload,
+not a network or node benchmark.
+
+For `lookup`, `stable-middle`, and `swap-exit`, ordinary rows perform 4096
+rounds. `cohort-drain` consumes the seeded owner cohort. The policy controls
+use 4096 rounds: `32-retained-index-31` ends at 31 after exercising an
+indexed table retained below the promotion point; `2-threshold-cross`
+repeatedly grows from two to 32 and removes back to two, with 118,784
+interior removals; `64-post-burst-one` leaves one link after a populated
+burst; and `64-drain-reuse` drains and reuses the table. Setup, seeding,
+operations, reference-oracle updates, assertions, final order validation,
+and output formatting are all included in the measured invocation.
+
+The fixed comparison used two warm calls and seven A/A plus seven interleaved
+A/B pairs per block. Twenty-nine rows received an extra seven-pair block;
+seven rows retained one block. This produced 65 blocks, 1,950 raw records,
+1,820 measured records, 130 warm records, 455 A/A pairs, and 455 A/B pairs.
+No records were excluded. A/A is reported separately and never subtracted
+from A/B. A/B paired values are medians of each pair's `100 * (B/A - 1)`;
+absolute arm medians are also shown. CPU intervals are paired 95% percentile
+bootstrap intervals from 20,000 resamples with seed 20261018. Instructions
+and cycles are userspace counters; task-clock is whole-command milliseconds.
+The command was pinned to CPU 2 on an Intel Core Ultra 9 285HX running
+x86-64 Linux 7.2.2-arch1-1 with glibc 2.44; `perf` was version 7.2.2-1, and
+a separate host observer used CPU 3. These measurements do not establish a
+causal host-load explanation.
+
+Each row used the fixed comparator in this form:
+
+```text
+python3 perf-fixed-compare.py --baseline <A ELF> --candidate <B ELF> --cpu 2 --reps 7 --output <result.json> --env TMPDIR=<slot-on-disk-scratch> -- <population> <workload>
+```
+
+The tables report absolute arm medians as `instructions / cycles /
+task-clock milliseconds`, then paired A/B percent changes in the same metric
+order. A negative percentage favors the candidate. The CPU interval is for
+task-clock.
+
+| Row | N pairs | A medians (I / C / ms) | B medians (I / C / ms) | A/B paired Δ% (I / C / ms) | CPU 95% interval |
+| --- | ---: | --- | --- | --- | --- |
+| `cpu-0-lookup` | 14 | 1,672,234.5 / 1,155,635 / 0.43 | 2,270,107.5 / 1,235,116 / 0.46 | +35.759224 / +7.067962 / +6.897463 | +4.761905 to +7.059801 |
+| `cpu-0-stable-middle` | 14 | 331,903.5 / 447,433.5 / 0.285 | 331,726.5 / 460,568 / 0.3 | -0.025753 / +3.026492 / +3.509852 | -3.333333 to +7.142857 |
+| `cpu-0-swap-exit` | 14 | 332,022.5 / 447,444 / 0.29 | 331,916 / 458,844 / 0.29 | -0.040191 / +3.320327 / +0.000000 | -1.724138 to +3.571429 |
+| `cpu-0-cohort-drain` | 14 | 333,240 / 446,169.5 / 0.28 | 333,204 / 465,529 / 0.29 | +0.007219 / +5.054830 / +3.509852 | +0.000000 to +3.571429 |
+| `cpu-1-lookup` | 14 | 3,203,619 / 1,647,954.5 / 0.515 | 3,719,974 / 1,706,445 / 0.54 | +16.120917 / +3.541654 / +4.845400 | +2.884615 to +7.692308 |
+| `cpu-1-stable-middle` | 14 | 1,544,097.5 / 1,264,458 / 0.45 | 2,055,903 / 1,359,139 / 0.47 | +33.149158 / +7.432701 / +4.494949 | +2.222222 to +6.818182 |
+| `cpu-1-swap-exit` | 14 | 4,620,126.5 / 3,064,978 / 0.785 | 4,792,374.5 / 3,078,532.5 / 0.795 | +3.730825 / +0.655265 / +1.273937 | -1.234568 to +2.597403 |
+| `cpu-1-cohort-drain` | 14 | 335,560 / 456,639.5 / 0.29 | 335,755.5 / 473,244.5 / 0.295 | +0.065134 / +3.693288 / +0.000000 | +0.000000 to +3.571429 |
+| `cpu-8-lookup` | 14 | 5,711,963.5 / 1,867,763.5 / 0.56 | 6,199,741.5 / 1,944,004 / 0.58 | +8.540236 / +4.165064 / +3.540670 | +1.770050 to +6.481481 |
+| `cpu-8-stable-middle` | 14 | 3,323,242 / 1,364,538 / 0.47 | 3,512,205 / 1,418,508 / 0.48 | +5.682603 / +3.596663 / +2.173913 | +0.000000 to +5.434783 |
+| `cpu-8-swap-exit` | 14 | 5,494,569.5 / 3,116,474 / 0.81 | 5,679,046.5 / 3,144,346.5 / 0.815 | +3.359341 / +0.775874 / +1.859756 | +0.000000 to +3.773734 |
+| `cpu-8-cohort-drain` | 14 | 351,106.5 / 475,203 / 0.295 | 351,578 / 483,703.5 / 0.29 | +0.140311 / -0.102312 / -1.428571 | -3.448276 to +0.000000 |
+| `cpu-64-lookup` | 7 | 25,263,145 / 8,408,941 / 1.79 | 19,620,405 / 4,564,305 / 1.08 | -22.336257 / -45.879494 / -40.109890 | -40.449438 to -39.664804 |
+| `cpu-64-stable-middle` | 7 | 17,536,729 / 5,010,227 / 1.16 | 16,022,870 / 3,604,435 / 0.89 | -8.632260 / -28.058449 / -23.275862 | -24.137931 to -21.951220 |
+| `cpu-64-swap-exit` | 7 | 11,569,267 / 4,574,274 / 1.08 | 10,182,203 / 4,097,989 / 0.99 | -11.988702 / -10.036530 / -9.174312 | -12.612613 to -3.773585 |
+| `cpu-64-cohort-drain` | 14 | 493,836 / 536,286 / 0.31 | 521,706 / 573,066 / 0.32 | +5.668176 / +7.278950 / +3.279570 | -1.562500 to +6.666667 |
+| `cpu-1024-lookup` | 7 | 368,436,756 / 112,951,166 / 21.58 | 26,463,586 / 7,050,340 / 1.6 | -92.817320 / -93.740356 / -92.519869 | -92.632067 to -92.304104 |
+| `cpu-1024-stable-middle` | 7 | 267,799,151 / 78,223,477 / 15.01 | 109,291,332 / 29,931,764 / 5.92 | -59.189112 / -61.648735 / -61.231172 | -64.725569 to -58.310992 |
+| `cpu-1024-swap-exit` | 7 | 123,726,741 / 39,493,448 / 7.72 | 17,026,022 / 6,579,273 / 1.51 | -86.239012 / -83.377499 / -80.415045 | -80.598958 to -80.181347 |
+| `cpu-1024-cohort-drain` | 7 | 10,923,826 / 4,234,016 / 1.06 | 3,052,317 / 2,004,656 / 0.66 | -72.058445 / -52.649534 / -37.735849 | -39.622642 to -36.111111 |
+| `cpu-31-lookup` | 14 | 13,581,921.5 / 4,260,157 / 1.01 | 19,383,143 / 4,504,722 / 1.06 | +42.712039 / +5.863243 / +3.980198 | +2.884615 to +7.975248 |
+| `cpu-31-stable-middle` | 14 | 9,236,264 / 2,721,069.5 / 0.73 | 8,247,254.5 / 2,613,747.5 / 0.715 | -10.707487 / -4.033877 / -4.110360 | -5.337129 to -1.388889 |
+| `cpu-31-swap-exit` | 14 | 7,920,543.5 / 3,446,721.5 / 0.87 | 8,105,977.5 / 3,451,909 / 0.875 | +2.340824 / +0.049229 / +1.142894 | -2.853971 to +1.162791 |
+| `cpu-31-cohort-drain` | 14 | 405,975 / 498,969 / 0.3 | 407,830 / 512,630.5 / 0.3 | +0.422358 / +2.648639 / +3.279570 | -3.279570 to +3.448276 |
+| `cpu-32-lookup` | 14 | 14,084,652 / 4,402,241.5 / 1.055 | 19,391,070 / 4,497,625.5 / 1.06 | +37.676115 / +2.485095 / +0.000000 | +0.000000 to +1.442308 |
+| `cpu-32-stable-middle` | 14 | 9,455,320 / 2,783,317.5 / 0.73 | 12,507,608.5 / 2,979,443 / 0.785 | +32.279063 / +8.968003 / +6.849315 | +3.444444 to +10.350076 |
+| `cpu-32-swap-exit` | 14 | 8,091,437.5 / 3,487,461 / 0.885 | 9,953,124.5 / 4,085,138.5 / 1 | +23.009017 / +16.734628 / +12.501614 | +8.827638 to +13.793103 |
+| `cpu-32-cohort-drain` | 14 | 408,589 / 503,315.5 / 0.295 | 433,775 / 530,459.5 / 0.31 | +6.174074 / +5.028210 / +1.724138 | +0.000000 to +6.896552 |
+| `cpu-33-lookup` | 14 | 14,365,711.5 / 4,478,832 / 1.06 | 19,398,378.5 / 4,601,903 / 1.105 | +35.030541 / +2.777622 / +3.722149 | +1.851852 to +5.238095 |
+| `cpu-33-stable-middle` | 14 | 9,727,077 / 2,933,148.5 / 0.785 | 12,674,513 / 3,010,613.5 / 0.81 | +30.299418 / +2.699748 / +3.173701 | +2.352941 to +5.617978 |
+| `cpu-33-swap-exit` | 14 | 8,209,112.5 / 3,508,310.5 / 0.88 | 9,960,200 / 4,086,703.5 / 0.98 | +21.332067 / +16.553271 / +11.939817 | +8.391608 to +13.953488 |
+| `cpu-33-cohort-drain` | 14 | 409,112.5 / 515,337 / 0.31 | 435,750.5 / 551,077 / 0.325 | +6.484734 / +6.918059 / +3.337041 | -3.041475 to +13.333333 |
+| `cpu-32-retained-index-31` | 14 | 3,737,258.5 / 1,431,280.5 / 0.485 | 5,575,258.5 / 1,374,159 / 0.47 | +49.178728 / -4.875505 / -2.062075 | -5.973813 to +0.000000 |
+| `cpu-2-threshold-cross` | 14 | 160,881,338 / 63,186,951.5 / 12.17 | 378,348,294 / 103,757,906 / 19.86 | +135.172481 / +63.445923 / +62.197761 | +61.276949 to +64.297659 |
+| `cpu-64-post-burst-one` | 14 | 1,135,904.5 / 639,181.5 / 0.325 | 1,218,373.5 / 642,629 / 0.33 | +7.265028 / +0.745647 / +1.470588 | -1.515152 to +3.125000 |
+| `cpu-64-drain-reuse` | 14 | 1,804,901 / 1,246,246 / 0.44 | 2,389,821.5 / 1,348,743.5 / 0.48 | +32.405783 / +8.332050 / +8.989899 | +4.545455 to +9.302326 |
+
+
+The separate A/A control results are paired medians, shown in the same metric
+order and units. They are not subtracted from A/B.
+
+| Row | N pairs | A/A paired Δ% (I / C / ms) |
+| --- | ---: | --- |
+| `cpu-0-lookup` | 14 | +0.009120 / -0.517798 / +0.000000 |
+| `cpu-0-stable-middle` | 14 | -0.023233 / +0.263516 / +0.000000 |
+| `cpu-0-swap-exit` | 14 | +0.019141 / +0.239064 / +0.000000 |
+| `cpu-0-cohort-drain` | 14 | +0.017411 / -0.274987 / +0.000000 |
+| `cpu-1-lookup` | 14 | +0.006087 / +0.614484 / +0.000000 |
+| `cpu-1-stable-middle` | 14 | -0.011430 / +0.712605 / +0.000000 |
+| `cpu-1-swap-exit` | 14 | -0.000530 / -0.366616 / +0.000000 |
+| `cpu-1-cohort-drain` | 14 | -0.003875 / -0.474805 / -3.448276 |
+| `cpu-8-lookup` | 14 | -0.003948 / +0.256362 / +0.000000 |
+| `cpu-8-stable-middle` | 14 | -0.000783 / -0.822393 / +1.063830 |
+| `cpu-8-swap-exit` | 14 | -0.002466 / +0.026238 / +0.000000 |
+| `cpu-8-cohort-drain` | 14 | +0.007684 / -0.416852 / +0.000000 |
+| `cpu-64-lookup` | 7 | -0.001223 / -0.184844 / -1.098901 |
+| `cpu-64-stable-middle` | 7 | -0.000160 / +1.547921 / +0.000000 |
+| `cpu-64-swap-exit` | 7 | +0.002550 / -0.442821 / -0.900901 |
+| `cpu-64-cohort-drain` | 14 | -0.011644 / -0.406907 / +1.666667 |
+| `cpu-1024-lookup` | 7 | +0.000101 / -0.009836 / -0.276625 |
+| `cpu-1024-stable-middle` | 7 | -0.000054 / +0.564151 / +0.526662 |
+| `cpu-1024-swap-exit` | 7 | +0.000401 / -0.573760 / -0.760456 |
+| `cpu-1024-cohort-drain` | 7 | -0.000220 / +0.335901 / +0.877193 |
+| `cpu-31-lookup` | 14 | -0.000044 / -0.014638 / +0.000000 |
+| `cpu-31-stable-middle` | 14 | -0.000254 / +0.083882 / +1.398670 |
+| `cpu-31-swap-exit` | 14 | +0.001585 / +0.618604 / +0.000000 |
+| `cpu-31-cohort-drain` | 14 | -0.002954 / +0.210827 / +1.724138 |
+| `cpu-32-lookup` | 14 | -0.000355 / -0.104777 / +0.000000 |
+| `cpu-32-stable-middle` | 14 | -0.000328 / +0.241665 / +0.000000 |
+| `cpu-32-swap-exit` | 14 | +0.001199 / +0.218928 / +0.574713 |
+| `cpu-32-cohort-drain` | 14 | +0.005627 / +0.518338 / +0.000000 |
+| `cpu-33-lookup` | 14 | +0.000000 / -0.044120 / -0.934579 |
+| `cpu-33-stable-middle` | 14 | -0.001285 / -0.031401 / +1.342342 |
+| `cpu-33-swap-exit` | 14 | -0.000938 / -0.358463 / +0.000000 |
+| `cpu-33-cohort-drain` | 14 | -0.067217 / +0.543055 / +0.000000 |
+| `cpu-32-retained-index-31` | 14 | -0.002422 / -0.340826 / +0.000000 |
+| `cpu-2-threshold-cross` | 14 | -0.000023 / -0.078047 / -0.411198 |
+| `cpu-64-post-burst-one` | 14 | -0.023151 / -0.457516 / +0.000000 |
+| `cpu-64-drain-reuse` | 14 | -0.001551 / +0.225021 / +1.136364 |
+
+
+The empty, one-, eight-, 31-, and 33-entry lookup rows have confirmed CPU
+increases. The one-, 32-, and 33-entry stable-middle rows, the 32- and
+33-entry swap-exit rows, and 64-entry drain/reuse also have positive CPU
+intervals. The two-to-32 conversion is the clearest policy cost: instructions rose
+135.172481%, cycles 63.445923%, and CPU 62.197761%, with a CPU interval of
++61.276949% to +64.297659% and all 14 pairs adverse. The 64-entry drain/reuse
+control rose 8.989899% in CPU; its interval was +4.545455% to +9.302326%.
+At population 32, stable-middle rose 6.849315% and swap-exit 12.501614% in
+CPU; their intervals were +3.444444% to +10.350076% and +8.827638% to
++13.793103%. The 33-entry lookup, stable-middle, and swap-exit rows rose
+3.722149%, 3.173701%, and 11.939817% in CPU, each with a positive interval.
+The 64- and 1024-entry lookup, stable-middle, and swap-exit rows improved by
+about 9% to 93% in CPU. Empty no-op, short cohort-drain, and post-burst rows
+have mixed or short-duration evidence; their intervals are left as measured
+and are not generalized. The separate A/A table is retained as a calibration
+control, not used as a correction.
+
+The measured table reports 24 bytes for the Vec-backed representation and
+72 bytes for the hybrid enum, a +48-byte inline increase. This is the table
+value reported by the consumer; it is not allocated-heap size, RSS, or an
+allocation-count measurement. No RSS comparison was run for this policy.
+
+**Source:** The baseline stores ordered `(DreamPid, ErlPid)` pairs in a
+`Vec`. The candidate uses one authoritative
+`Small(Vec<(DreamPid, ErlPid)>)` or
+`Indexed(IndexSet<(DreamPid, ErlPid)>)` representation. It promotes at 32
+only after reservation succeeds; failed reservation leaves the Vec in place.
+It attempts to demote at most two after reserving vector capacity; a failed
+reservation leaves the indexed set authoritative. It uses the standard
+`IndexSet` hasher. The candidate preserves exact pair identity, insertion
+order, stable unlink order, swap-exit order, and reserve-before-publication
+refusal ordering. The table controls cover empty through large lookup,
+stable-middle removal, swap-exit, full cohort drain, retained indexed state
+at 31, repeated 2-to-32 conversion, post-burst sparse state, and drain/reuse.
+
+**Reopen when:** One separately measured hasher choice is proposed for this
+same bounded 32/2 policy, using the workspace's trusted internal `FxBuildHasher`
+choice and the same small, transition, populated, retained-index, drain/reuse,
+and post-burst controls. Do not use this result to start a threshold grid.
+This entry rejects the standard-hasher 32/2 policy; it does not reject the
+broader repeated-scan finding or claim that every indexed policy is slower.
