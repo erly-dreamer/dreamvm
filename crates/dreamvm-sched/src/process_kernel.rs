@@ -50624,8 +50624,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }),
                 Wait::Resume(future) => future,
             };
-            let pid = self.process().pid.clone();
-            if let Err(future) = self.install_pending_direct_process_bif_trap(&pid, future) {
+            if let Err(future) = self.install_pending_direct_process_bif_trap(&task.pid, future) {
                 completion.result = ResultSource::BusySend(Wait::Resume(future));
                 return RunningResidentMaterialization::Retry(pending);
             }
@@ -50711,8 +50710,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Write::Return(Admission::Trap(future)) => future,
                 _ => unreachable!("qualified accepted writer retains its trap"),
             };
-            let pid = self.process().pid.clone();
-            if let Err(future) = self.install_pending_direct_process_bif_trap(&pid, future) {
+            if let Err(future) = self.install_pending_direct_process_bif_trap(&task.pid, future) {
                 // The transformed return recipe is now the same sole writer
                 // source. Retrying installation never wraps or polls it again.
                 source.restore_write(
@@ -51200,8 +51198,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Write::Return(Admission::Trap(future)) => (future, false),
                     _ => unreachable!("prepared writer owns its original trap"),
                 };
-                let pid = self.process().pid.clone();
-                if let Err(future) = self.install_pending_direct_process_bif_trap(&pid, future) {
+                if let Err(future) = self.install_pending_direct_process_bif_trap(&task.pid, future) {
                     source.restore_write(
                         if command {
                             Write::Command(Admission::Trap(future))
@@ -58620,10 +58617,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         // Resident seating reserves OwnerExit index capacity for every live
         // owner. This exact current insertion performs no later allocation.
-        let pid = self.process().pid.clone();
         let retry = match &mut self.context.residents {
             ResidentAccess::Current(resident) => resident
-                .prepare_pending_pid(&pid, PendingResidentKind::OwnerExit)
+                .prepare_pending_pid(&task.pid, PendingResidentKind::OwnerExit)
                 .map_err(ResidentTerminalPrepareError::Resident)?,
             ResidentAccess::Unleased(_) => {
                 unreachable!("an active BEAM terminal owns its current resident")
