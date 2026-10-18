@@ -1,7 +1,7 @@
 //! Distribution send-path benchmark: two in-process `DreamNode`s over loopback.
 //!
-//! One run executes one workload once and prints a single result line, so an
-//! external counter wraps the whole process:
+//! One run executes one workload once and prints a timing line followed by a
+//! completion receipt, so an external counter wraps the whole process:
 //!
 //! ```text
 //! cargo bench -p dreamvm-node --bench dist_send_path --no-run
@@ -25,9 +25,10 @@
 //! hours of wall time. Pass it explicitly if wanted.
 //!
 //! Setup (EPMD, two schedulers, the lowering of the modules, the handshake) is
-//! outside the reported time but inside a process-wide counter, so subtract a
-//! zero-iteration run (`<workload> 0`) from `perf stat` results. Only public
-//! API is used, so this file builds unchanged against older revisions.
+//! outside the reported time but inside a process-wide counter. Report whole-
+//! command counter results and the zero-iteration run (`<workload> 0`)
+//! separately; do not subtract the latter as an automatic work estimate. Only
+//! public API is used, so this file builds unchanged against older revisions.
 
 #![allow(missing_docs)]
 
