@@ -42,10 +42,13 @@ table-owned values. See the [parity register](../reference/otp-parity-gaps.md).
 OTP's `erl_bif_persistent.c` returns the original value for point lookup.
 `get/0` copies each key and allocates fresh pair and list containers, while
 retaining the original value. Its trap holds update permission until result
-construction finishes. A caller that already holds a value must therefore
-observe that same value through an overlapping snapshot; retirement must not
-split those aliases. DREAM's current immutable snapshot can overlap table
-mutation, so preserving the Fragment alone does not establish this contract.
+construction finishes. A snapshot that selects the same stored entry must
+retain that entry's value identity, including aliases already held by its
+caller. Retirement must not split those aliases. DREAM captures one coherent
+immutable version under the table lock; that capture is its snapshot
+linearization point, even if a later mutation finishes before snapshot
+construction. The release operation still needs a cutoff at the original
+result's rooted publication, not merely continued physical Fragment ownership.
 
 An equal put or unrelated table mutation retains the original value source.
 Replacement or erase ends that binding's publication, but does not make its
@@ -77,9 +80,11 @@ Selected BEAM spawn publishes its pending intent before importing arguments,
 so the release pass can encounter that live pending owner. Direct entry instead
 imports into a private heap before PID publication. That finite birth needs a
 publication recheck or permit joined to the actual directory commit, rather
-than a lifetime guard attached to an arbitrary detached result. The release
-consumer, snapshot-result fence and these late-admission joins remain
-unfinished; no general origin or collector authority is selected here.
+than a lifetime guard attached to an arbitrary detached result. A target-side
+result dependency must name the original request generation once and allow it
+to publish or terminate before collection marking. Rechecking whichever later
+request is active could starve release. The release consumer and these result
+and late-admission joins remain unfinished.
 
 ## Runtime integration
 
