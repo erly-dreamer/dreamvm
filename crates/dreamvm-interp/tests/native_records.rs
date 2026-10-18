@@ -196,7 +196,7 @@ fn repeated_native_record_updates_match_pinned_otp() {
     let Term::List {
         elements: otp_rows,
         tail,
-    } = otp_rows
+    } = &otp_rows
     else {
         panic!("OTP results must be a proper list");
     };
@@ -206,7 +206,7 @@ fn repeated_native_record_updates_match_pinned_otp() {
     let mut vm = Vm::new();
     vm.load_bytes(fixture_bytes("native_records"))
         .expect("committed native_records fixture must load");
-    for ((function, iterations, notation), otp_row) in ROWS.into_iter().zip(otp_rows) {
+    for ((function, iterations, notation), otp_row) in ROWS.into_iter().zip(otp_rows.iter()) {
         let args = [integer(iterations)];
         let actual = vm
             .run_scheduled_etf("native_records", function, &args)
@@ -216,7 +216,7 @@ fn repeated_native_record_updates_match_pinned_otp() {
         let expected = dreamvm_test_harness::parse_term_notation(notation)
             .expect("fixed OTP result notation must parse");
         assert_eq!(actual, expected, "DREAM {function}/{iterations}");
-        assert_eq!(actual, otp_row, "DREAM and OTP {function}/{iterations}");
+        assert_eq!(&actual, otp_row, "DREAM and OTP {function}/{iterations}");
     }
 }
 
