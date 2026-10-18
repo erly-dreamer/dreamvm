@@ -326,15 +326,10 @@ pub(crate) fn qualify_selected_tracer_callback_family(
     if !generation.module().belongs_to_vm(vm) {
         return Err(Failure::ForeignVm);
     }
-    let select = |function: &str, arity: u32| {
-        let descriptor = generation
-            .module()
-            .nif_descriptors()
-            .iter()
-            .find(|descriptor| {
-                descriptor.name().atom().as_str() == function && descriptor.arity() == arity
-            })
-            .ok_or(Failure::Unregistered)?;
+    let qualify =
+        |descriptor: &dreamvm_code_server::ActivatedNifDescriptor,
+         function: &str,
+         arity: u32| {
         let bif = dreamvm_ir::BifResolver::resolve_nif_intercept(
             bifs,
             module,
@@ -363,26 +358,37 @@ pub(crate) fn qualify_selected_tracer_callback_family(
         }
         Ok(callback)
     };
+    let select = |function: &str, arity: u32| {
+        let descriptor = generation
+            .module()
+            .nif_descriptors()
+            .iter()
+            .find(|descriptor| {
+                descriptor.name().atom().as_str() == function && descriptor.arity() == arity
+            })
+            .ok_or(Failure::Unregistered)?;
+        qualify(descriptor, function, arity)
+    };
     let status = select("enabled", 3)?;
     let mut enabled = status;
     let mut trace = select("trace", 5)?;
     if let Some((enabled_name, trace_name)) = family {
         // A missing optional declaration falls back independently. A declared
         // callback must qualify against the same canonical registration rows.
-        let declared = |function: &str, arity: u32| {
+        let find = |function: &str, arity: u32| {
             generation
                 .module()
                 .nif_descriptors()
                 .iter()
-                .any(|descriptor| {
+                .find(|descriptor| {
                     descriptor.name().atom().as_str() == function && descriptor.arity() == arity
                 })
         };
-        if declared(enabled_name, 3) {
-            enabled = select(enabled_name, 3)?;
+        if let Some(descriptor) = find(enabled_name, 3) {
+            enabled = qualify(descriptor, enabled_name, 3)?;
         }
-        if declared(trace_name, 5) {
-            trace = select(trace_name, 5)?;
+        if let Some(descriptor) = find(trace_name, 5) {
+            trace = qualify(descriptor, trace_name, 5)?;
         }
     }
     let resources = code
