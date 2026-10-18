@@ -3053,7 +3053,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         };
         let park = FiberPark::GenCall {
-            reply_ref: reply_ref.clone(),
+            reply_ref,
             server,
         };
         RunningResidentFiberGenCallSettlement::Send(PendingResidentSend::native_with_completion(

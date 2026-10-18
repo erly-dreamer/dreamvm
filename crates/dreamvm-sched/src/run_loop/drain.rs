@@ -15707,7 +15707,7 @@ impl Scheduler {
                         if self.resolve_ready_trap_completion(&pid, outcome)
                             == SelectedTrapCompletionSettlement::RetryParked
                         {
-                            retry_exclusions.push(pid.clone());
+                            retry_exclusions.push(pid);
                         }
                         continue;
                     };
@@ -16168,7 +16168,7 @@ impl Scheduler {
             Desire::SelfPid => {
                 self.kernel.with_resident_mut(pid, |proc| {
                     proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::SelfPid(
-                        dream_pid.clone(),
+                        dream_pid,
                     )));
                 });
             }
@@ -16205,7 +16205,7 @@ impl Scheduler {
                 {
                     self.kernel
                         .state_mut()
-                        .subscribe_signal(dream_pid.clone(), signal.atom_name());
+                        .subscribe_signal(dream_pid, signal.atom_name());
                     self.kernel.with_resident_mut(pid, |proc| {
                         proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
                     });
