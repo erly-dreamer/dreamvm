@@ -41,50 +41,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         ))
     }
 
-    /// Publish one retained GC edge under the collecting process's exact lease.
-    pub(crate) fn publish_running_gc_trace(
-        &mut self,
-        port_table: &mut dreamvm_port::PortTable,
-        event: &mut PendingSelectedGcTrace,
-    ) -> Result<(usize, std::thread::Result<()>), ()> {
-        if event
-            .prepared
-            .as_ref()
-            .is_some_and(|prepared| prepared.cursor == prepared.events.len())
-        {
-            return Ok((0, Ok(())));
-        }
-        if event.routes.iter().any(|route| matches!(&route.destination,
-            dreamvm_trace::registry::SelectedTraceDestination::Module { module, .. } if module.as_str() != "erl_tracer")) {
-            return Err(());
-        }
-        if event.prepared.is_none() {
-            event.prepared = Some(event.prepare(
-                self.context.state,
-                port_table,
-                None,
-                self.host_op_router.map(|router| router.senders.as_slice()),
-            )?);
-        }
-        if event
-            .prepared
-            .as_ref()
-            .expect("the original edge is prepared")
-            .needs_postlease()
-        {
-            return Err(());
-        }
-        let prepared = event
-            .prepared
-            .take()
-            .expect("the original edge is prepared");
-        let work = prepared.work_charged;
-        Ok((
-            work,
-            publish_selected_relationship_trace(&mut self.context, Some(port_table), prepared),
-        ))
-    }
-
     /// Fold the sealed arrival prefix while the active task still
     /// contributes its exact running roots.
     ///
