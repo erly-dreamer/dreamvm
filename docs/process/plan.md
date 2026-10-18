@@ -67,7 +67,9 @@ consumer. Public imports and process-home references describe its active
 endpoints. Functional completion does not establish joint shipping evidence.
 
 The [performance plan](../plans/otp-performance-gap-closure.md) requires every
-original pre-C1/C3 row to recover on its own workload and metric. The
+original pre-C1/C3 row to recover on its own workload and metric, with exact
+OTP reductions, through five structural deletions (S1 to S5), a tunables track
+and a boot track. The
 [status page](../perf/status.md) separates qualified campaigns from spike
 results. [Recovery lessons](../perf/c1-c3-recovery-lessons.md) preserve what
 complete runtime measurements reveal about copying, generic operation

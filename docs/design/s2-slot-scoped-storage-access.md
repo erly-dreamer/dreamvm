@@ -91,7 +91,7 @@ names the one sentence of ADR 0041 it does amend.
 | J5 | Cold descriptor payloads are qualified at installation. | ADR 0041: "complete qualified descriptor payload installation before a reference can name that slot". Installation and reuse need exclusive owner authority (J1). Per-read `validate()` of BigInt, Float, MagicRef and Fun payloads (`storage.rs:8290-8340`) re-checks immutable bytes. | Yes | No |
 | J6 | Heap interiors are valid words of this owner. | Construction admits every stored word (data.md S8), and relocation "rewrites and validates every root and interior" before the swap (ADR 0049). Holder words outside the heap are the only class a missing-root bug can make stale. | Yes | No |
 | J7 | VM wire identity is a dynamic observation. | `runtime-operation-costs.md`: "A physical heap loan also does not freeze mutable VM wire identity." Only identity-bearing operations (pid, port and ref compare, hash, format, ETF) consult it. Class tests, tuple tests, element reads and immediate compares do not. | Yes | No |
-| J8 | Per-instruction gate state is process-local and owner-thread-only. | Every field the loop tests (`lib.rs:9836-10069`) lives in the interpreter `ProcessImpl` (`lib.rs:4431`) inside the leased task, or in the slot's `ProcessBifCtx`. Cross-thread events arrive as signals, epochs or staged arrivals and are polled at receive, call and yield points, not per instruction. | Yes | Exclusivity: no. The three sched-side request flags live in S1-fenced files, so moving them waits for S1 commit 8. |
+| J8 | Per-instruction gate state is process-local and owner-thread-only. | Every field the loop tests (`lib.rs:9836-10069`) lives in the interpreter `ProcessImpl` (`lib.rs:4431`) inside the leased task, or in the slot's `ProcessBifCtx`. Cross-thread events arrive as signals, epochs or staged arrivals and are polled at receive, call and yield points, not per instruction. | Yes | Exclusivity: no. The three sched-side request flags live in S1-fenced files, so moving them waits for S1 commit 7. |
 | J9 | The sched-side self-request flags are slot-scoped one-shots. | They are three `bool`s in the resident body (`resident_store.rs:1122-1124`), lent to the scope as `&mut bool` (`:11201-11203`), cleared at slot entry (`clear_slot_entry_one_shots`, process `backend.rs:1033-1037`, called from `run_slot`), and armed only from the owner thread through `ResidentOps`. | Yes | Ordering only |
 
 S2 needs none of S1's custody changes for correctness. The deep-dive's
@@ -209,7 +209,10 @@ pub struct ProcessTermScope<'scope> {
 It needs the scheduler lease to open the segment, so `with_term_scope` gains
 a `&SchedulerTermLease` argument. The lease is the scheduler's own
 (`ProcessState::term_domain_lease`, `table.rs:9703`); commit 2 threads it into
-the store projections that call `with_term_scope`. The 339 non-test uses of
+the store projections that call `with_term_scope` and into the prepublication
+admission scopes that build BEAM, fiber and native-host tasks before
+publication (`ProcessTable::with_initial_term_scope`, `table.rs:13715`, and
+`with_selected_fiber_bootstrap_term_scope`, `:13729`). The 339 non-test uses of
 `self.heap.region_set` in gc become `self.region.owner()` (shared) or
 `self.region.owner_mut()` (exclusive). The compiler finds every one. There is
 no convention to forget.
@@ -355,9 +358,17 @@ writer at `storage.rs:11398-11426`. ADR 0013's tagged-word kernel is untouched.
   and enable or disable lock every home in id order, so the reader's snapshot
   stays serialized against transitions. The VM-global `msacc_counters` map is
   deleted.
-- **Clock.** `VmClock::observe` once per slot entry, reused by in-slot
-  timestamp needs that tolerate slot granularity. Monotonic BIFs keep their
-  own reads.
+- **Clock.** `VmClock::observe` once per slot entry, reused only by
+  microstate and scheduler accounting. Timer deadlines (`erlang:start_timer`,
+  `send_after`, `receive ... after`), `erlang:monotonic_time/0,1`,
+  `erlang:system_time/0,1` and every other time BIF keep their own reads. Under
+  the virtual clock a process can call `dreamvm_test:advance/1` and then start
+  a timer in the same slot; a deadline taken from the slot's cached
+  observation would precede virtual now and fire at once. The measured
+  per-slot observes come from accounting, so this keeps the whole gain. A
+  virtual-clock test advances and then starts a timer and a `receive ...
+  after` in one slot, and compares with the same sequence split across two
+  slots.
 - **Trace retirements.** `drain_selected_trace_session_retirements_on`
   (called from `run_loop/mod.rs:5445`) reads a `retirements_pending: AtomicU64`
   generation before taking `VmRegistries`.
@@ -447,7 +458,7 @@ series ends with one `just preflight`.
    and laws at current bounds (9.1). Files: term
    `collection_allocation_observation.rs` (or a sibling observation module),
    gc observation, `crates/dreamvm-sched/tests/slot_storage_opens.rs`, interp
-   test-observability counter. Parallel with S1 1-6.
+   test-observability counter. Parallel with S1 1-5.
 2. **perf(dreamvm-term, dreamvm-gc): read each scope through one storage
    segment.** `RegionSetSegment`, `ProcessHeapPolicy` split, `ProcessTermScope`
    holds the segment, `with_term_scope` takes the lease, gc's `region_set`
@@ -457,10 +468,12 @@ series ends with one `just preflight`.
    `region_set/storage.rs` (segment section), `storage/term_ref.rs`,
    `storage/owner_read.rs`; gc `heap.rs`, `heap/scope_*.rs`, `heap/collection.rs`,
    `heap/owner_transfer.rs`, `heap/sizing.rs`; the `with_term_scope` callers
-   (sched `resident_store.rs:1305`, `:2050-2418`, `:9717`, and tests). The
+   (sched `resident_store.rs:1305`, `:2050-2418`, `:9717`,
+   `root_inventory.rs`, `process_kernel/active_scope/port.rs`; process
+   `table.rs:13715` and `:13729`; and tests). The
    sched lines are the projection helpers, outside S1's lease, peer,
    acquisition, close and migration sections; S1 is notified of the signature
-   change. Parallel with S1 1-6, after confirming no S1 commit edits those
+   change. Parallel with S1 1-5, after confirming no S1 commit edits those
    helpers.
 3. **perf(dreamvm-term): classify and project without per-word domain work.**
    Section 3.1 rows 2 to 9: no liveness upgrade, debug-only immediate and
@@ -488,7 +501,10 @@ series ends with one `just preflight`.
    process `resident_ops.rs`, `resident_ops/ops_signals.rs`,
    `resident_ops/backend.rs`; sched `process_kernel/callbacks.rs`,
    `resident_store.rs` (body fields and `ActiveBeamResidentScope`); interp
-   postlude. All are S1-fenced, so this lands **after S1 commit 8**.
+   postlude; the native-host drive's `ResidentOps` binding
+   (`process_kernel/kernel/rust_host.rs:2849`), which also clears the cell per
+   drive as the dispatcher run does. All are S1-fenced, so this lands **after
+   S1 commit 7**.
 7. **perf(dreamvm-bif-erlang, dreamvm-sched): keep phase accounting
    scheduler-local.** Section 7. Files: bif-erlang `msacc.rs`,
    `vm_registries.rs` (msacc fields); sched `run_loop/mod.rs` (slot prologue
@@ -501,7 +517,7 @@ series ends with one `just preflight`.
    and the single-implementor trait is deleted. Files: process
    `resident_ops.rs` (`CurrentProcessHeapBackend`, `ProcessTermContext`),
    `resident_ops/heap_backend.rs`, `resident_ops/term_context.rs`. After S1
-   commit 8. Kept only if counters show the RefCell and vtable at 5% or more
+   commit 7. Kept only if counters show the RefCell and vtable at 5% or more
    of the residual read layer, which is ADR 0051's readability bar.
 9. **docs: accept ADR 0060.** ADR status, ADR 0041 and 0049 status lines, the
    decisions README, `docs/crates/dreamvm-term.md`, `dreamvm-gc.md` and
@@ -517,8 +533,8 @@ series ends with one `just preflight`.
 files land after S2 commit 2 and use `owner_mut()`. S2 and S3 meet only at
 that API.
 
-**Fence against S1.** Commits 1 to 5 and 7 run beside S1 1 to 6. Commits 6
-and 8 follow S1 commit 8. The shared files are the `with_term_scope` call
+**Fence against S1.** Commits 1 to 5 and 7 run beside S1 1 to 5. Commits 6
+and 8 follow S1 commit 7. The shared files are the `with_term_scope` call
 sites in `resident_store.rs` (commit 2, projection helpers only) and
 `run_loop/mod.rs` (commit 7, accounting lines only).
 

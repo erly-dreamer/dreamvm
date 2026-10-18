@@ -271,18 +271,17 @@ Each item names what a missed revalidation would look like.
    pid through the directory and asserts generation, epoch, home, and phase
    equal the slot and claim. It is a test oracle on test builds only; no
    production path consults it. A `proptest` model drives one store with
-   2 to 8 residents through random sequences of seat, dequeue, same-owner
+   2 to 8 residents, always including one Async Rust host and one fiber,
+   through random sequences of seat, dequeue, same-owner
    send, link, monitor and demonitor, exit, kill by staged signal,
    withdraw and restore migration, halt, and panic injection, calling the
    audit after every step and at every lease release. A transition that
    bypasses the claim fails the audit at the next step. This lands first and
    is green before any proof is deleted, so it pins I9 independently of S1.
-2. **Shadow proof at deleted sites (property).** Under the same model, a
-   `cfg(test)` hook at each deleted proof site runs the old
-   `prevalidate_extracted_route_with_runtime` and asserts success. If any
-   deleted proof could have failed, this fails exactly where it was removed.
-   It is deleted once the claim lands, as test scaffolding, not a shadow
-   authority.
+2. **Deleted proofs are covered by the audit.** No shadow of a deleted proof
+   runs at its old site. The mirror audit (item 1) checks after every step
+   that no transition bypassed the claim, which is the property every deleted
+   proof asserted. The cutover is direct, with no transitional scaffolding.
 3. **Compile-fail (UI stage).** A directory close without a claim; cloning a
    claim; constructing `CurrentResident` without a claim; sending a
    `RunLease` across threads.
@@ -315,41 +314,55 @@ Each item names what a missed revalidation would look like.
 
 ## 7. Commit plan
 
-Ordered and compilable. Each commit runs its crate tests plus
-`cargo xtask check-layers`; C3b, C5, C6 and C7 also run workspace nextest; the
-series ends with one `just preflight`.
+Ordered. Nothing ships before the series is complete, so each step goes
+directly to its end state: no inactive precursor, shadow hook or temporary
+adapter, and an intermediate commit may be red. The cutover commit (3) and
+commits 5 to 7 run workspace nextest; the series ends with one
+`just preflight`.
 
 1. **test(dreamvm-sched): audit the directory mirror after every resident
-   step.** Item 1 and the shadow hook of item 2, plus a generation-read
+   step.** Item 1, plus a generation-read
    counter on `generation_key` beside the existing `lookup_pin_acquisitions`
    route counter, exposed like `test_route_resolutions`. Laws at current
    bounds.
 2. **feat(dreamvm-term): compare internal pid identity without the
    lifecycle load.** `Pid::same_internal_identity`, unit tests.
-3. **feat(dreamvm-process): mint a generation claim at publication.** C3a:
-   publication returns the claim; sched and the table backend store it in the
-   body and `StoredProcess`. Inactive precursor: nothing consumes it yet.
-4. **refactor(runtime): close and move a generation only through its claim.**
-   C3b, one cross-crate commit (process and sched must agree): close,
+3. **refactor(runtime): mint a generation claim at publication, and close and
+   move a generation only through it.** One cross-crate cutover (process and
+   sched must agree): publication returns the claim; sched and the table
+   backend store it in the body and `StoredProcess`; close,
    halt close, and owner migration consume the claim; `ResidentOwner` gains
    `take_current_generation_claim`; the pid-keyed close and halt-close entry
    points are deleted; the armed-lease close pin test becomes compile-fail.
    Regenerate `surface-inventory`.
-5. **perf(dreamvm-sched): prove custody at acquisition from the body's claim.**
+4. **perf(dreamvm-sched): prove custody at acquisition from the body's claim.**
    C4: local-only `dequeue` and `lease*`; delete `RunLease::route`;
-   `has_current_staged_arrival` through the claim. Yield law to 0.
-6. **perf(dreamvm-sched): run projections and restores on the lease.** C5:
+   `has_current_staged_arrival` through the claim. The native-host drive reads
+   its generation from the claim of the lease it already takes
+   (`process_kernel/kernel/rust_host.rs:2793`), and the host startup-gate
+   release (`process_kernel.rs:3363`) runs inside that lease instead of reading
+   the directory and taking and restoring a second lease. Yield law to 0.
+5. **perf(dreamvm-sched): run projections and restores on the lease.** C5:
    delete `prevalidate_armed_with_runtime`, the directory half of
    `RunLease::prevalidate`, `prevalidate_close`, and
    `ActiveBeamResidentScope::prevalidate`; local checks become debug
-   assertions. Delete the shadow hook.
-7. **perf(dreamvm-sched): borrow same-owner peers without a directory
+   assertions.
+6. **perf(dreamvm-sched): borrow same-owner peers without a directory
    proof.** C6: `writable_address`, `PeerWithdrawal`, `PeerPairWithdrawal`,
    `read_peer_body`.
-8. **perf(runtime): bind ResidentOps to the current resident.** C7: pid-free
+7. **perf(runtime): bind ResidentOps to the current resident.** C7: pid-free
    current operations, `visit_current`, `same_internal_identity` in
-   `addresses_current`, interpreter call sites.
-9. **docs: accept ADR 0059.** ADR status, ADR 0043 status line, decisions
+   `addresses_current`, interpreter call sites. The native-host binding takes
+   the claim like the interpreter's (`rust_host.rs:2849`, `:2852`), and the
+   pid-less current operations reach the host trait:
+   `RustProcess::take_message_owned` (`dreamvm-rust-process/src/trait_def.rs:71`),
+   `take_native_message_with_residents` (`host.rs:25`), `TaskBridge`
+   (`dreamvm-host-runtime/src/process_tier/mailbox.rs:557`, including its
+   `cancel_native_mailbox_receive` at `:583`), and
+   `cancel_native_mailbox_receive` and `take_native_mailbox_message_owned` in
+   `resident_ops/ops_mailbox.rs`. These are `#[doc(hidden)]`; no public SDK
+   surface changes.
+8. **docs: accept ADR 0059.** ADR status, ADR 0043 status line, decisions
    README index, `docs/crates/dreamvm-sched.md` and
    `docs/crates/dreamvm-process.md` lease sections, the execution-lease row in
    `runtime-authority-protocols.md`, and the measured counts in a perf run
@@ -363,14 +376,18 @@ series ends with one `just preflight`.
   `write_exact_process_by_status`), `process_kernel/owner_exit.rs`,
   `process_kernel/kernel/exit.rs`, `process_kernel/kernel/owner_transfer.rs`,
   `offline_evacuation.rs`, `process_kernel.rs` (`has_current_staged_arrival`
-  only), `run_loop/mod.rs` (one call site), `beam.rs` (assembly route seeding
-  and test hooks);
+  and `release_runtime_host_gate_for_effect`), `process_kernel/kernel/rust_host.rs`
+  (host drive lease and binding), `run_loop/mod.rs` (one call site), `beam.rs`
+  (assembly route seeding and test hooks);
 - `crates/dreamvm-process/src/pid_directory.rs`, `live_set.rs`, `table.rs`
   (close, halt, teardown, install), `resident_ops.rs`,
   `resident_ops/backend.rs`, `resident_ops/ops_mailbox.rs`,
   `resident_ops/ops_signals.rs`;
 - `crates/dreamvm-interp/src/lib.rs` at the six call sites in section 1D, and
   `intercept/send_port.rs:383`;
+- `crates/dreamvm-rust-process/src/trait_def.rs` and `host.rs`
+  (`take_message_owned` signature), and
+  `crates/dreamvm-host-runtime/src/process_tier/mailbox.rs` (`TaskBridge`);
 - `crates/dreamvm-term/src/identity.rs` (one method).
 
 Lanes touching the dispatch envelope or storage loans in

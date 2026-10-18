@@ -95,13 +95,10 @@ contract; avoid benchmark-specific patches and speculative frameworks.
 
 ### 1. Resolve the operation interfaces through existing consumers
 
-Continue attributed recovery while preparing the interop consumer. Work on
-complete calls, construction, message settlement, and collection, using the
-old default and interpreter as distinct controls.
+The [performance recovery plan](otp-performance-gap-closure.md) owns attributed
+recovery of calls, construction, message settlement and collection (S1 to S5).
+This plan keeps the interop side of those interfaces:
 
-- Keep useful simple fixes, including small gains, with relevant controls.
-- Separate cold-slot, record-byte, direct-capacity, and shape misses before
-  changing heap policy. Investigate preserving old storage during minor GC.
 - Measure receive synchronization and Fragment-to-heap-to-Fragment work for
   native homes. Do not prescribe a round trip or a state machine in advance.
 - Establish the receive cancellation and close linearization contract using
@@ -164,7 +161,13 @@ labeled operations.
 
 ### 4. Make native execution consume the established handoff
 
-Extend the current native product through a real term-bearing transaction.
+The performance plan's S4 selects the general native product: in-slot
+continuation, walkable native frames inside a slot, link cells and a per-VM
+helper table. It supersedes the default-off scoped term-control product
+described at the end of this section. The interop obligations below are what
+S4 must satisfy.
+
+Extend the native product through a real term-bearing transaction.
 The [statepoint design](../design/native/native-statepoint-kernel.md) owns exact
 roots, effects, exits, reductions, and reconstruction; the
 [native execution contract](../design/native/native-execution-contract.md)

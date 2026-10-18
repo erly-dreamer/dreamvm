@@ -1,17 +1,19 @@
 # Remaining work
 
-The main shipping path is [runtime delivery](runtime-architecture-ceiling-removal.md).
-Native Rust interop and performance have equal priority. Start there for order
-and completion criteria; [performance status](../perf/status.md) owns numerical
-standing and evidence limits.
+Native Rust interop and performance have equal priority. The
+[runtime delivery plan](runtime-architecture-ceiling-removal.md) owns the interop
+sequence; the [performance recovery plan](otp-performance-gap-closure.md) owns the
+measured gap, the structural program (S1 to S5, tunables, boot) and performance
+acceptance. [Performance status](../perf/status.md) owns numerical standing and
+evidence limits.
 
 ## Active plans
 
 | Plan | Work left |
 | --- | --- |
 | [Term preparation and ownership](term-preparation-and-ownership.md) | Evaluate remaining preparation, copying and scratch optimizations through measured workloads |
-| [Runtime delivery](runtime-architecture-ceiling-removal.md) | Deliver the joint interop/performance path and qualify the integrated product |
-| [Performance recovery and OTP gaps](otp-performance-gap-closure.md) | Recover every original pre-C1/C3 benchmark and remove attributed complete-operation costs |
+| [Runtime delivery](runtime-architecture-ceiling-removal.md) | Deliver the Rust interop path and qualify the integrated product |
+| [Performance recovery](otp-performance-gap-closure.md) | Delete the attributed structural costs (S1 to S5), land the tunables and boot work, and recover every original row with exact OTP semantics |
 | [OTP parity closure](otp-parity-closure.md) | Close observable gaps against pinned OTP |
 | [Conformance coverage](conformance-corpus-breadth.md) | Refresh and classify evidence, resolve incomplete runs, add missing upstream paths and cross-engine coverage |
 
@@ -25,10 +27,11 @@ starting the next. Shared dependencies remain in their owning plans; deleting
 a completed implementation plan does not declare shared shipping evidence done.
 Work on OTP parity closure and conformance coverage last.
 
-The performance recovery plan and remaining term optimization candidates are
-excluded from this interoperability implementation pass. Their independently
-owned work and evidence remain open, and the joint interop, performance and
-resource shipping requirements are unchanged.
+The performance recovery plan runs alongside the interop plans. Its
+[interop compatibility analysis](../design/structural-change-interop-compatibility.md)
+names what each structural change must preserve, so neither track waits for the
+other. The remaining term optimization candidates are leaf work for whichever
+track owns their files.
 
 The first mixed-language consumer can use the interpreter and existing ingress,
 bounded detachment, roots, and dispatch. Full generated execution, resident
@@ -45,6 +48,8 @@ must preserve. Its proposed APIs do not replace the active shipping sequence.
 
 [Conditional runtime extensions](runtime-architecture-continuation.md) retains
 unselected heap, term-family, mailbox, native-engine, and deployment candidates.
+The preserving minor collection, the literal range, native link cells and the
+helper table are no longer conditional: the performance plan selects them.
 Promote one when a concrete consumer or attributed cost makes it useful. It is
 not a requirement to implement every listed candidate.
 

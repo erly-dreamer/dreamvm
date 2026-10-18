@@ -109,6 +109,10 @@ Scheduler microstate transitions record their phase per home and lock only
 while accounting is enabled or a reader gathers. This does not change
 observable `msacc` results.
 
+The VM clock is observed once per slot for accounting only. Timer deadlines,
+receive timeouts and time BIFs keep their own clock reads, so a virtual clock
+advanced within a slot is seen by the next timer or time read in that slot.
+
 ### Safety posture
 
 The segment lives in ADR 0049's audited B5 module and adds no unsafe block. It

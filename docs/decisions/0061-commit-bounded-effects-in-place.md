@@ -104,6 +104,18 @@ holders share one slot once a corpus-wide assertion proves the exclusivity.
 
 ### Allocation origin comes from placement (amends ADR 0052)
 
+`Allocator<A>` keeps one public type and one activation contract
+(`from_allocator`, `observe_global`), so every embedder that installs it keeps
+exact `erlang:memory`. The origin structure is chosen by the backend type at
+compile time, not by a runtime selector:
+
+- `Allocator<Jemalloc>` (the CLI and the recommended embedding) uses
+  placement-derived origin, below.
+- `Allocator<A>` for any other `GlobalAlloc` (`System`, mimalloc, an
+  embedder's own) keeps an exact sharded index in its slim form: one address
+  hash, one shard lock, no reference-count operation. The current index is
+  deleted in both cases.
+
 For the jemalloc backend, replace "a safe sharded index keyed only by object
 address" with placement-derived origin:
 
@@ -113,16 +125,25 @@ address" with placement-derived origin:
   each chunk's origin in a static chunk map; `dalloc` is absent, so extents
   are retained and a chunk never leaves its arena; a non-null `new_addr` is
   refused.
-- VM allocations pass the origin's arena and an explicit per-thread tcache
-  for that origin. VM frees pass the same tcache, or `MALLOCX_TCACHE_NONE`
-  when none exists or after the thread's caches were destroyed. Host
+- Scheduler and dirty-scheduler threads pass the origin's arena and an
+  explicit per-thread tcache for that origin. Every other thread that
+  allocates under a VM scope (Thread homes, Tokio workers, embedder threads)
+  passes the arena with `MALLOCX_TCACHE_NONE`, which is exact and keeps the
+  explicit-tcache count bounded by the scheduler set. VM frees pass the
+  freeing thread's tcache for that origin, or `MALLOCX_TCACHE_NONE` when none
+  exists or after the thread's caches were destroyed. Host
   allocations and frees use the automatic arena and tcache. A tcache therefore
   holds only its own origin's blocks.
 - The origin of a freed pointer is one chunk-map load; the size is the
   `Layout` that `dealloc` receives. Charges use the existing striped account,
   reached through a static origin table without a reference-count operation.
-- `OriginAllocator` handles capture an origin and allocate in its arena. The
-  index and its fallback are deleted.
+- `OriginAllocator` handles capture an origin and allocate in its arena.
+- Origin arenas are recycled. When a VM's accounting drops, its tcaches are
+  flushed and each origin is retired; an origin whose live bytes reach zero
+  returns its arena to a free pool, and the next VM origin reuses it. Since
+  `dalloc` is absent, every chunk stays in its arena, so reuse is exact once no
+  block of the old origin is live. An origin that still has live blocks (a
+  value leaked across threads past VM drop) stays retired.
 
 Unchanged obligations: one exact charge of the requested layout, release on
 final deallocation on any thread, during TLS teardown and after VM shutdown,
@@ -133,16 +154,17 @@ processes + system`.
 
 New limits, stated rather than hidden:
 
-- Explicit arenas share jemalloc's 4095-arena limit with the automatic arenas
-  and are not recycled, which bounds VM creation per process (about 660 on a
-  32-thread host). Exhaustion is a typed accounting error and that VM reports
+- Explicit arenas share jemalloc's 4095-arena limit with the automatic arenas.
+  Recycling bounds the number of simultaneously live VMs, not VMs created over
+  the process lifetime (about 660 live VMs with retired origins on a 32-thread
+  host). Exhaustion is a typed accounting error and that VM reports
   `erlang:memory` as `notsup`.
 - Explicit tcaches (limit 4093) take no part in jemalloc's tcache GC; they are
   flushed when their scheduler parks and destroyed at thread exit. Exhaustion
   falls back to `MALLOCX_TCACHE_NONE`, which stays exact.
-- Only the jemalloc backend observes. `System` and `mimalloc` builds install
-  the plain allocator and report `erlang:memory` as `notsup`, as generic
-  embedding does.
+- Non-jemalloc backends observe through the slim index: exact, with a shared
+  shard lock per allocation pair. An embedder that installs no `Allocator`
+  reports `erlang:memory` as `notsup`, as today.
 - Miri cannot execute jemalloc or the extent-hook ABI. Strict-provenance Miri
   covers the Rust side of the provider over a `cfg(miri)` chunk source; the
   FFI boundary is covered by an in-crate placement oracle (every live block's
@@ -152,8 +174,9 @@ New limits, stated rather than hidden:
 
 This replaces ADR 0052's sentence "This does not reopen object headers,
 allocator arenas or a second backend" with: "This does not reopen object
-headers or a second backend; allocator arenas are selected by ADR 0061 as the
-origin structure of the jemalloc provider." The provider module remains the
+headers; allocator arenas are selected by ADR 0061 as the origin structure of
+the jemalloc provider, and a slim index remains the origin structure for other
+backends." The provider module remains the
 one audited allocation-forwarding exception of ADR 0052. Its unsafe surface
 grows by the jemalloc FFI calls and the extent-hook callbacks, and grants
 nothing elsewhere.
@@ -177,12 +200,14 @@ measurement.
   context-switch, settlement, Fragment-detach and malloc counts become laws.
 - Settlement stays as the fallback for every shape outside the envelope; the
   commit functions are shared, so there is one implementation per effect.
-- `erlang:memory` stops being available in non-default allocator builds.
-- VM creation per process gains a hard bound from jemalloc's arena limit.
+- `erlang:memory` stays exact for every embedder that installs `Allocator`,
+  whatever its backend; only the jemalloc backend drops the shared index.
+- Simultaneously live VMs per process gain a hard bound from jemalloc's arena
+  limit; VM creation over a process lifetime does not.
 - Explicit tcaches can retain more freed memory per thread than the
   automatic tcache until their scheduler parks.
 - The dreamvm-alloc tests, `memory_query_parity` and `fragment_origin_custody`
-  install the jemalloc provider instead of the system one.
+  run against both the jemalloc provider and a system-backed provider.
 - Follow-on candidates, not decided here: cross-owner effects inline,
   pid-embedding alias references, and adopting the copy scratch in map
   construction.

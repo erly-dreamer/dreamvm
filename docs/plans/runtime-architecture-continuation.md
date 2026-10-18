@@ -35,6 +35,10 @@ Do not recreate the removed Term or OffHeapTerm owners to stage the work.
 
 ## Heap and fragment policy
 
+The preserving minor collection and the immutable literal range are selected
+by the [performance plan](otp-performance-gap-closure.md) as S5. The entries
+below remain conditional.
+
 Measure construction, cold record capacity, collection, integration, and
 immutable mailbox backing through the [operation-cost design](../design/runtime-operation-costs.md).
 Start with current B5 and heap-copy ingress. Investigate fitting and preserving
@@ -54,6 +58,10 @@ list of optimizations to implement. Keep heap-copy ingress as the control and
 report pause tails, escaped-subterm retention, and peak/simultaneous space.
 
 ## Broader native coverage
+
+In-slot continuation, walkable native frames, link cells and the per-VM helper
+table are selected by the [performance plan](otp-performance-gap-closure.md) as
+S4. Coverage beyond that product follows the rules below.
 
 Grow from complete source-attributed operations, using the same interpreter
 and interop consumer. Prefer a hot term-bearing call or transaction over a
@@ -104,6 +112,8 @@ register state. Changing cadence must preserve exit, tracing, reload, yield,
 and supported scheduler progress.
 
 ## Execution engine and native call tournaments
+
+The native call convention for linked calls is S4's, not a tournament.
 
 A different physical engine or call convention is justified by a current
 consumer and one unresolved cost. Compare against the current executor using

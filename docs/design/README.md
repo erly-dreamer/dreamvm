@@ -43,6 +43,17 @@ Pages under `archive/` are `Closed` or `Superseded`. Pages under `future/` are
   cancellation, close, and the first mode-switch consumer.
 - [Roadmap](roadmap.md): the milestone arc.
 
+### Structural performance program
+
+Owned by the [performance recovery plan](../plans/otp-performance-gap-closure.md).
+
+- [S1: the run lease is the custody proof](s1-run-lease-custody-proof.md)
+- [S2: slot-scoped storage access](s2-slot-scoped-storage-access.md)
+- [S3: bounded effects commit in place](s3-effects-commit-in-place.md)
+- [S4: native frames and native links](s4-native-frames-and-links.md) (outline)
+- [S5: bounded data operations](s5-bounded-data-operations.md) (outline)
+- [Interop compatibility of S1 to S5](structural-change-interop-compatibility.md)
+
 ## Subsystems
 
 ### [`scheduler/`](scheduler/)
