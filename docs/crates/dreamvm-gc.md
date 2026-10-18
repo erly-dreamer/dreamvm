@@ -456,6 +456,15 @@ observation. Neither that baseline nor these allocation boundaries establish
 the cause of the retained-list Minor fallback mismatch. Purpose-specific
 reserve correction and message-fit qualification remain pending.
 
+The first suspended-message probe also witnesses an independent observation
+side effect: DREAM's initial `garbage_collection_info` reply leaves its
+proplist and reply words in the target heap, so a second read includes those
+words as well as the new payload. OTP's target occupancy is unchanged by that
+first query. The parked snapshot also reports only the Y words, omitting the
+CP reported by OTP. Message-fit qualification must avoid that preliminary
+allocating read; these provider differences remain open rather than becoming
+an inferred guard or placement result.
+
 A minor collection promotes live survivors from the previous collection to
 old space. Newer live allocations remain young and become survivors for the
 next collection. Stopped growth preserves that boundary; full and hibernate
