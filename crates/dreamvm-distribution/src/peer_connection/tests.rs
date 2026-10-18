@@ -1,5 +1,6 @@
 use super::*;
 use crate::client::{DistClient, default_dflags};
+use crate::dist_link_table::DistLocalMonitorEntry;
 use erly_erldist_tokio::{ConnectOptions, HandshakeIdentity, HandshakeRole, connect_at};
 
 /// A linked or monitoring process cannot tell one connection-loss cause
@@ -1532,10 +1533,10 @@ async fn full_plaintext_output_rejects_noproc_and_teardown_controls_atomically()
     )
     .await
     .expect("the initial link enters the live relationship table");
-    let second_teardown_remote =
-        ErlPid::new("server@127.0.0.1".parse().unwrap(), 79, 0, 2);
-    let second_teardown_ref =
-        ErlRef::new("client@127.0.0.1".parse().unwrap(), 1, &[80]).unwrap();
+    let second_teardown_remote = ErlPid::new("server@127.0.0.1".parse().unwrap(), 79, 0, 2);
+    let second_teardown_ref = DreamRef::external(
+        ErlRef::new("client@127.0.0.1".parse().unwrap(), 1, &[80]).unwrap(),
+    );
     let second_teardown_target =
         DistMonitorTarget::Pid(DreamPid::external(second_teardown_remote.clone()));
     peer.send_monitor_p(
