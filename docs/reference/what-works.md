@@ -190,6 +190,11 @@ An already selected active reader stays quiet while the current replacement
 is unconnected. Restoring a connected descriptor resumes that reader through
 its existing readiness selection.
 
+UDP Port FDOPEN also preserves an accepted passive receive and its original
+timeout. The original selected event still gates input from the replacement;
+a later receive uses the current descriptor. Restoring the original descriptor
+preserves the socket endpoint, and closing the wrapper leaves the donor open.
+
 On connected TCP, a successful `prim_inet:setopts/2` packet change in active
 mode delivers complete frames from already buffered bytes before returning.
 Changing passive input to `once` also settles buffered input first; if it

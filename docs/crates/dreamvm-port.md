@@ -278,8 +278,16 @@ The same accepted host receive is polled before its token reply; if the active
 reader still owns the read half, the original control holder waits for that
 handoff. Caller death abandons only delivery, not accepted descriptor I/O.
 
-The remaining direct protocol includes FDOPEN transitions involving Open,
-listener and datagram backing, TCP UNRECV, fake address aliases, legacy
+UDP replacement retains the same datagram allocation, passive slot, token and
+selected event. The original host receive marks its first actual attempt before
+arming its timeout; its exact Port/reference keeps the Home reply behind that
+frontier. Active delivery and passive receives lend the same current descriptor
+selection. Current reconnect peer/address rendering is read at the callback,
+without a new provider or token bank. The original datagram control qualifies
+both old-readiness arms, timeout, restoration and donor survival.
+
+The remaining direct protocol includes other pending-operation/state FDOPEN
+combinations, TCP UNRECV, fake address aliases, legacy
 interface/service controls, UDP disconnect and variable option tails.
 Canonical high-level socket support does not close these raw linked-driver
 operations.

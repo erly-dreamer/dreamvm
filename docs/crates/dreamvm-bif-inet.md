@@ -348,9 +348,17 @@ Canonical UDP Port births retain one owned `ClassicSocket` before publishing
 the original shared datagram allocation. Raw bound setup moves that same
 socket into the shared owner and restores it on registration refusal. Native
 Resource births retain their Inet or Unix provider. The former Registered
-datagram variant has no remaining constructor or consumer. This producer cut
-does not enable live UDP FDOPEN: its original pending receive and active
-selection handoff still require the current-descriptor callback join.
+datagram variant has no remaining constructor or consumer. UDP FDOPEN mutates
+that same descriptor and original reconnect publication, leaving the driver
+logically open. Active input selects the current source; passive input keeps
+its accepted event and reselects current only on EAGAIN, as packet_inet_input
+does. The original passive slot distinguishes admitted from physically
+attempted input. Its same host future starts the deadline after that attempt,
+and the exact Port/reference holds the Home reply through the existing
+cutoff. Active-reader quiescence precedes passive selection; retiring a passive
+guard preserves current active selection after a mode handoff. Native Resource
+receivers keep their original provider. These controls do not establish every
+pending-state, reconnect and option combination.
 
 - Selected connected UDP send flattens full iodata under the caller's lexical
   root with an iterative owner walk. The host future retains only bytes and a
