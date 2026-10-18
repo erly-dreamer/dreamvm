@@ -6177,6 +6177,16 @@ preloads, fixture loading, runtime setup, validation, and teardown; it does
 not measure isolated retry latency or application throughput. Regenerate the
 registered fixture bytes from its edited source before running the bench.
 
+The private `host_op_capture` PortRead workload also runs a fixed real
+`/bin/cat` command/echo sequence in four trace modes: none, SEND, RECEIVE, and
+RECEIVE with `running_ports`. The RECEIVE modes validate each exact command
+sender and binary payload; the schedule mode pairs real `in`/`out` events by
+location and reports their variable count as telemetry. The direct
+default-off `port-read-no-message-receive-snapshot` candidate skips only the
+unused RECEIVE route snapshot for an input descriptor without a message;
+message-bearing RECEIVE preparation and Schedule route preparation remain
+unchanged.
+
 Direct Port trace probe, enabled callback and publication share the original
 Port Home FIFO head. This follows OTP start_trace's Port-lock exclusion, so a
 prior candidate query is never a publication fence. The head requalifies the
