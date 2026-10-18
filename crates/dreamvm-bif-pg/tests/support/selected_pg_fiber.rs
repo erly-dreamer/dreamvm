@@ -6,7 +6,7 @@ use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, Timeout};
 use dreamvm_messaging::Delivery;
 use dreamvm_process::{FiberPark, SpawnOpts};
 use dreamvm_sched::fiber::spawn_fiber;
-use dreamvm_sched::{RootRustHostConfig, RunResult, Scheduler};
+use dreamvm_sched::{RootRustHostConfig, RunResult, Scheduler, SchedulerExitReason};
 use dreamvm_term::{NodeIdentityReservation, OwnedTerm, Pid as DreamPid};
 use erly_symbols::{Atom, NodeName};
 
@@ -26,6 +26,11 @@ enum FiberNotice {
         members: Vec<DreamPid>,
     },
     Complete(Summary),
+}
+
+struct FiberLifecycle {
+    pid: DreamPid,
+    normal_exit_seen: bool,
 }
 
 struct PgBatchMember;
@@ -83,6 +88,15 @@ pub fn run(batch_size: usize, cycles: usize) -> Summary {
         )),
     )
     .unwrap_or_else(|_| panic!("the VM installs only one selected PG service"));
+
+    // PgHostHandle::spawn_in_domain schedules task::run; it does not wait for
+    // the host task to finish registering its initial scope. Complete a real
+    // read first so Fiber::pg_monitor cannot race that asynchronous startup.
+    let ready_group = Atom::known("tail_cursor_host_ready");
+    assert!(runtime
+        .block_on(pg_host.get_members(erly_etf::Term::Atom(ready_group)))
+        .expect("the PG host accepts its readiness read")
+        .is_empty());
 
     let group = Atom::known("tail_cursor_workers");
     let members: Vec<_> = (0..batch_size)
@@ -172,9 +186,13 @@ pub fn run(batch_size: usize, cycles: usize) -> Summary {
     )
     .expect("Fiber coroutine stack allocates");
     let fiber_pid = spawn_fiber(&mut scheduler, fiber);
+    let mut fiber_lifecycle = FiberLifecycle {
+        pid: fiber_pid.clone(),
+        normal_exit_seen: false,
+    };
     drop(notice_tx);
 
-    let subscribed = next_notice(&mut scheduler, &runtime, &notice_rx);
+    let subscribed = next_notice(&mut scheduler, &runtime, &notice_rx, &mut fiber_lifecycle);
     match subscribed {
         FiberNotice::Subscribed { members: initial, .. } => {
             assert!(initial.is_empty(), "the new group has no preexisting members");
@@ -192,12 +210,23 @@ pub fn run(batch_size: usize, cycles: usize) -> Summary {
             .join(erly_etf::Term::Atom(empty_join_group), Vec::new())
             .await
     });
-    drive_until_finished(&mut scheduler, &runtime, &empty_join);
+    drive_until_finished(
+        &mut scheduler,
+        &runtime,
+        &empty_join,
+        &mut fiber_lifecycle,
+    );
     runtime
         .block_on(empty_join)
         .expect("empty join task completes")
         .expect("empty join is accepted");
-    assert_no_pg_event(&mut scheduler, &runtime, &fiber_pid, &notice_rx);
+    assert_no_pg_event(
+        &mut scheduler,
+        &runtime,
+        &fiber_pid,
+        &notice_rx,
+        &mut fiber_lifecycle,
+    );
 
     let empty_leave_host = pg_host.clone();
     let empty_leave_group = group.clone();
@@ -206,7 +235,12 @@ pub fn run(batch_size: usize, cycles: usize) -> Summary {
             .leave(erly_etf::Term::Atom(empty_leave_group), Vec::new())
             .await
     });
-    drive_until_finished(&mut scheduler, &runtime, &empty_leave);
+    drive_until_finished(
+        &mut scheduler,
+        &runtime,
+        &empty_leave,
+        &mut fiber_lifecycle,
+    );
     assert!(
         !runtime
             .block_on(empty_leave)
@@ -214,7 +248,13 @@ pub fn run(batch_size: usize, cycles: usize) -> Summary {
             .expect("empty leave is accepted"),
         "an empty leave has no existing member",
     );
-    assert_no_pg_event(&mut scheduler, &runtime, &fiber_pid, &notice_rx);
+    assert_no_pg_event(
+        &mut scheduler,
+        &runtime,
+        &fiber_pid,
+        &notice_rx,
+        &mut fiber_lifecycle,
+    );
 
     let producer_host = pg_host.clone();
     let producer = runtime.spawn(async move {
@@ -233,11 +273,16 @@ pub fn run(batch_size: usize, cycles: usize) -> Summary {
         }
     });
 
-    let summary = match next_notice(&mut scheduler, &runtime, &notice_rx) {
+    let summary = match next_notice(&mut scheduler, &runtime, &notice_rx, &mut fiber_lifecycle) {
         FiberNotice::Complete(summary) => summary,
         FiberNotice::Subscribed { .. } => panic!("Fiber subscribed more than once"),
     };
-    drive_until_finished(&mut scheduler, &runtime, &producer);
+    drive_until_finished(
+        &mut scheduler,
+        &runtime,
+        &producer,
+        &mut fiber_lifecycle,
+    );
     runtime
         .block_on(producer)
         .expect("PG producer task completes");
@@ -247,19 +292,23 @@ pub fn run(batch_size: usize, cycles: usize) -> Summary {
     assert_eq!(summary.leave_events, cycles);
     assert_eq!(summary.decoded_pids, event_count * batch_size);
     for _ in 0..MAX_SCHEDULER_SLOTS {
-        if !scheduler.test_contains_resident(&fiber_pid) {
+        if fiber_lifecycle.normal_exit_seen {
             break;
         }
-        scheduler_step(&mut scheduler, &runtime);
+        scheduler_step(&mut scheduler, &runtime, &mut fiber_lifecycle);
     }
     assert!(
+        fiber_lifecycle.normal_exit_seen,
+        "the Fiber returns normally after reporting the exact notification batch",
+    );
+    assert!(
         !scheduler.test_contains_resident(&fiber_pid),
-        "the Fiber retires after consuming the exact notification batch",
+        "the normally completed Fiber is no longer resident",
     );
 
     pg_host.shutdown();
     for _ in 0..64 {
-        scheduler_step(&mut scheduler, &runtime);
+        scheduler_step(&mut scheduler, &runtime, &mut fiber_lifecycle);
     }
     summary
 }
@@ -268,9 +317,10 @@ fn next_notice(
     scheduler: &mut Scheduler,
     runtime: &tokio::runtime::Runtime,
     notices: &Receiver<FiberNotice>,
+    fiber_lifecycle: &mut FiberLifecycle,
 ) -> FiberNotice {
     for _ in 0..MAX_SCHEDULER_SLOTS {
-        scheduler_step(scheduler, runtime);
+        scheduler_step(scheduler, runtime, fiber_lifecycle);
         match notices.try_recv() {
             Ok(notice) => return notice,
             Err(TryRecvError::Empty) => {}
@@ -284,18 +334,38 @@ fn drive_until_finished<T>(
     scheduler: &mut Scheduler,
     runtime: &tokio::runtime::Runtime,
     task: &tokio::task::JoinHandle<T>,
+    fiber_lifecycle: &mut FiberLifecycle,
 ) {
     for _ in 0..MAX_SCHEDULER_SLOTS {
         if task.is_finished() {
             return;
         }
-        scheduler_step(scheduler, runtime);
+        scheduler_step(scheduler, runtime, fiber_lifecycle);
     }
     panic!("PG host command did not finish within the bounded scheduler loop");
 }
 
-fn scheduler_step(scheduler: &mut Scheduler, runtime: &tokio::runtime::Runtime) {
+fn scheduler_step(
+    scheduler: &mut Scheduler,
+    runtime: &tokio::runtime::Runtime,
+    fiber_lifecycle: &mut FiberLifecycle,
+) {
     match scheduler.run_one() {
+        RunResult::Exited(pid, SchedulerExitReason::Normal, _) if pid == fiber_lifecycle.pid => {
+            assert!(
+                !fiber_lifecycle.normal_exit_seen,
+                "the Fiber produced only one terminal scheduler result",
+            );
+            fiber_lifecycle.normal_exit_seen = true;
+        }
+        RunResult::Exited(pid, SchedulerExitReason::Abnormal(reason), _)
+            if pid == fiber_lifecycle.pid =>
+        {
+            panic!("PG consumer Fiber exited abnormally: {reason:?}");
+        }
+        RunResult::Exception(pid, error) if pid == fiber_lifecycle.pid => {
+            panic!("PG consumer Fiber raised an uncaught exception: {error:?}");
+        }
         RunResult::NodeTerminated(reason) => panic!("PG consumer VM terminated: {reason:?}"),
         RunResult::HaltRequested(code) => panic!("PG consumer requested halt: {code}"),
         _ => {}
@@ -319,9 +389,10 @@ fn assert_no_pg_event(
     runtime: &tokio::runtime::Runtime,
     fiber: &DreamPid,
     notices: &Receiver<FiberNotice>,
+    fiber_lifecycle: &mut FiberLifecycle,
 ) {
     for _ in 0..32 {
-        scheduler_step(scheduler, runtime);
+        scheduler_step(scheduler, runtime, fiber_lifecycle);
     }
     assert_fiber_waiting(scheduler, fiber);
     assert_no_notice(notices);

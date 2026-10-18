@@ -12,9 +12,13 @@ fn main() {
     };
     let summary = selected_pg_fiber::run(batch_size, cycles);
     println!(
-        "selected-pg-fiber-tail row={row} batch={batch_size} cycles={cycles} events={} decoded_pids={} checksum={}",
+        "selected-pg-fiber-tail row={row} batch={batch_size} cycles={cycles} events={} decoded_pids={} checksum={} work_digest={row}:{batch_size}:{cycles}:{}:{}:{}:{}",
         summary.join_events + summary.leave_events,
         summary.decoded_pids,
         summary.checksum,
+        summary.initial_members,
+        summary.join_events,
+        summary.leave_events,
+        summary.decoded_pids,
     );
 }
