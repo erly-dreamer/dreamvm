@@ -33,6 +33,7 @@ fn compare_entry(entry: &str, expected: &str) {
         "heap_reservation_edges"
             | "message_fit_send_first_boundaries"
             | "message_fit_strict_boundaries"
+            | "introspection_reply_limit"
             | "message_fit_boundaries"
     ) {
         // CP_SIZE and S_REDZONE vary with the OTP build. These boundaries pin
@@ -242,4 +243,9 @@ fn equal_free_space_keeps_the_message_fragmented() {
         "message_fit_strict_boundaries",
         "[{91,{3,43,0}},{92,{3,0,43}},{93,{3,0,43}}]",
     );
+}
+
+#[test]
+fn remote_introspection_reply_does_not_pressure_the_target_heap() {
+    compare_entry("introspection_reply_limit", "complete");
 }
