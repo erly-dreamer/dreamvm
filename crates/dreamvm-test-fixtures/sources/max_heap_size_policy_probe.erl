@@ -53,10 +53,10 @@ churn_loop(Count) ->
     _ = lists:seq(1, 300),
     churn_loop(Count - 1).
 
-%% OTP boxes at 2^59, while the current resident immediate representation
-%% can carry values up to 2^60-1. Keep the two boundaries distinct from an
-%% integer that is boxed by both engines. Each actual sequence crosses its
-%% named boundary or contains only the boxed value's successors.
+%% Canonical Small admission crosses 2^59. Keep the historical 2^60 payload
+%% edge as a separate boxed control beside an integer boxed at both edges.
+%% Each actual sequence crosses its named boundary or contains only the
+%% boxed value's successors.
 sequence_boundaries() ->
     [{Name, Iterations, boundary_churn_probe(Start, Iterations)} ||
         {Name, Start} <- [{otp_edge, (1 bsl 59) - 150},
