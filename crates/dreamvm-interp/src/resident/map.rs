@@ -7336,6 +7336,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             call.map_ready = true;
             return Ok(());
         }
+        if let Some(source) = &self.paid_call_source {
+            eprintln!(
+                "paid map terminal: module={} operation={:?} resume_ip={} next_ip={} source_ip={} same_owner={} original={:?}",
+                request.owner.module_name(),
+                holder.operation,
+                request.resume_ip,
+                next_ip,
+                source.ip,
+                Arc::ptr_eq(&source.owner, &request.owner.0),
+                request.owner.instructions.get(request.resume_ip),
+            );
+        }
         *self.prepared_operand_destination_slot(destination) = result;
         self.ip = next_ip;
         self.resident_map_update = None;
