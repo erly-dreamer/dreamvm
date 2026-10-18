@@ -1401,6 +1401,112 @@ async fn reverse_exit_fanout_preserves_link_then_monitor_wire_order() {
 }
 
 #[tokio::test]
+async fn reverse_exit_prefix_is_observed_before_refusal_and_relationships_remain() {
+    use std::time::Duration;
+
+    let (mut peer, mut server_connection) = connected_test_peer().await;
+    let local = DreamPid::external(ErlPid::new("client@127.0.0.1".parse().unwrap(), 101, 0, 1));
+    let first_remote = ErlPid::new("server@127.0.0.1".parse().unwrap(), 102, 0, 2);
+    let second_remote = ErlPid::new("server@127.0.0.1".parse().unwrap(), 103, 0, 2);
+    let third_remote = ErlPid::new("server@127.0.0.1".parse().unwrap(), 104, 0, 2);
+    let unrelated_local =
+        DreamPid::external(ErlPid::new("client@127.0.0.1".parse().unwrap(), 105, 0, 1));
+    let unrelated_remote = ErlPid::new("server@127.0.0.1".parse().unwrap(), 106, 0, 2);
+    peer.dist_links.insert(local.clone(), first_remote.clone());
+    peer.dist_links.insert(local.clone(), second_remote.clone());
+    peer.dist_links.insert(local.clone(), third_remote.clone());
+    peer.dist_links
+        .insert(unrelated_local.clone(), unrelated_remote.clone());
+
+    let first_ref = ErlRef::new("server@127.0.0.1".parse().unwrap(), 2, &[107]).unwrap();
+    let unrelated_ref = ErlRef::new("server@127.0.0.1".parse().unwrap(), 2, &[108]).unwrap();
+    let watcher = ErlPid::new("server@127.0.0.1".parse().unwrap(), 109, 0, 2);
+    let unrelated_watcher = ErlPid::new("server@127.0.0.1".parse().unwrap(), 110, 0, 2);
+    peer.dist_monitors
+        .insert(first_ref.clone(), local.clone(), watcher);
+    peer.dist_monitors.insert(
+        unrelated_ref.clone(),
+        unrelated_local.clone(),
+        unrelated_watcher,
+    );
+
+    // The first reverse exit is admitted while the write buffer is empty.
+    // Its frame overshoots the bounded pending-write cap; the next link exit
+    // is then refused by the ordinary transport admission check.
+    let reason = EtfTerm::Binary(vec![0xA7; 24 * 1024 * 1024]);
+    let error = peer
+        .notify_local_exit(&local, &reason, None)
+        .await
+        .expect_err("the second reverse exit must hit the full pending-write cap");
+    assert!(matches!(
+        error,
+        DistError::Connection(erly_erldist_tokio::DistTokioError::WriteBufferFull { .. })
+    ));
+    assert!(
+        peer.pending_write_bytes() >= 16 * 1024 * 1024,
+        "the first accepted frame must leave the real transport buffer over its cap"
+    );
+
+    // Read and flush until the accepted prefix reaches the peer. This confirms
+    // the first frame's exact recipient and reason, while the refusal leaves
+    // every relationship available for the node's ensuing peer quarantine.
+    let mut observed_messages = 0;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while observed_messages == 0 || peer.pending_write_bytes() != 0 {
+            for event in server_connection
+                .poll_with_timeout(Duration::from_millis(20))
+                .await
+                .expect("read the accepted reverse-exit prefix")
+            {
+                let message = match event {
+                    DistEvent::Message(message) => message,
+                    other => {
+                        panic!("unexpected event while reading reverse-exit prefix: {other:?}");
+                    }
+                };
+                observed_messages += 1;
+                assert_eq!(observed_messages, 1, "only the accepted prefix is emitted");
+                match *message {
+                    DistMessage::PayloadExit {
+                        from,
+                        to,
+                        reason: actual_reason,
+                        trace_token: None,
+                    } => {
+                        assert_eq!(from, local.to_erly());
+                        assert_eq!(to, first_remote, "link table order selects the prefix");
+                        assert_eq!(actual_reason, reason);
+                    }
+                    other => panic!("unexpected first reverse-exit frame: {other:?}"),
+                };
+            }
+            peer.backstop_flush()
+                .expect("advance the accepted prefix without closing the peer");
+        }
+    })
+    .await
+    .expect("the bounded prefix reaches the test peer");
+    assert_eq!(observed_messages, 1);
+    assert!(
+        server_connection
+            .poll_with_timeout(Duration::from_millis(20))
+            .await
+            .expect("check for a refused suffix")
+            .is_empty(),
+        "no refused reverse-exit suffix reaches the peer"
+    );
+
+    assert_eq!(peer.dist_links.len(), 4);
+    assert!(peer.dist_links.contains(&local, &first_remote));
+    assert!(peer.dist_links.contains(&local, &second_remote));
+    assert!(peer.dist_links.contains(&local, &third_remote));
+    assert!(peer.dist_links.contains(&unrelated_local, &unrelated_remote));
+    assert_eq!(peer.dist_monitors.len(), 2);
+    assert!(peer.dist_monitors.contains(&first_ref));
+    assert!(peer.dist_monitors.contains(&unrelated_ref));
+}
+
+#[tokio::test]
 async fn full_plaintext_output_rejects_noproc_and_teardown_controls_atomically() {
     let (mut peer, stalled_server) = connected_test_peer().await;
     let _stalled_server = stalled_server;
