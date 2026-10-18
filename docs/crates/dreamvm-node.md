@@ -926,6 +926,17 @@ label chunks, deducts them from the combined frame allowance, and publishes
 its deferred references through the original frame admission. Cancellation
 and refusal retire the same source owners.
 
+Prepared spawn request and reply frames retain their optional token through
+bounded label encoding and the original connection admission. A VM reset
+removes the token only from the same unwritten prepared frame. Encoded options,
+arguments and ordinary-send payloads keep their original segments and residual
+reference-save iterators, so an already-published hook is never regenerated.
+The original request or reply still commits without obsolete trace metadata.
+The constructed middle-hook law exercises the actual encoder, reset generation
+and retained-source discard helper; it does not drive a connected head's reset
+branch. Live-peer controls compare complete accepted and refused streams in
+both directions, including heap labels and a delayed parent reply.
+
 Selected distributed spawn requests bind once to the exact VM connection epoch
 before encoding. Preparation and final frame admission recheck that original
 controller; a replacement cannot adopt its pending work. Every physical peer

@@ -4774,6 +4774,21 @@ one guarded cohort, then installs the exact token metadata before making the
 child runnable. A failed activation restores those sources to the same claim;
 only successful child publication advances the parent serial.
 
+Distributed spawn retains the original wire header, options and trace label
+before option validation. Accepted admission prepares header reception,
+child-attributed reply send and argument reception before user entry. Refusal
+uses the current node identity and omits argument reception. Derived metadata
+shares the destination VM's existing reset generation; a stale token discards
+trace metadata without discarding the original spawn or reply effect.
+
+The child installs its inherited visible token separately from the received
+counter update, preserving the token's previous count while advancing its
+local clock. The parent's reply payload and label enter its ordinary mailbox
+in one rooted publication. Normal receive accounting applies the maximum of
+its prior clock and the arriving serial, including when the parent sends
+while awaiting the reply. Graph-label collection and delayed-reply controls
+compare the complete streams against pinned OTP.
+
 Non-wrapping file tracers retain their descriptor in the existing Port seat.
 Prepared mixed trace batches and ordinary output callbacks share the same
 serialized file frame write. The original driver channel retains a failed

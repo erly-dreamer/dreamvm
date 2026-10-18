@@ -56,6 +56,29 @@ DREAM_LOG='dreamvm_sched=debug,my_app=trace' dreamvm daemon
 own embedded Rust application keeps control of its own `tracing` subscriber
 rather than having DREAM reconfigure it underneath you.
 
+### Follow a distributed spawn
+
+Sequential tracing follows a distributed spawn request through its reply and
+child messages. Configure a system tracer and enable the send and receive
+flags before starting the request. The system tracer is node-local; install
+one on each node whose events you need:
+
+```erlang
+seq_trace:set_system_tracer(Tracer),
+seq_trace:set_token(label, {request, RequestId}),
+seq_trace:set_token(send, true),
+seq_trace:set_token('receive', true),
+Ref = spawn_request(Peer, worker, run, [Input], []).
+```
+
+The request header and arguments produce separate trace events. An accepted
+child inherits the label, and its reply and first send continue the serial
+sequence. A refused request attributes its reply to the target node. Labels
+can contain tuples, lists and binaries and survive garbage collection.
+Receiving an older reply preserves the parent's higher trace clock.
+Compare event order separately for each node's tracer; delivery from different
+nodes does not establish a single total order.
+
 ### Trace match specifications
 
 Call `erlang:match_spec_test(Against, Spec, trace)` to check a call trace
