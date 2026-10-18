@@ -214,7 +214,6 @@ impl ResidentPersistentTermRelease {
     }
 
     /// Retain the original key and value roots for release-size preparation.
-    #[must_use]
     pub fn original_roots(&self) -> (OwnedTerm, OwnedTerm) {
         (
             root_into_owned(self.key.clone()),
