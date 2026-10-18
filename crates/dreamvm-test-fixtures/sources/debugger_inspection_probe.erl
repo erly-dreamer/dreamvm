@@ -226,6 +226,11 @@ spinning_context(Mode) ->
         N when is_integer(N) -> [erl_debugger:peek_xreg(Pid, I, 100) || I <- lists:seq(0, N - 1)];
         Other -> Other
     end,
+    case Count of
+        Live when is_integer(Live) ->
+            Registers = [erl_debugger:peek_xreg(Pid, I, 100) || I <- lists:seq(0, Live - 1)];
+        _ -> ok
+    end,
     Frames = result(fun() -> erl_debugger:stack_frames(Pid, 100) end),
     Frames = result(fun() -> erl_debugger:stack_frames(Pid, 100) end),
     case Mode of
