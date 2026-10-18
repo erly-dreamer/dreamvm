@@ -350,7 +350,6 @@ impl Drop for LoadBinaryPurgeClient {
     fn drop(&mut self) {
         self.inner.abandon_client();
         let _ = self.abort();
-        self.inner.wake_service();
     }
 }
 
