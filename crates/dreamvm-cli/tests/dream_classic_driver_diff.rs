@@ -1033,3 +1033,23 @@ fn classic_tcp_owned_timeout_close_releases_fd_before_same_port_reuse() {
         stock
     );
 }
+
+/// Owned active timeout-close releases its fd and preserves sticky notices.
+#[cfg(target_os = "linux")]
+#[test]
+fn classic_tcp_owned_active_timeout_close_preserves_notice_and_reuse() {
+    let stock = verdict(&run_descriptor_fixture("timeout_owned_active", false));
+    assert_eq!(
+        stock,
+        concat!(
+            "OWNED_ACTIVE_EVENTS_false=[{reply,{error,timeout}},closed]\n",
+            "OWNED_ACTIVE_false={{{error,einval},{ok,[]},true},{error,timeout},false,true,{ok,<<\"new\">>},ok,true}\n",
+            "OWNED_ACTIVE_EVENTS_true=[{reply,{error,timeout}},closed,{down,normal}]\n",
+            "OWNED_ACTIVE_true={normal,true,true,true}",
+        )
+    );
+    assert_eq!(
+        verdict(&run_descriptor_fixture("timeout_owned_active", true)),
+        stock
+    );
+}

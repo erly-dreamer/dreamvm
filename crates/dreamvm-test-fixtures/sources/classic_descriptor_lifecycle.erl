@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([timeout_owned/0,replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, connect_inherited_alarm/0, timeout_close/0, timeout_active/0, output_reply/0, output_command_trapped/0, output_command_killed/0, wrapper_backend/0, wrapper_udp_backend/0, accept/2, recv/2, recv/3, invoke_accept/3, invoke_recv/4, invoke_recv2/3]).
+-export([timeout_owned_active/0,timeout_owned/0,replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, connect_inherited_alarm/0, timeout_close/0, timeout_active/0, output_reply/0, output_command_trapped/0, output_command_killed/0, wrapper_backend/0, wrapper_udp_backend/0, accept/2, recv/2, recv/3, invoke_accept/3, invoke_recv/4, invoke_recv2/3]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -901,3 +901,68 @@ timeout_owned_eof(A,Acc,Physical) ->
         {error,closed}->true=(Acc=:=binary:copy(<<113>>,Physical)),ok;
         Other->error({owned_peer_eof,Other,byte_size(Acc),Physical})
     end.
+
+%% Owned timeout shares the original active notice/exit contract, but must
+%% physically release its fd before a surviving Port can attach a donor.
+timeout_owned_active() ->
+    OldTrap=process_flag(trap_exit,true),
+    timeout_owned_active(false),timeout_owned_active(true),
+    process_flag(trap_exit,OldTrap),ok.
+
+timeout_owned_active(Exit) ->
+    Total=1048576,
+    Path=filename:join(filename:dirname(code:which(?MODULE)),
+        "oa-"++integer_to_list(erlang:unique_integer([positive]))),
+    {ok,L}=gen_tcp:listen(0,[binary,{active,false},{buffer,Total},{ifaddr,{local,Path}}]),
+    {ok,W}=gen_tcp:connect({local,Path},0,[binary,{active,false}],3000),
+    {ok,A}=gen_tcp:accept(L,3000),
+    M=monitor(port,W),
+    Observer=case Exit of true->timeout_active_observer(W);false->none end,
+    ok=prim_inet:setopts(W,[{mode,binary},{active,true},{sndbuf,1024},
+        {exit_on_close,Exit},{high_watermark,1},{low_watermark,0},
+        {send_timeout,1000},{send_timeout_close,true}]),
+    {ok,[{active,true},{exit_on_close,Exit}]}=prim_inet:getopts(W,[active,exit_on_close]),
+    {R,Physical}=timeout_active_busy(W,Total),true=(Physical>0),
+    Events=timeout_active_events(W,R,M,case Exit of true->down;false->2 end,[]),
+    io:format("OWNED_ACTIVE_EVENTS_~p=~0p~n",[Exit,Events]),
+    case Exit of
+        false ->
+            Absent={prim_inet:getfd(W),prim_inet:getstatus(W),
+                erlang:port_info(W,connected)=:={connected,self()}},
+            ok=timeout_owned_eof(A,<<>>,Physical),
+            Path2=Path++"-d",
+            {ok,L2}=gen_tcp:listen(0,[binary,{active,false},{buffer,Total},{ifaddr,{local,Path2}}]),
+            {ok,C2}=gen_tcp:connect({local,Path2},0,[binary,{active,false}],3000),
+            {ok,A2}=gen_tcp:accept(L2,3000),{ok,F2}=prim_inet:getfd(C2),
+            [1]=port_control(W,16#03f1a30d,<<5,1,F2:32,1:32>>),
+            ok=prim_inet:setopts(W,[{sndbuf,1024}]),
+            {R2,Physical2}=timeout_active_busy(W,Total),true=(Physical2>0),
+            Reply2=receive {inet_reply,W,V2,R2}->V2 after 3000->missing end,
+            ClosedAgain=receive {tcp_closed,W}->true after 3000->false end,
+            {queue_size,0}=erlang:port_info(W,queue_size),
+            SameFd=(prim_inet:getfd(W)=:={ok,F2}),
+            ok=prim_inet:setopts(W,[{active,false},{send_timeout,infinity},
+                {send_timeout_close,false}]),
+            ok=gen_tcp:send(A2,<<"new">>),
+            Read=prim_inet:recv(W,3,3000),
+            NewRef=make_ref(),NewTag=term_to_binary(NewRef,[local]),
+            true=erlang:port_command(W,[<<(byte_size(NewTag)):16,NewTag/binary>>,<<"alive">>]),
+            Next=receive {inet_reply,W,V3,NewRef}->V3 after 3000->missing end,
+            ok=timeout_close_bytes(A2,<<>>,Physical2),
+            ok=prim_inet:close(W),
+            {ok,F2}=prim_inet:getfd(C2),ok=gen_tcp:send(C2,<<"donor">>),
+            {ok,<<"donor">>}=gen_tcp:recv(A2,5,3000),
+            io:format("OWNED_ACTIVE_false=~0p~n",[{Absent,Reply2,ClosedAgain,SameFd,Read,Next,true}]),
+            clean(L2,C2,A2),ok=file:delete(Path2);
+        true ->
+            Gone=(erlang:port_info(W)=:=undefined),
+            {ObserverPid,ObserverRef}=Observer,
+            LinkedExit=receive {active_timeout_exit,ObserverPid,Reason}->Reason
+                after 3000->missing end,
+            receive {'DOWN',ObserverRef,process,ObserverPid,normal}->ok
+                after 3000->error(observer_did_not_retire) end,
+            ok=timeout_owned_eof(A,<<>>,Physical),
+            OwnerUnlinked=receive {'EXIT',W,_}->false after 0->true end,
+            io:format("OWNED_ACTIVE_true=~0p~n",[{LinkedExit,Gone,OwnerUnlinked,true}])
+    end,
+    gen_tcp:close(A),gen_tcp:close(L),ok=file:delete(Path).
