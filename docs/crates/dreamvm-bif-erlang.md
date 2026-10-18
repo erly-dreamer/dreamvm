@@ -186,7 +186,7 @@ is `system_limit`, and neither query changes code-server state.
 The selected `erlang:'++'/2` and named `erlang:append/2` providers share the
 same body, retaining the actual invoked MFA for exception framing. They retain
 their lexical input roots and
-copies bounded cons chunks into the destination heap. Empty-right validation
+copy bounded cons chunks into the destination heap. Empty-right validation
 returns the exact retained left root. A singleton proper left list uses a
 synchronous original-argument terminal when the right side is nil; multi-cell,
 improper, or declined probes use the existing continuation. Empty-left append

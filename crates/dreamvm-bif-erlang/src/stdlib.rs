@@ -4460,6 +4460,13 @@ pub fn bif_append_op_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_append(call, args)
+}
+
+fn selected_append<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
     if let Some(argument) = append_identity_argument(args) {
         return match call.return_argument(args, argument) {
             Ok(outcome) => outcome,
@@ -4487,7 +4494,7 @@ pub fn bif_append_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    bif_append_op_selected(call, args)
+    selected_append(call, args)
 }
 
 pub(crate) fn append_identity_argument(args: BifArgs<'_>) -> Option<usize> {
