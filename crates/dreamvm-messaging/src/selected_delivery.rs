@@ -652,9 +652,7 @@ impl NodeInfoDraft {
                 Some(NodeDownReason::Foreign(roles.get_mut(role)?.take()?))
             }
             #[cfg(feature = "selected-metadata-list-tail-cursor")]
-            Some(NodeReasonDraft::ForeignOwned(reason)) => {
-                Some(NodeDownReason::Foreign(reason))
-            }
+            Some(NodeReasonDraft::ForeignOwned(reason)) => Some(NodeDownReason::Foreign(reason)),
         };
         Some(NodeInfo {
             connection_id: self.connection_id,
@@ -1163,13 +1161,9 @@ impl SelectedMetadata {
                 MetadataTask::NodeListCursor(owner)
                 | MetadataTask::NodePairCursor(owner)
                 | MetadataTask::PgListCursor(owner)
-                | MetadataTask::PgHeadCursor(owner) => {
-                    Some(read_metadata_root_header(owner)?)
-                }
+                | MetadataTask::PgHeadCursor(owner) => Some(read_metadata_root_header(owner)?),
                 #[cfg(feature = "selected-metadata-list-tail-cursor")]
-                MetadataTask::NodeKeyCursor { key, .. } => {
-                    Some(read_metadata_root_header(key)?)
-                }
+                MetadataTask::NodeKeyCursor { key, .. } => Some(read_metadata_root_header(key)?),
                 #[cfg(feature = "selected-metadata-list-tail-cursor")]
                 MetadataTask::NodeValueCursor { value, .. } => {
                     Some(read_metadata_root_header(value)?)
@@ -1269,10 +1263,7 @@ impl SelectedMetadata {
                         "connection_id" | "node_type" | "nodedown_reason"
                     )
                 {
-                    next.push(MetadataTask::NodeValue {
-                        key,
-                        value,
-                    });
+                    next.push(MetadataTask::NodeValue { key, value });
                 }
             }
             #[cfg(feature = "selected-metadata-list-tail-cursor")]
