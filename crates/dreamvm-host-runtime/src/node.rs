@@ -4155,16 +4155,12 @@ impl std::fmt::Display for SpawnError {
         match self {
             Self::VmStopped => write!(f, "the VM stopped during process startup"),
             Self::AlreadyStarted { name, existing } => {
-                let owner = match existing {
-                    RegisteredNameOwner::Pid(pid) => format!("process {pid}"),
-                    RegisteredNameOwner::Port(port) => format!("port {port:?}"),
-                };
-                write!(
-                    f,
-                    "name `{}` is already registered to {owner}; unregister it first \
-                     or spawn under a different name",
-                    name.as_str()
-                )
+                write!(f, "name `{}` is already registered to ", name.as_str())?;
+                match existing {
+                    RegisteredNameOwner::Pid(pid) => write!(f, "process {pid}")?,
+                    RegisteredNameOwner::Port(port) => write!(f, "port {port:?}")?,
+                }
+                f.write_str("; unregister it first or spawn under a different name")
             }
             Self::InitFailed { reason } => {
                 write!(f, "process initialization failed: {reason:?}")
