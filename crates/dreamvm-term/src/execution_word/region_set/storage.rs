@@ -10297,6 +10297,11 @@ impl RegionSetOwner {
     /// before allocating its replacement. A false answer leaves source roots,
     /// generation and backing unchanged and returns no collection commit.
     /// The callback receives only the original scalar exclusion report.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original domain, root, allocation or storage rejection
+    /// without publishing a replacement or rewriting caller roots.
     #[doc(hidden)]
     pub fn compact_stopped_roots_with_collection_admission(
         &mut self,
