@@ -794,6 +794,21 @@ impl DreamSubstrateTx {
         }
     }
 
+    fn gen_call_reply_message(
+        &self,
+        envelope: &GenCallEnvelope,
+        reply: EtfTerm,
+    ) -> (SendDest, EtfTerm) {
+        let tag = match &envelope.tag {
+            GenCallTag::Mref(reference) => EtfTerm::Reference(reference.clone()),
+            GenCallTag::Alias { reply_tag, .. } => reply_tag.clone(),
+        };
+        (
+            self.gen_call_reply_dest(envelope),
+            EtfTerm::Tuple(vec![tag, reply]),
+        )
+    }
+
     /// Where a captured reply capability sends its answer; see
     /// [`Self::gen_call_reply_dest`] for the alias-locality rule.
     fn reply_target_dest(&self, target: dreamvm_messaging::runtime::ReplyTarget) -> SendDest {
@@ -961,6 +976,33 @@ impl DreamSubstrateTx {
             .map_err(|error| SubstrateError::TermConversion(error.to_string()))?;
         let message = EtfTerm::Tuple(vec![reply_tag, reply]);
         let dest = self.reply_target_dest(target);
+        self.push_hosted_callback_message(dest, message)
+    }
+
+    /// Reply to an admitted gen_call from its original hosted close.
+    ///
+    /// The scheduler requires the same retained close and captured resident
+    /// generation. The original envelope supplies the reply tag and alias route.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conversion error for an invalid payload or `ChannelClosed`
+    /// when ingress refuses publication. Refused sources retire contained.
+    #[doc(hidden)]
+    pub fn reply_gen_call_from_hosted_callback(
+        &mut self,
+        envelope: &GenCallEnvelope,
+        reply: EtfTerm,
+    ) -> Result<(), SubstrateError> {
+        let (dest, message) = self.gen_call_reply_message(envelope, reply);
+        self.push_hosted_callback_message(dest, message)
+    }
+
+    fn push_hosted_callback_message(
+        &self,
+        dest: SendDest,
+        message: EtfTerm,
+    ) -> Result<(), SubstrateError> {
         let source = SelectedHostSendSource::from_etf(&message, &self.identity_domain)
             .map_err(|error| SubstrateError::TermConversion(error.to_string()))?;
         let result = match &self.tx {
@@ -1423,15 +1465,8 @@ impl NodeSubstrate for DreamSubstrateTx {
         envelope: &GenCallEnvelope,
         reply: EtfTerm,
     ) -> Result<(), Self::Error> {
-        {
-            let tag = match &envelope.tag {
-                GenCallTag::Mref(reference) => EtfTerm::Reference(reference.clone()),
-                GenCallTag::Alias { reply_tag, .. } => reply_tag.clone(),
-            };
-            let message = EtfTerm::Tuple(vec![tag, reply]);
-            let dest = self.gen_call_reply_dest(envelope);
-            self.push_selected_send(dest, &message)
-        }
+        let (dest, message) = self.gen_call_reply_message(envelope, reply);
+        self.push_selected_send(dest, &message)
     }
 
     fn reply_spawn_request(

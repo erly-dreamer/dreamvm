@@ -1246,6 +1246,11 @@ The CLI's restartable on-demand distribution owner retains one hidden
 messages, resolves pending connect replies as `false`, resolves pending
 ticktime replies without leaking reply authority, and waits through the
 supervised task watchers before the old distribution identity can be reset.
+An admitted child's canceled connect query first keeps its ordinary live reply
+route. A prepublication refusal can instead use that child's retained close
+callback source, with the original envelope and captured generation. The
+auxiliary task credit remains held through enqueue, so the producer fence
+cannot precede that reply. Static hosts retain only their ordinary route.
 Configured transport binds before boot and is claimed by its actual supervised
 child. Bare static hosts retain their existing process-owned lifetime.
 

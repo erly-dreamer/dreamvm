@@ -269,9 +269,10 @@ nonode@nohost = node(),
 `net_kernel:stop/0` closes peers, reports node-down events, releases the
 listener and EPMD registration, removes the native `net_kernel` process, and
 resets `node()`, `is_alive()`, `nodes()`, and the node creation before it
-returns. Pending distributed spawns that have not reached the connection
-complete with their original `noconnection` reply, including requests still
-waiting for their scheduler owner. It returns `{error, not_found}` when no
+returns. An admitted connection query that is still pending completes with
+`false` during shutdown. Pending distributed spawns that have not reached the
+connection complete with their original `noconnection` reply, including
+requests still waiting for their scheduler owner. It returns `{error, not_found}` when no
 on-demand node is running.
 A node started with `-name` or `-sname` has a process-level owner, so trying to
 stop it from BEAM code returns `{error, not_allowed}`.

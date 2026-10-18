@@ -679,6 +679,17 @@ impl NetKernelHostInput {
         }
     }
 
+    fn connect_reply_to(
+        &self,
+        tx: DreamSubstrateTx,
+        reply_to: NetKernelReplyTo,
+    ) -> NetKernelConnectReply {
+        match self {
+            Self::Static(_) => NetKernelConnectReply::Static { tx, reply_to },
+            Self::Child { .. } => NetKernelConnectReply::Child { tx, reply_to },
+        }
+    }
+
     async fn receive(&mut self, tx: &mut DreamSubstrateTx, pid: &DreamPid) -> Option<OwnedTerm> {
         match self {
             Self::Static(receiver) => receiver.recv().await.map(PendingMessage::into_inner),
@@ -779,12 +790,14 @@ async fn drive(
                 match node {
                     Some(node) => spawn_connect_reply(
                         &connect_state,
-                        inbound.substrate(
-                            host_op_tx.clone(),
-                            Arc::clone(&pid_gen),
-                            supervisor_pid.clone(),
+                        inbound.connect_reply_to(
+                            inbound.substrate(
+                                host_op_tx.clone(),
+                                Arc::clone(&pid_gen),
+                                supervisor_pid.clone(),
+                            ),
+                            reply_to,
                         ),
-                        reply_to,
                         node,
                         &lifecycle,
                     ),
@@ -807,12 +820,14 @@ async fn drive(
                 };
                 spawn_connect_reply(
                     &connect_state,
-                    inbound.substrate(
-                        host_op_tx.clone(),
-                        Arc::clone(&pid_gen),
-                        supervisor_pid.clone(),
+                    inbound.connect_reply_to(
+                        inbound.substrate(
+                            host_op_tx.clone(),
+                            Arc::clone(&pid_gen),
+                            supervisor_pid.clone(),
+                        ),
+                        reply_to,
                     ),
-                    reply_to,
                     node,
                     &lifecycle,
                 );
@@ -850,6 +865,53 @@ async fn drive(
 }
 
 type NetKernelReplyTo = GenCallEnvelope;
+
+// The task retains its original query and effect owner. Only a child's
+// canceled query may finish through its same deferred close after live
+// publication refuses it. A static root host keeps its ordinary reply path.
+enum NetKernelConnectReply {
+    Static {
+        tx: DreamSubstrateTx,
+        reply_to: NetKernelReplyTo,
+    },
+    Child {
+        tx: DreamSubstrateTx,
+        reply_to: NetKernelReplyTo,
+    },
+}
+
+impl NetKernelConnectReply {
+    fn complete(self, connected: bool) -> Result<(), dreamvm_node_substrate::SubstrateError> {
+        let (mut tx, reply_to) = match self {
+            Self::Static { tx, reply_to } | Self::Child { tx, reply_to } => (tx, reply_to),
+        };
+        tx.reply_gen_call(
+            &reply_to,
+            EtfTerm::Atom(Atom::known(if connected { "true" } else { "false" })),
+        )
+    }
+
+    fn cancel(self) -> Result<(), dreamvm_node_substrate::SubstrateError> {
+        match self {
+            Self::Static { mut tx, reply_to } => {
+                tx.reply_gen_call(&reply_to, EtfTerm::Atom(Atom::known("false")))
+            }
+            Self::Child { mut tx, reply_to } => {
+                // Cancellation can also precede the child's close during VM
+                // shutdown. Preserve that live reply; only an unqueued refusal
+                // may use the exact retained close's callback authority.
+                match tx.reply_gen_call(&reply_to, EtfTerm::Atom(Atom::known("false"))) {
+                    Err(dreamvm_node_substrate::SubstrateError::ChannelClosed) => tx
+                        .reply_gen_call_from_hosted_callback(
+                            &reply_to,
+                            EtfTerm::Atom(Atom::known("false")),
+                        ),
+                    result => result,
+                }
+            }
+        }
+    }
+}
 
 /// Decode OTP's passive request, retaining malformed node atoms as a false
 /// connection decision rather than an unsupported protocol error.
@@ -895,8 +957,7 @@ fn connect_request_node(request: &EtfTerm) -> Option<NodeName> {
 /// the existing interactive/daemon drain with no new wiring.
 fn spawn_connect_reply(
     connect_state: &Arc<ConnectState>,
-    mut tx: DreamSubstrateTx,
-    reply_to: NetKernelReplyTo,
+    reply_to: NetKernelConnectReply,
     node: NodeName,
     lifecycle: &NetKernelHostLifecycle,
 ) {
@@ -923,15 +984,11 @@ fn spawn_connect_reply(
             // A dropped sender (nothing drained the queue -- distribution is not
             // being served) resolves `false`, so the caller's `gen_server:call`
             // returns rather than hanging.
-            let connected = tokio::select! {
+            let _ = tokio::select! {
                 biased;
-                () = lifecycle.cancelled() => false,
-                result = orx => result.unwrap_or(false),
+                () = lifecycle.cancelled() => reply_to.cancel(),
+                result = orx => reply_to.complete(result.unwrap_or(false)),
             };
-            let _ = tx.reply_gen_call(
-                &reply_to,
-                EtfTerm::Atom(Atom::known(if connected { "true" } else { "false" })),
-            );
         },
     );
     Handle::current().spawn(async move {

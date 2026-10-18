@@ -2630,6 +2630,95 @@ mod selected_tests {
     }
 
     #[test]
+    fn terminal_callback_send_requires_the_original_closing_attachment() {
+        let Fixture {
+            kernel,
+            mut store,
+            pid,
+            key,
+            directory,
+            tracer,
+            ..
+        } = fixture();
+        let close = |store: &mut HostAttachmentStore, key: HostAttachmentKey| {
+            let entry = store.entries.get_mut(&key.resident).unwrap();
+            let HostAttachmentPhase::Active(host) = std::mem::replace(
+                &mut entry.phase,
+                HostAttachmentPhase::Closing {
+                    reason: None,
+                    drop_panic: None,
+                },
+            ) else {
+                panic!("the test closes the actual active attachment")
+            };
+            entry.phase = HostAttachmentPhase::TerminalPending {
+                host,
+                reason: OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
+                callback_panic: None,
+            };
+        };
+        let pending = || {
+            PendingSelectedRustHostSend::unprepared_host(
+                crate::task::PendingResidentSendTarget::Pid(tracer.clone()),
+                dreamvm_node_substrate::SelectedHostSendSource::from_typed(
+                    erly_symbols::Atom::known("false"),
+                ),
+            )
+        };
+        close(&mut store, key);
+        let original = store
+            .prepare_terminal_attachment(&pid, directory, key)
+            .unwrap();
+        assert!(store.terminal_callback_matches(&original, &pid, directory));
+        let other_directory = kernel
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&tracer)
+            .unwrap();
+        assert_ne!(directory, other_directory);
+        assert!(!store.terminal_callback_matches(&original, &pid, other_directory));
+        let refused = store
+            .install_selected_send(&pid, directory, pending())
+            .err()
+            .expect("ordinary late sends cannot cross the close");
+        drop(refused);
+        store
+            .install_selected_send(&pid, directory, pending().for_terminal_callback())
+            .unwrap_or_else(|_| panic!("the original close accepts its callback"));
+        let (_, _, taken_key, accepted) = store.take_selected_send().unwrap();
+        assert_eq!(taken_key, key);
+        if let Some(incident) = accepted.retire_with_incident() {
+            retire_panic_contained(incident);
+        }
+        drop(store.take_exact_terminal(&pid, directory, key).unwrap());
+        assert!(!store.terminal_callback_matches(&original, &pid, directory));
+        assert!(
+            store
+                .install_selected_send(&pid, directory, pending().for_terminal_callback())
+                .is_err()
+        );
+
+        let replacement = store
+            .prepare_active(
+                Box::new(SelectedTestHost {
+                    pid: pid.clone(),
+                    pending_message: Arc::new(AtomicBool::new(false)),
+                    exits: Arc::new(AtomicUsize::new(0)),
+                }),
+                directory,
+            )
+            .unwrap();
+        let replacement_key = store.install_prepared_active(replacement);
+        assert_ne!(key, replacement_key);
+        close(&mut store, replacement_key);
+        assert!(!store.terminal_callback_matches(&original, &pid, directory));
+        let replacement = store
+            .prepare_terminal_attachment(&pid, directory, replacement_key)
+            .unwrap();
+        assert!(store.terminal_callback_matches(&replacement, &pid, directory));
+    }
+
+    #[test]
     fn pending_send_retry_blocks_callback_and_retains_the_exact_head() {
         let Fixture {
             kernel: _kernel,
