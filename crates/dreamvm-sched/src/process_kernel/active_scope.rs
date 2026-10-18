@@ -2,3 +2,5 @@
 
 #[cfg(feature = "beam")]
 mod nif;
+#[cfg(feature = "beam")]
+mod system;
