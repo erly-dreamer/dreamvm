@@ -75,6 +75,20 @@ fn drive_host_source(kernel: &mut ProcessKernel) {
     );
 }
 
+fn take_native_fiber_message_bounded(
+    kernel: &mut ProcessKernel,
+    pid: &DreamPid,
+) -> Result<Option<OwnedTerm>, dreamvm_process::ResidentNativeMailboxTakeFailure> {
+    for attempt in 0..64 {
+        match kernel.take_selected_native_fiber_message(pid) {
+            Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. })
+                if attempt < 63 => {}
+            result => return result,
+        }
+    }
+    unreachable!("the final bounded take returns its original outcome")
+}
+
 #[derive(Default)]
 struct ReplyShape(Vec<&'static str>);
 
@@ -160,8 +174,7 @@ fn selected_native_host_send_retries_then_reply_delivers_to_real_resident() {
         ),
         crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
     ));
-    let sent = kernel
-        .take_selected_native_fiber_message(&target)
+    let sent = take_native_fiber_message_bounded(&mut kernel, &target)
         .expect("the selected mailbox detaches")
         .expect("the host send reaches the target");
     assert_eq!(sent.as_portable_small(), Some(57));
@@ -191,8 +204,7 @@ fn selected_native_host_send_retries_then_reply_delivers_to_real_resident() {
         ),
         crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
     ));
-    let reply = kernel
-        .take_selected_native_fiber_message(&target)
+    let reply = take_native_fiber_message_bounded(&mut kernel, &target)
         .expect("the reply mailbox detaches")
         .expect("the host reply reaches the target");
     let mut shape = ReplyShape::default();
