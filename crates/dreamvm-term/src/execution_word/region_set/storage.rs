@@ -2261,6 +2261,14 @@ pub struct RegionSetCollectionReport {
     pub excluded: RegionSetCollectionExcludedReachability,
 }
 
+/// Physical literal relocation after the target's completed ordinary Major.
+/// This receipt does not represent another completed BEAM collection.
+#[doc(hidden)]
+pub struct RegionSetLiteralReleaseCommit {
+    /// A payload destructor or retirement hook failed after publication.
+    pub retirement_incident: bool,
+}
+
 /// Original contiguous free words at one on-heap incoming-message admission.
 /// This scalar is consumed only by that prepared copy and grants no heap access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2499,6 +2507,9 @@ pub enum RegionSetCollectionRejection {
     },
     /// A deferred collection no longer names the exact original source.
     DeferredSourceChanged,
+    /// Literal relocation needs a retired same-VM source and the original
+    /// completed Major's stopped, fully mature young heap with no old space.
+    LiteralSourceNotReady,
     /// Scratch or replacement allocation failed before publication.
     AllocationFailure,
     /// A uniquely owned published RegionSet violated its storage invariant.
@@ -6648,6 +6659,13 @@ struct B5CollectionPlan {
     old: DirectCollectionPlan,
     cold: ColdCollectionPlan,
     mode: B5CollectionMode,
+    literal_release: Option<LiteralReleaseSelection>,
+}
+
+struct LiteralReleaseSelection {
+    source: Arc<super::super::persistent_map::PersistentTermValueSource>,
+    cold: Vec<u8>,
+    binary_vheap: B5BinaryVHeapScan,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7781,6 +7799,13 @@ impl<'owner> LiveB5Source<'owner> {
             .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
         let mut work = B5RelocationWork::default();
         for (ordinal, entry) in self.literal_origins.iter().enumerate() {
+            if collection.is_some_and(|plan| {
+                plan.literal_release
+                    .as_ref()
+                    .is_some_and(|release| entry.origin.matches_persistent_source(&release.source))
+            }) {
+                continue;
+            }
             let location = RelocationWordLocation::Root(ordinal);
             let word = if let Some(collection) = collection {
                 let mapped = match entry.word.decode().map_err(|error| {
@@ -10318,6 +10343,95 @@ impl RegionSetOwner {
         self.compact_stopped_roots_with_excluded_range(lease, kind, roots, None)
     }
 
+    /// Copy this retired binding's resident literal objects into OLD.
+    ///
+    /// The target must complete its ordinary Major first and retain the same
+    /// exclusive source through this operation. Other objects keep their age;
+    /// aliases are rewritten by the original complete-root relocation plan.
+    /// Actual binary leases become owned, without settling process-vheap
+    /// credit or completed-GC counters here.
+    ///
+    /// # Errors
+    ///
+    /// Returns source, root or allocation refusal before changing the owner
+    /// or any caller root. The original release capability remains borrowed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the prepared relocation loses its original source owner.
+    #[doc(hidden)]
+    pub fn copy_retired_persistent_literals(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &mut [ExecutionWord],
+        release: &super::super::persistent_term_store::ResidentPersistentTermRelease,
+    ) -> Result<RegionSetLiteralReleaseCommit, RegionSetCollectionRejection> {
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(RegionSetCollectionRejection::TermDomain)?;
+        if release.is_published()
+            || !release
+                .source()
+                .root
+                .belongs_to_vm(&lease.vm_identity_domain())
+        {
+            return Err(RegionSetCollectionRejection::LiteralSourceNotReady);
+        }
+        for (index, root) in roots.iter().copied().enumerate() {
+            self.shallow_validate_root_word(&identity, root)
+                .map_err(|rejection| RegionSetCollectionRejection::Root { index, rejection })?;
+        }
+        if self.is_empty() == Ok(true) {
+            return Ok(RegionSetLiteralReleaseCommit {
+                retirement_incident: false,
+            });
+        }
+        let source = LiveB5Source::open(self).map_err(map_production_collection_rejection)?;
+        if source.descriptor.old_len != 0
+            || source.descriptor.young_survivor_words != source.descriptor.young_len
+        {
+            return Err(RegionSetCollectionRejection::LiteralSourceNotReady);
+        }
+        let faults = RelocationFaultSelector::default();
+        let trace = match self
+            .prepare_stopped_collection_with_admission(
+                Some(lease),
+                roots,
+                B5CollectionMode::Preserve,
+                None,
+                &faults,
+                |_| false,
+            )
+            .map_err(map_production_collection_rejection)?
+        {
+            PreparedB5CollectionAttempt::Deferred(trace) => trace,
+            PreparedB5CollectionAttempt::Ready(_) => unreachable!("literal copy retains its trace"),
+        };
+        let prepared = self
+            .finish_stopped_collection_trace(
+                Some(lease),
+                roots,
+                source,
+                &trace,
+                Some(release.source()),
+                &faults,
+            )
+            .map_err(map_production_collection_rejection)?;
+        let handle = self
+            .handle
+            .take()
+            .expect("a prepared literal copy retains its source owner");
+        let owner = Self {
+            handle: Some(handle),
+        };
+        let mut success = owner.commit_prepared_collection(prepared);
+        self.handle = success.owner.handle.take();
+        roots.copy_from_slice(&success.roots);
+        Ok(RegionSetLiteralReleaseCommit {
+            retirement_incident: success.retirement_incident.is_some(),
+        })
+    }
+
     /// Compact from one complete root view while attributing graph
     /// reachability exclusive to one contiguous root subrange.
     ///
@@ -10515,6 +10629,7 @@ impl RegionSetOwner {
                 roots,
                 source,
                 trace,
+                None,
                 &RelocationFaultSelector::default(),
             ) {
                 Ok(prepared) => Some(prepared),
@@ -15626,7 +15741,7 @@ fn initialize_relocated_descriptors(
             collection.cold.destination_generations[destination_index]
         });
         let destination_age = collection.map_or(source_slot.age, |collection| {
-            source_slot.age.after_collection(collection.mode)
+            collection.relocated_age(source_index, source_slot.age)
         });
         let destination_placement = collection.map_or(source_slot.placement, |collection| {
             source_slot.placement.after_collection(collection.mode)
@@ -15652,7 +15767,7 @@ fn initialize_relocated_descriptors(
                 source_descriptor.semantic.retain_for_relocation(),
                 origins,
                 collection.map_or(source_descriptor.generation, |collection| {
-                    collection.relocated_binary_generation(source_slot.age)
+                    collection.relocated_binary_generation(source_index, source_slot.age)
                 }),
             );
             faults.check(RelocationFaultPoint::AfterDescriptorPayloadClone(
@@ -15872,11 +15987,12 @@ fn initialize_relocated_descriptors(
                 ResidentDescriptorInput::BinaryLease(ResidentBinaryLeaseDescriptor {
                     owner: source_descriptor.owner.clone_exact(),
                     generation: collection.map_or(source_descriptor.generation, |collection| {
-                        collection.relocated_binary_generation(source_slot.age)
+                        collection.relocated_binary_generation(source_index, source_slot.age)
                     }),
                     writable_epoch: source_descriptor.writable_epoch,
                     writable_active: source_descriptor.writable_active,
-                    borrowed_immutable: source_descriptor.borrowed_immutable,
+                    borrowed_immutable: source_descriptor.borrowed_immutable
+                        && !collection.is_some_and(|plan| plan.releases_cold(source_index)),
                 })
             }
             DescriptorRecordKind::ResidentMatchContext => {

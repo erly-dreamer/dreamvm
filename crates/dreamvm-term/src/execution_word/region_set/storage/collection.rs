@@ -577,7 +577,7 @@ impl RegionSetOwner {
         if !admit(excluded) {
             return Ok(PreparedB5CollectionAttempt::Deferred(trace));
         }
-        self.finish_stopped_collection_trace(lease, roots, source, &trace, faults)
+        self.finish_stopped_collection_trace(lease, roots, source, &trace, None, faults)
             .map(PreparedB5CollectionAttempt::Ready)
     }
 
@@ -587,6 +587,9 @@ impl RegionSetOwner {
         roots: &[ExecutionWord],
         source: LiveB5Source<'_>,
         trace: &PreparedB5CollectionTrace,
+        released_source: Option<
+            &Arc<super::super::super::persistent_map::PersistentTermValueSource>,
+        >,
         faults: &RelocationFaultSelector,
     ) -> Result<PreparedB5Collection, B5RelocationRejection> {
         let generation = trace.generation;
@@ -603,12 +606,14 @@ impl RegionSetOwner {
         } else {
             roots
         };
-        let expected_binary_vheap = reachability
-            .binary_vheap
-            .after_collection(mode, reachability.young_binary_survivors)?;
-
         faults.check(RelocationFaultPoint::AfterReachability)?;
-        let collection = B5CollectionPlan::prepare(&source, reachability, mode)?;
+        let collection = B5CollectionPlan::prepare(&source, reachability, mode, released_source)?;
+        let expected_binary_vheap = match &collection.literal_release {
+            Some(release) => release.binary_vheap,
+            None => reachability
+                .binary_vheap
+                .after_collection(mode, reachability.young_binary_survivors)?,
+        };
 
         let replacement_descriptor = collection.replacement_descriptor(&source)?;
         let descriptor_for_layout = (replacement_descriptor != CanonicalDescriptor::default())
@@ -1132,8 +1137,15 @@ impl B5CollectionPlan {
         source: &LiveB5Source<'_>,
         reachability: &B5Reachability,
         mode: B5CollectionMode,
+        released_source: Option<
+            &Arc<super::super::super::persistent_map::PersistentTermValueSource>,
+        >,
     ) -> Result<Self, B5RelocationRejection> {
+        let release = released_source
+            .map(|released| LiteralReleaseSelection::prepare(source, reachability, released))
+            .transpose()?;
         let (old_destination, survivor_destination) = match mode {
+            B5CollectionMode::Preserve if release.is_some() => (DirectSpace::Old, DirectSpace::Old),
             B5CollectionMode::Preserve => (DirectSpace::Old, DirectSpace::Young),
             B5CollectionMode::Minor => (DirectSpace::Old, DirectSpace::Old),
             B5CollectionMode::Full | B5CollectionMode::Hibernate => {
@@ -1167,7 +1179,10 @@ impl B5CollectionPlan {
             source,
             DirectSpace::Young,
             0..survivor_end,
-            reachability.object_marks(DirectSpace::Young),
+            release.as_ref().map_or_else(
+                || reachability.object_marks(DirectSpace::Young),
+                |(_, released, _)| released.as_slice(),
+            ),
             survivor_destination,
             survivor_offset,
             mode,
@@ -1180,8 +1195,11 @@ impl B5CollectionPlan {
         let young_allocations = DirectCollectionPlan::prepare(
             source,
             DirectSpace::Young,
-            survivor_end..source.descriptor.young_len,
-            reachability.object_marks(DirectSpace::Young),
+            if release.is_some() { 0 } else { survivor_end }..source.descriptor.young_len,
+            release.as_ref().map_or_else(
+                || reachability.object_marks(DirectSpace::Young),
+                |(_, _, ordinary)| ordinary.as_slice(),
+            ),
             DirectSpace::Young,
             allocation_offset,
             mode,
@@ -1235,12 +1253,20 @@ impl B5CollectionPlan {
                 record_kinds,
             },
             mode,
+            literal_release: release.map(|(selection, _, _)| selection),
         })
     }
 
     pub(super) fn direct(&self, space: DirectSpace, index: usize) -> &DirectCollectionPlan {
         match space {
-            DirectSpace::Young if index < self.young_survivors.source_end => &self.young_survivors,
+            DirectSpace::Young
+                if index < self.young_survivors.source_end
+                    && (self.literal_release.is_none()
+                        || self.young_survivors.destination_by_source_start[index]
+                            != COLLECTION_UNMAPPED) =>
+            {
+                &self.young_survivors
+            }
             DirectSpace::Young => &self.young_allocations,
             DirectSpace::Old => &self.old,
         }
@@ -1319,6 +1345,7 @@ impl B5CollectionPlan {
                 })
                 .ok_or(B5BuildRejection::InvalidAllocationLayout)?,
             young_survivor_words: match self.mode {
+                B5CollectionMode::Preserve if self.literal_release.is_some() => young_len,
                 B5CollectionMode::Preserve => self.young_survivors.live_words,
                 _ => young_len,
             },
@@ -1336,9 +1363,124 @@ impl B5CollectionPlan {
 
     pub(super) fn relocated_binary_generation(
         &self,
+        source_index: usize,
         source: HeapObjectAge,
     ) -> BinaryLeaseGeneration {
-        source.after_collection(self.mode).binary_generation()
+        self.relocated_age(source_index, source).binary_generation()
+    }
+
+    pub(super) fn releases_cold(&self, source_index: usize) -> bool {
+        self.literal_release
+            .as_ref()
+            .is_some_and(|release| release.cold[source_index] != 0)
+    }
+
+    pub(super) fn relocated_age(
+        &self,
+        source_index: usize,
+        source: HeapObjectAge,
+    ) -> HeapObjectAge {
+        if self.releases_cold(source_index) {
+            HeapObjectAge::Old
+        } else {
+            source.after_collection(self.mode)
+        }
+    }
+}
+
+impl LiteralReleaseSelection {
+    fn prepare(
+        source: &LiveB5Source<'_>,
+        reachability: &B5Reachability,
+        released: &Arc<super::super::super::persistent_map::PersistentTermValueSource>,
+    ) -> Result<(Self, Vec<u8>, Vec<u8>), B5RelocationRejection> {
+        if released.is_published()
+            || source.descriptor.old_len != 0
+            || source.descriptor.young_survivor_words != source.descriptor.young_len
+        {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        let mut selected = Vec::new();
+        let mut ordinary = Vec::new();
+        let mut cold = Vec::new();
+        selected
+            .try_reserve_exact(source.descriptor.young_len)
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        selected.resize(source.descriptor.young_len, 0);
+        ordinary
+            .try_reserve_exact(source.descriptor.young_len)
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        ordinary.extend_from_slice(reachability.object_marks(DirectSpace::Young));
+        cold.try_reserve_exact(source.descriptor.cold_len)
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        cold.resize(source.descriptor.cold_len, 0);
+        let mut binary_vheap = reachability.binary_vheap;
+        for entry in source.literal_origins {
+            if !entry.origin.matches_persistent_source(released) {
+                continue;
+            }
+            let location = RelocationWordLocation::Root(0);
+            match entry
+                .word
+                .decode()
+                .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?
+            {
+                DecodedExecutionWord::Direct(reference) => {
+                    let (space, index, kind) = source.direct_coordinate(reference, location)?;
+                    if space != DirectSpace::Young {
+                        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                    }
+                    if ordinary[index] == 0 && selected[index] == 0 {
+                        continue;
+                    }
+                    selected[index] = 1;
+                    ordinary[index] = 0;
+                    if kind != DirectKind::Boxed {
+                        continue;
+                    }
+                    let header = match source.word(space, index)?.decode_control() {
+                        Ok(ObjectStorageControl::Header(header)) => header,
+                        _ => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
+                    };
+                    if !matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) {
+                        continue;
+                    }
+                    if let Some(lease) = source.validate_binary_window(space, index, header)?.lease
+                    {
+                        if cold[lease.slot_index] != 0 {
+                            continue;
+                        }
+                        if !lease.borrowed_immutable {
+                            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                        }
+                        cold[lease.slot_index] = 1;
+                        fold_binary_lease_charge(
+                            BinaryLeaseGeneration::Old,
+                            lease.retained_words,
+                            1,
+                            &mut binary_vheap,
+                        )?;
+                    }
+                }
+                DecodedExecutionWord::External(reference) => {
+                    source.validate_external(reference, location)?;
+                    let index = (reference.owner_slot() - 1) as usize;
+                    if reachability.descriptors[index] != 0 {
+                        cold[index] = 1;
+                    }
+                }
+                _ => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
+            }
+        }
+        Ok((
+            Self {
+                source: Arc::clone(released),
+                cold,
+                binary_vheap,
+            },
+            selected,
+            ordinary,
+        ))
     }
 }
 

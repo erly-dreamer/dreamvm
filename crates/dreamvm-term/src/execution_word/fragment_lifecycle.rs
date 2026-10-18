@@ -3477,6 +3477,15 @@ impl ImmutableLiteralSourceQualification {
 }
 
 impl ImmutableLiteralSourceOrigin {
+    pub(in crate::execution_word) fn matches_persistent_source(
+        &self,
+        source: &Arc<PersistentTermValueSource>,
+    ) -> bool {
+        matches!(&self.qualification, ImmutableLiteralSourceQualification::PersistentValue(original)
+            if Weak::ptr_eq(original, &Arc::downgrade(source)))
+            && self.vm.same_vm(source.root.vm())
+    }
+
     fn persistent_value(
         source: &Arc<PersistentTermValueSource>,
         fragment: UniqueFragmentIdentity,

@@ -184,6 +184,10 @@ pub struct ResidentPersistentTermRelease {
 }
 
 impl ResidentPersistentTermRelease {
+    pub(super) fn source(&self) -> &Arc<PersistentTermValueSource> {
+        &self.source
+    }
+
     pub(super) fn from_entry(
         entry: Arc<crate::otp_hamt::Entry<PersistentRoot, PersistentRoot>>,
     ) -> Option<Self> {
