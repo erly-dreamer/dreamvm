@@ -352,6 +352,36 @@ impl ModuleEntry {
         );
     }
 
+    /// Move the current generation, with all its metadata and authority, into
+    /// the empty old slot.
+    ///
+    /// OTP copies `Module::curr` to `Module::old` whole on delete and upgrade.
+    pub(super) fn demote_current(&mut self) {
+        debug_assert!(self.old.is_none(), "demotion requires an empty old slot");
+        if self.native_generation.is_none()
+            && let Some(record) = &self.native_generation_record
+        {
+            record.abandon_prepared();
+        }
+        if let Some(callable) = self.callable.take() {
+            // A demoted module keeps running the generation it was demoted
+            // from, so its callable authority follows the module to `old`
+            // rather than closing.
+            self.callable_old = Some(CallableOldGeneration::Old(callable));
+        }
+        self.old = self.curr.take();
+        self.info_old = self.info.take();
+        self.source_path_old = self.source_path.take();
+        self.nif_old = self.nif.take();
+        self.native_generation_record_old = self.native_generation_record.take();
+        self.native_generation_old = self.native_generation.take().and_then(|seal| {
+            seal.record
+                .transition(CommittedGenerationLifecycle::Old)
+                .then_some(seal)
+        });
+        self.debug_assert_callable_pairing();
+    }
+
     pub(super) fn take_old_lane(&mut self) -> SavedOldGeneration {
         SavedOldGeneration {
             module: self.old.take(),

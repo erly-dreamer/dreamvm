@@ -933,28 +933,7 @@ impl CodeServer {
         if entry.nif.as_ref().is_some_and(ModuleNifBinding::is_loading) {
             return Ok(DeleteResult::NifLoadInFlight);
         }
-        if let Some(callable) = entry.callable.take() {
-            // A deleted module keeps running the generation it was deleted
-            // from, so its callable authority follows the module to `old`
-            // rather than closing.
-            entry.callable_old = Some(CallableOldGeneration::Old(callable));
-        }
-        entry.old = entry.curr.take();
-        entry.info_old = entry.info.take();
-        entry.source_path_old = entry.source_path.take();
-        entry.nif_old = entry.nif.take();
-        if entry.native_generation.is_none()
-            && let Some(record) = &entry.native_generation_record
-        {
-            record.abandon_prepared();
-        }
-        entry.native_generation_record_old = entry.native_generation_record.take();
-        entry.native_generation_old = entry.native_generation.take().and_then(|seal| {
-            seal.record
-                .transition(CommittedGenerationLifecycle::Old)
-                .then_some(seal)
-        });
-        entry.debug_assert_callable_pairing();
+        entry.demote_current();
         Ok(DeleteResult::Deleted)
     }
 

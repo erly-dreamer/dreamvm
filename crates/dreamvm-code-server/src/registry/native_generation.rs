@@ -610,25 +610,7 @@ impl CodeServer {
             let candidate = entry.pending.take().expect("candidate was just observed");
 
             let result = if entry.curr.is_some() {
-                debug_assert!(entry.old.is_none(), "stage rejects an occupied old slot");
-                if entry.native_generation.is_none()
-                    && let Some(record) = &entry.native_generation_record
-                {
-                    record.abandon_prepared();
-                }
-                if let Some(callable) = entry.callable.take() {
-                    entry.callable_old = Some(CallableOldGeneration::Old(callable));
-                }
-                entry.old = entry.curr.take();
-                entry.info_old = entry.info.take();
-                entry.source_path_old = entry.source_path.take();
-                entry.nif_old = entry.nif.take();
-                entry.native_generation_record_old = entry.native_generation_record.take();
-                entry.native_generation_old = entry.native_generation.take().and_then(|seal| {
-                    seal.record
-                        .transition(CommittedGenerationLifecycle::Old)
-                        .then_some(seal)
-                });
+                entry.demote_current();
                 LoadResult::Upgraded
             } else {
                 LoadResult::Loaded
