@@ -180,7 +180,13 @@ pub(crate) fn spawn_supervised_tracked<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    spawn_supervised_tracked_inner(runtime, service, exit_route, fut).0
+    spawn_supervised_tracked_inner(runtime, service, exit_route, fut).watcher
+}
+
+struct SpawnedSupervisedTask {
+    watcher: tokio::task::JoinHandle<()>,
+    #[cfg(all(test, feature = "beam"))]
+    abort: tokio::task::AbortHandle,
 }
 
 fn spawn_supervised_tracked_inner<F>(
@@ -188,7 +194,7 @@ fn spawn_supervised_tracked_inner<F>(
     service: &'static str,
     exit_route: Option<HostExitRoute>,
     fut: F,
-) -> (tokio::task::JoinHandle<()>, tokio::task::AbortHandle)
+) -> SpawnedSupervisedTask
 where
     F: Future<Output = ()> + Send + 'static,
 {
@@ -200,6 +206,7 @@ where
         .as_ref()
         .map(dreamvm_alloc::AccountingContext::enter);
     let handle = runtime.spawn(AccountedFuture::new(fut, context.clone()));
+    #[cfg(all(test, feature = "beam"))]
     let abort = handle.abort_handle();
     let watcher = runtime.spawn(AccountedFuture::new(
         async move {
@@ -245,7 +252,11 @@ where
         },
         context,
     ));
-    (watcher, abort)
+    SpawnedSupervisedTask {
+        watcher,
+        #[cfg(all(test, feature = "beam"))]
+        abort,
+    }
 }
 
 /// Test-only abort handle for proving the watcher translates cancellation.
@@ -259,7 +270,8 @@ pub(crate) fn spawn_supervised_abortable<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    spawn_supervised_tracked_inner(runtime, service, exit_route, fut)
+    let spawned = spawn_supervised_tracked_inner(runtime, service, exit_route, fut);
+    (spawned.watcher, spawned.abort)
 }
 
 /// Surface a host-task panic loudly: a structured error log, plus the test hook
