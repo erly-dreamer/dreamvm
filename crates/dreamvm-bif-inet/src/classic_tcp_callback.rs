@@ -43,7 +43,7 @@ impl Drop for ClassicTcpTimer {
         let Some(callback) = self.callback.upgrade() else {
             return;
         };
-        {
+        let wake = {
             let mut state = callback.state.lock().expect("TCP callback mutex poisoned");
             if self.multi {
                 let Some(index) = state
@@ -62,6 +62,12 @@ impl Drop for ClassicTcpTimer {
             } else {
                 state.alarm = None;
             }
+            state.wake.clone()
+        };
+        // A replacement Sleep has not registered its timer waker yet. Use
+        // the original bank nomination after releasing the callback guard.
+        if let Some(wake) = wake {
+            wake.wake()
         }
     }
 }
@@ -224,6 +230,14 @@ impl ClassicTcpCallback {
 mod tests {
     use super::*;
 
+    #[derive(Default)]
+    struct BankWake(std::sync::atomic::AtomicUsize);
+    impl std::task::Wake for BankWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     #[test]
     fn original_multi_entries_rearm_after_overwritten_alarm_and_off_runtime_retirement() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -231,9 +245,11 @@ mod tests {
             .build()
             .unwrap();
         let callback = ClassicTcpCallback::new();
+        let bank_wake = Arc::new(BankWake::default());
+        callback.bind_wake(Waker::from(Arc::clone(&bank_wake)));
         let now = tokio::time::Instant::now();
-        let first_deadline = now + std::time::Duration::from_secs(20);
-        let next_deadline = now + std::time::Duration::from_secs(40);
+        let first_deadline = now - std::time::Duration::from_millis(2);
+        let next_deadline = now - std::time::Duration::from_millis(1);
         let (first, next, equal) = {
             let _runtime = runtime.enter();
             callback.reserve_timers(3).unwrap();
@@ -255,8 +271,21 @@ mod tests {
         // The expired driver callback may already have consumed its Sleep.
         // Original off-runtime retirement still owns its admitting runtime.
         callback.set_alarm(None);
+        let before = bank_wake.0.load(std::sync::atomic::Ordering::SeqCst);
         drop(first);
         assert_eq!(callback.alarm_deadline(), Some(next_deadline));
+        assert_eq!(
+            bank_wake.0.load(std::sync::atomic::Ordering::SeqCst),
+            before + 1
+        );
+        runtime.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                std::future::poll_fn(|cx| callback.poll_alarm(cx)),
+            )
+            .await
+            .expect("the original bank must service the remaining actual expiry");
+        });
         drop(equal);
         assert_eq!(callback.alarm_deadline(), None);
     }
