@@ -544,7 +544,7 @@ fn nested_apply_error_frames_match_otp() {
     );
     let oracle_rows = support::verdicts(&oracle, "->");
     let dream_rows = support::verdicts(&dream, "->");
-    assert_eq!(rows(&oracle_rows).len(), 6, "{oracle}");
+    assert_eq!(oracle_rows.lines().count(), 6, "{oracle}");
     assert!(
         oracle_rows.contains("{error,{badfun,not_a_fun},"),
         "{oracle}"
