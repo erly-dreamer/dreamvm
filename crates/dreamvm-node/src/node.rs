@@ -44,6 +44,7 @@ use erly_erldist_tokio::MonitorTarget;
 
 use erly_etf::Term as EtfTerm;
 use erly_symbols::NodeName;
+use futures_util::FutureExt;
 use futures_util::future::join_all;
 
 use crate::error::NodeCoordError;
@@ -4261,7 +4262,24 @@ impl DreamNode {
         // routing stays single-threaded below.
         let gathers = self.pool.iter_mut().map(|(node, peer)| {
             let node = node.clone();
-            async move { (node, peer.conn.poll_events(read_window).await) }
+            async move {
+                let polled = if read_window.is_zero() {
+                    // A zero window asks for an opportunistic drain. Inside the
+                    // connection that is `timeout(ZERO, read)`, which registers
+                    // a timer entry that only fires on the runtime's next
+                    // millisecond tick, so awaiting it costs about a
+                    // millisecond whenever nothing is readable. The read is
+                    // cancel-safe; polling it once gives the same answer
+                    // without the wait.
+                    peer.conn
+                        .poll_events(read_window)
+                        .now_or_never()
+                        .unwrap_or_else(|| Ok(Vec::new()))
+                } else {
+                    peer.conn.poll_events(read_window).await
+                };
+                (node, polled)
+            }
         });
         let gathered: Vec<(NodeName, Result<Vec<_>, DistError>)> = join_all(gathers).await;
 
