@@ -1999,6 +1999,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Err(service(false))
             }
             MatchSpecDiagnosticPhase::Installed => {
+                if let Some(result) = self.process.pending_dynamic_apply_ready_result.take() {
+                    self.process.x_regs[0] = result;
+                }
                 self.process.selected_match_spec_test = None;
                 self.advance_after_intercept(site.is_tail())
             }

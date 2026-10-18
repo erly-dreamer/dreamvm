@@ -8693,10 +8693,11 @@ fn runtime_dispatch_requires_register_restore(step: &Result<DispatchStep, Interp
 /// stateless holder.
 ///
 /// Persistent-term and ETS settlements, lexical semantic workspace, root, and
-/// service requests, and the initial trace-pattern source request are
-/// deliberately absent: their schedulers still borrow the expanded X prefix
-/// until settlement. The original outer inputs instead remain in the
-/// process-owned dynamic-apply frames and are restored at the next slot entry.
+/// service requests, trace semantic services, and the initial trace-pattern
+/// source request are deliberately absent: their schedulers still borrow the
+/// expanded X prefix until settlement. The original outer inputs instead
+/// remain in the process-owned dynamic-apply frames and are restored at the
+/// next slot entry.
 fn selected_dynamic_mfa_requires_register_restore(
     step: &Result<DispatchStep, InterpError>,
 ) -> bool {
@@ -8709,7 +8710,6 @@ fn selected_dynamic_mfa_requires_register_restore(
                 | InterpError::GetMapElementsSettlementRequested { .. }
                 | InterpError::CallablePurgePending { .. }
                 | InterpError::SelectedCallTraceEmissionRequested { .. }
-                | InterpError::SelectedTraceSemanticService { .. }
                 | InterpError::RuntimeDebuggerSendRequested { .. })
         )
 }
@@ -8726,6 +8726,7 @@ fn selected_dynamic_apply_retains_outer(step: &Result<DispatchStep, InterpError>
             | InterpError::LexicalSemanticWorkspaceRequested { .. }
             | InterpError::LexicalSemanticRootRequested { .. }
             | InterpError::LexicalSemanticService { .. }
+            | InterpError::SelectedTraceSemanticService { .. }
             | InterpError::SelectedTracePatternSourceRequested { .. })
     )
 }
@@ -9499,7 +9500,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .as_ref()
                         .map(|holder| &holder.stage),
                     Some(ResidentEtsStage::Ready)
-                ) {
+                ) || self
+                    .process
+                    .selected_match_spec_test
+                    .as_ref()
+                    .is_some_and(|owner| {
+                        matches!(&owner.holder().stage,
+                            SelectedMatchSpecStage::Terminal { render, .. }
+                                if matches!(render.phase, MatchSpecDiagnosticPhase::Installed))
+                    })
+                {
                     self.process.pending_dynamic_apply_ready_result =
                         self.process.x_regs.first().copied();
                 }

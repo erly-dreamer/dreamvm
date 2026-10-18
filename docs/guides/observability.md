@@ -59,6 +59,15 @@ trace actions using the caller's process and the VM's default trace session.
 As in OTP, `set_tcw` and `set_seq_token` read their test results without
 changing the trace control word or sequential trace token.
 
+Ordinary fun application also works for reusable checks:
+
+```erlang
+Spec = [{{'$1', '$2', '$3'}, [], ['$$']}],
+Check = fun erlang:match_spec_test/3,
+{ok, false, [], []} = apply(Check, [abc, Spec, table]),
+{ok, [a,b,c], [], []} = apply(Check, [{a,b,c}, Spec, table]).
+```
+
 Call tracing accepts match specifications through `erlang:trace_pattern/3`.
 Public `erlang:trace/3` and `erlang:trace_pattern/3` run their OTP wrappers,
 including tracer-module checks. Tracing `lists:keyfind/3` can therefore report

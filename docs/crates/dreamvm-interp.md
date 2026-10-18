@@ -2854,10 +2854,13 @@ OTP `lib/stdlib/src/maps.erl`'s `take/2` contract and the missing timer-referenc
 branch in `lib/kernel/src/logger_h_common.erl:cancel_repeated_filesync/1`.
 
 Dynamic apply retains its original module, function, and argument roots
-through a same-instruction ETS source-retirement yield. The existing outer
-frame remains authoritative until the postlease tail retires those sources;
-the next slot restores that frame and preserves the ready target result.
-Return preparation does not redispatch an already accepted ETS mutation.
+through same-instruction source services, including trace semantic work and
+ETS source retirement. Expanded target registers remain intact until source
+settlement; the next slot restores the original outer apply frame. A ready
+match-spec, ETS or persistent-term result stays in the existing rooted result
+slot while redispatch reconstructs the target arguments, then its exact
+terminal consumes that result once. Return preparation does not redispatch
+an already accepted ETS mutation.
 
 The process-display introspection purpose parses as the existing backtrace
 key, so its execution snapshot retains the same Task qualification and root
