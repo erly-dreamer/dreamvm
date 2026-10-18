@@ -8147,6 +8147,13 @@ impl CodeLoadEpoch {
     }
 }
 
+/// The MFA a direct external call names, with its atoms already fetched.
+struct DirectCallTarget<'a> {
+    dest: &'a ExtFunc,
+    module: &'a AtomIndex,
+    function: &'a AtomIndex,
+}
+
 /// Exact generation outcome for one ordinary direct-MFA user-module call.
 ///
 /// A live code server is the sole name-based authority: its current generation
@@ -8210,10 +8217,13 @@ fn resolve_direct_mfa_target(
     module_table: Option<&Arc<ModuleDispatchTable>>,
     code_load_epoch: &CodeLoadEpoch,
     code_server: Option<&Mutex<dreamvm_code_server::CodeServer>>,
-    dest: &ExtFunc,
-    target_module: &AtomIndex,
-    target_function: &AtomIndex,
+    target: DirectCallTarget<'_>,
 ) -> DirectMfaTargetResolution {
+    let DirectCallTarget {
+        dest,
+        module: target_module,
+        function: target_function,
+    } = target;
     if let Some(server) = code_server {
         // Read the epoch before taking the lock. A change that lands after this
         // read can only make what is stored below look older than it is, so a
@@ -18264,9 +18274,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             module_table,
             self.process.code_load_epoch(),
             code_server,
-            dest,
-            target_module,
-            target_function,
+            DirectCallTarget {
+                dest,
+                module: target_module,
+                function: target_function,
+            },
         );
 
         if let Some(ctx) = self.proc_ctx.as_mut() {
@@ -18620,9 +18632,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             module_table,
             self.process.code_load_epoch(),
             code_server,
-            dest,
-            target_module,
-            target_function,
+            DirectCallTarget {
+                dest,
+                module: target_module,
+                function: target_function,
+            },
         );
         if let Some(ctx) = self.proc_ctx.as_mut() {
             // Read up front, because this is the only thing the not-dispatched
