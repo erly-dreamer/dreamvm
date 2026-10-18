@@ -442,7 +442,7 @@ pub(crate) struct PreparedSocketOutputClear {
     stats: Arc<SocketStats>,
     socket: Arc<SocketDescriptor>,
     original: Arc<SocketOutputCohort>,
-    next: Arc<SocketOutputCohort>,
+    next: Option<Arc<SocketOutputCohort>>,
 }
 
 impl PreparedSocketOutputClear {
@@ -458,7 +458,7 @@ impl PreparedSocketOutputClear {
             stats: inner.stats.clone(),
             socket: inner.socket_fd.clone(),
             original,
-            next: Arc::new(SocketOutputCohort::default()),
+            next: Some(Arc::new(SocketOutputCohort::default())),
         }
     }
 
@@ -466,51 +466,50 @@ impl PreparedSocketOutputClear {
         self.clear_if(|_| true);
     }
 
-    fn clear_if(self, discard: impl FnOnce(&SocketDescriptor) -> bool) {
-        let (old, retired, first, batches) = {
-            let mut history = self
-                .stats
-                .history
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !Arc::ptr_eq(&history.output_cohort, &self.original) || !discard(&self.socket) {
-                // A retained old publication must not revoke a replacement.
-                // Its unused prepared cohort retires after this loan ends.
-                drop(history);
-                return;
-            }
-            let old = std::mem::replace(&mut history.output_cohort, self.next);
-            history.output_busy = false;
-            // The same history lock also fences every synchronous ordinary
-            // syscall. A ready write arm cannot bypass this revocation.
-            old.revoked
-                .store(true, std::sync::atomic::Ordering::Release);
-            self.stats
-                .pending_send
-                .store(0, std::sync::atomic::Ordering::SeqCst);
-            let retired = self.socket.clear_queued_write();
-            // tcp_clear_output emits empty notices but does not execute or
-            // erase a retained TCP_ADDF_PENDING_SHUTDOWN operation.
-            (
-                old,
-                retired,
-                history.empty_out_first.take(),
-                history.empty_out_batches.take(),
-            )
-        };
+    fn clear_if(mut self, discard: impl FnOnce(&SocketDescriptor) -> bool) {
+        let stats = Arc::clone(&self.stats);
+        let mut history = stats
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !Arc::ptr_eq(&history.output_cohort, &self.original) || !discard(&self.socket) {
+            drop(history);
+            return;
+        }
+        let drain = self.commit_locked(&mut history);
+        drop(history);
+        drain.finish();
+    }
+
+    fn commit_locked(&mut self, history: &mut stats::SocketStatsHistory) -> PendingOutputDrain {
+        assert!(Arc::ptr_eq(&history.output_cohort, &self.original));
+        let old = std::mem::replace(
+            &mut history.output_cohort,
+            self.next
+                .take()
+                .expect("one admitted replacement output cohort"),
+        );
+        history.output_busy = false;
+        // Every synchronous ordinary syscall holds this same history loan.
+        old.revoked
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.stats
+            .pending_send
+            .store(0, std::sync::atomic::Ordering::SeqCst);
         PendingOutputDrain {
+            descriptor_wakes: [None, None],
             retired_timer: None,
             timer_wake: None,
-            retired,
+            retired: self.socket.clear_queued_write(),
             wake: Some(old),
+            // Clearing the queue does not execute or erase pending shutdown.
             deferred: None,
-            first,
-            batches,
+            first: history.empty_out_first.take(),
+            batches: history.empty_out_batches.take(),
             retired_caller: None,
             reply: None,
             terminal: None,
         }
-        .finish();
     }
 }
 
@@ -542,7 +541,8 @@ type PendingInetReply = (
 
 #[derive(Default)]
 struct PendingOutputDrain {
-    retired_timer: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+    descriptor_wakes: [Option<std::task::Waker>; 2],
+    retired_timer: Option<crate::ClassicTcpSendTimeout>,
     timer_wake: Option<std::task::Waker>,
     retired_caller: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
     reply: Option<PendingInetReply>,
@@ -562,6 +562,7 @@ impl PendingOutputDrain {
     fn flush(&mut self) {
         // Clear every source before independent effects. Drop must not repeat
         // any publication or waker retirement if an earlier effect panics.
+        let [read_wake, write_wake] = std::mem::take(&mut self.descriptor_wakes);
         let retired_timer = self.retired_timer.take();
         let timer_wake = self.timer_wake.take();
         let retired = self.retired.take();
@@ -573,6 +574,16 @@ impl PendingOutputDrain {
         let first = self.first.take();
         let batches = self.batches.take();
         let effects = [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(wake) = read_wake {
+                    wake.wake();
+                }
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(wake) = write_wake {
+                    wake.wake();
+                }
+            })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retired_timer))),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if let Some(wake) = timer_wake {
@@ -821,6 +832,7 @@ impl PendingSocketSend {
         (
             true,
             PendingOutputDrain {
+                descriptor_wakes: [None, None],
                 retired_timer,
                 timer_wake,
                 retired,
@@ -894,6 +906,7 @@ impl PendingSocketSend {
             });
         drop(history);
         PendingOutputDrain {
+            descriptor_wakes: [None, None],
             retired_timer: None,
             timer_wake: None,
             reply,
@@ -996,6 +1009,7 @@ impl Drop for PendingSocketSend {
         };
         drop(history);
         PendingOutputDrain {
+            descriptor_wakes: [None, None],
             retired_timer: None,
             timer_wake: None,
             retired,
@@ -1703,66 +1717,149 @@ fn retain_output_incidents(first: std::thread::Result<()>, second: std::thread::
     }
 }
 
-// The original bank invokes tcp_inet_send_timeout after removing its actual
-// multi entry. This reads current options/caller, never the old worker's copy.
-pub(crate) fn classic_send_timeout(
+/// Original timeout callback effects, published after its bank marks input clear.
+#[doc(hidden)]
+pub struct ClassicTcpSendTimeoutCompletion {
+    cleared_input: bool,
+    drain: Option<PendingOutputDrain>,
+    buffered: Option<tokio::sync::OwnedMutexGuard<Vec<u8>>>,
+    terminal: Option<SocketInner>,
+    failure: Option<(
+        dreamvm_resources::socket_delivery::PreparedSocketNotice,
+        bool,
+        bool,
+    )>,
+}
+
+impl ClassicTcpSendTimeoutCompletion {
+    /// Whether the actual callback discarded the bank's retained raw input.
+    #[must_use]
+    pub fn cleared_input(&self) -> bool {
+        self.cleared_input
+    }
+
+    /// Publish each original callback effect independently outside its loans.
+    ///
+    /// # Panics
+    /// Resumes the first incident after all original effects are attempted.
+    pub fn finish(mut self) {
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        // The bank marks its retained event before these effects. Empty all
+        // custody first so Drop cannot repeat it after a publication incident.
+        let buffered = self.buffered.take();
+        let drain = self.drain.take();
+        let terminal = self.terminal.take();
+        let failure = self.failure.take();
+        let unlocked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(buffered)));
+        let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(drain) = drain {
+                drain.finish();
+            }
+        }));
+        let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(inner) = terminal {
+                socket_close_discarding(&inner);
+            }
+        }));
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some((notice, active, exit)) = failure {
+                notice.commit_driver_failure(None, active, exit);
+            }
+        }));
+        let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            retain_output_incidents(unlocked, reply)
+        }));
+        let close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            retain_output_incidents(closed, failed)
+        }));
+        retain_output_incidents(reply, close);
+    }
+}
+
+impl Drop for ClassicTcpSendTimeoutCompletion {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+pub(crate) fn send_timeout_closes(inner: &SocketInner) -> bool {
+    inner
+        .soft_opts
+        .lock()
+        .expect("soft options mutex poisoned")
+        .send_timeout_close
+        != 0
+}
+
+// The original bank selects the actual timer before this synchronous commit.
+// The caller lends its buffer without effects before selection and only this
+// qualifying callback clears it. No history, role or selection loan awaits.
+pub(crate) fn prepare_send_timeout(
     inner: &SocketInner,
-    failure: dreamvm_resources::socket_delivery::PreparedSocketNotice,
-) {
-    let (reply, wake, close) = {
-        let mut history = inner
-            .stats
-            .history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        history.output_busy = false;
-        let reply = inner
-            .tcp_callback
-            .take_caller()
-            .map(|notice| (notice, Err(erly_symbols::Atom::known("timeout"))));
-        let close = inner
-            .soft_opts
-            .lock()
-            .expect("soft options mutex poisoned")
-            .send_timeout_close
+    timeout: crate::ClassicTcpSendTimeout,
+    mut buffered: Option<tokio::sync::OwnedMutexGuard<Vec<u8>>>,
+) -> ClassicTcpSendTimeoutCompletion {
+    let crate::ClassicTcpSendTimeout {
+        failure,
+        replacement,
+    } = timeout;
+    let mut history = inner
+        .stats
+        .history
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    history.output_busy = false;
+    let reply = inner
+        .tcp_callback
+        .take_caller()
+        .map(|notice| (notice, Err(erly_symbols::Atom::known("timeout"))));
+    let close = send_timeout_closes(inner);
+    let (mut drain, terminal, disposition) = if close {
+        buffered
+            .as_mut()
+            .expect("current timeout-close lends its original input buffer")
+            .clear();
+        let role = inner.role.lock().expect("TCP role mutex poisoned");
+        let mut clear = PreparedSocketOutputClear {
+            stats: Arc::clone(&inner.stats),
+            socket: Arc::clone(&inner.socket_fd),
+            original: Arc::clone(&history.output_cohort),
+            next: Some(replacement),
+        };
+        let mut drain = clear.commit_locked(&mut history);
+        drain.descriptor_wakes = [
+            inner.socket_fd.set_read_interest(false, false),
+            inner.socket_fd.withdraw_write_interest(),
+        ];
+        let active = inner
+            .active_budget
+            .load(std::sync::atomic::Ordering::SeqCst)
             != 0;
-        (reply, Arc::clone(&history.output_cohort), close)
+        let exit = inner
+            .exit_on_close
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0;
+        let terminal = (!inner.socket_fd.prebound()).then(|| inner.clone());
+        drop(role);
+        (drain, terminal, Some((failure, active, active && exit)))
+    } else {
+        (PendingOutputDrain::default(), None, None)
     };
-    let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        PendingOutputDrain {
-            reply,
-            wake: Some(wake),
-            retired_timer: None,
-            timer_wake: None,
-            retired_caller: None,
-            terminal: None,
-            retired: None,
-            deferred: None,
-            first: None,
-            batches: None,
-        }
-        .finish();
-    }));
-    let close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if close {
-            let active = inner
-                .active_budget
-                .load(std::sync::atomic::Ordering::SeqCst)
-                != 0;
-            let exit = inner
-                .exit_on_close
-                .load(std::sync::atomic::Ordering::Relaxed)
-                != 0;
-            let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                socket_close_discarding(inner)
-            }));
-            let notice = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                failure.commit_driver_failure(None, active, active && exit)
-            }));
-            retain_output_incidents(closed, notice);
-        }
-    }));
-    retain_output_incidents(reply, close);
+    drain.reply = reply;
+    if drain.wake.is_none() {
+        drain.wake = Some(Arc::clone(&history.output_cohort));
+    }
+    drop(history);
+    ClassicTcpSendTimeoutCompletion {
+        cleared_input: close,
+        drain: Some(drain),
+        buffered,
+        terminal,
+        failure: disposition,
+    }
 }
 
 /// Close the canonical TCP Port using its original driver flush disposition.

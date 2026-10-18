@@ -1184,6 +1184,15 @@ impl ClassicSocket {
         }
     }
 
+    pub(crate) fn withdraw_write_interest(&self) -> Option<std::task::Waker> {
+        let mut state = self.selection.lock().expect("classic selection poisoned");
+        Self::withdraw_current_write(&mut state);
+        state
+            .write_wait
+            .as_ref()
+            .and_then(|wait| wait.waker.clone())
+    }
+
     fn withdraw_current_write(state: &mut SocketSelection) {
         state.write_interest = false;
         let current = state.descriptor.0;

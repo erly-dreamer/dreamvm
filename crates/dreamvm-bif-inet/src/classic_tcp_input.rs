@@ -14,6 +14,10 @@ type Notification = Pin<Box<OwnedNotified>>;
 type PassiveFraming = Pin<Box<dyn Future<Output = OwnedMutexGuard<Vec<u8>>> + Send>>;
 type ActivePublication = Pin<Box<dyn Future<Output = (Vec<u8>, bool)> + Send>>;
 
+/// A short loan of the original input buffer, not a selected timeout effect.
+#[doc(hidden)]
+pub struct ClassicTcpTimeoutBuffer(OwnedMutexGuard<Vec<u8>>);
+
 /// Validated CONNECT operands for the original single-token bank.
 #[doc(hidden)]
 pub struct ClassicTcpConnectRequest {
@@ -392,9 +396,89 @@ impl ClassicTcpInput {
         Poll::Ready(true)
     }
 
-    /// Invoke the original busy-send timer against this same current socket.
-    pub fn send_timeout(&self, failure: dreamvm_resources::socket_delivery::PreparedSocketNotice) {
-        crate::resource::classic_send_timeout(&self.inner, failure);
+    /// Lend current input before selecting a potentially closing send timer.
+    /// Pending publication and the original buffer loan keep the same wake.
+    ///
+    /// # Panics
+    /// Panics if the original framing loan is internally missing after admission.
+    pub fn poll_send_timeout_buffer(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<ClassicTcpTimeoutBuffer>> {
+        if !self.inner.tcp_callback.send_timer_at_head()
+            || !crate::resource::send_timeout_closes(&self.inner)
+        {
+            return Poll::Ready(None);
+        }
+        if self.active_publication.is_some() {
+            return Poll::Pending;
+        }
+        if self.passive_framing.is_none() {
+            self.passive_framing = Some(Box::pin(self.inner.recv_buf.clone().lock_owned()));
+        }
+        let buffered = std::task::ready!(
+            self.passive_framing
+                .as_mut()
+                .expect("original timeout input loan")
+                .as_mut()
+                .poll(cx)
+        );
+        self.passive_framing = None;
+        Poll::Ready(Some(ClassicTcpTimeoutBuffer(buffered)))
+    }
+
+    /// Select a multi callback only with its current required input loan.
+    /// Offruntime head retirement cannot consume a newly revealed closing Send.
+    ///
+    /// # Panics
+    /// Panics if the original role or callback mutex is poisoned.
+    pub fn poll_multi_timeout(
+        &self,
+        cx: &mut Context<'_>,
+        buffered: Option<&ClassicTcpTimeoutBuffer>,
+    ) -> Poll<Option<crate::ClassicTcpTimeout>> {
+        let send_ready = buffered.is_some() || !crate::resource::send_timeout_closes(&self.inner);
+        let role = self.inner.role.lock().expect("TCP role mutex poisoned");
+        if !matches!(
+            *role,
+            crate::TcpRole::Connected | crate::TcpRole::MultiAccepting
+        ) {
+            return Poll::Pending;
+        }
+        let selected = self.inner.tcp_callback.poll_multi(cx, send_ready);
+        drop(role);
+        match selected {
+            Poll::Ready(crate::classic_tcp_callback::ClassicTcpMultiPoll::Expired(timeout)) => {
+                Poll::Ready(timeout)
+            }
+            Poll::Ready(crate::classic_tcp_callback::ClassicTcpMultiPoll::InputRequired(wake)) => {
+                if let Some(wake) = wake {
+                    wake.wake();
+                }
+                Poll::Pending
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    /// Commit the actual selected busy-send timeout before publishing effects.
+    ///
+    /// # Panics
+    /// Panics if current timeout-close has no original prepared buffer loan.
+    pub fn prepare_send_timeout(
+        &mut self,
+        timeout: crate::ClassicTcpSendTimeout,
+        buffered: Option<ClassicTcpTimeoutBuffer>,
+    ) -> crate::ClassicTcpSendTimeoutCompletion {
+        let completion = crate::resource::prepare_send_timeout(
+            &self.inner,
+            timeout,
+            buffered.map(|buffer| buffer.0),
+        );
+        if completion.cleared_input() {
+            self.buffer.clear();
+        }
+        completion
     }
 
     /// Observe the current framing budget under the original socket owner.

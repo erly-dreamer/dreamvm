@@ -25,7 +25,7 @@ struct CallbackState {
 
 struct MultiTimer {
     deadline: Arc<tokio::time::Instant>,
-    send: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+    send: Option<ClassicTcpSendTimeout>,
 }
 
 /// Identity of a popped original request timer, independent of wrapped refs.
@@ -38,19 +38,32 @@ pub enum ClassicTcpTimeout {
     /// Complete the request holding this exact timer receipt.
     Request(ClassicTcpTimerKey),
     /// Run the original busy-send callback with its preadmitted Home route.
-    Send(dreamvm_resources::socket_delivery::PreparedSocketNotice),
+    Send(ClassicTcpSendTimeout),
+}
+
+/// Preadmitted effects for the original busy-send callback.
+/// It retains replacement queue storage, never the socket or callback owner.
+#[doc(hidden)]
+pub struct ClassicTcpSendTimeout {
+    pub(crate) failure: dreamvm_resources::socket_delivery::PreparedSocketNotice,
+    pub(crate) replacement: Arc<crate::resource::SocketOutputCohort>,
+}
+
+pub(crate) enum ClassicTcpMultiPoll {
+    Expired(Option<ClassicTcpTimeout>),
+    InputRequired(Option<Waker>),
 }
 
 // Storage custody only. Preparation can outlive another Home admission, so
 // its actual vector slot stays reserved until commit or abandoned preparation.
 pub(crate) struct PreparedClassicSendTimer {
     callback: Arc<ClassicTcpCallback>,
-    notice: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+    timeout: Option<ClassicTcpSendTimeout>,
 }
 
 impl Drop for PreparedClassicSendTimer {
     fn drop(&mut self) {
-        if self.notice.is_some() {
+        if self.timeout.is_some() {
             let mut state = self
                 .callback
                 .state
@@ -79,7 +92,7 @@ impl PreparedClassicSendTimer {
                 index,
                 MultiTimer {
                     deadline: Arc::clone(&deadline),
-                    send: self.notice.take(),
+                    send: self.timeout.take(),
                 },
             );
             if index == 0 {
@@ -323,16 +336,14 @@ impl ClassicTcpCallback {
         drop(state);
         Ok(PreparedClassicSendTimer {
             callback: Arc::clone(self),
-            notice: Some(notice),
+            timeout: Some(ClassicTcpSendTimeout {
+                failure: notice,
+                replacement: Arc::new(crate::resource::SocketOutputCohort::default()),
+            }),
         })
     }
 
-    pub(crate) fn remove_send_timer(
-        &self,
-    ) -> Option<(
-        dreamvm_resources::socket_delivery::PreparedSocketNotice,
-        Option<Waker>,
-    )> {
+    pub(crate) fn remove_send_timer(&self) -> Option<(ClassicTcpSendTimeout, Option<Waker>)> {
         let (notice, wake) = {
             let mut state = self.state.lock().expect("TCP callback mutex poisoned");
             let index = state.multi.iter().position(|entry| entry.send.is_some())?;
@@ -349,13 +360,26 @@ impl ClassicTcpCallback {
         notice.map(|notice| (notice, wake))
     }
 
+    pub(crate) fn send_timer_at_head(&self) -> bool {
+        self.state
+            .lock()
+            .expect("TCP callback mutex poisoned")
+            .multi
+            .first()
+            .is_some_and(|timer| timer.send.is_some())
+    }
+
     /// Poll and remove one original multi entry in the same callback loan.
     /// A concurrent low-water removal cannot replace the alarm between its
     /// readiness check and selection of the actual callback head.
     ///
     /// # Panics
     /// Panics if the callback mutex is poisoned.
-    pub fn poll_multi(&self, cx: &mut Context<'_>) -> Poll<Option<ClassicTcpTimeout>> {
+    pub(crate) fn poll_multi(
+        &self,
+        cx: &mut Context<'_>,
+        send_ready: bool,
+    ) -> Poll<ClassicTcpMultiPoll> {
         let mut state = self.state.lock().expect("TCP callback mutex poisoned");
         match state.alarm.as_mut() {
             Some(alarm) => {
@@ -363,8 +387,18 @@ impl ClassicTcpCallback {
             }
             None => return Poll::Pending,
         }
+        if !send_ready
+            && state
+                .multi
+                .first()
+                .is_some_and(|timer| timer.send.is_some())
+        {
+            // A request head can retire after the lender's non-destructive
+            // peek. Leave the actual alarm and closing Send untouched.
+            return Poll::Ready(ClassicTcpMultiPoll::InputRequired(state.wake.clone()));
+        }
         state.alarm = None;
-        Poll::Ready(pop_multi(&mut state))
+        Poll::Ready(ClassicTcpMultiPoll::Expired(pop_multi(&mut state)))
     }
 
     #[cfg(test)]
@@ -483,6 +517,63 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+
+    #[tokio::test]
+    async fn retired_request_head_cannot_consume_a_send_without_its_input_loan() {
+        let callback = ClassicTcpCallback::new();
+        callback.bind_runtime(&tokio::runtime::Handle::current());
+        let bank_wake = Arc::new(BankWake::default());
+        callback.bind_wake(Waker::from(Arc::clone(&bank_wake)));
+        let registry = Arc::new(
+            dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(
+                dreamvm_term::VmIdentityDomain::new(),
+            ),
+        );
+        let owner = registry.identity_domain().mint_pid(1, 0).unwrap();
+        let port = registry.identity_domain().mint_port(1).unwrap();
+        let failure = registry
+            .prepare_driver_failure_notice(owner, port, 0)
+            .unwrap();
+        let timer = callback.prepare_send_timer(failure).unwrap();
+        if let Some(wake) = timer.commit(0) {
+            wake.wake();
+        }
+        callback.reserve_timers(1).unwrap();
+        let request =
+            callback.multi_timer(tokio::time::Instant::now() - std::time::Duration::from_millis(1));
+        assert!(!callback.send_timer_at_head());
+        // This original receipt can retire offruntime after the lender peeks.
+        drop(request);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            std::future::poll_fn(|cx| callback.poll_alarm(cx)),
+        )
+        .await
+        .unwrap();
+        let deadline = callback.alarm_deadline();
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(ClassicTcpMultiPoll::InputRequired(wake)) =
+            callback.poll_multi(&mut cx, false)
+        else {
+            panic!("the newly revealed closing Send must wait for its input loan");
+        };
+        assert_eq!(callback.alarm_deadline(), deadline);
+        assert!(callback.send_timer_at_head());
+        let before = bank_wake.0.load(std::sync::atomic::Ordering::SeqCst);
+        wake.expect("same original bank wake").wake();
+        assert_eq!(
+            bank_wake.0.load(std::sync::atomic::Ordering::SeqCst),
+            before + 1
+        );
+        let Poll::Ready(ClassicTcpMultiPoll::Expired(Some(ClassicTcpTimeout::Send(timeout)))) =
+            callback.poll_multi(&mut cx, true)
+        else {
+            panic!("the same original callback must complete after input admission");
+        };
+        assert!(callback.alarm_deadline().is_none());
+        drop(timeout);
+        callback.finish_multi();
     }
 
     #[test]

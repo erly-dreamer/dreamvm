@@ -198,6 +198,7 @@ impl PreparedClassicSocketSend {
         };
         drop(history);
         PendingOutputDrain {
+            descriptor_wakes: [None, None],
             retired_timer: None,
             timer_wake: None,
             reply: notice.map(|notice| (notice, result)),
@@ -439,7 +440,7 @@ mod tests {
         let Some(crate::ClassicTcpTimeout::Send(failure)) = inner.tcp_callback.pop_multi() else {
             panic!("the actual busy timer must precede the later request timers");
         };
-        classic_send_timeout(&inner, failure);
+        prepare_send_timeout(&inner, failure, None).finish();
         inner.tcp_callback.finish_multi();
         let replies = registry.drain();
         assert_eq!(replies.len(), 1);
@@ -526,6 +527,113 @@ mod tests {
         assert_eq!(inner.tcp_callback.alarm_deadline(), Some(remaining));
         drop(request);
         assert_eq!(inner.tcp_callback.alarm_deadline(), None);
+    }
+
+    #[tokio::test]
+    async fn borrowed_timeout_close_revokes_old_holders_before_same_socket_reuse() {
+        use std::os::fd::AsRawFd;
+        let (donor, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        donor.set_nonblocking(true).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut peer = tokio::net::UnixStream::from_std(peer).unwrap();
+        let descriptor =
+            crate::socket_descriptor::ClassicSocket::new(donor.as_raw_fd(), (5, 1)).unwrap();
+        let state = SocketState::new(
+            AcceptedStream::External(descriptor),
+            None,
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        )
+        .unwrap();
+        let inner = state.clone_inner();
+        inner
+            .tcp_callback
+            .bind_runtime(&tokio::runtime::Handle::current());
+        let registry = Arc::new(
+            dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(
+                dreamvm_term::VmIdentityDomain::new(),
+            ),
+        );
+        let owner = registry.identity_domain().mint_pid(1, 0).unwrap();
+        let port = registry.identity_domain().mint_port(1).unwrap();
+        let held = inner.write_half.lock().await;
+        let mut first = PreparedClassicSocketSend::prepare(inner.clone(), b"old".to_vec(), false);
+        first.admit_caller(&mut Some(caller_notice(
+            &registry,
+            owner.clone(),
+            port.clone(),
+            1,
+        )));
+        first.publish_callback_effects();
+        assert_eq!(registry.drain().len(), 1);
+        {
+            let mut options = inner.soft_opts.lock().unwrap();
+            options.high_watermark = 1;
+            options.low_watermark = 0;
+            options.send_timeout_close = 1;
+        }
+        let failure = registry
+            .prepare_driver_failure_notice(owner.clone(), port.clone(), 0)
+            .unwrap();
+        let timer = inner.tcp_callback.prepare_send_timer(failure).unwrap();
+        let mut busy = PreparedClassicSocketSend::prepare(inner.clone(), b"stale".to_vec(), false);
+        busy.prepare_timer(Some((timer, 1)));
+        busy.admit_caller(&mut Some(caller_notice(
+            &registry,
+            owner.clone(),
+            port.clone(),
+            2,
+        )));
+        busy.publish_callback_effects();
+        inner.recv_buf.lock().await.extend_from_slice(b"incomplete");
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            std::future::poll_fn(|cx| inner.tcp_callback.poll_alarm(cx)),
+        )
+        .await
+        .unwrap();
+        let Some(crate::ClassicTcpTimeout::Send(timeout)) = inner.tcp_callback.pop_multi() else {
+            panic!("original send timer");
+        };
+        let buffer = Arc::clone(&inner.recv_buf).lock_owned().await;
+        let completion = prepare_send_timeout(&inner, timeout, Some(buffer));
+        assert!(completion.cleared_input());
+        assert!(
+            inner.recv_buf.try_lock().is_err(),
+            "loan stays with original contained effects"
+        );
+        assert_eq!(inner.stats.pending_output_bytes(), 0);
+        assert!(inner.socket_fd.prebound());
+        assert_eq!(inner.socket_fd.as_raw_fd(), donor.as_raw_fd());
+        assert!(!inner.closed.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(*inner.role.lock().unwrap(), TcpRole::Connected);
+        completion.finish();
+        inner.tcp_callback.finish_multi();
+        assert!(inner.recv_buf.try_lock().unwrap().is_empty());
+        assert_eq!(registry.drain().iter().filter(|delivery| matches!(
+            delivery.message,
+            dreamvm_resources::socket_delivery::SocketMessage::InetReply { result: Err(ref error), .. }
+                if error.as_str() == "timeout"
+        )).count(), 1);
+        inner.soft_opts.lock().unwrap().send_timeout_close = 0;
+        let mut next = PreparedClassicSocketSend::prepare(inner.clone(), b"alive".to_vec(), false);
+        next.admit_caller(&mut Some(caller_notice(&registry, owner, port, 3)));
+        next.publish_callback_effects();
+        assert_eq!(registry.drain().len(), 1);
+        busy.settle_current_reply(Err(erly_symbols::Atom::known("closed")));
+        drop((first, busy));
+        assert_eq!(inner.stats.pending_output_bytes(), 5);
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(3), next.finish())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut bytes = [0; 5];
+        tokio::time::timeout(Duration::from_secs(3), peer.read_exact(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&bytes, b"alive");
+        assert_eq!(inner.stats.pending_output_bytes(), 0);
     }
 
     #[tokio::test]

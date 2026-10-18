@@ -2332,3 +2332,14 @@ complete donor cleanup. Timeout-close cohort revocation, other alarm/role
 combinations, FORCE, sendfile and owned descriptor retirement remain open.
 Unused timer preparation retires at the original offloan publication frontier,
 without retaining capacity or notice credits behind blocked payload IO.
+
+The canonical send-timeout callback now preadmits replacement output-cohort
+storage without retaining its socket. The original lender borrows its current
+input buffer without clearing it; only an actually selected closing Send clears
+that buffer and initialized scratch. Current history, role and selection commit
+queue revocation and current interest withdrawal together. PREBOUND retains its
+original descriptor, Connected role and halves; native Resource close is
+unchanged. The bank marks its retained input discarded before the callback's
+original buffer unlock, notices and wakes retire under independent containment.
+The original timeout-close differential still needs its actual after result;
+owned descriptor absence and other pending-role combinations remain open.

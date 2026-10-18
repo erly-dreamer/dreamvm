@@ -938,8 +938,24 @@ impl PreparedClassicOperationWork {
         }
         let role = input.current_role();
         let multi = matches!(role, TcpRole::MultiAccepting | TcpRole::Connected);
+        let timeout_buffer = if multi {
+            if self
+                .operations
+                .tcp_callback
+                .poll_alarm(&mut context)
+                .is_pending()
+            {
+                return false;
+            }
+            match input.poll_send_timeout_buffer(&mut context) {
+                Poll::Ready(buffered) => buffered,
+                Poll::Pending => return false,
+            }
+        } else {
+            None
+        };
         let multi_timeout = if multi {
-            match self.operations.tcp_callback.poll_multi(&mut context) {
+            match input.poll_multi_timeout(&mut context, timeout_buffer.as_ref()) {
                 Poll::Ready(timeout) => timeout,
                 Poll::Pending => return false,
             }
@@ -977,12 +993,16 @@ impl PreparedClassicOperationWork {
         }
         let key = if multi {
             match multi_timeout {
-                Some(dreamvm_bif_inet::ClassicTcpTimeout::Send(notice)) => {
+                Some(dreamvm_bif_inet::ClassicTcpTimeout::Send(timeout)) => {
+                    let completion = input.prepare_send_timeout(timeout, timeout_buffer);
+                    if completion.cleared_input() {
+                        self.operations.tcp_input_event = None;
+                    }
                     let mut incident = None;
                     PortTable::retain_first_incident(
                         &mut incident,
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            input.send_timeout(notice)
+                            completion.finish()
                         })),
                     );
                     PortTable::retain_first_incident(
@@ -996,7 +1016,10 @@ impl PreparedClassicOperationWork {
                     }
                     return true;
                 }
-                Some(dreamvm_bif_inet::ClassicTcpTimeout::Request(key)) => Some(key),
+                Some(dreamvm_bif_inet::ClassicTcpTimeout::Request(key)) => {
+                    drop(timeout_buffer);
+                    Some(key)
+                }
                 None => return false,
             }
         } else {

@@ -1179,3 +1179,12 @@ runtime and the original bounded bank nomination path. Busy entries carry the
 original preadmitted Home failure route, not a socket or another caller owner.
 Stopped-bank retirement independently releases retained timer notices and the
 current caller after the callback loan ends.
+
+A closing send timer uses the same lender's non-destructive buffer loan before
+atomic callback selection. Offruntime request-head retirement can reveal a Send
+after that peek; without the required loan, the actual callback leaves both
+alarm and head intact and nominates the same bank after its role guard ends.
+This adds no timer or pending callback queue. A selected close marks the bank's
+old raw input discarded before the original completion publishes any wake or
+notice. Its preadmitted queue replacement uses the same history-fenced clear
+body as FDOPEN and terminal retirement.

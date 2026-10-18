@@ -91,14 +91,15 @@ mod classic_tcp_input;
 pub use classic_descriptor_control::PreparedClassicDescriptorControl;
 #[doc(hidden)]
 pub use classic_tcp_callback::{
-    ClassicTcpCallback, ClassicTcpTimeout, ClassicTcpTimer, ClassicTcpTimerKey,
+    ClassicTcpCallback, ClassicTcpSendTimeout, ClassicTcpTimeout, ClassicTcpTimer,
+    ClassicTcpTimerKey,
 };
 pub use classic_tcp_input::{
     ClassicTcpConnectRequest, ClassicTcpInput, ClassicTcpInputEvent, ClassicTcpOutputCompletion,
-    ClassicTcpOutputEvent,
+    ClassicTcpOutputEvent, ClassicTcpTimeoutBuffer,
 };
 #[doc(hidden)]
-pub use resource::TcpRole;
+pub use resource::{ClassicTcpSendTimeoutCompletion, TcpRole};
 mod classic_error;
 #[doc(hidden)]
 pub use classic_error::classic_error_atom;
