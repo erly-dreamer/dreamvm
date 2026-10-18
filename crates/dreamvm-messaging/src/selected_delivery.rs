@@ -1155,8 +1155,6 @@ impl EnvelopeProbe {
             }
             let down = tag.as_ref().unwrap().as_str() == "nodedown";
             if arity == 3 {
-                // Node metadata can retain one arbitrary nodedown reason.
-                roles.reserve_exact(1)?;
                 return Ok(SelectedEnvelopePlan::Metadata(SelectedMetadata::new(
                     MetadataKind::Node {
                         node,
@@ -1380,6 +1378,8 @@ impl EnvelopeProbe {
             }
             let down = tag.as_ref().unwrap().as_str() == "nodedown";
             if arity == 3 {
+                // Node metadata can retain one arbitrary nodedown reason.
+                roles.reserve_exact(1)?;
                 return Ok(SelectedEnvelopePlan::Metadata(SelectedMetadata::new(
                     MetadataKind::Node {
                         node,
