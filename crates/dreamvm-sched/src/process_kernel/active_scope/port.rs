@@ -1722,8 +1722,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 Err(_) => return RunningResidentMaterialization::Retry(pending),
             };
-        let domain = admission.identity_domain().clone();
-        let trace_port = admission.port().clone();
         let mut trace_sessions = self.vm_registries.map(|vm| {
             vm.trace
                 .write()
@@ -1736,9 +1734,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .as_ref()
             .is_some_and(|sessions| sessions.has_selected_new_port_trace())
         {
-            let identity =
-                dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&trace_port, &domain)
-                    .expect("original classic table VM qualification");
+            let identity = dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(
+                admission.port(),
+                admission.identity_domain(),
+            )
+            .expect("original classic table VM qualification");
             let birth = match trace_sessions
                 .as_mut()
                 .expect("original trace guard")
@@ -1757,15 +1757,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     drop(trace_sessions);
                     return RunningResidentMaterialization::Retry(pending);
                 };
-                let owner = owner.clone();
                 let driver = erly_symbols::Atom::known(driver);
                 match prepare_selected_port_lifecycle_trace(
                     self.context.state,
                     table,
-                    &trace_port,
+                    admission.port(),
                     birth.routes(),
                     SelectedPortLifecycleTrace::Open {
-                        owner: &owner,
+                        owner,
                         driver: &driver,
                     },
                     self.tracer_scheduler_id,
@@ -1784,15 +1783,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let (owner, _) = admission
                     .trace_open_metadata()
                     .expect("original Open metadata qualified");
-                let owner = owner.clone();
                 match prepare_selected_port_lifecycle_trace(
                     self.context.state,
                     table,
-                    &trace_port,
+                    admission.port(),
                     birth.routes(),
                     SelectedPortLifecycleTrace::Process {
                         operation: &erly_symbols::Atom::known("getting_linked"),
-                        peer: &owner,
+                        peer: owner,
                     },
                     self.tracer_scheduler_id,
                     self.host_op_router.map(|router| router.senders.as_slice()),
