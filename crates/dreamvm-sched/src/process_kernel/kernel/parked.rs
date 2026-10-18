@@ -1839,7 +1839,7 @@ impl ProcessKernel {
         let term_lease = state.term_domain_lease();
         let atom_table = state.arc_atom_table();
         let registered_name = state.registered_name(pid);
-        let local_node = state.local_node().clone();
+        let local_node = state.local_node();
         let source_preparation =
             lease.with_taskless_gc_scope(|process, mut heap_scope, store_roots| {
                 let Some(items) = process
@@ -2117,7 +2117,7 @@ impl ProcessKernel {
         let term_lease = state.term_domain_lease();
         let atom_table = state.arc_atom_table();
         let registered_name = state.registered_name(pid);
-        let local_node = state.local_node().clone();
+        let local_node = state.local_node();
         let transaction = lease
             .with_active_beam(
                 |scope| -> Result<_, SelectedIntrospectTargetBuildFailure> {

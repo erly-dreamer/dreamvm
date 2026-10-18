@@ -211,7 +211,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
         pins.extend(process_pins);
         let registered_name = self.context.state.registered_name(&process_snapshot.pid);
-        let local_node = self.context.state.local_node().clone();
+        let local_node = self.context.state.local_node();
         let display_output = matches!(items, dreamvm_resources::IntrospectItems::ProcessDisplay)
             .then(|| std::mem::take(&mut execution_snapshot.backtrace));
         let plan = if display_output.is_some() {
