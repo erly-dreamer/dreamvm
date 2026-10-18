@@ -210,7 +210,7 @@ fn retire_transport(
     let mut acknowledged = false;
     loop {
         runtime.block_on(tokio::task::yield_now());
-        let result = scheduler.run_one();
+        let _ = scheduler.run_one();
         for request in dreamvm_bif_erlang::drain_net_kernel_stop_requests(&queue) {
             assert!(!acknowledged, "one original child retires transport once");
             // The child publishes this request only after its producer fence.
@@ -218,7 +218,9 @@ fn retire_transport(
             request.reply.send(Ok(())).expect("original stop receipt");
             acknowledged = true;
         }
-        if matches!(result, RunResult::Exited(ref pid, _, _) if pid == child) {
+        // Native terminal ingress retires the resident directly; it does not
+        // report the BEAM caller's RunResult::Exited observation.
+        if !scheduler.test_contains_resident(child) {
             assert!(
                 acknowledged,
                 "child completion follows transport retirement"
@@ -227,7 +229,8 @@ fn retire_transport(
         }
         assert!(
             Instant::now() < deadline,
-            "original transport did not retire"
+            "original transport did not retire (acknowledged {acknowledged}, resident {:?})",
+            scheduler.test_with_resident(child, |process| process.status.clone())
         );
     }
 }
