@@ -155,6 +155,30 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   (`SEND_YIELD_RETURN` -> `ERTS_BIF_PREP_YIELD_RETURN`), so only the
   nothing-was-sent answer duplicates the event.
 
+## Classic TCP descriptor replacement and CONNECT
+
+- **Audit:** does an output-ready callback after FDOPEN belong to the current
+  descriptor, and does a successful CONNECT reply prove it has a peer?
+- **Mechanism:** OTP 29.0.5 FDOPEN replaces the current descriptor without
+  withdrawing previously selected events. In Connecting state, ready_output
+  checks SO_ERROR on the current descriptor without comparing the event's
+  descriptor or requiring peername to succeed. An old writable event can
+  therefore complete the original CONNECT token with `ok` while peername on
+  the current descriptor still returns `enotconn`.
+- **Mitigation:** retain actual selected events across replacement and dispatch
+  their callbacks through the current driver state. Do not reinterpret a
+  successful callback by adding a peername check. A queued TCP write alone is
+  not a stable unready witness: acknowledgements can make it writable before
+  the remote application reads.
+- **Authority:** pinned OTP 29.0.5 `inet_drv.c`, `inet_ctl_fdopen`,
+  `tcp_inet_output`'s Connecting branch, and `tcp_inet_timeout`.
+- **Test:** `classic_descriptor_lifecycle:connect_output/0` uses a bounded Unix
+  stream write and varies only whether its peer drains it. A fresh IPv4
+  CONNECT on the same Port times out with the old event unready, but returns
+  `ok` with peername still `enotconn` when that old event becomes writable.
+  Cleanup restores the donor before retiring the Port and checks donor
+  survival independently of queued-output flushing.
+
 ## Modern socket counters
 
 ### AF_LOCAL descriptors appear under `num_dinet6` in OTP 29.0.1
