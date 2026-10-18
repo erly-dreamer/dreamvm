@@ -1,10 +1,11 @@
-//! A yielded slice continues inside the open slot and always spends budget.
+//! A yielded slice continues inside the open slot and keeps spending budget.
 //!
 //! The real `lists:reverse/1` provider yields many bounded slices. This law
 //! rewrites each yielded step to report no work, as a continuation that made
 //! progress without a charge would, and runs the process: it must keep one slot
-//! across every resumed slice, and the interpreter's budget must fall at every
-//! resumed slice, so a continuation that reports nothing cannot spin the slot.
+//! across every resumed slice, and the interpreter's budget must fall at least
+//! every second slice, so a continuation that reports nothing cannot spin the
+//! slot.
 use super::*;
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifStep, YieldingResumeContext, YieldingResumeFailure,
@@ -62,7 +63,7 @@ pub(super) fn resume_reporting_no_work(
 }
 
 #[test]
-fn a_yielded_slice_continues_in_the_slot_and_charges_at_least_one_reduction() {
+fn a_yielded_slice_continues_in_the_slot_and_spends_budget_every_second_slice() {
     use erly_etf::Term;
     std::thread::Builder::new()
         .stack_size(crate::BEAM_INTERP_STACK_SIZE)
@@ -141,9 +142,13 @@ fn a_yielded_slice_continues_in_the_slot_and_charges_at_least_one_reduction() {
                 fcalls.len()
             );
             assert!(
-                fcalls.windows(2).all(|pair| pair[1] < pair[0]),
-                "a new slot would restart the budget; every resumed slice must start with \
-                 less than the last: {fcalls:?}"
+                fcalls.windows(2).all(|pair| pair[1] <= pair[0]),
+                "a new slot would restart the budget: {fcalls:?}"
+            );
+            assert!(
+                fcalls.windows(3).all(|run| run[2] < run[0]),
+                "a continuation that reports no work gets one free slice, then spends \
+                 budget on each: {fcalls:?}"
             );
         })
         .unwrap()

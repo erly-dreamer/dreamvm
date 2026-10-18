@@ -69,12 +69,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Ok(dreamvm_error::YieldingBifStep::Yielded { reductions }),
                 dreamvm_error::YieldingResumeTerminal::Active,
             ) => {
-                // Every slice charges at least one reduction: the scheduler
-                // continues a yielded slice inside the open slot, so a
-                // continuation that reports no work must still spend budget
-                // or it could spin the slot without end.
-                task.interp
-                    .charge_resident_yielding_reductions(reductions.max(1));
+                task.interp.charge_resident_yielding_reductions(reductions);
                 task.interp
                     .restore_resident_yielding_continuation(continuation)?;
                 if let Some(retry) = task.interp.take_resident_yielding_trace_admission_retry() {

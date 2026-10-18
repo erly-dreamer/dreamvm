@@ -10,12 +10,14 @@ slice.
 - `run_one_slot` continues the `RunningYieldingSlice::Yielded` arm while
   `fcalls > 0`. The signal check at the top of the in-slot loop still runs
   before every resume.
-- `resume_running_yielding_bif` charges at least one reduction for a yielded
-  slice, so a continuation that reports no work cannot spin a slot.
+- A continuation that reports no work for two consecutive slices spends one
+  reduction on each further slice, so it cannot spin a slot. The first
+  no-work slice is free: OTP charges nothing for `erlang:phash2/2` on a small
+  term, and the reduction-model differential pins that row.
 - Tests: `dream_yielding_bif_slot_exit_diff` (slot openings against OTP, a kill
   during a long `maps:from_list/1`, a second process making progress) and the
-  scheduler law `yielding_slice_tests` (the budget falls at every resumed slice
-  within one slot; red with the arm change reverted). Four oracle tests that
+  scheduler law `yielding_slice_tests` (the budget falls at least every second
+  resumed slice within one slot; red with the arm change reverted). Four oracle tests that
   inspect a parked continuation between slices use the test-observability seam
   `test_surrender_slot_per_yielded_slice`.
 

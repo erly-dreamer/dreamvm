@@ -2343,10 +2343,11 @@ one `YieldingResumeContext` to a destination that validates the interpreter's
 generational root slab, admits the complete running `RootInventory`, and
 publishes map steps, builds, returns, guard branches, or exceptions through the
 existing resident partitions. One continuation slice runs per entry. Its
-reported reductions are charged once, with a floor of one reduction per slice.
-A yielded continuation is restored and resumed in the same slot while the slot
+reported reductions are charged once. A yielded continuation is restored and resumed in the same slot while the slot
 has reductions left, as a trapping BIF re-enters in OTP, and is requeued when
-the budget is spent; pending signals are serviced between slices. A completed
+the budget is spent; pending signals are serviced between slices. A
+continuation's first slice that reports no work is free, and each further
+consecutive one spends a reduction, so no continuation can spin a slot. A completed
 continuation is retired before dispatcher replay.
 Both running-trace scheduling edges project the same retained BIF origin.
 Ordinary suspended calls report their original export; inline opcode work

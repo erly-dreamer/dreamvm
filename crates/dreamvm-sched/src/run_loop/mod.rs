@@ -6823,6 +6823,8 @@ impl Scheduler {
                 // owner-aware process-exit calls below.
 
                 let mut operand_materialization_elapsed = std::time::Duration::ZERO;
+                // Consecutive yielded BIF slices that charged no reduction.
+                let mut uncharged_yielded_slices = 0_u32;
 
                 gc_retry_seat = Some(match task.pending_post_dispatch_gc.take() {
                     Some(seat) => seat,
@@ -7399,6 +7401,7 @@ impl Scheduler {
                         }
                         if task.interp.has_resident_yielding_bif() {
                             let resume_start = slot_timing_on.then(std::time::Instant::now);
+                            let fcalls_before_slice = task.interp.fcalls;
                             let yielding_slice = {
                                 let _attribution = ProcessSlotAttributionGuard::install(
                                     slot.async_bif_vm_state,
@@ -7410,9 +7413,30 @@ impl Scheduler {
                                     slot.env,
                                 )
                             };
+                            if !matches!(
+                                yielding_slice,
+                                Ok(crate::process_kernel::RunningYieldingSlice::Yielded)
+                            ) {
+                                // The streak belongs to one continuation.
+                                uncharged_yielded_slices = 0;
+                            }
                             match yielding_slice {
                                 Ok(crate::process_kernel::RunningYieldingSlice::Yielded) => {
                                     let elapsed = resume_start.map(|start| start.elapsed());
+                                    // A slice may report no work (a hash that
+                                    // decides before its first event). One such
+                                    // slice is free, as in OTP; every further
+                                    // consecutive one spends a reduction, so a
+                                    // continuation that makes no charged progress
+                                    // cannot spin the slot.
+                                    if task.interp.fcalls < fcalls_before_slice {
+                                        uncharged_yielded_slices = 0;
+                                    } else {
+                                        uncharged_yielded_slices += 1;
+                                        if uncharged_yielded_slices > 1 {
+                                            task.interp.charge_resident_yielding_reductions(1);
+                                        }
+                                    }
                                     if task.interp.fcalls > 0 && !surrender_slot_per_yielded_slice() {
                                         // One bounded slice is done, not the slot:
                                         // a yielding BIF traps only when it runs
