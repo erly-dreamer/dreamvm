@@ -765,6 +765,20 @@ impl BifTable {
         ))
     }
 
+    /// Exclude the entry baseline from an ordinary canonical BIF declaration.
+    ///
+    /// The authored call instruction owns that entry. Continuation/body work
+    /// is charged separately, and custom providers retain their full declared
+    /// cost. Fixed BIF opcodes do not use this external-call policy.
+    #[doc(hidden)]
+    pub fn external_call_body_cost(&self, bif: BifRef, declared: u32) -> u32 {
+        if self.saved_call_dispatch(bif) == Some(SavedCallDispatch::Ordinary) {
+            declared.saturating_sub(1)
+        } else {
+            declared
+        }
+    }
+
     /// Return `true` if `bif` may return a
     /// [`TrapFuture`](dreamvm_bif_traits::NativeOutcome::TrapFuture), parking
     /// the calling process until asynchronous work completes.

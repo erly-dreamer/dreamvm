@@ -1522,6 +1522,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .reduction_cost(bif, args)
                 .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
         };
+        let raw_cost = if matches!(
+            site,
+            ResidentStatelessBifSite::CallExt | ResidentStatelessBifSite::CallExtOnly
+        ) {
+            table.external_call_body_cost(bif, raw_cost)
+        } else {
+            raw_cost
+        };
         let scaled = raw_cost
             .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
             .checked_div(P::COST_MULTIPLIER_DENOMINATOR)

@@ -9707,7 +9707,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let cost = if semantic_continuation {
                 0
             } else {
-                retained_binary_match_debit.unwrap_or_else(|| P::CostModel::cost(instr))
+                retained_binary_match_debit
+                    .unwrap_or_else(|| self.selected_instruction_cost(instr, &module_arc, ip))
             };
             fcalls = fcalls.saturating_sub(cost as i32);
             steps = steps.saturating_add(1);
@@ -15161,6 +15162,121 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // owns Terms and cannot serve as a resident fallback.
             None
         }
+    }
+
+    /// Select only the entry debit of an already named canonical light BIF.
+    /// This pure peek admits no callable generation, load, callback or effect.
+    /// Actual dispatch retains all of its ordinary validation and errors.
+    fn selected_instruction_cost(
+        &self,
+        instruction: &Instruction,
+        owner: &ExecutionModuleDispatchBorrow,
+        ip: usize,
+    ) -> u32 {
+        let ordinary = P::CostModel::cost(instruction);
+        if ordinary == 0 {
+            return ordinary;
+        }
+        if matches!(instruction, Instruction::Send) {
+            return if self.process.save_calls_depth.is_some() {
+                0
+            } else {
+                ordinary
+            };
+        }
+        if !matches!(
+            instruction,
+            Instruction::CallExt { .. }
+                | Instruction::CallExtOnly { .. }
+                | Instruction::Apply { .. }
+                | Instruction::ApplyLast { .. }
+                | Instruction::CallFun { .. }
+                | Instruction::CallFunLast { .. }
+                | Instruction::CallFun2 { .. }
+                | Instruction::CallFun2Last { .. }
+        ) {
+            return ordinary;
+        }
+        let direct = matches!(
+            instruction,
+            Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
+        );
+        if direct && self.process.save_calls_depth.is_none() {
+            return ordinary;
+        }
+        let target = self
+            .process
+            .resident_stateless_bif
+            .as_ref()
+            .and_then(|holder| {
+                if holder.resume_ip != ip || !holder.owner.same_dispatch_owner(owner) {
+                    return None;
+                }
+                match holder.target {
+                    ResidentBifTarget::Stateless(bif)
+                    | ResidentBifTarget::ProcessDictionary { bif, .. } => Some(bif),
+                    _ => None,
+                }
+            })
+            .or_else(|| match instruction {
+                Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => {
+                    dest.bif_ref().or_else(|| {
+                        self.bif_table.resolve_bif(
+                            owner.atom(dest.module).atom(),
+                            owner.atom(dest.function).atom(),
+                            dest.arity,
+                        )
+                    })
+                }
+                Instruction::Apply { arity } | Instruction::ApplyLast { arity, .. } => {
+                    let (module, function) =
+                        self.project_selected_apply_target(*arity as usize).ok()??;
+                    self.bif_table
+                        .resolve_bif(module.atom(), function.atom(), *arity)
+                }
+                Instruction::CallFun { arity } | Instruction::CallFunLast { arity, .. } => {
+                    let word = *self.process.x_regs.get(*arity as usize)?;
+                    self.external_fun_entry_bif(word, *arity)
+                }
+                Instruction::CallFun2 { arity, fun_reg }
+                | Instruction::CallFun2Last { arity, fun_reg, .. } => {
+                    let word = match fun_reg {
+                        Register::X(index) => *self.process.x_regs.get(usize::from(*index))?,
+                        Register::Y(index) => {
+                            let offset = self.process.y_top.checked_sub(usize::from(*index) + 1)?;
+                            *self.process.y_stack.get(offset)?
+                        }
+                    };
+                    self.external_fun_entry_bif(word, *arity)
+                }
+                _ => None,
+            });
+        if target.and_then(|bif| self.bif_table.saved_call_dispatch(bif))
+            == Some(dreamvm_bif_erlang::SavedCallDispatch::Ordinary)
+        {
+            0
+        } else {
+            ordinary
+        }
+    }
+
+    fn external_fun_entry_bif(&self, word: ProcessWord, arity: u32) -> Option<BifRef> {
+        let terms = self.proc_ctx.as_ref()?.term_context?;
+        with_selected_resident_term(terms, word, |term| {
+            let metadata = term.fun_metadata().map_err(|_| ())?;
+            Ok(metadata.and_then(|metadata| {
+                if metadata.kind() != dreamvm_term::FunKind::External || metadata.arity() != arity {
+                    return None;
+                }
+                self.bif_table.resolve_bif(
+                    metadata.module().atom(),
+                    metadata.function().atom(),
+                    arity,
+                )
+            }))
+        })
+        .ok()
+        .flatten()
     }
 
     fn project_selected_apply_target(
