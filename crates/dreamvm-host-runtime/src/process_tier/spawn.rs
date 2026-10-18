@@ -413,9 +413,8 @@ pub(crate) fn async_spawn_factory(
                 trap_exit,
                 "async",
             )?;
-            let pid = seat.pid().clone();
-            let task_pid = pid.clone();
-            let task_latch = latch.clone();
+            let task_pid = seat.pid().clone();
+            let task_latch = latch;
             let service = registration.as_ref().map_or_else(
                 || "async process".to_owned(),
                 |name| name.as_str().to_owned(),
@@ -549,7 +548,7 @@ pub(crate) fn thread_spawn_factory(
                 trap_exit,
                 "thread",
             )?;
-            let pid = seat.pid().clone();
+            let thread_pid = seat.pid().clone();
             let service = registration.as_ref().map_or_else(
                 || "dreamvm-native-thread".to_owned(),
                 |name| name.as_str().to_owned(),
@@ -562,8 +561,7 @@ pub(crate) fn thread_spawn_factory(
                     ),
                 }));
             }
-            let thread_pid = pid.clone();
-            let thread_latch = latch.clone();
+            let thread_latch = latch;
             let spawned = std::thread::Builder::new()
                 .name(service.clone())
                 .spawn(move || {
