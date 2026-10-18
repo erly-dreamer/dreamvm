@@ -1371,7 +1371,7 @@ async fn terminate_surviving_children(
             let Ok(etf) = supervisor_mailbox_to_etf(dream_term) else {
                 continue;
             };
-            let Some(SubstrateEvent::MonitorDown { target, .. }) = decode_supervisor_event(&etf)
+            let Some(SubstrateEvent::MonitorDown { target, .. }) = decode_supervisor_event(etf)
             else {
                 continue;
             };
@@ -1399,8 +1399,8 @@ fn supervisor_mailbox_to_etf(
 /// dispatches on: a `{'DOWN', Ref, process, Object, Reason}` child-exit signal
 /// (the monitor the supervisor installed on each child) -> `MonitorDown`, or a
 /// trapped `{'EXIT', From, Reason}` -> `Exit`. Anything else is ignored.
-fn decode_supervisor_event(etf: &EtfTerm) -> Option<SubstrateEvent> {
-    let EtfTerm::Tuple(els) = etf else {
+fn decode_supervisor_event(mut etf: EtfTerm) -> Option<SubstrateEvent> {
+    let EtfTerm::Tuple(els) = &mut etf else {
         return None;
     };
     match (els.first(), els.len()) {
@@ -1409,19 +1409,23 @@ fn decode_supervisor_event(etf: &EtfTerm) -> Option<SubstrateEvent> {
                 return None;
             };
             let target = try_from_down_object(&els[3])?;
+            let ref_ = ref_.clone();
+            let reason = std::mem::replace(&mut els[4], EtfTerm::Nil);
             Some(SubstrateEvent::MonitorDown {
-                ref_: ref_.clone(),
+                ref_,
                 target,
-                reason: els[4].clone(),
+                reason,
             })
         }
         (Some(EtfTerm::Atom(tag)), 3) if tag.as_str() == "EXIT" => {
             let EtfTerm::Pid(from) = &els[1] else {
                 return None;
             };
+            let from = from.clone();
+            let reason = std::mem::replace(&mut els[2], EtfTerm::Nil);
             Some(SubstrateEvent::Exit {
-                from: from.clone(),
-                reason: els[2].clone(),
+                from,
+                reason,
             })
         }
         _ => None,
@@ -1686,7 +1690,7 @@ async fn drive(
         let Ok(etf) = supervisor_mailbox_to_etf(dream_term) else {
             continue;
         };
-        let Some(event) = decode_supervisor_event(&etf) else {
+        let Some(event) = decode_supervisor_event(etf) else {
             continue;
         };
 
