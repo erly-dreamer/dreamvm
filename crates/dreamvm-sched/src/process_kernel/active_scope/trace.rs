@@ -107,7 +107,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .process_mut()
             .take_selected_receive_trace_holder()
             .expect("one observed receive trace remains installed");
-        let tracee = resident.process().pid.clone();
         let mut deliveries = Vec::new();
         if deliveries.try_reserve_exact(holder.routes.len()).is_err() {
             resident
@@ -140,7 +139,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .as_ref()
                 .expect("a receive trace owns its copied message")
                 .clone();
-            match delivery_route.prepare_receive_trace(message, tracee.clone(), timestamp) {
+            match delivery_route.prepare_receive_trace(
+                message,
+                resident.process().pid.clone(),
+                timestamp,
+            ) {
                 Ok(delivery) => deliveries.push(delivery),
                 Err(failure) => {
                     drop(failure.into_recipe());

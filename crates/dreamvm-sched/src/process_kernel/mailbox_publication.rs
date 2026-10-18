@@ -290,7 +290,6 @@ pub(crate) fn prepare_selected_receive_trace_batch(
     let holder = process
         .selected_receive_trace_holder()
         .expect("one copied receive holder remains installed");
-    let tracee = process.pid.clone();
     let mut routes = Vec::new();
     if routes.try_reserve_exact(holder.routes.len()).is_err() {
         return SelectedReceiveTracePreparation::Pending;
@@ -360,7 +359,7 @@ pub(crate) fn prepare_selected_receive_trace_batch(
                     state.clone(),
                     dreamvm_process::ResidentSendTraceRecipe::receive(
                         message.clone(),
-                        tracee.clone(),
+                        process.pid.clone(),
                         timestamp,
                     )
                     .with_match_spec_result(result.clone())
@@ -373,7 +372,7 @@ pub(crate) fn prepare_selected_receive_trace_batch(
         }
         let destination = match selected_builtin_tracer_destination(
             &route.destination,
-            Some(&tracee),
+            Some(&process.pid),
             port_table,
         ) {
             Ok(Some(destination)) => destination,
@@ -390,7 +389,7 @@ pub(crate) fn prepare_selected_receive_trace_batch(
                 match delivery_route.prepare_send_trace(
                     dreamvm_process::ResidentSendTraceRecipe::receive(
                         message.clone(),
-                        tracee.clone(),
+                        process.pid.clone(),
                         timestamp,
                     )
                     .with_match_spec_result(result.clone()),
@@ -410,7 +409,7 @@ pub(crate) fn prepare_selected_receive_trace_batch(
                         port,
                         dreamvm_process::ResidentSendTraceRecipe::receive(
                             message.clone(),
-                            tracee.clone(),
+                            process.pid.clone(),
                             timestamp,
                         )
                         .with_match_spec_result(result.clone())
