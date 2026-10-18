@@ -2350,6 +2350,9 @@ shutdown error and input terminal publication. Active timeout-close emits that
 notice once across repeated callbacks. With exit-on-close enabled, the original
 prepared close unlinks the connected owner while preserving its monitor DOWN
 and the normal exit to independently linked observers. Native terminal neighbors
-retain their original EOF and error behavior. Owned descriptor absence and
-deferred-close ownership transfer and other pending-role and active/exit
-combinations remain unqualified.
+retain their original EOF and error behavior. The original scheduler close
+accepts its connected owner and surviving graph before publishing Closed, so
+an independently admitted controlling-process grant cannot retarget the
+accepted terminal. Descriptor-only closure keeps the original Live graph.
+Owned descriptor absence and other pending-role and active/exit combinations
+remain unqualified.

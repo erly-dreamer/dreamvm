@@ -5951,9 +5951,22 @@ A TCP driver terminal retains its original closed-notice receipt at the
 Home FIFO head. The existing socket notice queue orders inet_reply before
 tcp_closed, and survives reader deregistration. The recipient acknowledges
 the same receipt only after ordered mailbox source admission or exact
-recipient absence. Canonical close and its monitor DOWN publication wait
-for that acknowledgement. Capacity refusal retains the original queue
-credit and receipt; later retries cannot emit another closed notice.
+recipient absence. Terminal close first preadmits its original fanout and
+Closed notice, then validates the current connected owner and surviving links
+under the same live-row lock used by a selected target grant. That acceptance
+withdraws canonical membership and carries its one original Closing token into
+the existing cold close header. Trace, link, monitor DOWN and resource callbacks
+wait there for the exact Closed receipt. A pending target grant can no longer
+retarget an accepted exit while notice publication is refused.
+
+Capacity refusal retains the original unpublished notice credit and receipt.
+If an ownership grant wins before acceptance, the stale unpublished recipient
+retires outside table and registry loans and the same failure prepares the
+current recipient without repeating its socket callback. Descriptor-only close
+authors no Closing frontier: its original receipt still fences later Home
+operations while independent ownership transfer remains available. The actual
+grant control also checks stale preparation and delayed physical retirement;
+abandoned accepted headers retain the existing contained cleanup path.
 
 Driver failure drain selects the actual original Port-table home, independently
 of the one-based scheduler ID and the controlling process's current home. The

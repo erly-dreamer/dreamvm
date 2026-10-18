@@ -1172,7 +1172,17 @@ reuse of the same Port and donor without its discarded logical tail. The active
 borrowed control qualifies once-only closed notification and the exit-on-close
 split: descriptor reuse when disabled, or normal Port exit with connected-owner
 unlink and surviving observer links when enabled. Both retain donor ownership.
-Other shared-alarm, pending-input and active/exit combinations remain unqualified.
+
+Driver exit validates its prepared connected owner and surviving links under
+the same live-row mutex used by a selected ownership grant. Acceptance moves
+that row to Closing and carries its sole retirement token through the original
+canonical close, without a second withdrawal. The existing cold close header
+retains resource callbacks and fanout until the original Closed receipt settles.
+A stale owner or graph leaves the preparation uncommitted; the original failure
+refreshes its unpublished recipient without repeating the socket callback.
+The real grant control covers terminal refusal, descriptor-only transfer and
+stale preparation without resource closure. Other shared-alarm, pending-input
+and active/exit combinations remain unqualified.
 
 Finite canonical requests now retain a move-only receipt to their actual
 callback-owned deadline entry. Multi entries are ordered independently of

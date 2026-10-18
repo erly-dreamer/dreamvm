@@ -233,6 +233,10 @@ Port. With `exit_on_close` disabled, the borrowed descriptor and connected state
 remain usable. With it enabled, the Port exits normally: its connected owner
 receives monitor `DOWN` without a linked `EXIT`, while other linked processes
 receive the normal exit. The queued tail is discarded and the donor stays open.
+A terminal close fixes the connected recipient before publishing its closed
+notice. An ownership transfer already waiting at another process cannot
+retarget that accepted exit. When the timeout leaves the Port open, ownership
+can still transfer.
 
 A retained old writable event can complete CONNECT against the current
 FDOPEN descriptor. This can report `ok` even when `peername` still reports
