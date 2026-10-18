@@ -126,3 +126,11 @@ fn shared_map_binary_shell_retains_original_age_and_identity() {
         "{{128,0},{0,128},{0,128},{0,128},{true,true,1024,40,41}}",
     );
 }
+
+#[test]
+fn copied_map_binary_shells_retain_distinct_source_identities() {
+    compare_entry(
+        "copied_map_aliases",
+        "{{true,true,true,true,true},{false,false,false,true,true}}",
+    );
+}

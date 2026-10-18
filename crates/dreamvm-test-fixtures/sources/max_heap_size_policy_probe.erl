@@ -9,7 +9,8 @@
 -module(max_heap_size_policy_probe).
 -export([live/0, churn/0, retain/1, churn_loop/1,
          sequence_boundaries/0, boundary_churn_loop/2,
-         integer_identity/0, rebuild_integer/1, shared_map_binary_age/0]).
+         integer_identity/0, rebuild_integer/1, shared_map_binary_age/0,
+         copied_map_aliases/0]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -187,3 +188,33 @@ map_age_base() ->
       27 => 27, 28 => 28, 29 => 29, 30 => 30, 31 => 31,
       32 => 32, 33 => 33, 34 => 34, 35 => 35, 36 => 36,
       37 => 37, 38 => 38, 39 => 39}.
+
+%% A local send copies these binary shells apart. Preserve that source-copy
+%% distinction while reusing each received shell across later local updates.
+copied_map_aliases() ->
+    Binary = binary:copy(<<7>>, 1024),
+    First = maps:put(0, Binary, map_age_base()),
+    Second = maps:put(100, true, First),
+    Source = map_alias_report(First, Second, Binary),
+    Parent = self(),
+    {Pid, Ref} = spawn_opt(fun() ->
+        receive
+            {maps, A, B, Outer} ->
+                Parent ! {aliases, self(), map_alias_report(A, B, Outer)},
+                receive stop -> {A, B, Outer} end
+        after 5000 -> error(alias_message_timeout)
+        end
+    end, [monitor, {min_heap_size, 10000}]),
+    Pid ! {maps, First, Second, Binary},
+    Copied = receive
+        {aliases, Pid, Report} -> Report
+    after 5000 -> error(alias_report_timeout)
+    end,
+    alive = verdict(Pid, Ref),
+    {Source, Copied}.
+
+map_alias_report(First, Second, Outer) ->
+    A = maps:get(0, First),
+    B = maps:get(0, Second),
+    {erts_debug:same(A, B), erts_debug:same(A, Outer),
+     erts_debug:same(B, Outer), A =:= B, A =:= Outer}.
