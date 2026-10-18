@@ -387,7 +387,12 @@ fn an_unresolvable_cookie_sync_fails_the_admitted_start_instead_of_hanging() {
         .send(Ok(child))
         .expect("original readiness reaches the admitted child");
 
-    let result = drive_until_exit(&mut scheduler, &runtime, &caller);
+    let result = drive_until_exit(
+        std::slice::from_mut(&mut scheduler),
+        &runtime,
+        &caller,
+        "missing auth",
+    );
 
     assert!(
         starts_with_error_tuple(&result),
