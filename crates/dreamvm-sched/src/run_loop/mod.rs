@@ -10672,6 +10672,10 @@ impl Scheduler {
                                 .expect("a running selected dispatch retains lexical authority");
                             #[cfg(feature = "test-observability")]
                             let mut committed_root_report = None;
+                            #[allow(
+                                clippy::result_large_err,
+                                reason = "refusal returns the same affine collection phase without another allocation"
+                            )]
                             let outcome = authority
                                 .consume(|capability| {
                                     active_kernel.with_running_root_inventory(
