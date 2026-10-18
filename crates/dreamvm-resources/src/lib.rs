@@ -191,6 +191,7 @@ pub use dist_inbox::{
 pub use dist_inbox::{
     SelectedInboundDistSpawnOptions, SelectedInboundDistSpawnPriority,
     SelectedInboundDistSpawnRejection, SelectedInboundDistSpawnRequest,
+    SelectedInboundDistSpawnTrace,
 };
 pub use error::ResourceError;
 /// Rustler loaded-resource call compatibility plumbing.

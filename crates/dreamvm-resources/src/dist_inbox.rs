@@ -75,6 +75,26 @@ pub enum SelectedInboundDistSpawnRequest {
     Reject(SelectedInboundDistSpawnRejection),
 }
 
+/// Original traced request roles retained before option acceptance or rejection.
+///
+/// The wire MFA and verbatim option recipe describe the synthetic request
+/// message. They are independent of the validated child options and actual
+/// argument-list arity used by the child admission owner.
+#[derive(Debug, Clone)]
+#[doc(hidden)]
+pub struct SelectedInboundDistSpawnTrace {
+    /// Canonical module from the original wire MFA.
+    pub module: Atom,
+    /// Canonical function from the original wire MFA.
+    pub function: Atom,
+    /// Original wire MFA arity, before child argument-list interpretation.
+    pub arity: u32,
+    /// Exact ordered options, including an improper tail when present.
+    pub options: Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>,
+    /// Original label recipe and typed wire token fields.
+    pub token: crate::SelectedEtfSeqTraceToken,
+}
+
 /// Scalar selected priority retained by an inbound spawn request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectedInboundDistSpawnPriority {
@@ -700,6 +720,8 @@ pub enum DistEvent {
         /// OTP: `erts_parse_spawn_opts(&so, opts, NULL, 0)` at `dist.c:2930`.
         /// Canonical selected request or its exact reply-producing rejection.
         request: SelectedInboundDistSpawnRequest,
+        /// Original traced request roles, including reply-producing rejections.
+        trace: Option<SelectedInboundDistSpawnTrace>,
     },
 
     /// A selected inbound spawn reply could not become wire-visible because
@@ -752,6 +774,8 @@ pub enum DistEvent {
         /// spawn_reply confirms or points it at the child; DREAM installs it on
         /// the confirming reply. Bit 1 of the spawn flags.
         monitor: bool,
+        /// Original reply token for the requester's atomic mailbox insertion.
+        trace_token: Option<crate::SelectedEtfSeqTraceToken>,
     },
 
     /// Scheduler-local half of a node-down cleanup.

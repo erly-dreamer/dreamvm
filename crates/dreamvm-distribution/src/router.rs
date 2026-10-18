@@ -1374,7 +1374,8 @@ pub(crate) fn prepare_dist_event_for_recipient(
             function,
             arg_list,
             options,
-            ..
+            arity: wire_arity,
+            trace_token,
         } => {
             let request_id = admitted_external_ref(
                 request_id.clone(),
@@ -1384,6 +1385,39 @@ pub(crate) fn prepare_dist_event_for_recipient(
             let from =
                 admitted_external_pid(from.clone(), identity_domain, "SPAWN_REQUEST parent pid")?;
             let group_leader = identity_domain.classify_pid(group_leader.clone(), None)?;
+
+            let trace = match decode_selected_trace_token(
+                trace_token.as_ref(),
+                atom_table,
+                identity_domain,
+            )? {
+                Some(token) => {
+                    // Borrow the original canonical option serializer. Typed
+                    // child options intentionally do not preserve this graph.
+                    let mut encoded = Vec::new();
+                    options
+                        .encode_term(&mut encoded)
+                        .map_err(|_| DistError::InboundTermUnbuildable)?;
+                    let (original, rest) = erly_etf::decode_term(&encoded).map_err(|_| {
+                        DistError::UnsupportedTermShape {
+                            reason: "canonical spawn option encoding was not decodable",
+                        }
+                    })?;
+                    assert!(rest.is_empty(), "one original option term is encoded");
+                    Some(dreamvm_resources::SelectedInboundDistSpawnTrace {
+                        module: module.clone(),
+                        function: function.clone(),
+                        arity: *wire_arity,
+                        options: Arc::new(compile_selected_etf_recipe(
+                            &original,
+                            atom_table,
+                            identity_domain,
+                        )?),
+                        token,
+                    })
+                }
+                None => None,
+            };
 
             {
                 use dreamvm_resources::{
@@ -1413,6 +1447,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
                                     request_id,
                                     from,
                                     group_leader,
+                                    trace,
                                     request: SelectedInboundDistSpawnRequest::Reject(
                                         SelectedInboundDistSpawnRejection::BadOpt,
                                     ),
@@ -1480,6 +1515,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
                     from,
                     group_leader,
                     request,
+                    trace,
                 }))
             }
         }
@@ -1496,11 +1532,13 @@ pub(crate) fn prepare_dist_event_for_recipient(
             to,
             result,
             flags,
-            ..
+            trace_token,
         } => {
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(None); // stale pid: drop silently
             };
+            let trace_token =
+                decode_selected_trace_token(trace_token.as_ref(), atom_table, identity_domain)?;
             let link = flags.link_setup;
             let monitor = flags.monitor_setup;
             match result {
@@ -1518,6 +1556,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
                         error_reason: String::new(),
                         link,
                         monitor,
+                        trace_token,
                     }))
                 }
                 SpawnResult::Error(reason_atom) => {
@@ -1530,6 +1569,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
                         error_reason: reason_atom.as_str().to_owned(),
                         link: false,
                         monitor: false,
+                        trace_token,
                     }))
                 }
                 // SpawnResult is #[non_exhaustive]; future variants are unknown.
