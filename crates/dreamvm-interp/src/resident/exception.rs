@@ -1756,7 +1756,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         )
     }
 
-    fn request_bif_atom_materialization(
+    pub(crate) fn request_bif_atom_materialization(
         &mut self,
         reason: &'static str,
         reason_code: u8,
