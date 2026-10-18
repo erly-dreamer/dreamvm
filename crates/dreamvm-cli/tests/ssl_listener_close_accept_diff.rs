@@ -35,15 +35,23 @@ mod support;
 use support::{TempFile, executable_tempfile, otp_root, tempfile};
 
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
 
 /// Generous next to the few seconds the probe needs on either engine, and far
 /// under nextest's slow-timeout, so a parked accept reports as a test failure
 /// naming the shape rather than as an aborted run.
-const WALL: Duration = Duration::from_secs(120);
+/// Wall bound for the pinned OTP leg. Flat: DREAM's build profile does not
+/// touch it. Measured about 1.0 s in a debug build on an idle host.
+const ORACLE_WALL: Duration = Duration::from_secs(10);
+
+/// Base wall bound for the DREAM leg, scaled by [`support::scaled`]. Measured
+/// about 8.3 s in a debug build on an idle host; the scaled bound keeps the previous
+/// 120 s debug-build budget, and the two legs together stay under nextest's
+/// 180 s default cap, so a hang reports as a failure naming the leg.
+const DREAM_WALL_BASE: Duration = Duration::from_secs(12);
 
 /// The verdict tags the probe prints, in order. Output is compared on these
 /// lines alone so incidental banner or logging differences between the two
@@ -148,43 +156,6 @@ fn mint_self_signed() -> (TempFile, TempFile) {
     )
 }
 
-struct Run {
-    text: String,
-    timed_out: bool,
-    elapsed: Duration,
-}
-
-fn run_bounded(mut command: Command) -> Run {
-    let started = Instant::now();
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn probe");
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll probe") {
-            Some(_) => break,
-            None if started.elapsed() >= WALL => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(100)),
-        }
-    }
-    let out = child.wait_with_output().expect("collect probe");
-    Run {
-        text: format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ),
-        timed_out,
-        elapsed: started.elapsed(),
-    }
-}
-
 /// Keep only the probe's own verdict lines, matched by leading tag so no
 /// compiler or logging line can be mistaken for one.
 fn verdicts(text: &str) -> String {
@@ -231,17 +202,21 @@ fn closing_a_tls_listener_ends_its_accepts_like_otp() {
     // Bound to a local: a `TempFile` deletes its path when it drops.
     let script = executable_tempfile("ssl-listener-close-probe", ".escript", PROBE_SRC);
 
-    let oracle = run_bounded(escript_command(&script, false, &otp_root, &cert, &key));
+    let oracle = support::run_bounded(
+        escript_command(&script, false, &otp_root, &cert, &key),
+        ORACLE_WALL,
+    );
     assert!(
         !oracle.timed_out,
         "the OTP oracle must not hang (took {:?}):\n{}",
-        oracle.elapsed, oracle.text
+        oracle.elapsed,
+        oracle.combined()
     );
 
     // State the oracle's claim explicitly. Without this, a future OTP that
     // stopped answering `closed` would leave the comparison below passing while
     // silently testing something else.
-    let oracle_verdicts = verdicts(&oracle.text);
+    let oracle_verdicts = verdicts(&oracle.combined());
     for tag in TAGS {
         let expected = format!("{tag} -> {{error,closed}}");
         assert!(
@@ -250,19 +225,24 @@ fn closing_a_tls_listener_ends_its_accepts_like_otp() {
         );
     }
 
-    let dream = run_bounded(escript_command(&script, true, &otp_root, &cert, &key));
+    let dream_wall = support::scaled(DREAM_WALL_BASE);
+    let dream = support::run_bounded(
+        escript_command(&script, true, &otp_root, &cert, &key),
+        dream_wall,
+    );
     assert!(
         !dream.timed_out,
-        "DREAM hung closing a TLS listen socket (ran {:?} before the {WALL:?} bound). \
+        "DREAM hung closing a TLS listen socket (ran {:?} before it was killed). \
          Output so far:\n{}",
-        dream.elapsed, dream.text
+        dream.elapsed,
+        dream.combined()
     );
     assert_eq!(
-        verdicts(&dream.text),
+        verdicts(&dream.combined()),
         oracle_verdicts,
         "a closed TLS listen socket must answer exactly as OTP's does\n\
          === DREAM ===\n{}\n=== ORACLE ===\n{}",
-        dream.text,
-        oracle.text
+        dream.combined(),
+        oracle.combined()
     );
 }
