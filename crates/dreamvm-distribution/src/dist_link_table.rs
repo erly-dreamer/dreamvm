@@ -37,7 +37,14 @@ use indexmap::{Equivalent, IndexSet};
 use std::hash::{Hash, Hasher};
 
 #[cfg(feature = "indexed-dist-links")]
-type DistLinkReserveError = indexmap::TryReserveError;
+/// Reservation failure from the active private-candidate representation.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum DistLinkReserveError {
+    #[error("small link vector reservation failed: {0}")]
+    Small(#[source] std::collections::TryReserveError),
+    #[error("indexed link set reservation failed: {0}")]
+    Indexed(#[source] indexmap::TryReserveError),
+}
 #[cfg(not(feature = "indexed-dist-links"))]
 type DistLinkReserveError = std::collections::TryReserveError;
 
@@ -118,8 +125,76 @@ pub struct DistLinkTable {
     #[cfg(not(feature = "indexed-dist-links"))]
     links: Vec<(DreamPid, ErlPid)>,
     #[cfg(feature = "indexed-dist-links")]
-    links: IndexSet<(DreamPid, ErlPid)>,
+    links: IndexedDistLinks,
 }
+
+#[cfg(feature = "indexed-dist-links")]
+const DIST_LINK_PROMOTE_LEN: usize = 32;
+#[cfg(feature = "indexed-dist-links")]
+const DIST_LINK_DEMOTE_LEN: usize = 2;
+
+#[cfg(feature = "indexed-dist-links")]
+#[derive(Debug)]
+enum IndexedDistLinks {
+    Small(Vec<(DreamPid, ErlPid)>),
+    Indexed(IndexSet<(DreamPid, ErlPid)>),
+}
+
+#[cfg(feature = "indexed-dist-links")]
+impl Default for IndexedDistLinks {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+#[cfg(feature = "indexed-dist-links")]
+impl IndexedDistLinks {
+    fn len(&self) -> usize {
+        match self {
+            Self::Small(entries) => entries.len(),
+            Self::Indexed(entries) => entries.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn iter(&self) -> DistLinkEntries<'_> {
+        match self {
+            Self::Small(entries) => DistLinkEntries::Small(entries.iter()),
+            Self::Indexed(entries) => DistLinkEntries::Indexed(entries.iter()),
+        }
+    }
+}
+
+#[cfg(feature = "indexed-dist-links")]
+enum DistLinkEntries<'a> {
+    Small(std::slice::Iter<'a, (DreamPid, ErlPid)>),
+    Indexed(indexmap::set::Iter<'a, (DreamPid, ErlPid)>),
+}
+
+#[cfg(feature = "indexed-dist-links")]
+impl<'a> Iterator for DistLinkEntries<'a> {
+    type Item = &'a (DreamPid, ErlPid);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Small(entries) => entries.next(),
+            Self::Indexed(entries) => entries.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Small(entries) => entries.size_hint(),
+            Self::Indexed(entries) => entries.size_hint(),
+        }
+    }
+}
+
+#[cfg(feature = "indexed-dist-links")]
+impl ExactSizeIterator for DistLinkEntries<'_> {}
 
 /// Borrowed exact-pair lookup for the indexed link-table candidate.
 ///
@@ -146,6 +221,44 @@ impl Equivalent<(DreamPid, ErlPid)> for LinkPairRef<'_> {
 }
 
 impl DistLinkTable {
+    #[cfg(feature = "indexed-dist-links")]
+    fn promote_if_populated(&mut self) {
+        let promotion = match &mut self.links {
+            IndexedDistLinks::Small(entries) if entries.len() >= DIST_LINK_PROMOTE_LEN => {
+                let mut indexed = IndexSet::new();
+                if indexed.try_reserve(entries.len()).is_err() {
+                    return;
+                }
+                Some((std::mem::take(entries), indexed))
+            }
+            IndexedDistLinks::Small(_) | IndexedDistLinks::Indexed(_) => None,
+        };
+
+        if let Some((entries, mut indexed)) = promotion {
+            indexed.extend(entries);
+            self.links = IndexedDistLinks::Indexed(indexed);
+        }
+    }
+
+    #[cfg(feature = "indexed-dist-links")]
+    fn demote_if_sparse(&mut self) {
+        let demotion = match &mut self.links {
+            IndexedDistLinks::Indexed(entries) if entries.len() <= DIST_LINK_DEMOTE_LEN => {
+                let mut small = Vec::new();
+                if small.try_reserve(entries.len()).is_err() {
+                    return;
+                }
+                Some((std::mem::take(entries), small))
+            }
+            IndexedDistLinks::Small(_) | IndexedDistLinks::Indexed(_) => None,
+        };
+
+        if let Some((entries, mut small)) = demotion {
+            small.extend(entries);
+            self.links = IndexedDistLinks::Small(small);
+        }
+    }
+
     /// Construct an empty table.
     pub fn new() -> Self {
         Self::default()
@@ -158,7 +271,25 @@ impl DistLinkTable {
     pub fn insert(&mut self, local_pid: DreamPid, remote_pid: ErlPid) {
         #[cfg(feature = "indexed-dist-links")]
         {
-            self.links.insert((local_pid, remote_pid));
+            let promote = match &mut self.links {
+                IndexedDistLinks::Small(entries) => {
+                    if entries
+                        .iter()
+                        .any(|(local, remote)| local == &local_pid && remote == &remote_pid)
+                    {
+                        return;
+                    }
+                    entries.push((local_pid, remote_pid));
+                    true
+                }
+                IndexedDistLinks::Indexed(entries) => {
+                    entries.insert((local_pid, remote_pid));
+                    false
+                }
+            };
+            if promote {
+                self.promote_if_populated();
+            }
         }
         #[cfg(not(feature = "indexed-dist-links"))]
         if !self
@@ -170,41 +301,89 @@ impl DistLinkTable {
         }
     }
 
-    /// Reserve the exact storage needed to insert one link without allocating.
+    /// Reserve room for one link in the active representation.
     ///
     /// A duplicate needs no seat. Callers invoke this immediately before the
     /// irreversible publication which calls [`Self::insert_prepared`], while
-    /// retaining the same exclusive connection borrow.
+    /// retaining the same exclusive connection borrow. The indexed candidate
+    /// may then try a separately reserved representation promotion; failure
+    /// leaves the admitted link in its current representation.
     pub(crate) fn try_reserve_insert(
         &mut self,
         local_pid: &DreamPid,
         remote_pid: &ErlPid,
     ) -> Result<(), DistLinkReserveError> {
+        #[cfg(feature = "indexed-dist-links")]
+        {
+            if self.contains(local_pid, remote_pid) {
+                return Ok(());
+            }
+            match &mut self.links {
+                IndexedDistLinks::Small(entries) => entries
+                    .try_reserve(1)
+                    .map_err(DistLinkReserveError::Small)?,
+                IndexedDistLinks::Indexed(entries) => entries
+                    .try_reserve(1)
+                    .map_err(DistLinkReserveError::Indexed)?,
+            }
+        }
+        #[cfg(not(feature = "indexed-dist-links"))]
         if !self.contains(local_pid, remote_pid) {
             self.links.try_reserve(1)?;
         }
         Ok(())
     }
 
-    /// Publish one link after [`Self::try_reserve_insert`] succeeded.
+    /// Publish one link after [`Self::try_reserve_insert`] reserved its active
+    /// representation.
     pub(crate) fn insert_prepared(&mut self, local_pid: DreamPid, remote_pid: ErlPid) {
         if self.contains(&local_pid, &remote_pid) {
             return;
         }
-        debug_assert!(self.links.len() < self.links.capacity());
         #[cfg(feature = "indexed-dist-links")]
-        self.links.insert((local_pid, remote_pid));
+        {
+            let promote = match &mut self.links {
+                IndexedDistLinks::Small(entries) => {
+                    debug_assert!(entries.len() < entries.capacity());
+                    entries.push((local_pid, remote_pid));
+                    true
+                }
+                IndexedDistLinks::Indexed(entries) => {
+                    debug_assert!(entries.len() < entries.capacity());
+                    entries.insert((local_pid, remote_pid));
+                    false
+                }
+            };
+            if promote {
+                self.promote_if_populated();
+            }
+        }
         #[cfg(not(feature = "indexed-dist-links"))]
-        self.links.push((local_pid, remote_pid));
+        {
+            debug_assert!(self.links.len() < self.links.capacity());
+            self.links.push((local_pid, remote_pid));
+        }
     }
 
     /// Remove a link between a local and a remote process (e.g. on unlink).
     pub fn remove(&mut self, local_pid: &DreamPid, remote_pid: &ErlPid) {
         #[cfg(feature = "indexed-dist-links")]
-        self.links.shift_remove(&LinkPairRef {
-            local_pid,
-            remote_pid,
-        });
+        {
+            let removed = match &mut self.links {
+                IndexedDistLinks::Small(entries) => entries
+                    .iter()
+                    .position(|(local, remote)| local == local_pid && remote == remote_pid)
+                    .map(|index| entries.remove(index))
+                    .is_some(),
+                IndexedDistLinks::Indexed(entries) => entries.shift_remove(&LinkPairRef {
+                    local_pid,
+                    remote_pid,
+                }),
+            };
+            if removed {
+                self.demote_if_sparse();
+            }
+        }
         #[cfg(not(feature = "indexed-dist-links"))]
         self.links
             .retain(|(local, remote)| !(local == local_pid && remote == remote_pid));
@@ -214,7 +393,18 @@ impl DistLinkTable {
     /// `DOP_EXIT` flush when the local process has exited).
     pub fn remove_local(&mut self, local_pid: &DreamPid) {
         #[cfg(feature = "indexed-dist-links")]
-        self.links.retain(|(local, _)| local != local_pid);
+        {
+            let old_len = self.links.len();
+            match &mut self.links {
+                IndexedDistLinks::Small(entries) => entries.retain(|(local, _)| local != local_pid),
+                IndexedDistLinks::Indexed(entries) => {
+                    entries.retain(|(local, _)| local != local_pid)
+                }
+            }
+            if self.links.len() != old_len {
+                self.demote_if_sparse();
+            }
+        }
         #[cfg(not(feature = "indexed-dist-links"))]
         self.links.retain(|(local, _)| local != local_pid);
     }
@@ -222,11 +412,14 @@ impl DistLinkTable {
     /// Whether the table holds the given `(local, remote)` link.
     pub fn contains(&self, local_pid: &DreamPid, remote_pid: &ErlPid) -> bool {
         #[cfg(feature = "indexed-dist-links")]
-        {
-            self.links.contains(&LinkPairRef {
+        match &self.links {
+            IndexedDistLinks::Small(entries) => entries
+                .iter()
+                .any(|(local, remote)| local == local_pid && remote == remote_pid),
+            IndexedDistLinks::Indexed(entries) => entries.contains(&LinkPairRef {
                 local_pid,
                 remote_pid,
-            })
+            }),
         }
         #[cfg(not(feature = "indexed-dist-links"))]
         self.links
@@ -322,10 +515,22 @@ impl DistLinkTable {
         exit_payload: bool,
     ) -> Option<DistMessage> {
         #[cfg(feature = "indexed-dist-links")]
-        let (local, remote) = self.links.swap_take(&LinkPairRef {
-            local_pid,
-            remote_pid,
-        })?;
+        let (local, remote) = {
+            let pair = match &mut self.links {
+                IndexedDistLinks::Small(entries) => {
+                    let index = entries
+                        .iter()
+                        .position(|(local, remote)| local == local_pid && remote == remote_pid)?;
+                    entries.swap_remove(index)
+                }
+                IndexedDistLinks::Indexed(entries) => entries.swap_take(&LinkPairRef {
+                    local_pid,
+                    remote_pid,
+                })?,
+            };
+            self.demote_if_sparse();
+            pair
+        };
         #[cfg(not(feature = "indexed-dist-links"))]
         let index = self
             .links
@@ -1248,6 +1453,105 @@ mod tests {
             ],
             "take_exit swaps the last pair into the removed position"
         );
+    }
+
+    #[cfg(feature = "indexed-dist-links")]
+    #[test]
+    fn indexed_link_hysteresis_preserves_exact_order_and_exit_laws() {
+        let domain = VmIdentityDomain::new();
+        let pairs = (0..34)
+            .map(|index| (local_pid(&domain, index + 1), pid("peer@host", index + 100)))
+            .collect::<Vec<_>>();
+        let mut table = DistLinkTable::new();
+
+        for (local, remote) in &pairs[..31] {
+            table.insert(local.clone(), remote.clone());
+        }
+        assert!(matches!(&table.links, IndexedDistLinks::Small(_)));
+        assert_eq!(link_pairs(&table), pairs[..31].to_vec());
+
+        table
+            .try_reserve_insert(&pairs[31].0, &pairs[31].1)
+            .expect("the 32nd pair has a reserved seat");
+        table.insert_prepared(pairs[31].0.clone(), pairs[31].1.clone());
+        assert!(matches!(&table.links, IndexedDistLinks::Indexed(_)));
+        table.insert(pairs[32].0.clone(), pairs[32].1.clone());
+        assert!(matches!(&table.links, IndexedDistLinks::Indexed(_)));
+
+        let mut expected = pairs[..33].to_vec();
+        let middle = expected.len() / 2;
+        let removed = expected.remove(middle);
+        table.remove(&removed.0, &removed.1);
+        assert_eq!(link_pairs(&table), expected);
+        assert!(matches!(&table.links, IndexedDistLinks::Indexed(_)));
+
+        let first = expected.remove(0);
+        table.remove(&first.0, &first.1);
+        assert_eq!(expected.len(), 31);
+        assert_eq!(link_pairs(&table), expected);
+        assert!(
+            matches!(&table.links, IndexedDistLinks::Indexed(_)),
+            "31 entries retain the indexed representation"
+        );
+
+        while expected.len() > DIST_LINK_DEMOTE_LEN + 1 {
+            let middle = expected.len() / 2;
+            let removed = expected.remove(middle);
+            table.remove(&removed.0, &removed.1);
+            assert_eq!(link_pairs(&table), expected);
+        }
+
+        assert_eq!(expected.len(), 3);
+        assert!(matches!(&table.links, IndexedDistLinks::Indexed(_)));
+        let selected_index = 0;
+        let selected = expected[selected_index].clone();
+        let last = expected.pop().expect("three entries remain");
+        if selected_index < expected.len() {
+            expected[selected_index] = last;
+        }
+        let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"noproc").unwrap());
+        assert!(matches!(
+            table.take_exit(&selected.0, &selected.1, reason, false),
+            Some(DistMessage::Exit { from, to, .. })
+                if from == selected.0.to_erly() && to == selected.1
+        ));
+        assert_eq!(expected.len(), DIST_LINK_DEMOTE_LEN);
+        assert_eq!(
+            link_pairs(&table),
+            expected,
+            "indexed exit preserves swap order"
+        );
+        assert!(matches!(&table.links, IndexedDistLinks::Small(_)));
+
+        for (local, _) in expected {
+            table.remove_local(&local);
+        }
+        assert!(table.is_empty());
+        assert!(matches!(&table.links, IndexedDistLinks::Small(_)));
+    }
+
+    #[cfg(feature = "indexed-dist-links")]
+    #[test]
+    fn indexed_link_local_drain_demotes_and_reuses_small_storage() {
+        let domain = VmIdentityDomain::new();
+        let owner = local_pid(&domain, 1);
+        let pairs = (0..32)
+            .map(|index| (owner.clone(), pid("peer@host", index + 100)))
+            .collect::<Vec<_>>();
+        let mut table = DistLinkTable::new();
+        for (local, remote) in &pairs {
+            table.insert(local.clone(), remote.clone());
+        }
+        assert!(matches!(&table.links, IndexedDistLinks::Indexed(_)));
+
+        table.remove_local(&owner);
+
+        assert!(table.is_empty());
+        assert!(matches!(&table.links, IndexedDistLinks::Small(_)));
+        let replacement = (local_pid(&domain, 2), pid("peer@host", 999));
+        table.insert(replacement.0.clone(), replacement.1.clone());
+        assert_eq!(link_pairs(&table), vec![replacement]);
+        assert!(matches!(&table.links, IndexedDistLinks::Small(_)));
     }
 
     #[test]

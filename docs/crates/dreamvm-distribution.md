@@ -172,7 +172,7 @@ node-down and watcher-exit fan-outs retain their existing order. Demotion
 preserves entry order and releases duplicate map-key references in the caller's
 context.
 
-The direct `dreamvm-distribution/indexed-dist-links` feature is a private qualification candidate for an indexed exact `(local_pid, remote_pid)` link table. Its controls cover lookup, stable unlink, swap-exit, and local-owner drain while preserving their distinct ordering contracts; no facade forwards the feature.
+The direct `dreamvm-distribution/indexed-dist-links` feature is a private qualification candidate for an exact `(local_pid, remote_pid)` link table that starts in a `Vec`, attempts promotion to an ordered `IndexSet` at 32 entries, and attempts demotion to a `Vec` at two or fewer. Both conversions are best-effort: failed reservation leaves the complete current representation authoritative. At 3–31 entries the representation depends on whether a conversion previously succeeded. Its controls cover lookup, stable unlink, swap-exit, owner drain/reuse, retained-index, threshold crossing, post-burst single-entry use, and the promotion/demotion boundaries while preserving their distinct ordering contracts; no facade forwards the feature.
 
 Reverse local-exit fan-out constructs each link message and then each
 monitor message as the existing non-blocking peer dispatch attempts it. It
