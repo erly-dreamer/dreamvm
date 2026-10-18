@@ -3,6 +3,58 @@
 use super::*;
 
 #[test]
+fn canonical_integer_build_reports_boxed_heap_words() {
+    let domain = Domain::new();
+    let two_to_59 = NumBigInt::from(1_u64) << 59_usize;
+    let two_to_64 = NumBigInt::from(1_u64) << 64_usize;
+    let two_to_80 = NumBigInt::from(1_u64) << 80_usize;
+    // OTP big.h uses one header followed by normalized Eterm-sized digits.
+    // Canonical Small normalization has no allocated integer object.
+    for (value, expected_words) in [
+        (NumBigInt::from(0), 0),
+        (&two_to_59 - 1, 0),
+        (-&two_to_59, 0),
+        (two_to_59.clone(), 2),
+        (-&two_to_59 - 1, 2),
+        (two_to_64, 3),
+        (two_to_80.clone(), 3),
+        (-two_to_80, 3),
+    ] {
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let integer = builder.bigint(value.clone())?;
+            builder.select_result(integer)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            0,
+            0,
+        )
+        .unwrap();
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        assert_eq!(commit.constructed_words, 0);
+        assert_eq!(
+            owner_projection_state(&owner).descriptor.cold_len,
+            usize::from(expected_words != 0),
+            "canonical integer object for {value}",
+        );
+        assert_eq!(
+            commit.allocation_words, expected_words,
+            "original semantic integer allocation for {value}",
+        );
+        owner.close();
+    }
+}
+
+#[test]
 fn stopped_term_build_precharge_accounts_for_map_records_without_mutation() {
     let domain = Domain::new();
     let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
