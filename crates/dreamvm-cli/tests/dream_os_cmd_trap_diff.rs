@@ -26,22 +26,6 @@ struct Run {
     timed_out: bool,
 }
 
-fn canonical_otp() -> Option<OtpInstallation> {
-    let otp = match OtpInstallation::discover() {
-        Ok(otp) => otp,
-        Err(error) if error.is_absent() => {
-            eprintln!("SKIP: os:cmd differential requires pinned OTP: {error}");
-            return None;
-        }
-        Err(error) => panic!("pinned OTP discovery failed: {error}"),
-    };
-    otp.require_pinned_version()
-        .expect("os:cmd oracle must use the workspace OTP pin");
-    otp.require_canonical_beam()
-        .expect("os:cmd oracle must be C BEAM");
-    Some(otp)
-}
-
 fn run_bounded(mut command: Command) -> Run {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().expect("spawn os:cmd probe");
@@ -126,7 +110,7 @@ fn require_complete(label: &str, run: &Run, rows: usize) -> Vec<String> {
 
 #[test]
 fn os_cmd_framing_and_status_match_otp() {
-    let Some(otp) = canonical_otp() else {
+    let Some(otp) = support::canonical_otp() else {
         return;
     };
     let fixture = dreamvm_test_fixtures::fixture_path("os_cmd_trap_parity");
@@ -146,7 +130,7 @@ fn os_cmd_framing_and_status_match_otp() {
 
 #[test]
 fn os_cmd_wait_and_caller_lifecycle_match_otp() {
-    let Some(otp) = canonical_otp() else {
+    let Some(otp) = support::canonical_otp() else {
         return;
     };
     let fixture = dreamvm_test_fixtures::fixture_path("os_cmd_trap_parity");

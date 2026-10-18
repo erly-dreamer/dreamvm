@@ -38,22 +38,6 @@ use support::TempDir;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 /// The driver module source. This is compiled ONCE with the pinned OTP `erlc`
 /// (which runs the qlc parse transform at compile time) into a `.beam` that
 /// both OTP and DREAM then execute. Pre-compiling sidesteps DREAM's source-mode
@@ -245,7 +229,7 @@ fn make_tmpdir(tag: &str) -> TempDir {
 fn otp_compile_driver(otp_root: &Path, dir: &Path) -> &'static str {
     let erl = dir.join("mnesia_ops_driver.erl");
     std::fs::write(&erl, DRIVER_SRC).expect("write driver .erl");
-    let status = Command::new(otp_bin(otp_root, "erlc"))
+    let status = Command::new(support::tool_bin(otp_root, "erlc"))
         .arg("-o")
         .arg(dir)
         .arg(&erl)
@@ -328,7 +312,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 /// to boolean or length before printing, so the diff is stable across hosts.
 #[test]
 fn dream_mnesia_ops_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_mnesia_ops_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -338,7 +322,12 @@ fn dream_mnesia_ops_matches_otp() {
 
     // Sanity gate: OTP 29.0.5 must run the whole driver and emit a non-trivial
     // set of result lines. An empty result means the driver itself broke.
-    let otp_lines = run_driver(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    let otp_lines = run_driver(
+        &support::tool_bin(&otp_root, "escript"),
+        &[],
+        &script,
+        &otp_root,
+    );
     assert!(
         otp_lines.len() >= 30,
         "sanity: OTP 29.0.5 mnesia-ops driver emitted too few lines ({}); the driver \
@@ -348,7 +337,7 @@ fn dream_mnesia_ops_matches_otp() {
     );
 
     // The contract: DREAM matches OTP line-for-line across the whole battery.
-    let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
+    let dream_lines = run_driver(&support::dream_bin(), &["escript"], &script, &otp_root);
     let _ = std::fs::remove_dir_all(&dir);
 
     assert_eq!(

@@ -44,13 +44,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// The DREAM binary under test.
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 /// The committed fixture mix project.
 fn fixture_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -189,8 +182,8 @@ fn mix_release_bin_script_runs_on_dream_from_target_path() {
 
     let dream_path = work.join("dream-path");
     std::fs::create_dir(&dream_path).expect("create DREAM compatibility PATH");
-    symlink(dream_bin(), dream_path.join("erl")).expect("create DREAM erl entry");
-    symlink(dream_bin(), dream_path.join("run_erl")).expect("create DREAM run_erl entry");
+    symlink(support::dream_bin(), dream_path.join("erl")).expect("create DREAM erl entry");
+    symlink(support::dream_bin(), dream_path.join("run_erl")).expect("create DREAM run_erl entry");
 
     let wrapper = rel.root.join("bin/relprobe");
     let system_path = "/usr/bin:/bin";
@@ -302,7 +295,7 @@ fn bundled_erts_release_runs_on_dream_through_the_link_overlay() {
         "the bundled-ERTS release did not boot on its own C ERTS"
     );
 
-    let overlay = Command::new(dream_bin())
+    let overlay = Command::new(support::dream_bin())
         .arg("link")
         .arg("--release-root")
         .arg(&rel.root)
@@ -362,7 +355,7 @@ fn bundled_erts_release_runs_on_dream_through_the_link_overlay() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let revert = Command::new(dream_bin())
+    let revert = Command::new(support::dream_bin())
         .arg("link")
         .arg("--release-root")
         .arg(&rel.root)
@@ -502,7 +495,7 @@ fn boot_on_dream_with_env<'a>(
     otp_root: &Path,
     environment: impl IntoIterator<Item = (&'a str, &'a Path)>,
 ) -> String {
-    let mut cmd = Command::new(dream_bin());
+    let mut cmd = Command::new(support::dream_bin());
     cmd.arg("daemon")
         .arg("--release-root")
         .arg(&rel.root)

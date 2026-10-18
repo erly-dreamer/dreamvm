@@ -65,22 +65,6 @@ fn compact_term(output: &str) -> String {
         .collect()
 }
 
-fn canonical_otp() -> Option<OtpInstallation> {
-    let otp = match OtpInstallation::discover() {
-        Ok(otp) => otp,
-        Err(error) if error.is_absent() => {
-            eprintln!("SKIP: max-heap mailbox differential requires pinned OTP: {error}");
-            return None;
-        }
-        Err(error) => panic!("pinned OTP discovery failed: {error}"),
-    };
-    otp.require_pinned_version()
-        .expect("max-heap mailbox oracle must use the workspace OTP pin");
-    otp.require_canonical_beam()
-        .expect("max-heap mailbox oracle must be C BEAM");
-    Some(otp)
-}
-
 fn otp_command(otp: &OtpInstallation, fixture_dir: &Path) -> Command {
     let mut command = Command::new(otp.executable("erl").expect("pinned erl"));
     command
@@ -131,7 +115,7 @@ fn assert_run(run: &Run, engine: &str) {
 
 #[test]
 fn dream_on_heap_mailbox_kill_threshold_matches_otp() {
-    let Some(otp) = canonical_otp() else {
+    let Some(otp) = support::canonical_otp() else {
         return;
     };
     let fixture = dreamvm_test_fixtures::fixture_path("max_heap_size_mailbox_accounting");

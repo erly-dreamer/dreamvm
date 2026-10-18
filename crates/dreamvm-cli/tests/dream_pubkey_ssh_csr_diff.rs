@@ -59,22 +59,6 @@ use support::TempDir;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 fn tempdir(tag: &str) -> TempDir {
     support::tempdir(&format!("pubkey-ssh-csr-{tag}"))
 }
@@ -306,7 +290,7 @@ fn run_probe(mut cmd: Command, script: &Path, ssh_dir: &Path, tag: &str) -> Vec<
 /// - `pem_entry_encode/3` with AES-256-CBC + 16-byte salt
 #[test]
 fn dream_pubkey_ssh_csr_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("SKIP: mise OTP 29.0.5 not installed (run `mise install`)");
         return;
     };
@@ -330,14 +314,14 @@ fn dream_pubkey_ssh_csr_matches_otp() {
 
     // OTP baseline.
     let otp_lines = run_probe(
-        Command::new(otp_bin(&otp_root, "escript")),
+        Command::new(support::tool_bin(&otp_root, "escript")),
         &probe,
         &ssh_dir,
         "otp",
     );
 
     // DREAM under test.
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .arg("escript")
         .env("DREAM_OTP_ROOT", &otp_root)

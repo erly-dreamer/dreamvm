@@ -69,25 +69,6 @@ fn crypto_ebins() -> Option<Vec<PathBuf>> {
     ebins.iter().all(|e| e.is_dir()).then_some(ebins)
 }
 
-/// PATH front-loaded with the selected OTP and Elixir installations.
-///
-/// `bin/elixir` resolves `erl` from PATH, so the matching OTP bin directory
-/// must come first. Release preflight verifies both selected versions against
-/// `mise.toml`; this helper prevents the child process from switching to an
-/// unrelated ambient installation.
-fn oracle_path(otp_root: &Path, elixir_root: &Path) -> std::ffi::OsString {
-    let existing = std::env::var_os("PATH").unwrap_or_default();
-    let mut parts = vec![otp_root.join("bin"), elixir_root.join("bin")];
-    parts.extend(std::env::split_paths(&existing));
-    std::env::join_paths(parts).expect("join pinned PATH")
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 fn ebins_env(ebins: &[PathBuf]) -> String {
     ebins
         .iter()
@@ -138,7 +119,7 @@ fn run_otp(script: &Path, args: &[&str], otp: &Path, elixir: &Path, ebins: &str)
     let mut cmd = Command::new(elixir.join("bin").join("elixir"));
     cmd.arg(script)
         .args(args)
-        .env("PATH", oracle_path(otp, elixir))
+        .env("PATH", support::toolchains_path(&[otp, elixir]))
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("CRYPTO_EBINS", ebins);
     run_bounded(cmd, Duration::from_secs(60))
@@ -146,7 +127,7 @@ fn run_otp(script: &Path, args: &[&str], otp: &Path, elixir: &Path, ebins: &str)
 
 /// Run the oracle `.exs` on DREAM consuming the same pinned Elixir ebins.
 fn run_dream(script: &Path, args: &[&str], otp: &Path, elixir: &Path, ebins: &str) -> Run {
-    let mut cmd = Command::new(dream_bin());
+    let mut cmd = Command::new(support::dream_bin());
     cmd.arg("elixir")
         .arg(script)
         .args(args)
@@ -486,7 +467,7 @@ fn on_load_hook_may_query_the_code_path_while_loading() {
     let Some(otp) = otp_root() else {
         return;
     };
-    let mut cmd = Command::new(dream_bin());
+    let mut cmd = Command::new(support::dream_bin());
     cmd.arg("erl")
         .arg("-noshell")
         .arg("-eval")

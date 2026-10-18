@@ -51,25 +51,8 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
 use std::process::Command;
 use support::{TempFile, executable_tempfile};
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// The probe escript covering all ten surfaces. Every observable is on its own
 /// `KEY=...` line so the diff is on the contract only. The harness filters the
@@ -334,7 +317,7 @@ fn has_row(rows: &[String], row: &str) -> bool {
 #[test]
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_logger_internals_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_logger_internals_match_otp requires mise OTP 29.0.5 \
              (run `mise install` to provision it)"
@@ -350,13 +333,13 @@ fn dream_logger_internals_match_otp() {
     std::fs::create_dir(&dream_work).expect("create DREAM logger workspace");
 
     let otp = run(
-        Command::new(otp_bin(&otp_root, "escript"))
+        Command::new(support::tool_bin(&otp_root, "escript"))
             .arg(&script)
             .arg(&otp_work),
         "OTP escript",
     );
     let dream = run(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .arg("escript")
             .arg(&script)
             .arg(&dream_work)

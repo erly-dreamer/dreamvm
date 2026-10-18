@@ -52,19 +52,11 @@
 
 use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.join("bin/erl").exists().then_some(root)
-}
-
-fn dream_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
-}
+mod support;
 
 /// The constant OTP peer: an idle `erl -sname` node the probe connects to,
 /// disconnects from, and reconnects to.
@@ -272,7 +264,7 @@ const EXPECTED: &[&str] = &[
 
 #[test]
 fn monitor_node_on_a_live_connection_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -348,7 +340,7 @@ fn monitor_node_on_a_live_connection_matches_otp() {
 
     let dream_run = checked_output(
         "DREAM node-monitor probe",
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("DREAM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")

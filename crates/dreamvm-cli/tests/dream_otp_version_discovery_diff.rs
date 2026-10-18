@@ -40,13 +40,6 @@ use support::otp_root;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-/// The DREAM binary under test (built with its default embedded OTP).
-fn dream_bin() -> std::path::PathBuf {
-    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.is_file(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 /// The probe emitted on both runtimes. Reads documented version
 /// facts and ABI metadata, printing one `RELVER:` line for each. The `OTP_VERSION` read is rendered
 /// as `ok:<trimmed>` or `error:<reason>` so a missing file is a value mismatch
@@ -128,7 +121,7 @@ fn otp_version_discovery_matches_otp() {
     // DREAM: the shipped single binary's EMBEDDED OTP (no DREAM_OTP_ROOT). This
     // is the path the gap lives on; DREAM_OTP_ROOT would read the on-disk file
     // and mask it.
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .arg("erl")
         .arg("-noshell")

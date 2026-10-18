@@ -57,13 +57,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// The DREAM binary under test.
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 /// The committed fixture project root.
 fn fixture_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -298,7 +291,7 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
     copy_tree(&fixture_root(), &dream_dir);
     provision(&dream_dir);
 
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .args(["mix", "run", "driver.exs"])
         .current_dir(&dream_dir)

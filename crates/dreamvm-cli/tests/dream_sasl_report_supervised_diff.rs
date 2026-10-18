@@ -34,12 +34,6 @@ use support::TempDir;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
 fn erlc_path(otp_root: &Path) -> Option<PathBuf> {
     let erlc = otp_root.join("bin/erlc");
     erlc.is_file().then_some(erlc)
@@ -56,12 +50,6 @@ fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
         .collect();
     ebins.sort();
     ebins
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.is_file(), "missing test binary: {}", bin.display());
-    bin
 }
 
 fn tempdir(tag: &str) -> TempDir {
@@ -152,7 +140,7 @@ fn combine(out: &std::process::Output) -> String {
 /// SASL and legacy reports use the same supervised logger path as OTP.
 #[test]
 fn dream_sasl_reports_route_through_supervised_logger_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_sasl_reports_route_through_supervised_logger_like_otp requires \
              mise-pinned OTP 29.0.5 (run `mise install`)"
@@ -209,7 +197,7 @@ fn dream_sasl_reports_route_through_supervised_logger_like_otp() {
 
     // DREAM follows the CLI application-start path. The trailing Erlang flags
     // add the OTP code path and the compiled probe.
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .arg("daemon")
         .arg("--start")
@@ -266,7 +254,7 @@ fn line_value<'a>(out: &'a str, key: &str) -> Option<&'a str> {
 /// Compatibility mode installs the same supervised SASL handler as OTP.
 #[test]
 fn dream_sasl_start_attaches_its_handler_to_supervised_logger_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_sasl_start_attaches_its_handler_to_supervised_logger_like_otp \
              requires mise-pinned OTP 29.0.5 (run `mise install`)"
@@ -327,7 +315,7 @@ fn dream_sasl_start_attaches_its_handler_to_supervised_logger_like_otp() {
     );
 
     // DREAM candidate.
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .arg("daemon")
         .arg("--start")
@@ -489,7 +477,7 @@ fn extract_started_block(text: &str, sup: &str) -> Option<String> {
 /// info` to surface them.
 #[test]
 fn dream_supervisor_progress_report_field_set_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_supervisor_progress_report_field_set_matches_otp requires \
              mise-pinned OTP 29.0.5 (run `mise install`)"
@@ -553,7 +541,7 @@ fn dream_supervisor_progress_report_field_set_matches_otp() {
     }
 
     // DREAM candidate.
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .arg("daemon")
         .arg("--start")

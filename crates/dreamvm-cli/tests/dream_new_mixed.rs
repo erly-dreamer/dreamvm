@@ -3,14 +3,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn dream_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
-}
+mod support;
 
 fn generate(kind: &str, name: &str) -> (tempfile::TempDir, PathBuf) {
     let temp = tempfile::TempDir::new().expect("create starter temp directory");
     let project = temp.path().join(name);
-    let output = Command::new(dream_bin())
+    let output = Command::new(support::dream_bin())
         .args(["new", kind])
         .arg(&project)
         .output()
@@ -74,7 +72,7 @@ fn gleam_starter_is_an_ordinary_gleam_and_rust_project() {
 #[test]
 fn mixed_modes_are_mutually_exclusive() {
     let temp = tempfile::TempDir::new().expect("create starter temp directory");
-    let output = Command::new(dream_bin())
+    let output = Command::new(support::dream_bin())
         .args(["new", "--erlang", "--elixir"])
         .arg(temp.path().join("ambiguous"))
         .output()
@@ -144,7 +142,7 @@ fn erlang_runtime_starter_builds_and_runs(kind: &str) {
 fn assemble_and_deploy(project: &Path) -> PathBuf {
     let binary = project.join("build/sample-service");
     let assembled = project.join("build/assembled");
-    let output = Command::new(dream_bin())
+    let output = Command::new(support::dream_bin())
         .args(["build", "--eject"])
         .arg(&assembled)
         .arg("--output")

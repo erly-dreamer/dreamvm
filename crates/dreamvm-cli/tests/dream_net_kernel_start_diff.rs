@@ -29,15 +29,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.join("bin/erl").exists().then_some(root)
-}
-
-fn dream_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
-}
+mod support;
 
 /// A real OTP peer node (`erl -sname <node>`) on the private epmd, kept alive
 /// for the test and reaped on drop. Used to exercise the on-demand bring-up's
@@ -116,7 +108,7 @@ fn tagged_line<'a>(out: &'a str, tag: &str) -> Option<&'a str> {
 
 #[test]
 fn net_kernel_start_brings_up_distribution_matching_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -163,7 +155,7 @@ fn net_kernel_start_brings_up_distribution_matching_otp() {
     // --- DREAM under test: spawn-then-drive-loop (see module docs) ---
     // Prints `RESULT={Start, Node, IsAlive, Nodes}`.
     let dream_out = stdout_of(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("DREAM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
@@ -203,7 +195,7 @@ fn net_kernel_start_brings_up_distribution_matching_otp() {
 
 #[test]
 fn net_kernel_second_start_reports_already_started() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -218,7 +210,7 @@ fn net_kernel_second_start_reports_already_started() {
     };
 
     let dream_out = stdout_of(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("DREAM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
@@ -265,7 +257,7 @@ fn net_kernel_second_start_reports_already_started() {
 
 #[test]
 fn net_kernel_start_retags_pre_start_local_pids() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -307,7 +299,7 @@ fn net_kernel_start_retags_pre_start_local_pids() {
 
     // --- DREAM under test: same pre-start-pid capture from a spawned worker ---
     let dream_out = stdout_of(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("DREAM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
@@ -355,7 +347,7 @@ fn net_kernel_start_retags_pre_start_local_pids() {
 
 #[test]
 fn net_kernel_start_from_boot_eval_directly_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -398,7 +390,7 @@ fn net_kernel_start_from_boot_eval_directly_matches_otp() {
     // regression makes the inline start hang, so the test fails fast on a
     // missing RESULT rather than blocking forever.
     let dream_out = stdout_of(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("DREAM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
@@ -438,7 +430,7 @@ fn net_kernel_start_from_boot_eval_directly_matches_otp() {
 
 #[test]
 fn net_kernel_start_from_boot_eval_pings_otp_peer() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -512,7 +504,7 @@ fn net_kernel_start_from_boot_eval_pings_otp_peer() {
 
     // --- DREAM under test: DIRECT boot-eval start then ping the same peer ---
     let dream_out = stdout_of(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("DREAM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
@@ -545,7 +537,7 @@ fn net_kernel_start_from_boot_eval_pings_otp_peer() {
 
 #[test]
 fn net_kernel_stop_resets_and_restarts_the_on_demand_owner() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -556,7 +548,7 @@ fn net_kernel_stop_resets_and_restarts_the_on_demand_owner() {
     ));
     let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("start private epmd");
 
-    let output = Command::new(dream_bin())
+    let output = Command::new(support::dream_bin())
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("ERL_CRASH_DUMP", &crash_dump)
@@ -619,7 +611,7 @@ fn net_kernel_stop_resets_and_restarts_the_on_demand_owner() {
 
 #[test]
 fn net_kernel_stop_reports_otp_owner_errors() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -631,7 +623,7 @@ fn net_kernel_stop_reports_otp_owner_errors() {
     let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("start private epmd");
 
     let dormant = stdout_of(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("DREAM_OTP_ROOT", &otp_root)
             .env("ERL_CRASH_DUMP", &crash_dump)
@@ -647,7 +639,7 @@ fn net_kernel_stop_reports_otp_owner_errors() {
     assert_eq!(tagged_line(&dormant, "STOP="), Some("{error,not_found}"));
 
     let static_node = stdout_of(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("DREAM_OTP_ROOT", &otp_root)
             .env("ERL_CRASH_DUMP", &crash_dump)
@@ -670,7 +662,7 @@ fn net_kernel_stop_reports_otp_owner_errors() {
 
 #[test]
 fn net_kernel_start_then_halt_finishes_cleanly() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -681,7 +673,7 @@ fn net_kernel_start_then_halt_finishes_cleanly() {
     ));
     let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("start private epmd");
 
-    let output = Command::new(dream_bin())
+    let output = Command::new(support::dream_bin())
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("ERL_CRASH_DUMP", &crash_dump)
@@ -704,7 +696,7 @@ fn net_kernel_start_then_halt_finishes_cleanly() {
 
 #[test]
 fn net_kernel_stop_fanouts_peer_down_before_restart() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -749,7 +741,7 @@ fn net_kernel_stop_fanouts_peer_down_before_restart() {
                                [{{NodeDown,nodes(),Again,Stale}}]), \
                      halt()."
     );
-    let dream = Command::new(dream_bin())
+    let dream = Command::new(support::dream_bin())
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("ERL_CRASH_DUMP", &crash_dump)
@@ -786,7 +778,7 @@ fn net_kernel_stop_fanouts_peer_down_before_restart() {
 
 #[test]
 fn direct_boot_start_hands_live_distribution_to_serving_loop() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -801,7 +793,7 @@ fn direct_boot_start_hands_live_distribution_to_serving_loop() {
     };
 
     let dream_out = stdout_of(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("DREAM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
@@ -837,13 +829,13 @@ fn direct_boot_start_hands_live_distribution_to_serving_loop() {
 
 #[test]
 fn two_scheduler_vm_without_start_acquires_no_distribution_resource() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
 
     let epmd_port = free_port();
-    let child = Command::new(dream_bin())
+    let child = Command::new(support::dream_bin())
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
@@ -885,7 +877,7 @@ fn two_scheduler_vm_without_start_acquires_no_distribution_resource() {
 
 #[test]
 fn net_kernel_start_completes_with_supervisor_child_and_live_identity_matching_otp() {
-    let otp_root = mise_otp_root().expect("pinned OTP startup oracle");
+    let otp_root = support::otp_root().expect("pinned OTP startup oracle");
     let epmd_port = free_port();
     let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("private EPMD");
     let expression = concat!(
@@ -901,7 +893,7 @@ fn net_kernel_start_completes_with_supervisor_child_and_live_identity_matching_o
     );
     for (binary, prefix) in [
         (otp_root.join("bin/erl"), &[][..]),
-        (dream_bin(), &["erl"][..]),
+        (support::dream_bin(), &["erl"][..]),
     ] {
         let output = Command::new("timeout")
             .args(["--signal=KILL", "20s"])
@@ -935,7 +927,7 @@ fn net_kernel_start_completes_with_supervisor_child_and_live_identity_matching_o
 
 #[test]
 fn single_scheduler_start_serves_and_shuts_down_without_worker_bridge() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -950,7 +942,7 @@ fn single_scheduler_start_serves_and_shuts_down_without_worker_bridge() {
     };
 
     let dream_out = stdout_of(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("DREAM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
@@ -1056,7 +1048,7 @@ fn labelled_results(out: &str, labels: &[&str]) -> Vec<String> {
 
 #[test]
 fn net_kernel_start_rejects_every_invalid_option_matching_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -1079,7 +1071,7 @@ fn net_kernel_start_rejects_every_invalid_option_matching_otp() {
     let otp = labelled_results(&otp_out, INVALID_OPTION_LABELS);
 
     let dream_out = stdout_of(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("DREAM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
@@ -1148,7 +1140,7 @@ const TICKTIME_PROGRAM: &str = concat!(
 /// `call` is the literal `net_kernel:start(...)` expression under test, so the
 /// map form and the list form differ only in that one substitution.
 fn assert_ticktime_matches_otp(case: &str, call: &str, expected: &str) {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -1178,7 +1170,7 @@ fn assert_ticktime_matches_otp(case: &str, call: &str, expected: &str) {
     );
 
     let dream_out = stdout_of(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("DREAM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
@@ -1218,7 +1210,7 @@ fn net_kernel_start_list_honours_tick_time() {
 /// In particular, naming must not erase the bootstrap node entry.
 #[test]
 fn nodes_known_retains_local_lifecycle_entries_matching_otp() {
-    let otp_root = mise_otp_root().expect("requires pinned OTP 29.0.5");
+    let otp_root = support::otp_root().expect("requires pinned OTP 29.0.5");
     let epmd_port = free_port();
     let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("private epmd");
     let suffix = std::process::id();
@@ -1310,13 +1302,13 @@ fn nodes_known_retains_local_lifecycle_entries_matching_otp() {
     };
     let expected = run(otp_root.join("bin/erl"));
     assert!(expected.contains("{expected_known,true}"), "{expected}");
-    let actual = run(dream_bin());
+    let actual = run(support::dream_bin());
     assert_eq!(actual, expected);
 }
 
 #[test]
 fn failed_registration_rolls_back_the_original_supervisor_and_can_restart() {
-    let otp = mise_otp_root().expect("pinned OTP distribution oracle");
+    let otp = support::otp_root().expect("pinned OTP distribution oracle");
     let port = free_port();
     let _epmd = SpawnedEpmd::start(&otp, port).expect("private EPMD");
     let _peer = PeerGuard::start(&otp, port, "occupied_registrar", "rollback_cookie")
@@ -1334,7 +1326,10 @@ fn failed_registration_rolls_back_the_original_supervisor_and_can_restart() {
         "ok=net_kernel:stop(),false=is_alive(), ",
         "io:format(\"REGISTRATION_ROLLBACK~n\"),halt()."
     );
-    for (binary, prefix) in [(otp.join("bin/erl"), &[][..]), (dream_bin(), &["erl"][..])] {
+    for (binary, prefix) in [
+        (otp.join("bin/erl"), &[][..]),
+        (support::dream_bin(), &["erl"][..]),
+    ] {
         let output = Command::new("timeout")
             .args(["--signal=KILL", "20s"])
             .arg(&binary)
@@ -1369,13 +1364,15 @@ fn assert_tick_intensity_reaches_wire(launch_args: &[&str], program: &str) {
     use std::io::{BufRead, BufReader};
     use std::sync::mpsc;
 
-    let Some(otp) = mise_otp_root() else { return };
+    let Some(otp) = support::otp_root() else {
+        return;
+    };
     let runtime = tokio::runtime::Runtime::new().unwrap();
     for dream in [false, true] {
         let epmd_port = free_port();
         let _epmd = SpawnedEpmd::start(&otp, epmd_port).expect("private EPMD");
         let mut command = if dream {
-            let mut command = Command::new(dream_bin());
+            let mut command = Command::new(support::dream_bin());
             command.arg("erl");
             command
         } else {

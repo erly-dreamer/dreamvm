@@ -46,27 +46,9 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use support::{TempFile, executable_tempfile};
-
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// The mnesia-advanced driver escript. Each probe prints exactly one
 /// `<tag>|<term>` line; the harness compares DREAM's lines to OTP's. Everything
@@ -377,7 +359,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 /// selects (`select_mapkey_odd`).
 #[test]
 fn dream_mnesia_advanced_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_mnesia_advanced_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -385,7 +367,12 @@ fn dream_mnesia_advanced_matches_otp() {
 
     // Sanity gate: OTP 29.0.5 must run the whole driver and emit a non-trivial
     // set of result lines. An empty result means the driver itself broke.
-    let otp_lines = run_driver(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    let otp_lines = run_driver(
+        &support::tool_bin(&otp_root, "escript"),
+        &[],
+        &script,
+        &otp_root,
+    );
     assert!(
         otp_lines.len() >= 40,
         "sanity: OTP 29.0.5 mnesia driver emitted too few lines ({}); the driver \
@@ -395,7 +382,7 @@ fn dream_mnesia_advanced_matches_otp() {
     );
 
     // The contract: DREAM matches OTP line-for-line across the whole battery.
-    let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
+    let dream_lines = run_driver(&support::dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM mnesia advanced-op result diverged from OTP 29.0.5 \

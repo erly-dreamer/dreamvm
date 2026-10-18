@@ -39,25 +39,8 @@ mod support;
 
 use support::{TempFile, executable_tempfile};
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-
-/// The `mise`-pinned OTP install root. `None` when not installed.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// Probe exercising the `pg:demonitor/2` self-mailbox flush.
 ///
@@ -106,11 +89,11 @@ fn result_line<'a>(stdout: &'a str, label: &str) -> Option<&'a str> {
 /// Run `script` under both OTP `escript` and `dreamvm escript`, returning
 /// `(otp_stdout, dream_stdout)`.
 fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
-    let otp_out = Command::new(otp_bin(otp_root, "escript"))
+    let otp_out = Command::new(support::tool_bin(otp_root, "escript"))
         .arg(script)
         .output()
         .expect("spawn OTP escript");
-    let dream_out = Command::new(dream_bin())
+    let dream_out = Command::new(support::dream_bin())
         .arg("escript")
         .arg(script)
         .env("DREAM_OTP_ROOT", otp_root)
@@ -132,7 +115,7 @@ fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
 /// `join_after_demonitor=still_here` where OTP prints `flushed`.
 #[test]
 fn pg_demonitor_flush_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: pg_demonitor_flush_matches_otp requires mise OTP 29.0.5");
         return;
     };

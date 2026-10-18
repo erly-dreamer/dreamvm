@@ -42,25 +42,8 @@ mod support;
 
 use support::{TempFile, executable_tempfile};
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-
-/// The `mise`-pinned OTP install root. `None` when not installed.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// A single escript that runs every `net:*` lookup and prints one prefixed line
 /// per result, so a single VM boot covers the whole surface. Host-specific
@@ -121,7 +104,7 @@ fn collect_lines(stdout: &str) -> std::collections::HashMap<String, String> {
 }
 
 fn dream_lines(script: &Path) -> std::collections::HashMap<String, String> {
-    let out = Command::new(dream_bin())
+    let out = Command::new(support::dream_bin())
         .arg("escript")
         .arg(script)
         .env("RUST_LOG", "off")
@@ -131,7 +114,7 @@ fn dream_lines(script: &Path) -> std::collections::HashMap<String, String> {
 }
 
 fn otp_lines(otp_root: &Path, script: &Path) -> std::collections::HashMap<String, String> {
-    let out = Command::new(otp_bin(otp_root, "escript"))
+    let out = Command::new(support::tool_bin(otp_root, "escript"))
         .arg(script)
         .output()
         .expect("spawn OTP escript");
@@ -141,7 +124,7 @@ fn otp_lines(otp_root: &Path, script: &Path) -> std::collections::HashMap<String
 /// Every `net:*` result on DREAM must byte-match OTP 29.0.5 on the same host.
 #[test]
 fn dream_net_module_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };

@@ -28,7 +28,7 @@
 mod support;
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use support::{TempFile, executable_tempfile};
@@ -36,22 +36,6 @@ use support::{TempFile, executable_tempfile};
 // ---------------------------------------------------------------------------
 // Infrastructure helpers
 // ---------------------------------------------------------------------------
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_escript(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin").join("escript")
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 fn write_escript(tag: &str, body: &str) -> TempFile {
     executable_tempfile(&format!("obsmon-{tag}"), ".escript", body)
@@ -459,13 +443,13 @@ collect_procs_info(Acc) ->
 /// and fetch_stats message shape.
 #[test]
 fn dream_observer_backend_deep_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: observer_backend deep sweep requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript("obs-deep", OBSERVER_BACKEND_DEEP_PROBE);
-    let otp_out = run_escript_simple(&otp_escript(&otp_root), &[], &script);
-    let dream_out = run_escript_simple(&dream_bin(), &["escript"], &script);
+    let otp_out = run_escript_simple(&support::tool_bin(&otp_root, "escript"), &[], &script);
+    let dream_out = run_escript_simple(&support::dream_bin(), &["escript"], &script);
 
     for key in &[
         "sys_info_is_list=",
@@ -736,13 +720,13 @@ main(_) ->
 /// shapes, types, key sets, and plausibility invariants are compared.
 #[test]
 fn dream_os_mon_application_and_apis_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: os_mon application sweep requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript("os-mon-app", OS_MON_APPLICATION_PROBE);
-    let otp_out = run_escript_simple(&otp_escript(&otp_root), &[], &script);
-    let dream_out = run_escript_simple(&dream_bin(), &["escript"], &script);
+    let otp_out = run_escript_simple(&support::tool_bin(&otp_root, "escript"), &[], &script);
+    let dream_out = run_escript_simple(&support::dream_bin(), &["escript"], &script);
 
     for key in &[
         "os_mon_started=",
@@ -825,7 +809,7 @@ fn dream_os_mon_application_and_apis_match_otp() {
 /// also asserting the column structure and sort-key ordering.
 #[test]
 fn dream_etop_text_columns_and_sort_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: etop sort test requires mise OTP 29.0.5");
         return;
     };
@@ -841,12 +825,12 @@ fn dream_etop_text_columns_and_sort_match_otp() {
         \x20   halt(0).\n";
     let mem_script = write_escript("etop-mem", mem_script_body);
 
-    let mut otp_mem_cmd = Command::new(otp_escript(&otp_root));
+    let mut otp_mem_cmd = Command::new(support::tool_bin(&otp_root, "escript"));
     otp_mem_cmd.arg(&mem_script);
     let otp_mem = run_until_complete_report(otp_mem_cmd, Duration::from_secs(10));
     check_etop_output("OTP sort=memory", &otp_mem, "Memory");
 
-    let mut dream_mem_cmd = Command::new(dream_bin());
+    let mut dream_mem_cmd = Command::new(support::dream_bin());
     dream_mem_cmd
         .arg("escript")
         .arg(&mem_script)
@@ -873,7 +857,7 @@ fn dream_etop_text_columns_and_sort_match_otp() {
         \x20   halt(0).\n";
     let reds_script = write_escript("etop-reds", reds_script_body);
 
-    let mut dream_reds_cmd = Command::new(dream_bin());
+    let mut dream_reds_cmd = Command::new(support::dream_bin());
     dream_reds_cmd
         .arg("escript")
         .arg(&reds_script)

@@ -24,26 +24,9 @@
 //! byte-for-byte. The fixture is compiled once with the pinned `erlc`. Skips
 //! (does not fail) when the pinned OTP is not installed.
 
-use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
+mod support;
 
 /// The fixture module: each 0-arity export returns a term whose `~p` rendering
 /// we compare. Mix of wide (wraps) and small (stays one line) shapes; every case
@@ -105,7 +88,7 @@ const CASES: &[&str] = &[
 /// terms via the real `io_lib_pretty` and keeping small terms on one line.
 #[test]
 fn dream_run_result_pretty_print_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_run_result_pretty_print_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -116,7 +99,7 @@ fn dream_run_result_pretty_print_matches_otp() {
     let src = dir.join("run_pretty_probe.erl");
     std::fs::write(&src, FIXTURE_SRC).expect("write fixture source");
 
-    let erlc = Command::new(otp_bin(&otp_root, "erlc"))
+    let erlc = Command::new(support::tool_bin(&otp_root, "erlc"))
         .current_dir(dir)
         .arg("run_pretty_probe.erl")
         .output()
@@ -132,7 +115,7 @@ fn dream_run_result_pretty_print_matches_otp() {
     for case in CASES {
         // OTP oracle: render the term exactly as `io:format("~p~n", [T])`.
         let eval = format!("io:format(\"~p~n\",[run_pretty_probe:{case}()])");
-        let otp = Command::new(otp_bin(&otp_root, "erl"))
+        let otp = Command::new(support::tool_bin(&otp_root, "erl"))
             .current_dir(dir)
             .args(["-noshell", "-pa", ".", "-eval", &eval, "-s", "init", "stop"])
             .output()
@@ -140,7 +123,7 @@ fn dream_run_result_pretty_print_matches_otp() {
         let otp_out = String::from_utf8_lossy(&otp.stdout).into_owned();
 
         // DREAM: `dreamvm run <beam> run_pretty_probe:<case>/0`.
-        let dream = Command::new(dream_bin())
+        let dream = Command::new(support::dream_bin())
             .current_dir(dir)
             .args([
                 "run",

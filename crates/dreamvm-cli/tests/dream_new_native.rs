@@ -2,13 +2,11 @@
 
 use std::process::Command;
 
-fn dream_bin() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
-}
+mod support;
 
 #[test]
 fn help_describes_each_explicit_project_kind() {
-    let output = Command::new(dream_bin())
+    let output = Command::new(support::dream_bin())
         .args(["new", "--help"])
         .output()
         .expect("run dreamvm new --help");
@@ -32,7 +30,7 @@ fn native_starter_tests_as_an_external_project() {
     let temp = tempfile::TempDir::new().expect("create starter temp directory");
     let project = temp.path().join("sample-service");
 
-    let output = Command::new(dream_bin())
+    let output = Command::new(support::dream_bin())
         .args(["new", "--native"])
         .arg(&project)
         .output()
@@ -72,7 +70,7 @@ fn native_starter_tests_as_an_external_project() {
         "starter must carry the SDK instead of referring to the generator checkout"
     );
 
-    let target = dream_bin()
+    let target = support::dream_bin()
         .parent()
         .and_then(std::path::Path::parent)
         .expect("dreamvm binary is below the Cargo target directory")
@@ -99,7 +97,7 @@ fn native_starter_refuses_to_overwrite_a_destination() {
     std::fs::create_dir(&project).expect("create existing destination");
     std::fs::write(project.join("keep.txt"), "keep me\n").expect("write existing file");
 
-    let output = Command::new(dream_bin())
+    let output = Command::new(support::dream_bin())
         .args(["new", "--native"])
         .arg(&project)
         .output()

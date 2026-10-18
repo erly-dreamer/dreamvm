@@ -27,24 +27,15 @@
 //! Production (release) builds never apply the pin, so this measures exactly
 //! what a real `dreamvm` daemon does at its default.
 
-use std::path::PathBuf;
 use std::process::Command;
 
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(
-        bin.exists(),
-        "CARGO_BIN_EXE_dreamvm does not exist: {}",
-        bin.display()
-    );
-    bin
-}
+mod support;
 
 /// Run `dreamvm erl [+S n] -noshell -eval 'print schedulers'` with the given
 /// extra env and return the reported scheduler count. `extra_env` lets a case
 /// set `DREAM_SCHEDULERS` and/or `DREAM_SCHEDULERS_NO_TEST_PIN`.
 fn reported_schedulers(plus_s: Option<u32>, extra_env: &[(&str, &str)]) -> usize {
-    let mut cmd = Command::new(dream_bin());
+    let mut cmd = Command::new(support::dream_bin());
     cmd.arg("erl");
     if let Some(n) = plus_s {
         cmd.arg("+S").arg(n.to_string());
@@ -173,7 +164,7 @@ fn precedence_chain_plus_s_over_env_over_cores() {
 /// online and returns M as the prior value.
 #[test]
 fn explicit_total_and_initial_online_counts_are_coherent_end_to_end() {
-    let out = Command::new(dream_bin())
+    let out = Command::new(support::dream_bin())
         .arg("erl")
         .arg("+S")
         .arg("4:2")
@@ -207,7 +198,7 @@ fn explicit_total_and_initial_online_counts_are_coherent_end_to_end() {
 
 #[test]
 fn online_count_above_total_is_a_startup_error() {
-    let out = Command::new(dream_bin())
+    let out = Command::new(support::dream_bin())
         .args(["erl", "+S", "2:3", "-noshell", "-eval", "halt(0)."])
         .env("RUST_LOG", "off")
         .output()

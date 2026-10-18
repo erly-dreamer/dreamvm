@@ -69,7 +69,7 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 use std::{collections::BTreeMap, fmt::Write as _};
@@ -78,22 +78,6 @@ use support::{TempFile, assert_result_lines_match, tempfile};
 // ---------------------------------------------------------------------------
 // Harness helpers
 // ---------------------------------------------------------------------------
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 struct Run {
     stdout: String,
@@ -238,13 +222,13 @@ fn snapshot_envelope_violations(
 }
 
 fn run_otp(otp_root: &Path, script: &Path) -> Run {
-    let mut cmd = Command::new(otp_bin(otp_root, "escript"));
+    let mut cmd = Command::new(support::tool_bin(otp_root, "escript"));
     cmd.arg(script);
     run_bounded(cmd, Duration::from_secs(30))
 }
 
 fn run_dream(otp_root: &Path, script: &Path) -> Run {
-    let mut cmd = Command::new(dream_bin());
+    let mut cmd = Command::new(support::dream_bin());
     cmd.arg("escript")
         .arg(script)
         .env("DREAM_OTP_ROOT", otp_root)
@@ -545,7 +529,7 @@ fn grouped_address_facts_reject_swapped_netmasks() {
 /// Differential `port_close` link-exit + `getifaddrs` sweep: DREAM vs OTP.
 #[test]
 fn port_exit_and_getifaddrs_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: port_exit_and_getifaddrs_match_otp requires mise OTP 29.0.5 at \
              ~/.local/share/mise/installs/erlang/29.0.5"

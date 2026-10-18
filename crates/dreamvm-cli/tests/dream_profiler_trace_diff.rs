@@ -44,29 +44,13 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use support::{TempFile, executable_tempfile};
 
 // ---------------------------------------------------------------------------
 // Infrastructure helpers
 // ---------------------------------------------------------------------------
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_escript(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin").join("escript")
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 fn write_escript(tag: &str, body: &str) -> TempFile {
     executable_tempfile(&format!("prof-diff-{tag}"), ".escript", body)
@@ -134,13 +118,13 @@ main(_) ->
 #[test]
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_call_count_basic_restart_pause_false_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: call_count sweep requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript("cc-basic", CALL_COUNT_PROBE);
-    let otp_out = run_escript(&otp_escript(&otp_root), &[], &script);
-    let dream_out = run_escript(&dream_bin(), &["escript"], &script);
+    let otp_out = run_escript(&support::tool_bin(&otp_root, "escript"), &[], &script);
+    let dream_out = run_escript(&support::dream_bin(), &["escript"], &script);
 
     // Sanity: OTP must have completed the run.
     assert!(
@@ -223,13 +207,13 @@ main(_) ->
 #[test]
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_call_time_count_shape_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: call_time sweep requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript("ct-basic", CALL_TIME_PROBE);
-    let otp_out = run_escript(&otp_escript(&otp_root), &[], &script);
-    let dream_out = run_escript(&dream_bin(), &["escript"], &script);
+    let otp_out = run_escript(&support::tool_bin(&otp_root, "escript"), &[], &script);
+    let dream_out = run_escript(&support::dream_bin(), &["escript"], &script);
 
     assert!(
         line_value(&otp_out, "ct_after_false=").is_some(),
@@ -298,13 +282,13 @@ main(_) ->
 #[test]
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_cprof_call_counts_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: cprof sweep requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript("cprof", CPROF_PROBE);
-    let otp_out = run_escript(&otp_escript(&otp_root), &[], &script);
-    let dream_out = run_escript(&dream_bin(), &["escript"], &script);
+    let otp_out = run_escript(&support::tool_bin(&otp_root, "escript"), &[], &script);
+    let dream_out = run_escript(&support::dream_bin(), &["escript"], &script);
 
     assert!(
         line_value(&otp_out, "cprof_stop_is_int=").is_some(),
@@ -375,13 +359,13 @@ main(_) ->
 #[test]
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_eprof_lifecycle_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: eprof sweep requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript("eprof-lifecycle", EPROF_PROBE);
-    let otp_out = run_escript(&otp_escript(&otp_root), &[], &script);
-    let dream_out = run_escript(&dream_bin(), &["escript"], &script);
+    let otp_out = run_escript(&support::tool_bin(&otp_root, "escript"), &[], &script);
+    let dream_out = run_escript(&support::dream_bin(), &["escript"], &script);
 
     for marker in &[
         "EPROF_ANALYZE_TOTAL=ok",
@@ -425,13 +409,13 @@ main(_) ->
 #[test]
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_eprof_call_counts_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: eprof call count sweep requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript("eprof-calls", EPROF_CALLS_PROBE);
-    let otp_out = run_escript(&otp_escript(&otp_root), &[], &script);
-    let dream_out = run_escript(&dream_bin(), &["escript"], &script);
+    let otp_out = run_escript(&support::tool_bin(&otp_root, "escript"), &[], &script);
+    let dream_out = run_escript(&support::dream_bin(), &["escript"], &script);
 
     // Extract the CALLS count for ordsets:add_element/2 from the analyze output.
     // Line format: `ordsets:add_element/2      N  ...`

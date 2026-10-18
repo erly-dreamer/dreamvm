@@ -19,32 +19,13 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use support::{TempFile, executable_tempfile};
 
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-/// The DREAM binary under test, invoked as the `erl` subcommand.
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 /// Raw stdout bytes of OTP `erl -noshell -eval <expr>`.
 fn run_otp_noshell_eval(otp_root: &Path, expr: &str) -> Vec<u8> {
-    let out = Command::new(otp_bin(otp_root, "erl"))
+    let out = Command::new(support::tool_bin(otp_root, "erl"))
         .arg("-noshell")
         .arg("-eval")
         .arg(expr)
@@ -57,7 +38,7 @@ fn run_otp_noshell_eval(otp_root: &Path, expr: &str) -> Vec<u8> {
 
 /// Raw stdout bytes of `dreamvm erl -noshell -eval <expr>`.
 fn run_dream_noshell_eval(otp_root: &Path, expr: &str) -> Vec<u8> {
-    let out = Command::new(dream_bin())
+    let out = Command::new(support::dream_bin())
         .arg("erl")
         .arg("-noshell")
         .arg("-eval")
@@ -75,7 +56,7 @@ fn run_dream_noshell_eval(otp_root: &Path, expr: &str) -> Vec<u8> {
 /// latin1 byte `0xE9` under `-noshell`, NOT the UTF-8 sequence `c3 a9`.
 #[test]
 fn dream_noshell_ts_latin1_range_downcodes_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_noshell_ts_latin1_range_downcodes_like_otp requires mise OTP 29.0.5"
         );
@@ -98,7 +79,7 @@ fn dream_noshell_ts_latin1_range_downcodes_like_otp() {
 
 /// Raw stdout bytes of `OTP escript <script>` for a `%%! -noshell` script.
 fn run_otp_escript(otp_root: &Path, script: &Path) -> Vec<u8> {
-    let out = Command::new(otp_bin(otp_root, "escript"))
+    let out = Command::new(support::tool_bin(otp_root, "escript"))
         .arg(script)
         .env("LC_ALL", "C")
         .env("LANG", "C")
@@ -109,7 +90,7 @@ fn run_otp_escript(otp_root: &Path, script: &Path) -> Vec<u8> {
 
 /// Raw stdout bytes of `dreamvm escript <script>`.
 fn run_dream_escript(otp_root: &Path, script: &Path) -> Vec<u8> {
-    let out = Command::new(dream_bin())
+    let out = Command::new(support::dream_bin())
         .arg("escript")
         .arg(script)
         .env("DREAM_OTP_ROOT", otp_root)
@@ -157,7 +138,7 @@ fn write_escript(body: &str) -> TempFile {
 /// entry, keeping the unicode `user_drv`/`prim_tty` REPL.
 #[test]
 fn dream_escript_noshell_latin1_downcodes_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_escript_noshell_latin1_downcodes_like_otp requires mise OTP 29.0.5");
         return;
     };
@@ -185,7 +166,7 @@ fn dream_escript_noshell_latin1_downcodes_like_otp() {
 
 /// Raw STDERR bytes of `OTP erl -noshell -eval <expr>`.
 fn run_otp_noshell_eval_stderr(otp_root: &Path, expr: &str) -> Vec<u8> {
-    let out = Command::new(otp_bin(otp_root, "erl"))
+    let out = Command::new(support::tool_bin(otp_root, "erl"))
         .arg("-noshell")
         .arg("-eval")
         .arg(expr)
@@ -200,7 +181,7 @@ fn run_otp_noshell_eval_stderr(otp_root: &Path, expr: &str) -> Vec<u8> {
 /// own boot/banner diagnostics (which OTP does not emit) so only the program's
 /// `standard_error` writes remain for comparison.
 fn run_dream_noshell_eval_stderr(otp_root: &Path, expr: &str) -> Vec<u8> {
-    let out = Command::new(dream_bin())
+    let out = Command::new(support::dream_bin())
         .arg("erl")
         .arg("-noshell")
         .arg("-eval")
@@ -249,7 +230,7 @@ fn run_dream_noshell_eval_stderr(otp_root: &Path, expr: &str) -> Vec<u8> {
 /// exact -- no normalization needed.
 #[test]
 fn dream_noshell_pid_to_stderr_renders_three_fields_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_noshell_pid_to_stderr_renders_three_fields_like_otp requires mise OTP 29.0.5"
         );
@@ -279,7 +260,7 @@ fn dream_noshell_pid_to_stderr_renders_three_fields_like_otp() {
 /// ASCII escape `\x{20AC}` (uppercase hex) under `-noshell`, NOT UTF-8.
 #[test]
 fn dream_noshell_ts_above_latin1_escapes_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_noshell_ts_above_latin1_escapes_like_otp requires mise OTP 29.0.5");
         return;
     };
@@ -325,7 +306,7 @@ fn dream_noshell_ts_above_latin1_escapes_like_otp() {
 /// must produce `{'EXIT',{undef,[...]}}` on both.
 #[test]
 fn dream_io_put_chars_3_not_exported_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_io_put_chars_3_not_exported_like_otp requires mise OTP 29.0.5");
         return;
     };
@@ -381,7 +362,7 @@ fn dream_io_put_chars_3_not_exported_like_otp() {
 /// instead of the required latin1 byte `0xe9`.
 #[test]
 fn dream_escript_noshell_utf8_binary_downcodes_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_escript_noshell_utf8_binary_downcodes_like_otp requires mise OTP 29.0.5"
         );

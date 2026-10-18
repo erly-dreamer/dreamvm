@@ -70,22 +70,6 @@ fn compact_term(output: &str) -> String {
         .collect()
 }
 
-fn canonical_otp() -> Option<OtpInstallation> {
-    let otp = match OtpInstallation::discover() {
-        Ok(otp) => otp,
-        Err(error) if error.is_absent() => {
-            eprintln!("SKIP: receive-timeout differential requires pinned OTP: {error}");
-            return None;
-        }
-        Err(error) => panic!("pinned OTP discovery failed: {error}"),
-    };
-    otp.require_pinned_version()
-        .expect("receive-timeout oracle must use the workspace OTP pin");
-    otp.require_canonical_beam()
-        .expect("receive-timeout oracle must be C BEAM");
-    Some(otp)
-}
-
 fn otp_command(otp: &OtpInstallation, fixture_dir: &Path) -> Command {
     let mut command = Command::new(otp.executable("erl").expect("pinned erl"));
     command
@@ -112,7 +96,7 @@ fn dream_command(otp: &OtpInstallation, fixture: &Path) -> Command {
 
 #[test]
 fn receive_timeout_domain_matches_canonical_otp() {
-    let Some(otp) = canonical_otp() else {
+    let Some(otp) = support::canonical_otp() else {
         return;
     };
     let fixture = dreamvm_test_fixtures::fixture_path("wait_timeout_test");

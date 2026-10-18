@@ -58,22 +58,6 @@ use support::TempDir;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 /// `lib/megaco-*` (versioned) directory in the pinned tree.
 fn megaco_app_dir(otp_root: &Path) -> Option<PathBuf> {
     let lib = otp_root.join("lib");
@@ -305,7 +289,7 @@ fn normalize(stdout: &str) -> String {
 /// transaction replies and callback sequences on DREAM and OTP-29.
 #[test]
 fn dream_megaco_mg_mgc_session_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_megaco_mg_mgc_session_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -329,7 +313,7 @@ fn dream_megaco_mg_mgc_session_matches_otp() {
         let erl = d.join("megaco_session_cb.erl");
         std::fs::write(&erl, CALLBACK_ERL).expect("write callback .erl");
         std::fs::write(d.join("megaco_session.escript"), SESSION_ESCRIPT).expect("write escript");
-        let st = Command::new(otp_bin(&otp_root, "erlc"))
+        let st = Command::new(support::tool_bin(&otp_root, "erlc"))
             .arg(&erl)
             .current_dir(d)
             .status()
@@ -349,13 +333,13 @@ fn dream_megaco_mg_mgc_session_matches_otp() {
     let dr_mgc = (base_port + 2).to_string();
     let dr_mg = (base_port + 3).to_string();
 
-    let mut otp_cmd = Command::new(otp_bin(&otp_root, "escript"));
+    let mut otp_cmd = Command::new(support::tool_bin(&otp_root, "escript"));
     otp_cmd
         .arg("megaco_session.escript")
         .args([&otp_mgc, &otp_mg]);
     let otp = run(&mut otp_cmd, &otp_dir);
 
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .arg("escript")
         .arg("megaco_session.escript")

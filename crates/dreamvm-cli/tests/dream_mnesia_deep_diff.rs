@@ -81,30 +81,12 @@
 //! order in a `set` select, a pid) is normalised inside the probe: list results
 //! are `lists:sort`ed and the subscription events drop the `ActivityId`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 mod support;
 
 use support::{TempDir, TempFile, executable_tempfile, tempdir};
-
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// The mnesia-deep driver escript. Takes the mnesia working directory as its
 /// single argument so the harness can hand each VM a private, empty dir (mnesia
@@ -462,7 +444,7 @@ fn run_driver(
 /// protocol carries through.
 #[test]
 fn dream_mnesia_deep_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_mnesia_deep_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -472,7 +454,7 @@ fn dream_mnesia_deep_matches_otp() {
     // set of result lines. An empty result means the driver itself broke.
     let otp_dir = fresh_mnesia_dir("deep-otp");
     let (otp_lines, _) = run_driver(
-        &otp_bin(&otp_root, "escript"),
+        &support::tool_bin(&otp_root, "escript"),
         &[],
         &script,
         &otp_dir,
@@ -488,8 +470,13 @@ fn dream_mnesia_deep_matches_otp() {
 
     // The contract: DREAM matches OTP line-for-line across the whole battery.
     let dream_dir = fresh_mnesia_dir("deep-dream");
-    let (dream_lines, dream_stderr) =
-        run_driver(&dream_bin(), &["escript"], &script, &dream_dir, &otp_root);
+    let (dream_lines, dream_stderr) = run_driver(
+        &support::dream_bin(),
+        &["escript"],
+        &script,
+        &dream_dir,
+        &otp_root,
+    );
 
     // Truncation-aware: a DREAM run that emits fewer rows than OTP (a
     // mnesia-internal timeout aborting a probe under extreme load, then the
@@ -511,7 +498,7 @@ fn dream_mnesia_deep_matches_otp() {
 /// files are loadable on a cold start, the same as C BEAM.
 #[test]
 fn dream_mnesia_disc_persistence_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_mnesia_disc_persistence_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -521,7 +508,7 @@ fn dream_mnesia_disc_persistence_matches_otp() {
     // OTP: phase 1 (write + stop) then phase 2 (cold restart + read) share a dir.
     let otp_dir = fresh_mnesia_dir("persist-otp");
     let (p1, _) = run_driver(
-        &otp_bin(&otp_root, "escript"),
+        &support::tool_bin(&otp_root, "escript"),
         &[],
         &phase1,
         &otp_dir,
@@ -533,7 +520,7 @@ fn dream_mnesia_disc_persistence_matches_otp() {
         "sanity: OTP persistence phase 1 did not complete: {p1:?}"
     );
     let (otp_lines, _) = run_driver(
-        &otp_bin(&otp_root, "escript"),
+        &support::tool_bin(&otp_root, "escript"),
         &[],
         &phase2,
         &otp_dir,
@@ -546,14 +533,25 @@ fn dream_mnesia_disc_persistence_matches_otp() {
 
     // DREAM: same two phases over its own dir.
     let dream_dir = fresh_mnesia_dir("persist-dream");
-    let (d1, _) = run_driver(&dream_bin(), &["escript"], &phase1, &dream_dir, &otp_root);
+    let (d1, _) = run_driver(
+        &support::dream_bin(),
+        &["escript"],
+        &phase1,
+        &dream_dir,
+        &otp_root,
+    );
     assert_eq!(
         d1,
         vec!["phase1_done|ok".to_string()],
         "DREAM persistence phase 1 did not complete (write to disc failed): {d1:?}"
     );
-    let (dream_lines, dream_stderr) =
-        run_driver(&dream_bin(), &["escript"], &phase2, &dream_dir, &otp_root);
+    let (dream_lines, dream_stderr) = run_driver(
+        &support::dream_bin(),
+        &["escript"],
+        &phase2,
+        &dream_dir,
+        &otp_root,
+    );
 
     support::assert_result_lines_match(
         &dream_lines,

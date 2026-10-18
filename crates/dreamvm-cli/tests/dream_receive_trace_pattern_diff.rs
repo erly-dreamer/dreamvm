@@ -7,15 +7,9 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use support::{TempFile, executable_tempfile};
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
 
 const PROBE_BODY: &str = r#"
     Good = [{['_','_','$3'],[{'=:=','$3',hit}],[{message,tagged}]}],
@@ -62,7 +56,7 @@ fn run(command: &mut Command) -> String {
 
 #[test]
 fn receive_trace_pattern_compiler_matches_pinned_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };

@@ -67,30 +67,12 @@
 //! placement is checked as a *set membership* assertion (predicted fragment ==
 //! actual fragment) rather than relying on any traversal order.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 mod support;
 
 use support::{TempDir, TempFile, executable_tempfile, tempdir};
-
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// The mnesia-frag driver escript. Takes the mnesia working directory as its
 /// single argument so the harness can hand each VM a private, empty dir (mnesia
@@ -320,7 +302,7 @@ fn run_driver(
 /// written to catch; all three are clean.
 #[test]
 fn dream_mnesia_frag_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_mnesia_frag_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -330,7 +312,7 @@ fn dream_mnesia_frag_matches_otp() {
     // set of result lines. An empty result means the driver itself broke.
     let otp_dir = fresh_mnesia_dir("frag-otp");
     let (otp_lines, _otp_stderr) = run_driver(
-        &otp_bin(&otp_root, "escript"),
+        &support::tool_bin(&otp_root, "escript"),
         &[],
         &script,
         &otp_dir,
@@ -346,8 +328,13 @@ fn dream_mnesia_frag_matches_otp() {
 
     // The contract: DREAM matches OTP line-for-line across the whole battery.
     let dream_dir = fresh_mnesia_dir("frag-dream");
-    let (dream_lines, dream_stderr) =
-        run_driver(&dream_bin(), &["escript"], &script, &dream_dir, &otp_root);
+    let (dream_lines, dream_stderr) = run_driver(
+        &support::dream_bin(),
+        &["escript"],
+        &script,
+        &dream_dir,
+        &otp_root,
+    );
 
     // Truncation-aware compare (the shared audit helper): a short/empty DREAM
     // side reports "DREAM run truncated" + the captured stderr -- the

@@ -26,23 +26,9 @@ mod support;
 
 use support::TempDir;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
-
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 fn tempdir() -> TempDir {
     support::tempdir("ramfile-test")
@@ -82,7 +68,7 @@ fn run_otp(otp_root: &Path, script: &Path) -> (String, i32) {
 }
 
 fn run_dream(otp_root: &Path, script: &Path) -> (String, i32) {
-    let mut cmd = Command::new(dream_bin());
+    let mut cmd = Command::new(support::dream_bin());
     cmd.arg("escript")
         .arg(script)
         .env("DREAM_OTP_ROOT", otp_root)
@@ -114,7 +100,7 @@ fn assert_escript_matches(otp_root: &Path, dir: &Path, name: &str, body: &str) {
 /// position, and read-back must match OTP byte-for-byte.
 #[test]
 fn ram_file_read_path_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: ram_file_read_path_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -138,7 +124,7 @@ fn ram_file_read_path_matches_otp() {
 /// reply `[1 | "einval"]`; zero and `i32::MAX` remain valid read positions.
 #[test]
 fn ram_file_raw_signed_positional_offsets_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: ram_file_raw_signed_positional_offsets_match_otp requires mise OTP 29.0.5"
         );
@@ -171,7 +157,7 @@ fn ram_file_raw_signed_positional_offsets_match_otp() {
 /// zero and `i32::MAX` reads retain their ordinary nonnegative behavior.
 #[test]
 fn ram_file_public_signed_positional_offsets_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: ram_file_public_signed_positional_offsets_match_otp requires mise OTP 29.0.5"
         );
@@ -202,7 +188,7 @@ fn ram_file_public_signed_positional_offsets_match_otp() {
 /// `ram_file` read/write/pread/truncate/get_file round-trip.
 #[test]
 fn ram_file_write_path_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: ram_file_write_path_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -232,7 +218,7 @@ fn ram_file_write_path_matches_otp() {
 /// metadata, then read back from an in-memory binary (the `ram_file` read path).
 #[test]
 fn erl_tar_extract_from_binary_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: erl_tar_extract_from_binary_matches_otp requires mise OTP 29.0.5");
         return;
     };

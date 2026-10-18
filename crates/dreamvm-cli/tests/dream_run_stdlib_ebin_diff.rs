@@ -30,23 +30,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
+mod support;
 
 /// Each 0/1-arity export calls a pure-Erlang stdlib function that has NO native
 /// BIF in DREAM, so the call can only succeed if `<stdlib>/ebin` is on the code
@@ -88,7 +72,7 @@ fn compile_fixture(otp_root: &Path) -> Fixture {
     let src = dir.path().join("stdlib_ebin_probe.erl");
     std::fs::write(&src, FIXTURE_SRC).expect("write fixture source");
 
-    let erlc = Command::new(otp_bin(otp_root, "erlc"))
+    let erlc = Command::new(support::tool_bin(otp_root, "erlc"))
         .current_dir(dir.path())
         .arg("stdlib_ebin_probe.erl")
         .output()
@@ -115,7 +99,7 @@ fn otp_oracle(fx: &Fixture, mfa: &str, arg: &str) -> String {
         format!("stdlib_ebin_probe:{export}({arg})")
     };
     let eval = format!("io:format(\"~p~n\",[{call}])");
-    let out = Command::new(otp_bin(&fx.otp_root, "erl"))
+    let out = Command::new(support::tool_bin(&fx.otp_root, "erl"))
         .current_dir(fx.dir.path())
         .args(["-noshell", "-pa", ".", "-eval", &eval, "-s", "init", "stop"])
         .output()
@@ -133,7 +117,7 @@ fn dream_run(fx: &Fixture, mfa: &str, arg: &str, extra: &[&str]) -> String {
     if !arg.is_empty() {
         cli_args.push(arg.to_string());
     }
-    let out = Command::new(dream_bin())
+    let out = Command::new(support::dream_bin())
         .current_dir(fx.dir.path())
         .args(&cli_args)
         .env("RUST_LOG", "off")
@@ -147,7 +131,7 @@ fn dream_run(fx: &Fixture, mfa: &str, arg: &str, extra: &[&str]) -> String {
 /// default code path.
 #[test]
 fn dream_run_resolves_stdlib_without_pa() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_run_resolves_stdlib_without_pa requires mise OTP 29.0.5");
         return;
     };
@@ -173,7 +157,7 @@ fn dream_run_resolves_stdlib_without_pa() {
 /// auto-discovery must not regress or double-count the user-supplied path.
 #[test]
 fn dream_run_explicit_pa_stdlib_still_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_run_explicit_pa_stdlib_still_matches_otp requires mise OTP 29.0.5");
         return;
     };

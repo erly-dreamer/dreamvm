@@ -43,15 +43,8 @@ mod support;
 
 use support::otp_root;
 
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 struct Run {
     stdout: String,
@@ -173,7 +166,7 @@ fn preloaded_get_module_info_matches_otp() {
     );
 
     // DREAM running the same escript through its own runtime.
-    let mut dream = Command::new(dream_bin());
+    let mut dream = Command::new(support::dream_bin());
     dream
         .arg("escript")
         .arg(&script_path)

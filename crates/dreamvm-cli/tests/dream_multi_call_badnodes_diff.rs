@@ -66,24 +66,11 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
 use support::{TempFile, executable_tempfile};
-
-/// The `mise`-pinned OTP install root. `None` when not installed.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.join("bin/escript").exists().then_some(root)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// A private `epmd` from the pinned OTP, killed on drop so no daemon leaks.
 /// A private epmd plus the port it listens on.
@@ -253,7 +240,7 @@ fn run(cmd: &mut Command) -> String {
 
 #[test]
 fn multi_call_terminates_and_monitor_classifies_nodes_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -296,7 +283,7 @@ fn multi_call_terminates_and_monitor_classifies_nodes_like_otp() {
     );
 
     let (epmd, epmd_port) = start_private_epmd(&otp_root);
-    let dream = run(Command::new(dream_bin())
+    let dream = run(Command::new(support::dream_bin())
         .arg("escript")
         .arg(&script)
         .env("ERL_EPMD_PORT", epmd_port.to_string())
