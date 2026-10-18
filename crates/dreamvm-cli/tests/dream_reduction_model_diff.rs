@@ -335,3 +335,65 @@ fn canonical_declared_body_costs_match_otp() {
         "body-cost differences: {wrong:#?}\nDREAM:\n{dream}\nOTP:\n{oracle}"
     );
 }
+
+fn check_dictionary_reductions(recording: bool) {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = tempdir("dictionary-reductions");
+    std::fs::write(
+        dir.join("dream_reduction_model_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("dream_reduction_model_probe"),
+    )
+    .expect("write committed dictionary accounting fixture");
+    let entry = if recording {
+        "pdict_saved_main"
+    } else {
+        "pdict_main"
+    };
+    let oracle = run_entry(otp_root.join("bin/erl"), false, &otp_root, &dir, entry);
+    let dream = run_entry(support::dream_bin(), true, &otp_root, &dir, entry);
+    let mut wrong = Vec::new();
+    // Dictionary bodies have no fixed BUMP_REDS. Direct ordinary calls own
+    // light-BIF ingress; put/2 and erase/1 are export-only hbifs. Saved-call
+    // recording also routes ordinary calls through their export entries.
+    for (label, normal_entries) in [
+        ("pdget1", 1),
+        ("pdfun", 1),
+        ("pdapply", 1),
+        ("pdget0", 2),
+        ("pdput", 1),
+        ("pdputfun", 1),
+        ("pdputapply", 1),
+        ("pderase0", 2),
+        ("pderase1", 1),
+        ("pdkeys0", 2),
+        ("pdkeys1", 2),
+        ("pdcycle", 1),
+    ] {
+        let expected = if recording { N } else { normal_entries * N };
+        let stock = read_slope(&verdicts(&oracle), label);
+        assert!(
+            (stock - i64::from(expected)).abs() <= i64::from(N / 50),
+            "pinned dictionary oracle moved for {label}: expected {expected}, got {stock}\n{oracle}"
+        );
+        let actual = read_slope(&verdicts(&dream), label);
+        if (actual - stock).abs() > i64::from(N / 50) {
+            wrong.push(format!("{label}: OTP {stock}, DREAM {actual}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "dictionary accounting differences: {wrong:#?}\nDREAM:\n{dream}\nOTP:\n{oracle}"
+    );
+}
+
+#[test]
+fn process_dictionary_body_costs_match_otp() {
+    check_dictionary_reductions(false);
+}
+
+#[test]
+fn process_dictionary_saved_call_costs_match_otp() {
+    check_dictionary_reductions(true);
+}

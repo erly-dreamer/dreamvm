@@ -1,4 +1,7 @@
 -module(dream_reduction_model_probe).
+-export([pdict_main/0, pdict_saved_main/0, pdget1/2, pdfun/2, pdapply/2, pdget0/2,
+         pdput/2, pdputfun/2, pdputapply/2, pderase0/2, pderase1/2, pdkeys0/2, pdkeys1/2, pdcycle/2,
+         pdfun_loop/3, pdapply_loop/4, pdputfun_loop/3, pdputapply_loop/4]).
 -export([main/0, nop/2, arith/2, guards/2, tuples/2, lists_/2, maps_/2,
          trycatch/2, guardbifs/2, tailext/2, localcall/2, extcall/2,
          funcall/2, applycall/2, bifcall/2, callee/1]).
@@ -204,3 +207,56 @@ timer_loop(N, Pid, Options, _Acc) ->
     Ref = erlang:start_timer(60000, Pid, tick, Options),
     Left = erlang:cancel_timer(Ref),
     timer_loop(N - 1, Pid, Options, Left).
+
+
+%% Dictionary bodies retain their own mutation and destination/GC owners.
+%% Empty reads and idempotent Small writes isolate the fixed body declaration.
+pdict_main() ->
+    [report(P, 1000) || P <- [pdget1, pdfun, pdapply, pdget0, pdput,
+                            pdputfun, pdputapply, pderase0, pderase1,
+                            pdkeys0, pdkeys1, pdcycle]],
+    halt(0).
+
+pdget1(0, Acc) -> Acc;
+pdget1(N, Acc) -> pdget1(N - 1, erlang:get(Acc)).
+pdfun(N, _Acc) -> pdfun_loop(N, fun erlang:get/1, 0).
+pdfun_loop(0, _Fun, Acc) -> Acc;
+pdfun_loop(N, Fun, Acc) -> pdfun_loop(N - 1, Fun, Fun(Acc)).
+pdapply(N, Acc) -> pdapply_loop(N, erlang, get, Acc).
+pdapply_loop(0, _Module, _Function, Acc) -> Acc;
+pdapply_loop(N, Module, Function, Acc) ->
+    pdapply_loop(N - 1, Module, Function, apply(Module, Function, [Acc])).
+
+pdget0(0, Acc) -> Acc;
+pdget0(N, _Acc) -> pdget0(N - 1, erlang:get()).
+pdput(0, Acc) -> Acc;
+pdput(N, _Acc) -> pdput(N - 1, erlang:put(pdict_key, 42)).
+pderase0(0, Acc) -> Acc;
+pderase0(N, _Acc) -> pderase0(N - 1, erlang:erase()).
+pderase1(0, Acc) -> Acc;
+pderase1(N, _Acc) -> pderase1(N - 1, erlang:erase(pdict_key)).
+pdkeys0(0, Acc) -> Acc;
+pdkeys0(N, _Acc) -> pdkeys0(N - 1, erlang:get_keys()).
+pdkeys1(0, Acc) -> Acc;
+pdkeys1(N, Acc) -> pdkeys1(N - 1, erlang:get_keys(Acc)).
+pdcycle(0, Acc) -> Acc;
+pdcycle(N, _Acc) ->
+    _ = erlang:put(pdict_key, 42),
+    pdcycle(N - 1, erlang:erase(pdict_key)).
+
+
+pdputfun(N, _Acc) -> pdputfun_loop(N, fun erlang:put/2, 0).
+pdputfun_loop(0, _Fun, Acc) -> Acc;
+pdputfun_loop(N, Fun, _Acc) ->
+    pdputfun_loop(N - 1, Fun, Fun(pdict_key, 42)).
+pdputapply(N, Acc) -> pdputapply_loop(N, erlang, put, Acc).
+pdputapply_loop(0, _Module, _Function, Acc) -> Acc;
+pdputapply_loop(N, Module, Function, _Acc) ->
+    pdputapply_loop(N - 1, Module, Function,
+                     apply(Module, Function, [pdict_key, 42])).
+
+pdict_saved_main() ->
+    [report_saved(P, 1000) || P <- [pdget1, pdfun, pdapply, pdget0, pdput,
+                                   pdputfun, pdputapply, pderase0, pderase1,
+                                   pdkeys0, pdkeys1, pdcycle]],
+    halt(0).
