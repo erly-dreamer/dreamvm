@@ -16,7 +16,7 @@ use super::*;
 /// (`inet_udp` vs `local_udp`, selected by `inet:udp_module/1`) onto the *same*
 /// `inet_drv` descriptor; DREAM keeps the same single-registry shape.
 pub(crate) enum DatagramSocket {
-    External(Arc<crate::socket_descriptor::ClassicExternalSocket>),
+    External(Arc<crate::socket_descriptor::ClassicSocket>),
     Inet(UdpSocket),
     Registered(Arc<tokio::io::unix::AsyncFd<socket2::Socket>>),
     Unix(UnixDatagram),

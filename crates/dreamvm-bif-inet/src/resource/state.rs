@@ -342,117 +342,36 @@ impl SocketState {
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> std::io::Result<Self> {
         let stream = match stream {
-            AcceptedStream::External(io) => {
-                return Ok(Self::from_external(io, owner, io_accounting));
-            }
-            stream => stream,
+            AcceptedStream::External(socket) => socket,
+            AcceptedStream::Registered(socket) => SocketDescriptor::registered(socket)?,
+            AcceptedStream::Tcp(socket) => SocketDescriptor::owned(socket.into_std()?.into())?,
+            AcceptedStream::Unix(socket) => SocketDescriptor::owned(socket.into_std()?.into())?,
         };
-        // Cache addresses before splitting the stream. Both calls are sync
-        // (getsockname / getpeername on the fd) and succeed on a connected
-        // socket. On rare OS error, store None; the BIF will return {error, closed}.
-        // Dup the underlying fd before splitting so we retain a handle for
-        // synchronous socket-option reads/writes via socket2::SockRef.
-        let socket_fd = Arc::new(SocketDescriptor::Owned(
-            stream
-                .owned_fd()
-                .expect("ordinary stream owns its descriptor")
-                .try_clone_to_owned()?,
-        ));
-        Ok(Self::with_descriptor(
-            stream,
-            owner,
-            io_accounting,
-            socket_fd,
-        ))
+        Ok(Self::from_external(stream, owner, io_accounting))
     }
 
     pub(crate) fn from_external(
-        stream: Arc<crate::socket_descriptor::ClassicExternalSocket>,
+        stream: Arc<SocketDescriptor>,
         owner: Option<Pid>,
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
-    ) -> Self {
-        let descriptor = Arc::new(SocketDescriptor::External(Arc::clone(&stream)));
-        Self::with_descriptor(
-            AcceptedStream::External(stream),
-            owner,
-            io_accounting,
-            descriptor,
-        )
-    }
-
-    pub(crate) fn from_registered(
-        stream: Arc<tokio::io::unix::AsyncFd<socket2::Socket>>,
-        owner: Option<Pid>,
-        io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
-    ) -> Self {
-        let descriptor = Arc::new(SocketDescriptor::Registered(Arc::clone(&stream)));
-        Self::with_descriptor(
-            AcceptedStream::Registered(stream),
-            owner,
-            io_accounting,
-            descriptor,
-        )
-    }
-
-    fn with_descriptor(
-        stream: AcceptedStream,
-        owner: Option<Pid>,
-        io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
-        socket_fd: Arc<SocketDescriptor>,
     ) -> Self {
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (read_half, write_half, peer_addr, local_addr) = match stream {
-            AcceptedStream::Tcp(stream) => {
-                let peer = stream.peer_addr().ok().map(Endpoint::Inet);
-                let local = stream.local_addr().ok().map(Endpoint::Inet);
-                let (r, w) = stream.into_split();
-                (OwnedReadHalf::Tcp(r), OwnedWriteHalf::tcp(w), peer, local)
-            }
-            AcceptedStream::Unix(stream) => {
-                let peer = stream
-                    .peer_addr()
-                    .ok()
-                    .map(|a| Endpoint::Unix(unix_addr_path(&a)));
-                let local = stream
-                    .local_addr()
-                    .ok()
-                    .map(|a| Endpoint::Unix(unix_addr_path(&a)));
-                let (r, w) = stream.into_split();
-                (OwnedReadHalf::Unix(r), OwnedWriteHalf::unix(w), peer, local)
-            }
-            AcceptedStream::External(stream) => {
-                let peer = stream
-                    .descriptor()
-                    .address(true)
-                    .ok()
-                    .and_then(socket2_endpoint);
-                let local = stream
-                    .descriptor()
-                    .address(false)
-                    .ok()
-                    .and_then(socket2_endpoint);
-                (
-                    OwnedReadHalf::External(Arc::clone(&stream)),
-                    OwnedWriteHalf(Some(WriteHalfKind::External(stream))),
-                    peer,
-                    local,
-                )
-            }
-            AcceptedStream::Registered(stream) => {
-                let peer = stream.get_ref().peer_addr().ok().and_then(socket2_endpoint);
-                let local = stream
-                    .get_ref()
-                    .local_addr()
-                    .ok()
-                    .and_then(socket2_endpoint);
-                (
-                    OwnedReadHalf::Registered(Arc::clone(&stream)),
-                    OwnedWriteHalf(Some(WriteHalfKind::Registered(stream, Arc::clone(&closed)))),
-                    peer,
-                    local,
-                )
-            }
+        let peer_addr = stream
+            .descriptor()
+            .address(true)
+            .ok()
+            .and_then(socket2_endpoint);
+        let local_addr = stream
+            .descriptor()
+            .address(false)
+            .ok()
+            .and_then(socket2_endpoint);
+        let read_half = OwnedReadHalf(stream.clone());
+        let write_half = OwnedWriteHalf {
+            socket: stream.clone(),
+            closed: closed.clone(),
         };
+        let socket_fd = stream;
         Self {
             inner: SocketInner {
                 passive_receive: Default::default(),

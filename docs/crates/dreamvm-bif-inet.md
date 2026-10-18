@@ -1395,6 +1395,11 @@ claims that the behavior is permanently out of scope.
   and automatic I/O termination leave the donor open and do not implicitly
   shut it down; explicit shutdown still affects the shared descriptor.
   Unconnected attachments retain OPEN until actual bind/connect/listen.
+  Connected stream halves lend one descriptor/selection source. Its current
+  owned or prebound disposition controls close and terminal I/O policy;
+  endpoint queries inspect that current source. Each passive permit retains
+  its admitted read selection and clears it before releasing the original
+  receive slot, including refusal, cancellation and timeout.
   Repeated FDOPEN replacement, IGNOREFD, UNRECV, address aliases,
   legacy interface/service controls, UDP disconnect and remaining variable
   option records remain incomplete. These must close through the original

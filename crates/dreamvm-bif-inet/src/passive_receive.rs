@@ -23,15 +23,32 @@ impl PassiveReceiveSlot {
         self.0
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()
-            .map(|_| PassiveReceivePermit(Arc::clone(&self.0)))
+            .map(|_| PassiveReceivePermit {
+                slot: Arc::clone(&self.0),
+                selection: None,
+            })
     }
 }
 
-pub(crate) struct PassiveReceivePermit(Arc<AtomicBool>);
+pub(crate) struct PassiveReceivePermit {
+    slot: Arc<AtomicBool>,
+    selection: Option<crate::socket_descriptor::ClassicReadSelection>,
+}
+impl PassiveReceivePermit {
+    pub(crate) fn select_descriptor(
+        mut self,
+        socket: &Arc<crate::socket_descriptor::ClassicSocket>,
+    ) -> Self {
+        self.selection = Some(socket.begin_receive());
+        self
+    }
+}
 
 impl Drop for PassiveReceivePermit {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        // A replacement request cannot inherit the previous token's event.
+        drop(self.selection.take());
+        self.slot.store(false, Ordering::Release);
     }
 }
 

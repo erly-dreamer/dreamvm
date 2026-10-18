@@ -453,15 +453,7 @@ fn apply_stream_multicast(
         let inner = socket
             .with_value(|state| state.clone_inner())
             .map_err(|_| einval)?;
-        return match inner.socket_fd.as_ref() {
-            crate::resource::SocketDescriptor::External(io) => {
-                apply_multicast_external(io.descriptor(), option)
-            }
-            descriptor => apply_multicast_fd(
-                descriptor.owned_fd().expect("owned descriptor variant"),
-                option,
-            ),
-        };
+        return apply_multicast_external(inner.socket_fd.descriptor(), option);
     }
     let crate::classic_port::ClassicResource::Listener(listener) = original else {
         return Err(einval);

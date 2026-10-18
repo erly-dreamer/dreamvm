@@ -118,7 +118,7 @@ impl SocketInner {
         self.exit_on_close
             .load(std::sync::atomic::Ordering::Relaxed)
             != 0
-            && !matches!(self.socket_fd.as_ref(), SocketDescriptor::External(_))
+            && !self.socket_fd.prebound()
     }
 
     pub(super) fn read_is_terminal(&self) -> bool {
@@ -251,7 +251,7 @@ impl SocketInner {
                 }
                 IoDirection::Write => {
                     let active = self.active_budget.load(std::sync::atomic::Ordering::SeqCst) != 0;
-                    if active || !matches!(self.socket_fd.as_ref(), SocketDescriptor::External(_)) {
+                    if active || !self.socket_fd.prebound() {
                         terminal.read_closed = true;
                         terminal.write_closed = true;
                         if active {

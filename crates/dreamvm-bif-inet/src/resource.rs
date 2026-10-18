@@ -19,7 +19,7 @@
 //! blocks a scheduler thread.
 
 use std::net::SocketAddr;
-use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -27,8 +27,6 @@ use std::task::{Context, Poll};
 use dreamvm_term::Pid;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::tcp::{OwnedReadHalf as TcpOwnedReadHalf, OwnedWriteHalf as TcpOwnedWriteHalf};
-use tokio::net::unix::{OwnedReadHalf as UnixOwnedReadHalf, OwnedWriteHalf as UnixOwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket, UnixDatagram, UnixListener, UnixStream};
 use tokio::sync::Mutex as TokioMutex;
 mod datagram;
@@ -48,7 +46,6 @@ pub(crate) use datagram::DatagramSocket;
 use framing::try_extract_frame;
 use framing::{FrameError, try_extract_frame_limited};
 pub(crate) use framing::{FrameMode, try_buffered_frame};
-use halves::WriteHalfKind;
 #[cfg(test)]
 use halves::poll_retrying_transient;
 pub(crate) use halves::{
@@ -1043,13 +1040,7 @@ pub fn socket_close(inner: &SocketInner) {
     // OTP: a close with `{linger, {true, 0}}` resets the connection and drops
     // the queue (`inet_drv.c` `tcp_inet_close`/`inet_stop`), so it too must
     // reach a writer parked on a silent peer.
-    let abortive = inner.socket_fd.owned_fd().is_some_and(|fd| {
-        socket2::SockRef::from(&fd)
-            .linger()
-            .ok()
-            .flatten()
-            .is_some_and(|duration| duration.is_zero())
-    });
+    let abortive = !inner.socket_fd.prebound() && inner.socket_fd.abortive();
     if abortive {
         inner
             .discard_output

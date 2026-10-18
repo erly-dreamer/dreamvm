@@ -752,7 +752,12 @@ pub(super) fn port_data_message(
 /// address was not available at construction (socket already closed, or OS
 /// error -- rare).
 pub fn socket_peer_addr(inner: &SocketInner) -> Option<Endpoint> {
-    inner.peer_addr.clone()
+    inner
+        .socket_fd
+        .descriptor()
+        .address(true)
+        .ok()
+        .and_then(socket2_endpoint)
 }
 
 /// Return the cached local address for a socket.
@@ -762,5 +767,10 @@ pub fn socket_peer_addr(inner: &SocketInner) -> Option<Endpoint> {
 /// identical for a connected socket (`lib/kernel/src/inet.erl` `sockname/1`).
 /// Returns `None` if the address was not available at construction.
 pub fn socket_local_addr(inner: &SocketInner) -> Option<Endpoint> {
-    inner.local_addr.clone()
+    inner
+        .socket_fd
+        .descriptor()
+        .address(false)
+        .ok()
+        .and_then(socket2_endpoint)
 }

@@ -51,7 +51,7 @@ enum InetDriverState {
 // its OS handle. The accepted CONNECT future borrows this same allocation.
 enum InetDriverSocket {
     Plain(socket2::Socket),
-    External(std::sync::Arc<crate::socket_descriptor::ClassicExternalSocket>),
+    External(std::sync::Arc<crate::socket_descriptor::ClassicSocket>),
     Registered(std::sync::Arc<tokio::io::unix::AsyncFd<socket2::Socket>>),
 }
 
@@ -941,7 +941,7 @@ impl InetDriverPort {
                     crate::resource::Endpoint::Inet(address) => address.port() != 0,
                     crate::resource::Endpoint::Unix(path) => !path.is_empty(),
                 });
-        let io = crate::socket_descriptor::ClassicExternalSocket::new(request.fd)
+        let io = crate::socket_descriptor::ClassicSocket::new(request.fd)
             .map_err(Error::Host)?;
         self.socket = Some(InetDriverSocket::External(io));
         self.opened_family = Some(request.family);

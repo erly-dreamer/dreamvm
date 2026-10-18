@@ -164,33 +164,185 @@ impl Readiness {
     }
 }
 
-/// Read and write readiness for a classic FDOPEN wrapper. Only the event
-/// queues are owned; retiring the wrapper never closes or shuts down the
-/// externally owned socket ordinal.
-pub(crate) struct ClassicExternalSocket {
-    descriptor: Nonowning,
-    read: tokio::io::unix::AsyncFd<Readiness>,
-    write: tokio::io::unix::AsyncFd<Readiness>,
+/// The classic driver's current descriptor and its admitted readiness selections.
+/// Halves lend this one source, so FDOPEN never replaces an accepted operation.
+pub(crate) struct ClassicSocket {
+    selection: std::sync::Mutex<SocketSelection>,
 }
 
-impl ClassicExternalSocket {
+struct SocketSelection {
+    descriptor: Nonowning,
+    owner: Option<SocketOwner>,
+    read: std::sync::Arc<tokio::io::unix::AsyncFd<Readiness>>,
+    write: std::sync::Arc<tokio::io::unix::AsyncFd<Readiness>>,
+    read_wait: Option<SocketWait>,
+    write_wait: Option<SocketWait>,
+    ignored: bool,
+    ignored_read: Option<std::task::Waker>,
+    ignored_write: Option<std::task::Waker>,
+}
+
+// Registered setup retains its existing allocation until the setup row retires.
+// No pending operation keeps an independent owner of the socket ordinal.
+enum SocketOwner {
+    Socket(socket2::Socket),
+    Registered(std::sync::Arc<tokio::io::unix::AsyncFd<socket2::Socket>>),
+}
+
+struct SocketWait {
+    queue: std::sync::Arc<tokio::io::unix::AsyncFd<Readiness>>,
+    first_attempt: Option<Nonowning>,
+}
+
+/// Retires the exact passive selection before its original slot is released.
+pub(crate) struct ClassicReadSelection(std::sync::Arc<ClassicSocket>);
+impl Drop for ClassicReadSelection {
+    fn drop(&mut self) {
+        self.0
+            .selection
+            .lock()
+            .expect("classic selection poisoned")
+            .read_wait = None;
+    }
+}
+
+impl ClassicSocket {
     pub(crate) fn new(fd: RawFd) -> io::Result<std::sync::Arc<Self>> {
-        let descriptor = Nonowning(fd);
-        let read = tokio::io::unix::AsyncFd::new(Readiness::new(descriptor, false)?)?;
-        let write = tokio::io::unix::AsyncFd::new(Readiness::new(descriptor, true)?)?;
-        let socket = std::sync::Arc::new(Self {
-            descriptor,
-            read,
-            write,
-        });
+        Self::with_owner(Nonowning(fd), None)
+    }
+
+    pub(crate) fn owned(socket: socket2::Socket) -> io::Result<std::sync::Arc<Self>> {
+        Self::with_owner(
+            Nonowning(socket.as_raw_fd()),
+            Some(SocketOwner::Socket(socket)),
+        )
+    }
+
+    pub(crate) fn registered(
+        socket: std::sync::Arc<tokio::io::unix::AsyncFd<socket2::Socket>>,
+    ) -> io::Result<std::sync::Arc<Self>> {
+        Self::with_owner(
+            Nonowning(socket.get_ref().as_raw_fd()),
+            Some(SocketOwner::Registered(socket)),
+        )
+    }
+
+    fn queues(
+        descriptor: Nonowning,
+    ) -> io::Result<(
+        std::sync::Arc<tokio::io::unix::AsyncFd<Readiness>>,
+        std::sync::Arc<tokio::io::unix::AsyncFd<Readiness>>,
+    )> {
+        Ok((
+            std::sync::Arc::new(tokio::io::unix::AsyncFd::new(Readiness::new(
+                descriptor, false,
+            )?)?),
+            std::sync::Arc::new(tokio::io::unix::AsyncFd::new(Readiness::new(
+                descriptor, true,
+            )?)?),
+        ))
+    }
+
+    fn with_owner(
+        descriptor: Nonowning,
+        owner: Option<SocketOwner>,
+    ) -> io::Result<std::sync::Arc<Self>> {
+        let (read, write) = Self::queues(descriptor)?;
         descriptor.nonblocking()?;
         #[cfg(target_vendor = "apple")]
         descriptor.write_integer_option(libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)?;
-        Ok(socket)
+        Ok(std::sync::Arc::new(Self {
+            selection: std::sync::Mutex::new(SocketSelection {
+                descriptor,
+                owner,
+                read,
+                write,
+                read_wait: None,
+                write_wait: None,
+                ignored: false,
+                ignored_read: None,
+                ignored_write: None,
+            }),
+        }))
     }
 
     pub(crate) fn descriptor(&self) -> Nonowning {
-        self.descriptor
+        self.selection
+            .lock()
+            .expect("classic selection poisoned")
+            .descriptor
+    }
+
+    pub(crate) fn prebound(&self) -> bool {
+        self.selection
+            .lock()
+            .expect("classic selection poisoned")
+            .owner
+            .is_none()
+    }
+
+    pub(crate) fn begin_receive(self: &std::sync::Arc<Self>) -> ClassicReadSelection {
+        let mut state = self.selection.lock().expect("classic selection poisoned");
+        state.read_wait = Some(SocketWait {
+            queue: state.read.clone(),
+            first_attempt: Some(state.descriptor),
+        });
+        ClassicReadSelection(self.clone())
+    }
+
+    /// Commit the validated FDOPEN callback without closing the overwritten fd.
+    pub(crate) fn replace(&self, fd: RawFd) -> io::Result<()> {
+        use std::os::fd::IntoRawFd;
+        let descriptor = Nonowning(fd);
+        let (read, write) = Self::queues(descriptor)?;
+        descriptor.nonblocking()?;
+        #[cfg(target_vendor = "apple")]
+        descriptor.write_integer_option(libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)?;
+        let mut state = self.selection.lock().expect("classic selection poisoned");
+        let released = match state.owner.take() {
+            Some(SocketOwner::Socket(socket)) => Some(socket),
+            Some(SocketOwner::Registered(socket)) => match std::sync::Arc::try_unwrap(socket) {
+                Ok(socket) => Some(socket.into_inner()),
+                Err(socket) => {
+                    state.owner = Some(SocketOwner::Registered(socket));
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+            },
+            None => None,
+        };
+        // OTP inet_ctl_fdopen overwrites s/event and sets prebound. The old
+        // ordinal remains usable by its caller after this Port is closed.
+        if let Some(socket) = released {
+            let _ = socket.into_raw_fd();
+        }
+        state.descriptor = descriptor;
+        state.read = read;
+        state.write = write;
+        Ok(())
+    }
+
+    pub(crate) fn set_ignored(&self, ignored: bool) -> io::Result<()> {
+        let (read, write) = {
+            let mut state = self.selection.lock().expect("classic selection poisoned");
+            if state.ignored == ignored {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            state.ignored = ignored;
+            if ignored {
+                (None, None)
+            } else {
+                state.read_wait = None;
+                state.write_wait = None;
+                (state.ignored_read.take(), state.ignored_write.take())
+            }
+        };
+        if let Some(waker) = read {
+            waker.wake();
+        }
+        if let Some(waker) = write {
+            waker.wake();
+        }
+        Ok(())
     }
 
     pub(crate) async fn async_io<T>(
@@ -198,10 +350,13 @@ impl ClassicExternalSocket {
         interest: tokio::io::Interest,
         mut operation: impl FnMut() -> io::Result<T>,
     ) -> io::Result<T> {
-        let queue = if interest.is_writable() {
-            &self.write
-        } else {
-            &self.read
+        let queue = {
+            let state = self.selection.lock().expect("classic selection poisoned");
+            if interest.is_writable() {
+                state.write.clone()
+            } else {
+                state.read.clone()
+            }
         };
         loop {
             match operation() {
@@ -216,6 +371,93 @@ impl ClassicExternalSocket {
         }
     }
 
+    fn poll_io<T>(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        write: bool,
+        mut operation: impl FnMut(Nonowning) -> io::Result<T>,
+    ) -> std::task::Poll<io::Result<T>> {
+        use std::task::Poll;
+        let mut state = self.selection.lock().expect("classic selection poisoned");
+        let mut wait = if write {
+            state.write_wait.take()
+        } else {
+            state.read_wait.take()
+        }
+        .unwrap_or_else(|| SocketWait {
+            queue: if write {
+                state.write.clone()
+            } else {
+                state.read.clone()
+            },
+            first_attempt: Some(state.descriptor),
+        });
+        loop {
+            if state.ignored && (!write || wait.first_attempt.is_none()) {
+                if write {
+                    state.ignored_write = Some(cx.waker().clone());
+                    state.write_wait = Some(wait);
+                } else {
+                    state.ignored_read = Some(cx.waker().clone());
+                    state.read_wait = Some(wait);
+                }
+                return Poll::Pending;
+            }
+            let descriptor = match wait.first_attempt.take() {
+                Some(descriptor) => descriptor,
+                None => {
+                    match wait.queue.poll_read_ready(cx) {
+                        Poll::Pending => {
+                            if write {
+                                state.write_wait = Some(wait);
+                            } else {
+                                state.read_wait = Some(wait);
+                            }
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                        Poll::Ready(Ok(mut ready)) => {
+                            if !wait.queue.get_ref().ready()? {
+                                ready.clear_ready();
+                                drop(ready);
+                                if write {
+                                    state.write_wait = Some(wait);
+                                } else {
+                                    state.read_wait = Some(wait);
+                                }
+                                return Poll::Pending;
+                            }
+                        }
+                    }
+                    state.descriptor
+                }
+            };
+            match operation(descriptor) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    wait.first_attempt = Some(descriptor);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // Once the old subscription has qualified a retry, an
+                    // empty replacement waits on its own queue rather than
+                    // spinning on an unread old donor's level-triggered event.
+                    if descriptor.0 == state.descriptor.0
+                        && !std::sync::Arc::ptr_eq(
+                            &wait.queue,
+                            if write { &state.write } else { &state.read },
+                        )
+                    {
+                        wait.queue = if write {
+                            state.write.clone()
+                        } else {
+                            state.read.clone()
+                        };
+                    }
+                }
+                result => return Poll::Ready(result),
+            }
+        }
+    }
+
     pub(crate) fn poll_read(
         &self,
         cx: &mut std::task::Context<'_>,
@@ -224,24 +466,10 @@ impl ClassicExternalSocket {
         if bytes.is_empty() {
             return std::task::Poll::Ready(Ok(0));
         }
-        loop {
-            match nix::sys::socket::recv(
-                self.descriptor.0,
-                bytes,
-                nix::sys::socket::MsgFlags::empty(),
-            ) {
-                Ok(length) => return std::task::Poll::Ready(Ok(length)),
-                Err(nix::errno::Errno::EINTR) => continue,
-                Err(nix::errno::Errno::EAGAIN) => {}
-                Err(error) => {
-                    return std::task::Poll::Ready(Err(io::Error::from_raw_os_error(error as i32)));
-                }
-            }
-            let mut ready = std::task::ready!(self.read.poll_read_ready(cx))?;
-            if !self.read.get_ref().ready()? {
-                ready.clear_ready();
-            }
-        }
+        self.poll_io(cx, false, |descriptor| {
+            nix::sys::socket::recv(descriptor.0, bytes, nix::sys::socket::MsgFlags::empty())
+                .map_err(|error| io::Error::from_raw_os_error(error as i32))
+        })
     }
 
     pub(crate) fn poll_write(
@@ -249,8 +477,6 @@ impl ClassicExternalSocket {
         cx: &mut std::task::Context<'_>,
         bytes: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
-        // Unlike the process-wide signal disposition, a per-send flag also
-        // protects embedded hosts. Apple uses SO_NOSIGPIPE at construction.
         #[cfg(any(
             target_os = "linux",
             target_os = "android",
@@ -277,26 +503,50 @@ impl ClassicExternalSocket {
             target_os = "fuchsia"
         )))]
         let flags = nix::sys::socket::MsgFlags::empty();
-        loop {
-            match nix::sys::socket::send(self.descriptor.0, bytes, flags) {
-                Ok(length) => return std::task::Poll::Ready(Ok(length)),
-                Err(nix::errno::Errno::EINTR) => continue,
-                Err(nix::errno::Errno::EAGAIN) => {}
-                Err(error) => {
-                    return std::task::Poll::Ready(Err(io::Error::from_raw_os_error(error as i32)));
-                }
-            }
-            let mut ready = std::task::ready!(self.write.poll_read_ready(cx))?;
-            if !self.write.get_ref().ready()? {
-                ready.clear_ready();
-            }
-        }
+        self.poll_io(cx, true, |descriptor| Self::send(descriptor, bytes, flags))
+    }
+    fn send(
+        descriptor: Nonowning,
+        bytes: &[u8],
+        flags: nix::sys::socket::MsgFlags,
+    ) -> io::Result<usize> {
+        nix::sys::socket::send(descriptor.0, bytes, flags)
+            .map_err(|error| io::Error::from_raw_os_error(error as i32))
+    }
+    pub(crate) fn try_write(&self, bytes: &[u8]) -> io::Result<usize> {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "solaris",
+            target_os = "illumos",
+            target_os = "haiku",
+            target_os = "fuchsia"
+        ))]
+        let flags = nix::sys::socket::MsgFlags::MSG_NOSIGNAL;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "solaris",
+            target_os = "illumos",
+            target_os = "haiku",
+            target_os = "fuchsia"
+        )))]
+        let flags = nix::sys::socket::MsgFlags::empty();
+        Self::send(self.descriptor(), bytes, flags)
     }
 }
 
-impl AsRawFd for ClassicExternalSocket {
+impl AsRawFd for ClassicSocket {
     fn as_raw_fd(&self) -> RawFd {
-        self.descriptor.0
+        self.descriptor().0
     }
 }
 
