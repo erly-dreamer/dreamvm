@@ -1460,6 +1460,25 @@ Durable product work belongs in the [backlog](../process/backlog.md) or the
 [Rust interop issue register](../process/rust-interop-known-issues.md), not in a
 chronological scope narrative.
 
+## Where code lives
+
+`src/process_tier.rs` holds the init handshake, the body aliases, the receive
+timeout and error types, and the module declarations. Its concerns live in
+children of `process_tier`:
+
+- `process_tier/call_arguments.rs`: process-call and import argument custody
+  for native process homes.
+- `process_tier/mailbox.rs`: the native receive endpoint and the `TaskBridge`
+  resident owner.
+- `process_tier/home_effects.rs`: timers, send, reply and external process
+  scopes shared by both contexts.
+- `process_tier/async_ctx.rs`: the Tokio-task process context.
+- `process_tier/thread_ctx.rs`: the OS-thread and fiber process context.
+- `process_tier/spawn.rs`: terminal recipes, `ProcessSpec`, the spawn
+  factories and the thread-tier pool.
+- `process_tier/async_effect_cancellation_tests.rs`: scheduler-backed
+  cancellation tests for the async context.
+
 ## Dependency boundaries
 
 This layer composes `dreamvm-sched`, `dreamvm-node-substrate`,
