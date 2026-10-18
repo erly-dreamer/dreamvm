@@ -55,6 +55,7 @@ main() ->
     bound_keys(),
     gc_interleaved(),
     literal_keys_in_hamt(),
+    maps_built_differently(),
     ok.
 
 %% ---------------------------------------------------------------- equality
@@ -283,6 +284,39 @@ lit_absent(H) ->
      maps:is_key({a, {b, {c, [d]}}}, H),
      case H of #{{lit, 9} := _} -> yes; _ -> no end,
      try maps:get({lit, 10}, H) catch error:{badkey, K} -> {badkey, K} end].
+
+%% ------------------------------------------- maps built different ways
+
+lit34() ->
+    #{k1 => 1, k2 => 2, k3 => 3, k4 => 4, k5 => 5, k6 => 6, k7 => 7, k8 => 8, k9 => 9, k10 => 10, k11 => 11, k12 => 12, k13 => 13, k14 => 14, k15 => 15, k16 => 16, k17 => 17, k18 => 18, k19 => 19, k20 => 20, k21 => 21, k22 => 22, k23 => 23, k24 => 24, k25 => 25, k26 => 26, k27 => 27, k28 => 28, k29 => 29, k30 => 30, k31 => 31, k32 => 32, k33 => 33, k34 => 34}.
+
+maps_built_differently() ->
+    Atoms = [list_to_atom("k" ++ integer_to_list(I)) || I <- lists:seq(1, 34)],
+    Runtime = maps:from_list(lists:zip(Atoms, lists:seq(1, 34))),
+    ByPuts = lists:foldl(fun({K, V}, M) -> M#{K => V} end, #{},
+                         lists:zip(lists:reverse(Atoms), lists:reverse(lists:seq(1, 34)))),
+    eqline(runtime_atoms_vs_literal34, Runtime, lit34()),
+    eqline(puts_vs_literal34, ByPuts, lit34()),
+    eqline(puts_vs_from_list, ByPuts, Runtime),
+    Small = maps:from_list(lists:zip(lists:sublist(Atoms, 3), [1, 2, 3])),
+    eqline(runtime_small_vs_literal, Small, #{k1 => 1, k2 => 2, k3 => 3}),
+    Big = maps:from_list([{{big, I}, I} || I <- lists:seq(1, 45)]),
+    Grown = lists:foldl(fun(I, M) -> M#{{big, I} => I} end, #{}, lists:seq(1, 45)),
+    eqline(from_list_vs_puts_45, Big, Grown),
+    Keep = lists:seq(1, 10),
+    Shrunk = lists:foldl(fun(I, M) -> maps:remove({big, I}, M) end, Grown,
+                         lists:seq(11, 45)),
+    Flat = maps:from_list([{{big, I}, I} || I <- Keep]),
+    eqline(shrunk_vs_flat, Shrunk, Flat),
+    eqline(shrunk_vs_flat_nested, {x, [Shrunk]}, {x, [Flat]}),
+    eqline(shrunk_vs_other_values, Shrunk,
+           maps:from_list([{{big, I}, I + 1} || I <- Keep])),
+    eqline(shrunk_vs_one_less, Shrunk, maps:remove({big, 1}, Flat)),
+    io:format("MB sizes ~w~n", [[map_size(M) || M <- [Runtime, ByPuts, Big, Shrunk, Flat]]]),
+    io:format("MB keys ~w~n", [maps:keys(Shrunk) =:= maps:keys(Flat)]).
+
+eqline(Name, A, B) ->
+    io:format("MB ~w ~s~s~n", [Name, eqrow(A, B), eqrow(B, A)]).
 
 %% ---------------------------------------- slot-exit and reduction loops
 
