@@ -562,6 +562,157 @@ mod hamt {
         });
     }
 
+    /// The ETF form of a map-free, bitstring-free shape, as a module literal.
+    fn to_etf(shape: &Shape) -> EtfTerm {
+        match shape {
+            Shape::Small(value) => EtfTerm::Integer(i32::try_from(*value).unwrap()),
+            Shape::Float(bits) => {
+                EtfTerm::Float(erly_etf::EtfFloat::try_from(f64::from_bits(*bits)).unwrap())
+            }
+            Shape::Big(negative, limbs) => {
+                let mut digits = limbs
+                    .iter()
+                    .flat_map(|limb| limb.to_le_bytes())
+                    .collect::<Vec<_>>();
+                while digits.last() == Some(&0) {
+                    digits.pop();
+                }
+                EtfTerm::BigInt(erly_etf::BigInt {
+                    sign: if *negative {
+                        erly_etf::Sign::Negative
+                    } else {
+                        erly_etf::Sign::Positive
+                    },
+                    digits,
+                })
+            }
+            Shape::Atom(index) => EtfTerm::Atom(Atom::known(&format!("inline_atom_{index}"))),
+            Shape::Nil => EtfTerm::Nil,
+            Shape::Bin(bytes) => EtfTerm::Binary(bytes.clone()),
+            Shape::Tuple(items) => EtfTerm::Tuple(items.iter().map(to_etf).collect()),
+            Shape::List(items) => EtfTerm::List {
+                elements: items.iter().map(to_etf).collect(),
+                tail: Box::new(EtfTerm::Nil),
+            },
+            Shape::Bits(..) | Shape::Map(_) | Shape::Shared(..) => {
+                unreachable!("filtered out of literal keys")
+            }
+        }
+    }
+
+    fn has_bits_or_map(shape: &Shape) -> bool {
+        match shape {
+            Shape::Bits(..) | Shape::Map(_) | Shape::Shared(..) => true,
+            Shape::Tuple(items) | Shape::List(items) => items.iter().any(has_bits_or_map),
+            _ => false,
+        }
+    }
+
+    /// Literal (Forest) keys must hash exactly as the Store routes them.
+    #[test]
+    fn inline_hash_of_a_literal_key_matches_the_store_and_the_engine() {
+        use proptest::prelude::*;
+        proptest!(ProptestConfig::with_cases(300), |(key in shape().prop_filter("literal-expressible", |s| !has_bits_or_map(s)))| {
+            let domain = Domain::new();
+            let stored = persistent_store(&domain)
+                .map_update_hash_for_test(&persistent_root(&domain, &key))
+                .unwrap();
+            let literal = to_etf(&key);
+            let inputs = [ModuleLiteralInput::etf(&literal)];
+            let cohort = domain
+                .lease
+                .activate_module_literal_image(&inputs, module_literal_activation_identity(), |atom| {
+                    Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+                })
+                .unwrap();
+            let selection = cohort
+                .roles()
+                .first()
+                .and_then(|role| cohort.select_role(role))
+                .unwrap();
+            let inline = selection
+                .with_term_ref(|literal| {
+                    let mut work = InlineWork::new(INLINE_EXACT_WORK);
+                    semantic_hash_bounded(&literal, literal.root_value().unwrap(), &mut work)
+                        .unwrap()
+                })
+                .unwrap();
+            assert_eq!(inline, Some(stored), "literal key {key:?}");
+        });
+    }
+
+    /// A literal key finds, or proves absent, entries of a Detached Store map.
+    #[test]
+    fn literal_keys_query_a_store_map_exactly() {
+        use Shape::*;
+        let domain = Domain::new();
+        let base = vec![
+            Tuple(vec![Atom(1), Small(7)]),
+            Tuple(vec![Big(false, vec![0, 64]), Bin(b"abc".to_vec())]),
+            Tuple(vec![Small(1), float(2.0)]),
+            float(2.5),
+            float(-0.0),
+            Big(true, vec![0, 64]),
+            Tuple(vec![
+                Atom(2),
+                Tuple(vec![Atom(3), List(vec![Small(1), Atom(4)])]),
+            ]),
+        ];
+        let store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                base.iter()
+                    .enumerate()
+                    .map(|(index, key)| {
+                        (
+                            persistent_root(&domain, key),
+                            persistent_small(index as i64),
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let mut owner =
+            RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1 + 64)).unwrap();
+        let probes = probes(&base);
+        let inputs = probes.iter().map(|probe| to_etf(probe)).collect::<Vec<_>>();
+        let inputs = inputs
+            .iter()
+            .map(ModuleLiteralInput::etf)
+            .collect::<Vec<_>>();
+        let cohort = domain
+            .lease
+            .activate_module_literal_image(&inputs, module_literal_activation_identity(), |atom| {
+                Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+            })
+            .unwrap();
+        for (index, probe) in probes.iter().enumerate() {
+            let selection = cohort
+                .roles()
+                .get(index)
+                .and_then(|role| cohort.select_role(role))
+                .unwrap();
+            let observed = owner
+                .with_owner_term_ref(external_word(1), |map| {
+                    selection
+                        .with_term_ref(|literal| {
+                            map.exact_map_query_bounded(RegionSetInlineMapKey::Activated(&literal))
+                        })
+                        .unwrap()
+                })
+                .unwrap();
+            match (observed, position(&base, probe).is_some()) {
+                (RegionSetInlineMapQuery::Present(None), true)
+                | (RegionSetInlineMapQuery::Absent, false) => {}
+                (observed, expected) => {
+                    panic!("{observed:?} but membership is {expected} for literal {probe:?}")
+                }
+            }
+        }
+        owner.close();
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(120))]
 
