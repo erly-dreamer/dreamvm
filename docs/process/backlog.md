@@ -1368,63 +1368,10 @@ must identify the actual build profile and workload.
   skips` per runner closes the last hole, an entry that ships with no
   `oracle_tag` at all and is dropped by the dispatch helper's leading `?`.
 
-### Distribution seq-trace and spawn parity
+### Remaining distribution spawn boundaries
 
-The remaining items share the current `DistEvent::SpawnRequest` /
-`PendingDistSpawnRequest` option-list representation and the behavior notes in
-`docs/process/upstream-footguns.md`.
-
-- **Seq-trace tokens on dist spawn (`DOP_SPAWN_REQUEST_TT` op 30,
-  `DOP_SPAWN_REPLY_TT` op 32).** Genuine, six-crate vertical. The trap
-  that makes it more than a field add: a dist spawn request is one wire
-  signal but **two** seq-trace messages, so the sender bumps serial
-  twice and the receiver decrements by one for the request event and
-  then restores. Install the token without that arithmetic and the
-  trace has a hole rather than an obvious break, so this needs a
-  differential against a live peer, not a unit assertion.
-
-  The arithmetic, read off OTP 29.0.5 so it does not have to be derived
-  again:
-
-  - Sender (`erts_dsig_send_spawn_request`, `dist.c:1855-1875`): bump the
-    serial, emit a `send` event for `{spawn_request, Ref, From, GL, MFA,
-    Opts}` addressed to the peer NODE; bump again, emit a second `send`
-    event whose message is the bare argument list. The control tuple
-    carries the token AFTER both bumps.
-  - Receiver, spawn accepted (`erl_create_process`, `erl_process.c:12838-12872`,
-    the `else` branch with no local parent): decrement the token's serial by
-    one, emit a `receive` event for the same 6-tuple, set the child's clock
-    and lastcnt to the decremented serial, then RESTORE the serial so the
-    argument-list message (delivered to the child as an ordinary message)
-    carries the undecremented value.
-  - Receiver, spawn refused (`dist.c:2940-2965`, the `dist_spawn_error`
-    label): the same decrement plus `receive` event, then `LastCnt = Serial`,
-    then `erts_seq_trace_update_node_token` before emitting the `send` event
-    for `{spawn_reply, Ref, error, Reason}`. The reply's control tuple
-    carries that token.
-
-  DREAM already has the token primitives this needs
-  (`Process::advance_seq_trace_for_send`, `inherit_seq_trace_token`,
-  `set_seq_trace_serial`). The ordinary `erly-erldist` message codec supports
-  ops 30/32 with `trace_token`, but its selected `PreparedDistSpawnRequest`
-  and `PreparedDistSpawnReply` owners do not carry a token. Extend those
-  canonical wire owners in erly rather than adding another DREAM encoder.
-  Their current consumers are the spawn request/reply stages in
-  `dreamvm-node/src/driver.rs`. Thread the token through those stages, the
-  runtime's existing spawn owners and inbound `DistEvent` projection, which
-  currently discards it. Preserve the source-order stamp and once-only
-  publication. DREAM decodes arguments in the router instead of delivering
-  them to the child as a message; the implementation must still emit OTP's
-  second seq-trace message and retain its serial and child-clock meaning.
-  In the accepted path, the child sends the spawn reply before receiving
-  the argument-list message in `erts_internal:dist_spawn_init/1`. With an
-  initial serial of zero, a pinned live-peer probe observes request receive
-  `{0,1}`, reply send `{1,2}`, then argument receive `{0,2}`. User code starts
-  with serial 2 and lastcnt 0 in its token; its first send uses `{2,3}`.
-  The refused `badopt` path instead reports request receive `{0,1}` and
-  reply send `{1,2}`, both attributed to the node rather than a child pid,
-  with no argument receive. Preserve these identities and event order when
-  projecting already-decoded arguments into the existing child admission.
+The option-list receiver and cross-worker ordering obligations below are
+independent of distributed spawn trace-token propagation.
 
 - **A wire-level improper spawn `Opts` is unreachable from a conforming
   sender.** `dream_dist_spawn_opts_diff.rs` now drives the improper-tail and
