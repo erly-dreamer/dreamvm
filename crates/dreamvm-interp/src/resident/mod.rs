@@ -3,6 +3,7 @@ pub(crate) mod config_fd;
 pub(crate) mod direct_prepare;
 pub(crate) mod exception;
 pub(crate) mod module_activation;
+pub(crate) mod nif_init;
 pub(crate) mod operand_targets;
 pub(crate) mod persistent_term;
 pub(crate) mod port;
