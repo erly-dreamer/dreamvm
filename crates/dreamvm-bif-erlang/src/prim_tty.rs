@@ -400,20 +400,24 @@ impl Drop for ShellState {
     fn drop(&mut self) {
         // GC reclaim path: same restore as `force_close`. Cannot call
         // `force_close(&self)` because the trait takes `&self` and `Drop`
-        // also takes `&mut self`; inline the logic.
-        let restore = {
-            let active = self.raw_active.lock().unwrap_or_else(|p| p.into_inner());
-            if *active {
-                self.saved_termios
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone()
-            } else {
-                None
-            }
-        };
-        if let Some(t) = restore {
-            let _ = termios::tcsetattr(self.fd_out(), OptionalActions::Drain, &t);
+        // also takes `&mut self`; inline the logic. Exclusive ownership lets
+        // the destructor borrow the mutex contents directly without locking.
+        let active = *self
+            .raw_active
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if active
+            && let Some(saved) = self
+                .saved_termios
+                .get_mut()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .as_ref()
+        {
+            let _ = termios::tcsetattr(
+                self.fd_out.borrowed(),
+                OptionalActions::Drain,
+                saved,
+            );
             TTY_RAW_OUTPUT.store(false, Ordering::Relaxed);
         }
     }
