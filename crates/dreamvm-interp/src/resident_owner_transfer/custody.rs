@@ -139,6 +139,7 @@ impl ResidentYieldingBif {
 pub(crate) struct ParkedResidentProcessBifTrapOwnerFlight {
     call: crate::resident_owner_transfer::Flight<ResidentProcessBifCall>,
     stage: ParkedResidentProcessBifTrapStage,
+    fallback: Option<ProcessBifMfaFallback>,
 }
 
 impl crate::resident_owner_transfer::Custody for ParkedResidentProcessBifTrap {
@@ -192,25 +193,35 @@ impl crate::resident_owner_transfer::Custody for ParkedResidentProcessBifTrap {
 
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
         let (call_storage,) = storage;
-        let ParkedResidentProcessBifTrap { call, stage } = self;
+        let ParkedResidentProcessBifTrap {
+            call,
+            stage,
+            fallback,
+        } = self;
         ParkedResidentProcessBifTrapOwnerFlight {
             call: <ResidentProcessBifCall as crate::resident_owner_transfer::Custody>::withdraw(
                 call,
                 call_storage,
             ),
             stage,
+            fallback,
         }
     }
 
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
         let (call_storage,) = storage;
-        let ParkedResidentProcessBifTrapOwnerFlight { call, stage } = source;
+        let ParkedResidentProcessBifTrapOwnerFlight {
+            call,
+            stage,
+            fallback,
+        } = source;
         ParkedResidentProcessBifTrap {
             call: <ResidentProcessBifCall as crate::resident_owner_transfer::Custody>::restore(
                 call,
                 call_storage,
             ),
             stage,
+            fallback,
         }
     }
 }

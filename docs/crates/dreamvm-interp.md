@@ -2547,6 +2547,15 @@ only after restoring the actual caller continuation and frame. Resident
 custody moves both original continuations and rootless inspection metadata
 with the interpreter.
 
+The original process-BIF call continuation also has a prebody phase. Ready
+terminals retain their completed-invocation policy; only a not-yet-invoked
+call can park before its provider. A declined provider retains the same call
+and original MFA/site fallback through source-preserving loading services,
+without another invocation or call trace. Expanded dynamic-apply arguments
+stay in the original bank and outer roots until that phase settles. This
+private phase does not yet define a BIF debugger frame or enable generic
+external-call budget deferral; intercepted and trap contexts remain open.
+
 Validated integer-native before-instruction publication still records its
 bounded source policy after restoring the original bank, source, debit and
 parents. The scalar-loop control proves actual native invocation, but cannot

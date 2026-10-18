@@ -3143,6 +3143,8 @@ pub struct PreparedResidentMonitorNodeFallback {
 /// exception holder, so this is not a second value authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParkedResidentProcessBifTrapStage {
+    BeforeBody,
+    Declined,
     Awaiting,
     Returned,
     Raised,
@@ -3158,6 +3160,16 @@ enum ParkedResidentProcessBifTrapStage {
 struct ParkedResidentProcessBifTrap {
     call: ResidentProcessBifCall,
     stage: ParkedResidentProcessBifTrapStage,
+    fallback: Option<ProcessBifMfaFallback>,
+}
+
+/// The original shared dispatch tail after an optional provider declines.
+/// Arguments remain in the original register bank and dynamic-apply roots.
+struct ProcessBifMfaFallback {
+    module: AtomIndex,
+    function: AtomIndex,
+    arity: u32,
+    site: DispatchSite,
 }
 
 impl core::fmt::Debug for ResidentProcessBifCall {
@@ -3181,9 +3193,25 @@ impl core::fmt::Debug for ResidentProcessBifCall {
 
 impl ParkedResidentProcessBifTrap {
     fn assert_detached_root_contract(&self) {
-        let Self { call, stage } = self;
+        let Self {
+            call,
+            stage,
+            fallback,
+        } = self;
         call.assert_detached_root_contract();
         let _: &ParkedResidentProcessBifTrapStage = stage;
+        if let Some(ProcessBifMfaFallback {
+            module,
+            function,
+            arity,
+            site,
+        }) = fallback
+        {
+            let _: &AtomIndex = module;
+            let _: &AtomIndex = function;
+            let _: &u32 = arity;
+            let _: &DispatchSite = site;
+        }
     }
 }
 
@@ -9620,6 +9648,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
+        if self
+            .process
+            .parked_direct_process_bif_trap
+            .as_ref()
+            .is_some_and(|holder| {
+                matches!(
+                    holder.stage,
+                    ParkedResidentProcessBifTrapStage::BeforeBody
+                        | ParkedResidentProcessBifTrapStage::Declined
+                )
+            })
+        {
+            let step = match self.resume_process_bif_prebody() {
+                Ok(step) => step,
+                Err(error) => {
+                    self.save_dispatch_module();
+                    return Err(error);
+                }
+            };
+            match step {
+                DispatchStep::Continue => {}
+                other => return self.finalize_step(other),
+            }
+        }
+
         if self.process.pending_dynamic_apply_replay {
             self.process.pending_dynamic_apply_ready_result = None;
             let retry = self.process.pending_dynamic_apply_outer.first();
@@ -12022,6 +12075,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 true,
                 self.cur_module.owner().dispatch_borrow(),
                 arity as usize,
+                None,
             );
         }
         self.process.prepare_resident_stateless_bif_x_prefix(
@@ -15775,13 +15829,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         site: DispatchSite,
         label: &'static str,
     ) -> Result<DispatchStep, InterpError> {
-        let module_name = module.atom().as_str();
-        let function_name = function.atom().as_str();
         match self.dispatch_resolved_mfa(module.atom(), function.atom(), arity, site, None, None) {
             MfaDispatchOutcome::Handled(step) => return step,
             MfaDispatchOutcome::FallThrough => {}
         }
 
+        self.dispatch_selected_apply_mfa_fallback(module, function, arity, site, label)
+    }
+
+    fn dispatch_selected_apply_mfa_fallback(
+        &mut self,
+        module: AtomIndex,
+        function: AtomIndex,
+        arity: u32,
+        site: DispatchSite,
+        label: &'static str,
+    ) -> Result<DispatchStep, InterpError> {
+        let module_name = module.atom().as_str();
+        let function_name = function.atom().as_str();
         let (code_server, module_table) = match self.proc_ctx.as_ref() {
             Some(context) => (
                 context.code_server.as_deref(),
@@ -15923,7 +15988,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // inputs until that tail runs, just as for its source requests.
         let ets_retirement_yield = self.process.pending_ets_clear_retirement.is_some()
             && matches!(step, Ok(DispatchStep::Yield { resume_ip }) if *resume_ip == self.process.ip);
-        if selected_dynamic_apply_retains_outer(step) || ets_retirement_yield {
+        let process_prebody = self
+            .process
+            .parked_direct_process_bif_trap
+            .as_ref()
+            .is_some_and(|holder| {
+                matches!(
+                    holder.stage,
+                    ParkedResidentProcessBifTrapStage::BeforeBody
+                        | ParkedResidentProcessBifTrapStage::Declined
+                )
+            });
+        if selected_dynamic_apply_retains_outer(step) || ets_retirement_yield || process_prebody {
             self.process.pending_dynamic_apply_ready_result = None;
             self.process.pending_dynamic_apply_replay = true;
         } else if self.process.pending_dynamic_apply_replay {
@@ -17165,6 +17241,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     } else {
                         ResidentStatelessBifSite::CallExt
                     };
+                    let fallback = self.prebody_budget_due().then(|| ProcessBifMfaFallback {
+                        module: AtomIndex::pack(module.clone(), 0, 0),
+                        function: AtomIndex::pack(function.clone(), 0, 0),
+                        arity,
+                        site,
+                    });
                     let result = self.dispatch_direct_process_bif_x_prefix(
                         selected,
                         selected_site,
@@ -17173,6 +17255,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         is_tail,
                         self.cur_module.owner().dispatch_borrow(),
                         arg_count,
+                        fallback,
                     );
                     if matches!(result, Err(InterpError::ProcessBifNotHandled)) {
                         return FallThrough;
@@ -17311,6 +17394,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         tail: bool,
         owner: ExecutionModuleDispatchBorrow,
         argument_count: usize,
+        fallback: Option<ProcessBifMfaFallback>,
     ) -> Result<DispatchStep, InterpError> {
         // OTP demonitor traps to this preloaded receive body. Resolve it before
         // reserving the call holder, so an autoload retry cannot repeat an effect.
@@ -17442,7 +17526,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let call =
                 self.process
                     .materialized_inline_process_bif_call(bif, site, argument_count)?;
-            return self.dispatch_direct_process_bif(call);
+            return self.dispatch_direct_process_bif_retaining_call(
+                &mut Some(call),
+                true,
+                fallback,
+            );
         }
         let call = self
             .process
@@ -17456,14 +17544,107 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 argument_count,
             )
             .map_err(|failure| InterpError::ProcessBifPrepublicationFailed { failure })?;
-        self.dispatch_direct_process_bif(call)
+        self.dispatch_direct_process_bif_retaining_call(&mut Some(call), true, fallback)
+    }
+
+    fn prebody_budget_due(&self) -> bool {
+        self.preemptible
+            && P::ALLOW_PREEMPTION
+            && P::YieldStrategy::should_yield(self.process.fcalls)
+    }
+
+    fn resume_process_bif_prebody(&mut self) -> Result<DispatchStep, InterpError> {
+        let holder = self
+            .process
+            .parked_direct_process_bif_trap
+            .take()
+            .expect("original prebody process call");
+        self.process.validate_direct_process_bif_invocation(
+            &holder.call,
+            &self.cur_module.owner().dispatch_borrow(),
+        )?;
+        let ParkedResidentProcessBifTrap {
+            call,
+            stage,
+            fallback,
+        } = holder;
+        let mut retained = Some(call);
+        let step = if stage == ParkedResidentProcessBifTrapStage::BeforeBody {
+            self.dispatch_direct_process_bif_retaining_call(&mut retained, false, None)
+        } else {
+            assert_eq!(stage, ParkedResidentProcessBifTrapStage::Declined);
+            Err(InterpError::ProcessBifNotHandled)
+        };
+        if !matches!(step, Err(InterpError::ProcessBifNotHandled)) {
+            return step;
+        }
+        let Some(fallback) = fallback else {
+            return step;
+        };
+        let call = retained.expect("decline retains its original process call");
+        let result = self.resume_process_bif_mfa_fallback(&fallback);
+        let still_at_source = self.process.ip == call.resume_ip
+            && self.process.dispatch_module.as_ref().map_or_else(
+                || call.owner.same_owner(self.cur_module.owner()),
+                |owner| call.owner.same_owner(owner),
+            );
+        if still_at_source {
+            // Autoload or another source-preserving service may park this
+            // original decline tail. Never invoke the provider a second time.
+            assert!(self.process.parked_direct_process_bif_trap.is_none());
+            self.process.parked_direct_process_bif_trap = Some(ParkedResidentProcessBifTrap {
+                call,
+                stage: ParkedResidentProcessBifTrapStage::Declined,
+                fallback: Some(fallback),
+            });
+        }
+        result
+    }
+
+    fn resume_process_bif_mfa_fallback(
+        &mut self,
+        fallback: &ProcessBifMfaFallback,
+    ) -> Result<DispatchStep, InterpError> {
+        if fallback.site.is_direct() {
+            let owner = self.cur_module.owner().dispatch_borrow();
+            let instruction = owner
+                .instructions
+                .get(self.process.ip)
+                .expect("validated direct process call source");
+            let dest = match instruction {
+                Instruction::CallExt { dest, .. }
+                | Instruction::CallExtOnly { dest, .. }
+                | Instruction::CallExtLast { dest, .. } => dest,
+                _ => unreachable!("direct optional provider retains its external source"),
+            };
+            assert_eq!(owner.atom(dest.module), &fallback.module);
+            assert_eq!(owner.atom(dest.function), &fallback.function);
+            assert_eq!(dest.arity, fallback.arity);
+            if fallback.site.is_tail() {
+                self.op_call_ext_only_user_module_fallback(
+                    dest,
+                    &fallback.module,
+                    &fallback.function,
+                )
+            } else {
+                self.op_call_ext_user_module_fallback(dest, &fallback.module, &fallback.function)
+            }
+        } else {
+            self.dispatch_selected_apply_mfa_fallback(
+                fallback.module.clone(),
+                fallback.function.clone(),
+                fallback.arity,
+                fallback.site,
+                fallback.site.trace_label(),
+            )
+        }
     }
 
     fn dispatch_direct_process_bif(
         &mut self,
         call: ResidentProcessBifCall,
     ) -> Result<DispatchStep, InterpError> {
-        self.dispatch_direct_process_bif_retaining_call(&mut Some(call))
+        self.dispatch_direct_process_bif_retaining_call(&mut Some(call), false, None)
     }
 
     /// Invoke the original selected call without consuming a declined owner.
@@ -17472,6 +17653,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn dispatch_direct_process_bif_retaining_call(
         &mut self,
         retained: &mut Option<ResidentProcessBifCall>,
+        allow_prebody_stop: bool,
+        fallback: Option<ProcessBifMfaFallback>,
     ) -> Result<DispatchStep, InterpError> {
         let call = retained.as_ref().expect("original prepared process call");
         let current_owner = self.cur_module.owner().dispatch_borrow();
@@ -17508,6 +17691,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     invocation,
                     effect: Some(effect),
                 },
+            });
+        }
+        // Ready terminals above already own their invocation. Only the
+        // original not-yet-invoked call can become a prebody continuation.
+        if allow_prebody_stop && self.prebody_budget_due() {
+            self.process
+                .validate_direct_process_bif_invocation(call, &current_owner)?;
+            assert!(self.process.parked_direct_process_bif_trap.is_none());
+            self.process.parked_direct_process_bif_trap = Some(ParkedResidentProcessBifTrap {
+                call: retained.take().expect("validated original prebody call"),
+                stage: ParkedResidentProcessBifTrapStage::BeforeBody,
+                fallback,
+            });
+            self.drain_admitted_stop_signals()?;
+            return Ok(DispatchStep::Yield {
+                resume_ip: self.process.ip,
             });
         }
         let caller = self.process.pid.clone();
@@ -19422,6 +19621,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             false,
             self.cur_module.owner().dispatch_borrow(),
             0,
+            None,
         )
     }
 

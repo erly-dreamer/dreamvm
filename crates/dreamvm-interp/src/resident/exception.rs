@@ -2726,6 +2726,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // This actual terminal supersedes the admitted callee before any
         // handler register/IP publication. Unfinished entry hooks must not run.
         self.admitted_local_call_entry = None;
+        if self
+            .parked_direct_process_bif_trap
+            .as_ref()
+            .is_some_and(|holder| {
+                matches!(
+                    holder.stage,
+                    ParkedResidentProcessBifTrapStage::BeforeBody
+                        | ParkedResidentProcessBifTrapStage::Declined
+                )
+            })
+        {
+            self.parked_direct_process_bif_trap = None;
+        }
         self.debugger_x_context = None;
         if self.call_stack[crossed_depth..].iter().any(|frame| {
             frame

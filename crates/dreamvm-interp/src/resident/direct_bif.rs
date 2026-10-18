@@ -1160,6 +1160,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.parked_direct_process_bif_trap = Some(ParkedResidentProcessBifTrap {
             call,
             stage: ParkedResidentProcessBifTrapStage::Awaiting,
+            fallback: None,
         });
         Ok(())
     }
@@ -1168,7 +1169,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[doc(hidden)]
     #[must_use]
     pub fn has_parked_direct_process_bif_trap(&self) -> bool {
-        self.parked_direct_process_bif_trap.is_some()
+        self.parked_direct_process_bif_trap
+            .as_ref()
+            .is_some_and(|holder| {
+                !matches!(
+                    holder.stage,
+                    ParkedResidentProcessBifTrapStage::BeforeBody
+                        | ParkedResidentProcessBifTrapStage::Declined
+                )
+            })
     }
 
     /// Withdraw an unpublished direct process-BIF continuation.
