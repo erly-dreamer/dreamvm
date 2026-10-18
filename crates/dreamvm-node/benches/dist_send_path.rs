@@ -19,10 +19,9 @@
 //!   EPMD or either DREAM node.
 //!
 //! An optional second argument sets the iteration count. The defaults finish in
-//! about a minute: each message takes about ten drive cycles of both nodes
-//! (a send head advances one bounded stage per cycle) at roughly a millisecond
-//! each, so the design scale of 20k round trips or 200k messages would take
-//! hours of wall time. Pass it explicitly if wanted.
+//! about a minute. A drive cycle runs each side's scheduler until it drains,
+//! as the serve loop does, and then drives each node once. Pass an iteration
+//! count explicitly for the design scale of 20k round trips or 200k messages.
 //!
 //! Setup (EPMD, two schedulers, the lowering of the modules, the handshake) is
 //! outside the reported time but inside a process-wide counter. Report whole-
@@ -100,8 +99,8 @@ fn spawn(side: &mut Side, function: &str, args: &[Term]) -> dreamvm_term::Pid {
         .spawn_activated_module(side.module.clone(), entry, SpawnOpts::default())
 }
 
-/// One round of both sides: a scheduler slot and a non-waiting distribution
-/// drive each. Returns whether `watched` returned `ok` normally on A, and
+/// One round of both sides: scheduler slots until the side drains (at most 64,
+/// as the daemon's serve loop does) and a non-waiting distribution drive each. Returns whether `watched` returned `ok` normally on A, and
 /// fails if the driver or the expected-live server terminates unexpectedly.
 async fn step(
     a: &mut Side,
@@ -127,9 +126,16 @@ async fn step(
             RunResult::Exception(pid, error) if &pid == watched => {
                 panic!("the benchmark process raised: {error:?}")
             }
+            RunResult::Drained => break,
             _ => {}
         }
-        assert_server_live(b.scheduler.run_one(), server);
+    }
+    for _ in 0..64 {
+        let result = b.scheduler.run_one();
+        if matches!(result, RunResult::Drained) {
+            break;
+        }
+        assert_server_live(result, server);
     }
     a.node
         .drive_scheduler_boot_once(&mut a.scheduler)
