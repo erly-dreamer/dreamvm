@@ -8900,6 +8900,7 @@ pub(crate) enum ResidentMailboxPublicationFailure {
     UnsupportedToken,
 }
 
+#[cfg(feature = "beam")]
 impl ResidentMailboxPublicationFailure {
     /// Whether the same publication can succeed once the owner makes progress
     /// or memory frees, as opposed to a structural refusal of this owner.
