@@ -478,7 +478,18 @@ impl SelectedClassicSendfileSocket {
     /// Returns the classic handle's native sendfile transport refusal.
     pub fn check_transport(&self) -> Result<(), erly_symbols::Atom> {
         match &self.0 {
-            SelectedClassicSendfileHandle::Connected(_) => Ok(()),
+            SelectedClassicSendfileHandle::Connected(socket) => {
+                let inner = socket
+                    .with_value(SocketState::clone_inner)
+                    .map_err(|_| atom_closed())?;
+                let connected = *inner.role.lock().expect("TCP role mutex poisoned")
+                    == crate::resource::TcpRole::Connected;
+                if connected {
+                    Ok(())
+                } else {
+                    Err(atom_enotconn())
+                }
+            }
             SelectedClassicSendfileHandle::Listener(_) => {
                 Err(erly_symbols::Atom::known("enotconn"))
             }
@@ -5932,6 +5943,10 @@ mod banked_receive_tests {
                 .as_str(),
             "enotconn"
         );
+        let sendfile = SelectedClassicSendfileSocket(SelectedClassicSendfileHandle::Connected(
+            resource.clone(),
+        ));
+        assert_eq!(sendfile.check_transport().unwrap_err().as_str(), "enotconn");
         let mut input =
             ClassicTcpInput::prepare(resource.clone(), tokio::runtime::Handle::current()).unwrap();
         input.admit_accept().unwrap();

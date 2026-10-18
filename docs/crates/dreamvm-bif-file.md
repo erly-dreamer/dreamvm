@@ -399,9 +399,9 @@ loader's bare `error` atom. Other operations return their documented
 `{ok, Value}`, `ok`, `eof`, or `{error, Reason}` shapes.
 
 Public `file:sendfile/2,5` calls over classic TCP sockets use the canonical
-lexical `file:sendfile/5` bridge described below. DREAM's classic socket is a
-resource rather than a port or `{'$inet', Module, Handle}` tuple. The bridge
-handles that representation; modern socket handles and functional fallbacks
+lexical `file:sendfile/5` bridge described below. Canonical classic sockets
+retain their Port handles; native Rust callers can retain typed Resources.
+The bridge qualifies their existing backing; modern socket handles and functional fallbacks
 continue through OTP's `file.erl`. The filename form retains OTP's open,
 transfer, and close sequence. Both forms return the exact `{ok, Bytes}` or
 `{error, Reason}` wrapper shapes.
@@ -657,8 +657,10 @@ remains a successful recommendation when no native advice primitive exists.
 ## Classic socket sendfile
 
 The selected `file:sendfile/5` bridge recognizes VM-qualified classic inet
-resources and a raw `prim_file` descriptor. A connected TCP resource supplies
-the writer. Listener and UDP handles retain their driver-specific refusals,
+Port or Resource handles and a raw `prim_file` descriptor. A TCP socket in
+its current Connected role supplies the writer. A canonical listener shares
+the same socket state type but returns `enotconn` before acquiring the writer.
+Listener and UDP handles retain their driver-specific refusals,
 and closed typed allocations return `einval` after file-controller validation.
 Other socket and descriptor shapes return `NotHandled` before argument mutation,
 preserving OTP's wrapper.

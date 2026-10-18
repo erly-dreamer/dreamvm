@@ -2010,8 +2010,11 @@ before the consuming syscall.
 The file provider qualifies classic inet resources through the current VM's
 registries. Live listeners and datagram sockets retain their typed owner
 checks before refusing transfer, and closed allocations retain their own
-typed provenance. The connected capability uses the existing socket state and
-write-half mutex. It introduces no descriptor registry or writer queue.
+typed provenance. Canonical listeners share SocketState with connected Ports,
+so sendfile admission checks the actual current role after owner and range
+validation. A listener returns `enotconn` without parking on its disabled
+writer. The connected capability uses the existing socket state and write-half
+mutex. It introduces no descriptor registry or writer queue.
 The transfer bypasses packet framing, applies the existing send timeout and
 `send_timeout_close`, and uses the ordinary write terminal. Canonical socket closure wakes every
 writer and worker wait. Classic sendfile keeps its reply byte prefix separate

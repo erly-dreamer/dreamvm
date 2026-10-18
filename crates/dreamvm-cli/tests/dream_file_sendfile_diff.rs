@@ -1,9 +1,8 @@
 //! Public classic-socket `file:sendfile/2,5` differential against pinned OTP.
 //!
-//! DREAM represents classic inet sockets as resources rather than ports or
-//! `{'$inet', Module, Handle}` tuples. OTP's `file.erl` wrapper dispatches only
-//! those standard shapes, so the native classic-sendfile implementation must
-//! be reached at the public wrapper boundary without changing the socket term.
+//! Canonical classic inet handles are Ports; native Rust callers can retain
+//! typed Resources. Both use the selected classic-sendfile implementation at
+//! the public wrapper boundary without changing the original socket term.
 
 mod support;
 

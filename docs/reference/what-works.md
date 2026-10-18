@@ -132,6 +132,11 @@ The combined `new` target does not accept Port event masks.
 
 ## Classic socket metadata
 
+`file:sendfile/2,5` transfers host files over connected classic TCP sockets.
+A live TCP listener returns `{error, enotconn}`; it cannot accept a transfer
+merely because it shares socket storage with connected Ports. Invalid numeric
+ranges are rejected before the transport refusal.
+
 Read a completed classic socket's lifecycle state and counters with
 `inet:info/1`:
 
