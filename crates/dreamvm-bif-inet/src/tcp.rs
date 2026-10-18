@@ -476,6 +476,9 @@ impl SelectedClassicSendfileSocket {
     ///
     /// # Errors
     /// Returns the classic handle's native sendfile transport refusal.
+    ///
+    /// # Panics
+    /// Panics if the socket's role mutex is poisoned.
     pub fn check_transport(&self) -> Result<(), erly_symbols::Atom> {
         match &self.0 {
             SelectedClassicSendfileHandle::Connected(socket) => {
