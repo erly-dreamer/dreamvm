@@ -8,8 +8,6 @@ description = "Plaintext and TLS Erlang distribution transport for DREAM nodes"
 
 [features]
 default = []
-# Private direct-crate candidate for the per-peer distribution link table.
-indexed-dist-links = ["dep:rustc-hash"]
 
 [dependencies]
 dreamvm-term        = { path = "../dreamvm-term" }
@@ -30,7 +28,7 @@ erly-erldist-tls-tokio = { workspace = true }
 erly-erldist        = { workspace = true }
 erly-epmd-tokio     = { workspace = true }
 indexmap            = { workspace = true }
-rustc-hash          = { workspace = true, optional = true }
+rustc-hash          = { workspace = true }
 # v0.5 C5: building the mTLS rustls config from PEM material. erly exposes PEM
 # helpers for ServerAuth + client MutualAuth, but the server-side MutualAuth
 # (client_cert_store + verifier) has no helper, so we parse the CA / cert / key

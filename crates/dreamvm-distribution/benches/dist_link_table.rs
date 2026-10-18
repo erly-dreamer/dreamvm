@@ -440,15 +440,11 @@ fn main() {
     let final_order = format!("{final_pairs:?}");
     println!(
         concat!(
-            "feature={} population={} workload={} rounds={} ",
+            "policy={} population={} workload={} rounds={} ",
             "completed={} interior_removals={} final_table_size={} ",
             "final_order_digest={:016x} table_size_bytes={} logical_pair_bytes={}"
         ),
-        if cfg!(feature = "indexed-dist-links") {
-            "indexed-dist-links"
-        } else {
-            "vec"
-        },
+        "hybrid-32-2",
         population,
         workload.label(),
         if workload == Workload::CohortDrain {

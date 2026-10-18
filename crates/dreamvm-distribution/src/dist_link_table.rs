@@ -31,15 +31,11 @@ use erly_erldist_tokio::{DistMessage, MonitorTarget};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 use indexmap::IndexMap;
-#[cfg(feature = "indexed-dist-links")]
 use indexmap::{Equivalent, IndexSet};
-#[cfg(feature = "indexed-dist-links")]
 use rustc_hash::FxBuildHasher;
-#[cfg(feature = "indexed-dist-links")]
 use std::hash::{Hash, Hasher};
 
-#[cfg(feature = "indexed-dist-links")]
-/// Reservation failure from the active private-candidate representation.
+/// Reservation failure from the active link-table representation.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DistLinkReserveError {
     #[error("small link vector reservation failed: {0}")]
@@ -47,8 +43,6 @@ pub(crate) enum DistLinkReserveError {
     #[error("indexed link set reservation failed: {0}")]
     Indexed(#[source] indexmap::TryReserveError),
 }
-#[cfg(not(feature = "indexed-dist-links"))]
-type DistLinkReserveError = std::collections::TryReserveError;
 
 /// Build a link-death / spawn-link-reject exit control message, selecting the
 /// `DFLAG_EXIT_PAYLOAD` wire variant.
@@ -124,18 +118,12 @@ pub(crate) fn monitor_exit_signal(
 #[derive(Debug, Default)]
 pub struct DistLinkTable {
     /// Each entry is `(local_pid, remote_pid)`.
-    #[cfg(not(feature = "indexed-dist-links"))]
-    links: Vec<(DreamPid, ErlPid)>,
-    #[cfg(feature = "indexed-dist-links")]
     links: IndexedDistLinks,
 }
 
-#[cfg(feature = "indexed-dist-links")]
 const DIST_LINK_PROMOTE_LEN: usize = 32;
-#[cfg(feature = "indexed-dist-links")]
 const DIST_LINK_DEMOTE_LEN: usize = 2;
 
-#[cfg(feature = "indexed-dist-links")]
 #[derive(Debug)]
 enum IndexedDistLinks {
     Small(Vec<(DreamPid, ErlPid)>),
@@ -143,14 +131,12 @@ enum IndexedDistLinks {
     Indexed(IndexSet<(DreamPid, ErlPid), FxBuildHasher>),
 }
 
-#[cfg(feature = "indexed-dist-links")]
 impl Default for IndexedDistLinks {
     fn default() -> Self {
         Self::Small(Vec::new())
     }
 }
 
-#[cfg(feature = "indexed-dist-links")]
 impl IndexedDistLinks {
     fn len(&self) -> usize {
         match self {
@@ -171,13 +157,11 @@ impl IndexedDistLinks {
     }
 }
 
-#[cfg(feature = "indexed-dist-links")]
 enum DistLinkEntries<'a> {
     Small(std::slice::Iter<'a, (DreamPid, ErlPid)>),
     Indexed(indexmap::set::Iter<'a, (DreamPid, ErlPid)>),
 }
 
-#[cfg(feature = "indexed-dist-links")]
 impl<'a> Iterator for DistLinkEntries<'a> {
     type Item = &'a (DreamPid, ErlPid);
 
@@ -196,27 +180,23 @@ impl<'a> Iterator for DistLinkEntries<'a> {
     }
 }
 
-#[cfg(feature = "indexed-dist-links")]
 impl ExactSizeIterator for DistLinkEntries<'_> {}
 
-/// Borrowed exact-pair lookup for the indexed link-table candidate.
+/// Borrowed exact-pair lookup for the indexed link-table representation.
 ///
 /// Its hash stream matches the stored `(DreamPid, ErlPid)` tuple while equality
 /// still checks both canonical identities.
-#[cfg(feature = "indexed-dist-links")]
 struct LinkPairRef<'a> {
     local_pid: &'a DreamPid,
     remote_pid: &'a ErlPid,
 }
 
-#[cfg(feature = "indexed-dist-links")]
 impl Hash for LinkPairRef<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         (self.local_pid, self.remote_pid).hash(state);
     }
 }
 
-#[cfg(feature = "indexed-dist-links")]
 impl Equivalent<(DreamPid, ErlPid)> for LinkPairRef<'_> {
     fn equivalent(&self, key: &(DreamPid, ErlPid)) -> bool {
         self.local_pid == &key.0 && self.remote_pid == &key.1
@@ -224,7 +204,6 @@ impl Equivalent<(DreamPid, ErlPid)> for LinkPairRef<'_> {
 }
 
 impl DistLinkTable {
-    #[cfg(feature = "indexed-dist-links")]
     fn promote_if_populated(&mut self) {
         let promotion = match &mut self.links {
             IndexedDistLinks::Small(entries) if entries.len() >= DIST_LINK_PROMOTE_LEN => {
@@ -243,7 +222,6 @@ impl DistLinkTable {
         }
     }
 
-    #[cfg(feature = "indexed-dist-links")]
     fn demote_if_sparse(&mut self) {
         let demotion = match &mut self.links {
             IndexedDistLinks::Indexed(entries) if entries.len() <= DIST_LINK_DEMOTE_LEN => {
@@ -272,35 +250,24 @@ impl DistLinkTable {
     /// Idempotent: a duplicate `(local, remote)` pair is not stored twice
     /// (OTP keeps a single link per process pair).
     pub fn insert(&mut self, local_pid: DreamPid, remote_pid: ErlPid) {
-        #[cfg(feature = "indexed-dist-links")]
-        {
-            let promote = match &mut self.links {
-                IndexedDistLinks::Small(entries) => {
-                    if entries
-                        .iter()
-                        .any(|(local, remote)| local == &local_pid && remote == &remote_pid)
-                    {
-                        return;
-                    }
-                    entries.push((local_pid, remote_pid));
-                    true
+        let promote = match &mut self.links {
+            IndexedDistLinks::Small(entries) => {
+                if entries
+                    .iter()
+                    .any(|(local, remote)| local == &local_pid && remote == &remote_pid)
+                {
+                    return;
                 }
-                IndexedDistLinks::Indexed(entries) => {
-                    entries.insert((local_pid, remote_pid));
-                    false
-                }
-            };
-            if promote {
-                self.promote_if_populated();
+                entries.push((local_pid, remote_pid));
+                true
             }
-        }
-        #[cfg(not(feature = "indexed-dist-links"))]
-        if !self
-            .links
-            .iter()
-            .any(|(local, remote)| local == &local_pid && remote == &remote_pid)
-        {
-            self.links.push((local_pid, remote_pid));
+            IndexedDistLinks::Indexed(entries) => {
+                entries.insert((local_pid, remote_pid));
+                false
+            }
+        };
+        if promote {
+            self.promote_if_populated();
         }
     }
 
@@ -308,31 +275,24 @@ impl DistLinkTable {
     ///
     /// A duplicate needs no seat. Callers invoke this immediately before the
     /// irreversible publication which calls [`Self::insert_prepared`], while
-    /// retaining the same exclusive connection borrow. The indexed candidate
-    /// may then try a separately reserved representation promotion; failure
-    /// leaves the admitted link in its current representation.
+    /// retaining the same exclusive connection borrow. Promotion after
+    /// publication is best-effort; a failed reservation leaves the admitted
+    /// link in its current representation.
     pub(crate) fn try_reserve_insert(
         &mut self,
         local_pid: &DreamPid,
         remote_pid: &ErlPid,
     ) -> Result<(), DistLinkReserveError> {
-        #[cfg(feature = "indexed-dist-links")]
-        {
-            if self.contains(local_pid, remote_pid) {
-                return Ok(());
-            }
-            match &mut self.links {
-                IndexedDistLinks::Small(entries) => entries
-                    .try_reserve(1)
-                    .map_err(DistLinkReserveError::Small)?,
-                IndexedDistLinks::Indexed(entries) => entries
-                    .try_reserve(1)
-                    .map_err(DistLinkReserveError::Indexed)?,
-            }
+        if self.contains(local_pid, remote_pid) {
+            return Ok(());
         }
-        #[cfg(not(feature = "indexed-dist-links"))]
-        if !self.contains(local_pid, remote_pid) {
-            self.links.try_reserve(1)?;
+        match &mut self.links {
+            IndexedDistLinks::Small(entries) => entries
+                .try_reserve(1)
+                .map_err(DistLinkReserveError::Small)?,
+            IndexedDistLinks::Indexed(entries) => entries
+                .try_reserve(1)
+                .map_err(DistLinkReserveError::Indexed)?,
         }
         Ok(())
     }
@@ -343,78 +303,56 @@ impl DistLinkTable {
         if self.contains(&local_pid, &remote_pid) {
             return;
         }
-        #[cfg(feature = "indexed-dist-links")]
-        {
-            let promote = match &mut self.links {
-                IndexedDistLinks::Small(entries) => {
-                    debug_assert!(entries.len() < entries.capacity());
-                    entries.push((local_pid, remote_pid));
-                    true
-                }
-                IndexedDistLinks::Indexed(entries) => {
-                    debug_assert!(entries.len() < entries.capacity());
-                    entries.insert((local_pid, remote_pid));
-                    false
-                }
-            };
-            if promote {
-                self.promote_if_populated();
+        let promote = match &mut self.links {
+            IndexedDistLinks::Small(entries) => {
+                debug_assert!(entries.len() < entries.capacity());
+                entries.push((local_pid, remote_pid));
+                true
             }
-        }
-        #[cfg(not(feature = "indexed-dist-links"))]
-        {
-            debug_assert!(self.links.len() < self.links.capacity());
-            self.links.push((local_pid, remote_pid));
+            IndexedDistLinks::Indexed(entries) => {
+                debug_assert!(entries.len() < entries.capacity());
+                entries.insert((local_pid, remote_pid));
+                false
+            }
+        };
+        if promote {
+            self.promote_if_populated();
         }
     }
 
     /// Remove a link between a local and a remote process (e.g. on unlink).
     pub fn remove(&mut self, local_pid: &DreamPid, remote_pid: &ErlPid) {
-        #[cfg(feature = "indexed-dist-links")]
-        {
-            let removed = match &mut self.links {
-                IndexedDistLinks::Small(entries) => entries
-                    .iter()
-                    .position(|(local, remote)| local == local_pid && remote == remote_pid)
-                    .map(|index| entries.remove(index))
-                    .is_some(),
-                IndexedDistLinks::Indexed(entries) => entries.shift_remove(&LinkPairRef {
-                    local_pid,
-                    remote_pid,
-                }),
-            };
-            if removed {
-                self.demote_if_sparse();
-            }
+        let removed = match &mut self.links {
+            IndexedDistLinks::Small(entries) => entries
+                .iter()
+                .position(|(local, remote)| local == local_pid && remote == remote_pid)
+                .map(|index| entries.remove(index))
+                .is_some(),
+            IndexedDistLinks::Indexed(entries) => entries.shift_remove(&LinkPairRef {
+                local_pid,
+                remote_pid,
+            }),
+        };
+        if removed {
+            self.demote_if_sparse();
         }
-        #[cfg(not(feature = "indexed-dist-links"))]
-        self.links
-            .retain(|(local, remote)| !(local == local_pid && remote == remote_pid));
     }
 
     /// Remove every link entry for `local_pid` (used after the reverse
     /// `DOP_EXIT` flush when the local process has exited).
     pub fn remove_local(&mut self, local_pid: &DreamPid) {
-        #[cfg(feature = "indexed-dist-links")]
-        {
-            let old_len = self.links.len();
-            match &mut self.links {
-                IndexedDistLinks::Small(entries) => entries.retain(|(local, _)| local != local_pid),
-                IndexedDistLinks::Indexed(entries) => {
-                    entries.retain(|(local, _)| local != local_pid)
-                }
-            }
-            if self.links.len() != old_len {
-                self.demote_if_sparse();
-            }
+        let old_len = self.links.len();
+        match &mut self.links {
+            IndexedDistLinks::Small(entries) => entries.retain(|(local, _)| local != local_pid),
+            IndexedDistLinks::Indexed(entries) => entries.retain(|(local, _)| local != local_pid),
         }
-        #[cfg(not(feature = "indexed-dist-links"))]
-        self.links.retain(|(local, _)| local != local_pid);
+        if self.links.len() != old_len {
+            self.demote_if_sparse();
+        }
     }
 
     /// Whether the table holds the given `(local, remote)` link.
     pub fn contains(&self, local_pid: &DreamPid, remote_pid: &ErlPid) -> bool {
-        #[cfg(feature = "indexed-dist-links")]
         match &self.links {
             IndexedDistLinks::Small(entries) => entries
                 .iter()
@@ -424,10 +362,6 @@ impl DistLinkTable {
                 remote_pid,
             }),
         }
-        #[cfg(not(feature = "indexed-dist-links"))]
-        self.links
-            .iter()
-            .any(|(local, remote)| local == local_pid && remote == remote_pid)
     }
 
     /// The `DOP_EXIT` messages to send when `local_pid` exits with `reason`.
@@ -517,30 +451,20 @@ impl DistLinkTable {
         reason: EtfTerm,
         exit_payload: bool,
     ) -> Option<DistMessage> {
-        #[cfg(feature = "indexed-dist-links")]
-        let (local, remote) = {
-            let pair = match &mut self.links {
-                IndexedDistLinks::Small(entries) => {
-                    let index = entries
-                        .iter()
-                        .position(|(local, remote)| local == local_pid && remote == remote_pid)?;
-                    entries.swap_remove(index)
-                }
-                IndexedDistLinks::Indexed(entries) => entries.swap_take(&LinkPairRef {
-                    local_pid,
-                    remote_pid,
-                })?,
-            };
-            self.demote_if_sparse();
-            pair
+        let pair = match &mut self.links {
+            IndexedDistLinks::Small(entries) => {
+                let index = entries
+                    .iter()
+                    .position(|(local, remote)| local == local_pid && remote == remote_pid)?;
+                entries.swap_remove(index)
+            }
+            IndexedDistLinks::Indexed(entries) => entries.swap_take(&LinkPairRef {
+                local_pid,
+                remote_pid,
+            })?,
         };
-        #[cfg(not(feature = "indexed-dist-links"))]
-        let index = self
-            .links
-            .iter()
-            .position(|(local, remote)| local == local_pid && remote == remote_pid)?;
-        #[cfg(not(feature = "indexed-dist-links"))]
-        let (local, remote) = self.links.swap_remove(index);
+        self.demote_if_sparse();
+        let (local, remote) = pair;
         Some(exit_signal(
             exit_payload,
             local.to_erly(),
@@ -1458,7 +1382,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "indexed-dist-links")]
     #[test]
     fn indexed_link_hysteresis_preserves_exact_order_and_exit_laws() {
         let domain = VmIdentityDomain::new();
@@ -1533,7 +1456,6 @@ mod tests {
         assert!(matches!(&table.links, IndexedDistLinks::Small(_)));
     }
 
-    #[cfg(feature = "indexed-dist-links")]
     #[test]
     fn indexed_link_local_drain_demotes_and_reuses_small_storage() {
         let domain = VmIdentityDomain::new();
