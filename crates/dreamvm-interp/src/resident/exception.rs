@@ -2723,6 +2723,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // here onward the request and exception holders are consumed once,
         // and caught registers or the uncaught owner are published without a
         // typed failure edge that could strand already committed state.
+        // This actual terminal supersedes the admitted callee before any
+        // handler register/IP publication. Unfinished entry hooks must not run.
+        self.admitted_local_call_entry = None;
+        self.debugger_x_context = None;
         if self.call_stack[crossed_depth..].iter().any(|frame| {
             frame
                 .return_trace

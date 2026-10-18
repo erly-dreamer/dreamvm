@@ -9771,10 +9771,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .is_some_and(|entry| {
                         entry.ip == ip && Arc::ptr_eq(&entry.owner, &self.cur_module.owner().record)
                     });
-            if self.process.admitted_local_call_entry.is_some() && !resumed_local_entry {
-                // An original exception/owner transition supersedes this entry.
-                self.process.admitted_local_call_entry = None;
-            }
+            assert!(
+                self.process.admitted_local_call_entry.is_none() || resumed_local_entry,
+                "unfinished local entry retains its exact admitted owner and IP"
+            );
             let fcalls_before_instruction = fcalls;
             let semantic_continuation = matches!(
                 instr,
