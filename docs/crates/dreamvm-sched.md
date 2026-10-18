@@ -5873,6 +5873,13 @@ is withdrawn from the borrowing transaction and observed and retired
 independently, so an observer failure cannot skip an accepted host callback.
 A callback panic carries an incident-only terminal rather than an invented reply.
 
+An exact pending ACCEPT or RECV ControlAwaitBacking head drives its original
+Port operation cohort before testing first-attempt readiness. The same bounded
+cancel-or-poll, FIFO staging and restoration body serves ordinary nominated
+input. It restores the bank before rethrow or reply publication. This does not
+release the HostOp cutoff for unrelated work or publish a destination message
+from inside the retained control callback.
+
 ### Original Home observations
 
 Info and opaque data reads retain their original Home snapshots through

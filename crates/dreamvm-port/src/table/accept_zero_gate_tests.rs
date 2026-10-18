@@ -599,6 +599,25 @@ fn completed_reply_reservation_preserves_next_original_input_attempt() {
     assert!(f.table.stage_classic_operation_accept(&mut work).is_none());
     assert!(f.table.restore_classic_operation_cohort(work).is_ok());
     assert!(f.table.classic_async_accept_front().is_some());
+    let held = f
+        .table
+        .reserve_classic_async_accept_slot(&f.listener)
+        .unwrap()
+        .unwrap();
+    assert!(f.table.take_classic_operation_cohort(&f.listener).is_none());
+    let notify = Arc::clone(&f.table.data_notify);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    {
+        let mut prior = std::pin::pin!(notify.notified());
+        let _ = std::future::Future::poll(prior.as_mut(), &mut context);
+    }
+    let mut released = std::pin::pin!(notify.notified());
+    assert!(std::future::Future::poll(released.as_mut(), &mut context).is_pending());
+    drop(held);
+    assert!(
+        std::future::Future::poll(released.as_mut(), &mut context).is_ready(),
+        "the final unpublished seat releases eligibility beside a completed FIFO seat"
+    );
     f.install(&caller);
     let mut work = f
         .table

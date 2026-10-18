@@ -979,11 +979,10 @@ impl Drop for PreparedClassicAsyncAcceptSlot {
             before != 0,
             "an async accept releases its original seat once"
         );
-        if before == 1 {
-            // A nominated cohort may have waited for this original detached
-            // seat. Releasing the last seat makes that same work eligible.
-            self.table.notify_one();
-        }
+        // A completed FIFO seat can remain when the last unpublished request
+        // seat retires. Every release may therefore make the same cohort
+        // eligible; keep that wake in its original table Notify.
+        self.table.notify_one();
     }
 }
 
@@ -1998,6 +1997,21 @@ impl PortTable {
         Ok(())
     }
 
+    // Completed FIFO seats retain their own original work and never return to
+    // the operation vector. Only an unpublished request reservation fences a
+    // cohort loan. Read that distinction from the existing FIFO, not a ledger.
+    fn classic_cohort_can_be_lent(
+        &self,
+        port: &DreamPort,
+        operations: &ClassicPortOperations,
+    ) -> bool {
+        let reserved = operations.reserved.load(Ordering::Acquire);
+        reserved == 0 || reserved == self.pending_port_deliveries.iter().filter(|entry| {
+            matches!(entry, SelectedPortDeliveryEntry::AsyncAccept(work)
+                if &work.slot.listener == port && Arc::ptr_eq(&work.slot.reserved, &operations.reserved))
+        }).count()
+    }
+
     /// Lend the complete original operation cohort without lending the table.
     /// Existing detached request reservations must finish before this handoff.
     #[doc(hidden)]
@@ -2008,15 +2022,18 @@ impl PortTable {
         let key = port.local_parts(&self.identity_domain)?;
         let ClassicPortSeat::Live {
             port: actual,
-            accepts,
+            accepts: Some(operations),
             ..
-        } = self.classic_ports.get_mut(&key)?
+        } = self.classic_ports.get(&key)?
         else {
             return None;
         };
-        if actual != port || accepts.as_ref()?.reserved.load(Ordering::Acquire) != 0 {
+        if actual != port || !self.classic_cohort_can_be_lent(port, operations) {
             return None;
         }
+        let ClassicPortSeat::Live { accepts, .. } = self.classic_ports.get_mut(&key)? else {
+            unreachable!("same qualified original Port");
+        };
         let operations = accepts.take().expect("qualified original operation cohort");
         self.installed_classic_accepts -= operations.operations.len();
         self.installed_classic_io -= operations.io.len();
@@ -2042,7 +2059,7 @@ impl PortTable {
             else {
                 return None;
             };
-            (operations.reserved.load(Ordering::Acquire) == 0
+            (self.classic_cohort_can_be_lent(port, operations)
                 && (operations
                     .tcp_wake
                     .as_ref()

@@ -4,9 +4,12 @@ Canonical INET_REQ_ACCEPT operations retain the original TCP Resource,
 descriptor-local reference, caller generation, child admission and completion
 credit in the same Port operation bank. Requests retain deadline data; that
 bank owns one current-role input lender, shared readiness wake and descriptor
-alarm. Only completed sources enter the existing delivery FIFO, whose retained
-reservation fences another cohort loan until its final release wakes the same
-Home. The first ACCEPT reply uses the original ControlAwaitBacking receipt to
+alarm. Only completed sources enter the existing delivery FIFO. Unpublished
+request reservations fence a cohort loan; completed FIFO seats keep their own
+custody without blocking input or timers. Qualification reads those seats from
+the same Port and reservation Arc in the existing FIFO. Every original seat
+release wakes the same Home because it can release that eligibility frontier.
+The first ACCEPT reply uses the original ControlAwaitBacking receipt to
 wait for its actual descriptor attempt. A new Listening request starts its own
 first attempt; old selected readiness remains authoritative across FDOPEN for
 an already pending request.

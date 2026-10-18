@@ -7925,6 +7925,19 @@ impl Scheduler {
                 result,
                 incident,
             } => {
+                // This exact original control holds the HostOp cutoff until
+                // its admitted first descriptor attempt finishes. Advance its
+                // same bank before testing readiness; the unrelated nominated
+                // scan and actual reply publication remain behind the cutoff.
+                if matches!(operation, 0x03f1_a31a | 0x03f1_a32a)
+                    && self
+                        .io
+                        .port_table
+                        .linked_setup_is_pending(&port, operation, &result)
+                    && let Some(work) = self.io.port_table.take_classic_operation_cohort(&port)
+                {
+                    self.drive_original_classic_tcp_cohort(work);
+                }
                 let ready = self
                     .io
                     .port_table
@@ -14238,6 +14251,46 @@ impl Scheduler {
         }
     }
 
+    // Advance only an already admitted original bank. Its work is restored
+    // before rethrow or ordinary reply publication, including first attempts
+    // required by the exact retained Home control head.
+    fn drive_original_classic_tcp_cohort(
+        &mut self,
+        mut work: dreamvm_port::PreparedClassicOperationWork,
+    ) {
+        // Preserve the original one-selected-request work bound: cancel
+        // or poll its source, then restore the rest for a later turn.
+        let progress = if let Some(mut operation) = work.take_cancelled_accept() {
+            operation
+                .rollback(&mut self.io.port_table)
+                .expect("caller close rolls back the exact async child admission");
+            if let Err(incident) = operation.retire() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            Ok(())
+        } else {
+            let progress =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.poll_host()));
+            if matches!(progress, Ok(true)) {
+                if let Some(operation) =
+                    self.io.port_table.stage_classic_operation_accept(&mut work)
+                    && let Err(incident) = operation.retire()
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
+            progress.map(|_| ())
+        };
+        if let Err(work) = self.io.port_table.restore_classic_operation_cohort(work)
+            && let Err(incident) = work.retire_after_withdrawal(&mut self.io.port_table)
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        if let Err(incident) = progress {
+            std::panic::resume_unwind(incident);
+        }
+    }
+
     pub(crate) fn deliver_async_io_messages(&mut self) {
         self.deliver_selected_pg_notifications();
 
@@ -14863,39 +14916,9 @@ impl Scheduler {
         // seat prevents a second admission while host polling runs outside the
         // table loan. Every pending record returns before ordinary delivery.
         if !self.kernel.selected_host_op_cutoff_active()
-            && let Some(mut work) = self.io.port_table.take_nominated_classic_operation_cohort()
+            && let Some(work) = self.io.port_table.take_nominated_classic_operation_cohort()
         {
-            // Preserve the original one-selected-request work bound: cancel
-            // or poll its source, then restore the rest for a later turn.
-            let progress = if let Some(mut operation) = work.take_cancelled_accept() {
-                operation
-                    .rollback(&mut self.io.port_table)
-                    .expect("caller close rolls back the exact async child admission");
-                if let Err(incident) = operation.retire() {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
-                Ok(())
-            } else {
-                let progress =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.poll_host()));
-                if matches!(progress, Ok(true)) {
-                    if let Some(operation) =
-                        self.io.port_table.stage_classic_operation_accept(&mut work)
-                        && let Err(incident) = operation.retire()
-                    {
-                        crate::host_attachment::retire_panic_contained(incident);
-                    }
-                }
-                progress.map(|_| ())
-            };
-            if let Err(work) = self.io.port_table.restore_classic_operation_cohort(work)
-                && let Err(incident) = work.retire_after_withdrawal(&mut self.io.port_table)
-            {
-                crate::host_attachment::retire_panic_contained(incident);
-            }
-            if let Err(incident) = progress {
-                std::panic::resume_unwind(incident);
-            }
+            self.drive_original_classic_tcp_cohort(work);
         }
 
         // Port deliveries stay in the original table FIFO through source
