@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-18T06:46:19Z"
-git_commit       = "c247dca8fcae8ac27a84d056cad0559f8f9ff780"
+generated_at     = "2026-10-18T06:51:55Z"
+git_commit       = "1fc62f32bddd0463db8336f4c29e73ca6df97445"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -342,6 +342,7 @@ pending_spawn_suspend = "dd5a7702f3024fb8265d456a1fdd1cee33095365ed4317352c3114e
 pending_trap_resume = "5b638c31daed6cc6124361cf4ba2b533fe60cbe6fe036cbbef6a2b1a5b627804"
 phx_channel_stress = "5b4471f8210de2677787c1c65738047be253643c96ff0160900ad0f436b00d19"
 ping_pong_bench = "fb52bd404e6c49981dc492cbf0f25d6e6202303df8ede2c2f962d25b6bad9cd8"
+port_driver_callbacks_probe = "8e1e28ccb8a0c8c385f0bd9b0418c749ee06484e67a64a8aad702dcdb5f0b7a0"
 portable_hash_sites = "2232afbaef0b15946fae7e3522c9f185654267a1677799ede355690685b329eb"
 prim_file_list_dir_warning = "91d2d0e4ce398e4abb70cf589f2e85e46aabcba4e5b3a866cdc3c04695feee1a"
 proc_info_self_my_info = "1c37b576a37e67d5554721c9bde5e82e630307530245e1d3f5f7ce229e993087"
