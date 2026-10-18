@@ -1,11 +1,23 @@
 //! Real named-VM Fiber calls through the OTP `auth:get_cookie/0` callback.
 //!
 //! Run one fixed row per process with `auth_cookie` or `same_fiber_node`.
+//! Keep `callback-ancestry-consumer` enabled for both arms. The OFF arm uses
+//! only that feature; the ON arm additionally enables the owning scheduler's
+//! candidate directly, for example:
+//!
+//! ```text
+//! cargo bench -p dreamvm-node --bench callback_ancestry_cookie --features callback-ancestry-consumer -- auth_cookie
+//! cargo bench -p dreamvm-node --bench callback_ancestry_cookie --features callback-ancestry-consumer,dreamvm-sched/callback-ancestry-walk -- auth_cookie
+//! ```
+//!
 //! Both rows boot the same pinned-OTP named node and assert that its actual
 //! `auth` process is registered. The first repeatedly invokes the nested auth
 //! callback; the second repeatedly invokes `erlang:node/0` from the same Fiber
-//! without that callback. The measured interval covers only those repeated
-//! calls, while the output retains a checked result and work digest.
+//! without that callback. `elapsed_ns` measures only the repeated-call loop
+//! and is an internal diagnostic. Whole-command PMU and wait4 measurements
+//! also include named-VM boot, setup, and shutdown; do not treat this field as
+//! whole-command elapsed time. The output retains a checked result and work
+//! digest.
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::mpsc;
