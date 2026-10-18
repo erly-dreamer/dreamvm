@@ -1860,13 +1860,10 @@ async fn run_node(
                 let mut distribution =
                     prepare_static_configured_distribution(&mut scheduler, &args, &config, name)
                         .await?;
-                // Bare launches already installed their actual query host.
-                // Scripted launches wait for the original supervised child.
-                if args.boot.is_none()
-                    && config.boot.start_apps.is_empty()
-                    && args.start.is_empty()
-                    && !args.shell
-                {
+                // Lazy application startup can synchronize with peers before
+                // reaching the serve loop. Its original query host is ready;
+                // scripted launches wait for the original supervised child.
+                if args.boot.is_none() && !args.shell {
                     distribution.publish(&mut scheduler).await?;
                 }
                 Some(distribution)

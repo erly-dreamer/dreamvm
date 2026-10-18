@@ -485,10 +485,11 @@ boot progress hook services inbound connections. EPMD discovery therefore
 does not spend a peer's setup deadline waiting for that child to exist. The
 listener still finalizes the shared node identity and creation before the pg
 host is installed. Master launches retain their early outbound connection;
-their inbound acceptance waits for actual `net_kernel` registration. Bare
-launches retain their root query host; a custom script without kernel startup
-gets that host and publishes its listener after the script completes. No
-second surrogate claims a supervised child's name.
+their inbound acceptance waits for actual `net_kernel` registration. Named
+noninteractive lazy launches retain their root query host and publish before
+application startup, including mandatory-peer synchronization. A custom script
+without kernel startup gets that host and publishes its listener after the
+script completes. No second surrogate claims a supervised child's name.
 
 `--epmd-mode auto` uses an external EPMD when one answers and otherwise starts
 the embedded host at the configured address. `embedded` requires the in-process

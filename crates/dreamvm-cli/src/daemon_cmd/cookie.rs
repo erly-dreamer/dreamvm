@@ -460,12 +460,9 @@ pub(super) async fn prepare_static_configured_distribution(
     }
 
     // A real kernel boot seats net_kernel through its original net_sup child.
-    // Keep the existing root query host only for the bare launch path.
-    if args.boot.is_none()
-        && config.boot.start_apps.is_empty()
-        && args.start.is_empty()
-        && !args.shell
-    {
+    // Noninteractive lazy boot reuses the root query host, including when
+    // application startup waits for peers before the serve loop begins.
+    if args.boot.is_none() && !args.shell {
         install_native_net_kernel_host(scheduler, node_name, config.node_name_mode.is_long());
     }
 
