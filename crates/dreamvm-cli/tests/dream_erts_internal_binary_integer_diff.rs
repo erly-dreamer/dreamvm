@@ -91,7 +91,10 @@ fn rebuilt_integer_boxing_identity_matches_pinned_otp() {
             "{576460752303423488,true,true,false},",
             "{1152921504606846975,true,true,false},",
             "{1152921504606846976,true,true,false},",
-            "{1208925819614629174706176,true,true,false}]",
+            "{1208925819614629174706176,true,true,false},",
+            "{-576460752303423488,true,true,true},",
+            "{-576460752303423489,true,true,false},",
+            "{-1152921504606846976,true,true,false}]",
         ),
         "pinned integer identity changed"
     );

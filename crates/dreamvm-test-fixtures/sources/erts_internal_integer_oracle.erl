@@ -22,7 +22,8 @@ run({Nil, NotList, BadBase, Zeros, ZeroRest, DigitsRest,
 identity() ->
     [identity_probe(Value) ||
         Value <- [(1 bsl 59) - 1, 1 bsl 59, (1 bsl 60) - 1,
-                  1 bsl 60, 1 bsl 80]].
+                  1 bsl 60, 1 bsl 80,
+                  -(1 bsl 59), -(1 bsl 59) - 1, -(1 bsl 60)]].
 
 identity_probe(Value) ->
     Binary = integer_to_binary(Value),
