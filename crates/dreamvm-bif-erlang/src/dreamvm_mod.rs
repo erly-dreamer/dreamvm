@@ -647,6 +647,8 @@ fn selected_native_spawn_atom(args: BifArgs<'_>, index: usize) -> Result<Atom, E
 ///
 /// This private boot bridge never reads managed cookie state. Cookie queries
 /// continue through the actual registered auth process, including during init.
+///
+/// stability: internal
 #[dreamvm_bif_macro::bif(
     module = "dreamvm_boot_driver",
     name = "auth_launch_initialization",
