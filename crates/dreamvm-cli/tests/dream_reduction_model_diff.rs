@@ -415,8 +415,8 @@ fn check_explicit_apply_and_os_clock_costs(recording: bool) {
     };
     let oracle = run_entry(otp_root.join("bin/erl"), false, &otp_root, &dir, entry);
     let dream = run_entry(support::dream_bin(), true, &otp_root, &dir, entry);
-    let oracle_rows = verdicts(&oracle);
-    let dream_rows = verdicts(&dream);
+    let oracle_rows = support::verdicts(&oracle, "->");
+    let dream_rows = support::verdicts(&dream, "->");
     let expected = [
         ("afzero", N),
         ("amzero", N),
