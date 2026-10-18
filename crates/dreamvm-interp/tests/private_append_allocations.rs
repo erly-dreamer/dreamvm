@@ -13,6 +13,31 @@ use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 #[global_allocator]
 static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
+/// Wait for allocator traffic from threads that are still winding down.
+///
+/// Dropping a VM joins its runtime threads, but a joined thread can still run
+/// its thread-local destructors after the join returns. Those frees belong to
+/// the lifetime being measured (or the warm-up before it) and land on whichever
+/// side of a `Region` boundary the scheduler happens to put them. Counters are
+/// settled only when they stop moving, so a real leak still shows as a
+/// permanent imbalance.
+fn settle_allocator() {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut quiet = 0;
+    let mut last = GLOBAL.stats();
+    while quiet < 20 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        let now = GLOBAL.stats();
+        if now == last {
+            quiet += 1;
+        } else {
+            quiet = 0;
+            last = now;
+        }
+    }
+}
+
 struct WritableBinary {
     harness: Harness,
 }
@@ -95,6 +120,7 @@ fn private_append_retires_vm_and_detached_result_allocations() {
         drop(warm);
         drop(portable(warm_output));
     }
+    settle_allocator();
 
     #[cfg(feature = "test-observability")]
     let allocation_baseline = GLOBAL.stats();
@@ -165,6 +191,7 @@ fn private_append_retires_vm_and_detached_result_allocations() {
         // backing after retirement rather than asserting an invented ratio.
     }
     drop(fixture);
+    settle_allocator();
     // Entry and VM owners are gone, but detached output remains readable.
     let retained = region.change();
     assert!(
@@ -189,6 +216,7 @@ fn private_append_retires_vm_and_detached_result_allocations() {
         );
         assert_eq!(actual, &expected);
     }
+    settle_allocator();
     let final_stats = region.change();
     let requested_byte_upper_bound = final_stats
         .bytes_allocated
