@@ -184,7 +184,7 @@ impl ClassicTcpInput {
                 },
                 InputHalf::Borrowed(mut guard) => {
                     if self.selection.is_none() {
-                        self.selection = Some(self.inner.socket_fd.begin_receive());
+                        self.selection = Some(self.inner.socket_fd.retain_current_input());
                     }
                     let half = guard.as_mut().expect("qualified original read half");
                     let result = half.poll_current_input(cx, &mut self.buffer);
@@ -352,6 +352,7 @@ mod tests {
                 None
             };
             let mut source = ClassicTcpInput::prepare(inner.clone()).unwrap();
+            assert_eq!(source.admit_accept().unwrap(), TcpRole::Listening);
             if phase != 0 {
                 assert!(
                     std::future::poll_fn(|cx| { Poll::Ready(source.poll_input(cx).is_pending()) })

@@ -17,7 +17,13 @@ current-data wake to the newly current queue. Before an owned descriptor becomes
 prebound, retained read and write registrations receive independently owned
 observers; all fallible preparation precedes releasing the old socket owner.
 Connected restoration nominates the original read and write wakers only after
-the role and selection guards end. Unchanged exclusive owned sockets retain
+the role and selection guards end. A changed active kind selects or withdraws
+only the current event. Changing a Multi packet count does not select a new
+fd. Physical registration is prepared before mode publication, and a new
+reader starts only after selection commits. The original bank lender retains
+this admitted phase instead of restarting it. The complete callback's
+packet-type-dependent first attempt and reply frontier remain unfinished.
+Unchanged exclusive owned sockets retain
 their direct registration. Its role transitions use the same role mutex, with
 role before selection and no guard across suspension. A new Listening ACCEPT resets a
 retired selection for its own first attempt. Full current-role byte, token,

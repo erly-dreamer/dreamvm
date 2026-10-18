@@ -467,6 +467,63 @@ impl ClassicSocket {
         ClassicReadSelection(self.clone())
     }
 
+    /// Lend an already admitted driver selection without replacing its phase.
+    /// Fresh ACCEPT still uses begin_receive after its previous seat retires.
+    pub(crate) fn retain_current_input(self: &std::sync::Arc<Self>) -> ClassicReadSelection {
+        let mut state = self.selection.lock().expect("classic selection poisoned");
+        if state.read_wait.is_none() {
+            Self::select_current_read(&mut state);
+            state.read_wait = Some(ReadWait {
+                phase: ReadPhase::Initial(state.descriptor),
+                waker: None,
+            });
+        }
+        ClassicReadSelection(self.clone())
+    }
+
+    /// Admit fallible physical registration before active-mode publication.
+    pub(crate) fn prepare_read_interest(&self) -> io::Result<()> {
+        let mut state = self.selection.lock().expect("classic selection poisoned");
+        state
+            .selected_read
+            .try_reserve(1)
+            .map_err(|_| io::Error::from_raw_os_error(libc::ENOMEM))?;
+        Self::register_owned_selection(&mut state)
+    }
+
+    /// Apply inet_set_opts selection to the CURRENT event, retaining old events.
+    /// active=true selects before waiting; once/multi requests a first attempt.
+    /// The caller wakes the returned original waiter after releasing role locks.
+    pub(crate) fn set_read_interest(
+        &self,
+        active: bool,
+        attempt_current: bool,
+    ) -> Option<std::task::Waker> {
+        let mut state = self.selection.lock().expect("classic selection poisoned");
+        let mut wait = state.read_wait.take().unwrap_or(ReadWait {
+            phase: ReadPhase::Selected,
+            waker: None,
+        });
+        if active {
+            Self::select_current_read(&mut state);
+            wait.phase = if attempt_current {
+                ReadPhase::Initial(state.descriptor)
+            } else {
+                ReadPhase::Selected
+            };
+        } else {
+            let current = state.descriptor.0;
+            state
+                .selected_read
+                .retain(|selected| selected.descriptor.0 != current);
+            // A withdrawn current event cannot justify a delayed first read.
+            wait.phase = ReadPhase::Selected;
+        }
+        let wake = wait.waker.clone();
+        state.read_wait = Some(wait);
+        wake
+    }
+
     pub(crate) fn read_admission_pending(&self) -> bool {
         let state = self.selection.lock().expect("classic selection poisoned");
         !state.ignored
@@ -1315,5 +1372,71 @@ mod tests {
                 .unwrap(),
             b"current"
         );
+    }
+    #[tokio::test]
+    async fn active_current_selection_withdraws_without_replacing_old_event() {
+        use std::io::Write;
+        use std::task::Poll;
+        let old = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (current, mut peer) = pair();
+        let socket = ClassicSocket::new(old.as_raw_fd(), (1, 1)).unwrap();
+        let mut bytes = [0; 32];
+        assert!(
+            std::future::poll_fn(|cx| {
+                Poll::Ready(
+                    socket
+                        .poll_read_input(cx, true, Nonowning::accept)
+                        .is_pending(),
+                )
+            })
+            .await
+        );
+        socket.replace(current.as_raw_fd(), (1, 1)).unwrap();
+        socket.prepare_read_interest().unwrap();
+        if let Some(wake) = socket.set_read_interest(true, false) {
+            wake.wake();
+        }
+        // Lending the input after SETOPTS must retain its admitted phase.
+        let _selection = socket.retain_current_input();
+        peer.write_all(b"fresh").unwrap();
+        let length = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            std::future::poll_fn(|cx| socket.poll_read_when(cx, &mut bytes, true)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&bytes[..length], b"fresh");
+        if let Some(wake) = socket.set_read_interest(false, false) {
+            wake.wake();
+        }
+        peer.write_all(b"retained").unwrap();
+        let observed = socket.selection.lock().unwrap().read.clone();
+        let SocketReadiness::Prebound(observe) = observed.as_ref() else {
+            panic!("the current donor uses independent readiness");
+        };
+        drop(
+            tokio::time::timeout(std::time::Duration::from_secs(2), observe.readable())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                std::future::poll_fn(|cx| socket.poll_read_when(cx, &mut bytes, true)),
+            )
+            .await
+            .is_err()
+        );
+        let _old_ready = std::net::TcpStream::connect(old.local_addr().unwrap()).unwrap();
+        let length = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            std::future::poll_fn(|cx| socket.poll_read_when(cx, &mut bytes, true)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&bytes[..length], b"retained");
     }
 }

@@ -4643,13 +4643,23 @@ fn tcp_setopt_active_from_original(
         // inet_set_opts retains intent in every role, but selects TCP input
         // only on an active-mode change in CONNECTED. FDOPEN alone must not
         // turn a listener's stored active=true into a fresh read selection.
-        let admit_reader = connected && mode.is_active() && mode != current;
+        // OTP compares the driver's active kind, not its multi packet count.
+        // Extending an existing Multi budget does not select a replacement fd.
+        let selection_changed = std::mem::discriminant(&mode) != std::mem::discriminant(&current);
+        let admit_reader = connected && mode.is_active() && selection_changed;
+        if connected && selection_changed {
+            inner
+                .socket_fd
+                .prepare_read_interest()
+                .map_err(|error| classic_error_atom(&error))?;
+        }
         if delivery.is_none() && (!admit_reader || owner.is_none()) {
             socket
                 .with_value(|state| state.set_unregistered_active(mode))
                 .map_err(|_| atom_einval())?;
         }
         if let Some(owner) = owner {
+            let mut reader = None;
             if let Some(delivery) = delivery {
                 if !deliveries.arm(delivery, mode, owner.clone(), None) {
                     return Err(atom_einval());
@@ -4677,7 +4687,26 @@ fn tcp_setopt_active_from_original(
                         deliveries.deregister(delivery);
                         atom_einval()
                     })?;
-                spawn_socket_reader(inner, tx, deliveries.waker(), &handle);
+                reader = Some((tx, handle));
+            }
+            if connected && selection_changed {
+                let wake = {
+                    let role = inner.role.lock().expect("TCP role mutex poisoned");
+                    (*role == crate::resource::TcpRole::Connected)
+                        .then(|| {
+                            inner.socket_fd.set_read_interest(
+                                mode.is_active(),
+                                current == ActiveMode::Passive && mode != ActiveMode::True,
+                            )
+                        })
+                        .flatten()
+                };
+                if let Some(wake) = wake {
+                    wake.wake();
+                }
+            }
+            if let Some((tx, handle)) = reader {
+                spawn_socket_reader(inner.clone(), tx, deliveries.waker(), &handle);
             }
             if notify_passive {
                 if let Some(slot) = passive.as_mut() {
