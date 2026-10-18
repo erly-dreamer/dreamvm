@@ -546,7 +546,7 @@ impl DistClient {
                     epmd_address: self.epmd_addr,
                     net_ticktime: self.net_ticktime,
                     tick_intensity: self.tick_intensity,
-                    dynamic_name_admission: dynamic_name_admission.clone(),
+                    dynamic_name_admission,
                     ..ConnectOptions::default()
                 };
                 DistTransport::plain(
@@ -561,7 +561,7 @@ impl DistClient {
                     net_ticktime: self.net_ticktime,
                     tick_intensity: self.tick_intensity,
                     tls: tls.build_client()?,
-                    dynamic_name_admission: dynamic_name_admission.clone(),
+                    dynamic_name_admission,
                     ..TlsConnectOptions::default()
                 };
                 DistTransport::tls(
@@ -628,27 +628,21 @@ impl DistClient {
     ) -> Result<PeerConnection, DistError> {
         let (dynamic_name_admission, pending) = self.dynamic_name_admission();
         let (cookie, handshake_timeout) = self.cookie_for(peer_node).await?;
-        let options_no_epmd = ConnectOptions {
-            handshake_timeout,
-            epmd_address: self.epmd_addr,
-            net_ticktime: self.net_ticktime,
-            tick_intensity: self.tick_intensity,
-            dynamic_name_admission: dynamic_name_admission.clone(),
-            ..ConnectOptions::default()
-        };
-
         let conn: DistTransport = match &self.tls {
-            None => DistTransport::plain(
-                connect_at(
-                    peer_addr,
-                    &self.identity,
-                    peer_node,
-                    &cookie,
-                    &options_no_epmd,
+            None => {
+                let options = ConnectOptions {
+                    handshake_timeout,
+                    epmd_address: self.epmd_addr,
+                    net_ticktime: self.net_ticktime,
+                    tick_intensity: self.tick_intensity,
+                    dynamic_name_admission,
+                    ..ConnectOptions::default()
+                };
+                DistTransport::plain(
+                    connect_at(peer_addr, &self.identity, peer_node, &cookie, &options).await?,
+                    Arc::clone(&self.io_accounting),
                 )
-                .await?,
-                Arc::clone(&self.io_accounting),
-            ),
+            }
             Some(tls) => {
                 let tls_options = TlsConnectOptions {
                     handshake_timeout,
@@ -656,7 +650,7 @@ impl DistClient {
                     net_ticktime: self.net_ticktime,
                     tick_intensity: self.tick_intensity,
                     tls: tls.build_client()?,
-                    dynamic_name_admission: dynamic_name_admission.clone(),
+                    dynamic_name_admission,
                     ..TlsConnectOptions::default()
                 };
                 DistTransport::tls(
