@@ -75,8 +75,6 @@ callback-ancestry-walk = ["beam"]
 native-caller-reverse = ["beam"]
 # Private real-BEAM Jiffy [return_maps] consumer for canonical map sorting.
 canonical-map-sort-consumer = ["beam", "dreamvm-test-harness/runtime"]
-# Private direct-crate candidate for lazy receive-trace runtime fallback.
-selected-receive-lazy-runtime = ["beam"]
 # Private complete-consumer process-info collection policy; no forwarding.
 process-info-selected-fields = ["beam"]
 # Private ordinary-library real-BEAM process-info consumer.

@@ -66482,9 +66482,7 @@ impl ProcessKernel {
         context: Option<&crate::selected_tracer_event::SelectedTracerEventContext>,
         scheduler_id: Option<u32>,
     ) -> SelectedReceiveTraceService {
-        #[cfg(feature = "selected-receive-lazy-runtime")]
         let pending_batch = self.pending_selected_receive_traces.contains_key(target);
-        #[cfg(feature = "selected-receive-lazy-runtime")]
         if !pending_batch
             && !self
                 .with_resident(
@@ -66496,9 +66494,6 @@ impl ProcessKernel {
             return SelectedReceiveTraceService::None;
         }
 
-        #[cfg(not(feature = "selected-receive-lazy-runtime"))]
-        let runtime = self.selected_tracer_runtime();
-        #[cfg(feature = "selected-receive-lazy-runtime")]
         let runtime = if context.is_none() || scheduler_id.is_none() {
             self.selected_tracer_runtime()
         } else {
@@ -66513,20 +66508,7 @@ impl ProcessKernel {
         if filtering && context.is_none() {
             return SelectedReceiveTraceService::Pending;
         }
-        #[cfg(not(feature = "selected-receive-lazy-runtime"))]
-        let pending_batch = self.pending_selected_receive_traces.contains_key(target);
         if !pending_batch || filtering {
-            #[cfg(not(feature = "selected-receive-lazy-runtime"))]
-            if !self
-                .with_resident(
-                    target,
-                    dreamvm_process::Process::has_selected_receive_trace_holder,
-                )
-                .unwrap_or(false)
-            {
-                return self.advance_selected_receive_trace_batch(target, port_table, context);
-            }
-            #[cfg(feature = "selected-receive-lazy-runtime")]
             if filtering
                 && !self
                     .with_resident(
