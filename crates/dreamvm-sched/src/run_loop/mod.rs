@@ -13609,66 +13609,226 @@ mod suspended_signal_service_tests {
     }
 
     fn deferred_system_gc_freezes_arrivals_and_retires_for_a_direct_kill_on_stack() {
-        use dreamvm_trace::registry::{SelectedTraceDestination, SelectedTraceeAssociation, SelectedTraceePublication};
+        use dreamvm_trace::registry::{
+            SelectedTraceDestination, SelectedTraceeAssociation, SelectedTraceePublication,
+        };
         let mut sched = new_scheduler();
         let target = park_receiver(&mut sched, "deferred_gc_target");
         let requester = sched.test_admit_resident(SpawnOpts::default());
         let state_plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
             let item = builder.small(7)?;
-            let mut state = builder.nil()?;
-            for _ in 0..512 { state = builder.cons(item, state)?; }
+            // A wide State needs multiple document-work slices without one
+            // cursor-capacity admission for every level of a deep cons chain.
+            let state = builder.tuple(&[item; 512])?;
             builder.select_result(state)
-        }).unwrap();
-        let (state, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(sched.kernel.state().term_domain_lease(), state_plan, |_| -> Result<AtomIndex, std::convert::Infallible> { unreachable!() }).unwrap();
+        })
+        .unwrap();
+        let (state, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            sched.kernel.state().term_domain_lease(),
+            state_plan,
+            |_| -> Result<AtomIndex, std::convert::Infallible> { unreachable!() },
+        )
+        .unwrap();
         assert!(!incident);
         {
             let mut registry = sched.env.vm_registries.trace.write().unwrap();
             let reservation = registry.reserve_selected_tracee(0, 1).unwrap();
-            registry.publish_selected_tracee(&reservation, target.clone(), SelectedTraceePublication::Set {
-                flags: dreamvm_trace::flags::TRACE_GC,
-                association: SelectedTraceeAssociation::Direct(SelectedTraceDestination::Module { module: Atom::known("unloaded_gc_tracer"), state }),
-            }).unwrap();
+            registry
+                .publish_selected_tracee(
+                    &reservation,
+                    target.clone(),
+                    SelectedTraceePublication::Set {
+                        flags: dreamvm_trace::flags::TRACE_GC,
+                        association: SelectedTraceeAssociation::Direct(
+                            SelectedTraceDestination::Module {
+                                module: Atom::known("unloaded_gc_tracer"),
+                                state,
+                            },
+                        ),
+                    },
+                )
+                .unwrap();
         }
-        sched.test_with_resident_mut_preserving_membership(&target, |process| {
-            process.flags.max_heap_size = Some(1);
-            process.flags.max_heap_size_kill = true;
-            process.flags.max_heap_size_error_logger = false;
-        }).unwrap();
-        let route = sched.kernel.state().prepare_resident_delivery_route(&target).unwrap().unwrap();
-        let roles = dreamvm_term::OwnedTermCohort::new(vec![OwnedTerm::portable_small(42).unwrap()]).unwrap();
-        let delivery = route.prepare_system_task(roles, requester.clone(), SystemTaskKind::GarbageCollect { mode: GcRequest::Major }, None).unwrap();
-        assert!(sched.kernel.with_resident_owner(|owner| dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)).unwrap());
+        sched
+            .test_with_resident_mut_preserving_membership(&target, |process| {
+                process.flags.trace_flags |= dreamvm_trace::flags::TRACE_GC;
+                process.flags.max_heap_size = Some(1);
+                process.flags.max_heap_size_kill = true;
+                process.flags.max_heap_size_error_logger = false;
+            })
+            .unwrap();
+        let route = sched
+            .kernel
+            .state()
+            .prepare_resident_delivery_route(&target)
+            .unwrap()
+            .unwrap();
+        let roles =
+            dreamvm_term::OwnedTermCohort::new(vec![OwnedTerm::portable_small(42).unwrap()]).unwrap();
+        let delivery = route
+            .prepare_system_task(
+                roles,
+                requester.clone(),
+                SystemTaskKind::GarbageCollect {
+                    mode: GcRequest::Major,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(
+            sched
+                .kernel
+                .with_resident_owner(
+                    |owner| dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                )
+                .unwrap()
+        );
         let _ = sched.kernel.drain_selected_resident_staging(&target, None);
-        let _ = sched.kernel.drain_selected_signals_with_progress(&target, &mut sched.io.port_table, &sched.env.socket_delivery_registry, &mut false);
+        let _ = sched.kernel.drain_selected_signals_with_progress(
+            &target,
+            &mut sched.io.port_table,
+            &sched.env.socket_delivery_registry,
+            &mut false,
+        );
         let completed_before = sched.env.vm_registries.gc_accounting.totals();
         let mut held = false;
         for _ in 0..OBSERVATION_BUDGET {
-            assert!(sched.kernel.collect_parked_beam_process(&target, GcRequest::Major, &mut sched.io.port_table).unwrap().is_none());
+            let outcome = sched
+                .kernel
+                .collect_parked_beam_process(&target, GcRequest::Major, &mut sched.io.port_table)
+                .unwrap();
+            assert!(
+                outcome.is_none(),
+                "the budgeted tracer must retain the collection before completion: {:?}",
+                outcome
+                    .as_ref()
+                    .map(|(reds, kill, incident)| (*reds, *kill, incident.is_some()))
+            );
             held = sched.kernel.with_beam_task(&target, |task| {
-                matches!(task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()), Some(PendingGc::SystemTask(pending)) if matches!(pending.phase, Some(PendingSystemTaskGcPhase::Max(_))) && pending.trace.as_ref().and_then(|trace| trace.prepared.as_ref()).is_some_and(|trace| trace.cursor < trace.events.len()))
-            }).unwrap();
-            if held { break; }
+                        matches!(task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()), Some(PendingGc::SystemTask(pending)) if matches!(pending.phase, Some(PendingSystemTaskGcPhase::Max(_))) && pending.trace.as_ref().and_then(|trace| trace.prepared.as_ref()).is_some_and(|trace| trace.cursor < trace.events.len()))
+                    }).unwrap();
+            if held {
+                break;
+            }
         }
-        assert!(held, "the actual max edge retains its original preparation budget refusal");
+        let position = sched.kernel.with_beam_task(&target, |task| {
+            match task
+                .pending_post_dispatch_gc
+                .as_ref()
+                .and_then(|seat| seat[0].as_ref())
+            {
+                Some(PendingGc::SystemTask(pending)) => (
+                    match pending.phase.as_ref() {
+                        Some(PendingSystemTaskGcPhase::CaptureStart(_)) => "capture",
+                        Some(PendingSystemTaskGcPhase::Start(_)) => "start",
+                        Some(PendingSystemTaskGcPhase::Admission(_)) => "admission",
+                        Some(PendingSystemTaskGcPhase::Max(_)) => "max",
+                        Some(PendingSystemTaskGcPhase::MinorEnd(_)) => "minor_end",
+                        Some(PendingSystemTaskGcPhase::MajorStart(_)) => "major_start",
+                        Some(PendingSystemTaskGcPhase::Completed { .. }) => "completed",
+                        Some(PendingSystemTaskGcPhase::Refused) => "refused",
+                        Some(PendingSystemTaskGcPhase::Cancelled) => "cancelled",
+                        None => "withdrawn",
+                    },
+                    pending
+                        .trace
+                        .as_ref()
+                        .and_then(|trace| trace.prepared.as_ref())
+                        .map(|trace| (trace.cursor, trace.events.len(), trace.work_charged)),
+                ),
+                _ => ("absent", None),
+            }
+        });
+        assert!(
+            held,
+            "the actual max edge retains its original preparation budget refusal: {position:?}"
+        );
         assert!(sched.kernel.gc_source_is_frozen(&target));
-        assert_eq!(sched.env.vm_registries.gc_accounting.totals(), completed_before);
-        let message = dreamvm_process::ResidentStagedMessage::try_from_selected_system_payload(OwnedTerm::portable_atom(Atom::known("late_message")), dreamvm_resources::SelectedMessageFrom::Atom(Atom::known("test_driver"))).unwrap();
-        let delivery = sched.kernel.state().prepare_resident_delivery_route(&target).unwrap().unwrap().prepare_user_message(message).unwrap();
-        assert!(sched.kernel.with_resident_owner(|owner| dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)).unwrap());
-        assert!(matches!(sched.kernel.drain_selected_resident_staging(&target, None), crate::process_kernel::ResidentStagedDrainOutcome::Parked));
-        assert_eq!(sched.kernel.with_resident(&target, |process| process.inbox.message_len()), Some(0));
+        assert_eq!(
+            sched.env.vm_registries.gc_accounting.totals(),
+            completed_before
+        );
+        let message = dreamvm_process::ResidentStagedMessage::try_from_selected_system_payload(
+            OwnedTerm::portable_atom(Atom::known("late_message")),
+            dreamvm_resources::SelectedMessageFrom::Atom(Atom::known("test_driver")),
+        )
+        .unwrap();
+        let delivery = sched
+            .kernel
+            .state()
+            .prepare_resident_delivery_route(&target)
+            .unwrap()
+            .unwrap()
+            .prepare_user_message(message)
+            .unwrap();
+        assert!(
+            sched
+                .kernel
+                .with_resident_owner(
+                    |owner| dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                )
+                .unwrap()
+        );
+        assert!(matches!(
+            sched.kernel.drain_selected_resident_staging(&target, None),
+            crate::process_kernel::ResidentStagedDrainOutcome::Parked
+        ));
+        assert_eq!(
+            sched
+                .kernel
+                .with_resident(&target, |process| process.inbox.message_len()),
+            Some(0)
+        );
         assert!(sched.kernel.resident_has_staged_ingress(&target));
-        let recipe = dreamvm_process::ResidentSignalPublicationRecipe::selected_local_exit(requester.clone(), dreamvm_process::SelectedInboundDistExitReasonKind::Kill, Vec::new(), None, false).unwrap();
-        let delivery = sched.kernel.state().prepare_resident_delivery_route(&target).unwrap().unwrap().prepare_signal_recipe(recipe).unwrap();
-        assert!(sched.kernel.with_resident_owner(|owner| dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)).unwrap());
-        assert!(sched.kernel.resident_has_staged_high_priority_signal(&target));
+        let recipe = dreamvm_process::ResidentSignalPublicationRecipe::selected_local_exit(
+            requester.clone(),
+            dreamvm_process::SelectedInboundDistExitReasonKind::Kill,
+            Vec::new(),
+            None,
+            false,
+        )
+        .unwrap();
+        let delivery = sched
+            .kernel
+            .state()
+            .prepare_resident_delivery_route(&target)
+            .unwrap()
+            .unwrap()
+            .prepare_signal_recipe(recipe)
+            .unwrap();
+        assert!(
+            sched
+                .kernel
+                .with_resident_owner(
+                    |owner| dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                )
+                .unwrap()
+        );
+        assert!(
+            sched
+                .kernel
+                .resident_has_staged_high_priority_signal(&target)
+        );
         let _ = sched.kernel.drain_selected_resident_staging(&target, None);
         sched.wake_for_signal(target.clone());
         sched.drain_resident_signal_wakeups();
         drive_until(&mut sched, |sched| !sched.test_contains_resident(&target));
         assert!(!sched.has_task(&target));
-        assert_eq!(sched.env.vm_registries.gc_accounting.totals(), completed_before);
-        assert!(take_mailbox(&mut sched, &requester).is_none(), "the cancelled GC never publishes a completed reply");
+        assert_eq!(
+            sched.env.vm_registries.gc_accounting.totals(),
+            completed_before
+        );
+        let reply = take_mailbox(&mut sched, &requester)
+            .expect("original terminal close answers the cancelled GC request");
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(reply).unwrap(),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(Atom::known("garbage_collect")),
+                erly_etf::Term::SmallInteger(42),
+                erly_etf::Term::Atom(Atom::known("false")),
+            ])
+        );
+        assert!(take_mailbox(&mut sched, &requester).is_none());
     }
 
     /// An untrappable exit reaching a suspended parked process tears it down

@@ -71,8 +71,19 @@ impl PreparedSelectedRelationshipTrace {
             })
     }
 
-    pub(crate) fn retire(self) -> std::thread::Result<()> {
-        let mut source = self.into_state();
+    /// Retire accepted edge sources off-loan, retaining an empty accepted
+    /// header so an admission retry cannot recapture or replay that edge.
+    pub(crate) fn retire_completed_sources(&mut self) -> std::thread::Result<()> {
+        assert_eq!(self.cursor, self.events.len());
+        let result = Self::retire_state_sources(self);
+        self.cursor = 0;
+        self.clock_modes.clear();
+        result
+    }
+
+    fn retire_state_sources(
+        source: &mut PreparedSelectedRelationshipTraceState,
+    ) -> std::thread::Result<()> {
         let mut first = None;
         for event in source.events.drain(..) {
             let retired = match event {
@@ -86,6 +97,10 @@ impl PreparedSelectedRelationshipTrace {
             &mut first,
         );
         first.map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn retire(self) -> std::thread::Result<()> {
+        Self::retire_state_sources(&mut self.into_state())
     }
 }
 

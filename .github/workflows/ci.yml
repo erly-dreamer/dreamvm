@@ -230,6 +230,7 @@ jobs:
             execution_word::region_set::storage::tests::b5_lifecycle::b5_repacked_roots_and_unreachable_writable_retire_exactly
             execution_word::region_set::storage::tests::b5_lifecycle::b5_binary_threshold_keeps_inline_values_and_exact_forced_owners_distinct
             execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners
+            execution_word::region_set::storage::tests::b5_lifecycle::deferred_collection_retains_marks_and_rejects_other_owner_or_root_coordinates
             execution_word::region_set::storage::tests::b5_lifecycle::b5_minor_promotes_only_the_previous_young_survivors_after_growth
             execution_word::region_set::storage::tests::b5_lifecycle::b5_minor_keeps_old_cold_objects_but_collects_a_fresh_import_after_growth
             execution_word::region_set::storage::tests::b5_lifecycle::b5_minor_preserves_survivor_age_after_compacting_a_dead_prefix_object

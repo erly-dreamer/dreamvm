@@ -10360,7 +10360,10 @@ impl RegionSetOwner {
     }
 
     /// Retain the original trace on admission refusal so the same collection
-    /// can resume without another reachability walk.
+    /// can resume without another reachability walk. Until the plan resumes
+    /// or is discarded, the caller must keep the source heap and its complete
+    /// root inventory quiescent. Scalar source validation does not authorize
+    /// in-place mutation between these operations.
     ///
     /// # Errors
     /// Returns original domain, root, allocation and storage refusals before
@@ -10462,6 +10465,10 @@ impl RegionSetOwner {
     }
 
     /// Consume the same original mark state after collection admission.
+    ///
+    /// The source heap and complete roots must remain quiescent from the
+    /// deferred result until this call. A fresh lexical loan may restore that
+    /// same owner; it must not mutate objects while the marks are retained.
     ///
     /// # Errors
     /// Returns the unchanged deferred plan on domain, changed-source,

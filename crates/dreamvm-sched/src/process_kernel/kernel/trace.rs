@@ -729,13 +729,17 @@ impl ProcessKernel {
                 )?,
             );
         }
-        self.advance_rootless_trace_postlease(
-            port_table,
-            event
-                .prepared
-                .as_mut()
-                .expect("a frozen edge retains its prepared cohort"),
-        )
+        let prepared = event
+            .prepared
+            .as_mut()
+            .expect("a frozen edge retains its prepared cohort");
+        let (work, publication) = self.advance_rootless_trace_postlease(port_table, prepared)?;
+        let mut first = publication.err();
+        // Routed senders and admitted port seats may own the final external
+        // source. Retire them after restoration, before an in-loan phase change
+        // drops this edge's empty accepted header.
+        retain_first_panic(prepared.retire_completed_sources(), &mut first);
+        Ok((work, first.map_or(Ok(()), Err)))
     }
 
     /// Advance only the exact task's retained source-free trace cohort.
