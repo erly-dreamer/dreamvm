@@ -601,7 +601,7 @@ handle_info({nodedown, Node}, S) ->
         end,
         S#state.appls
     ),
-    Candidates = [A || A <- NAppls, A#appl.id =:= {failover, Node}],
+    Candidates = [A || #appl{id = {failover, N}} = A <- NAppls, N =:= Node],
     NKnown = lists:delete(Node, S#state.known),
     %% Drop what the departed node told us it was running.  A stale
     %% `remote_started` entry would make `already_started_elsewhere/2` keep
