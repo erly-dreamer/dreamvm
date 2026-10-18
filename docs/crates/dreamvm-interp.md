@@ -1627,6 +1627,11 @@ selects canonical light-BIF ingress before that boundary: direct calls pay one
 entry, while external-fun, variable-apply and saved-call exports do not. The
 same registered descriptor, or exact native send intercept, selects this policy;
 custom providers retain their authored instruction and declaration costs.
+Canonical heavy BIFs use the same source-owned dispatch classification but
+have no light-BIF entry debit, including static imports. Their declared body
+and extra-work receipts remain independent. Process-dictionary declarations
+add no fixed body debit; the original holder still owns preparation, exact
+commit, refusal, replay and allocation or GC accounting.
 Stateless canonical fixed-one declarations exclude their entry baseline at the
 original once-only invocation. Higher and dynamic declarations retain their
 current work receipts and require separate pinned body accounting; light-BIF

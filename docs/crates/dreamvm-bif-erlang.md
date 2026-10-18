@@ -501,8 +501,12 @@ classifies their exact inventory `BifRef` before ordinary stateless dispatch
 and settles fixed opcodes, external calls, and dynamic direct-MFA calls through
 the process-owned resident holder. Structured table extensions do not acquire
 that private classification. The same canonical row supplies the sole BIF
-reduction cost. OTP implements these process-owned operations in
-`erts/emulator/beam/erl_process_dict.c`.
+reduction cost. The dictionary declarations add no fixed body debit:
+OTP's `erts/emulator/beam/erl_process_dict.c` owns no such reduction bump.
+The resident commit still charges that exact declaration once, independently
+of instruction entry and allocation or GC work. `put/2` and `erase/1` use
+OTP's heavy-BIF export entry; other dictionary calls retain their original
+light-BIF or inline entry behavior.
 
 The no-probe dynamic-tracing propagation pair is also lexical in the selected
 composition. `erlang:dt_spread_tag/1` accepts `true` or `false` and returns the

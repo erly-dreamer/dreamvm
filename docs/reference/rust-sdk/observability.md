@@ -31,6 +31,11 @@ These fields describe the BEAM-visible process. In particular, `memory`,
 `heap_size`, and `stack_size` cover VM-managed storage. They do not include
 memory owned by the Rust service, its async task, or its OS thread.
 
+`reductions` includes BEAM call entry and completed body work. Dictionary
+operations add no fixed body surcharge. Their entry follows the actual call
+route: an ordinary direct light BIF pays its entry, while a heavy BIF or an
+indirect BIF export call does not. Allocation and GC work remain visible.
+
 A native process has no useful BEAM instruction pointer while its Rust body is
 running, so `current_function` may be `undefined`. A plain native body starts
 with an empty process dictionary. Hosted services and supervisors have their

@@ -2889,7 +2889,7 @@ fn selected_pdict_misroute<'call>(
 /// `erts/emulator/beam/erl_process_dict.c` `get_0`.
 /// Selected lexical registration for `erlang:get/0`.
 
-#[dreamvm_bif_macro::bif(module = "erlang", name = "get", arity = 0, cost = 1)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "get", arity = 0, cost = 0)]
 pub fn bif_get_0_selected<'call>(
     call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
@@ -2903,7 +2903,7 @@ pub fn bif_get_0_selected<'call>(
 /// OTP source: `erts/emulator/beam/erl_process_dict.c` `get_1`.
 /// Selected lexical registration for `erlang:get/1`.
 
-#[dreamvm_bif_macro::bif(module = "erlang", name = "get", arity = 1, cost = 1)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "get", arity = 1, cost = 0)]
 pub fn bif_get_1_selected<'call>(
     call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
@@ -2917,7 +2917,7 @@ pub fn bif_get_1_selected<'call>(
 /// `erts/emulator/beam/erl_process_dict.c` `put_2`.
 /// Selected lexical registration for `erlang:put/2`.
 
-#[dreamvm_bif_macro::bif(module = "erlang", name = "put", arity = 2, cost = 1)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "put", arity = 2, cost = 0)]
 pub fn bif_put_2_selected<'call>(
     call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
@@ -2931,7 +2931,7 @@ pub fn bif_put_2_selected<'call>(
 /// `erts/emulator/beam/erl_process_dict.c` `erase_0`.
 /// Selected lexical registration for `erlang:erase/0`.
 
-#[dreamvm_bif_macro::bif(module = "erlang", name = "erase", arity = 0, cost = 1)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "erase", arity = 0, cost = 0)]
 pub fn bif_erase_0_selected<'call>(
     call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
@@ -2945,7 +2945,7 @@ pub fn bif_erase_0_selected<'call>(
 /// OTP source: `erts/emulator/beam/erl_process_dict.c` `erase_1`.
 /// Selected lexical registration for `erlang:erase/1`.
 
-#[dreamvm_bif_macro::bif(module = "erlang", name = "erase", arity = 1, cost = 1)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "erase", arity = 1, cost = 0)]
 pub fn bif_erase_1_selected<'call>(
     call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
@@ -2959,7 +2959,7 @@ pub fn bif_erase_1_selected<'call>(
 /// `erts/emulator/beam/erl_process_dict.c` `get_keys_0`.
 /// Selected lexical registration for `erlang:get_keys/0`.
 
-#[dreamvm_bif_macro::bif(module = "erlang", name = "get_keys", arity = 0, cost = 1)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "get_keys", arity = 0, cost = 0)]
 pub fn bif_get_keys_0_selected<'call>(
     call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
@@ -2973,7 +2973,7 @@ pub fn bif_get_keys_0_selected<'call>(
 /// `erts/emulator/beam/erl_process_dict.c` `get_keys_1`.
 /// Selected lexical registration for `erlang:get_keys/1`.
 
-#[dreamvm_bif_macro::bif(module = "erlang", name = "get_keys", arity = 1, cost = 1)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "get_keys", arity = 1, cost = 0)]
 pub fn bif_get_keys_1_selected<'call>(
     call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,

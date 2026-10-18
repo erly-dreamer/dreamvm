@@ -15164,7 +15164,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
-    /// Select only the entry debit of an already named canonical light BIF.
+    /// Select only the entry debit of an already named canonical BIF.
     /// This pure peek admits no callable generation, load, callback or effect.
     /// Actual dispatch retains all of its ordinary validation and errors.
     fn selected_instruction_cost(
@@ -15201,9 +15201,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             instruction,
             Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
         );
-        if direct && self.process.save_calls_depth.is_none() {
-            return ordinary;
-        }
         let target = self
             .process
             .resident_stateless_bif
@@ -15253,10 +15250,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 _ => None,
             });
-        if target == Some(dreamvm_bif_erlang::SavedCallDispatch::Ordinary) {
-            0
-        } else {
-            ordinary
+        match target {
+            // OTP's hbif export entry has no light-BIF checkpoint, including
+            // a static import. The registered body still owns all its work.
+            Some(dreamvm_bif_erlang::SavedCallDispatch::Heavy) => 0,
+            Some(dreamvm_bif_erlang::SavedCallDispatch::Ordinary)
+                if !direct || self.process.save_calls_depth.is_some() =>
+            {
+                0
+            }
+            _ => ordinary,
         }
     }
 
