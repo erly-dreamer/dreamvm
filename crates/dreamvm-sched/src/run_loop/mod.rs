@@ -13560,10 +13560,17 @@ mod suspended_signal_service_tests {
 
     #[test]
     fn deferred_system_gc_freezes_arrivals_and_retires_for_a_direct_kill() {
-        on_beam_stack(deferred_system_gc_freezes_arrivals_and_retires_for_a_direct_kill_on_stack);
+        on_beam_stack(|| {
+            deferred_gc_freezes_arrivals_and_retires_for_a_direct_kill_on_stack(false)
+        });
     }
 
-    fn deferred_system_gc_freezes_arrivals_and_retires_for_a_direct_kill_on_stack() {
+    #[test]
+    fn deferred_running_gc_progresses_freezes_arrivals_and_retires_for_a_direct_kill() {
+        on_beam_stack(|| deferred_gc_freezes_arrivals_and_retires_for_a_direct_kill_on_stack(true));
+    }
+
+    fn deferred_gc_freezes_arrivals_and_retires_for_a_direct_kill_on_stack(running: bool) {
         use dreamvm_trace::registry::{
             SelectedTraceDestination, SelectedTraceeAssociation, SelectedTraceePublication,
         };
@@ -13610,58 +13617,93 @@ mod suspended_signal_service_tests {
                 process.flags.max_heap_size = Some(1);
                 process.flags.max_heap_size_kill = true;
                 process.flags.max_heap_size_error_logger = false;
+                if running {
+                    process.request_gc(GcRequest::Major);
+                }
             })
             .unwrap();
-        let route = sched
-            .kernel
-            .state()
-            .prepare_resident_delivery_route(&target)
-            .unwrap()
-            .unwrap();
-        let roles =
-            dreamvm_term::OwnedTermCohort::new(vec![OwnedTerm::portable_small(42).unwrap()]).unwrap();
-        let delivery = route
-            .prepare_system_task(
-                roles,
-                requester.clone(),
-                SystemTaskKind::GarbageCollect {
-                    mode: GcRequest::Major,
-                },
-                None,
-            )
-            .unwrap();
-        assert!(
-            sched
+        if running {
+            // Drive the real receiver's original waiting outcome through the
+            // running slot-boundary collector, without a system-task request.
+            sched.wake_for_signal(target.clone());
+            sched.drain_resident_signal_wakeups();
+        } else {
+            let route = sched
                 .kernel
-                .with_resident_owner(
-                    |owner| dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
-                )
+                .state()
+                .prepare_resident_delivery_route(&target)
                 .unwrap()
-        );
-        let _ = sched.kernel.drain_selected_resident_staging(&target, None);
-        let _ = sched.kernel.drain_selected_signals_with_progress(
-            &target,
-            &mut sched.io.port_table,
-            &sched.env.socket_delivery_registry,
-            &mut false,
-        );
+                .unwrap();
+            let roles =
+                dreamvm_term::OwnedTermCohort::new(vec![OwnedTerm::portable_small(42).unwrap()])
+                    .unwrap();
+            let delivery = route
+                .prepare_system_task(
+                    roles,
+                    requester.clone(),
+                    SystemTaskKind::GarbageCollect {
+                        mode: GcRequest::Major,
+                    },
+                    None,
+                )
+                .unwrap();
+            assert!(
+                sched
+                    .kernel
+                    .with_resident_owner(|owner| {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                    })
+                    .unwrap()
+            );
+            let _ = sched.kernel.drain_selected_resident_staging(&target, None);
+            let _ = sched.kernel.drain_selected_signals_with_progress(
+                &target,
+                &mut sched.io.port_table,
+                &sched.env.socket_delivery_registry,
+                &mut false,
+            );
+        }
         let completed_before = sched.env.vm_registries.gc_accounting.totals();
         let mut held = false;
         for _ in 0..OBSERVATION_BUDGET {
-            let outcome = sched
+            if running {
+                let _ = sched.run_one();
+            } else {
+                let outcome = sched
+                    .kernel
+                    .collect_parked_beam_process(
+                        &target,
+                        GcRequest::Major,
+                        &mut sched.io.port_table,
+                    )
+                    .unwrap();
+                assert!(
+                    outcome.is_none(),
+                    "the budgeted tracer retains the original collection"
+                );
+            }
+            held = sched
                 .kernel
-                .collect_parked_beam_process(&target, GcRequest::Major, &mut sched.io.port_table)
-                .unwrap();
-            assert!(
-                outcome.is_none(),
-                "the budgeted tracer must retain the collection before completion: {:?}",
-                outcome
-                    .as_ref()
-                    .map(|(reds, kill, incident)| (*reds, *kill, incident.is_some()))
-            );
-            held = sched.kernel.with_beam_task(&target, |task| {
-                        matches!(task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()), Some(PendingGc::SystemTask(pending)) if matches!(pending.phase, Some(PendingSelectedGcPhase::Max(_))) && pending.trace.as_ref().and_then(|trace| trace.prepared.as_ref()).is_some_and(|trace| trace.cursor < trace.events.len()))
-                    }).unwrap();
+                .with_beam_task(&target, |task| {
+                    let pending = task.pending_post_dispatch_gc.as_ref()?.first()?.as_ref()?;
+                    let (phase, trace) = match pending {
+                        PendingGc::SystemTask(pending) => (&pending.phase, &pending.trace),
+                        PendingGc::PostDispatch(pending) => match pending.state.as_ref()? {
+                            PendingPostDispatchGcState::BeforeCollection {
+                                phase, trace, ..
+                            } => (phase, trace),
+                        },
+                    };
+                    Some(
+                        matches!(phase, Some(PendingSelectedGcPhase::Max(_)))
+                            && trace
+                                .as_ref()
+                                .and_then(|trace| trace.prepared.as_ref())
+                                .is_some_and(|trace| trace.cursor < trace.events.len()),
+                    )
+                })
+                .flatten()
+                .unwrap_or(false);
             if held {
                 break;
             }
@@ -13691,6 +13733,25 @@ mod suspended_signal_service_tests {
                         .and_then(|trace| trace.prepared.as_ref())
                         .map(|trace| (trace.cursor, trace.events.len(), trace.work_charged)),
                 ),
+                Some(PendingGc::PostDispatch(pending)) => match pending.state.as_ref() {
+                    Some(PendingPostDispatchGcState::BeforeCollection { phase, trace, .. }) => (
+                        match phase {
+                            Some(PendingSelectedGcPhase::CaptureStart(_)) => "running_capture",
+                            Some(PendingSelectedGcPhase::Start(_)) => "running_start",
+                            Some(PendingSelectedGcPhase::Admission(_)) => "running_admission",
+                            Some(PendingSelectedGcPhase::Max(_)) => "running_max",
+                            Some(PendingSelectedGcPhase::MinorEnd(_)) => "running_minor_end",
+                            Some(PendingSelectedGcPhase::MajorStart(_)) => "running_major_start",
+                            Some(PendingSelectedGcPhase::Cancelled) => "running_cancelled",
+                            _ => "running_terminal",
+                        },
+                        trace
+                            .as_ref()
+                            .and_then(|trace| trace.prepared.as_ref())
+                            .map(|trace| (trace.cursor, trace.events.len(), trace.work_charged)),
+                    ),
+                    None => ("running_withdrawn", None),
+                },
                 _ => ("absent", None),
             }
         });
@@ -13719,9 +13780,9 @@ mod suspended_signal_service_tests {
         assert!(
             sched
                 .kernel
-                .with_resident_owner(
-                    |owner| dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
-                )
+                .with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                })
                 .unwrap()
         );
         assert!(matches!(
@@ -13754,9 +13815,9 @@ mod suspended_signal_service_tests {
         assert!(
             sched
                 .kernel
-                .with_resident_owner(
-                    |owner| dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
-                )
+                .with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                })
                 .unwrap()
         );
         assert!(
@@ -13773,16 +13834,18 @@ mod suspended_signal_service_tests {
             sched.env.vm_registries.gc_accounting.totals(),
             completed_before
         );
-        let reply = take_mailbox(&mut sched, &requester)
-            .expect("original terminal close answers the cancelled GC request");
-        assert_eq!(
-            dreamvm_etf::owned_to_etf(reply).unwrap(),
-            erly_etf::Term::Tuple(vec![
-                erly_etf::Term::Atom(Atom::known("garbage_collect")),
-                erly_etf::Term::SmallInteger(42),
-                erly_etf::Term::Atom(Atom::known("false")),
-            ])
-        );
+        if !running {
+            let reply = take_mailbox(&mut sched, &requester)
+                .expect("original terminal close answers the cancelled GC request");
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(reply).unwrap(),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(Atom::known("garbage_collect")),
+                    erly_etf::Term::SmallInteger(42),
+                    erly_etf::Term::Atom(Atom::known("false")),
+                ])
+            );
+        }
         assert!(take_mailbox(&mut sched, &requester).is_none());
     }
 
