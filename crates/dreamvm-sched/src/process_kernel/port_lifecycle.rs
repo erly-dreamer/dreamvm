@@ -235,8 +235,8 @@ impl PreparedSelectedPortCloseTrace {
         port: &dreamvm_term::Port,
         class: dreamvm_trace::registry::SelectedPortTraceClass,
     ) -> Result<Self, Option<Self>> {
-        let domain = table.identity_domain().clone();
-        let identity = dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain)
+        let domain = table.identity_domain();
+        let identity = dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, domain)
             .ok_or(None)?;
         let mut storage = Vec::new();
         storage.try_reserve_exact(1).map_err(|_| None)?;
@@ -265,7 +265,7 @@ impl PreparedSelectedPortCloseTrace {
             control_schedule: None,
         });
         let mut prepared = Self { storage };
-        match sessions.selected_port_trace_routes(&identity, &domain, class) {
+        match sessions.selected_port_trace_routes(&identity, domain, class) {
             Ok(routes) => prepared.storage[0].routes = Some(routes),
             Err(_) => return Err(Some(prepared)),
         }
@@ -571,14 +571,14 @@ impl PreparedSelectedPortCloseTrace {
         scheduler_id: u32,
         port_senders: Option<&[dreamvm_node_substrate::HostOpSender]>,
     ) -> Result<(), ()> {
-        let domain = table.identity_domain().clone();
+        let domain = table.identity_domain();
         let identity =
-            dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain).ok_or(())?;
+            dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, domain).ok_or(())?;
         self.storage[0].connect_receive_routes = Some(
             sessions
                 .selected_port_trace_routes(
                     &identity,
-                    &domain,
+                    domain,
                     dreamvm_trace::registry::SelectedPortTraceClass::Receive,
                 )
                 .map_err(|_| ())?,
@@ -660,13 +660,13 @@ impl PreparedSelectedPortCloseTrace {
         scheduler_id: u32,
         port_senders: Option<&[dreamvm_node_substrate::HostOpSender]>,
     ) -> Result<(), ()> {
-        let domain = table.identity_domain().clone();
+        let domain = table.identity_domain();
         let identity =
-            dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain).ok_or(())?;
+            dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, domain).ok_or(())?;
         let routes = sessions
             .selected_port_trace_routes(
                 &identity,
-                &domain,
+                domain,
                 dreamvm_trace::registry::SelectedPortTraceClass::Send,
             )
             .map_err(|_| ())?;
@@ -703,13 +703,13 @@ impl PreparedSelectedPortCloseTrace {
         scheduler_id: u32,
         port_senders: Option<&[dreamvm_node_substrate::HostOpSender]>,
     ) -> Result<(), ()> {
-        let domain = table.identity_domain().clone();
+        let domain = table.identity_domain();
         let identity =
-            dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain).ok_or(())?;
+            dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, domain).ok_or(())?;
         let routes = sessions
             .selected_port_trace_routes(
                 &identity,
-                &domain,
+                domain,
                 dreamvm_trace::registry::SelectedPortTraceClass::Send,
             )
             .map_err(|_| ())?;
