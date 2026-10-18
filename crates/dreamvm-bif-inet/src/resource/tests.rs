@@ -2843,3 +2843,41 @@ async fn revoked_output_cannot_apply_old_descriptor_error_to_replacement() {
     assert_eq!(&bytes, b"new");
     assert!(!inner.io_terminal.lock().unwrap().write_closed);
 }
+
+#[tokio::test]
+async fn revoked_output_cannot_consume_replacement_delayed_error() {
+    let (sender, _peer) = tokio::net::UnixStream::pair().unwrap();
+    let inner = SocketState::new(
+        AcceptedStream::Unix(sender),
+        None,
+        Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+    )
+    .unwrap()
+    .clone_inner();
+    let old = PendingSocketSend::admit(&inner, 3).unwrap();
+    PreparedSocketOutputClear::prepare(&inner).clear();
+    let new = PendingSocketSend::admit(&inner, 3).unwrap();
+    inner.finish_io_error(
+        IoDirection::Read,
+        std::io::ErrorKind::ConnectionReset.into(),
+        IoErrorDelivery::PassiveCurrent,
+    );
+    assert_eq!(
+        inner.io_terminal.lock().unwrap().delayed_write,
+        Some(TerminalReason::Closed)
+    );
+    assert!(!old.preflight(&inner).unwrap());
+    assert_eq!(
+        inner.io_terminal.lock().unwrap().delayed_write,
+        Some(TerminalReason::Closed)
+    );
+    assert_eq!(
+        new.preflight(&inner).unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    assert!(inner.io_terminal.lock().unwrap().delayed_write.is_none());
+    assert_eq!(
+        new.preflight(&inner).unwrap_err().kind(),
+        std::io::ErrorKind::NotConnected
+    );
+}

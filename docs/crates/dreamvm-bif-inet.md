@@ -2138,7 +2138,8 @@ before the current role and selection loans. Revocation therefore fences
 already-ready I/O, clears the original total, and wakes both readiness and
 writer-mutex waiters without closing or taking the reusable half. Stale write
 completion and Drop cannot debit a replacement cohort or retire its selection
-and notices. Empty-output notices retire once; a deferred shutdown remains in
+and notices. Post-mutex preflight uses that same loan, so an old waiter cannot
+consume the replacement cohort's delayed terminal error. Empty-output notices retire once; a deferred shutdown remains in
 its original history, as tcp_clear_output does not execute tcp_shutdown_async.
 This checkpoint prepares that disposition but does not yet join the original
 CONNECT timeout or result-publication activation frontier.

@@ -571,6 +571,20 @@ impl PendingSocketSend {
         publish_output_drain(notices.0, notices.1, notices.2);
         true
     }
+    fn preflight(&self, inner: &SocketInner) -> Result<bool, std::io::Error> {
+        let history = self
+            .stats
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !Arc::ptr_eq(&history.output_cohort, &self.cohort) {
+            return Ok(false);
+        }
+        inner.preflight_io(IoDirection::Write)?;
+        drop(history);
+        Ok(true)
+    }
+
     fn failed(&self, inner: &SocketInner, error: std::io::Error) -> Result<(), std::io::Error> {
         let history = self
             .stats
@@ -747,15 +761,8 @@ fn socket_send_command(
             () = cohort.cancelled() => return Ok(()),
             () = socket_closed_signal(&inner) => return if cohort.is_revoked() { Ok(()) } else { Err(socket_closed_error()) },
         };
-        if cohort.is_revoked() {
+        if !pending.preflight(&inner)? {
             return Ok(());
-        }
-        if let Err(error) = inner.preflight_io(IoDirection::Write) {
-            return if cohort.is_revoked() {
-                Ok(())
-            } else {
-                Err(error)
-            };
         }
         let Some(half) = wh.as_ref() else {
             return Err(std::io::Error::new(
