@@ -821,15 +821,15 @@ noise. Keep the concrete-class factory and unconditional RECEIVE lookup. This
 rejects the measured optional-class implementation; it does not close the
 underlying F-0298 opportunity.
 
-**Evidence:** Measured on 2026-10-18 on an Intel Core Ultra 9 285HX running
-Linux 7.2.2. Both peers built the same owning `dreamvm-sched` release bench,
+**Evidence:** Measured on 2026-10-18 on an Intel Core Ultra 9 285HX Arch Linux
+host with `perf` 7.2.2-1. Both peers built the same owning `dreamvm-sched` release bench,
 `host_op_capture`, with default features plus `host-op-capture-bench`; the
 candidate added only the direct-crate
 `port-read-no-message-receive-snapshot` feature. The captured Cargo graph had
-384 library artifacts in each peer, with `dreamvm_sched` at opt-level 3,
-debug info 0, assertions and overflow checks disabled, `test=false`, and no
-test-observability feature. Both builds used the same 462-record compiler
-artifact capture and the same harness-free bench target.
+384 library and proc-macro artifact records in each peer, with
+`dreamvm_sched` at opt-level 3, debug info 0, assertions and overflow checks
+disabled, `test=false`, and no test-observability feature. The harness-free
+bench target and all other features matched.
 
 Each invocation ran one owning Scheduler and 1,024 four-byte big-endian
 commands to a real `/bin/cat` Port, checking every full echoed payload. The
@@ -841,13 +841,17 @@ runs, seven A/A pairs, then seven A/B pairs. The no-session row has seven A/B
 pairs; SEND combines two phases for fourteen A/B pairs. The 90 run records
 across those three phases comprise 84 measured invocations and six warmups;
 all were retained, with no timing exclusions. The host
-observer collected 312 one-second samples; no Cargo or nextest ran during the
-measurements, and recorded PSI and steal were zero. Those observations do not
-attribute the measured deltas to any host condition.
+observer collected 312 one-second samples during the extra SEND phase only.
+At recorded host checks, no Cargo or nextest process was present. Recorded
+PSI avg10 and CPU2 steal were zero; CPU2 was in powersave mode. Counters came
+directly from `perf` (`instructions`, `cycles`, and `task-clock`), without an
+RSS wrapper. These observations do not attribute the measured deltas to any
+host condition.
 
 Positive deltas mean the candidate cost more. Arm-median ratio compares the
 candidate and baseline medians; paired delta is the median of the pairwise
-percent changes. Intervals are 95% paired bootstrap intervals.
+percent changes. Intervals are 95% paired bootstrap intervals over 20,000
+resamples with seed 20261018.
 
 | Trace mode | A/B pairs | Counter | Arm-median ratio % | Paired median % | Paired 95% interval % |
 | --- | ---: | --- | ---: | ---: | ---: |
@@ -859,9 +863,10 @@ percent changes. Intervals are 95% paired bootstrap intervals.
 | SEND | 14 | task-clock | +0.3468 | +1.7343 | [-1.2340, +4.6932] |
 
 The SEND A/A paired control was +1.5716% task-clock and -0.2110% cycles; it
-is context and is not subtracted from the A/B result. The RECEIVE and
-RECEIVE-plus-`running_ports` fixture modes added during the experiment did not
-qualify against pinned OTP and were removed; they are not measured controls.
+is context and is not subtracted from the A/B result. The pinned-OTP fixture
+verification passed all 16 rows. DREAM's public Port trace path returned
+`badarg` for the added RECEIVE and RECEIVE-plus-`running_ports` requests before
+the read workload, so these modes were removed and are not measured controls.
 The supported none and SEND exact-output controls passed for both peers. No
 allocation or RSS result was collected, and none is claimed.
 
