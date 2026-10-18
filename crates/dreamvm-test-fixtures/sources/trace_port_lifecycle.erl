@@ -55,8 +55,10 @@ read_probe_loop(Port, Remaining, Sequence) ->
     true = erlang:port_command(Port, Payload),
     Trace = {trace, Port, send, {Port, {data, Payload}}, self()},
     Output = {Port, {data, Payload}},
-    Trace = receive Event -> Event after 1000 -> timeout end,
-    Output = receive Event -> Event after 1000 -> timeout end,
+    ActualTrace = receive TraceEvent -> TraceEvent after 1000 -> timeout end,
+    ActualOutput = receive OutputEvent -> OutputEvent after 1000 -> timeout end,
+    Trace = ActualTrace,
+    Output = ActualOutput,
     read_probe_loop(Port, Remaining - 1, Sequence - 1).
 
 %% The private Home proof configures tracing before spawning this real caller.
