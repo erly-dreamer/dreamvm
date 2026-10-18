@@ -1927,6 +1927,9 @@ pub struct ResidentTraceInfoSnapshot {
 pub enum ResidentIntrospectResult {
     /// The target disappeared before serving the ordered request.
     Undefined,
+    /// The suspended target has no authored debugger context for this query.
+    /// Its original suspension and execution state remain unchanged.
+    DebuggerContextUnavailable,
     /// The target served one snapshot and detached it from its process heap.
     Term(DetachedTerm),
     /// Immutable trace state containing no process word or registry handle.
@@ -1938,7 +1941,7 @@ impl ResidentIntrospectResult {
     #[must_use]
     pub fn into_detached(self) -> Option<DetachedTerm> {
         match self {
-            Self::Undefined | Self::TraceInfo(_) => None,
+            Self::Undefined | Self::DebuggerContextUnavailable | Self::TraceInfo(_) => None,
             Self::Term(value) => Some(value),
         }
     }
@@ -2019,6 +2022,11 @@ impl ResidentIntrospectReplyFence {
     /// Select the served target result before stable reply publication.
     pub fn select_result(&mut self, result: DetachedTerm) {
         self.result = ResidentIntrospectResult::Term(result);
+    }
+
+    /// Refuse only this debugger query without retiring its suspended target.
+    pub fn select_debugger_context_unavailable(&mut self) {
+        self.result = ResidentIntrospectResult::DebuggerContextUnavailable;
     }
 
     /// Select an immutable trace-info snapshot before caller-ingress publication.

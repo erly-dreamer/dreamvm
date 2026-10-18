@@ -98,6 +98,9 @@ pub enum ResidentStatelessBifFailure {
     /// Cost evaluation or native body dispatch violated its contract.
     #[error("stateless BIF callback dispatch failed")]
     Dispatch,
+    /// This debugger stop has no authored visible register context yet.
+    #[error("debugger execution context is unavailable")]
+    DebuggerContextUnavailable,
     /// The staged return or exception could not be installed atomically.
     #[error("stateless BIF terminal installation failed")]
     TerminalInstall,

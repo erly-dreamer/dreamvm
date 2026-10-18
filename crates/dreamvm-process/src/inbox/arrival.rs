@@ -1621,6 +1621,16 @@ impl PreparedResidentSignalBatch {
         fence.mark_alive();
     }
 
+    pub(crate) fn select_debugger_context_unavailable(&mut self) {
+        let Some(StagedEntry::Signal(signal)) = self.entry.as_mut() else {
+            unreachable!("a debugger refusal retains one identity signal")
+        };
+        let StagedSignalKind::IntrospectReply { fence } = &mut signal.0 else {
+            unreachable!("a debugger refusal retains its exact fence")
+        };
+        fence.select_debugger_context_unavailable();
+    }
+
     /// Select a source-free trace snapshot in the exact prepared reply fence.
     pub(crate) fn select_trace_info_result(
         &mut self,

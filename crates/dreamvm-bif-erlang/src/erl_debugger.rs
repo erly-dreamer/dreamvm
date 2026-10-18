@@ -144,6 +144,15 @@ fn inspect_suspended<'call>(
                     },
                 ))
             }
+            dreamvm_resources::ResidentIntrospectResult::DebuggerContextUnavailable => {
+                dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::raise_build(
+                    dreamvm_error::Class::Error,
+                    |builder| {
+                        let reason = builder.atom(Atom::known("system_limit"))?;
+                        builder.select_result(reason)
+                    },
+                ))
+            }
             dreamvm_resources::ResidentIntrospectResult::Term(value) => {
                 dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_detached(value))
             }

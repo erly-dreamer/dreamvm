@@ -2303,7 +2303,7 @@ impl ProcessKernel {
                     // slot entry; an existing callable/resume owner wins.
                     task.interp
                         .seed_activated_dispatch_module(&task.module);
-                    let mut execution = task
+                    let mut execution = match task
                         .interp
                         .selected_introspect_execution_snapshot(
                             process_bifs,
@@ -2314,7 +2314,16 @@ impl ProcessKernel {
                             state.spawn_defaults().get().backtrace_depth,
                             snapshot.status == dreamvm_process::SelectedProcessInfoStatus::Suspended,
                         )
-                        .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
+                    {
+                        Ok(snapshot) => snapshot,
+                        Err(dreamvm_interp::ResidentStatelessBifFailure::DebuggerContextUnavailable) => {
+                            let request = resident.process_mut().rare_mut().pending_introspect.remove(0);
+                            let (reply, source) = request.select_debugger_context_unavailable();
+                            task.interp.clear_resident_introspect_source();
+                            return Ok(Some((reply, source, None)));
+                        }
+                        Err(_) => return Err(SelectedIntrospectTargetBuildFailure::Fatal),
+                    };
                     let include_messages = !snapshot.sensitive
                         && parsed.keys.iter().any(|key| {
                             matches!(key, dreamvm_interp::SelectedIntrospectParsedKey::Atom(name) if name.as_str() == "messages")

@@ -250,18 +250,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             self.context.state,
         )?;
         let mut pins = std::mem::take(&mut parsed.pins);
-        let mut execution_snapshot = task
-            .interp
-            .selected_introspect_execution_snapshot(
-                process_bifs,
-                heap_scope,
-                &parsed,
-                &mut pins,
-                process_snapshot.sensitive,
-                self.context.state.spawn_defaults().get().backtrace_depth,
-                process_snapshot.status == dreamvm_process::SelectedProcessInfoStatus::Suspended,
-            )
-            .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
+        let mut execution_snapshot = match task.interp.selected_introspect_execution_snapshot(
+            process_bifs,
+            heap_scope,
+            &parsed,
+            &mut pins,
+            process_snapshot.sensitive,
+            self.context.state.spawn_defaults().get().backtrace_depth,
+            process_snapshot.status == dreamvm_process::SelectedProcessInfoStatus::Suspended,
+        ) {
+            Ok(snapshot) => snapshot,
+            Err(dreamvm_interp::ResidentStatelessBifFailure::DebuggerContextUnavailable) => {
+                let request = self.process_mut().rare_mut().pending_introspect.remove(0);
+                let (reply, source) = request.select_debugger_context_unavailable();
+                task.interp.clear_resident_introspect_source();
+                return Ok(Some(SelectedIntrospectCompletion::new(reply, source)));
+            }
+            Err(_) => return Err(SelectedIntrospectTargetBuildFailure::Fatal),
+        };
         let include_messages = !process_snapshot.sensitive
             && parsed.keys.iter().any(|key| {
                 matches!(key, dreamvm_interp::SelectedIntrospectParsedKey::Atom(name) if name.as_str() == "messages")

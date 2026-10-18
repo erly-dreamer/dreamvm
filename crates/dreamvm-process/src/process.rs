@@ -860,6 +860,27 @@ impl PendingIntrospect {
         crate::inbox::RetiredSelectedIntrospectRequest::new(reply, items).into_reply_and_source()
     }
 
+    /// Refuse an unauthored debugger context through the same one-shot reply.
+    #[doc(hidden)]
+    pub fn select_debugger_context_unavailable(
+        self,
+    ) -> (
+        crate::PreparedResidentSignalDelivery,
+        crate::SelectedIntrospectSourceRetirement,
+    ) {
+        assert!(matches!(
+            &self.items,
+            dreamvm_resources::IntrospectItems::Debugger(_)
+        ));
+        let Self {
+            items,
+            mut reply,
+            observed_status: _,
+        } = self;
+        reply.select_debugger_context_unavailable();
+        crate::inbox::RetiredSelectedIntrospectRequest::new(reply, items).into_reply_and_source()
+    }
+
     /// Select immutable trace state and retain the same reply retirement order.
     #[doc(hidden)]
     pub fn select_trace_info(

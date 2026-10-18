@@ -3147,7 +3147,8 @@ fn selected_process_info_trap<'call>(
                     },
                 ))
             }
-            dreamvm_resources::ResidentIntrospectResult::TraceInfo(_) => {
+            dreamvm_resources::ResidentIntrospectResult::DebuggerContextUnavailable
+            | dreamvm_resources::ResidentIntrospectResult::TraceInfo(_) => {
                 panic!("a process-info request receives only its own result purpose")
             }
             dreamvm_resources::ResidentIntrospectResult::Term(value) => {
@@ -6179,7 +6180,8 @@ fn bif_process_display_selected<'call>(
             dreamvm_resources::ResidentIntrospectResult::Term(value) => {
                 dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_detached(value))
             }
-            dreamvm_resources::ResidentIntrospectResult::TraceInfo(_) => {
+            dreamvm_resources::ResidentIntrospectResult::DebuggerContextUnavailable
+            | dreamvm_resources::ResidentIntrospectResult::TraceInfo(_) => {
                 panic!("a display request receives only its own result purpose")
             }
         }

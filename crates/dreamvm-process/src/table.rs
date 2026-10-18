@@ -3485,6 +3485,15 @@ impl PreparedResidentSignalDelivery {
         batch.select_process_flag_previous(previous);
     }
 
+    /// Refuse one debugger query through its original prepared reply.
+    #[doc(hidden)]
+    pub fn select_debugger_context_unavailable(&mut self) {
+        let PreparedResidentDeliveryBatch::Signal(batch) = &mut self.batch else {
+            unreachable!("a debugger refusal retains one signal batch")
+        };
+        batch.select_debugger_context_unavailable();
+    }
+
     /// Select immutable trace state before the reply enters caller ingress.
     #[doc(hidden)]
     pub fn select_trace_info_result(

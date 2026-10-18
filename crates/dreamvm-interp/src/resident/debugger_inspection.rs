@@ -287,7 +287,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         // Other execution stops still require their original context-save
         // contract. Allocated bank length and consumed GC hints are not one.
-        Err(ResidentStatelessBifFailure::Dispatch)
+        Err(ResidentStatelessBifFailure::DebuggerContextUnavailable)
     }
 
     fn debugger_x_slot(
