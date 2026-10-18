@@ -1018,6 +1018,13 @@ impl DistInboxSender {
     ///
     /// An empty event still commits source bookkeeping under the inbox lock.
     /// Refusal leaves a present event in `event` and never calls `commit`.
+    /// The callback cannot fail or reenter this inbox. Finish all preparation
+    /// and source reservations before calling this method; a panic in `commit`
+    /// does not roll back source state already changed by the callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns queue allocation refusal before calling `commit`.
     #[doc(hidden)]
     pub fn try_push_option_with(
         &self,

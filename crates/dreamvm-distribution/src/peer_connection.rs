@@ -128,23 +128,6 @@ struct PreparedInboundEvent {
     monitor_exit: Option<DreamRef>,
 }
 
-impl PreparedInboundEvent {
-    fn event(&self) -> Option<&dreamvm_resources::DistEvent> {
-        #[cfg(not(feature = "inbound-single-event"))]
-        {
-            self.events.first()
-        }
-        #[cfg(feature = "inbound-single-event")]
-        {
-            self.event.as_ref()
-        }
-    }
-
-    fn has_event(&self) -> bool {
-        self.event().is_some()
-    }
-}
-
 enum InboundRelationship {
     None,
     Link {
@@ -1173,9 +1156,18 @@ impl PeerConnection {
             .retained_projection
             .as_mut()
             .expect("prepared projection retains the exact head");
+        #[cfg(not(feature = "inbound-single-event"))]
         let relationship = Self::reserve_inbound_relationship(
             message,
-            projection.event(),
+            projection.events.first(),
+            inbox.identity_domain(),
+            &mut self.dist_links,
+            &mut self.dist_monitors,
+        )?;
+        #[cfg(feature = "inbound-single-event")]
+        let relationship = Self::reserve_inbound_relationship(
+            message,
+            projection.event.as_ref(),
             inbox.identity_domain(),
             &mut self.dist_links,
             &mut self.dist_monitors,
@@ -1184,7 +1176,10 @@ impl PeerConnection {
         if INBOUND_PRECOMMIT_RESERVATION_REFUSAL.with(|fault| fault.replace(false)) {
             return Err(DistError::InboundStorageCapacity);
         }
-        let pushed = projection.has_event();
+        #[cfg(not(feature = "inbound-single-event"))]
+        let pushed = !projection.events.is_empty();
+        #[cfg(feature = "inbound-single-event")]
+        let pushed = projection.event.is_some();
         let acknowledgement = match message.as_ref() {
             DistMessage::UnlinkId { id, from, to } if pushed && *id != 0 => {
                 Some((*id, to.clone(), from.clone()))
@@ -1201,36 +1196,59 @@ impl PeerConnection {
         let monitors = &mut self.dist_monitors;
         let local_monitors = &mut self.local_monitors;
         let mut retired_monitor = None;
-        let commit = || {
-            match relationship {
-                InboundRelationship::None => {}
-                InboundRelationship::Link { local, remote } => {
-                    links.insert_prepared(local, remote)
-                }
-                InboundRelationship::Unlink { local, remote } => links.remove(&local, &remote),
-                InboundRelationship::Monitor {
-                    reference,
-                    target,
-                    watcher,
-                } => monitors.insert_prepared(reference, target, watcher),
-                InboundRelationship::NamedMonitor {
-                    reference,
-                    name,
-                    watcher,
-                } => monitors.insert_named_prepared(reference, name, watcher),
-                InboundRelationship::Demonitor(reference) => monitors.remove(&reference),
-            }
-            if pushed && let Some(reference) = monitor_exit {
-                retired_monitor = local_monitors.remove_entry(&reference);
-            }
-        };
         #[cfg(not(feature = "inbound-single-event"))]
         inbox
-            .try_push_batch_with(&mut projection.events, commit)
+            .try_push_batch_with(&mut projection.events, || {
+                match relationship {
+                    InboundRelationship::None => {}
+                    InboundRelationship::Link { local, remote } => {
+                        links.insert_prepared(local, remote)
+                    }
+                    InboundRelationship::Unlink { local, remote } => links.remove(&local, &remote),
+                    InboundRelationship::Monitor {
+                        reference,
+                        target,
+                        watcher,
+                    } => monitors.insert_prepared(reference, target, watcher),
+                    InboundRelationship::NamedMonitor {
+                        reference,
+                        name,
+                        watcher,
+                    } => monitors.insert_named_prepared(reference, name, watcher),
+                    InboundRelationship::Demonitor(reference) => monitors.remove(&reference),
+                }
+                if pushed && let Some(reference) = monitor_exit {
+                    retired_monitor = local_monitors.remove_entry(&reference);
+                }
+            })
             .map_err(|_| DistError::InboundStorageCapacity)?;
         #[cfg(feature = "inbound-single-event")]
         inbox
-            .try_push_option_with(&mut projection.event, commit)
+            .try_push_option_with(&mut projection.event, || {
+                match relationship {
+                    InboundRelationship::None => {}
+                    InboundRelationship::Link { local, remote } => {
+                        links.insert_prepared(local, remote)
+                    }
+                    InboundRelationship::Unlink { local, remote } => {
+                        links.remove(&local, &remote)
+                    }
+                    InboundRelationship::Monitor {
+                        reference,
+                        target,
+                        watcher,
+                    } => monitors.insert_prepared(reference, target, watcher),
+                    InboundRelationship::NamedMonitor {
+                        reference,
+                        name,
+                        watcher,
+                    } => monitors.insert_named_prepared(reference, name, watcher),
+                    InboundRelationship::Demonitor(reference) => monitors.remove(&reference),
+                }
+                if pushed && let Some(reference) = monitor_exit {
+                    retired_monitor = local_monitors.remove_entry(&reference);
+                }
+            })
             .map_err(|_| DistError::InboundStorageCapacity)?;
         if pushed {
             match message.as_ref() {
