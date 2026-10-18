@@ -7039,15 +7039,16 @@ impl ResidentCallbackContext<'_, '_> {
         dreamvm_process::name_registry::SelectedNameRegistryRejection,
     > {
         self.state
-            .name_registry_handle()
+            .name_registry()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .selected_atoms()
     }
 
     fn register_name(&mut self, name: AtomIndex, pid: DreamPid) -> Result<(), NameRegError> {
-        let registry = self.state.name_registry_handle();
-        let mut registry = registry
+        let mut registry = self
+            .state
+            .name_registry()
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.is_alive_observed(&pid) {

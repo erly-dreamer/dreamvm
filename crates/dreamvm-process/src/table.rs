@@ -9893,6 +9893,12 @@ impl ProcessState {
         Arc::clone(&self.name_registry)
     }
 
+    /// Borrow the shared node-local name registry without retaining another owner.
+    #[doc(hidden)]
+    pub fn name_registry(&self) -> &SharedNameRegistry {
+        &self.name_registry
+    }
+
     #[doc(hidden)]
     pub fn set_name_registry(&mut self, registry: SharedNameRegistry) {
         self.name_registry = registry;
