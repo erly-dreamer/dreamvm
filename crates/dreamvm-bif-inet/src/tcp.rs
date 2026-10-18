@@ -2028,10 +2028,32 @@ impl PreparedSelectedTcpAccept {
                 "private selected TCP delivery survives publication"
             );
             inner.arm_budget(self.active);
-            spawn_socket_reader(inner, tx, self.deliveries.waker(), &self.handle);
-            resource
-                .with_value(|state| state.set_delivery_id(delivery))
-                .expect("fresh selected TCP resource is open");
+            if matches!(&self.identity, socket_delivery::SocketIdentity::Port(_)) {
+                resource
+                    .with_value(|state| {
+                        state.set_classic_delivery(
+                            delivery,
+                            crate::resource::ClassicActiveDelivery {
+                                sender: tx,
+                                waker: self.deliveries.waker(),
+                            },
+                        )
+                    })
+                    .expect("fresh canonical TCP resource is open");
+                if self.active.is_active()
+                    && *inner.role.lock().expect("TCP role mutex poisoned")
+                        == crate::resource::TcpRole::Connected
+                {
+                    if let Some(wake) = inner.socket_fd.set_read_interest(true, true) {
+                        wake.wake();
+                    }
+                }
+            } else {
+                spawn_socket_reader(inner, tx, self.deliveries.waker(), &self.handle);
+                resource
+                    .with_value(|state| state.set_delivery_id(delivery))
+                    .expect("fresh selected TCP resource is open");
+            }
         }
         if self.notify_passive
             && let Some(owner) = self.owner.take()
@@ -2129,18 +2151,16 @@ pub(crate) fn prepare_linked_stream(
     let identity = context
         .identity
         .expect("linked descriptor retains original Port identity");
-    let delivery = if role == crate::resource::TcpRole::Connected && active.is_active() {
-        match context.owner.clone() {
-            Some(owner) => Some(
-                context
-                    .deliveries
-                    .register(owner, identity.clone(), SocketKind::Tcp)
-                    .ok_or(crate::ClassicBirthFailure::Raise(ExceptionSpec::Badarg))?,
-            ),
-            None => None,
-        }
-    } else {
-        None
+    // Canonical input always retains one delivery channel. A rejected option
+    // prefix may change active intent while only an older event is selected.
+    let delivery = match context.owner.clone() {
+        Some(owner) => Some(
+            context
+                .deliveries
+                .register(owner, identity.clone(), SocketKind::Tcp)
+                .ok_or(crate::ClassicBirthFailure::Raise(ExceptionSpec::Badarg))?,
+        ),
+        None => None,
     };
     Ok(ClassicTcpBirthReady(ClassicTcpBirthResult::Connected(
         PreparedSelectedTcpAccept {

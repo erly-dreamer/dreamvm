@@ -75,13 +75,13 @@ pub use reader::{socket_local_addr, socket_peer_addr, spawn_socket_reader};
 pub(crate) async fn publish_classic_active_input(
     inner: &SocketInner,
     buffer: &[u8],
-    length: usize,
+    result: std::io::Result<usize>,
     route: &ClassicActiveDelivery,
 ) -> bool {
     let Some(_activity) = reader::admit_active_reader_work(inner).await else {
         return false;
     };
-    reader::publish_active_input(inner, Ok(length), buffer, &route.sender, &route.waker).await
+    reader::publish_active_input(inner, result, buffer, &route.sender, &route.waker).await
 }
 
 use sctp::unsupported_for_sctp;

@@ -1218,23 +1218,27 @@ impl PortTable {
                 && self.inet_drivers.values().any(|(_, _, _, io)| {
                     io.as_ref().is_some_and(PendingClassicAsyncIo::is_nominated)
                 }))
-            || ((self.installed_classic_io != 0 || self.installed_classic_accepts != 0)
-                && self.classic_ports.values().any(|seat| match seat {
-                    ClassicPortSeat::Pending { .. }
-                    | ClassicPortSeat::Live { accepts: None, .. } => false,
-                    ClassicPortSeat::Live {
-                        accepts: Some(accepts),
-                        ..
-                    } => {
-                        accepts
+            || self.classic_ports.values().any(|seat| match seat {
+                ClassicPortSeat::Pending { .. } | ClassicPortSeat::Live { accepts: None, .. } => {
+                    false
+                }
+                ClassicPortSeat::Live {
+                    accepts: Some(accepts),
+                    ..
+                } => {
+                    accepts
+                        .tcp_wake
+                        .as_ref()
+                        .is_some_and(|wake| wake.nominated.load(Ordering::Acquire))
+                        || accepts
                             .io
                             .first()
                             .is_some_and(PendingClassicAsyncIo::is_nominated)
-                            || accepts.operations.iter().any(|operation| {
-                                operation.is_nominated() || !operation.caller_is_live()
-                            })
-                    }
-                }))
+                        || accepts.operations.iter().any(|operation| {
+                            operation.is_nominated() || !operation.caller_is_live()
+                        })
+                }
+            })
     }
 }
 

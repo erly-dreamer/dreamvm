@@ -524,6 +524,15 @@ impl ClassicSocket {
         wake
     }
 
+    pub(crate) fn has_selected_read(&self) -> bool {
+        !self
+            .selection
+            .lock()
+            .expect("classic selection poisoned")
+            .selected_read
+            .is_empty()
+    }
+
     pub(crate) fn read_admission_pending(&self) -> bool {
         let state = self.selection.lock().expect("classic selection poisoned");
         !state.ignored

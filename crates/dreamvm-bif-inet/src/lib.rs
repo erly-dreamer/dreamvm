@@ -88,7 +88,7 @@ mod classic_descriptor_control;
 mod classic_tcp_input;
 #[doc(hidden)]
 pub use classic_descriptor_control::PreparedClassicDescriptorControl;
-pub use classic_tcp_input::{ClassicTcpActiveOutcome, ClassicTcpInput, ClassicTcpInputEvent};
+pub use classic_tcp_input::{ClassicTcpInput, ClassicTcpInputEvent};
 #[doc(hidden)]
 pub use resource::TcpRole;
 mod classic_error;

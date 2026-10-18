@@ -553,15 +553,12 @@ impl PreparedClassicOperationWork {
         use std::future::Future;
         use std::task::Poll;
 
-        let Some(index) = self
+        let selected = self
             .operations
             .operations
             .iter()
-            .position(|op| op.is_nominated())
-        else {
-            return false;
-        };
-        if self.operations.operations[index].ready().is_some() {
+            .position(|op| op.is_nominated());
+        if selected.is_some_and(|index| self.operations.operations[index].ready().is_some()) {
             return true;
         }
         let wake = Arc::clone(
@@ -573,7 +570,13 @@ impl PreparedClassicOperationWork {
         if !wake.nominated.swap(false, Ordering::AcqRel) {
             return false;
         }
-        let runtime = self.operations.operations[index].runtime.clone();
+        let runtime = self
+            .operations
+            .tcp_input
+            .as_ref()
+            .expect("original input lender")
+            .runtime()
+            .clone();
         let _runtime = runtime.enter();
         let waker = std::task::Waker::from(wake);
         let mut context = std::task::Context::from_waker(&waker);
@@ -590,6 +593,7 @@ impl PreparedClassicOperationWork {
         let event = self.operations.tcp_input_event.take();
         match event {
             Some(ClassicTcpInputEvent::Accepted(socket)) => {
+                let index = selected.expect("accepted input retains its original token");
                 let operation = &mut self.operations.operations[index];
                 let original = std::mem::replace(
                     &mut operation.state,
@@ -616,6 +620,9 @@ impl PreparedClassicOperationWork {
                 return true;
             }
             Some(ClassicTcpInputEvent::Error(error)) => {
+                let Some(index) = selected else {
+                    return false;
+                };
                 self.operations.operations[index].state = ClassicAsyncAcceptState::Ready(Err(
                     ClassicBirthFailure::Error(dreamvm_bif_inet::classic_error_atom(&error)),
                 ));
@@ -629,6 +636,18 @@ impl PreparedClassicOperationWork {
                 );
                 return true;
             }
+            Some(ClassicTcpInputEvent::Active { alive }) => {
+                if alive {
+                    let wake = self
+                        .operations
+                        .tcp_wake
+                        .as_ref()
+                        .expect("original input wake");
+                    wake.nominated.store(true, Ordering::Release);
+                    wake.notify.notify_one();
+                }
+                return false;
+            }
             Some(event @ ClassicTcpInputEvent::Bytes(_)) => {
                 // The same completed input is retained until the bank's byte
                 // consumer selects active publication or its original token.
@@ -636,7 +655,9 @@ impl PreparedClassicOperationWork {
             }
             None => {}
         }
-        if !input.admission_pending() {
+        if !input.admission_pending()
+            && let Some(index) = selected
+        {
             let now = tokio::time::Instant::now();
             let operation = &mut self.operations.operations[index];
             if matches!(operation.deadline, ClassicAcceptDeadline::Unarmed(_)) {
@@ -1837,9 +1858,13 @@ impl PortTable {
                 return None;
             };
             (operations.reserved.load(Ordering::Acquire) == 0
-                && operations.operations.iter().any(|operation| {
-                    operation.is_nominated() || operations.accept_caller_cancelled(operation)
-                }))
+                && (operations
+                    .tcp_wake
+                    .as_ref()
+                    .is_some_and(|wake| wake.nominated.load(Ordering::Acquire))
+                    || operations.operations.iter().any(|operation| {
+                        operation.is_nominated() || operations.accept_caller_cancelled(operation)
+                    })))
             .then(|| port.clone())
         })?;
         self.take_classic_operation_cohort(&port)

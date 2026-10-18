@@ -40,17 +40,8 @@ pub enum ClassicTcpInputEvent {
     Bytes(usize),
     /// The current input operation failed or the original Port closed.
     Error(std::io::Error),
-}
-
-/// Disposition of the same retained input under current active delivery.
-#[doc(hidden)]
-pub enum ClassicTcpActiveOutcome {
-    /// The original passive token still owns these bytes.
-    Passive,
-    /// The active framing/publication pass consumed this input event.
-    Consumed,
-    /// The existing active consumer reached its terminal disposition.
-    Stopped,
+    /// The original active consumer processed this event, without a token.
+    Active { alive: bool },
 }
 
 /// The original read half and selected event remain behind this same lender.
@@ -64,6 +55,7 @@ pub struct ClassicTcpInput {
     selection: Option<ClassicReadSelection>,
     half: Option<InputHalf>,
     stopped: Notification,
+    rearmed: Notification,
     buffer: Vec<u8>,
     active_publication: Option<ActivePublication>,
 }
@@ -83,6 +75,7 @@ impl ClassicTcpInput {
         buffer.resize(4096, 0);
         let half = Some(InputHalf::acquire(&inner));
         let stopped = Box::pin(inner.shutdown.clone().notified_owned());
+        let rearmed = Box::pin(inner.rearm.clone().notified_owned());
         Ok(Self {
             resource,
             runtime,
@@ -90,6 +83,7 @@ impl ClassicTcpInput {
             selection: None,
             half,
             stopped,
+            rearmed,
             buffer,
             active_publication: None,
         })
@@ -135,6 +129,7 @@ impl ClassicTcpInput {
             // A new Listening request performs its own synchronous first
             // attempt. It must not inherit an earlier retired input wait.
             self.selection = None;
+            self.selection = Some(self.inner.socket_fd.begin_receive());
         }
         Ok(previous)
     }
@@ -168,6 +163,53 @@ impl ClassicTcpInput {
     /// # Panics
     /// Panics if the original read-half loan is internally incomplete.
     pub fn poll_input(&mut self, cx: &mut Context<'_>) -> Poll<ClassicTcpInputEvent> {
+        if self.active_publication.is_none() {
+            let event = std::task::ready!(self.poll_descriptor_input(cx));
+            if self.current_role() != crate::TcpRole::Connected
+                || self.inner.active_budget.load(Ordering::SeqCst) == 0
+            {
+                return Poll::Ready(event);
+            }
+            let result = match event {
+                ClassicTcpInputEvent::Bytes(length) => Ok(length),
+                ClassicTcpInputEvent::Error(error) => Err(error),
+                event => return Poll::Ready(event),
+            };
+            let route = match self.resource.with_value(|state| state.classic_delivery()) {
+                Ok(Some(route)) => route,
+                _ => {
+                    return Poll::Ready(ClassicTcpInputEvent::Error(std::io::Error::other(
+                        "classic active input lacks its original delivery route",
+                    )));
+                }
+            };
+            let buffer = std::mem::take(&mut self.buffer);
+            let inner = self.inner.clone();
+            self.active_publication = Some(Box::pin(async move {
+                let alive =
+                    crate::resource::publish_classic_active_input(&inner, &buffer, result, &route)
+                        .await;
+                (buffer, alive)
+            }));
+        }
+        let (buffer, alive) = std::task::ready!(
+            self.active_publication
+                .as_mut()
+                .expect("original active publication")
+                .as_mut()
+                .poll(cx)
+        );
+        self.buffer = buffer;
+        self.active_publication = None;
+        if self.inner.active_budget.load(Ordering::SeqCst) == 0 {
+            if let Some(wake) = self.inner.socket_fd.set_read_interest(false, false) {
+                wake.wake();
+            }
+        }
+        Poll::Ready(ClassicTcpInputEvent::Active { alive })
+    }
+
+    fn poll_descriptor_input(&mut self, cx: &mut Context<'_>) -> Poll<ClassicTcpInputEvent> {
         loop {
             // Register before checking durable terminal state. A close between
             // polls cannot strand a read-half handoff or a selected input wait.
@@ -180,6 +222,15 @@ impl ClassicTcpInput {
                 continue;
             }
             break;
+        }
+        if self.rearmed.as_mut().poll(cx).is_ready() {
+            self.rearmed = Box::pin(self.inner.rearm.clone().notified_owned());
+            // A replacement notification is registered before inspecting the
+            // same durable selection. No idle/Open poll selects a descriptor.
+            let _ = self.rearmed.as_mut().poll(cx);
+        }
+        if !self.inner.socket_fd.has_selected_read() {
+            return Poll::Pending;
         }
         loop {
             match self.half.take().expect("original read-half loan") {
@@ -235,55 +286,6 @@ impl ClassicTcpInput {
         self.selection.is_none() || self.inner.socket_fd.read_admission_pending()
     }
 
-    /// Publish one retained byte event through the original active channel.
-    /// Passive leaves that same event available for its original token.
-    /// No second descriptor attempt occurs while framing or delivery waits.
-    pub fn poll_active_input(
-        &mut self,
-        cx: &mut Context<'_>,
-        length: usize,
-    ) -> Poll<std::io::Result<ClassicTcpActiveOutcome>> {
-        if self.active_publication.is_none() {
-            if self.inner.active_budget.load(Ordering::SeqCst) == 0 {
-                return Poll::Ready(Ok(ClassicTcpActiveOutcome::Passive));
-            }
-            let route = match self.resource.with_value(|state| state.classic_delivery()) {
-                Ok(Some(route)) => route,
-                _ => {
-                    return Poll::Ready(Err(std::io::Error::other(
-                        "classic active input lacks its original delivery route",
-                    )));
-                }
-            };
-            assert!(
-                length <= self.buffer.len(),
-                "initialized original input bytes"
-            );
-            let buffer = std::mem::take(&mut self.buffer);
-            let inner = self.inner.clone();
-            self.active_publication = Some(Box::pin(async move {
-                let alive =
-                    crate::resource::publish_classic_active_input(&inner, &buffer, length, &route)
-                        .await;
-                (buffer, alive)
-            }));
-        }
-        let (buffer, alive) = std::task::ready!(
-            self.active_publication
-                .as_mut()
-                .expect("original active publication")
-                .as_mut()
-                .poll(cx)
-        );
-        self.buffer = buffer;
-        self.active_publication = None;
-        Poll::Ready(Ok(if alive {
-            ClassicTcpActiveOutcome::Consumed
-        } else {
-            ClassicTcpActiveOutcome::Stopped
-        }))
-    }
-
     /// Borrow only initialized bytes reported by this owner's last input.
     ///
     /// # Panics
@@ -298,7 +300,6 @@ impl ClassicPortResource {
     /// Lend one input source from this exact original TCP allocation.
     /// Its bank must exclude a second input lender before construction.
     ///
-    /// # Errors
     /// Returns None for a non-TCP original resource.
     ///
     /// # Errors
