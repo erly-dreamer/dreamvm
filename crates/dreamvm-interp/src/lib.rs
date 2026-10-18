@@ -13510,10 +13510,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 );
             }
 
-            let route = holder.routes[holder.next_route].clone();
+            let route = &holder.routes[holder.next_route];
+            let route_purpose = route.purpose;
+            let route_session_id = route.session_id;
+            let route_flags = route.flags;
+            let route_local = route.local;
             if route.purpose == dreamvm_trace::registry::SelectedCallTraceRoutePurpose::Meta
                 && !holder.meta_probe_accepted
             {
+                let destination = route.destination.clone();
+                let recipe = dreamvm_process::ResidentCallTraceRecipe::new(
+                    holder.tracee.clone(),
+                    holder.module.clone(),
+                    holder.function.clone(),
+                    holder.arity,
+                    dreamvm_trace::message::snapshot_timestamp(dreamvm_trace::flags::ts_type(
+                        route_flags,
+                    )),
+                );
                 let holder = self
                     .process
                     .selected_call_trace
@@ -13522,31 +13536,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let holder: &mut SelectedCallTraceEvaluationHolder = holder;
                 holder.pending_emission = Some(SelectedCallTracePendingEmission {
                     meta_probe: true,
-                    flags: route.flags,
-                    destination: route.destination,
-                    recipe: dreamvm_process::ResidentCallTraceRecipe::new(
-                        holder.tracee.clone(),
-                        holder.module.clone(),
-                        holder.function.clone(),
-                        holder.arity,
-                        dreamvm_trace::message::snapshot_timestamp(dreamvm_trace::flags::ts_type(
-                            route.flags,
-                        )),
-                    ),
+                    flags: route_flags,
+                    destination,
+                    recipe,
                 });
                 continue;
             }
-            let (emit, arm_return_trace, arm_exception_trace) = match route.pattern {
+            let (emit, arm_return_trace, arm_exception_trace) = match &route.pattern {
                 dreamvm_trace::registry::SelectedCallTracePattern::Enable => (true, false, false),
                 dreamvm_trace::registry::SelectedCallTracePattern::Program(program) => {
-                    if self
-                        .process
-                        .selected_call_trace
-                        .as_ref()
-                        .expect("selected call holder remains installed")
-                        .workspace
-                        .is_none()
-                    {
+                    if holder.workspace.is_none() {
                         let program = program
                             .downcast_arc::<SelectedTraceMatchProgram>()
                             .ok_or(SelectedCallTraceEmissionFailure::ProgramGeneration)?;
@@ -13563,8 +13562,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // OTP re-reads this session's flags after the match body. A removed
             // reference has no flags; silent suppresses terminal marks as well
             // as the triggering call (erl_trace.c, erts_call_trace).
-            let flags = match route.purpose {
-                dreamvm_trace::registry::SelectedCallTraceRoutePurpose::Meta => route.flags,
+            let flags = match route_purpose {
+                dreamvm_trace::registry::SelectedCallTraceRoutePurpose::Meta => route_flags,
                 dreamvm_trace::registry::SelectedCallTraceRoutePurpose::Ordinary => self
                     .proc_ctx
                     .as_deref()
@@ -13572,7 +13571,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .and_then(|vm| {
                         dreamvm_bif_erlang::trace::selected_session_process_flags(
                             vm,
-                            route.session_id,
+                            route_session_id,
                             &self.process.pid,
                         )
                     })
@@ -13590,23 +13589,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let return_to = emit
                 && !silent
                 && supports_exception_trace
-                && route.local
+                && route_local
                 && flags & dreamvm_trace::flags::TRACE_RETURN_TO != 0;
             if !silent && (arm_return_trace || return_to) {
+                let destination = holder.routes[holder.next_route].destination.clone();
                 let terminal = holder
                     .armed_return_trace
                     .as_mut()
                     .expect("entry admission reserves terminal route storage");
                 debug_assert!(terminal.routes.len() < terminal.routes.capacity());
                 terminal.routes.push(SelectedReturnTraceRoute {
-                    purpose: route.purpose,
-                    session_id: route.session_id,
+                    purpose: route_purpose,
+                    session_id: route_session_id,
                     mark: Some(
                         dreamvm_bif_erlang::trace::SelectedExceptionFromTraceMark::new(
                             holder.provider_generation,
-                            route.session_id,
-                            route.purpose,
-                            route.destination.clone(),
+                            route_session_id,
+                            route_purpose,
+                            destination,
                             (holder.module.clone(), holder.function.clone(), holder.arity),
                             flags,
                         ),
@@ -13635,10 +13635,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 continue;
             }
+            let destination = holder.routes[holder.next_route].destination.clone();
             holder.pending_emission = Some(SelectedCallTracePendingEmission {
                 meta_probe: false,
                 flags,
-                destination: route.destination,
+                destination,
                 recipe: dreamvm_process::ResidentCallTraceRecipe::new(
                     holder.tracee.clone(),
                     holder.module.clone(),
