@@ -62963,7 +62963,7 @@ impl PreparedSelectedPortCloseTrace {
         table: &dreamvm_port::PortTable,
         sessions: &dreamvm_trace::registry::SessionMap,
         port: &dreamvm_term::Port,
-        class: Option<dreamvm_trace::registry::SelectedPortTraceClass>,
+        class: dreamvm_trace::registry::SelectedPortTraceClass,
     ) -> Result<Self, Option<Self>> {
         let domain = table.identity_domain().clone();
         let identity = dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain)
@@ -62995,11 +62995,9 @@ impl PreparedSelectedPortCloseTrace {
             control_schedule: None,
         });
         let mut prepared = Self { storage };
-        if let Some(class) = class {
-            match sessions.selected_port_trace_routes(&identity, &domain, class) {
-                Ok(routes) => prepared.storage[0].routes = Some(routes),
-                Err(_) => return Err(Some(prepared)),
-            }
+        match sessions.selected_port_trace_routes(&identity, &domain, class) {
+            Ok(routes) => prepared.storage[0].routes = Some(routes),
+            Err(_) => return Err(Some(prepared)),
         }
         Ok(prepared)
     }
@@ -63018,7 +63016,7 @@ impl PreparedSelectedPortCloseTrace {
             table,
             sessions,
             port,
-            Some(match &event {
+            match &event {
                 SelectedPortLifecycleTrace::Receive { .. } => {
                     dreamvm_trace::registry::SelectedPortTraceClass::Receive
                 }
@@ -63028,7 +63026,7 @@ impl PreparedSelectedPortCloseTrace {
                     dreamvm_trace::registry::SelectedPortTraceClass::Send
                 }
                 _ => dreamvm_trace::registry::SelectedPortTraceClass::Ports,
-            }),
+            },
         )?;
         let routes = prepared.storage[0]
             .routes
@@ -87280,8 +87278,11 @@ impl ProcessKernel {
             .0
             .clone();
         let mut trace = self.prepare_port_queued_input(table, &port, None, scheduler_id)?;
-        // Readiness retains only SCHEDULE routes; callback output routes are
-        // captured later, after the original read reaches its callback.
+        // Readiness has no RECEIVE message. Retire that unused borrowed
+        // snapshot outside its original registry guard before source withdrawal.
+        if let Some(routes) = trace.storage[0].routes.take() {
+            retain_first_panic(routes.retire(), &mut trace.storage[0].incident);
+        }
         let mut original = table
             .take_selected_port_delivery_front()
             .expect("same original read FIFO source");
@@ -87724,7 +87725,7 @@ impl ProcessKernel {
             table,
             &sessions,
             port,
-            message.map(|_| dreamvm_trace::registry::SelectedPortTraceClass::Receive),
+            dreamvm_trace::registry::SelectedPortTraceClass::Receive,
         )?;
         let domain = table.identity_domain();
         let identity = dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, domain)

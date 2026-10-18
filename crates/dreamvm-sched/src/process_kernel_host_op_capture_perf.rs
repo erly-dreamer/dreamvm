@@ -214,13 +214,12 @@ pub(crate) fn run_from_env() {
         "port-read" => Work::PortRead,
         _ => panic!("unknown sender capture workload"),
     };
-    let port_trace_mode = (work == Work::PortRead).then(|| {
-        match read("DREAM_HOST_CAPTURE_PORT_TRACE").as_str() {
+    let port_trace_mode =
+        (work == Work::PortRead).then(|| match read("DREAM_HOST_CAPTURE_PORT_TRACE").as_str() {
             "none" => 0,
             "send" => 1,
             other => panic!("unknown port read trace mode: {other}"),
-        }
-    });
+        });
     let total: usize = read("DREAM_HOST_CAPTURE_TOTAL").parse().unwrap();
     let peer_total: usize = read("DREAM_HOST_CAPTURE_PEER_TOTAL").parse().unwrap();
     let cpus: Vec<usize> = read("DREAM_HOST_CAPTURE_CPUS")
