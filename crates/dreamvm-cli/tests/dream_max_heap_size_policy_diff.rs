@@ -348,3 +348,12 @@ fn internal_identity_roundtrips_remain_immediate() {
 fn independently_produced_internal_identities_remain_immediate() {
     compare_entry("identity_independent_immediates", "{true,true}");
 }
+
+#[test]
+#[ignore = "known parity gap in docs/reference/otp-parity-gaps.md: compound persistent_term lookups"]
+fn persistent_writes_copy_global_inputs_and_preserve_equal_put_identity() {
+    compare_entry(
+        "persistent_mutation_origins",
+        "{{false,false,true},{false,false,false,false,true},{true,true},true}",
+    );
+}

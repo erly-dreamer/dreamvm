@@ -11,7 +11,7 @@
          sequence_boundaries/0, boundary_churn_loop/2,
          integer_identity/0, rebuild_integer/1, shared_map_binary_age/0,
          copied_map_aliases/0, persistent_map_binary_origin/0, remote_kill_phase/0,
-         persistent_snapshot_binary_origin/0,
+         persistent_mutation_origins/0, persistent_snapshot_binary_origin/0,
          persistent_retained_value_origin/0, running_kill_phase/0,
          running_minor_kill_phase/0, running_minor_fallback_phase/0,
          heap_reservation_boundaries/0, heap_reservation_target/2,
@@ -994,3 +994,39 @@ identity_independent_immediates() ->
         receive {'DOWN', Monitor, port, Port, normal} -> ok
         after 5000 -> error(identity_independent_port_timeout) end
     end.
+
+%% Real writes force-copy both roles; equal puts retain their original value.
+persistent_mutation_origins() ->
+    KeyA = {?MODULE, first},
+    KeyB = {?MODULE, second},
+    Binary = binary:copy(<<7>>, 1024),
+    Map = maps:put(bin, Binary, maps:from_list([{I,I} || I <- lists:seq(1,40)])),
+    ok = persistent_term:put(KeyA, Map),
+    Old = persistent_term:get(KeyA),
+    OldBinary = maps:get(bin, Old),
+    ok = persistent_term:put(KeyB, Old),
+    New = persistent_term:get(KeyB),
+    NewBinary = maps:get(bin, New),
+    Rebound = {erts_debug:same(Old,New), erts_debug:same(OldBinary,NewBinary), Old=:=New},
+    ok = persistent_term:put(Old, persistent_rebound_key),
+    First = persistent_mutation_key(persistent_term:get()),
+    Second = persistent_mutation_key(persistent_term:get()),
+    FirstBinary = maps:get(bin,First),
+    SecondBinary = maps:get(bin,Second),
+    KeyCopy = {erts_debug:same(Old,First), erts_debug:same(OldBinary,FirstBinary),
+               erts_debug:same(First,Second), erts_debug:same(FirstBinary,SecondBinary),
+               First=:=Old andalso First=:=Second},
+    ok = persistent_term:put(KeyA,New),
+    Unchanged = persistent_term:get(KeyA),
+    EqualPut = {erts_debug:same(Old,Unchanged),
+                erts_debug:same(OldBinary,maps:get(bin,Unchanged))},
+    Complete = Old=:=Map andalso New=:=Map andalso First=:=Map andalso Second=:=Map
+        andalso OldBinary=:=binary:copy(<<7>>,1024) andalso OldBinary=:=NewBinary
+        andalso OldBinary=:=FirstBinary andalso OldBinary=:=SecondBinary
+        andalso map_size(Old)=:=41 andalso byte_size(OldBinary)=:=1024,
+    true = persistent_term:erase(KeyA),
+    true = persistent_term:erase(KeyB),
+    true = persistent_term:erase(Old),
+    {Rebound,KeyCopy,EqualPut,Complete}.
+persistent_mutation_key([{Key,persistent_rebound_key}|_]) -> Key;
+persistent_mutation_key([_|Rest]) -> persistent_mutation_key(Rest).

@@ -4317,6 +4317,21 @@ fn persistent_value_import_reuses_binary_origin_through_full_collection() {
         receiver.scan_binary_vheap(&previous).unwrap(),
         B5BinaryVHeapScan::default()
     );
+    let unreachable = receiver
+        .collect_stopped(Box::new([]))
+        .ok()
+        .expect("no process roots remain after the borrowed value is discarded");
+    assert_eq!(unreachable.retirement_incident, None);
+    receiver = unreachable.owner;
+    assert_eq!(
+        LiveB5Source::open(&receiver).unwrap().descriptor.cold_len,
+        0
+    );
+    assert_eq!(
+        Arc::strong_count(&bytes),
+        2,
+        "only the table retains its bytes"
+    );
     receiver.close();
     drop(version);
     assert_eq!(Arc::strong_count(&bytes), 1);
@@ -4487,7 +4502,15 @@ fn persistent_write_detach_rebinds_value_and_copies_key_binary_origin() {
         .finish_fragment_root_batch_detach(&domain.lease, session)
         .unwrap();
     assert_eq!(copied.report.literal_origin_metadata_requested_bytes, 0);
-    let cohort = copied.fragment.into_owned_roots().unwrap();
+    let cohort = OwnedTermCohort::new(
+        copied
+            .fragment
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .collect(),
+    )
+    .unwrap();
     let rebound = ResidentPersistentTermStoreVersion::new(domain.vm.clone())
         .put_cohort(cohort)
         .unwrap_or_else(|_| panic!("the forced write retains its original key/value cohort"))
@@ -5608,7 +5631,7 @@ fn imported_store_map_reuses_its_original_binary_shell(persistent: bool) {
             .compact_stopped_roots(&domain.lease, kind, &mut roots)
             .unwrap();
     }
-    if let Some(version) = version {
+    if let Some(version) = version.as_ref() {
         let value = version
             .lookup(OwnedTerm::portable_small(777).unwrap())
             .unwrap()
