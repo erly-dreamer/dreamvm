@@ -107,7 +107,8 @@ fn b5_layout_is_exact_and_variable_records_avoid_max_width_slots() {
 
     assert_eq!(size_of::<B5Header>(), 56);
     assert_eq!(align_of::<B5Header>(), 8);
-    assert_eq!(size_of::<CanonicalDescriptor>(), 56);
+    // Fragment extent adds one descriptor word; cold-slot placement uses padding.
+    assert_eq!(size_of::<CanonicalDescriptor>(), 64);
     assert_eq!(size_of::<ColdDescriptorSlot>(), 24);
     assert_eq!(size_of::<ResidentFlatMapDescriptor>(), 32);
     assert_eq!(size_of::<ResidentFunDescriptor>(), 136);
@@ -149,7 +150,7 @@ fn b5_layout_is_exact_and_variable_records_avoid_max_width_slots() {
     .unwrap();
     assert_eq!(fun_plan.records.len(), 1);
     assert_eq!(fun_plan.records[0].kind, DescriptorRecordKind::ResidentFun);
-    assert_eq!(fun_plan.allocation.size(), 272);
+    assert_eq!(fun_plan.allocation.size(), 280);
     assert_eq!(
         fun_plan.allocation.size() - empty.allocation.size(),
         size_of::<CanonicalDescriptor>()
@@ -190,8 +191,8 @@ fn b5_layout_is_exact_and_variable_records_avoid_max_width_slots() {
     };
     let one_binary = B5LayoutPlan::prepare(&binary_input(1)).unwrap();
     let two_binaries = B5LayoutPlan::prepare(&binary_input(2)).unwrap();
-    assert_eq!(one_binary.allocation.size(), 184);
-    assert_eq!(two_binaries.allocation.size(), 256);
+    assert_eq!(one_binary.allocation.size(), 192);
+    assert_eq!(two_binaries.allocation.size(), 264);
     assert_eq!(
         two_binaries.allocation.size() - one_binary.allocation.size(),
         size_of::<ColdDescriptorSlot>() + size_of::<ResidentBinaryLeaseDescriptor>()
@@ -407,15 +408,15 @@ fn b5_magic_ref_owner_preserves_every_constructible_shell_and_exact_layout() {
     assert_eq!(size_of::<ContainedMagicRefDescriptor>(), 64);
     assert_eq!(size_of::<ColdDescriptorSlot>(), 24);
     assert_eq!(empty.allocation.size(), 56);
-    assert_eq!(reserved.allocation.size(), 136);
-    assert_eq!(one.allocation.size(), 200);
-    assert_eq!(two.allocation.size(), 288);
-    assert_eq!(one.records[0].offset, 136);
-    assert_eq!(two.records[0].offset, 160);
-    assert_eq!(two.records[1].offset, 224);
-    assert_eq!(mixed.allocation.size(), 256);
-    assert_eq!(mixed.records[0].offset, 160);
-    assert_eq!(mixed.records[1].offset, 192);
+    assert_eq!(reserved.allocation.size(), 144);
+    assert_eq!(one.allocation.size(), 208);
+    assert_eq!(two.allocation.size(), 296);
+    assert_eq!(one.records[0].offset, 144);
+    assert_eq!(two.records[0].offset, 168);
+    assert_eq!(two.records[1].offset, 232);
+    assert_eq!(mixed.allocation.size(), 264);
+    assert_eq!(mixed.records[0].offset, 168);
+    assert_eq!(mixed.records[1].offset, 200);
 
     let built_two = RegionSetOwner::build(
         &domain.lease,
@@ -438,7 +439,7 @@ fn b5_magic_ref_owner_preserves_every_constructible_shell_and_exact_layout() {
         },
     )
     .unwrap();
-    assert_eq!(built_two.requested_bytes().unwrap(), 288);
+    assert_eq!(built_two.requested_bytes().unwrap(), 296);
     built_two.close();
 
     for identity in local_shells.into_iter().chain(external_shells) {
@@ -933,11 +934,11 @@ fn b5_resource_owner_has_exact_layout_identity_and_explicit_close_separation() {
     let two_plan = B5LayoutPlan::prepare(&two_resources).unwrap();
     assert_eq!(size_of::<ResidentResourceDescriptor>(), 32);
     assert_eq!(size_of::<ColdDescriptorSlot>(), 24);
-    assert_eq!(reserved_plan.allocation.size(), 136);
-    assert_eq!(resource_plan.allocation.size(), 168);
-    assert_eq!(two_plan.allocation.size(), 224);
-    assert_eq!(two_plan.records[0].offset, 160);
-    assert_eq!(two_plan.records[1].offset, 192);
+    assert_eq!(reserved_plan.allocation.size(), 144);
+    assert_eq!(resource_plan.allocation.size(), 176);
+    assert_eq!(two_plan.allocation.size(), 232);
+    assert_eq!(two_plan.records[0].offset, 168);
+    assert_eq!(two_plan.records[1].offset, 200);
     assert_eq!(
         two_plan.allocation.size() - resource_plan.allocation.size(),
         56
@@ -948,7 +949,7 @@ fn b5_resource_owner_has_exact_layout_identity_and_explicit_close_separation() {
     );
 
     let owner = RegionSetOwner::build(&domain.lease, resource_input).unwrap();
-    assert_eq!(owner.requested_bytes().unwrap(), 168);
+    assert_eq!(owner.requested_bytes().unwrap(), 176);
     assert_eq!(alias.strong_count(), 3);
     let reference = owner
         .descriptor_reference(NonZeroU32::new(1).unwrap())
