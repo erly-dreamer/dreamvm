@@ -867,7 +867,7 @@ async fn drive(
 type NetKernelReplyTo = GenCallEnvelope;
 
 // The task retains its original query and effect owner. Only a child's
-// canceled query may finish through its same deferred close after live
+// admitted reply may finish through its same deferred close after live
 // publication refuses it. A static root host keeps its ordinary reply path.
 enum NetKernelConnectReply {
     Static {
@@ -882,34 +882,25 @@ enum NetKernelConnectReply {
 
 impl NetKernelConnectReply {
     fn complete(self, connected: bool) -> Result<(), dreamvm_node_substrate::SubstrateError> {
-        let (mut tx, reply_to) = match self {
-            Self::Static { tx, reply_to } | Self::Child { tx, reply_to } => (tx, reply_to),
-        };
-        tx.reply_gen_call(
-            &reply_to,
-            EtfTerm::Atom(Atom::known(if connected { "true" } else { "false" })),
-        )
-    }
-
-    fn cancel(self) -> Result<(), dreamvm_node_substrate::SubstrateError> {
+        let reply = EtfTerm::Atom(Atom::known(if connected { "true" } else { "false" }));
         match self {
-            Self::Static { mut tx, reply_to } => {
-                tx.reply_gen_call(&reply_to, EtfTerm::Atom(Atom::known("false")))
-            }
+            Self::Static { mut tx, reply_to } => tx.reply_gen_call(&reply_to, reply),
             Self::Child { mut tx, reply_to } => {
-                // Cancellation can also precede the child's close during VM
-                // shutdown. Preserve that live reply; only an unqueued refusal
-                // may use the exact retained close's callback authority.
-                match tx.reply_gen_call(&reply_to, EtfTerm::Atom(Atom::known("false"))) {
-                    Err(dreamvm_node_substrate::SubstrateError::ChannelClosed) => tx
-                        .reply_gen_call_from_hosted_callback(
-                            &reply_to,
-                            EtfTerm::Atom(Atom::known("false")),
-                        ),
+                // Either cancellation or the connection result can win after
+                // directory removal. Keep live publication first; only its
+                // unqueued refusal may use the exact retained close.
+                match tx.reply_gen_call(&reply_to, reply.clone()) {
+                    Err(dreamvm_node_substrate::SubstrateError::ChannelClosed) => {
+                        tx.reply_gen_call_from_hosted_callback(&reply_to, reply)
+                    }
                     result => result,
                 }
             }
         }
+    }
+
+    fn cancel(self) -> Result<(), dreamvm_node_substrate::SubstrateError> {
+        self.complete(false)
     }
 }
 

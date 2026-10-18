@@ -242,7 +242,7 @@ rootless completion fence. Resident completion and supervised task outcomes
 retain the generation captured at admission. Their purpose-specific enqueue
 may cross Closing, but scheduler consumption requires the same retained close
 (or the same live generation for a task failure). Ordinary resident effects
-still require a live directory entry. A canceled admitted `net_kernel`
+still require a live directory entry. An admitted `net_kernel` connection
 query can retain its original `GenCallEnvelope` through that callback path,
 including the original alias routing. It uses the same close-generation check
 as a hosted terminate reply; it does not authorize ordinary sends after close.

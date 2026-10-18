@@ -2632,7 +2632,7 @@ mod selected_tests {
     #[test]
     fn terminal_callback_send_requires_the_original_closing_attachment() {
         let Fixture {
-            kernel,
+            mut kernel,
             mut store,
             pid,
             key,
@@ -2698,24 +2698,40 @@ mod selected_tests {
                 .is_err()
         );
 
+        let replacement_pid = kernel.spawn_resident(SpawnOpts::default());
+        let replacement_directory = kernel
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&replacement_pid)
+            .unwrap();
+        assert_ne!(directory, replacement_directory);
         let replacement = store
             .prepare_active(
                 Box::new(SelectedTestHost {
-                    pid: pid.clone(),
+                    pid: replacement_pid.clone(),
                     pending_message: Arc::new(AtomicBool::new(false)),
                     exits: Arc::new(AtomicUsize::new(0)),
                 }),
-                directory,
+                replacement_directory,
             )
             .unwrap();
         let replacement_key = store.install_prepared_active(replacement);
         assert_ne!(key, replacement_key);
         close(&mut store, replacement_key);
         assert!(!store.terminal_callback_matches(&original, &pid, directory));
+        assert!(!store.terminal_callback_matches(
+            &original,
+            &replacement_pid,
+            replacement_directory,
+        ));
         let replacement = store
-            .prepare_terminal_attachment(&pid, directory, replacement_key)
+            .prepare_terminal_attachment(&replacement_pid, replacement_directory, replacement_key)
             .unwrap();
-        assert!(store.terminal_callback_matches(&replacement, &pid, directory));
+        assert!(store.terminal_callback_matches(
+            &replacement,
+            &replacement_pid,
+            replacement_directory,
+        ));
     }
 
     #[test]
