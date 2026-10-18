@@ -1412,13 +1412,76 @@ impl RegionSetOwner {
                 .expect("the original inbox batch remains owned"),
             resolve_atom,
         )?;
+        Ok(self.try_install_prepared_owned_term_import_batch(
+            lease,
+            owned,
+            prepared,
+            binary_base,
+            faults,
+        ))
+    }
+
+    /// Attempt an incoming Message copy in the original nonmoving tail.
+    ///
+    /// Message purpose survives an off-heap `None` fit. Unsupported shapes
+    /// and activated literals keep the original batch for guarded copying.
+    ///
+    /// # Errors
+    ///
+    /// Source preparation and copy refusals preserve the original batch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `owned` no longer contains the original message roles.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "source preparation and retained copy refusal remain distinct"
+    )]
+    pub fn try_install_same_vm_incoming_message_batch<ResolveError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        owned: &mut Option<Vec<OwnedTerm>>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
+        allocation: Option<RegionSetIncomingMessageAllocation>,
+        binary_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<
+        Result<Option<RegionSetOwnedTermCohortInstallCommit>, RegionSetFragmentInstallFailure>,
+        OwnedTermImportBatchPreparationRejection<ResolveError>,
+    > {
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch_borrowed(
+            owned
+                .as_ref()
+                .expect("the original message batch remains owned"),
+            resolve_atom,
+        )?
+        .with_incoming_message_allocation(allocation);
+        Ok(self.try_install_prepared_owned_term_import_batch(
+            lease,
+            owned,
+            prepared,
+            binary_base,
+            OwnedTermImportBatchFaultSelector::default(),
+        ))
+    }
+
+    fn try_install_prepared_owned_term_import_batch(
+        &mut self,
+        lease: &SchedulerTermLease,
+        owned: &mut Option<Vec<OwnedTerm>>,
+        prepared: PreparedOwnedTermImportBatch,
+        binary_base: RegionSetFragmentInstallVHeapBase,
+        faults: OwnedTermImportBatchFaultSelector,
+    ) -> Result<Option<RegionSetOwnedTermCohortInstallCommit>, RegionSetFragmentInstallFailure>
+    {
+        let incoming_message_copy = prepared.incoming_message_copy;
         let (roles, shared) = prepared.into_import_parts();
         let mut sources = Vec::new();
         if sources.try_reserve_exact(shared.len()).is_err() {
-            return Ok(Err(RegionSetFragmentInstallFailure {
+            return Err(RegionSetFragmentInstallFailure {
                 rejection: map_fragment_install_rejection(FragmentHeapCopyRejection::Allocation),
                 retirement_incident: false,
-            }));
+            });
         }
         sources.extend(
             shared
@@ -1475,7 +1538,13 @@ impl RegionSetOwner {
                         FragmentHeapCopyAdmissionRejection::SourceVmMismatch,
                     ));
                 }
-                let plan = FragmentCopyPlan::prepare_qualified(
+                if incoming_message_copy.is_some()
+                    && (fragment.module_literal_source_origin().is_some()
+                        || !fragment.detached_module_literal_origins().is_empty())
+                {
+                    return Ok(None);
+                }
+                let mut plan = FragmentCopyPlan::prepare_qualified(
                     fragment,
                     next_direct,
                     next_descriptor,
@@ -1485,6 +1554,18 @@ impl RegionSetOwner {
                     false,
                     (!plans.is_empty()).then_some((&sources[..index], &plans)),
                 )?;
+                if let Some(message) = incoming_message_copy {
+                    let payload_root = message
+                        .payload
+                        .and_then(|(source, root)| (source == index).then_some(root));
+                    if !plan.expand_direct_message_occurrences(
+                        fragment,
+                        next_direct,
+                        payload_root,
+                    )? {
+                        return Ok(None);
+                    }
+                }
                 if plan.descriptor_inputs.iter().any(|input| !match input {
                     Some(PreparedFragmentDescriptor::FlatMap(map)) => {
                         map.pair_count.checked_mul(2) == Some(map.source_children.len())
@@ -1594,6 +1675,12 @@ impl RegionSetOwner {
                 root_count,
                 &copy_faults,
             )?;
+            if let Some(allocation) = incoming_message_copy.and_then(|message| message.allocation) {
+                let copied_words = plans.iter().try_fold(0_usize, |words, plan| {
+                    words.checked_add(plan.direct_message_copy_words()?)
+                });
+                tail.placement = allocation.placement(copied_words);
+            }
             for (output, role) in outputs.iter_mut().zip(roles.iter()) {
                 if let PreparedOwnedTermImportRole::SharedRoot { source, root } = role {
                     let plan = plans
@@ -1648,7 +1735,6 @@ impl RegionSetOwner {
                         .expect("a successful fit consumes the original batch"),
                 );
                 self.commit_prepared_term_tail(PreparedTermBuildTail {
-                    placement: HeapObjectPlacement::Heap,
                     starts: PreparedTermTailStarts::Borrowed(&starts),
                     ..tail
                 });
@@ -1656,7 +1742,7 @@ impl RegionSetOwner {
                 for source in sources {
                     retirement_incident |= source.retire_contained();
                 }
-                Ok(Ok(Some(RegionSetOwnedTermCohortInstallCommit {
+                Ok(Some(RegionSetOwnedTermCohortInstallCommit {
                     rewritten_existing_roots: None,
                     exported_roots: outputs,
                     report: RegionSetFragmentInstallReport {
@@ -1668,13 +1754,13 @@ impl RegionSetOwner {
                         imported_young_binary_leases: 0,
                     },
                     retirement_incident,
-                })))
+                }))
             }
-            Ok(None) => Ok(Ok(None)),
-            Err(rejection) => Ok(Err(RegionSetFragmentInstallFailure {
+            Ok(None) => Ok(None),
+            Err(rejection) => Err(RegionSetFragmentInstallFailure {
                 rejection: map_fragment_install_rejection(rejection),
                 retirement_incident: false,
-            })),
+            }),
         }
     }
 

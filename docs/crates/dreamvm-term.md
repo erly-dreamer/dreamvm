@@ -1788,9 +1788,12 @@ nonliteral cons and nonempty-tuple graphs expand each child and root occurrence
 into the same prepared writer arrays. The original vacant direct and descriptor
 extents bound expansion before the commit loan, and the sole tail commit
 publishes the actual copied objects with their birth placement. A failed or
-dropped preparation leaves both owners unchanged. Literal, zero-word tuple,
-identity and other cold graphs still use their original delivery fallback;
-their complete message-purpose fit and copying remain unfinished.
+dropped preparation leaves both owners unchanged. Independently backed Message
+roles use the same retained-source nonmoving core before complete-root
+admission, with occurrence expansion independent of the optional fit. A miss
+retains the original source Vec for guarded installation. Literal, zero-word
+tuple, identity and other cold graphs still use their original delivery
+fallback; their complete message-purpose fit and copying remain unfinished.
 
 [Term preparation and ownership follow-ups](../plans/term-preparation-and-ownership.md)
 own the remaining private scaling changes and unused proof machinery; the

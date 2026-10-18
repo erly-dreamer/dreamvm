@@ -1255,12 +1255,16 @@ impl PrevalidatedResidentInboxPublication {
                 let owner_nil = heap.nil();
                 let mut outputs = [owner_nil; 2];
                 let root_count = 1 + usize::from(token.live_label().is_some());
-                // The original message purpose must reach the class-aware
-                // unpublished plan even when an off-heap queue has no fit.
-                // The ordinary alias-preserving tail has not joined that
-                // message writer yet.
-                let commit = {
-                    let installer = match heap.prepare_guarded_owned_term_import_batch_install(
+                let commit = match heap.try_install_nonmoving_incoming_message_batch(
+                    lease,
+                    &mut roles,
+                    |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                    incoming_message_allocation,
+                    &mut outputs[..root_count],
+                ) {
+                    Ok(Ok(Some(commit))) => commit,
+                    Ok(Ok(None)) => {
+                        let installer = match heap.prepare_guarded_owned_term_import_batch_install(
                     lease,
                     &mut roles,
                     |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
@@ -1312,10 +1316,17 @@ impl PrevalidatedResidentInboxPublication {
                         return Err(ResidentInboxPublicationInstallFailure::MessagePreparation);
                     }
                 };
-                    installer
-                        .with_incoming_message_allocation(incoming_message_allocation)
-                        .install_import_batch()
-                        .map_err(ResidentInboxPublicationInstallFailure::Install)?
+                        installer
+                            .with_incoming_message_allocation(incoming_message_allocation)
+                            .install_import_batch()
+                            .map_err(ResidentInboxPublicationInstallFailure::Install)?
+                    }
+                    Ok(Err(failure)) => {
+                        return Err(ResidentInboxPublicationInstallFailure::Install(failure));
+                    }
+                    Err(_) => {
+                        return Err(ResidentInboxPublicationInstallFailure::MessagePreparation);
+                    }
                 };
                 payload = outputs[0];
                 if let Some(label) = token.live_label_mut() {

@@ -428,22 +428,80 @@ impl ProcessTermScope<'_> {
             return Ok(Ok(None));
         }
         let base = self.heap.region_set_binary_vheap_base();
-        match self
+        let result = self
             .heap
             .region_set
-            .try_install_same_vm_owned_term_import_batch(lease, owned, resolve_atom, base)?
-        {
+            .try_install_same_vm_owned_term_import_batch(lease, owned, resolve_atom, base)?;
+        Ok(self.settle_nonmoving_owned_inbox_batch(result, output_slots))
+    }
+
+    /// Attempt an incoming Message copy before admitting moving roots.
+    ///
+    /// The original receiver's optional fit controls placement independently
+    /// of Message copy purpose. A miss preserves the same roles for guarded
+    /// installation, including off-heap messages and activated literals.
+    ///
+    /// # Errors
+    ///
+    /// Source qualification and copy refusals preserve the original batch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `owned` lacks its original batch and `output_slots` is empty.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "source qualification and copy refusal preserve distinct original errors"
+    )]
+    pub fn try_install_nonmoving_incoming_message_batch<ResolveError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        owned: &mut Option<Vec<OwnedTerm>>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
+        allocation: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
+        output_slots: &mut [ExecutionWord],
+    ) -> Result<
+        Result<Option<ProcessRegionOwnedTermCohortInstallCommit>, RegionSetFragmentInstallFailure>,
+        dreamvm_term::OwnedTermImportBatchPreparationRejection<ResolveError>,
+    > {
+        if owned.as_ref().map_or(0, Vec::len) != output_slots.len() {
+            return Ok(Ok(None));
+        }
+        let base = self.heap.region_set_binary_vheap_base();
+        let result = self
+            .heap
+            .region_set
+            .try_install_same_vm_incoming_message_batch(
+                lease,
+                owned,
+                resolve_atom,
+                allocation,
+                base,
+            )?;
+        Ok(self.settle_nonmoving_owned_inbox_batch(result, output_slots))
+    }
+
+    fn settle_nonmoving_owned_inbox_batch(
+        &mut self,
+        result: Result<
+            Option<dreamvm_term::RegionSetOwnedTermCohortInstallCommit>,
+            RegionSetFragmentInstallFailure,
+        >,
+        output_slots: &mut [ExecutionWord],
+    ) -> Result<Option<ProcessRegionOwnedTermCohortInstallCommit>, RegionSetFragmentInstallFailure>
+    {
+        match result {
             Ok(Some(commit)) => {
                 debug_assert!(commit.rewritten_existing_roots.is_none());
                 self.heap.settle_region_set_install_report(&commit.report);
                 output_slots.copy_from_slice(&commit.exported_roots);
-                Ok(Ok(Some(ProcessRegionOwnedTermCohortInstallCommit {
+                Ok(Some(ProcessRegionOwnedTermCohortInstallCommit {
                     report: commit.report,
                     retirement_incident: commit.retirement_incident,
-                })))
+                }))
             }
-            Ok(None) => Ok(Ok(None)),
-            Err(failure) => Ok(Err(failure)),
+            Ok(None) => Ok(None),
+            Err(failure) => Err(failure),
         }
     }
 

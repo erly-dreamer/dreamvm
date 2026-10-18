@@ -792,6 +792,15 @@ fn lexical_peer_message_copy_retains_original_shell_fallbacks() {
             .install_prepared_term_build(&domain.lease, Box::new([]), base, plan)
             .unwrap()
             .exported_root;
+        let owned = sender
+            .detach_fragment_root_batch(&domain.lease, &[root])
+            .unwrap()
+            .fragment
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
         let source_before = owner_projection_state(&sender);
         let before = owner_projection_state(&receiver);
         for allocation in [None, Some(RegionSetIncomingMessageAllocation::new(64))] {
@@ -805,6 +814,22 @@ fn lexical_peer_message_copy_retains_original_shell_fallbacks() {
                     |loan| assert!(loan.is_none()),
                 )
                 .unwrap();
+            let mut retained = Some(vec![owned.clone()]);
+            let original_seat = retained.as_ref().unwrap().as_ptr();
+            assert!(
+                receiver
+                    .try_install_same_vm_incoming_message_batch(
+                        &domain.lease,
+                        &mut retained,
+                        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                        allocation,
+                        base,
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(retained.as_ref().unwrap().as_ptr(), original_seat);
             assert_eq!(owner_projection_state(&receiver), before);
         }
         assert_eq!(owner_projection_state(&sender), source_before);
@@ -867,6 +892,33 @@ fn lexical_peer_message_copy_retains_literal_scalar_fallback_without_fit() {
             );
         })
         .unwrap();
+    let owned = sender
+        .detach_fragment_root_batch(&domain.lease, &[root])
+        .unwrap()
+        .fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    for allocation in [None, Some(RegionSetIncomingMessageAllocation::new(64))] {
+        let mut retained = Some(vec![owned.clone()]);
+        let original_seat = retained.as_ref().unwrap().as_ptr();
+        assert!(
+            receiver
+                .try_install_same_vm_incoming_message_batch(
+                    &domain.lease,
+                    &mut retained,
+                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                    allocation,
+                    base,
+                )
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(retained.as_ref().unwrap().as_ptr(), original_seat);
+    }
     assert_eq!(owner_projection_state(&receiver), before);
     assert_eq!(owner_projection_state(&sender), source_before);
     sender.close();

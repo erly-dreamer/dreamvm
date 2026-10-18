@@ -4846,13 +4846,17 @@ fn incoming_owned_message_copies_each_child_and_role_occurrence() {
         .next()
         .unwrap();
     let source_before = owner_projection_state(&sender);
-    for (capacity, message, free, role_count, expected_words, expected_fragment) in [
-        (128, false, None, 2, 23, 0),
-        (128, true, Some(44), 1, 43, 0),
-        (128, true, Some(43), 1, 43, 43),
-        (128, true, Some(87), 2, 86, 0),
-        (128, true, None, 2, 86, 0),
-        (16, true, Some(44), 1, 43, 0),
+    for (capacity, message, fast, free, role_count, expected_words, expected_fragment) in [
+        (128, false, false, None, 2, 23, 0),
+        (128, true, false, Some(44), 1, 43, 0),
+        (128, true, false, Some(43), 1, 43, 43),
+        (128, true, false, Some(87), 2, 86, 0),
+        (128, true, false, None, 2, 86, 0),
+        (16, true, false, Some(44), 1, 43, 0),
+        (128, true, true, Some(44), 1, 43, 0),
+        (128, true, true, Some(43), 1, 43, 43),
+        (128, true, true, None, 2, 86, 0),
+        (16, true, true, Some(44), 1, 43, 0),
     ] {
         let mut receiver = build(capacity);
         let original = owner_projection_state(&receiver);
@@ -4870,7 +4874,7 @@ fn incoming_owned_message_copies_each_child_and_role_occurrence() {
                 prepared
             }
         };
-        if message && role_count == 2 {
+        if message && !fast && role_count == 2 {
             let before = owner_projection_state(&receiver);
             for fault in [
                 FragmentHeapCopyFaultPoint::AfterImportedWord(4),
@@ -4891,15 +4895,53 @@ fn incoming_owned_message_copies_each_child_and_role_occurrence() {
                 assert_eq!(owner_projection_state(&sender), source_before);
             }
         }
-        let prepared = prepare();
-        let commit = receiver
-            .install_prepared_same_vm_owned_term_import_batch(
-                &domain.lease,
-                Box::new([]),
-                prepared,
-                base,
-            )
-            .unwrap();
+        let commit = if fast {
+            let mut retained = Some(vec![owned.clone(); role_count]);
+            let original_seat = retained.as_ref().unwrap().as_ptr();
+            let ready = receiver
+                .try_install_same_vm_incoming_message_batch(
+                    &domain.lease,
+                    &mut retained,
+                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                    free.map(RegionSetIncomingMessageAllocation::new),
+                    base,
+                )
+                .unwrap()
+                .unwrap();
+            if capacity >= expected_words {
+                assert!(retained.is_none());
+                ready.expect("the complete Message occurrence graph fits")
+            } else {
+                assert!(ready.is_none());
+                assert_eq!(retained.as_ref().unwrap().as_ptr(), original_seat);
+                assert_eq!(owner_projection_state(&receiver), original);
+                let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+                    retained.take().unwrap(),
+                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                )
+                .unwrap()
+                .with_incoming_message_allocation(
+                    free.map(RegionSetIncomingMessageAllocation::new),
+                );
+                receiver
+                    .install_prepared_same_vm_owned_term_import_batch(
+                        &domain.lease,
+                        Box::new([]),
+                        prepared,
+                        base,
+                    )
+                    .unwrap()
+            }
+        } else {
+            receiver
+                .install_prepared_same_vm_owned_term_import_batch(
+                    &domain.lease,
+                    Box::new([]),
+                    prepare(),
+                    base,
+                )
+                .unwrap()
+        };
         let installed = owner_projection_state(&receiver);
         if capacity >= expected_words {
             assert_eq!(installed.base_address, original.base_address);

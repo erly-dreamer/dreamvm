@@ -901,9 +901,12 @@ imports retain message purpose independently of an on-heap fit and bind each
 selected nonliteral cons or nonempty-tuple occurrence in the original Fragment
 plan. Both existing writers consume those bindings; a fitting physical tail
 publishes the original semantic placement with its initialized starts and
-extent. Generic imports preserve aliases. Complete BuildOwned message purpose, cold and literal fit, trace-label
-literal copying, off-heap lifetime and the physical cold-pressure gate remain
-unfinished.
+extent. The normal Message entry tries that same checked tail before root
+inventory admission. A physical miss retains its original source roles for
+the guarded installer; off-heap messages retain their copy purpose on both
+paths. Generic imports preserve aliases. Complete BuildOwned message purpose,
+cold and literal fit, trace-label literal copying, off-heap lifetime and the
+physical cold-pressure gate remain unfinished.
 Max-heap refusal currently
 follows completed collection; OTP instead rejects the first over-limit phase
 before completing it, emits no GC-end trace and does not count a completed
