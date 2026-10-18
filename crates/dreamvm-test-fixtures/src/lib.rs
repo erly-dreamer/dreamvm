@@ -82,6 +82,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // same nif_error stub shape as an OTP C-BIF declaration; a registered native
     // implementation of the same MFA must win at every dispatch entry point.
     "d1c_stub",
+    "dream_error_info_probe",
     // eprof differential driver: runs the OTP `eprof` profiler (call_time
     // breakpoints via erlang:trace_pattern(_, true, [call_time]) +
     // erlang:trace_info(_, call_time)) over its own go/1 + helper/1 and returns the

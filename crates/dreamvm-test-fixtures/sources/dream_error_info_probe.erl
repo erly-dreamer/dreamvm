@@ -1,0 +1,178 @@
+-module(dream_error_info_probe).
+-export([main/0]).
+
+%% unicode_SUITE:error_info/1.
+unicode_cases() ->
+    [{characters_to_binary, [abc]},
+     {characters_to_binary, [abc, utf8]},
+     {characters_to_binary, [abc, bad_encoding]},
+     {characters_to_binary, [abc, pqr, xyz]},
+     {characters_to_binary, [abc, latin1, utf8]},
+     {characters_to_binary, [<<1:1>>, utf8, latin1]},
+     {characters_to_list, [abc]},
+     {characters_to_list, [<<1:1>>]},
+     {characters_to_list, [<<"abc">>, xyz]},
+     {characters_to_list, [<<"abc",1:1>>, utf8]}].
+
+%% os_SUITE:error_info/1, minus the file-descriptor-exhaustion entries.
+os_cases() ->
+    [{cmd, [{no, string}]},
+     {cmd, [["echo 1", 0, 0, 0, 1]]},
+     {cmd, [{no, string}, #{}]},
+     {cmd, [{no, string}, no_map]},
+     {cmd, [<<"echo hello">>, no_map]},
+     {getenv, [{no, string}]},
+     {getenv, ["abc="]},
+     {getenv, [[97,98,99,0,120,121,122]]},
+     {getenv, [<<"PATH">>]},
+     {getenv, [a, default]},
+     {perf_counter, [bad_time_unit]},
+     {putenv, [<<"bad_key">>, <<"bad_value">>]},
+     {putenv, ["key", <<"bad_value">>]},
+     {putenv, [<<"bad_key">>, "value"]},
+     {putenv, ["k=1", "value"]},
+     {putenv, ["key", [0]]},
+     {set_signal, [bad_signal, bad_handling]},
+     {set_signal, [{bad, signal}, bad_handling]},
+     {set_signal, [{bad, signal}, ignore]},
+     {set_signal, [bad_signal, ignore]},
+     {set_signal, [sigint, ignore]},
+     {system_time, [bad_time_unit]},
+     {unsetenv, [{bad, key}]},
+     {unsetenv, [<<"bad_key">>]}] ++
+    case os:type() of
+        {unix, linux} -> [{set_signal, [siginfo, ignore]}];
+        _ -> []
+    end.
+
+%% re_SUITE:error_info/1, minus the compile-diagnostic and `import/1` entries.
+re_cases() ->
+    [{compile, [not_iodata]},
+     {compile, [not_iodata, not_list]},
+     {compile, [<<".*">>, [a|b]]},
+     {compile, [<<".*">>, [bad_option]]},
+     {compile, [{a,b}, [bad_option]]},
+     {inspect, [{re_pattern,0,0,0,<<"xyz">>}, namelist]},
+     {replace, [{a,b}, {x,y}, {z,z}]},
+     {replace, [{a,b}, {re_pattern,0,0,0,<<"xyz">>}, {z,z}]},
+     {replace, [{a,b}, {x,y}, {z,z}, [a|b]]},
+     {replace, [{a,b}, {re_pattern,0,0,0,<<"xyz">>}, [bad_option]]},
+     {replace, [[], [], {z,z}, not_a_list]},
+     {replace, ["abc", ".*", "x", [bad_option]]},
+     {run, [{a,b}, {x,y}]},
+     {run, [{a,b}, ".*", [a|b]]},
+     {run, [{a,b}, ".*", bad_options]},
+     {run, ["abc", {x,y}, [bad_option]]},
+     {run, ["abc", {re_pattern,0,0,0,<<"xyz">>}, 9999]},
+     {run, ["abc", ".*", [bad_option]]},
+     {run, ["abc", ".*", 9999]},
+     {split, ["abc", {re_pattern,0,0,0,<<"xyz">>}]},
+     {split, [{a,b}, ".*"]},
+     {split, ["abc", {re_pattern,0,0,0,<<"xyz">>}, [a|b]]},
+     {split, [{a,b}, ".*", [bad_option]]},
+     {split, ["abc", ".*", [bad_option]]}].
+
+%% atomics_SUITE / counters_SUITE:error_info/1, minus the `new/2` option and
+%% system-limit entries.
+atomics_cases(Ref) ->
+    [{add, [Ref, bad_index, bad_value]},
+     {add, [Ref, 0, 99]},
+     {add, [Ref, 11, 99]},
+     {add_get, [Ref, bad_index, bad_value]},
+     {add_get, [Ref, 0, 99]},
+     {compare_exchange, [Ref, bad_index, 50, 99]},
+     {exchange, [Ref, bad_index, 50]},
+     {get, [Ref, 0]},
+     {get, [Ref, bad_index]},
+     {info, [abc]},
+     {new, [0, []]},
+     {new, [11, bad_option_list]},
+     {new, [11, [bad_option]]},
+     {new, [1 bsl 64, []]},
+     {put, [Ref, 0, 42]},
+     {put, [Ref, 0, abc]},
+     {sub, [Ref, 0, 99]},
+     {sub, [Ref, 11, 99]},
+     {sub_get, [Ref, 0, 99]}].
+
+counters_cases(Ref) ->
+    [{add, [bad_ref, 1, 99]},
+     {add, [Ref, bad_index, bad_value]},
+     {add, [Ref, 0, 99]},
+     {add, [Ref, 11, 99]},
+     {get, [Ref, 0]},
+     {get, [Ref, bad_index]},
+     {info, [abc]},
+     {new, [0, []]},
+     {put, [Ref, 0, 42]},
+     {sub, [Ref, 0, 99]}].
+
+persistent_term_cases() ->
+    [{get, [{?MODULE, certainly_not_existing}]},
+     {get, [{?MODULE, certainly_not_existing}, default]},
+     {erase, [{?MODULE, certainly_not_existing}]}].
+
+%% `exception_SUITE:error_info/1` distinguishes an invalid discriminator from
+%% invalid remaining arguments through the BIF's `badopt` cause. Ordinary
+%% value validation keeps its argument-specific branch. The time_offset flag
+%% is recognized only with finalize, so other values select badopt too.
+erlang_cases() ->
+    [{decode_packet, [xyz, not_binary, not_list]},
+     {decode_packet, [xyz, <<>>, []]},
+     {decode_packet, [xyz, not_binary, [bad_option]]},
+     {decode_packet, [-1, <<>>, []]},
+     {decode_packet, [3, <<>>, []]},
+     {decode_packet, [<<>>, <<>>, []]},
+     {decode_packet, [raw, not_binary, []]},
+     {decode_packet, [raw, <<0:1>>, []]},
+     {decode_packet, [raw, <<>>, not_list]},
+     {decode_packet, [asn1, <<"abc">>, [bad_option]]},
+     {decode_packet, [raw, <<>>, [{packet_size, -1}]]},
+     {decode_packet, [raw, <<"body">>, []]},
+     {decode_packet, [line, <<"hello\nrest">>, []]},
+     {system_flag, [bad_flag, some_value]},
+     {system_flag, [{bad, flag}, whatever]},
+     {system_flag, [42, whatever]},
+     {system_flag, [time_offset, invalid]},
+     {system_flag, [time_offset, 42]},
+     {system_flag, [backtrace_depth, bad_depth]},
+     {system_flag, [min_heap_size, bad_size]},
+     {system_flag, [trace_control_word, -1]},
+     {system_flag, [error_logger, false]}].
+
+%% The rendered exception: what a user sees, and what the error_info map's
+%% marker and cause unlock.
+render(M, F, Args) ->
+    R = try apply(M, F, Args) of
+            V -> io_lib:format("ok ~P", [V, 4])
+        catch error:Reason:Stk ->
+            erl_error:format_exception(error, Reason, prune(M, Stk), #{})
+        end,
+    Flat = unicode:characters_to_binary(R),
+    %% `~p` inside `called as ...` wraps at a width that shifts with the printed
+    %% length of an opaque identity, so unwrap after a comma before joining.
+    One = re:replace(re:replace(Flat, ",\\s*\n\\s*", ",", [global, unicode, {return, binary}]),
+                     "\\s*\n\\s*", " | ", [global, unicode, {return, binary}]),
+    io:format("~p:~p/~p => ~ts~n", [M, F, length(Args), scrub(One)]).
+
+%% Keep the faulting frame only: everything under it is this probe's own.
+prune(M, [{M,_,_,_} = Top|_]) -> [Top];
+prune(_, Stk) -> Stk.
+
+%% An opaque identity prints differently on every run of ONE engine, so it
+%% cannot take part in a cross-engine diff. Nothing else is normalised.
+scrub(Bin) ->
+    re:replace(Bin, "#Ref<[0-9.]+>", "#Ref", [global, unicode, {return, binary}]).
+
+main() ->
+    [render(erlang, F, A) || {F, A} <- erlang_cases()],
+    [render(unicode, F, A) || {F, A} <- unicode_cases()],
+    [render(os, F, A) || {F, A} <- os_cases()],
+    [render(re, F, A) || {F, A} <- re_cases()],
+    Atomics = atomics:new(10, []),
+    [render(atomics, F, A) || {F, A} <- atomics_cases(Atomics)],
+    Counters = counters:new(10, [write_concurrency]),
+    [render(counters, F, A) || {F, A} <- counters_cases(Counters)],
+    [render(persistent_term, F, A) || {F, A} <- persistent_term_cases()],
+    io:format("done~n"),
+    halt(0).
