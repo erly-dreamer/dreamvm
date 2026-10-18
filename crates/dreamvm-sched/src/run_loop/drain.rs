@@ -19810,6 +19810,211 @@ mod resident_locality_tests {
     }
 
     #[test]
+    fn driver_terminal_fences_an_admitted_owner_grant_before_closed_publication() {
+        use dreamvm_bif_inet::{ClassicBirthPlan, ClassicBirthRegistry, ClassicTcpFamily};
+        use dreamvm_bif_traits::{
+            BifArgAccessRejection, BifArgs, NativeCallBrand, RegionTermRefPairVisitor,
+            RegionTermRefVisitor, TermScope, TermScopeBackend,
+        };
+        use dreamvm_gc::{ProcessHeap, ProcessTermScope};
+        use dreamvm_resources::inet_control::{
+            SelectedInetControlAck, SelectedInetControlGrant, SelectedInetControlProtocol,
+            SelectedInetControlResult, SelectedInetControlError,
+        };
+        use dreamvm_term::ExecutionWord;
+        struct ListenArguments<'scope, 'heap> {
+            words: [ExecutionWord; 2],
+            scope: std::cell::RefCell<&'scope mut ProcessTermScope<'heap>>,
+        }
+        impl TermScopeBackend for ListenArguments<'_, '_> {
+            fn argument_count(&self) -> usize {
+                self.words.len()
+            }
+            fn with_argument(
+                &self,
+                index: usize,
+                visitor: &mut dyn RegionTermRefVisitor,
+            ) -> Result<(), BifArgAccessRejection> {
+                let word = *self
+                    .words
+                    .get(index)
+                    .ok_or(BifArgAccessRejection::OutOfRange {
+                        index,
+                        len: self.words.len(),
+                    })?;
+                self.scope
+                    .borrow_mut()
+                    .with_term_ref(word, |value| visitor.visit(value))
+                    .map_err(BifArgAccessRejection::Resident)
+            }
+            fn with_argument_pair(
+                &self,
+                left: usize,
+                right: usize,
+                visitor: &mut dyn RegionTermRefPairVisitor,
+            ) -> Result<(), BifArgAccessRejection> {
+                let get = |index| {
+                    self.words
+                        .get(index)
+                        .copied()
+                        .ok_or(BifArgAccessRejection::OutOfRange {
+                            index,
+                            len: self.words.len(),
+                        })
+                };
+                self.scope
+                    .borrow_mut()
+                    .with_term_ref_pair(get(left)?, get(right)?, |left, right| {
+                        visitor.visit(left, right)
+                    })
+                    .map_err(BifArgAccessRejection::Resident)
+            }
+            fn argument_structural_len(&self, index: usize) -> Result<u32, BifArgAccessRejection> {
+                let word = *self
+                    .words
+                    .get(index)
+                    .ok_or(BifArgAccessRejection::OutOfRange {
+                        index,
+                        len: self.words.len(),
+                    })?;
+                self.scope
+                    .borrow_mut()
+                    .with_term_ref(word, |value| {
+                        value.bounded_structural_len(dreamvm_bif_traits::BIF_COST_LIST_CELL_LIMIT)
+                    })
+                    .map_err(BifArgAccessRejection::Resident)?
+                    .map_err(BifArgAccessRejection::Projection)
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let mut original = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        ).unwrap();
+        original.kernel.claim_resident_home().unwrap();
+        let mut drive = original.drive_context();
+        let scheduler = drive.scheduler_mut();
+        let owner = scheduler.test_admit_resident(SpawnOpts::default());
+        let target = scheduler.test_admit_resident(SpawnOpts::default());
+        dreamvm_resources::async_bif::set_current_pid(owner.clone());
+        let mut heap = ProcessHeap::new_in_term_domain(
+            scheduler.kernel.state().term_domain_lease(),
+        ).unwrap();
+        let plan = heap.with_term_scope(|mut scope| {
+            let words = [scope.small(0).unwrap(), scope.nil()];
+            let brand = NativeCallBrand::new();
+            let arguments = ListenArguments {
+                words,
+                scope: std::cell::RefCell::new(&mut scope),
+            };
+            ClassicBirthPlan::tcp_listen(
+                BifArgs::from_scope(TermScope::from_backend(&brand, &arguments)),
+                ClassicTcpFamily::Inet,
+            ).unwrap()
+        });
+        dreamvm_resources::async_bif::clear_current_pid();
+        let route = plan.registry().clone();
+        let mut admission = scheduler
+            .io
+            .port_table
+            .prepare_classic_port_admission(
+                owner.clone(),
+                Arc::clone(&scheduler.env.inet_monitor_registry),
+                scheduler.socket_delivery_registry(),
+            )
+            .unwrap();
+        let port = admission.port().clone();
+        let domain = scheduler.vm_identity_domain().clone();
+        match &route {
+            ClassicBirthRegistry::Tcp(registry) => registry
+                .prepare_classic_locator(port.clone(), &domain)
+                .unwrap(),
+            ClassicBirthRegistry::Udp(registry) => registry
+                .prepare_classic_locator(port.clone(), &domain)
+                .unwrap(),
+        }
+        // Only the host future runs here, outside table/resident/heap loans. This
+        // is the actual already-admitted plan, not a BIF body blocking its home.
+        let ready = tokio::runtime::Handle::current()
+            .block_on(plan.start(port.clone(), admission.activity_source().clone()))
+            .unwrap();
+        scheduler
+            .io
+            .port_table
+            .prepare_classic_port_resource(
+                &mut admission,
+                ready.resource(),
+                &route,
+                ready.backend_override(),
+                ready.tcp_runtime(),
+            )
+            .unwrap();
+        let locator = scheduler
+            .io
+            .port_table
+            .prepared_classic_port_locator(&admission)
+            .unwrap();
+        route
+            .with_prepared_classic_locator_publication(&port, &domain, |credit| {
+                scheduler
+                    .io
+                    .port_table
+                    .commit_prepared_classic_port_admission(&mut admission)
+                    .unwrap();
+                credit.commit(locator);
+            })
+            .unwrap();
+        admission.retire().unwrap();
+        let resource = ready.resource().clone();
+        ready.activate();
+
+        let dreamvm_bif_inet::SelectedInetControlAdmission::Transfer(source) =
+            dreamvm_bif_inet::admit_selected_inet_control(
+                resource.clone(), SelectedInetControlProtocol::Tcp, &owner, &target,
+            )
+        else {
+            panic!("the actual canonical socket admits its owner transfer");
+        };
+        let source = runtime.block_on(source.begin_quiesce()).unwrap();
+        let source = source.pause_registry().unwrap();
+        let link = scheduler.io.port_table
+            .prepare_classic_owner_link_transfer(&port, &owner, &target).unwrap();
+        let (ack, wait) = SelectedInetControlAck::channel();
+        let grant = SelectedInetControlGrant::new(source, ack).with_owner_link(Some(link));
+
+        // The same original closed notice is queued, but no mailbox admission
+        // has acknowledged it. The target already owns a genuine grant.
+        scheduler.apply_classic_driver_failure(
+            port.clone(), Some(Atom::known("normal")), true, None,
+        );
+        assert!(scheduler.kernel.selected_host_op_cutoff_active());
+        grant.commit(target);
+        assert_eq!(runtime.block_on(wait),
+            SelectedInetControlResult::Error(SelectedInetControlError::Closed),
+            "an accepted terminal fences even an independently admitted target grant");
+        assert!(!resource.is_closed(), "physical retirement waits for the notice");
+        assert_eq!(scheduler.io.port_table.is_port_open(&port), Ok(false));
+        let registry = scheduler.socket_delivery_registry();
+        let notices = registry.drain_where(|pid| pid == &owner);
+        assert_eq!(notices.len(), 1);
+        let socket_delivery::SocketMessage::ClosedNotice(receipt) = &notices[0].message else {
+            panic!("the original pending closed source remains intact");
+        };
+        assert_eq!(receipt.owner(), &owner);
+        assert!(!receipt.is_published());
+        receipt.complete();
+        drop(notices);
+        scheduler.drain_host_ops();
+        assert!(!scheduler.kernel.selected_host_op_cutoff_active());
+        assert!(resource.is_closed());
+    }
+
+    #[test]
     fn driver_failures_drain_only_on_the_ports_original_table_home() {
         let primary = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
