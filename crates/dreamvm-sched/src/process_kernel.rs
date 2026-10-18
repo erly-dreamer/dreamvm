@@ -19495,6 +19495,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             replaced.is_none(),
             "a selected dist-spawn reference is unique in its requester"
         );
+        let mut retirement_incident = false;
         if let Some((prepared, label, events)) = seq_trace {
             self.process_mut().commit_selected_seq_trace_spawn(prepared);
             if let Some(events) = events {
@@ -19502,19 +19503,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     publish_selected_relationship_trace(&mut self.context, None, events)
                 {
                     crate::host_attachment::retire_panic_contained(incident);
-                    return RunningResidentMaterialization::Fatal(
-                        ResidentStatelessBifFailure::TerminalInstall,
-                    );
+                    retirement_incident = true;
                 }
             }
             if let Some(incident) = retire_selected_send_values(label) {
                 crate::host_attachment::retire_panic_contained(incident);
-                return RunningResidentMaterialization::Fatal(
-                    ResidentStatelessBifFailure::TerminalInstall,
-                );
+                retirement_incident = true;
             }
         }
+        // Trace publication commits the send attempt. Contained retirement
+        // incidents cannot discard its already-admitted original request.
         self.context.state.queue_dist_spawn_request(request);
+        if retirement_incident {
+            return RunningResidentMaterialization::Fatal(
+                ResidentStatelessBifFailure::TerminalInstall,
+            );
+        }
         RunningResidentMaterialization::Installed
     }
 

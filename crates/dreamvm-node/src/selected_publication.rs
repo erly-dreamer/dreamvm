@@ -9,16 +9,17 @@ pub(crate) enum DeferredPublicationStep<E> {
 }
 
 pub(crate) fn publish_one_deferred<T, E>(
-    first: &mut std::vec::IntoIter<T>,
-    second: &mut std::vec::IntoIter<T>,
+    sources: &mut [&mut std::vec::IntoIter<T>],
     publish: impl FnOnce(T) -> Result<(), E>,
 ) -> DeferredPublicationStep<E> {
-    let next = first.next().or_else(|| second.next());
+    let next = sources.iter_mut().find_map(|source| source.next());
     let Some(next) = next else {
         return DeferredPublicationStep::Complete;
     };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| publish(next))) {
-        Ok(Ok(())) if first.len() + second.len() == 0 => DeferredPublicationStep::Complete,
+        Ok(Ok(())) if sources.iter().all(|source| source.len() == 0) => {
+            DeferredPublicationStep::Complete
+        }
         Ok(Ok(())) => DeferredPublicationStep::More,
         Ok(Err(error)) => DeferredPublicationStep::Rejected(error),
         Err(_) => DeferredPublicationStep::Panicked,
@@ -36,7 +37,7 @@ mod tests {
         let mut calls = Vec::new();
 
         assert_eq!(
-            publish_one_deferred(&mut message, &mut token, |value| {
+            publish_one_deferred(&mut [&mut message, &mut token], |value| {
                 calls.push(value);
                 Ok::<(), u8>(())
             }),
@@ -47,7 +48,7 @@ mod tests {
         assert_eq!(token.len(), 2);
 
         assert_eq!(
-            publish_one_deferred(&mut message, &mut token, |value| {
+            publish_one_deferred(&mut [&mut message, &mut token], |value| {
                 calls.push(value);
                 Err::<(), _>(17_u8)
             }),
@@ -63,11 +64,32 @@ mod tests {
     }
 
     #[test]
+    fn empty_middle_source_does_not_hide_the_final_publication_tail() {
+        let mut options = vec![1_u8].into_iter();
+        let mut token = Vec::new().into_iter();
+        let mut arguments = vec![2_u8].into_iter();
+        let mut calls = Vec::new();
+        for expected in [
+            DeferredPublicationStep::More,
+            DeferredPublicationStep::Complete,
+        ] {
+            assert_eq!(
+                publish_one_deferred(&mut [&mut options, &mut token, &mut arguments], |value| {
+                    calls.push(value);
+                    Ok::<(), ()>(())
+                },),
+                expected,
+            );
+        }
+        assert_eq!(calls, [1, 2]);
+    }
+
+    #[test]
     fn panicking_hook_is_consumed_before_containment() {
         let mut message = vec![5_u8].into_iter();
         let mut token = Vec::new().into_iter();
         assert_eq!(
-            publish_one_deferred::<_, ()>(&mut message, &mut token, |_| {
+            publish_one_deferred::<_, ()>(&mut [&mut message, &mut token], |_| {
                 panic!("hostile save hook")
             }),
             DeferredPublicationStep::Panicked

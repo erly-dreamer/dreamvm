@@ -2147,8 +2147,7 @@ impl SelectedDistRetainedSources {
 
     fn publish_one_magic_reference(&mut self) -> Result<(), SelectedDistPublicationFailure> {
         match publish_one_deferred(
-            &mut self.message_saves,
-            &mut self.token_saves,
+            &mut [&mut self.message_saves, &mut self.token_saves],
             DeferredMagicReferenceSave::publish,
         ) {
             DeferredPublicationStep::Complete => Ok(()),
@@ -2176,19 +2175,14 @@ impl SelectedDistRetainedSources {
 
 impl SelectedDistSpawnRetainedSources {
     fn publish_one_magic_reference(&mut self) -> Result<(), SelectedDistPublicationFailure> {
-        let step = if self.option_saves.len() != 0 {
-            publish_one_deferred(
+        let step = publish_one_deferred(
+            &mut [
                 &mut self.option_saves,
                 &mut self.token_saves,
-                DeferredMagicReferenceSave::publish,
-            )
-        } else {
-            publish_one_deferred(
-                &mut self.token_saves,
                 &mut self.argument_saves,
-                DeferredMagicReferenceSave::publish,
-            )
-        };
+            ],
+            DeferredMagicReferenceSave::publish,
+        );
         match step {
             DeferredPublicationStep::Complete => Ok(()),
             DeferredPublicationStep::More => Err(SelectedDistPublicationFailure::More),
