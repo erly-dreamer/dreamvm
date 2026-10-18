@@ -1428,6 +1428,11 @@ claims that the behavior is permanently out of scope.
   restoring a connected role wakes only an already admitted wait after
   releasing its guards. Current status and fresh receive/shutdown admission
   consult that role rather than inferring it from the original allocation.
+  Linked stream backing preparation selects its original driver's current
+  role before constructing the Resource. The same socket stores either
+  unregistered active intent or a registered delivery-row ID; registered
+  mode remains owned by that row. OPEN/listener promotion and role-aware
+  option/input completion consumers are not yet switched to that backing.
   Post-timeout old-event buffering and accounting remain a separate
   compatibility obligation. Open, listener and datagram replacement
   transitions remain incomplete,

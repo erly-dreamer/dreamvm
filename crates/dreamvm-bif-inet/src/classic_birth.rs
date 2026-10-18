@@ -212,15 +212,16 @@ impl std::fmt::Debug for PreparedClassicBirth {
 }
 
 impl PreparedClassicBirth {
-    pub(crate) fn linked_connected(
+    pub(crate) fn linked_stream(
         io: crate::resource::AcceptedStream,
         context: ClassicBirthContext,
         registry: Arc<crate::tcp::TcpRegistry>,
         soft: crate::resource::SoftOpts,
         active: dreamvm_resources::socket_delivery::ActiveMode,
+        role: crate::resource::TcpRole,
     ) -> Result<Self, ClassicBirthFailure> {
         let deliveries = Arc::clone(&context.deliveries);
-        let ready = crate::tcp::prepare_linked_connected(io, context, registry, soft, active)?;
+        let ready = crate::tcp::prepare_linked_stream(io, context, registry, soft, active, role)?;
         Ok(Self {
             prepared: PreparedBirth::Tcp(ready),
             deliveries,

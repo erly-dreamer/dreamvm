@@ -303,10 +303,7 @@ impl Snapshot {
         soft.exit_on_close = inner
             .exit_on_close
             .load(std::sync::atomic::Ordering::Acquire);
-        let active = socket
-            .delivery_id()
-            .and_then(dreamvm_resources::socket_delivery::active_mode)
-            .unwrap_or(ActiveMode::Passive);
+        let active = socket.active_mode_with(dreamvm_resources::socket_delivery::active_mode);
         Self {
             active,
             kernel: inner.socket_fd.kernel_opts(),
@@ -375,10 +372,7 @@ impl Snapshot {
         soft.exit_on_close = inner
             .exit_on_close
             .load(std::sync::atomic::Ordering::Acquire);
-        let active = socket
-            .delivery_id()
-            .and_then(dreamvm_resources::socket_delivery::active_mode)
-            .unwrap_or(ActiveMode::Passive);
+        let active = socket.active_mode_with(dreamvm_resources::socket_delivery::active_mode);
         Self {
             active,
             kernel: inner.socket_fd.requested_kernel_opts(mask),

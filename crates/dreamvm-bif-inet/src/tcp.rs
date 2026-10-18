@@ -2190,26 +2190,28 @@ pub(crate) fn prepare_linked_listener(
     )))
 }
 
-pub(crate) fn prepare_linked_connected(
+pub(crate) fn prepare_linked_stream(
     io: AcceptedStream,
     context: crate::ClassicBirthContext,
     registry: Arc<TcpRegistry>,
     soft: crate::resource::SoftOpts,
     active: ActiveMode,
+    role: crate::resource::TcpRole,
 ) -> Result<ClassicTcpBirthReady, crate::ClassicBirthFailure> {
-    let state = SocketState::new(io, context.owner.clone(), context.accounting)
+    let state = SocketState::new_with_role(io, context.owner.clone(), context.accounting, role)
         .map_err(|error| crate::ClassicBirthFailure::Error(classic_error_atom(&error)))?;
     let state = match context.activity {
         Some(source) => state.with_classic_activity(source),
         None => state,
     };
     state.set_soft_opts(soft);
+    state.set_unregistered_active(active);
     let resource = Resource::new_unregistered(state);
     let socket = resource.as_resource_ref();
     let identity = context
         .identity
         .expect("linked descriptor retains original Port identity");
-    let delivery = if active.is_active() {
+    let delivery = if role == crate::resource::TcpRole::Connected && active.is_active() {
         match context.owner.clone() {
             Some(owner) => Some(
                 context
@@ -4721,12 +4723,15 @@ fn tcp_setopt_active_from_original(
         let _serial = serial
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (owner, delivery) = socket
-            .with_value(|state| (state.owner(), state.delivery_id()))
+        let (owner, delivery, current) = socket
+            .with_value(|state| {
+                (
+                    state.owner(),
+                    state.delivery_id(),
+                    state.active_mode_with(|id| deliveries.active_mode(id)),
+                )
+            })
             .map_err(|_| atom_einval())?;
-        let current = delivery
-            .and_then(|id| deliveries.active_mode(id))
-            .unwrap_or(ActiveMode::Passive);
         let (mode, notify_passive) =
             transition_active_mode(current, update).map_err(|_| atom_einval())?;
         if let Some(owner) = owner {

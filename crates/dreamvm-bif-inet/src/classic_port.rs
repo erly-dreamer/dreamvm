@@ -773,6 +773,8 @@ impl ClassicPortResource {
                     } else {
                         match *state.inner().role.lock().expect("TCP role mutex poisoned") {
                             crate::resource::TcpRole::Open => 1,
+                            crate::resource::TcpRole::Listening => 1 | 8,
+                            crate::resource::TcpRole::Connecting => 1 | 16,
                             crate::resource::TcpRole::Connected => 1 | 4,
                         }
                     }
@@ -793,12 +795,7 @@ impl ClassicPortResource {
                 resource.with_value(|state| state.listen_active()).ok()
             }
             ClassicResource::Connected(resource) => resource
-                .with_value(|state| {
-                    state
-                        .delivery_id()
-                        .and_then(|id| self.deliveries.active_mode(id))
-                        .unwrap_or(ActiveMode::Passive)
-                })
+                .with_value(|state| state.active_mode_with(|id| self.deliveries.active_mode(id)))
                 .ok(),
             ClassicResource::Datagram(resource) => resource
                 .with_value(|state| {

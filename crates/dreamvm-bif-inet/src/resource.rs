@@ -129,6 +129,8 @@ use terminal::{IoDirection, IoErrorDelivery, IoTerminal, PeerEofDelivery, Termin
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TcpRole {
     Open,
+    Listening,
+    Connecting,
     Connected,
 }
 

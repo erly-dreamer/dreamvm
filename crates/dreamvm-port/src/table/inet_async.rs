@@ -1371,7 +1371,7 @@ impl PortTable {
                         if matches!(operation.outcome, Some(ClassicIoOutcome::ListenerBound)) {
                             driver.prepare_listener_backing(context)
                         } else {
-                            driver.prepare_connected_backing(context, Arc::clone(registry))
+                            driver.prepare_stream_backing(context, Arc::clone(registry))
                         }
                     }
                     dreamvm_bif_inet::ClassicBirthRegistry::Udp(_) => {

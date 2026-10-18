@@ -234,6 +234,14 @@ impl Default for SoftOpts {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ActiveOwner {
+    // Before read admission, this allocation owns the descriptor's active
+    // intent. After admission, the original delivery row owns its mode.
+    Unregistered(dreamvm_resources::socket_delivery::ActiveMode),
+    Registered(u64),
+}
+
 /// Resource state for a connected TCP socket.
 ///
 /// The inner halves are wrapped in an `Arc<Mutex<...>>` for the same reason as
@@ -256,14 +264,8 @@ pub struct SocketState {
     /// sets it. A `std::sync::Mutex` (not tokio's) so it is readable/writable
     /// synchronously from inside a `Resource::with_value` closure.
     owner: std::sync::Mutex<Option<Pid>>,
-    /// The active-mode delivery registration id in
-    /// `dreamvm_resources::socket_delivery`, once a reader task has been armed.
-    ///
-    /// `None` until the first `setopts({active, _})` with a known owner spawns
-    /// the reader and registers the socket. Subsequent `setopts` re-arm by id;
-    /// `controlling_process/2` re-targets the owner by id. A `std::sync::Mutex`
-    /// so it is mutable from inside a `Resource::with_value` closure.
-    delivery_id: std::sync::Mutex<Option<u64>>,
+    /// Unregistered active intent or the sole registered delivery-mode owner.
+    active_owner: std::sync::Mutex<ActiveOwner>,
     /// Write timeout for `gen_tcp:send/2`, set by `inet:setopts({send_timeout, N})`.
     ///
     /// `None` means no timeout (indefinite, the default). `Some(ms)` races the
@@ -341,19 +343,29 @@ impl SocketState {
         owner: Option<Pid>,
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> std::io::Result<Self> {
+        Self::new_with_role(stream, owner, io_accounting, TcpRole::Connected)
+    }
+
+    pub(crate) fn new_with_role(
+        stream: AcceptedStream,
+        owner: Option<Pid>,
+        io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
+        role: TcpRole,
+    ) -> std::io::Result<Self> {
         let stream = match stream {
             AcceptedStream::External(socket) => socket,
             AcceptedStream::Registered(socket) => SocketDescriptor::registered(socket)?,
             AcceptedStream::Tcp(socket) => SocketDescriptor::owned(socket.into_std()?.into())?,
             AcceptedStream::Unix(socket) => SocketDescriptor::owned(socket.into_std()?.into())?,
         };
-        Ok(Self::from_external(stream, owner, io_accounting))
+        Ok(Self::from_external(stream, owner, io_accounting, role))
     }
 
-    pub(crate) fn from_external(
+    fn from_external(
         stream: Arc<SocketDescriptor>,
         owner: Option<Pid>,
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
+        role: TcpRole,
     ) -> Self {
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let local_addr = stream
@@ -361,7 +373,7 @@ impl SocketState {
             .address(false)
             .ok()
             .and_then(socket2_endpoint);
-        let role = Arc::new(std::sync::Mutex::new(TcpRole::Connected));
+        let role = Arc::new(std::sync::Mutex::new(role));
         let read_half = OwnedReadHalf {
             socket: stream.clone(),
             role: role.clone(),
@@ -413,7 +425,9 @@ impl SocketState {
                 rearm: Arc::new(tokio::sync::Notify::new()),
             },
             owner: std::sync::Mutex::new(owner),
-            delivery_id: std::sync::Mutex::new(None),
+            active_owner: std::sync::Mutex::new(ActiveOwner::Unregistered(
+                dreamvm_resources::socket_delivery::ActiveMode::Passive,
+            )),
             send_timeout_ms: std::sync::Mutex::new(None),
             send_timeout_close: std::sync::Mutex::new(0),
             soft_opts: std::sync::Mutex::new(SoftOpts::default()),
@@ -476,12 +490,53 @@ impl SocketState {
 
     /// Return the active-mode delivery registration id, if a reader is armed.
     pub(crate) fn delivery_id(&self) -> Option<u64> {
-        *self.delivery_id.lock().expect("delivery_id mutex poisoned")
+        match *self
+            .active_owner
+            .lock()
+            .expect("active owner mutex poisoned")
+        {
+            ActiveOwner::Unregistered(_) => None,
+            ActiveOwner::Registered(id) => Some(id),
+        }
     }
 
     /// Record the active-mode delivery registration id (first arming only).
     pub(crate) fn set_delivery_id(&self, id: u64) {
-        *self.delivery_id.lock().expect("delivery_id mutex poisoned") = Some(id);
+        *self
+            .active_owner
+            .lock()
+            .expect("active owner mutex poisoned") = ActiveOwner::Registered(id);
+    }
+
+    pub(crate) fn active_mode_with(
+        &self,
+        registered: impl FnOnce(u64) -> Option<dreamvm_resources::socket_delivery::ActiveMode>,
+    ) -> dreamvm_resources::socket_delivery::ActiveMode {
+        let owner = *self
+            .active_owner
+            .lock()
+            .expect("active owner mutex poisoned");
+        match owner {
+            ActiveOwner::Unregistered(mode) => mode,
+            ActiveOwner::Registered(id) => {
+                registered(id).unwrap_or(dreamvm_resources::socket_delivery::ActiveMode::Passive)
+            }
+        }
+    }
+
+    pub(crate) fn set_unregistered_active(
+        &self,
+        mode: dreamvm_resources::socket_delivery::ActiveMode,
+    ) {
+        let mut owner = self
+            .active_owner
+            .lock()
+            .expect("active owner mutex poisoned");
+        assert!(
+            matches!(*owner, ActiveOwner::Unregistered(_)),
+            "registered active mode belongs to its original delivery row"
+        );
+        *owner = ActiveOwner::Unregistered(mode);
     }
 
     /// Return the send timeout in milliseconds, if set.

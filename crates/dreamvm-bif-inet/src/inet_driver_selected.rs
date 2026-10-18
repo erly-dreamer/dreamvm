@@ -988,25 +988,37 @@ impl InetDriverPort {
         )
     }
 
-    /// Prepare canonical connected backing from the same registered descriptor.
+    /// Prepare canonical TCP backing from the same registered descriptor.
     /// Refusal retains the original descriptor allocation in this row.
     ///
     /// # Errors
     /// Returns the existing backing-preparation refusal without closing the Port.
     #[doc(hidden)]
-    pub fn prepare_connected_backing(
+    pub fn prepare_stream_backing(
         &mut self,
         context: crate::ClassicBirthContext,
         registry: std::sync::Arc<crate::TcpRegistry>,
     ) -> Result<crate::PreparedClassicBirth, crate::ClassicBirthFailure> {
         use std::sync::Arc;
+        let role = match self.state {
+            InetDriverState::Open => crate::resource::TcpRole::Open,
+            InetDriverState::Listening => crate::resource::TcpRole::Listening,
+            InetDriverState::Connecting => crate::resource::TcpRole::Connecting,
+            InetDriverState::Connected => crate::resource::TcpRole::Connected,
+            InetDriverState::Unopened => {
+                return Err(crate::ClassicBirthFailure::Error(
+                    erly_symbols::Atom::known("einval"),
+                ));
+            }
+        };
         if let Some(InetDriverSocket::External(io)) = &self.socket {
-            return crate::PreparedClassicBirth::linked_connected(
+            return crate::PreparedClassicBirth::linked_stream(
                 crate::resource::AcceptedStream::External(Arc::clone(io)),
                 context,
                 registry,
                 self.backing_soft_options(),
                 self.backing_active_mode(),
+                role,
             );
         }
 
@@ -1044,12 +1056,13 @@ impl InetDriverPort {
             }
         };
         self.socket = Some(InetDriverSocket::External(Arc::clone(&io)));
-        crate::PreparedClassicBirth::linked_connected(
+        crate::PreparedClassicBirth::linked_stream(
             crate::resource::AcceptedStream::External(io),
             context,
             registry,
             self.backing_soft_options(),
             self.backing_active_mode(),
+            role,
         )
     }
 
