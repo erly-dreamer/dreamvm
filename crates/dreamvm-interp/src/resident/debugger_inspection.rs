@@ -246,6 +246,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::Dispatch)?
             .dispatch_borrow();
+        if let Some(entry) = &self.admitted_local_call_entry
+            && entry.ip == self.ip
+            && self
+                .dispatch_module
+                .as_ref()
+                .is_some_and(|owner| Arc::ptr_eq(&entry.owner, &owner.record))
+        {
+            return Ok(entry.arity as usize);
+        }
         if let Some(context) = &self.debugger_x_context
             && context.ip == self.ip
             && self

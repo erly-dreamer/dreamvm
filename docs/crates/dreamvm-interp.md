@@ -2536,21 +2536,25 @@ before exposing those registers. Hibernate's visible `M,F,Args` context can be
 reconstructed from its original target generation and retained argument roots;
 it must not be replaced by the target's argument prefix alone.
 
-The suspended-inspection prototype retains a rootless saved-X context at
-qualified direct local-call and Return stops. The original dispatcher records
-the arranged argument prefix or X0 result with its exact retained dispatch
-owner and IP before its signal/yield boundary. Ordinary dispatch and accepted
-native entry invalidate that stopped view before register mutation; resident
-custody moves it with the original interpreter. Validated integer-native
-before-instruction publication records that same bounded source policy after
-restoring its original current bank, source, debit and parent state. The
-native transport-bank width and statepoint root inventory do not define the
-visible extent. The real scalar-loop control proves native invocation before
-ordinary suspension and compares its full report with pinned OTP and the
-independent interpreter. This does not establish other native statepoints or
-the remaining dynamic-call, trap and internal-instruction stop contracts.
-Those producers must retain their actual admitted context before the complete
-inspection surface can be qualified.
+The suspended-inspection prototype retains a local call's unfinished entry
+hooks only after its original trace, frame and target-IP transition commits.
+The retained continuation owns the exact admitted generation and argument
+count; inspection projects that count rather than attaching the callee's
+arity to its caller's instruction. Resume uses the original signal and
+terminal handling before consuming the remaining entry hooks, without another
+opcode debit. Normal inline entry uses those same hooks. Return records X0
+only after restoring the actual caller continuation and frame. Resident
+custody moves both original continuations and rootless inspection metadata
+with the interpreter.
+
+Validated integer-native before-instruction publication still records its
+bounded source policy after restoring the original bank, source, debit and
+parents. The scalar-loop control proves actual native invocation, but cannot
+establish mixed-function native call admission. Native transport width and
+statepoint roots do not define the visible extent. Dynamic-call, trap,
+internal-pressure and instruction-limit stops remain unfinished. Their actual
+admitted context, and the remaining native transitions, must be qualified
+before the complete inspection surface can be delivered.
 
 Frame inspection retains the original catch Y operand beside its existing
 handler continuation. Its absolute slot follows from that operand and the

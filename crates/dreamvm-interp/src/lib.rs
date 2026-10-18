@@ -4288,6 +4288,33 @@ impl PendingLoadBinaryPurge {
     }
 }
 
+/// A local call whose trace and frame transition have committed, but whose
+/// original entry hooks have not run. Arguments remain in the original X bank.
+struct AdmittedLocalCallEntry {
+    owner: Arc<ExecutionModuleOwnerRecord>,
+    ip: usize,
+    arity: u32,
+    label: Label,
+    kind: NativeLocalCallKind,
+}
+
+impl AdmittedLocalCallEntry {
+    fn assert_detached_root_contract(&self) {
+        let Self {
+            owner,
+            ip,
+            arity,
+            label,
+            kind,
+        } = self;
+        let _: &Arc<ExecutionModuleOwnerRecord> = owner;
+        let _: &usize = ip;
+        let _: &u32 = arity;
+        let _: &Label = label;
+        let _: &NativeLocalCallKind = kind;
+    }
+}
+
 /// The original stopped register prefix and its exact dispatch generation.
 /// This retains no register words and cannot admit execution.
 struct SavedDebuggerXContext {
@@ -4379,6 +4406,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// when virtual work restores the normalized exhausted-budget floor.
     virtual_reduction_adjustment: i64,
     debugger_x_context: Option<SavedDebuggerXContext>,
+    admitted_local_call_entry: Option<AdmittedLocalCallEntry>,
     /// Instruction pointer: offset into `DreamModule::instructions`.
     pub ip: usize,
     /// Process identity.
@@ -5923,6 +5951,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             fcalls: _fcalls,
             virtual_reduction_adjustment: _virtual_reduction_adjustment,
             debugger_x_context: _debugger_x_context,
+            admitted_local_call_entry: _admitted_local_call_entry,
             ip: _ip,
             pid: _pid,
             exception: _exception,
@@ -6068,6 +6097,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             _policy,
         } = self;
         let _ = _policy;
+        if let Some(entry) = _admitted_local_call_entry {
+            entry.assert_detached_root_contract();
+        }
         if let Some(context) = _debugger_x_context {
             context.assert_detached_root_contract();
         }
@@ -6371,6 +6403,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             fcalls: P::SLOT_BUDGET,
             virtual_reduction_adjustment: 0,
             debugger_x_context: None,
+            admitted_local_call_entry: None,
             ip: 0,
             pid,
             exception: None,
@@ -9731,6 +9764,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     });
                 }
             };
+            let resumed_local_entry =
+                self.process
+                    .admitted_local_call_entry
+                    .as_ref()
+                    .is_some_and(|entry| {
+                        entry.ip == ip && Arc::ptr_eq(&entry.owner, &self.cur_module.owner().record)
+                    });
+            if self.process.admitted_local_call_entry.is_some() && !resumed_local_entry {
+                // An original exception/owner transition supersedes this entry.
+                self.process.admitted_local_call_entry = None;
+            }
             let fcalls_before_instruction = fcalls;
             let semantic_continuation = matches!(
                 instr,
@@ -9769,7 +9813,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     } if instruction_ip == ip => opcode_debit,
                     _ => None,
                 });
-            let cost = if semantic_continuation {
+            let cost = if semantic_continuation || resumed_local_entry {
                 0
             } else {
                 retained_binary_match_debit
@@ -9792,9 +9836,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // gen. `young_alloc_pressure()` reads a thread-local bool (a single
             // `Cell::get`). The selected term owner raises it when the
             // running young generation crosses its soft cap.
+            let call_or_return_admission = matches!(
+                instr,
+                Instruction::Call { .. } | Instruction::CallOnly { .. } | Instruction::Return
+            );
             if self.preemptible
                 && P::ALLOW_PREEMPTION
-                && (P::YieldStrategy::should_yield(fcalls)
+                && !resumed_local_entry
+                && ((P::YieldStrategy::should_yield(fcalls) && !call_or_return_admission)
                     || steps >= SLOT_STEP_CAP
                     || dreamvm_gc::young_alloc_pressure())
             {
@@ -9803,12 +9852,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.ip = ip;
                 self.process.fcalls = fcalls;
 
-                // Direct local calls already hold the exact arranged argument
-                // prefix. Return retains its actual result in X0. Capture only
-                // these qualified contexts at this original stop producer;
-                // other stop families need their own admission contract.
-                self.process.debugger_x_context =
-                    SavedDebuggerXContext::at_source(&self.cur_module.owner().record, ip, instr);
+                // Internal pressure and instruction-limit stops need their own
+                // authored context. A callsite's target arity is not its frame.
+                self.process.debugger_x_context = None;
 
                 let receive_candidate_active = self.process.has_active_resident_receive_candidate();
 
@@ -11192,6 +11238,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // than the trivial/guard path, so the flush/reload they pay is off the
         // hottest path.
 
+        if self.process.admitted_local_call_entry.is_some() {
+            return self.with_canonical_dispatch(ip, fcalls, |s| {
+                let entry = s
+                    .process
+                    .admitted_local_call_entry
+                    .take()
+                    .expect("validated original local entry");
+                s.finish_local_call_entry(
+                    entry.arity,
+                    entry.label,
+                    entry.ip,
+                    entry.kind,
+                    None,
+                    false,
+                )
+                .map(|step| match step {
+                    NativeTermCallOnlyStep::Dispatch(step) => step,
+                    _ => unreachable!("resumed entry uses ordinary native admission"),
+                })
+            });
+        }
+
         // HOT opcode set. The dynamic profile of the v0.6 compute-bound bar
         // workloads (fib: Label/Line/Move/GcBif2/SelectVal/Return/Call/IsInteger/
         // IsGe/Allocate/Deallocate; sieve adds IsNonemptyList/GetList/IsNeExact/
@@ -12501,6 +12569,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             None => return self.return_terminal(),
         };
+        if self.preemptible
+            && P::ALLOW_PREEMPTION
+            && P::YieldStrategy::should_yield(self.process.fcalls)
+        {
+            // OTP DISPATCH_RETURN saves X0 after restoring the caller's CP.
+            self.process.debugger_x_context = Some(SavedDebuggerXContext {
+                owner: Arc::clone(&self.cur_module.owner().record),
+                ip: self.process.ip,
+                live: 1,
+            });
+            self.drain_admitted_stop_signals()?;
+            return Ok(DispatchStep::Yield {
+                resume_ip: self.process.ip,
+            });
+        }
         Ok(DispatchStep::Continue)
     }
 
@@ -13925,21 +14008,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             native_caller: None,
         });
         self.process.ip = target_ip;
-        if *arity == 1
-            && let Some(result) = self.try_intercept_local_code_query(*arity, *label, target_ip)
-        {
-            return result;
+        if self.stop_at_admitted_local_entry(
+            *arity,
+            *label,
+            target_ip,
+            NativeLocalCallKind::Call,
+        )? {
+            return Ok(DispatchStep::Yield {
+                resume_ip: target_ip,
+            });
         }
-        if *arity == 3
-            && let Some(result) =
-                self.try_intercept_local_runtime_debugger(*arity, *label, target_ip)
-        {
-            return result;
-        }
-        if let Some(bif) = self.local_public_bif(*arity, *label, target_ip) {
-            return self.op_nif_start_bif_intercept(bif, *arity);
-        }
-        self.selected_native_local_call_entry(*arity, target_ip, NativeLocalCallKind::Call)
+        self.finish_local_call_entry(
+            *arity,
+            *label,
+            target_ip,
+            NativeLocalCallKind::Call,
+            None,
+            false,
+        )
+        .map(|step| match step {
+            NativeTermCallOnlyStep::Dispatch(step) => step,
+            _ => unreachable!("ordinary call does not request native-loop continuation"),
+        })
     }
 
     // Public OTP code wrappers call their queries locally. Admit the exact
@@ -14177,38 +14267,105 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         self.push_tail_trace_return_frame(mark);
         self.process.ip = target_ip;
-        if *arity == 1
-            && let Some(result) = self.try_intercept_local_code_query(*arity, *label, target_ip)
+        if native_entry.is_none()
+            && self.stop_at_admitted_local_entry(
+                *arity,
+                *label,
+                target_ip,
+                NativeLocalCallKind::Only,
+            )?
+        {
+            return Ok(NativeTermCallOnlyStep::Dispatch(DispatchStep::Yield {
+                resume_ip: target_ip,
+            }));
+        }
+        self.finish_local_call_entry(
+            *arity,
+            *label,
+            target_ip,
+            NativeLocalCallKind::Only,
+            native_entry,
+            has_trace_mark,
+        )
+    }
+
+    fn stop_at_admitted_local_entry(
+        &mut self,
+        arity: u32,
+        label: Label,
+        target_ip: usize,
+        kind: NativeLocalCallKind,
+    ) -> Result<bool, InterpError> {
+        if !self.preemptible
+            || !P::ALLOW_PREEMPTION
+            || !P::YieldStrategy::should_yield(self.process.fcalls)
+        {
+            return Ok(false);
+        }
+        // The exact target generation, trace admission, frame and argument bank
+        // are already committed. Resume only the remaining original entry hooks.
+        self.process.admitted_local_call_entry = Some(AdmittedLocalCallEntry {
+            owner: Arc::clone(&self.cur_module.owner().record),
+            ip: target_ip,
+            arity,
+            label,
+            kind,
+        });
+        self.drain_admitted_stop_signals()?;
+        Ok(true)
+    }
+
+    fn drain_admitted_stop_signals(&mut self) -> Result<(), InterpError> {
+        if !self.process.has_active_resident_receive_candidate()
+            && let Some(context) = self.proc_ctx.as_deref_mut()
+        {
+            drain_signals(context, &self.process.pid)?;
+        }
+        Ok(())
+    }
+
+    fn finish_local_call_entry(
+        &mut self,
+        arity: u32,
+        label: Label,
+        target_ip: usize,
+        kind: NativeLocalCallKind,
+        native_entry: Option<usize>,
+        has_trace_mark: bool,
+    ) -> Result<NativeTermCallOnlyStep, InterpError> {
+        if arity == 1
+            && let Some(result) = self.try_intercept_local_code_query(arity, label, target_ip)
         {
             return result.map(NativeTermCallOnlyStep::Dispatch);
         }
-        if *arity == 3
-            && let Some(result) =
-                self.try_intercept_local_runtime_debugger(*arity, *label, target_ip)
+        if arity == 3
+            && let Some(result) = self.try_intercept_local_runtime_debugger(arity, label, target_ip)
         {
             return result.map(NativeTermCallOnlyStep::Dispatch);
         }
-        if let Some(bif) = self.local_public_bif(*arity, *label, target_ip) {
+        if let Some(bif) = self.local_public_bif(arity, label, target_ip) {
             return self
-                .op_nif_start_bif_intercept(bif, *arity)
+                .op_nif_start_bif_intercept(bif, arity)
                 .map(NativeTermCallOnlyStep::Dispatch);
         }
-        // Ordinary callee entry consumes only its argument prefix. Trace and
-        // native-entry retries above retain the original register bank until
-        // they complete; their independently inventoried sources stay intact.
-        // The complete GC inventory may scan every physical X slot, so replace
-        // dead caller words instead of teaching it an advisory live hint.
-        for slot in self.process.x_regs.iter_mut().skip(*arity as usize) {
-            *slot = self.process.nil_word;
+        if kind == NativeLocalCallKind::Only {
+            // Ordinary callee entry consumes only its argument prefix. Trace and
+            // native-entry retries above retain the original register bank until
+            // they complete; their independently inventoried sources stay intact.
+            // The complete GC inventory may scan every physical X slot, so replace
+            // dead caller words instead of teaching it an advisory live hint.
+            for slot in self.process.x_regs.iter_mut().skip(arity as usize) {
+                *slot = self.process.nil_word;
+            }
+            if native_entry == Some(target_ip) {
+                return if has_trace_mark {
+                    Ok(NativeTermCallOnlyStep::Dispatch(DispatchStep::Continue))
+                } else {
+                    Ok(NativeTermCallOnlyStep::SameEntry { target_ip })
+                };
+            }
         }
-        if native_entry == Some(target_ip) {
-            return if has_trace_mark {
-                Ok(NativeTermCallOnlyStep::Dispatch(DispatchStep::Continue))
-            } else {
-                Ok(NativeTermCallOnlyStep::SameEntry { target_ip })
-            };
-        }
-        self.selected_native_local_call_entry(*arity, target_ip, NativeLocalCallKind::Only)
+        self.selected_native_local_call_entry(arity, target_ip, kind)
             .map(NativeTermCallOnlyStep::Dispatch)
     }
 
