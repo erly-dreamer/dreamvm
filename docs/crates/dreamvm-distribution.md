@@ -154,6 +154,14 @@ A different destination VM cannot publish the retained projection. The
 coordinator flushes connection-owned replies after the scheduler applies
 retained events.
 
+The direct `dreamvm-distribution/inbound-single-event` feature selects an
+experimental retained `Option<DistEvent>` representation for that one-event
+projection and its commit-hook inbox admission. The default keeps the current
+Vec-backed path. Both paths reserve destination queue capacity before
+relationship commit, retain a present event on refusal, and commit empty
+projections under the inbox lock. This private feature has no facade forwarding
+and is not the production default.
+
 The selected runtime has one scheduler-facing ingress. Ordinary `SEND`,
 `SEND_SENDER`, `REG_SEND`, `ALIAS_SEND`, and message-form alternative-action
 signals compile the structurally validated ETF payload into a bounded,

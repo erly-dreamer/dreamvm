@@ -7,6 +7,10 @@ license.workspace = true
 description = "Plaintext and TLS Erlang distribution transport for DREAM nodes"
 
 [features]
+# The owning crate defaults to the existing Vec-backed projection.
+default = []
+# Measured candidate for retaining one inbound projection without a staging Vec.
+inbound-single-event = []
 
 [dependencies]
 dreamvm-term        = { path = "../dreamvm-term" }

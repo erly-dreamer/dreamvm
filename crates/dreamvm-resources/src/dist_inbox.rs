@@ -41,11 +41,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dreamvm_term::{Pid, Port, Ref, VmIdentityDomain};
-use erly_symbols::NodeName;
-
-use erly_symbols::Atom;
-
+use erly_symbols::{Atom, NodeName};
 use crate::cross_sched::{OwnedMessageEnvelope, SelectedEtfExitEnvelope, SelectedEtfExitReason};
+
+#[cfg(test)]
+thread_local! {
+    static DIST_INBOX_SINGLE_EVENT_RESERVATION_REFUSAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Immutable selected authority for one inbound distributed-spawn request.
 ///
@@ -1012,6 +1014,41 @@ impl DistInboxSender {
         Ok(())
     }
 
+    /// Reserve one optional event, commit source bookkeeping, then publish it.
+    ///
+    /// An empty event still commits source bookkeeping under the inbox lock.
+    /// Refusal leaves a present event in `event` and never calls `commit`.
+    #[doc(hidden)]
+    pub fn try_push_option_with(
+        &self,
+        event: &mut Option<DistEvent>,
+        commit: impl FnOnce(),
+    ) -> Result<(), std::collections::TryReserveError> {
+        let mut queue = self
+            .inner
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let additional = usize::from(event.is_some());
+        #[cfg(test)]
+        let reservation = if additional != 0
+            && DIST_INBOX_SINGLE_EVENT_RESERVATION_REFUSAL.with(|refusal| refusal.replace(false))
+        {
+            queue.try_reserve(usize::MAX)
+        } else {
+            queue.try_reserve(additional)
+        };
+        #[cfg(not(test))]
+        let reservation = queue.try_reserve(additional);
+        reservation?;
+        commit();
+        if let Some(event) = event.take() {
+            queue.push_back(event);
+        }
+        self.inner.queued.store(queue.len(), Ordering::Release);
+        Ok(())
+    }
+
     /// Publish one original event after fallible queue admission.
     ///
     /// Refusal returns that exact event without making it visible.
@@ -1150,6 +1187,66 @@ mod tests {
                 crate::SelectedMessageFrom::Process(pid(0)),
             ),
         }
+    }
+
+    #[test]
+    fn optional_event_admission_commits_before_fifo_publication() {
+        let (tx, rx) = DistInbox::new_in_domain(VmIdentityDomain::new());
+        tx.push(send_event(1));
+        let mut event = Some(send_event(2));
+        let committed = std::cell::Cell::new(false);
+
+        tx.try_push_option_with(&mut event, || {
+            assert_eq!(rx.depth(), 1, "the new event is not visible at commit");
+            committed.set(true);
+        })
+        .expect("one queue slot is admitted");
+
+        assert!(committed.get());
+        assert!(event.is_none());
+        assert_eq!(rx.depth(), 2);
+        let events = rx.drain();
+        assert!(matches!(&events[0], DistEvent::Send { to, .. } if to == &pid(1)));
+        assert!(matches!(&events[1], DistEvent::Send { to, .. } if to == &pid(2)));
+    }
+
+    #[test]
+    fn empty_optional_admission_commits_without_changing_queue() {
+        let (tx, rx) = DistInbox::new_in_domain(VmIdentityDomain::new());
+        tx.push(send_event(1));
+        let mut event = None;
+        let committed = std::cell::Cell::new(false);
+
+        tx.try_push_option_with(&mut event, || {
+            assert_eq!(rx.depth(), 1);
+            committed.set(true);
+        })
+        .expect("empty admission has no queue capacity requirement");
+
+        assert!(committed.get());
+        assert!(event.is_none());
+        assert_eq!(rx.depth(), 1);
+        let events = rx.drain();
+        assert!(matches!(events.as_slice(), [DistEvent::Send { to, .. }] if to == &pid(1)));
+    }
+
+    #[test]
+    fn optional_event_refusal_keeps_event_and_skips_commit() {
+        let (tx, rx) = DistInbox::new_in_domain(VmIdentityDomain::new());
+        tx.push(send_event(1));
+        let mut event = Some(send_event(2));
+        let committed = std::cell::Cell::new(false);
+        DIST_INBOX_SINGLE_EVENT_RESERVATION_REFUSAL.with(|refusal| refusal.set(true));
+
+        let _refusal = tx
+            .try_push_option_with(&mut event, || committed.set(true))
+            .expect_err("injected queue reservation refusal");
+
+        assert!(!committed.get());
+        assert!(matches!(event.as_ref(), Some(DistEvent::Send { to, .. }) if to == &pid(2)));
+        assert_eq!(rx.depth(), 1);
+        let events = rx.drain();
+        assert!(matches!(events.as_slice(), [DistEvent::Send { to, .. }] if to == &pid(1)));
     }
 
     /// push -> drain returns the one event that was pushed.

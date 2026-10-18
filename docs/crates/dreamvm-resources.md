@@ -15,6 +15,10 @@ The distribution inbox also carries the original native-fiber send receipt.
 Its canonical VM Ref qualifies the exact pending operation without importing a
 process-layer generation type. Fallible single-event admission returns the same
 event; producer retry cannot replay the already admitted frame.
+Its hidden optional-event commit hook reserves capacity for zero or one event,
+runs source bookkeeping while the queue is locked, and publishes a present
+event only after that commit. Refusal preserves the option and skips the
+callback; an empty option still runs the bookkeeping callback.
 
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
