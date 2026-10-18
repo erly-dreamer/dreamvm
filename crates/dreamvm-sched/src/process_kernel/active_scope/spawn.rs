@@ -1643,16 +1643,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             None
         };
-        let module = self
-            .context
-            .state
-            .arc_atom_table()
+        let atom_table = self.context.state.atom_table();
+        let module = atom_table
             .intern(module.as_str())
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-        let function = self
-            .context
-            .state
-            .arc_atom_table()
+        let function = atom_table
             .intern(function.as_str())
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
         let mut intent = Some(dreamvm_process::SpawnIntent::resident_mfa(
