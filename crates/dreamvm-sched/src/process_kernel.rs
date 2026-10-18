@@ -71686,6 +71686,7 @@ impl ProcessKernel {
         result: &dreamvm_process::DistSpawnReplyResult,
         link_confirmed: bool,
         monitor_confirmed: bool,
+        trace_token: Option<&dreamvm_resources::SelectedEtfSeqTraceToken>,
     ) -> SelectedDistSpawnReplyPublication {
         use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
         use dreamvm_process::{DistSpawnLinkOutcome, OutgoingMonitorTarget};
@@ -71808,6 +71809,34 @@ impl ProcessKernel {
             return SelectedDistSpawnReplyPublication::Retry;
         }
 
+        let trace = trace_token.cloned().map(|token| {
+            let (
+                label,
+                previous,
+                current,
+                send,
+                recv,
+                print,
+                timestamp,
+                monotonic,
+                strict_monotonic,
+                sender,
+            ) = token.into_parts();
+            let mut metadata = dreamvm_process::ResidentSeqTraceMetadata::new_unadmitted(
+                previous,
+                current,
+                send,
+                recv,
+                print,
+                timestamp,
+                monotonic,
+                strict_monotonic,
+                sender,
+            );
+            metadata.admit_destination(&self.state.seq_trace_generation());
+            (label, metadata)
+        });
+        let output_arity = 1 + usize::from(trace.is_some());
         let plan = if suppressed {
             None
         } else {
@@ -71821,6 +71850,7 @@ impl ProcessKernel {
                         .unwrap_or_else(|_| erly_symbols::Atom::known("system_limit")))
                 }
             };
+            let label = trace.as_ref().map(|(label, _)| Arc::clone(label));
             match PreparedTermBuildPlan::build(1, move |builder, roots| {
                 let tag = builder.existing(
                     roots
@@ -71839,7 +71869,13 @@ impl ProcessKernel {
                     ),
                 };
                 let reply = builder.tuple(&[tag, request_ref, status, value])?;
-                builder.select_result(reply)
+                let output = if let Some(label) = label {
+                    let label = label.stage_value(builder)?;
+                    builder.tuple(&[reply, label])?
+                } else {
+                    reply
+                };
+                builder.select_result(output)
             }) {
                 Ok(plan) => Some(plan),
                 Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
@@ -71988,15 +72024,22 @@ impl ProcessKernel {
             .with_active_beam(|scope| {
                 let (task, mut heap_scope, store, mut resident) = scope.into_parts();
                 let mut output = Vec::new();
-                if output.try_reserve_exact(1).is_err() || output.capacity() != 1 {
+                if output.try_reserve_exact(output_arity).is_err()
+                    || output.capacity() != output_arity
+                {
                     return Transaction::Retry;
                 }
-                output.push(heap_scope.non_value());
+                output.resize(output_arity, heap_scope.non_value());
                 let mut output = output.into_boxed_slice();
                 let reservation = match resident.process_mut().inbox.reserve_message_insertion(
-                    dreamvm_process::InboxMessageTokenPurpose::Preserve,
+                    trace.as_ref().map_or(
+                        dreamvm_process::InboxMessageTokenPurpose::Preserve,
+                        |(_, metadata)| {
+                            dreamvm_process::InboxMessageTokenPurpose::Install(metadata.clone())
+                        },
+                    ),
                     false,
-                    1,
+                    output_arity,
                 ) {
                     Ok(reservation) => reservation,
                     Err(_) => return Transaction::Retry,
@@ -72179,7 +72222,26 @@ impl ProcessKernel {
                     }
                 };
                 let (built, _objects, _words, retirement_incident) = commit.into_parts();
-                built.publish_into(&mut output[0]);
+                if trace.is_some() {
+                    let slots: &mut [ExecutionWord; 2] = output
+                        .as_mut()
+                        .try_into()
+                        .expect("a tokenized reply reserved its exact pair");
+                    if heap_scope.unpack_built_tuple_into(built, slots).is_err() {
+                        drop(retained_zero_roots);
+                        let _ = resident
+                            .process_mut()
+                            .inbox
+                            .cancel_message_insertion(reservation);
+                        return Transaction::Fatal {
+                            disposition: PeerDisposition::Restore,
+                            incident: retire_selected_send_values(monitor_tag),
+                            retirement_incident,
+                        };
+                    }
+                } else {
+                    built.publish_into(&mut output[0]);
+                }
                 drop(retained_zero_roots);
 
                 let rare = resident.process_mut().rare_mut();

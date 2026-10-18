@@ -12527,10 +12527,14 @@ impl Scheduler {
                 } else {
                     DistSpawnReplyResult::Refused(error_reason.clone())
                 };
-                match self
-                    .kernel
-                    .publish_selected_dist_spawn_reply(to, request_id, &result, *link, *monitor)
-                {
+                match self.kernel.publish_selected_dist_spawn_reply(
+                    to,
+                    request_id,
+                    &result,
+                    *link,
+                    *monitor,
+                    trace_token.as_ref(),
+                ) {
                     crate::process_kernel::SelectedDistSpawnReplyPublication::Settled {
                         incident,
                         retirement_incident,
@@ -13372,6 +13376,7 @@ impl Scheduler {
                 &pending.noconnection_result,
                 false,
                 false,
+                None,
             ) {
                 crate::process_kernel::SelectedDistSpawnReplyPublication::Retry => {
                     self.io.pending_selected_nodedown = Some(pending);
