@@ -7813,7 +7813,8 @@ mod tests {
                 session_id: dreamvm_trace::registry::SESSION_DEFAULT,
                 target: YieldingTraceTarget::Port(port.clone()),
                 enable: true,
-                flags: dreamvm_trace::flags::TRACE_RECEIVE,
+                flags: dreamvm_trace::flags::TRACE_RECEIVE
+                    | dreamvm_trace::flags::TRACE_SCHED_PORTS,
                 destination: Some(YieldingTraceDestination::Process(tracer.clone())),
             },
             session: None,
@@ -7841,16 +7842,103 @@ mod tests {
             Pin::new(&mut wait).poll(&mut context),
             Poll::Ready(Outcome::Applied { changed: false })
         );
-        // The same real OS Port now belongs to the admitted native caller.
-        // Its generation-bound effects channel observes the actual Home result;
-        // no bytecode task or substitute write callback supplies that result.
-        let connect = sched
-            .io
-            .port_table
-            .prepare_port_connect(&port, tracer.clone())
-            .unwrap()
-            .unwrap();
-        assert!(connect.commit(&mut sched.io.port_table).is_ok());
+        // Drive a real queued non-bang connect through the same Home. Its
+        // message-free input emits SCHEDULE around the operation, then the
+        // RECEIVE trace follows the committed owner change.
+        let (connect_reply_tx, connect_reply_rx) = std::sync::mpsc::channel();
+        let connect_caller = dreamvm_node_substrate::ResidentHostEffects::try_bind_current(
+            dreamvm_node_substrate::HostOpSender::without_wake_in_domain(
+                connect_reply_tx,
+                domain.clone(),
+            )
+            .with_pid_directory(sched.kernel.state().pid_directory_handle()),
+            tracer.clone(),
+        )
+        .unwrap();
+        sched
+            .raw_host_op_sender()
+            .send_recovering(dreamvm_node_substrate::HostOp::SelectedPortHome(
+                dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
+                    command_execution: dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued,
+                    port: port.clone(),
+                    resume_ip: 16,
+                    call: dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall::Call(
+                        dreamvm_port::ResidentPortCall::Connect {
+                            port: port.clone(),
+                            new_owner: tracer.clone(),
+                        },
+                    ),
+                    completion: connect_caller.into(),
+                },
+            ))
+            .expect("original non-bang connect Home ingress");
+        {
+            use erly_etf::Term;
+            use erly_symbols::Atom;
+            let atom = |name| Term::Atom(Atom::known(name));
+            let schedule = |tag| {
+                Term::Tuple(vec![
+                    atom("trace"),
+                    Term::Port(port.to_erly()),
+                    atom(tag),
+                    Term::Integer(0),
+                ])
+            };
+            let expected = vec![
+                schedule("in"),
+                Term::Tuple(vec![
+                    atom("trace"),
+                    Term::Port(port.to_erly()),
+                    atom("receive"),
+                    Term::Tuple(vec![
+                        Term::Pid(tracer.to_erly()),
+                        Term::Tuple(vec![atom("connect"), Term::Pid(tracer.to_erly())]),
+                    ]),
+                ]),
+                schedule("out"),
+            ];
+            let mut observed = Vec::new();
+            let mut completed = false;
+            for _ in 0..1000 {
+                let _ = sched.run_one();
+                match sched.test_take_mailbox_message(&tracer) {
+                    Ok(Some(message)) => {
+                        let mut value = dreamvm_etf::owned_to_etf(message).unwrap();
+                        if let Term::Tuple(fields) = &mut value
+                            && fields.len() == 4
+                            && fields[3] == Term::SmallInteger(0)
+                        {
+                            fields[3] = Term::Integer(0);
+                        }
+                        if value == expected[1] {
+                            assert_eq!(
+                                sched.io.port_table.owner_snapshot(&port).unwrap(),
+                                Some(tracer.clone()),
+                                "non-bang RECEIVE follows the committed owner change"
+                            );
+                        }
+                        observed.push(value);
+                    }
+                    Ok(None)
+                    | Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
+                        dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                    )) => {}
+                    Err(error) => panic!("original connect trace observation failed: {error:?}"),
+                }
+                completed |= connect_reply_rx.try_recv().is_ok();
+                if completed && observed.len() == expected.len() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(observed, expected, "connect preserves SCHEDULE/RECEIVE order");
+            assert!(completed, "original connect completes after its trace");
+            assert_eq!(
+                sched.io.port_table.owner_snapshot(&port).unwrap(),
+                Some(tracer.clone()),
+                "original connect installs its target owner"
+            );
+        }
         let source_plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
             let nil = builder.nil()?;
             let a = builder.small(i64::from(b'a'))?;
