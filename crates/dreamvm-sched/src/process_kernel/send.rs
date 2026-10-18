@@ -115,9 +115,9 @@ pub(crate) fn selected_send_noconnect_short_circuit(
         return false;
     };
     let connected = vm.connected_node_entry(&remote_node).is_some();
-    let pending = erly_symbols::NodeName::from_atom(remote_node)
-        .is_ok_and(|name| vm.connect_state.is_pending(&name));
-    !connected && !pending
+    !connected
+        && !erly_symbols::NodeName::from_atom(remote_node)
+            .is_ok_and(|name| vm.connect_state.is_pending(&name))
 }
 
 #[cfg(feature = "beam")]
