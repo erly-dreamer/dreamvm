@@ -106,7 +106,7 @@ pub(crate) fn cmd_check_process_exit_callers() -> Result<(), String> {
 
     let mut violations = Vec::new();
     for path in rust_files {
-        if path.ends_with("process_kernel.rs") {
+        if path.ends_with("process_kernel.rs") || path.ends_with("process_kernel/kernel/exit.rs") {
             continue;
         }
         let source = fs::read_to_string(&path)
