@@ -1004,8 +1004,7 @@ fn lexical_peer_message_copy_refuses_flattened_overflow_without_mutation() {
             prepared,
             base,
         )
-        .err()
-        .expect("the actual incoming copy refuses overflow before publication");
+        .expect_err("the actual incoming copy refuses overflow before publication");
     assert_eq!(
         failure.rejection,
         RegionSetFragmentInstallRejection::Capacity
