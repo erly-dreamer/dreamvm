@@ -212,7 +212,6 @@ pub(crate) struct SelectedDistSendHead {
     stage: Option<SelectedDistSendStage>,
 }
 
-#[derive(Clone)]
 struct SelectedDistSpawnWireIdentity {
     peer: NodeName,
     request_id: erly_symbols::Ref,
@@ -224,7 +223,6 @@ struct SelectedDistSpawnWireIdentity {
 }
 
 struct SelectedDistSpawnRetainedSources {
-    identity: SelectedDistSpawnWireIdentity,
     options: OwnedTerm,
     arguments: OwnedTerm,
     token_label: Option<OwnedTerm>,
@@ -893,11 +891,15 @@ impl SelectedDistSendHead {
                                     .as_ref()
                                     .is_some_and(|stamp| !stamp.is_current())
                                 {
-                                    drop(frame);
+                                    let mut frame = frame;
+                                    retained.discard_obsolete_token(
+                                        frame.take_trace_token_before_write(),
+                                    );
                                     self.token_generation = None;
-                                    SelectedDistSendStage::Initial {
-                                        message: retained.into_untraced_message(),
-                                        token: None,
+                                    SelectedDistSendStage::Prepared {
+                                        peer,
+                                        frame,
+                                        retained,
                                     }
                                 } else {
                                     SelectedDistSendStage::Prepared {
@@ -1624,7 +1626,6 @@ impl SelectedDistSpawnHead {
                         return self.fail_noconnection(scheduler);
                     }
                 };
-                let retained_identity = identity.clone();
                 let SelectedDistSpawnWireIdentity {
                     peer,
                     request_id,
@@ -1678,7 +1679,6 @@ impl SelectedDistSpawnHead {
                     peer,
                     request,
                     retained: SelectedDistSpawnRetainedSources {
-                        identity: retained_identity,
                         options: option_source,
                         arguments: argument_source,
                         token_label,
@@ -1830,9 +1830,16 @@ impl SelectedDistSpawnHead {
                                     .as_ref()
                                     .is_some_and(|stamp| !stamp.is_current())
                                 {
-                                    drop(frame);
+                                    let mut frame = frame;
+                                    retained.discard_obsolete_token(
+                                        frame.take_trace_token_before_write(),
+                                    );
                                     self.token_generation = None;
-                                    retained.into_untraced_initial()
+                                    SelectedDistSpawnStage::Prepared {
+                                        peer,
+                                        frame,
+                                        retained,
+                                    }
                                 } else {
                                     SelectedDistSpawnStage::Prepared {
                                         peer,
@@ -2172,20 +2179,11 @@ enum SelectedDistPublicationFailure {
 }
 
 impl SelectedDistRetainedSources {
-    fn into_untraced_message(self) -> OwnedTerm {
-        let Self {
-            message,
-            token_label,
-            message_saves,
-            token_saves,
-            retirement_incident,
-        } = self;
-        drop((message_saves, token_saves));
-        let label_incident = token_label.is_some_and(retire_selected_owned);
-        if retirement_incident || label_incident {
-            tracing::error!(target: "dreamvm_distribution::dist_send", "contained stale distribution token retirement incident");
-        }
-        message
+    fn discard_obsolete_token(&mut self, token: Option<PreencodedEtfTerm>) {
+        // Retain the label owner while its encoded segments and unconsumed
+        // hooks retire, then contain the final original graph retirement.
+        drop((token, std::mem::take(&mut self.token_saves)));
+        self.retirement_incident |= self.token_label.take().is_some_and(retire_selected_owned);
     }
 
     fn publish_one_magic_reference(&mut self) -> Result<(), SelectedDistPublicationFailure> {
@@ -2217,27 +2215,9 @@ impl SelectedDistRetainedSources {
 }
 
 impl SelectedDistSpawnRetainedSources {
-    fn into_untraced_initial(self) -> SelectedDistSpawnStage {
-        let Self {
-            identity,
-            options,
-            arguments,
-            token_label,
-            token_saves,
-            option_saves,
-            argument_saves,
-            retirement_incident,
-        } = self;
-        drop((token_saves, option_saves, argument_saves));
-        if token_label.is_some_and(retire_selected_owned) || retirement_incident {
-            tracing::error!(target: "dreamvm_distribution::dist_spawn_request",
-                "contained reset spawn token retirement incident");
-        }
-        SelectedDistSpawnStage::Initial {
-            identity,
-            options,
-            arguments,
-        }
+    fn discard_obsolete_token(&mut self, token: Option<PreencodedEtfTerm>) {
+        drop((token, std::mem::take(&mut self.token_saves)));
+        self.retirement_incident |= self.token_label.take().is_some_and(retire_selected_owned);
     }
 
     fn publish_one_magic_reference(&mut self) -> Result<(), SelectedDistPublicationFailure> {
