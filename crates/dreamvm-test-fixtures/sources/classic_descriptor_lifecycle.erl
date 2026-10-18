@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, multi_pending_accept/0]).
+-export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, multi_pending_accept/0, wrapper_backend/0, accept/2, recv/3]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -310,3 +310,18 @@ multi_pending_accept() ->
     Donor=gen_tcp:recv(C,0,3000),
     io:format("MULTI_ROLE=~0p~n",[{First,Second,Status,Read,Donor}]),
     clean(L,C,A).
+
+
+%% Canonical Port calls retain inet_db's current backend selection.
+wrapper_backend() ->
+    {ok,L}=gen_tcp:listen(0,[binary,{active,false}]),
+    Original=erlang:port_get_data(L),
+    true=erlang:port_set_data(L,?MODULE),
+    Accept=gen_tcp:accept(L,0),
+    Recv=gen_tcp:recv(L,2,0),
+    true=erlang:port_set_data(L,Original),
+    ok=gen_tcp:close(L),
+    io:format("WRAPPER_BACKEND=~0p~n",[{Accept,Recv}]).
+
+accept(Socket,Timeout) -> {backend_accept,is_port(Socket),Timeout}.
+recv(Socket,Length,Timeout) -> {backend_recv,is_port(Socket),Length,Timeout}.
