@@ -51,10 +51,9 @@
 //! epmd / peer cannot start.
 
 use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
-use std::io::Read;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 mod support;
 
@@ -95,57 +94,8 @@ impl Drop for PeerGuard {
     }
 }
 
-struct BoundedOutput {
-    stdout: String,
-    stderr: String,
-    status: ExitStatus,
-    timed_out: bool,
-}
-
-fn run_bounded_output(cmd: &mut Command, wall: Duration) -> BoundedOutput {
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded probe");
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let stdout_drain = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).expect("drain probe stdout");
-        bytes
-    });
-    let stderr_drain = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes).expect("drain probe stderr");
-        bytes
-    });
-
-    let deadline = Instant::now() + wall;
-    let (status, timed_out) = loop {
-        match child.try_wait().expect("poll bounded probe") {
-            Some(status) => break (status, false),
-            None if Instant::now() >= deadline => {
-                let _ = child.kill();
-                break (child.wait().expect("reap timed-out probe"), true);
-            }
-            None => std::thread::sleep(Duration::from_millis(20)),
-        }
-    };
-    let stdout =
-        String::from_utf8_lossy(&stdout_drain.join().expect("join stdout drain")).into_owned();
-    let stderr =
-        String::from_utf8_lossy(&stderr_drain.join().expect("join stderr drain")).into_owned();
-    BoundedOutput {
-        stdout,
-        stderr,
-        status,
-        timed_out,
-    }
-}
-
-fn checked_output(label: &str, cmd: &mut Command, wall: Duration) -> BoundedOutput {
-    let out = run_bounded_output(cmd, wall);
+fn checked_output(label: &str, cmd: &mut Command, wall: Duration) -> support::Run {
+    let out = support::spawn_bounded(cmd).wait(wall);
     assert!(
         !out.timed_out && out.status.success(),
         "{label} timed_out={} exited with {}\nstdout:\n{stdout}\nstderr:\n{stderr}",

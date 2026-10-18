@@ -20,10 +20,9 @@
 
 mod support;
 
-use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 fn run_probe(otp_root: &Path, code_path: &Path, dream: bool) -> String {
     let mut command = if dream {
@@ -39,53 +38,20 @@ fn run_probe(otp_root: &Path, code_path: &Path, dream: bool) -> String {
         .args(["-s", "dream_trace_pattern_profile_probe", "main"])
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
-    run_bounded(command, Duration::from_secs(if dream { 60 } else { 30 }))
+    run_wall_bounded(command, Duration::from_secs(if dream { 60 } else { 30 }))
 }
 
-fn run_bounded(mut command: Command, wall: Duration) -> String {
-    let start = Instant::now();
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("run committed trace-profile probe");
-    let mut stdout = child.stdout.take().expect("probe stdout");
-    let stdout = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).expect("read probe stdout");
-        bytes
-    });
-    let mut stderr = child.stderr.take().expect("probe stderr");
-    let stderr = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes).expect("read probe stderr");
-        bytes
-    });
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll trace-profile probe") {
-            Some(_) => break,
-            None if start.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
-    let status = child.wait().expect("reap trace-profile probe");
-    let stdout = stdout.join().expect("join probe stdout reader");
-    let stderr = stderr.join().expect("join probe stderr reader");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&stdout),
-        String::from_utf8_lossy(&stderr),
-    );
-    assert!(!timed_out, "trace-profile probe exceeded {wall:?}:\n{text}");
+fn run_wall_bounded(command: Command, wall: Duration) -> String {
+    let run = support::run_bounded(command, wall);
+    let text = run.combined();
     assert!(
-        status.success(),
+        !run.timed_out,
+        "trace-profile probe exceeded {wall:?}:\n{text}"
+    );
+    assert!(
+        run.status.success(),
         "trace-profile probe exited {}:\n{text}",
-        status
+        run.status
     );
     text
 }

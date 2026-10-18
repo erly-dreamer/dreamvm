@@ -64,10 +64,9 @@ mod support;
 
 use support::{elixir_root, otp_root};
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 /// The committed dependency-free `proto_cons` fixture: defines the project-local
 /// `ProtoCons.Summable` protocol.
@@ -94,109 +93,6 @@ fn copy_tree(src: &Path, dst: &Path) {
         } else {
             std::fs::copy(&from, &to).expect("copy file");
         }
-    }
-}
-
-struct Run {
-    stdout: String,
-    stderr: String,
-    code: i32,
-    timed_out: bool,
-}
-
-struct ProcessGroupGuard {
-    #[cfg(unix)]
-    pid: rustix::process::Pid,
-    armed: bool,
-}
-
-impl ProcessGroupGuard {
-    fn new(child: &Child) -> Self {
-        Self {
-            #[cfg(unix)]
-            pid: rustix::process::Pid::from_raw(child.id() as i32)
-                .expect("a spawned command has a positive pid"),
-            armed: true,
-        }
-    }
-
-    fn kill_group(&self) {
-        if !self.armed {
-            return;
-        }
-        #[cfg(unix)]
-        {
-            let _ = rustix::process::kill_process_group(self.pid, rustix::process::Signal::KILL);
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        self.kill_group();
-    }
-}
-
-fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let start = Instant::now();
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
-    let mut group = ProcessGroupGuard::new(&child);
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let stdout_drain = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes)?;
-        Ok::<_, std::io::Error>(bytes)
-    });
-    let stderr_drain = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes)?;
-        Ok::<_, std::io::Error>(bytes)
-    });
-
-    let (status, timed_out) = loop {
-        match child.try_wait().expect("poll bounded command") {
-            Some(status) => {
-                group.kill_group();
-                break (status, false);
-            }
-            None if start.elapsed() >= wall => {
-                group.kill_group();
-                let _ = child.kill();
-                break (child.wait().expect("reap timed-out command"), true);
-            }
-            None => std::thread::sleep(Duration::from_millis(100)),
-        }
-    };
-
-    let stdout = stdout_drain
-        .join()
-        .expect("join stdout drain")
-        .expect("drain stdout");
-    let stderr = stderr_drain
-        .join()
-        .expect("join stderr drain")
-        .expect("drain stderr");
-    group.disarm();
-    Run {
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
-        code: status.code().unwrap_or(-1),
-        timed_out,
     }
 }
 
@@ -273,16 +169,18 @@ fn dream_protocol_consolidation_matches_otp() {
         .current_dir(&oracle_dir)
         .env("PATH", &oracle_path)
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
-    let oracle = run_bounded(o_run, Duration::from_secs(60));
+    let oracle = support::run_bounded(o_run, Duration::from_secs(60));
     assert!(
         !oracle.timed_out,
         "oracle mix run timed out; stderr:\n{}",
         oracle.stderr
     );
     assert_eq!(
-        oracle.code, 0,
+        oracle.code(),
+        0,
         "oracle mix run failed:\nstdout:\n{}\nstderr:\n{}",
-        oracle.stdout, oracle.stderr
+        oracle.stdout,
+        oracle.stderr
     );
 
     // --- DREAM: same pinned Elixir .beam set on DREAM's VM ---
@@ -298,16 +196,18 @@ fn dream_protocol_consolidation_matches_otp() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let dream = run_bounded(d_run, Duration::from_secs(120));
+    let dream = support::run_bounded(d_run, Duration::from_secs(120));
     assert!(
         !dream.timed_out,
         "dreamvm mix run timed out; stderr:\n{}\nstdout:\n{}",
         dream.stderr, dream.stdout
     );
     assert_eq!(
-        dream.code, 0,
+        dream.code(),
+        0,
         "dreamvm mix run failed:\nstdout:\n{}\nstderr:\n{}",
-        dream.stdout, dream.stderr
+        dream.stdout,
+        dream.stderr
     );
 
     // The OTP install root differs per machine; both VMs run against the SAME
