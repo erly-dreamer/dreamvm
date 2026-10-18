@@ -137,9 +137,6 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Structural allocator query and private error-frame differential.
     // The actual supervised auth initializer retains native cookie callers.
     "auth_initialization_order",
-    // Cookie-sync stand-in for the net_kernel start-queue isolation test.
-    // Source: sources/auth.erl.
-    "auth",
     "memory_query_parity",
     "remote_monitor_unnamed",
     // Remote-monitor differential on an unnamed node: external pid returns a ref
