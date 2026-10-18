@@ -127,7 +127,6 @@ impl TermBuildRootMap {
 impl PreparedTermBuild {
     /// Bind this exact prepared recipe to an incoming-message fit decision.
     #[doc(hidden)]
-    #[must_use]
     pub fn with_incoming_message_allocation(
         mut self,
         allocation: Option<RegionSetIncomingMessageAllocation>,
@@ -2129,7 +2128,6 @@ impl PreparedModuleLiteralTermBuild {
 impl PreparedOwnedTermTermBuild {
     /// Bind imported roles and their enclosing build to the original arrival.
     #[doc(hidden)]
-    #[must_use]
     pub fn with_incoming_message_allocation(
         mut self,
         allocation: Option<RegionSetIncomingMessageAllocation>,

@@ -1996,12 +1996,14 @@ impl RegionSetOwner {
         let owner = Self {
             handle: Some(handle),
         };
-        match owner.install_multi_fragment_copy_inner(
+        match owner.install_multi_fragment_copy_with_output(
             lease,
             existing_roots,
             transits,
-            selected_root_count,
-            None,
+            MultiFragmentOutputPlan::ExportSelectedRoots {
+                expected: selected_root_count,
+                incoming_message_copy: None,
+            },
             binary_vheap_base,
             &faults,
         ) {
@@ -3692,12 +3694,14 @@ impl RegionSetOwner {
             .iter()
             .filter(|role| matches!(role, PreparedOwnedTermImportRole::SharedRoot { .. }))
             .count();
-        match owner.install_multi_fragment_copy_inner(
+        match owner.install_multi_fragment_copy_with_output(
             lease,
             existing_roots,
             transits,
-            compound_count,
-            incoming_message_copy,
+            MultiFragmentOutputPlan::ExportSelectedRoots {
+                expected: compound_count,
+                incoming_message_copy,
+            },
             binary_vheap_base,
             &faults,
         ) {

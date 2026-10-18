@@ -4171,7 +4171,6 @@ impl PreparedOwnedTermImportBatch {
     /// role is the payload; a later live trace-label role has ordinary copy
     /// purpose, including its literal words.
     #[doc(hidden)]
-    #[must_use]
     pub fn with_incoming_message_allocation(
         mut self,
         allocation: Option<super::RegionSetIncomingMessageAllocation>,

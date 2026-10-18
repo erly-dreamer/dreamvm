@@ -5387,12 +5387,14 @@ fn fragment_heap_copy_pid_ref_fits_preserve_owner_roots_and_aliases() {
         }
         let (owner, roots, exported) = if batch {
             let result = owner
-                .install_multi_fragment_copy_inner(
+                .install_multi_fragment_copy_with_output(
                     &domain.lease,
                     grown.roots,
                     transits,
-                    10,
-                    None,
+                    MultiFragmentOutputPlan::ExportSelectedRoots {
+                        expected: 10,
+                        incoming_message_copy: None,
+                    },
                     base,
                     &OwnedTermImportBatchFaultSelector::default(),
                 )

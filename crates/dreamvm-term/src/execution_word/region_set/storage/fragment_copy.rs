@@ -2775,7 +2775,7 @@ impl FragmentCopyPlan {
         if objects.len() != total.objects
             || children.len() != total.fields
             || starts.len() != total.words
-            || exported.iter().any(|index| *index == usize::MAX)
+            || exported.contains(&usize::MAX)
         {
             return Err(FragmentHeapCopyRejection::InvalidReference);
         }

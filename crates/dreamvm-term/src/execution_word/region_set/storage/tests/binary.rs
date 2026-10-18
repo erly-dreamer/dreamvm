@@ -355,12 +355,14 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
     }
     drop(resource);
     let batch = owner
-        .install_multi_fragment_copy_inner(
+        .install_multi_fragment_copy_with_output(
             &domain.lease,
             roots.into_boxed_slice(),
             transits,
-            2,
-            None,
+            MultiFragmentOutputPlan::ExportSelectedRoots {
+                expected: 2,
+                incoming_message_copy: None,
+            },
             base,
             &OwnedTermImportBatchFaultSelector::default(),
         )

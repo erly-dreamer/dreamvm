@@ -1086,33 +1086,6 @@ impl RegionSetOwner {
     }
 
     #[allow(
-        clippy::result_large_err,
-        reason = "the multi-source failure returns the exact stopped owner without boxing"
-    )]
-    pub(super) fn install_multi_fragment_copy_inner(
-        self,
-        lease: &SchedulerTermLease,
-        existing_roots: Box<[ExecutionWord]>,
-        transits: Vec<FragmentHeapCopyTransit>,
-        expected_exported_roots: usize,
-        incoming_message_copy: Option<IncomingOwnedMessageCopy>,
-        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
-        import_faults: &OwnedTermImportBatchFaultSelector,
-    ) -> Result<MultiFragmentHeapCopySuccess, MultiFragmentHeapCopyFailure> {
-        self.install_multi_fragment_copy_with_output(
-            lease,
-            existing_roots,
-            transits,
-            MultiFragmentOutputPlan::ExportSelectedRoots {
-                expected: expected_exported_roots,
-                incoming_message_copy,
-            },
-            binary_vheap_base,
-            import_faults,
-        )
-    }
-
-    #[allow(
         clippy::unnecessary_fold,
         clippy::result_large_err,
         reason = "all sources must retire on rejection and the typed failure returns exact owner authority"

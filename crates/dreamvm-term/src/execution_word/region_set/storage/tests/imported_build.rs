@@ -4420,12 +4420,14 @@ fn production_owned_import_batch_commits_distinct_backings_and_same_backing_alia
         young_binary_words: 41,
         old_binary_words: 43,
     };
-    let refusal = match empty.install_multi_fragment_copy_inner(
+    let refusal = match empty.install_multi_fragment_copy_with_output(
         &domain.lease,
         Box::new([]),
         Vec::new(),
-        0,
-        None,
+        MultiFragmentOutputPlan::ExportSelectedRoots {
+            expected: 0,
+            incoming_message_copy: None,
+        },
         base,
         &OwnedTermImportBatchFaultSelector::default(),
     ) {
