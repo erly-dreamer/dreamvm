@@ -1,25 +1,75 @@
 //! `supports`, `is_supported`, `info` and `use_registry`.
 
 use super::*;
+use std::sync::OnceLock;
 
 // ---------------------------------------------------------------------------
 // prim_socket capability queries
 // ---------------------------------------------------------------------------
 
-/// Protocols the modern socket host can actually open a descriptor for.
-pub(super) fn supported_protocols() -> &'static [&'static str] {
-    if host_supports_sctp() {
-        &["ip", "sctp", "tcp", "udp"]
-    } else {
-        &["ip", "tcp", "udp"]
-    }
+/// One protocol-database entry: the name followed by its aliases, and the
+/// protocol number.
+pub(super) type ProtocolEntry = (Vec<String>, i32);
+
+/// Protocols the host knows, as OTP's `esock_supports_protocols` reports them:
+/// every entry of the host protocol database, then the built-in defaults for
+/// the names that database does not carry. The sctp default exists only when
+/// the host can open an SCTP socket, as OTP's exists only in an SCTP build.
+pub(super) fn host_protocols() -> &'static [ProtocolEntry] {
+    static TABLE: OnceLock<Vec<ProtocolEntry>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut entries =
+            parse_protocol_database(&std::fs::read_to_string("/etc/protocols").unwrap_or_default());
+        let defaults = [
+            ("ip", libc::IPPROTO_IP),
+            ("ipv6", libc::IPPROTO_IPV6),
+            ("tcp", libc::IPPROTO_TCP),
+            ("udp", libc::IPPROTO_UDP),
+            ("sctp", IPPROTO_SCTP),
+        ];
+        for (name, number) in defaults {
+            if name == "sctp" && !host_supports_sctp() {
+                continue;
+            }
+            if !entries
+                .iter()
+                .any(|(names, _)| names.iter().any(|candidate| candidate == name))
+            {
+                entries.push((vec![name.to_owned()], number));
+            }
+        }
+        entries
+    })
+}
+
+fn parse_protocol_database(text: &str) -> Vec<ProtocolEntry> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split('#').next()?.split_whitespace();
+            let name = fields.next()?;
+            let number = fields.next()?.parse().ok()?;
+            let names = std::iter::once(name)
+                .chain(fields)
+                .map(str::to_owned)
+                .collect();
+            Some((names, number))
+        })
+        .collect()
+}
+
+/// Every protocol name the host database or the defaults provide.
+pub(super) fn supported_protocols() -> Vec<String> {
+    host_protocols()
+        .iter()
+        .flat_map(|(names, _)| names.iter().cloned())
+        .collect()
 }
 
 /// The result category is detached scalar metadata; the builder creates every
 /// capability tuple under the exact selected destination owner.
 pub(super) enum SelectedCapabilityQuery {
     Features { sctp: bool },
-    Protocols(&'static [&'static str]),
+    Protocols(Vec<String>),
     Options,
     OptionsLevel(Atom),
     MsgFlags,
@@ -80,13 +130,12 @@ pub(super) fn selected_capability_terminal<'call>(
                 }
             }
             SelectedCapabilityQuery::Protocols(names) => {
-                for name in names.iter().rev().copied() {
-                    list = selected_capability_cons(
-                        builder,
-                        SelectedCapabilityName::Atom(name),
-                        true,
-                        list,
-                    )?;
+                for name in names.iter().rev() {
+                    let name =
+                        builder.atom(Atom::from_utf8(name.as_bytes()).expect("protocol name"))?;
+                    let supported = builder.atom(Atom::known("true"))?;
+                    let pair = builder.tuple(&[name, supported])?;
+                    list = builder.cons(pair, list)?;
                 }
             }
             SelectedCapabilityQuery::Options => {
@@ -240,22 +289,15 @@ pub fn bif_ps_nif_supports_1_selected<'call>(
                 }
             }
             Some("protocols") => {
-                let protocols = [
-                    ("ip", libc::IPPROTO_IP),
-                    ("ipv6", libc::IPPROTO_IPV6),
-                    ("tcp", libc::IPPROTO_TCP),
-                    ("udp", libc::IPPROTO_UDP),
-                    ("sctp", IPPROTO_SCTP),
-                ];
-                for (name, number) in protocols.into_iter().rev() {
-                    if name == "sctp" && !host_supports_sctp() {
-                        continue;
+                for (names, number) in host_protocols().iter().rev() {
+                    let mut name_list = builder.nil()?;
+                    for name in names.iter().rev() {
+                        let name = builder
+                            .atom(Atom::from_utf8(name.as_bytes()).expect("protocol name"))?;
+                        name_list = builder.cons(name, name_list)?;
                     }
-                    let name = builder.atom(Atom::known(name))?;
-                    let nil = builder.nil()?;
-                    let names = builder.cons(name, nil)?;
-                    let number = builder.signed_integer(i64::from(number))?;
-                    let pair = builder.tuple(&[names, number])?;
+                    let number = builder.signed_integer(i64::from(*number))?;
+                    let pair = builder.tuple(&[name_list, number])?;
                     list = builder.cons(pair, list)?;
                 }
             }
@@ -418,7 +460,9 @@ pub fn bif_ps_is_supported_2_selected<'call>(
     };
     let supported = match key.as_ref().map(Atom::as_str) {
         Some("protocols") => match selected_socket_atom_arg(args, 1) {
-            Ok(Some(name)) => supported_protocols().contains(&name.as_str()),
+            Ok(Some(name)) => supported_protocols()
+                .iter()
+                .any(|candidate| candidate == name.as_str()),
             Ok(None) => false,
             Err(exception) => return selected_socket_raise(call, exception),
         },
