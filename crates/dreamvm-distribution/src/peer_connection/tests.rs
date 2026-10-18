@@ -1306,6 +1306,101 @@ async fn queued_remote_relationships_receive_noproc_before_established_exit_fano
 }
 
 #[tokio::test]
+async fn reverse_exit_fanout_preserves_link_then_monitor_wire_order() {
+    use std::time::Duration;
+
+    let (mut peer, mut server_connection) = connected_test_peer().await;
+    let local = DreamPid::external(ErlPid::new("client@127.0.0.1".parse().unwrap(), 80, 0, 1));
+    let unrelated =
+        DreamPid::external(ErlPid::new("client@127.0.0.1".parse().unwrap(), 81, 0, 1));
+    let local_wire = local.to_erly();
+    let remote_node: Atom = "server@127.0.0.1".parse().unwrap();
+    let first_link = ErlPid::new(remote_node.clone(), 82, 0, 2);
+    let second_link = ErlPid::new(remote_node.clone(), 83, 0, 2);
+    let first_watcher = ErlPid::new(remote_node.clone(), 84, 0, 2);
+    let second_watcher = ErlPid::new(remote_node.clone(), 85, 0, 2);
+    let first_ref = ErlRef::new(remote_node.clone(), 2, &[86]).unwrap();
+    let second_ref = ErlRef::new(remote_node, 2, &[87]).unwrap();
+    let reason = EtfTerm::Atom("ordered_exit".parse().unwrap());
+    let token = EtfTerm::Atom("trace_token".parse().unwrap());
+
+    peer.dist_links.insert(local.clone(), first_link.clone());
+    peer.dist_links.insert(local.clone(), second_link.clone());
+    peer.dist_monitors
+        .insert(first_ref.clone(), local.clone(), first_watcher.clone());
+    peer.dist_monitors
+        .insert(second_ref.clone(), local.clone(), second_watcher.clone());
+    let unrelated_remote = ErlPid::new("server@127.0.0.1".parse().unwrap(), 88, 0, 2);
+    peer.dist_links.insert(unrelated.clone(), unrelated_remote.clone());
+    let unrelated_ref = ErlRef::new("server@127.0.0.1".parse().unwrap(), 2, &[89]).unwrap();
+    let unrelated_watcher = ErlPid::new("server@127.0.0.1".parse().unwrap(), 90, 0, 2);
+    peer.dist_monitors.insert(
+        unrelated_ref.clone(),
+        unrelated,
+        unrelated_watcher,
+    );
+
+    peer.notify_local_exit(&local, &reason, Some(&token))
+        .await
+        .expect("all four reverse notifications fit on the loopback peer");
+
+    let mut messages = Vec::new();
+    for _ in 0..8 {
+        for event in server_connection
+            .poll_with_timeout(Duration::from_millis(250))
+            .await
+            .expect("poll reverse exit fanout")
+        {
+            if let DistEvent::Message(message) = event {
+                messages.push(*message);
+            }
+        }
+        if messages.len() == 4 {
+            break;
+        }
+    }
+    assert_eq!(messages.len(), 4, "one frame per matching relationship");
+    assert!(matches!(
+        &messages[0],
+        DistMessage::PayloadExit { from, to, reason: actual, trace_token: Some(actual_token) }
+            if from == &local_wire
+                && to == &first_link
+                && actual == &reason
+                && actual_token == &token
+    ));
+    assert!(matches!(
+        &messages[1],
+        DistMessage::PayloadExit { from, to, reason: actual, trace_token: Some(actual_token) }
+            if from == &local_wire
+                && to == &second_link
+                && actual == &reason
+                && actual_token == &token
+    ));
+    assert!(matches!(
+        &messages[2],
+        DistMessage::PayloadMonitorPExit { from: MonitorTarget::Pid(from), to, ref_, reason: actual }
+            if from == &local_wire
+                && to == &first_watcher
+                && ref_ == &first_ref
+                && actual == &reason
+    ));
+    assert!(matches!(
+        &messages[3],
+        DistMessage::PayloadMonitorPExit { from: MonitorTarget::Pid(from), to, ref_, reason: actual }
+            if from == &local_wire
+                && to == &second_watcher
+                && ref_ == &second_ref
+                && actual == &reason
+    ));
+    assert!(!peer.dist_links.contains(&local, &first_link));
+    assert!(!peer.dist_links.contains(&local, &second_link));
+    assert!(peer.dist_links.contains(&unrelated, &unrelated_remote));
+    assert!(!peer.dist_monitors.contains(&first_ref));
+    assert!(!peer.dist_monitors.contains(&second_ref));
+    assert!(peer.dist_monitors.contains(&unrelated_ref));
+}
+
+#[tokio::test]
 async fn full_plaintext_output_rejects_noproc_and_teardown_controls_atomically() {
     let (mut peer, stalled_server) = connected_test_peer().await;
     let _stalled_server = stalled_server;
@@ -1328,6 +1423,41 @@ async fn full_plaintext_output_rejects_noproc_and_teardown_controls_atomically()
     )
     .await
     .expect("the initial link enters the live relationship table");
+    let second_teardown_remote =
+        ErlPid::new("server@127.0.0.1".parse().unwrap(), 79, 0, 2);
+    let second_teardown_ref =
+        ErlRef::new("client@127.0.0.1".parse().unwrap(), 1, &[80]).unwrap();
+    let second_teardown_target =
+        DistMonitorTarget::Pid(DreamPid::external(second_teardown_remote.clone()));
+    peer.send_monitor_p(
+        &teardown_local,
+        &second_teardown_target,
+        second_teardown_ref.clone(),
+    )
+    .await
+    .expect("the second monitor enters the live relationship table");
+    peer.send_link(
+        &teardown_local,
+        &DreamPid::external(second_teardown_remote.clone()),
+    )
+    .await
+    .expect("the second link enters the live relationship table");
+    let first_remote_watcher = ErlPid::new("server@127.0.0.1".parse().unwrap(), 91, 0, 2);
+    let second_remote_watcher = ErlPid::new("server@127.0.0.1".parse().unwrap(), 92, 0, 2);
+    let first_reverse_ref =
+        ErlRef::new("server@127.0.0.1".parse().unwrap(), 2, &[93]).unwrap();
+    let second_reverse_ref =
+        ErlRef::new("server@127.0.0.1".parse().unwrap(), 2, &[94]).unwrap();
+    peer.dist_monitors.insert(
+        first_reverse_ref.clone(),
+        teardown_local.clone(),
+        first_remote_watcher,
+    );
+    peer.dist_monitors.insert(
+        second_reverse_ref.clone(),
+        teardown_local.clone(),
+        second_remote_watcher,
+    );
 
     peer.send_exit2_preencoded(
         &local,
@@ -1358,6 +1488,9 @@ async fn full_plaintext_output_rejects_noproc_and_teardown_controls_atomically()
         peer.dist_links.contains(&teardown_local, &teardown_remote),
         "a rejected reverse exit leaves the exact link for connection teardown"
     );
+    assert!(peer.dist_links.contains(&teardown_local, &second_teardown_remote));
+    assert!(peer.dist_monitors.contains(&first_reverse_ref));
+    assert!(peer.dist_monitors.contains(&second_reverse_ref));
 
     peer.dist_links.insert(local.clone(), remote.clone());
     let link_error = peer

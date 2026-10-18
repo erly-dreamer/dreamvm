@@ -221,6 +221,29 @@ impl DistLinkTable {
             .collect()
     }
 
+    /// Build link-exit messages in table order without staging them in a Vec.
+    #[cfg(feature = "lazy-exit-fanout")]
+    pub(crate) fn links_to_notify_iter<'a>(
+        &'a self,
+        local_pid: &'a DreamPid,
+        reason: &'a EtfTerm,
+        exit_payload: bool,
+        trace_token: Option<&'a EtfTerm>,
+    ) -> impl Iterator<Item = DistMessage> + 'a {
+        self.links
+            .iter()
+            .filter(move |(local, _)| local == local_pid)
+            .map(move |(local, remote)| {
+                exit_signal(
+                    exit_payload,
+                    local.to_erly(),
+                    remote.clone(),
+                    reason.clone(),
+                    trace_token.cloned(),
+                )
+            })
+    }
+
     /// Remove one exact link and build its link-exit control message.
     ///
     /// Used when an inbound `DOP_LINK` was admitted to a local process's
@@ -476,6 +499,33 @@ impl DistMonitorTable {
                 )
             })
             .collect()
+    }
+
+    /// Build monitor-exit messages in table order without staging them in a Vec.
+    #[cfg(feature = "lazy-exit-fanout")]
+    pub(crate) fn monitors_to_notify_iter<'a>(
+        &'a self,
+        local_pid: &'a DreamPid,
+        reason: &'a EtfTerm,
+        exit_payload: bool,
+    ) -> impl Iterator<Item = DistMessage> + 'a {
+        self.monitors
+            .iter()
+            .filter(move |entry| {
+                entry
+                    .local_target
+                    .as_ref()
+                    .is_some_and(|target| target == local_pid)
+            })
+            .map(move |entry| {
+                monitor_exit_signal(
+                    exit_payload,
+                    entry.wire_target.clone(),
+                    entry.remote_watcher.clone(),
+                    entry.ref_.clone(),
+                    reason.clone(),
+                )
+            })
     }
 
     /// Remove one exact inbound monitor and build its terminal control message.

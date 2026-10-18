@@ -162,6 +162,15 @@ commit hook; an empty projection still commits bookkeeping under that lock.
 This keeps source relationships, the destination FIFO, acknowledgements, and
 monitor retirement coordinated across retries.
 
+The direct `dreamvm-distribution/lazy-exit-fanout` feature selects an
+experimental reverse-exit path that constructs each link or monitor message as
+it reaches the existing non-blocking peer dispatch. It preserves link order,
+then monitor order, stops at the first refused send, and retires both tables
+only after the full fan-out succeeds. Successful fan-out still clones the exit
+reason once per recipient; the candidate removes the two staging vectors and
+avoids constructing the unattempted suffix after a send failure. This private
+feature has no facade forwarding and is not the production default.
+
 The selected runtime has one scheduler-facing ingress. Ordinary `SEND`,
 `SEND_SENDER`, `REG_SEND`, `ALIAS_SEND`, and message-form alternative-action
 signals compile the structurally validated ETF payload into a bounded,

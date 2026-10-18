@@ -2028,6 +2028,26 @@ impl PeerConnection {
         Ok(())
     }
 
+    /// Dispatch one lazily projected reverse-exit message through the same
+    /// non-blocking control path while the relationship tables stay borrowed.
+    #[cfg(feature = "lazy-exit-fanout")]
+    fn dispatch_control_parts(
+        conn: &mut DistTransport,
+        out_queue: &mut DistOutQueue,
+        dist_msg: DistMessage,
+    ) -> Result<(), DistError> {
+        let pending_before = conn.pending_write_bytes();
+        conn.enqueue(dist_msg)?;
+        let queued_len = conn
+            .pending_write_bytes()
+            .saturating_sub(pending_before) as u64;
+        out_queue.note_frame_queued(None, queued_len);
+
+        conn.try_flush()?;
+        out_queue.reconcile_flushed(conn.pending_write_bytes() as u64);
+        Ok(())
+    }
+
     /// Drive the reverse distribution signals to this peer on local process exit.
     ///
     /// Walks this connection's link/monitor tables for entries referencing
@@ -2054,21 +2074,53 @@ impl PeerConnection {
         trace_token: Option<&EtfTerm>,
     ) -> Result<(), DistError> {
         self.ensure_routable()?;
-        let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
-        let exits = self
-            .dist_links
-            .links_to_notify(local_pid, reason, exit_payload, trace_token);
-        let downs = self
-            .dist_monitors
-            .monitors_to_notify(local_pid, reason, exit_payload);
+        #[cfg(not(feature = "lazy-exit-fanout"))]
+        {
+            let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
+            let exits = self
+                .dist_links
+                .links_to_notify(local_pid, reason, exit_payload, trace_token);
+            let downs = self
+                .dist_monitors
+                .monitors_to_notify(local_pid, reason, exit_payload);
 
-        for msg in exits.into_iter().chain(downs) {
-            self.dispatch_control(msg)?;
+            for msg in exits.into_iter().chain(downs) {
+                self.dispatch_control(msg)?;
+            }
+
+            self.dist_links.remove_local(local_pid);
+            self.dist_monitors.remove_local(local_pid);
+            Ok(())
         }
 
-        self.dist_links.remove_local(local_pid);
-        self.dist_monitors.remove_local(local_pid);
-        Ok(())
+        #[cfg(feature = "lazy-exit-fanout")]
+        {
+            let Self {
+                conn,
+                out_queue,
+                negotiated_flags,
+                dist_links,
+                dist_monitors,
+                ..
+            } = self;
+            let exit_payload = negotiated_flags.contains(DFlag::ExitPayload);
+
+            for message in dist_links.links_to_notify_iter(
+                local_pid,
+                reason,
+                exit_payload,
+                trace_token,
+            ) {
+                Self::dispatch_control_parts(conn, out_queue, message)?;
+            }
+            for message in dist_monitors.monitors_to_notify_iter(local_pid, reason, exit_payload) {
+                Self::dispatch_control_parts(conn, out_queue, message)?;
+            }
+
+            dist_links.remove_local(local_pid);
+            dist_monitors.remove_local(local_pid);
+            Ok(())
+        }
     }
 }
 
