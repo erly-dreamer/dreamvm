@@ -68453,12 +68453,11 @@ impl ProcessKernel {
             }
             Err(()) => return SelectedInboundMonitorExitPublication::Retry,
         };
-        let root_count = 1 + usize::from(tagged);
         let mut roots = Vec::new();
-        if roots.try_reserve_exact(root_count).is_err() || roots.capacity() != root_count {
-            return SelectedInboundMonitorExitPublication::Retry;
-        }
         let cohort = if tagged {
+            if roots.try_reserve_exact(2).is_err() || roots.capacity() != 2 {
+                return SelectedInboundMonitorExitPublication::Retry;
+            }
             None
         } else {
             match dreamvm_term::OwnedTermCohort::reserve_exact_storage(1) {
@@ -69155,12 +69154,11 @@ impl ProcessKernel {
             }
             Err(()) => return SelectedInboundMonitorExitPublication::Retry,
         };
-        let root_count = 1 + usize::from(tagged);
         let mut roots = Vec::new();
-        if roots.try_reserve_exact(root_count).is_err() || roots.capacity() != root_count {
-            return SelectedInboundMonitorExitPublication::Retry;
-        }
         let cohort = if tagged {
+            if roots.try_reserve_exact(2).is_err() || roots.capacity() != 2 {
+                return SelectedInboundMonitorExitPublication::Retry;
+            }
             None
         } else {
             match dreamvm_term::OwnedTermCohort::reserve_exact_storage(1) {
