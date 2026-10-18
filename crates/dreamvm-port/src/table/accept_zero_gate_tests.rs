@@ -480,3 +480,67 @@ fn original_operation_cohort_preserves_requests_through_loan_and_refusal() {
         0
     );
 }
+
+#[test]
+fn multi_deadlines_keep_progress_after_original_completion_retires() {
+    let mut f = Fixture::new();
+    let caller = f.caller();
+    let mut references = Vec::new();
+    for _ in 0..2 {
+        let (reply, retirement) = f.table.prepare_classic_async_accept(
+            &f.listener,
+            &caller,
+            &0_u32.to_be_bytes(),
+            f.processes.pid_directory_handle(),
+            f.runtime.handle().clone(),
+        );
+        retirement.retire().unwrap();
+        let reply = reply.unwrap().unwrap();
+        assert_eq!(reply[0], 1);
+        references.push(u16::from_be_bytes([reply[1], reply[2]]));
+    }
+    let notify = Arc::clone(&f.table.data_notify);
+    let mut completed = Vec::new();
+    f.runtime.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let nominated = notify.notified();
+                tokio::pin!(nominated);
+                nominated.as_mut().enable();
+                if let Some(mut work) = f.table.take_nominated_classic_operation_cohort() {
+                    if work.poll_host() {
+                        f.table.stage_classic_operation_accept(&mut work);
+                    }
+                    assert!(f.table.restore_classic_operation_cohort(work).is_ok());
+                }
+                while let Some(mut result) = f.table.take_classic_async_accept_front() {
+                    assert!(matches!(result.operation.ready(),
+                        Some(Err(dreamvm_bif_inet::ClassicBirthFailure::Error(reason)))
+                            if reason.as_str() == "timeout"));
+                    let (actual_caller, actual_port, reference) = result.operation.destination();
+                    assert_eq!(actual_caller, &caller);
+                    assert_eq!(actual_port, &f.listener);
+                    completed.push(reference);
+                    result.operation.rollback(&mut f.table).unwrap();
+                    result.retire().unwrap();
+                }
+                if completed.len() == references.len() {
+                    break;
+                }
+                nominated.await;
+            }
+        })
+        .await
+        .expect("each retained multi deadline must nominate the original cohort");
+    });
+    // The second zero timeout precedes the promoted single timer's 1ms floor.
+    assert_eq!(completed, [references[1], references[0]]);
+    count(&f.table, 0);
+    assert_eq!(
+        f.table
+            .pending_port_delivery_credits
+            .load(Ordering::Acquire),
+        0
+    );
+    f.close();
+}
