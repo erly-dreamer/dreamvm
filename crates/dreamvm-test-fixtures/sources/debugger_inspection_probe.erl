@@ -1,5 +1,5 @@
 -module(debugger_inspection_probe).
--export([main/0, disabled/0, outer/1, inner/1, hibernate/0, finish/2, flat_sizes/0, flat_thresholds/0, hibernate_value/1, spinning_context/0, spinning_shape/0, spinning/1, spin/2, inspect_spinning/1, native_spin/2, inspect_native_spinning/1, producer_context/1, producer_start/1, external_spin/2, fun_spin/3, apply_spin/4, external_shape/0, fun_shape/0, apply_shape/0, mixed_context/0, mixed_shape/0, mixed_start/0, mixed_left/2, mixed_right/3, recursive_external/0, inspect_external_spinning/1, file_fallback_context/0, file_fallback_shape/0, bif_prebody_context/0, bif_prebody_start/0, bif_prebody_spin/2, file_fallback_start/0, file_fallback_spin/2]).
+-export([main/0, disabled/0, outer/1, inner/1, hibernate/0, finish/2, flat_sizes/0, flat_thresholds/0, hibernate_value/1, spinning_context/0, spinning_shape/0, spinning/1, spin/2, inspect_spinning/1, native_spin/2, inspect_native_spinning/1, producer_context/1, producer_start/1, external_spin/2, fun_spin/3, apply_spin/4, external_shape/0, fun_shape/0, apply_shape/0, mixed_context/0, mixed_shape/0, mixed_start/0, mixed_left/2, mixed_right/3, recursive_external/0, inspect_external_spinning/1, file_fallback_context/0, file_fallback_shape/0, bif_prebody_context/0, bif_prebody_shape/0, bif_prebody_start/0, bif_prebody_spin/2, file_fallback_start/0, file_fallback_spin/2]).
 -compile(nowarn_deprecated_catch).
 
 %% Ordinary suspension, not debugger registration or a breakpoint, grants
@@ -552,7 +552,7 @@ print_file_fallback(shape, {current_function, Current}, Count, Registers, Frames
 
 
 %% Canonical BIF ingress is separate from loaded BEAM call admission.
-bif_prebody_context() ->
+bif_prebody_context(Mode) ->
     register(?MODULE, self()),
     0 = process_flag(scheduler, 1),
     Pid = spawn_opt(?MODULE, bif_prebody_start, [], [{scheduler, 2}]),
@@ -574,7 +574,7 @@ bif_prebody_context() ->
     end,
     Frames = result(fun() -> erl_debugger:stack_frames(Pid, 100) end),
     Frames = result(fun() -> erl_debugger:stack_frames(Pid, 100) end),
-    io:format("bif_prebody_raw=~0tp~n", [{Current, Count, Registers, Frames}]),
+    print_bif_prebody(Mode, Current, Count, Registers, Frames),
     exit(Pid, kill),
     receive
         {'DOWN', Ref, process, Pid, Reason} ->
@@ -603,3 +603,24 @@ bif_prebody_start() ->
 bif_prebody_spin(Marker, Count) ->
     _ = os:timestamp(),
     bif_prebody_spin(Marker, Count + 1).
+
+
+bif_prebody_context() -> bif_prebody_context(raw).
+bif_prebody_shape() -> bif_prebody_context(shape).
+
+print_bif_prebody(raw, Current, Count, Registers, Frames) ->
+    io:format("bif_prebody_raw=~0tp~n", [{Current, Count, Registers, Frames}]);
+print_bif_prebody(shape, {current_function, Current}, Count, Registers, Frames) ->
+    true = lists:all(fun({_, _, Info}) -> map_size(Info) =:= 2 end, Frames),
+    Caller = {?MODULE, bif_prebody_spin, 2},
+    Counter = case {Current, Count, Registers, frame_shape(Frames)} of
+        {Caller, 2, [{value, -7}, {value, C}],
+         [{1, [{function, Caller}, {line, 604}], #{code := {opaque, 1}, slots := []}},
+          {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}]} -> C;
+        {{os, timestamp, 0}, 0, [],
+         [{1, [{function, Caller}, {line, 604}],
+           #{code := {opaque, 1}, slots := [{value, C}, {value, -7}]}},
+          {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}]} -> C
+    end,
+    true = is_integer(Counter) andalso Counter >= 0,
+    io:format("bif_prebody=consistent_context~n", []).
