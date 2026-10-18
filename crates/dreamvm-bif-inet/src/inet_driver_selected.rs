@@ -1046,7 +1046,12 @@ impl InetDriverPort {
         // treats those closed readiness bits as permanent, even after the same
         // socket connects. The accepted CONNECT future has retired its borrow;
         // refresh only the registration while keeping the original socket.
-        let io = match crate::socket_descriptor::ClassicSocket::try_owned(socket) {
+        let registered = if role == crate::resource::TcpRole::Open {
+            crate::socket_descriptor::ClassicSocket::try_owned_open(socket)
+        } else {
+            crate::socket_descriptor::ClassicSocket::try_owned(socket)
+        };
+        let io = match registered {
             Ok(io) => io,
             Err((socket, _)) => {
                 self.socket = Some(InetDriverSocket::Plain(socket));

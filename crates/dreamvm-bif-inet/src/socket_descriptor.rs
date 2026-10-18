@@ -186,6 +186,7 @@ struct SocketSelection {
 // may already belong to another reactor registration, so only those sources
 // need an independently owned event queue.
 enum SocketReadiness {
+    Unregistered,
     Direct(tokio::io::unix::AsyncFd<Nonowning>),
     Prebound(tokio::io::unix::AsyncFd<Readiness>),
 }
@@ -199,6 +200,7 @@ impl SocketReadiness {
     ) -> std::task::Poll<io::Result<T>> {
         use std::task::Poll;
         match self {
+            Self::Unregistered => Poll::Ready(Err(io::ErrorKind::WouldBlock.into())),
             Self::Direct(queue) => {
                 let ready = if write {
                     queue.poll_write_ready(cx)
@@ -232,6 +234,7 @@ impl SocketReadiness {
         mut operation: impl FnMut() -> io::Result<T>,
     ) -> io::Result<T> {
         match self {
+            Self::Unregistered => Err(io::ErrorKind::WouldBlock.into()),
             Self::Direct(queue) => queue.async_io(interest, |_| operation()).await,
             Self::Prebound(queue) => loop {
                 match operation() {
@@ -285,15 +288,32 @@ impl ClassicSocket {
     pub(crate) fn try_owned(
         socket: socket2::Socket,
     ) -> Result<std::sync::Arc<Self>, (socket2::Socket, io::Error)> {
+        Self::try_owned_state(socket, true)
+    }
+
+    pub(crate) fn try_owned_open(
+        socket: socket2::Socket,
+    ) -> Result<std::sync::Arc<Self>, (socket2::Socket, io::Error)> {
+        Self::try_owned_state(socket, false)
+    }
+
+    fn try_owned_state(
+        socket: socket2::Socket,
+        registered: bool,
+    ) -> Result<std::sync::Arc<Self>, (socket2::Socket, io::Error)> {
         let descriptor = Nonowning(socket.as_raw_fd());
         let registration = (|| {
             descriptor.nonblocking()?;
             #[cfg(target_vendor = "apple")]
             descriptor.write_integer_option(libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)?;
-            tokio::io::unix::AsyncFd::new(descriptor)
+            if registered {
+                tokio::io::unix::AsyncFd::new(descriptor).map(SocketReadiness::Direct)
+            } else {
+                Ok(SocketReadiness::Unregistered)
+            }
         })();
         let registration = match registration {
-            Ok(registration) => std::sync::Arc::new(SocketReadiness::Direct(registration)),
+            Ok(registration) => std::sync::Arc::new(registration),
             Err(error) => return Err((socket, error)),
         };
         Ok(Self::from_selection(
@@ -461,10 +481,18 @@ impl ClassicSocket {
     pub(crate) async fn async_io<T>(
         &self,
         interest: tokio::io::Interest,
-        operation: impl FnMut() -> io::Result<T>,
+        mut operation: impl FnMut() -> io::Result<T>,
     ) -> io::Result<T> {
+        loop {
+            match operation() {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                result => return result,
+            }
+        }
         let queue = {
-            let state = self.selection.lock().expect("classic selection poisoned");
+            let mut state = self.selection.lock().expect("classic selection poisoned");
+            Self::register_owned_selection(&mut state)?;
             if interest.is_writable() {
                 state.write.clone()
             } else {
@@ -472,6 +500,17 @@ impl ClassicSocket {
             }
         };
         queue.async_io(interest, operation).await
+    }
+
+    fn register_owned_selection(state: &mut SocketSelection) -> io::Result<()> {
+        if matches!(state.read.as_ref(), SocketReadiness::Unregistered) {
+            let queue = std::sync::Arc::new(SocketReadiness::Direct(
+                tokio::io::unix::AsyncFd::new(state.descriptor)?,
+            ));
+            state.read = queue.clone();
+            state.write = queue;
+        }
+        Ok(())
     }
 
     fn poll_io<T>(
@@ -513,6 +552,14 @@ impl ClassicSocket {
             let result = if let Some(descriptor) = descriptor {
                 operation(descriptor)
             } else {
+                if matches!(wait.queue.as_ref(), SocketReadiness::Unregistered) {
+                    Self::register_owned_selection(&mut state)?;
+                    wait.queue = if write {
+                        state.write.clone()
+                    } else {
+                        state.read.clone()
+                    };
+                }
                 match wait
                     .queue
                     .poll_attempt(cx, write, || operation(state.descriptor))
