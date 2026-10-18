@@ -1271,9 +1271,12 @@ fn atom_bytes(atom: &Atom) -> Vec<u8> {
 
 /// Canonical OTP reference spelling, with words in reverse wire order.
 pub(crate) fn format_reference_identity(channel: u32, reference: &dreamvm_term::Ref) -> Vec<u8> {
+    use std::fmt::Write as _;
+
     let mut text = format!("#Ref<{channel}");
     for id in reference.ids().iter().rev() {
-        text.push_str(&format!(".{id}"));
+        write!(&mut text, ".{id}")
+            .expect("writing a formatted word into String cannot fail");
     }
     text.push('>');
     text.into_bytes()
