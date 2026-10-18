@@ -15,6 +15,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let mut continuation = task.interp.take_resident_yielding_continuation()?;
         let (step, terminal) = {
             let mut destination = RunningYieldingResumeDestination {
+                work_accounted: false,
                 resident: self,
                 task,
                 heap_scope,

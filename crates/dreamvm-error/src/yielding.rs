@@ -1263,6 +1263,12 @@ pub trait YieldingResumeDestination {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
+    /// Declare that the continuation bills its own work, so the destination
+    /// bills no physical precharge or engine work. The default ignores it.
+    fn set_work_accounted(&mut self, accounted: bool) {
+        let _ = accounted;
+    }
+
     /// Atomically install one prepared graph using the supplied local root
     /// cohort as the plan's opaque ExistingRoot namespace.
     fn install_term_plan(
@@ -2608,6 +2614,16 @@ impl<'resume> YieldingResumeContext<'resume> {
                 Err(error)
             }
         }
+    }
+
+    /// Declare that this continuation bills its own work at OTP's rate.
+    ///
+    /// While set, the destination bills neither the physical precharge of
+    /// building a graph nor the engine work of ordering a map snapshot, which
+    /// the continuation has counted in its own units. Slice length stays
+    /// bounded by the engine's work either way.
+    pub fn set_work_accounted(&mut self, accounted: bool) {
+        self.destination.set_work_accounted(accounted);
     }
 
     /// Publish the canonical match-spec diagnostic byte prefix and mark this

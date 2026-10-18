@@ -5261,6 +5261,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.charge_raw_reductions(reductions);
     }
 
+    /// Charge a yielding BIF's engine work: the physical precharge of building
+    /// its result and the cost of ordering a map snapshot.
+    ///
+    /// A continuation that bills its own work at the rate OTP bills it passes
+    /// `accounted`, and the charge is skipped.
+    #[doc(hidden)]
+    pub fn charge_resident_yielding_engine_reductions(&mut self, accounted: bool, reductions: u32) {
+        if !accounted {
+            self.charge_raw_reductions(reductions);
+        }
+    }
+
     /// Charge selected system-task work against this running slot.
     #[doc(hidden)]
     pub fn charge_resident_system_task_reductions(&mut self, reductions: u32) {
