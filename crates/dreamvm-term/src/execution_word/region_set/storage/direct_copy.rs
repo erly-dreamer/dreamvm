@@ -143,6 +143,27 @@ fn message_copy_value(
     Ok(destination)
 }
 
+fn finish_message_array<T: Copy>(
+    values: BuildVec<T>,
+) -> Result<BuildBox<T>, RegionSetTermBuildRejection> {
+    let count = values.len();
+    if values.capacity() == count {
+        return finish_exact_build_box(values, count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation);
+    }
+    // Expansion uses ordinary geometric scratch growth. Seal once through
+    // the original allocator instead of permitting an infallible box shrink.
+    let mut exact = BuildVec::new_in(values.allocator().clone());
+    exact
+        .try_reserve_exact(count)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    if !has_exact_build_capacity(&exact, count) {
+        return Err(RegionSetTermBuildRejection::Allocation);
+    }
+    exact.extend_from_slice(&values);
+    finish_exact_build_box(exact, count).map_err(|_| RegionSetTermBuildRejection::Allocation)
+}
+
 // The source graph has already passed the canonical trace and nonliteral
 // family admission. Ordinary copies retain that graph's aliases. A message
 // instead materializes every child and root occurrence in these same writer
@@ -239,16 +260,10 @@ fn flatten_message_graph(
         placements.push(placement);
         nodes.push(node);
     }
-    let value_count = values.len();
-    let node_count = nodes.len();
-    let start_count = starts.len();
     let output_count = outputs.len();
-    let values = finish_exact_build_box(values, value_count)
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    let placements = finish_exact_build_box(placements, node_count)
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    let starts = finish_exact_build_box(starts, start_count)
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    let values = finish_message_array(values)?;
+    let placements = finish_message_array(placements)?;
+    let starts = finish_message_array(starts)?;
     let outputs = finish_exact_build_box(outputs, output_count)
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
     plan.root = outputs[0];
@@ -462,13 +477,9 @@ impl RegionSetOwner {
                 words,
                 outputs,
             } => {
-                if incoming_message_allocation.is_some()
-                    && source
-                        .literal_origins
-                        .iter()
-                        .any(|origin| origin.word == roots[0])
-                {
-                    // Retain the original provenance-aware import for literals.
+                if matches!(purpose, ResidentGraphCopyPurpose::Message(_)) && words.len() == 1 {
+                    // The preparer already refuses literal-origin roots.
+                    // A global empty tuple needs its zero-word shell policy.
                     return Ok(callback(None));
                 }
                 stage.placement =

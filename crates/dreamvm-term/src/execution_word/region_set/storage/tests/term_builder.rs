@@ -725,17 +725,33 @@ fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
 #[test]
 fn lexical_peer_message_copy_retains_original_shell_fallbacks() {
     let domain = Domain::new();
-    for family in 0..3 {
+    for (family, wrapped) in [(0, false), (0, true), (1, true), (2, true)] {
         let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
-        let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 64;
+        let mut receiver = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap();
         let plan = PreparedTermBuildPlan::build(0, |builder, _| {
             let value = match family {
                 0 => builder.tuple(&[])?,
                 1 => builder.pid(domain.vm.mint_pid(0, 0).unwrap())?,
                 _ => builder.reference(domain.vm.mint_ref_words(&[17]).unwrap())?,
             };
-            let pair = builder.tuple(&[value, value])?;
-            builder.select_result(pair)
+            let result = if wrapped {
+                builder.tuple(&[value, value])?
+            } else {
+                value
+            };
+            builder.select_result(result)
         })
         .unwrap()
         .prepare_same_vm_process_term_build_with_transient_pins(
@@ -751,21 +767,81 @@ fn lexical_peer_message_copy_retains_original_shell_fallbacks() {
             .exported_root;
         let source_before = owner_projection_state(&sender);
         let before = owner_projection_state(&receiver);
-        receiver
-            .with_prepared_resident_message_copy(
-                &sender,
-                &domain.lease,
-                &[root],
-                base,
-                Some(RegionSetIncomingMessageAllocation::new(usize::MAX)),
-                |loan| assert!(loan.is_none()),
-            )
-            .unwrap();
-        assert_eq!(owner_projection_state(&receiver), before);
+        for allocation in [None, Some(RegionSetIncomingMessageAllocation::new(64))] {
+            receiver
+                .with_prepared_resident_message_copy(
+                    &sender,
+                    &domain.lease,
+                    &[root],
+                    base,
+                    allocation,
+                    |loan| assert!(loan.is_none()),
+                )
+                .unwrap();
+            assert_eq!(owner_projection_state(&receiver), before);
+        }
         assert_eq!(owner_projection_state(&sender), source_before);
         sender.close();
         receiver.close();
     }
+}
+
+#[test]
+fn lexical_peer_message_copy_retains_literal_scalar_fallback_without_fit() {
+    let domain = Domain::new();
+    let mut young = FreshDirectInput::empty();
+    young.capacity = 64;
+    let mut receiver = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(7), EtfTerm::SmallInteger(9)]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let base = RegionSetFragmentInstallVHeapBase::default();
+    let root = sender
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            base,
+        )
+        .unwrap()
+        .exported_roots[0];
+    assert!(
+        sender
+            .literal_origins
+            .iter()
+            .any(|origin| origin.word == root)
+    );
+    let source_before = owner_projection_state(&sender);
+    let before = owner_projection_state(&receiver);
+    receiver
+        .with_prepared_resident_message_copy(&sender, &domain.lease, &[root], base, None, |loan| {
+            assert!(
+                loan.is_none(),
+                "a fitting scalar literal keeps its provenance"
+            );
+        })
+        .unwrap();
+    assert_eq!(owner_projection_state(&receiver), before);
+    assert_eq!(owner_projection_state(&sender), source_before);
+    sender.close();
+    receiver.close();
 }
 
 #[test]
