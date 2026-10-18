@@ -112,6 +112,7 @@ fn distributed_spawn_reply_cannot_add_unrequested_relationships() {
             error_reason: String::new(),
             link: true,
             monitor: true,
+            trace_token: None,
         });
     let _ = schedulers[HOME].run_one();
 

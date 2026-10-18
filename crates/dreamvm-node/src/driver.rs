@@ -4057,6 +4057,7 @@ fn deliver_noconnection_spawn_reply(
         error_reason: "noconnection".to_owned(),
         link: false,
         monitor: false,
+        trace_token: None,
     });
     scheduler.dist_inbox_notify().notify_one();
 }

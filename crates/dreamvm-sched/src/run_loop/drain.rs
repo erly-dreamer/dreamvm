@@ -19298,6 +19298,7 @@ mod resident_locality_tests {
             error_reason: "noconnection".to_owned(),
             link: false,
             monitor: false,
+            trace_token: None,
         });
         scheduler.drain_dist_inbox();
         assert!(scheduler.io.pending_selected_nodedown.is_none());

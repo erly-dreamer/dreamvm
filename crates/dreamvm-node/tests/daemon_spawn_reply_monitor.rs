@@ -171,6 +171,7 @@ fn queue_selected_reply(
         error_reason: erly_symbols::Atom::from_utf8(b"undefined").expect("valid atom"),
         link_setup,
         monitor_setup,
+        trace_token: None,
     });
 }
 
