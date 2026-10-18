@@ -143,6 +143,30 @@ Setting `line_delimiter` changes line framing, while querying it with
 An IPv4 UDP ancillary TOS value must fit in a byte; an out-of-range value
 returns `{error, einval}`.
 
+## Classic descriptor attachment
+
+Attach a connected TCP descriptor without transferring its ownership:
+
+```erlang
+{ok, Fd} = prim_inet:getfd(Socket),
+{ok, Wrapper} = prim_inet:fdopen(tcp, inet, stream, Fd),
+ok = prim_inet:ignorefd(Wrapper, true),
+ok = prim_inet:ignorefd(Wrapper, false),
+ok = prim_inet:close(Wrapper).
+```
+
+Closing the wrapper leaves the donor open. Explicit shutdown still affects
+its shared descriptor. `ignorefd/2` gates active and passive reads; repeating
+the current setting returns `{error, einval}`.
+
+On a connected TCP Port, repeated FDOPEN retains an already accepted receive
+and its timeout. Its original readiness event qualifies a read from the new
+descriptor; a later receive uses the replacement directly. Replacing an
+originally owned descriptor leaves the overwritten descriptor open, matching
+OTP. Its supplied FDOPEN family and type remain visible through GETTYPE.
+Other descriptor-state transitions remain in the
+[linked-driver compatibility gaps](otp-parity-gaps.md).
+
 ## Batched socket receive
 
 `socket:recvmmsg/6` receives up to the requested number of available messages

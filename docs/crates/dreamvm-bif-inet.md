@@ -1405,9 +1405,16 @@ claims that the behavior is permanently out of scope.
   Each passive permit retains
   its admitted read selection and clears it before releasing the original
   receive slot, including refusal, cancellation and timeout.
-  Repeated FDOPEN replacement, IGNOREFD, UNRECV, address aliases,
-  legacy interface/service controls, UDP disconnect and remaining variable
-  option records remain incomplete. These must close through the original
+  Connected TCP FDOPEN replacement preserves the original pending receive,
+  timeout and event selection before reading the replacement; later receives
+  use the current donor directly. IGNOREFD gates active and passive receive,
+  and unignore wakes the same parked operation. Accepted replacement retains
+  its supplied family/type for GETTYPE, including the unbound header form.
+  Post-timeout old-event buffering and accounting remain a separate
+  compatibility obligation. Open, listener and datagram replacement
+  transitions remain incomplete,
+  together with UNRECV, address aliases, legacy interface/service controls,
+  UDP disconnect and remaining variable option records. These must close through the original
   descriptor protocol, rather than a Resource-returning replacement.
 - `gen_sctp` is hosted natively (see the supported surface above) with three
   deliberate boundaries. The default selected composition has no direct

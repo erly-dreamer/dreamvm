@@ -181,10 +181,18 @@ Explicit shutdown retains its kernel effect. Passive read EOF preserves the
 independent write side, and passive write errors do not fabricate a closed
 read side or a disconnected descriptor on later writes.
 
-The remaining direct protocol includes repeated FDOPEN replacement, IGNOREFD,
-TCP UNRECV, fake address aliases, legacy interface/service controls, UDP
-disconnect and variable option tails. Canonical high-level socket support does not close these raw
-linked-driver operations.
+Connected TCP FDOPEN and IGNOREFD prepare the current source, activity and
+reply storage before the original Home callback executes once. Replacement
+preserves the original receive reference, deadline and admitted selection.
+The same accepted host receive is polled before its token reply; if the active
+reader still owns the read half, the original control holder waits for that
+handoff. Caller death abandons only delivery, not accepted descriptor I/O.
+
+The remaining direct protocol includes FDOPEN transitions involving Open,
+listener and datagram backing, TCP UNRECV, fake address aliases, legacy
+interface/service controls, UDP disconnect and variable option tails.
+Canonical high-level socket support does not close these raw linked-driver
+operations.
 
 The selected lexical boundary represents each live operation with a
 purpose-specific `ResidentPortCall`: listing, open, command, control, close,
