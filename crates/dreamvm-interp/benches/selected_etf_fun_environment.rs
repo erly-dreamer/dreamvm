@@ -98,7 +98,7 @@ fn main() {
 
     // Hash the fixture's known small-integer captures in emitted order without
     // cloning the decoded ETF terms.
-    let mut environment_values = Vec::with_capacity(32 + 8 * fun.free_vars.len());
+    let mut environment_values = Vec::with_capacity(32 + 9 * fun.free_vars.len());
     environment_values.extend_from_slice(b"small-integer-captures-v1");
     environment_values.extend_from_slice(&(fun.free_vars.len() as u64).to_le_bytes());
     for captured in &fun.free_vars {
