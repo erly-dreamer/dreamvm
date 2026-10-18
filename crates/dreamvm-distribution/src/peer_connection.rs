@@ -807,9 +807,10 @@ impl PeerConnection {
             | DistMessage::PayloadMonitorPExit { to, ref_, .. } => (to, ref_),
             _ => return Ok(None),
         };
-        let Some(ref_) = self.canonical_local_monitor_ref(ref_, identity_domain)? else {
+        let ref_ = identity_domain.classify_ref(ref_.clone(), None)?;
+        if ref_.local_parts(identity_domain).is_none() {
             return Ok(None);
-        };
+        }
         let Some(entry) = self.local_monitors.entry(&ref_) else {
             return Ok(None);
         };
@@ -831,27 +832,6 @@ impl PeerConnection {
             }
         };
         Ok(Some((ref_, recipient)))
-    }
-
-    /// Classify a peer-echoed wire ref for the connection's local monitor table.
-    ///
-    /// Exact-current values become Internal refs in `identity_domain` and match
-    /// the retained provenance-bearing key. Stale or foreign incarnations stay
-    /// External and cannot acquire local monitor authority through matching
-    /// node text.
-    fn canonical_local_monitor_ref(
-        &self,
-        wire_ref: &ErlRef,
-        identity_domain: &VmIdentityDomain,
-    ) -> Result<Option<DreamRef>, DistError> {
-        let classified = identity_domain.classify_ref(wire_ref.clone(), None)?;
-        if classified.local_parts(identity_domain).is_none() {
-            return Ok(None);
-        }
-        Ok(self
-            .local_monitors
-            .contains(&classified)
-            .then_some(classified))
     }
 
     /// Route a batch of gathered events through a persistent [`DistInboxSender`].
