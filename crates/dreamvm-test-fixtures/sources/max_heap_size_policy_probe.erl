@@ -14,7 +14,8 @@
          persistent_snapshot_binary_origin/0,
          persistent_retained_value_origin/0, running_kill_phase/0,
          running_minor_kill_phase/0, running_minor_fallback_phase/0,
-         heap_reservation_boundaries/0, heap_reservation_target/2]).
+         heap_reservation_boundaries/0, heap_reservation_target/2,
+         message_fit_boundaries/0, message_fit_target/2]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -598,3 +599,65 @@ heap_reservation_shape(Pid, [{trace, Pid, gc_major_start, Start},
     {stack_size, Stack} = lists:keyfind(stack_size, 1, End),
     {Stack, [Tag || {trace, Pid, Tag, _} <- Rest]};
 heap_reservation_shape(_, Other) -> {unexpected_events, Other}.
+
+
+%% Runtime messages use HEAP_LIMIT's redzone and a strict free > copy-size
+%% comparison. The target keeps only immediate arguments and its runtime list.
+message_fit_boundaries() ->
+    process_flag(min_heap_size, 100000),
+    true = erlang:garbage_collect(),
+    [{Count, message_fit_boundary(Count)} || Count <- [92,93,94,95]].
+
+message_fit_boundary(Count) ->
+    Parent = self(),
+    {Pid, Monitor} = spawn_opt(?MODULE, message_fit_target, [Parent, Count],
+                               [monitor, {min_heap_size, 233}]),
+    Pid ! go,
+    receive ready -> ok after 5000 -> error(message_fit_ready_timeout) end,
+    true = erlang:suspend_process(Pid),
+    {garbage_collection_info, Before} = process_info(Pid, garbage_collection_info),
+    Payload = lists:seq(1, 20),
+    Pid ! Payload,
+    {garbage_collection_info, After} = process_info(Pid, garbage_collection_info),
+    true = erlang:resume_process(Pid),
+    Pid ! stop,
+    receive {message_fit_data, Pid, Data, Received} ->
+        Data = lists:seq(1, Count),
+        Payload = Received
+    after 5000 -> error(message_fit_data_timeout) end,
+    receive {'DOWN', Monitor, process, Pid, normal} -> ok
+    after 5000 -> error(message_fit_down_timeout) end,
+    message_fit_shape(Count, Before, After).
+
+message_fit_target(Parent, Count) ->
+    receive go -> ok after 5000 -> error(message_fit_go_timeout) end,
+    process_flag(message_queue_data, on_heap),
+    true = erlang:garbage_collect(),
+    Data = lists:seq(1, Count),
+    Parent ! ready,
+    receive stop -> ok after 5000 -> error(message_fit_stop_timeout) end,
+    receive Payload when is_list(Payload) ->
+        Parent ! {message_fit_data, self(), Data, Payload}
+    after 5000 -> error(message_fit_payload_timeout) end.
+
+message_fit_shape(Count, Before, After) ->
+    Keys = [old_heap_block_size, heap_block_size, mbuf_size, recent_size,
+            stack_size, old_heap_size, heap_size, bin_vheap_size,
+            bin_vheap_block_size, bin_old_vheap_size, bin_old_vheap_block_size],
+    true = lists:all(fun(Info) ->
+        Keys =:= [Key || {Key, _} <- Info]
+            andalso lists:all(fun({_, V}) -> is_integer(V) andalso V >= 0 end, Info)
+    end, [Before, After]),
+    {heap_block_size, 233} = lists:keyfind(heap_block_size, 1, Before),
+    {heap_block_size, 233} = lists:keyfind(heap_block_size, 1, After),
+    {heap_size, Occupied} = lists:keyfind(heap_size, 1, Before),
+    true = Occupied =:= 2 * Count,
+    {mbuf_size, 0} = lists:keyfind(mbuf_size, 1, Before),
+    {recent_size, 0} = lists:keyfind(recent_size, 1, Before),
+    {old_heap_size, 0} = lists:keyfind(old_heap_size, 1, Before),
+    {old_heap_size, 0} = lists:keyfind(old_heap_size, 1, After),
+    {stack_size, Stack} = lists:keyfind(stack_size, 1, Before),
+    {stack_size, Stack} = lists:keyfind(stack_size, 1, After),
+    {heap_size, NewOccupied} = lists:keyfind(heap_size, 1, After),
+    {mbuf_size, FragmentWords} = lists:keyfind(mbuf_size, 1, After),
+    {Stack, NewOccupied - Occupied, FragmentWords}.
