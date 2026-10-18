@@ -52,9 +52,9 @@ timer and active-admission consumers remain unfinished in the original Port
 bank; this source checkpoint does not qualify those runtime behaviors.
 The original write half shares that same role. A fresh non-Connected send
 returns enotconn before stream output accounting, while an admitted blocked
-writer keeps its selected wait parked in other roles. Its first physical
-EAGAIN captures the original descriptor queue before detached polling or
-FDOPEN. Successful queued progress retains that same event while the original
+writer keeps its selected wait parked in other roles. An initial partial
+write, EAGAIN or EINTR captures the original descriptor queue before
+acknowledging the queued tail, detached polling or FDOPEN. Successful queued progress retains that same event while the original
 accepted backlog remains. The existing send history lock serializes its zero
 frontier with new admission and withdraws only a Queued-purpose write wait.
 Native sendfile keeps a scoped Native-purpose receipt after acquiring the same

@@ -1358,13 +1358,17 @@ impl ClassicSocket {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let result = Self::send(state.descriptor, bytes, flags);
-        if result
-            .as_ref()
-            .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
-            && state.write_wait.is_none()
-        {
-            // Capture the actual EAGAIN source before a detached writer can
-            // be polled or FDOPEN can replace the current descriptor.
+        let queued_tail = match &result {
+            Ok(written) => *written < bytes.len(),
+            Err(error) => matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ),
+        };
+        if queued_tail && state.write_wait.is_none() {
+            // tcp_sendv selects the original descriptor after a partial write,
+            // EAGAIN or EINTR, before acknowledging the queued remainder.
+            // A detached writer or FDOPEN must not move that first selection.
             Self::select_current_write(&mut state);
             state.write_wait = Some(SocketWait {
                 purpose: WriteWaitPurpose::Writer(WriteWaitOwner::Queued),
@@ -1549,6 +1553,15 @@ mod tests {
 
     #[tokio::test]
     async fn first_write_eagain_retains_original_event_before_replacement() {
+        first_write_retains_original_event(false).await;
+    }
+
+    #[tokio::test]
+    async fn first_partial_write_retains_original_event_before_replacement() {
+        first_write_retains_original_event(true).await;
+    }
+
+    async fn first_write_retains_original_event(partial: bool) {
         use std::io::Read;
         let (old, mut old_peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let (current, mut current_peer) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -1557,19 +1570,27 @@ mod tests {
             .descriptor()
             .write_integer_option(libc::SOL_SOCKET, libc::SO_SNDBUF, 4096)
             .unwrap();
-        let bytes = [3; 4096];
-        let mut filled = 0;
-        loop {
-            match socket.try_write(&bytes) {
-                Ok(n) => {
-                    assert!(n > 0);
-                    filled += n;
-                    assert!(filled <= 1 << 20);
+        let filled = if partial {
+            let bytes = vec![3; 1 << 20];
+            let written = socket.try_write(&bytes).unwrap();
+            assert!(written > 0 && written < bytes.len(), "real partial write");
+            written
+        } else {
+            let bytes = [3; 4096];
+            let mut filled = 0;
+            loop {
+                match socket.try_write(&bytes) {
+                    Ok(n) => {
+                        assert!(n > 0);
+                        filled += n;
+                        assert!(filled <= 1 << 20);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    result => panic!("bounded physical fill: {result:?}"),
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                result => panic!("bounded physical fill: {result:?}"),
             }
-        }
+            filled
+        };
         socket.replace(current.as_raw_fd(), (5, 1)).unwrap();
         assert!(
             tokio::time::timeout(
@@ -1578,7 +1599,7 @@ mod tests {
             )
             .await
             .is_err(),
-            "current writable donor cannot replace the original EAGAIN event"
+            "current writable donor cannot replace the original output event"
         );
         old_peer
             .set_read_timeout(Some(std::time::Duration::from_secs(3)))
