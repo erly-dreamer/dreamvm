@@ -2676,7 +2676,7 @@ impl ProcessKernel {
                     fibers,
                 };
                 let term_lease = state.term_domain_lease();
-                let atom_table = state.arc_atom_table();
+                let atom_table = state.atom_table();
                 let state_roots = state.gc_root_authorities();
                 let built = lease.with_taskless_gc_scope(|process, mut heap_scope, store_roots| {
                     let root_plan = RootCountPlan::taskless(process);
@@ -2694,7 +2694,7 @@ impl ProcessKernel {
                     build_pending_work_overflow_reason(
                         &mut heap_scope,
                         term_lease,
-                        &atom_table,
+                        atom_table,
                         root_map,
                         source,
                         |admission| inventory.admit(admission),
@@ -2727,7 +2727,7 @@ impl ProcessKernel {
                     pid: selected.pid(),
                 };
                 let term_lease = state.term_domain_lease();
-                let atom_table = state.arc_atom_table();
+                let atom_table = state.atom_table();
                 let state_roots = state.gc_root_authorities();
                 let built = lease.with_rust_host_gc_scope(
                     key,
@@ -2743,7 +2743,7 @@ impl ProcessKernel {
                         build_pending_work_overflow_reason(
                             &mut heap_scope,
                             term_lease,
-                            &atom_table,
+                            atom_table,
                             root_map,
                             source,
                             |admission| inventory.admit(admission),
@@ -2769,7 +2769,7 @@ impl ProcessKernel {
                     },
                 };
                 let term_lease = state.term_domain_lease();
-                let atom_table = state.arc_atom_table();
+                let atom_table = state.atom_table();
                 let state_roots = state.gc_root_authorities();
                 let built = lease.with_active_beam(|scope| {
                     let (task, mut heap_scope, store, mut resident) = scope.into_parts();
@@ -2799,7 +2799,7 @@ impl ProcessKernel {
                     build_pending_work_overflow_reason(
                         &mut heap_scope,
                         term_lease,
-                        &atom_table,
+                        atom_table,
                         root_map,
                         source,
                         |admission| inventory.admit(admission),
@@ -2871,7 +2871,7 @@ impl ProcessKernel {
             return PendingWorkOverflowReasonBuild::Retry;
         };
         let term_lease = state.term_domain_lease();
-        let atom_table = state.arc_atom_table();
+        let atom_table = state.atom_table();
         let state_roots = state.gc_root_authorities();
         let built = lease.with_native_selected_action_gc_scope(
             |process, mut heap_scope, store_roots, _action| {
@@ -2879,7 +2879,7 @@ impl ProcessKernel {
                     process,
                     &mut heap_scope,
                     term_lease,
-                    &atom_table,
+                    atom_table,
                     state_roots,
                     store_roots,
                     holder,
