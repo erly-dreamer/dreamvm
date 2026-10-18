@@ -55,15 +55,23 @@ mod support;
 use support::{otp_root, tempdir};
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 /// Wall bound for the whole probe process, including VM boot.
 ///
 /// Not the discriminator: the probe bounds every one of its own waits and
 /// prints counts either way. This only stops a genuine hang from holding the
 /// test open.
-const WALL: Duration = Duration::from_secs(180);
+/// Wall bound for the pinned OTP leg. Flat: DREAM's build profile does not
+/// touch it. Measured about 2.6 s in a debug build on an idle host.
+const ORACLE_WALL: Duration = Duration::from_secs(20);
+
+/// Base wall bound for the DREAM leg, scaled by [`support::scaled`]. Measured
+/// about 3.8 s in a debug build on an idle host; the scaled bound keeps a 120 s
+/// debug-build budget, and the two legs together stay under nextest's 180 s
+/// default cap, so a hang reports as a failure naming the leg.
+const DREAM_WALL_BASE: Duration = Duration::from_secs(12);
 
 const PROBE_SRC: &str = r#"-module(dream_jit_tailloop_probe).
 -export([main/0, bare/0, same/1, dec/1, inc/1, etwice_low/0]).
@@ -177,43 +185,6 @@ unanswered_gc() ->
     Result.
 "#;
 
-struct Run {
-    text: String,
-    timed_out: bool,
-    elapsed: Duration,
-}
-
-fn run_bounded(mut command: Command) -> Run {
-    let started = Instant::now();
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn probe");
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll probe") {
-            Some(_) => break,
-            None if started.elapsed() >= WALL => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(100)),
-        }
-    }
-    let out = child.wait_with_output().expect("collect probe");
-    Run {
-        text: format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ),
-        timed_out,
-        elapsed: started.elapsed(),
-    }
-}
-
 /// The number the probe printed for one line prefix.
 fn value(text: &str, prefix: &str) -> u64 {
     text.lines()
@@ -252,24 +223,29 @@ fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Com
     command
 }
 
-fn assert_signals_reach_the_loop(label: &str, run: &Run, guidance: &str) {
+fn assert_signals_reach_the_loop(label: &str, run: &support::Run, guidance: &str) {
     assert!(
         !run.timed_out,
-        "{label} must finish the probe within {WALL:?} (took {:?}):\n{}",
-        run.elapsed, run.text
+        "{label} must finish the probe within its wall bound (took {:?}):\n{}",
+        run.elapsed,
+        run.combined()
     );
-    let shapes = value(&run.text, "shapes");
-    assert!(shapes > 0, "{label} measured no loop shapes:\n{}", run.text);
-    let survived = value(&run.text, "survived_kill");
-    let lost_exit = value(&run.text, "lost_exit");
-    let unanswered_gc = value(&run.text, "unanswered_gc");
+    let shapes = value(&run.combined(), "shapes");
+    assert!(
+        shapes > 0,
+        "{label} measured no loop shapes:\n{}",
+        run.combined()
+    );
+    let survived = value(&run.combined(), "survived_kill");
+    let lost_exit = value(&run.combined(), "lost_exit");
+    let unanswered_gc = value(&run.combined(), "unanswered_gc");
     assert!(
         survived == 0 && lost_exit == 0 && unanswered_gc == 0,
         "{label}: {survived} of {shapes} self-tail loops survived an untrappable \
          `exit(Pid, kill)`, {lost_exit} linked EXIT signals were lost, and {unanswered_gc} \
          `erlang:garbage_collect/1` requests went unanswered. All three are OTP \
          guarantees.{guidance}\n{}",
-        run.text
+        run.combined()
     );
 }
 
@@ -284,19 +260,21 @@ fn dream_delivers_signals_to_a_process_spinning_in_a_self_tail_loop() {
 
     // The oracle establishes that the probe asks for something the reference
     // implementation delivers, so a failure below is DREAM's.
-    let oracle = run_bounded(erl_command(
-        otp_root.join("bin").join("erl"),
-        false,
-        &otp_root,
-        &dir,
-    ));
+    let oracle = support::run_bounded(
+        erl_command(otp_root.join("bin").join("erl"), false, &otp_root, &dir),
+        ORACLE_WALL,
+    );
     assert_signals_reach_the_loop(
         "the OTP oracle",
         &oracle,
         " The probe is asking for more than the reference implementation guarantees.",
     );
 
-    let dream = run_bounded(erl_command(support::dream_bin(), true, &otp_root, &dir));
+    let dream_wall = support::scaled(DREAM_WALL_BASE);
+    let dream = support::run_bounded(
+        erl_command(support::dream_bin(), true, &otp_root, &dir),
+        dream_wall,
+    );
     assert_signals_reach_the_loop(
         "DREAM",
         &dream,
