@@ -593,7 +593,56 @@ fn should_collect_at_boundary(
 /// Original post-dispatch outcome retained while its collection edge retries.
 /// Success has already detached its value through the selected return holder;
 /// this continuation contains no copied resident execution word.
-pub(crate) type GcRetrySeat = Box<[Option<PendingPostDispatchGc>; 1]>;
+pub(crate) type GcRetrySeat = Box<[Option<PendingGc>; 1]>;
+
+/// The original GC purpose, with no invented dispatch outcome for system tasks.
+pub(crate) enum PendingGc {
+    PostDispatch(PendingPostDispatchGc),
+    SystemTask(PendingSystemTaskGc),
+}
+
+pub(crate) struct PendingSystemTaskGc {
+    pub(crate) generation: dreamvm_process::DirectoryGeneration,
+    pub(crate) x_extent: usize,
+    pub(crate) y_extent: usize,
+    pub(crate) trace: Option<crate::process_kernel::PendingSelectedGcTrace>,
+    pub(crate) phase: PendingSystemTaskGcPhase,
+}
+
+pub(crate) enum PendingSystemTaskGcPhase {
+    Start(dreamvm_gc::ProcessRegionCollectionRequest),
+    Admission(dreamvm_gc::ProcessRegionCollectionAdmission),
+    Max(dreamvm_gc::ProcessRegionDeferredCollection),
+    Completed { reductions: u32, retirement_incident: bool },
+    Refused,
+}
+
+impl PendingGc {
+    pub(crate) fn post_dispatch(&self) -> Option<&PendingPostDispatchGc> {
+        match self { Self::PostDispatch(pending) => Some(pending), Self::SystemTask(_) => None }
+    }
+    pub(crate) fn post_dispatch_mut(&mut self) -> Option<&mut PendingPostDispatchGc> {
+        match self { Self::PostDispatch(pending) => Some(pending), Self::SystemTask(_) => None }
+    }
+    pub(crate) fn generation(&self) -> dreamvm_process::DirectoryGeneration {
+        match self { Self::PostDispatch(pending) => pending.generation, Self::SystemTask(pending) => pending.generation }
+    }
+    pub(crate) fn trace_mut(&mut self) -> Option<&mut Option<crate::process_kernel::PendingSelectedGcTrace>> {
+        match self {
+            Self::PostDispatch(pending) => match pending.state.as_mut()? {
+                PendingPostDispatchGcState::BeforeCollection { trace, .. } => Some(trace),
+            },
+            Self::SystemTask(pending) => Some(&mut pending.trace),
+        }
+    }
+    pub(crate) fn has_trace(&self) -> bool {
+        match self {
+            Self::PostDispatch(pending) => matches!(pending.state.as_ref(), Some(PendingPostDispatchGcState::BeforeCollection { trace: Some(_), .. })),
+            Self::SystemTask(pending) => pending.trace.is_some(),
+        }
+    }
+}
+
 
 pub(crate) struct PendingPostDispatchGc {
     pub(crate) generation: dreamvm_process::DirectoryGeneration,
@@ -630,7 +679,7 @@ fn retain_post_dispatch_gc(
         seat[0].is_none(),
         "an empty seat admits one exact GC purpose"
     );
-    seat[0] = Some(PendingPostDispatchGc {
+    seat[0] = Some(PendingGc::PostDispatch(PendingPostDispatchGc {
         generation,
         result: Some(result),
         owned_return_value,
@@ -646,13 +695,14 @@ fn retain_post_dispatch_gc(
             trace,
             start_info,
         }),
-    });
+    }));
 }
 
 #[inline(never)]
 fn clear_consumed_gc_seat(seat: &mut GcRetrySeat) {
     let pending = seat[0]
         .as_ref()
+        .and_then(PendingGc::post_dispatch)
         .expect("a resumed seat owns its GC purpose");
     assert!(
         pending.result.is_none()
@@ -666,7 +716,16 @@ fn clear_consumed_gc_seat(seat: &mut GcRetrySeat) {
 
 // Original post-dispatch outcome custody; the GC phase and snapshot stay intact.
 pub(crate) struct GcRetrySeatFlight {
-    pending: Option<PendingPostDispatchGcFlight>,
+    pending: Option<PendingGcFlight>,
+}
+enum PendingGcFlight {
+    PostDispatch(PendingPostDispatchGcFlight),
+    SystemTask(PendingSystemTaskGc),
+}
+impl PendingGcFlight {
+    fn post_dispatch(&self) -> Option<&PendingPostDispatchGcFlight> {
+        match self { Self::PostDispatch(pending) => Some(pending), Self::SystemTask(_) => None }
+    }
 }
 pub(crate) struct PendingPostDispatchGcFlight {
     generation: dreamvm_process::DirectoryGeneration,
@@ -695,6 +754,7 @@ impl GcRetrySeatForward {
     ) -> Result<Self, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         let error = match original[0]
             .as_ref()
+            .and_then(PendingGc::post_dispatch)
             .and_then(|pending| pending.result.as_ref())
         {
             Some(Err(error)) => Some(error.prepare_owner_transfer_storage(scope, lease)?),
@@ -708,6 +768,10 @@ impl GcRetrySeatForward {
     ) -> (GcRetrySeatFlight, GcRetrySeatInverse) {
         let mut inverse = None;
         let pending = original[0].take().map(|pending| {
+            let pending = match pending {
+                PendingGc::PostDispatch(pending) => pending,
+                PendingGc::SystemTask(pending) => return PendingGcFlight::SystemTask(pending),
+            };
             let PendingPostDispatchGc {
                 generation,
                 result,
@@ -726,7 +790,7 @@ impl GcRetrySeatForward {
                 (Some(Ok(())), None) => Some(Ok(())),
                 _ => panic!("original GC outcome and admitted error custody must match"),
             };
-            PendingPostDispatchGcFlight {
+            PendingGcFlight::PostDispatch(PendingPostDispatchGcFlight {
                 generation,
                 result,
                 owned_return_value,
@@ -734,7 +798,7 @@ impl GcRetrySeatForward {
                 on_load_returned,
                 selected_native_fiber_wait,
                 state,
-            }
+            })
         });
         (
             GcRetrySeatFlight { pending },
@@ -766,6 +830,7 @@ impl GcRetrySeatFlight {
         let error = match self
             .pending
             .as_ref()
+            .and_then(PendingGcFlight::post_dispatch)
             .and_then(|pending| pending.result.as_ref())
         {
             Some(Err(error)) => Some(error.prepare_owner_restore_storage(scope, lease)?),
@@ -781,6 +846,7 @@ impl GcRetrySeatFlight {
         if let Some(Err(error)) = self
             .pending
             .as_ref()
+            .and_then(PendingGcFlight::post_dispatch)
             .and_then(|pending| pending.result.as_ref())
         {
             error.validate_owner_restore(scope, lease)?;
@@ -794,6 +860,10 @@ impl GcRetrySeatFlight {
         } = storage;
         assert!(original[0].is_none());
         original[0] = self.pending.map(|pending| {
+            let pending = match pending {
+                PendingGcFlight::PostDispatch(pending) => pending,
+                PendingGcFlight::SystemTask(pending) => return PendingGc::SystemTask(pending),
+            };
             let PendingPostDispatchGcFlight {
                 generation,
                 result,
@@ -811,7 +881,7 @@ impl GcRetrySeatFlight {
                 (Some(Ok(())), None) => Some(Ok(())),
                 _ => panic!("original GC outcome and restore custody must match"),
             };
-            PendingPostDispatchGc {
+            PendingGc::PostDispatch(PendingPostDispatchGc {
                 generation,
                 result,
                 owned_return_value,
@@ -819,7 +889,7 @@ impl GcRetrySeatFlight {
                 on_load_returned,
                 selected_native_fiber_wait,
                 state,
-            }
+            })
         });
         original
     }
@@ -5981,6 +6051,7 @@ impl Scheduler {
                             task.pending_post_dispatch_gc
                                 .as_ref()
                                 .and_then(|seat| seat[0].as_ref())
+                                .and_then(PendingGc::post_dispatch)
                                 .and_then(|pending| pending.state.as_ref())
                                 .is_some_and(|state| {
                                     matches!(
@@ -6667,7 +6738,7 @@ impl Scheduler {
                 });
                 let resuming_gc = gc_retry_seat.as_ref().expect("an admitted GC seat")[0].is_some();
                 if let Some(pending) =
-                    gc_retry_seat.as_mut().expect("an admitted GC seat")[0].as_mut()
+                    gc_retry_seat.as_mut().expect("an admitted GC seat")[0].as_mut().and_then(PendingGc::post_dispatch_mut)
                 {
                     assert_eq!(
                         pending.generation,
@@ -6681,6 +6752,7 @@ impl Scheduler {
                 let mut owned_return_value = gc_retry_seat.as_mut().expect("an admitted GC seat")
                     [0]
                 .as_mut()
+                .and_then(PendingGc::post_dispatch_mut)
                 .and_then(|pending| pending.owned_return_value.take());
 
                 let mut lexical_semantic_read_used = false;
@@ -6690,13 +6762,14 @@ impl Scheduler {
                 let mut selected_native_fiber_wait =
                     gc_retry_seat.as_ref().expect("an admitted GC seat")[0]
                         .as_ref()
+                        .and_then(PendingGc::post_dispatch)
                         .is_some_and(|pending| pending.selected_native_fiber_wait);
 
                 let mut saved_gc_state = None;
                 let (result, wakeups, signal_wakeups, deleted_modules, slot_elapsed) = if let Some(
                     pending,
                 ) =
-                    gc_retry_seat.as_mut().expect("an admitted GC seat")[0].as_mut()
+                    gc_retry_seat.as_mut().expect("an admitted GC seat")[0].as_mut().and_then(PendingGc::post_dispatch_mut)
                 {
                     saved_gc_state = pending.state.take();
                     let result = pending
@@ -11487,7 +11560,8 @@ impl Scheduler {
                     task.pending_post_dispatch_gc
                         .as_ref()
                         .and_then(|seat| seat[0].as_ref())
-                        .and_then(|pending| pending.state.as_ref())
+                        .and_then(PendingGc::post_dispatch)
+                                .and_then(|pending| pending.state.as_ref())
                         .is_some_and(|state| {
                             matches!(
                                 state,

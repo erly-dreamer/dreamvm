@@ -6949,6 +6949,7 @@ impl Task<crate::LatencyPolicy> {
             .pending_post_dispatch_gc
             .as_ref()
             .and_then(|seat| seat[0].as_ref())
+            .and_then(crate::run_loop::PendingGc::post_dispatch)
             .and_then(|pending| pending.state.as_ref());
         let (x_extent, y_extent) = match saved {
             Some(crate::run_loop::PendingPostDispatchGcState::BeforeCollection {

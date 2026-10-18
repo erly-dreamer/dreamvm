@@ -924,9 +924,8 @@ impl ProcessKernel {
     ) -> Option<Result<(usize, std::thread::Result<()>), ()>> {
         let (generation, mut event) = self.with_beam_task_mut(pid, |task| {
             let pending = task.pending_post_dispatch_gc.as_mut()?[0].as_mut()?;
-            let crate::run_loop::PendingPostDispatchGcState::BeforeCollection { trace, .. } =
-                pending.state.as_mut()?;
-            Some((pending.generation, trace.take()?))
+            let generation = pending.generation();
+            Some((generation, pending.trace_mut()?.take()?))
         })??;
         let outcome = self.publish_gc_trace(port_table, &mut event);
         let restored = self.with_beam_task_mut(pid, |task| {
@@ -936,14 +935,13 @@ impl ProcessKernel {
                 .and_then(|seat| seat[0].as_mut())
                 .expect("postlease callbacks retain the precollection task purpose");
             assert_eq!(
-                pending.generation, generation,
+                pending.generation(),
+                generation,
                 "the start edge returns to its exact generation"
             );
-            let crate::run_loop::PendingPostDispatchGcState::BeforeCollection { trace, .. } =
-                pending
-                    .state
-                    .as_mut()
-                    .expect("the original collection has not run during its trace callback");
+            let trace = pending
+                .trace_mut()
+                .expect("the original collection phase retains its trace");
             assert!(trace.is_none());
             *trace = Some(event);
         });

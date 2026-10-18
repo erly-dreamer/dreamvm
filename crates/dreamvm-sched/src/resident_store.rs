@@ -12724,9 +12724,7 @@ impl CloseTransaction<'_> {
             return None;
         };
         let pending = task.pending_post_dispatch_gc.as_mut()?[0].as_mut()?;
-        let crate::run_loop::PendingPostDispatchGcState::BeforeCollection { trace, .. } =
-            pending.state.as_mut()?;
-        trace.take()
+        pending.trace_mut()?.take()
     }
 
     /// Withdraw an accepted relationship event from the close-owned body.
