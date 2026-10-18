@@ -34,7 +34,9 @@ pub(crate) fn selected_code_visibility(
             names.extend(
                 server
                     .iter()
-                    .filter(|(name, _)| server.is_curr_loaded(name) || server.has_old_code(name))
+                    .filter(|(name, entry)| {
+                        entry.current_module().is_some() || server.has_old_code(name)
+                    })
                     .map(|(name, _)| name.clone()),
             );
             names.sort_unstable();
