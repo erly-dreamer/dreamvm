@@ -8,6 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 enum DescriptorAction {
     Replace(FdopenDescriptor),
     Ignore(bool),
+    Bind {
+        address: socket2::SockAddr,
+        requested_port: u16,
+    },
+    Listen(u16),
     Error(&'static str),
 }
 
@@ -34,6 +39,7 @@ impl PreparedClassicDescriptorControl {
     /// Panics if an internal descriptor action has no admitted socket source.
     pub fn execute(mut self) -> Vec<u8> {
         let mut read_waker = None;
+        let mut bound_port = None;
         let result = if self
             .closed
             .as_ref()
@@ -67,6 +73,51 @@ impl PreparedClassicDescriptorControl {
                         }
                         Ok(())
                     }),
+                DescriptorAction::Bind {
+                    address,
+                    requested_port,
+                } => {
+                    let _role = self
+                        .role
+                        .as_ref()
+                        .expect("admitted original TCP role")
+                        .lock()
+                        .expect("TCP role mutex poisoned");
+                    let socket = self.socket.as_ref().expect("admitted original descriptor");
+                    socket
+                        .descriptor()
+                        .bind(&address)
+                        .map_err(|error| crate::classic_error::classic_error_name(&error))
+                        .map(|()| {
+                            bound_port = Some(if requested_port == 0 {
+                                socket
+                                    .descriptor()
+                                    .address(false)
+                                    .ok()
+                                    .and_then(|address| {
+                                        address.as_socket().map(|address| address.port())
+                                    })
+                                    .unwrap_or(0)
+                            } else {
+                                requested_port
+                            });
+                        })
+                }
+                DescriptorAction::Listen(backlog) => {
+                    let mut role = self
+                        .role
+                        .as_ref()
+                        .expect("admitted original TCP role")
+                        .lock()
+                        .expect("TCP role mutex poisoned");
+                    self.socket
+                        .as_ref()
+                        .expect("admitted original descriptor")
+                        .descriptor()
+                        .listen(i32::from(backlog))
+                        .map_err(|error| crate::classic_error::classic_error_name(&error))
+                        .map(|()| *role = crate::resource::TcpRole::Listening)
+                }
                 DescriptorAction::Ignore(ignored) => self
                     .socket
                     .as_ref()
@@ -76,7 +127,12 @@ impl PreparedClassicDescriptorControl {
             }
         };
         match result {
-            Ok(()) => self.reply.push(1),
+            Ok(()) => {
+                self.reply.push(1);
+                if let Some(port) = bound_port {
+                    self.reply.extend_from_slice(&port.to_be_bytes());
+                }
+            }
             Err(error) => {
                 self.reply.push(0);
                 self.reply.extend_from_slice(error.as_bytes());
@@ -100,7 +156,7 @@ fn error_name(error: InetDriverOpenError) -> &'static str {
 }
 
 impl ClassicPortResource {
-    /// Prepare FDOPEN or IGNOREFD on this same live stream allocation.
+    /// Prepare a descriptor callback on this same live stream allocation.
     ///
     /// # Errors
     /// Allocation refusal preserves the original request before mutation.
@@ -114,7 +170,10 @@ impl ClassicPortResource {
         operation: u32,
         data: &[u8],
     ) -> Result<Option<PreparedClassicDescriptorControl>, ()> {
-        if !matches!(operation, 0x03f1_a30d | 0x03f1_a31c) {
+        if !matches!(
+            operation,
+            0x03f1_a306 | 0x03f1_a30d | 0x03f1_a31b | 0x03f1_a31c
+        ) {
             return Ok(None);
         }
         let mut reply = Vec::new();
@@ -137,6 +196,36 @@ impl ClassicPortResource {
                 DescriptorAction::Error("enotconn")
             } else {
                 return Ok(None);
+            }
+        } else if operation == 0x03f1_a306 {
+            let socket = socket.as_ref().expect("admitted original descriptor");
+            let family = socket
+                .supplied_type()
+                .map(|(family, _)| family)
+                .or_else(|| {
+                    socket.descriptor().address(false).ok().and_then(|address| {
+                        if address.is_ipv4() {
+                            Some(1)
+                        } else if address.is_ipv6() {
+                            Some(2)
+                        } else if address.is_unix() {
+                            Some(5)
+                        } else {
+                            None
+                        }
+                    })
+                });
+            match crate::inet_driver_selected::linked_address(data, family) {
+                Ok((address, requested_port)) => DescriptorAction::Bind {
+                    address,
+                    requested_port,
+                },
+                Err(error) => DescriptorAction::Error(bind_error_name(error)),
+            }
+        } else if operation == 0x03f1_a31b {
+            match data {
+                [high, low] => DescriptorAction::Listen(u16::from_be_bytes([*high, *low])),
+                _ => DescriptorAction::Error("einval"),
             }
         } else if operation == 0x03f1_a30d {
             match FdopenDescriptor::parse(InetDriverProtocol::Tcp, data) {
@@ -163,5 +252,14 @@ impl ClassicPortResource {
             reply,
             activity,
         }))
+    }
+}
+
+fn bind_error_name(error: crate::InetDriverBindError) -> &'static str {
+    match error {
+        crate::InetDriverBindError::Invalid => "einval",
+        crate::InetDriverBindError::BadPort => "exbadport",
+        crate::InetDriverBindError::UnsupportedFamily => "eafnosupport",
+        crate::InetDriverBindError::Host(error) => crate::classic_error::classic_error_name(&error),
     }
 }

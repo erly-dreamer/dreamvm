@@ -4734,13 +4734,24 @@ fn tcp_setopt_active_from_original(
             .map_err(|_| atom_einval())?;
         let (mode, notify_passive) =
             transition_active_mode(current, update).map_err(|_| atom_einval())?;
+        let connected = *inner.role.lock().expect("TCP role mutex poisoned")
+            == crate::resource::TcpRole::Connected;
+        // inet_set_opts retains intent in every role, but selects TCP input
+        // only on an active-mode change in CONNECTED. FDOPEN alone must not
+        // turn a listener's stored active=true into a fresh read selection.
+        let admit_reader = connected && mode.is_active() && mode != current;
+        if delivery.is_none() && (!admit_reader || owner.is_none()) {
+            socket
+                .with_value(|state| state.set_unregistered_active(mode))
+                .map_err(|_| atom_einval())?;
+        }
         if let Some(owner) = owner {
             if let Some(delivery) = delivery {
                 if !deliveries.arm(delivery, mode, owner.clone(), None) {
                     return Err(atom_einval());
                 }
                 inner.arm_budget(mode);
-            } else if mode.is_active() {
+            } else if admit_reader {
                 let handle =
                     tokio::runtime::Handle::try_current().map_err(|_| atom_no_runtime())?;
                 let delivery = deliveries
