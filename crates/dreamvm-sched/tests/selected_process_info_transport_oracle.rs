@@ -65,6 +65,10 @@ fn snapshot_stack_capture_matches_pinned_otp() {
         .expect("the process-info oracle must be C BEAM");
     let erl = otp.executable("erl").expect("pinned erl executable");
     let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
+    let scratch = std::env::var_os("TMPDIR")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_dir() && !path.starts_with("/tmp"))
+        .expect("Cargo must provide an on-disk, non-tmpfs TMPDIR");
     let eval = format!(
         r#"
         {{module,process_info_selected_transport}} = code:load_abs("{}"),
@@ -73,8 +77,6 @@ fn snapshot_stack_capture_matches_pinned_otp() {
                        [Parent, 0]),
         receive {{snapshot_ready, Target, []}} -> ok
         after 5000 -> erlang:error(snapshot_ready_timeout) end,
-        {{current_stacktrace, Stack}} = erlang:process_info(Target, current_stacktrace),
-        {{backtrace, Backtrace}} = erlang:process_info(Target, backtrace),
         Expected = [
             {{process_info_selected_transport, snapshot_target_loop, 2}},
             {{process_info_selected_transport, snapshot_capture_7, 2}},
@@ -85,7 +87,20 @@ fn snapshot_stack_capture_matches_pinned_otp() {
             {{process_info_selected_transport, snapshot_capture_2, 2}},
             {{process_info_selected_transport, snapshot_capture_1, 2}}
         ],
-        Expected = [{{M, F, A}} || {{M, F, A, _}} <- Stack],
+        Wait = fun Poll(0) -> erlang:error(snapshot_capture_timeout);
+                     Poll(Attempts) ->
+                         case erlang:process_info(Target, [status, current_stacktrace]) of
+                             [{{status, waiting}}, {{current_stacktrace, Stack}}] ->
+                                 case [{{M, F, A}} || {{M, F, A, _}} <- Stack] of
+                                     Expected -> Stack;
+                                     _ -> receive after 1 -> Poll(Attempts - 1) end
+                                 end;
+                             undefined -> erlang:error(snapshot_target_died);
+                             _ -> receive after 1 -> Poll(Attempts - 1) end
+                         end
+                 end,
+        Stack = Wait(5000),
+        {{backtrace, Backtrace}} = erlang:process_info(Target, backtrace),
         true = lists:all(
             fun(Marker) -> binary:match(Backtrace, Marker) =/= nomatch end,
             [<<"process_info_selected_transport:snapshot_target_loop/2">>,
@@ -105,7 +120,7 @@ fn snapshot_stack_capture_matches_pinned_otp() {
         fixture.display(),
     );
     let output = Command::new("timeout")
-        .arg("30s")
+        .args(["--kill-after=5s", "30s"])
         .arg(erl)
         .args([
             "-noinput",
@@ -117,8 +132,18 @@ fn snapshot_stack_capture_matches_pinned_otp() {
             "-eval",
         ])
         .arg(eval)
-        .env_remove("ERL_FLAGS")
-        .env_remove("ERL_AFLAGS")
+        .env_clear()
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", otp.root().join("bin").display()),
+        )
+        .env("HOME", &scratch)
+        .env("TMPDIR", &scratch)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .env("ERL_CRASH_DUMP", "/dev/null")
+        .env("ERL_CRASH_DUMP_SECONDS", "0")
+        .current_dir(&scratch)
         .output()
         .expect("run pinned OTP selected process-info probe");
     assert!(
