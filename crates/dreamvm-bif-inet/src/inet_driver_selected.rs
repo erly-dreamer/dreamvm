@@ -932,7 +932,9 @@ impl InetDriverPort {
     ) -> Result<InetDriverFdopenRequest, InetDriverOpenError> {
         use InetDriverOpenError as Error;
         let descriptor = FdopenDescriptor::parse(self.protocol, data)?;
-        if self.socket.is_some() {
+        // Registered datagrams belong to an admitted backing handoff. The
+        // original table's pending operation fences that borrowed allocation.
+        if matches!(self.socket, Some(InetDriverSocket::Registered(_))) {
             return Err(Error::BadSequence);
         }
         Ok(InetDriverFdopenRequest {
@@ -949,7 +951,8 @@ impl InetDriverPort {
     /// Attach the original external descriptor after activity and reply admission.
     ///
     /// # Errors
-    /// Stale coordinates perform no host call; host errors retain no wrapper.
+    /// Stale coordinates perform no host call. Host refusal retains the same
+    /// original socket; accepted replacement leaves its old descriptor open.
     pub fn fdopen_after_admission(
         &mut self,
         request: InetDriverFdopenRequest,
@@ -957,18 +960,36 @@ impl InetDriverPort {
         use InetDriverOpenError as Error;
         if self.socket_generation != request.generation
             || self.state != request.state
-            || self.socket.is_some()
+            || matches!(self.socket, Some(InetDriverSocket::Registered(_)))
         {
             return Err(Error::BadSequence);
         }
         let descriptor = request.descriptor;
         let (connected, datagram_ready) = descriptor.inspect()?;
-        let io = crate::socket_descriptor::ClassicSocket::new(
-            descriptor.fd,
-            (descriptor.family, descriptor.kind),
-        )
-        .map_err(Error::Host)?;
-        self.socket = Some(InetDriverSocket::External(io));
+        match &self.socket {
+            Some(InetDriverSocket::External(io)) => {
+                // Keep the same readiness owner and every admitted old event.
+                io.replace(descriptor.fd, (descriptor.family, descriptor.kind))
+                    .map_err(Error::Host)?;
+            }
+            None | Some(InetDriverSocket::Plain(_)) => {
+                let io = crate::socket_descriptor::ClassicSocket::new(
+                    descriptor.fd,
+                    (descriptor.family, descriptor.kind),
+                )
+                .map_err(Error::Host)?;
+                // inet_ctl_fdopen overwrites s/event without closing the old
+                // descriptor. Prepare all new readiness before surrendering
+                // the original owned ordinal, including self-FDOPEN.
+                if let Some(InetDriverSocket::Plain(original)) =
+                    self.socket.replace(InetDriverSocket::External(io))
+                {
+                    use std::os::fd::IntoRawFd;
+                    let _ = original.into_raw_fd();
+                }
+            }
+            Some(InetDriverSocket::Registered(_)) => return Err(Error::BadSequence),
+        }
         self.opened_family = Some(descriptor.family);
         self.opened_type = Some(descriptor.kind);
         self.socket_generation = request.next_generation;
@@ -1764,5 +1785,103 @@ mod linked_setopts_tests {
             InetDriverBindEffectResult::Stale
         ));
         assert_eq!(driver.local_options.header, 4);
+    }
+}
+
+#[cfg(test)]
+mod linked_fdopen_tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    fn request(fd: i32) -> Vec<u8> {
+        let mut bytes = vec![1, 1];
+        bytes.extend_from_slice(&fd.to_be_bytes());
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes
+    }
+
+    fn donor() -> socket2::Socket {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        socket
+            .bind(
+                &"127.0.0.1:0"
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap()
+                    .into(),
+            )
+            .unwrap();
+        socket
+    }
+
+    #[tokio::test]
+    async fn owned_setup_fdopen_preserves_refusal_and_releases_original_ordinal() {
+        let mut driver = InetDriverPort::new(InetDriverProtocol::Tcp, "tcp_inet".to_owned(), true);
+        driver.prepare_open(&[1, 1, 1]).unwrap().commit();
+        let original = driver.socket.as_ref().unwrap().as_raw_fd();
+        let generation = driver.socket_generation;
+        let invalid = driver.prepare_fdopen_request(&request(-1)).unwrap();
+        assert!(matches!(
+            driver.fdopen_after_admission(invalid),
+            Err(InetDriverOpenError::Host(_))
+        ));
+        assert_eq!(driver.socket_generation, generation);
+        assert_eq!(driver.socket.as_ref().unwrap().as_raw_fd(), original);
+        assert!(matches!(driver.socket, Some(InetDriverSocket::Plain(_))));
+
+        let first = donor();
+        let accepted = driver
+            .prepare_fdopen_request(&request(first.as_raw_fd()))
+            .unwrap();
+        assert!(matches!(
+            driver.fdopen_after_admission(accepted),
+            Ok(InetDriverFdopenResult::Open)
+        ));
+        assert_eq!(
+            driver.socket.as_ref().unwrap().as_raw_fd(),
+            first.as_raw_fd()
+        );
+        drop(driver);
+        // No owner remains for the overwritten ordinal. OTP leaves that exact
+        // fd open; close this actual test-origin ordinal explicitly afterward.
+        assert!(
+            crate::socket_descriptor::Nonowning(original)
+                .address(false)
+                .is_ok()
+        );
+        nix::unistd::close(original).unwrap();
+        assert!(first.local_addr().is_ok());
+    }
+
+    #[tokio::test]
+    async fn repeated_setup_fdopen_keeps_the_original_selection_owner() {
+        let mut driver = InetDriverPort::new(InetDriverProtocol::Tcp, "tcp_inet".to_owned(), true);
+        let first = donor();
+        let second = donor();
+        let accepted = driver
+            .prepare_fdopen_request(&request(first.as_raw_fd()))
+            .unwrap();
+        driver.fdopen_after_admission(accepted).unwrap();
+        let Some(InetDriverSocket::External(original)) = &driver.socket else {
+            panic!("accepted borrowed source");
+        };
+        let original = original.clone();
+        let accepted = driver
+            .prepare_fdopen_request(&request(second.as_raw_fd()))
+            .unwrap();
+        driver.fdopen_after_admission(accepted).unwrap();
+        let Some(InetDriverSocket::External(current)) = &driver.socket else {
+            panic!("same borrowed source");
+        };
+        assert!(std::sync::Arc::ptr_eq(&original, current));
+        assert_eq!(original.as_raw_fd(), second.as_raw_fd());
+        drop(driver);
+        drop(original);
+        assert!(first.local_addr().is_ok());
+        assert!(second.local_addr().is_ok());
     }
 }
