@@ -1,0 +1,2535 @@
+//! Host ops, queries, fan-out and staged-ingress drains.
+
+use crate::process_kernel::*;
+
+impl ProcessKernel {
+    #[cfg(feature = "beam")]
+    pub(crate) fn resume_beam_after_autoload(
+        &mut self,
+        pid: &DreamPid,
+        failed: Option<dreamvm_term::AtomIndex>,
+    ) -> Result<bool, ResidentSeatError> {
+        self.residents.claim_current_thread()?;
+        let Some(mut lease) = self.residents.lease_pid(pid)? else {
+            return Ok(false);
+        };
+        let updated = lease
+            .with_active_beam(|scope| {
+                let (task, _heap_scope, _store_roots, mut resident) = scope.into_parts();
+                task.interp.failed_autoload = failed;
+                resident.process_mut().status = ProcessStatus::Runnable;
+            })
+            .is_ok();
+        if updated {
+            lease.finish_queued(false);
+        } else {
+            lease.finish_parked();
+        }
+        Ok(updated)
+    }
+
+    /// Fold one native-only arrival prefix through its exact ProcessHeap.
+    /// Every front admits the complete process word census while the Store,
+    /// state, and native holder proofs remain borrowed through publication.
+    #[cfg(not(feature = "beam"))]
+    pub(crate) fn drain_native_selected_resident_staging(
+        &mut self,
+        target: &DreamPid,
+        intent: ResidentStagedDrainIntent,
+    ) -> ResidentStagedDrainOutcome {
+        #[allow(
+            clippy::large_enum_variant,
+            reason = "a refused or completed arrival retains its exact terminal inline without allocating after effects"
+        )]
+        enum Step {
+            Discarded {
+                source: StagedEntry,
+            },
+            Published {
+                retirement_incident: bool,
+                signal_boundary: bool,
+            },
+            Terminal(ResidentStagedDrainOutcome),
+        }
+
+        let Self {
+            state,
+            residents,
+            host_attachments,
+            fibers,
+            ..
+        } = self;
+        residents
+            .claim_current_thread()
+            .expect("native arrival staging remains on its Store home");
+        let Some(mut lease) = residents
+            .lease_pid(target)
+            .expect("native arrival staging retains Store identity")
+        else {
+            return ResidentStagedDrainOutcome::Missing;
+        };
+        let kind = lease.execution_kind();
+        if kind == ResidentExecutionKind::PendingSpawn {
+            lease.retain_immediate_general_service();
+            lease.finish_parked();
+            return ResidentStagedDrainOutcome::PendingSpawn;
+        }
+        let directory = lease.address().directory_generation();
+        let mut retirement_incident = false;
+        let result = loop {
+            let Some(holder) = native_selected_holder_root_authority(
+                kind,
+                target,
+                directory,
+                host_attachments,
+                fibers,
+            ) else {
+                break ResidentStagedDrainOutcome::Parked;
+            };
+            let term_lease = state.term_domain_lease();
+            let atom_table = state.atom_table();
+            let state_roots = state.gc_root_authorities();
+            let step = lease.with_native_selected_action_gc_scope(
+                |process, mut heap_scope, store_roots, mut action| {
+                    let Some(owner) = process.take_arrival_owner_claim() else {
+                        if let Some(action) = action.take() {
+                            action.complete();
+                        }
+                        return Step::Terminal(ResidentStagedDrainOutcome::Drained {
+                            retirement_incident: false,
+                        });
+                    };
+                    let mut drain =
+                        dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
+                    let Some(front) = drain.claim_front() else {
+                        if let Some(action) = action.take() {
+                            action.complete();
+                        }
+                        return Step::Terminal(ResidentStagedDrainOutcome::Drained {
+                            retirement_incident: false,
+                        });
+                    };
+                    let signal_boundary = matches!(intent, ResidentStagedDrainIntent::Service)
+                        && front.is_selected_introspect_request()
+                        && !matches!(
+                            process.status,
+                            ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                        );
+                    let prepared = process.prepare_running_resident_inbox(heap_scope.nil(), front);
+                    let mut transaction = match prepared {
+                        dreamvm_process::ResidentStagedFrontPreparation::Prepared(transaction) => {
+                            transaction
+                        }
+                        dreamvm_process::ResidentStagedFrontPreparation::Discard(front) => {
+                            let (source, owner) = front.discard_and_take_owner_claim();
+                            process.restore_arrival_owner_claim(owner);
+                            return Step::Discarded { source };
+                        }
+                        dreamvm_process::ResidentStagedFrontPreparation::Retry(front) => {
+                            let owner = front.restore_and_take_owner_claim();
+                            process.restore_arrival_owner_claim(owner);
+                            return Step::Terminal(ResidentStagedDrainOutcome::Parked);
+                        }
+                        dreamvm_process::ResidentStagedFrontPreparation::Fatal(front) => {
+                            let retired = front.seal_admission_and_retire();
+                            if let Some(action) = action.take() {
+                                action.complete();
+                            }
+                            return Step::Terminal(ResidentStagedDrainOutcome::Fatal(
+                                contain_failed_resident_staged_front(retired, None),
+                            ));
+                        }
+                    };
+                    let publication = transaction.take_publication();
+                    match install_native_selected_resident_inbox_publication(
+                        publication,
+                        process,
+                        &mut heap_scope,
+                        term_lease,
+                        atom_table,
+                        state_roots,
+                        store_roots,
+                        holder,
+                    ) {
+                        Ok((postcommit, obsolete_failure)) => {
+                            let incident = process
+                                .prepare_scheduler_resident_inbox_postcommit(postcommit)
+                                .publish();
+                            let owner = transaction.commit_and_take_owner_claim();
+                            process.restore_arrival_owner_claim(owner);
+                            Step::Published {
+                                retirement_incident: incident
+                                    || retire_obsolete_system_task_failure(obsolete_failure)
+                                        .is_err(),
+                                signal_boundary,
+                            }
+                        }
+                        Err((failure, system_task_failure)) => {
+                            match recover_running_resident_inbox_front(failure) {
+                                Ok(mut entry) => {
+                                    if let Some(failure) = system_task_failure {
+                                        entry = StagedEntry::restore_selected_system_task_request(
+                                            entry, failure,
+                                        );
+                                    }
+                                    transaction.restore_retry(entry);
+                                    let owner = transaction.restore_and_take_owner_claim();
+                                    process.restore_arrival_owner_claim(owner);
+                                    Step::Terminal(ResidentStagedDrainOutcome::Parked)
+                                }
+                                Err(()) => {
+                                    let retired = transaction.seal_admission_after_source_transit();
+                                    if let Some(action) = action.take() {
+                                        action.complete();
+                                    }
+                                    Step::Terminal(ResidentStagedDrainOutcome::Fatal(
+                                        contain_failed_resident_staged_front(
+                                            retired,
+                                            system_task_failure,
+                                        ),
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                },
+            );
+            let step = match step {
+                Ok(step) => step,
+                Err(_) => break ResidentStagedDrainOutcome::Parked,
+            };
+            match step {
+                Step::Discarded { source } => {
+                    retirement_incident |= retire_selected_send_values(source).is_some();
+                }
+                Step::Published {
+                    retirement_incident: incident,
+                    signal_boundary,
+                } => {
+                    retirement_incident |= incident;
+                    if signal_boundary {
+                        lease.retain_immediate_general_service();
+                        break ResidentStagedDrainOutcome::SignalBoundary {
+                            retirement_incident,
+                        };
+                    }
+                }
+                Step::Terminal(ResidentStagedDrainOutcome::Drained { .. }) => {
+                    break ResidentStagedDrainOutcome::Drained {
+                        retirement_incident,
+                    };
+                }
+                Step::Terminal(result) => break result,
+            }
+        };
+        lease.finish_parked();
+        result
+    }
+
+    /// Consume the selected arrival claim under one exact resident owner.
+    ///
+    /// BEAM and taskless destinations admit the complete root inventory before
+    /// installing rooted messages or signal recipes. Native holders consume
+    /// rootless identity entries and leave a rooted FIFO front parked until a
+    /// heap-owning holder transition nominates it again.
+    #[cfg(all(feature = "beam", test))]
+    pub(crate) fn drain_selected_resident_staging(
+        &mut self,
+        target: &DreamPid,
+        port_table: Option<&mut dreamvm_port::PortTable>,
+    ) -> ResidentStagedDrainOutcome {
+        self.drain_selected_resident_staging_with_intent(
+            target,
+            port_table,
+            ResidentStagedDrainIntent::Service,
+            None,
+            None,
+        )
+    }
+
+    /// Install the accepted prefix while an exact hard-load barrier retains
+    /// its caller. This only publishes inbox entries; it does not apply fatal
+    /// signals, service unrelated requests, or resume the saved interpreter.
+    #[cfg(feature = "beam")]
+    pub(crate) fn drain_retained_load_binary_control_staging(
+        &mut self,
+        target: &DreamPid,
+        port_table: &mut dreamvm_port::PortTable,
+        context: &crate::selected_tracer_event::SelectedTracerEventContext,
+        scheduler_id: u32,
+    ) -> ResidentStagedDrainOutcome {
+        let qualified = self
+            .with_resident(target, |process| {
+                process
+                    .rare_opt()
+                    .and_then(|rare| rare.pending_purge_scan.as_ref())
+                    .is_some_and(|scan| {
+                        scan.is_hard
+                            && scan.purpose
+                                == dreamvm_process::PendingPurgePurpose::ResumeLoadBinary
+                    })
+            })
+            .unwrap_or(false)
+            || self
+                .with_beam_task(target, |task| {
+                    task.interp.has_retained_load_binary_signal_barrier()
+                })
+                .unwrap_or(false);
+        if !qualified {
+            return ResidentStagedDrainOutcome::Missing;
+        }
+        self.drain_selected_resident_staging_with_intent(
+            target,
+            Some(port_table),
+            ResidentStagedDrainIntent::RetainedLoadBinaryControl,
+            Some(context),
+            Some(scheduler_id),
+        )
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn drain_selected_resident_staging_with_intent(
+        &mut self,
+        target: &DreamPid,
+        port_table: Option<&mut dreamvm_port::PortTable>,
+        intent: ResidentStagedDrainIntent,
+        context: Option<&crate::selected_tracer_event::SelectedTracerEventContext>,
+        scheduler_id: Option<u32>,
+    ) -> ResidentStagedDrainOutcome {
+        match self.service_selected_receive_trace(target, port_table, context, scheduler_id) {
+            SelectedReceiveTraceService::None | SelectedReceiveTraceService::Completed => {}
+            SelectedReceiveTraceService::Pending => return ResidentStagedDrainOutcome::Parked,
+            SelectedReceiveTraceService::Fatal(fatal) => {
+                return ResidentStagedDrainOutcome::Fatal(fatal);
+            }
+        }
+        let receive_vm = self.vm_registries.clone();
+        let Some(kind) = self.resident_execution_kind(target) else {
+            return ResidentStagedDrainOutcome::Missing;
+        };
+        if kind == ResidentExecutionKind::PendingSpawn {
+            self.residents
+                .claim_current_thread()
+                .expect("the pending child action stays on its exact Store home");
+            if let Some(mut lease) = self
+                .residents
+                .lease_pid(target)
+                .expect("a classified pending child retains Store authority")
+            {
+                lease.retain_immediate_general_service();
+                lease
+                    .restore_origin()
+                    .expect("one pending child retains its exact parked origin");
+            }
+            return ResidentStagedDrainOutcome::PendingSpawn;
+        }
+
+        // The original Service, rather than arrival intake, owns accepted
+        // signals. In particular, an alias must convert under the trace state
+        // before a later TraceChange, even when RECEIVE is currently disabled.
+        // Keep the established terminal/system-task intake exceptions; their
+        // actual staged prefix must remain eligible behind a retained holder.
+        if matches!(intent, ResidentStagedDrainIntent::Service)
+            && self
+                .with_resident(target, |process| {
+                    process.has_pending_signals()
+                        && !matches!(
+                            process.status,
+                            ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                        )
+                })
+                .unwrap_or(false)
+            && !self.resident_has_staged_high_priority_signal(target)
+            && !self.resident_has_staged_system_task_request(target)
+        {
+            self.nominate_pending_resident_service(target, 0, dreamvm_timer::now_ms())
+                .expect("an accepted signal retains its original resident service seat");
+            return ResidentStagedDrainOutcome::SignalBoundary {
+                retirement_incident: false,
+            };
+        }
+
+        loop {
+            let action_owned = self
+                .residents
+                .resident_has_pending_action(target)
+                .unwrap_or(false);
+            let transaction = match kind {
+                ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless => {
+                    let Ok((state, residents, absence)) = self.split_resident_gc_owner(target)
+                    else {
+                        return ResidentStagedDrainOutcome::Parked;
+                    };
+                    let Some(mut lease) = residents
+                        .lease_pid(target)
+                        .expect("a classified staged destination retains Store authority")
+                    else {
+                        return ResidentStagedDrainOutcome::Missing;
+                    };
+                    let atom_table = state.atom_table();
+                    let term_lease = state.term_domain_lease();
+                    let transaction = match kind {
+                    ResidentExecutionKind::Beam => lease
+                        .with_active_beam(|scope| {
+                            let (task, mut heap_scope, mut store_roots, mut resident) =
+                                scope.into_parts();
+                            let Some(owner) = resident.process_mut().take_arrival_owner_claim() else {
+                                if resident.has_current_pending_action() {
+                                    resident.complete_current_pending_action();
+                                }
+                                return ResidentStagedDrainTransaction::Drained {
+                                    retirement_incident: false,
+                                };
+                            };
+                            if resident.process().has_selected_receive_trace_holder() {
+                                resident.process_mut().restore_arrival_owner_claim(owner);
+                                return ResidentStagedDrainTransaction::Parked;
+                            }
+                            let mut drain = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
+                            let mut retirement_incident = false;
+                            loop {
+                                let Some(front) = drain.claim_front() else {
+                                    if resident.has_current_pending_action() {
+                                        resident.complete_current_pending_action();
+                                    }
+                                    break ResidentStagedDrainTransaction::Drained {
+                                        retirement_incident,
+                                    };
+                                };
+                                let routes = match prepare_selected_receive_trace_routes_for_drain(
+                                    intent,
+                                    receive_vm.as_deref(),
+                                    resident.process_mut(),
+                                ) {
+                                    Ok(routes) => routes,
+                                    Err(()) => {
+                                        let owner = front.restore_and_take_owner_claim();
+                                        resident.process_mut().restore_arrival_owner_claim(owner);
+                                        break ResidentStagedDrainTransaction::Parked;
+                                    }
+                                };
+                                let signal_boundary = matches!(intent, ResidentStagedDrainIntent::Service)
+                                    && front
+                                    .is_signal()
+                                    && !matches!(
+                                        resident.process().status,
+                                        ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                                    );
+                                let preparation = resident
+                                    .process_mut()
+                                    .prepare_running_resident_inbox(heap_scope.nil(), front);
+                                let mut transaction = match preparation {
+                                    dreamvm_process::ResidentStagedFrontPreparation::Prepared(
+                                        transaction,
+                                    ) => transaction,
+                                    dreamvm_process::ResidentStagedFrontPreparation::Discard(front) => {
+                                        let (source, owner) = front.discard_and_take_owner_claim();
+                                        resident.process_mut().restore_arrival_owner_claim(owner);
+                                        break ResidentStagedDrainTransaction::Discarded { source };
+                                    }
+                                    dreamvm_process::ResidentStagedFrontPreparation::Retry(
+                                        front,
+                                    ) => {
+                                        let owner = front.restore_and_take_owner_claim();
+                                        resident.process_mut().restore_arrival_owner_claim(owner);
+                                        break ResidentStagedDrainTransaction::Parked;
+                                    }
+                                    dreamvm_process::ResidentStagedFrontPreparation::Fatal(
+                                        front,
+                                    ) => {
+                                        let retired = front.seal_admission_and_retire();
+                                        if resident.has_current_pending_action() {
+                                            resident.complete_current_pending_action();
+                                        }
+                                        break ResidentStagedDrainTransaction::Fatal(
+                                            contain_failed_resident_staged_front(retired, None),
+                                        );
+                                    }
+                                };
+                                #[cfg(feature = "test-observability")]
+                                if resident.has_current_pending_action()
+                                    && take_test_selected_resident_action_install_retry()
+                                {
+                                    let owner = transaction.restore_and_take_owner_claim();
+                                    resident.process_mut().restore_arrival_owner_claim(owner);
+                                    break ResidentStagedDrainTransaction::Parked;
+                                }
+                                let publication = transaction.take_publication();
+                                let (x_extent, y_extent) =
+                                    task.interp.suspended_execution_root_extents();
+                                let plan = RootCountPlan::running(
+                                    resident.process(),
+                                    &task.interp,
+                                    x_extent,
+                                    y_extent, task.parked_apply_task(), );
+                                let authorities = BeamResidentRootAuthorities {
+                                    state: state.gc_root_authorities(),
+                                    store: store_roots.reborrow(),
+                                };
+                                let mut task_roots = task.split_gc_roots();
+                                let scope = RootScope::split_running(
+                                    resident.process_mut(),
+                                    &mut task_roots,
+                                    TaskNativeOwnerAuthority {
+                                        absence: absence.reborrow(),
+                                    },
+                                    x_extent,
+                                    y_extent,
+                                    authorities,
+                                );
+                                let inventory = RunningRootInventory::new(scope, plan);
+                                match install_running_resident_inbox_publication(
+                                    publication,
+                                    &mut heap_scope,
+                                    term_lease,
+                                    atom_table,
+                                    inventory,
+                                ) {
+                                    Ok(installed) => {
+                                        let (postcommit, obsolete_failure) =
+                                            installed.into_postcommit_parts();
+                                        let receive_trace =
+                                            selected_receive_trace_after_install(&postcommit, routes);
+                                        let incident = resident
+                                            .process_mut()
+                                            .prepare_scheduler_resident_inbox_postcommit(postcommit)
+                                            .publish();
+                                        retirement_incident |= incident;
+                                        retirement_incident |= retire_obsolete_system_task_failure(
+                                            obsolete_failure,
+                                        )
+                                        .is_err();
+                                        if let Some(receive_trace) = receive_trace {
+                                            resident.process_mut().install_selected_receive_trace_holder(receive_trace);
+                                            let owner = transaction.commit_and_take_owner_claim();
+                                            resident.process_mut().restore_arrival_owner_claim(owner);
+                                            break ResidentStagedDrainTransaction::Parked;
+                                        }
+                                        if signal_boundary {
+                                            let owner = transaction.commit_and_take_owner_claim();
+                                            let mut suffix = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
+                                            let retained = suffix.claim_front().map(|front| front.restore_and_take_owner_claim());
+                                            if let Some(owner) = retained {
+                                                resident.process_mut().restore_arrival_owner_claim(owner);
+                                            } else if resident.has_current_pending_action() {
+                                                // The guarded empty probe atomically quiets ingress.
+                                                // Its Service owns the signal, so no empty Action
+                                                // may wake this receive-parked interpreter later.
+                                                resident.complete_current_pending_action();
+                                            }
+                                            break ResidentStagedDrainTransaction::SignalBoundary {
+                                                retirement_incident,
+                                            };
+                                        }
+                                        transaction.commit();
+                                    }
+                                    Err((failure, system_task_failure)) => {
+                                        match recover_running_resident_inbox_front(failure) {
+                                            Ok(mut entry) => {
+                                                if let Some(failure) = system_task_failure {
+                                                    entry = StagedEntry::restore_selected_system_task_request(
+                                                        entry, failure,
+                                                    );
+                                                }
+                                                transaction.restore_retry(entry);
+                                                let owner = transaction.restore_and_take_owner_claim();
+                                                resident.process_mut().restore_arrival_owner_claim(owner);
+                                                break ResidentStagedDrainTransaction::Parked;
+                                            }
+                                            Err(()) => {
+                                                let retired = transaction
+                                                    .seal_admission_after_source_transit();
+                                                if resident.has_current_pending_action() {
+                                                    resident.complete_current_pending_action();
+                                                }
+                                                break ResidentStagedDrainTransaction::Fatal(
+                                                    contain_failed_resident_staged_front(
+                                                        retired,
+                                                        system_task_failure,
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .expect("the classified BEAM resident keeps its execution"),
+                    ResidentExecutionKind::Taskless => {
+                        let mut retirement_incident = false;
+                        loop {
+                            let step = lease
+                                .with_taskless_action_gc_scope(|process, mut heap_scope, store_roots, action| {
+                                    let mut action = action;
+                                    let Some(owner) = process.take_arrival_owner_claim() else {
+                                        if let Some(action) = action.take() {
+                                            action.complete();
+                                        }
+                                        return ResidentRootedStagedDrainStep::Terminal(
+                                            ResidentStagedDrainTransaction::Drained {
+                                                retirement_incident: false,
+                                            },
+                                        );
+                                    };
+                                    if process.has_selected_receive_trace_holder() {
+                                        process.restore_arrival_owner_claim(owner);
+                                        return ResidentRootedStagedDrainStep::Terminal(
+                                            ResidentStagedDrainTransaction::Parked,
+                                        );
+                                    }
+                                    let mut drain = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
+                                    let Some(front) = drain.claim_front() else {
+                                        if let Some(action) = action.take() {
+                                            action.complete();
+                                        }
+                                        return ResidentRootedStagedDrainStep::Terminal(
+                                            ResidentStagedDrainTransaction::Drained {
+                                                retirement_incident: false,
+                                            },
+                                        );
+                                    };
+                                    let routes = match prepare_selected_receive_trace_routes_for_drain(
+                                    intent,
+                                        receive_vm.as_deref(),
+                                        process,
+                                    ) {
+                                        Ok(routes) => routes,
+                                        Err(()) => {
+                                            let owner = front.restore_and_take_owner_claim();
+                                            process.restore_arrival_owner_claim(owner);
+                                            return ResidentRootedStagedDrainStep::Terminal(
+                                                ResidentStagedDrainTransaction::Parked,
+                                            );
+                                        }
+                                    };
+                                    let signal_boundary = matches!(intent, ResidentStagedDrainIntent::Service)
+                                    && front
+                                        .is_signal()
+                                        && !matches!(
+                                            process.status,
+                                            ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                                        );
+                                    let prepared_front = process
+                                        .prepare_running_resident_inbox(heap_scope.nil(), front);
+                                    let mut transaction = match prepared_front {
+                                        dreamvm_process::ResidentStagedFrontPreparation::Prepared(
+                                            transaction,
+                                        ) => transaction,
+                                        dreamvm_process::ResidentStagedFrontPreparation::Discard(front) => {
+                                            let (source, owner) = front.discard_and_take_owner_claim();
+                                            process.restore_arrival_owner_claim(owner);
+                                            return ResidentRootedStagedDrainStep::Terminal(
+                                                ResidentStagedDrainTransaction::Discarded { source });
+                                        }
+                                        dreamvm_process::ResidentStagedFrontPreparation::Retry(
+                                            front,
+                                        ) => {
+                                            let owner = front.restore_and_take_owner_claim();
+                                            process.restore_arrival_owner_claim(owner);
+                                            return ResidentRootedStagedDrainStep::Terminal(
+                                                ResidentStagedDrainTransaction::Parked,
+                                            );
+                                        }
+                                        dreamvm_process::ResidentStagedFrontPreparation::Fatal(
+                                            front,
+                                        ) => {
+                                            let retired = front.seal_admission_and_retire();
+                                            if let Some(action) = action.take() {
+                                                action.complete();
+                                            }
+                                            return ResidentRootedStagedDrainStep::Terminal(
+                                                ResidentStagedDrainTransaction::Fatal(
+                                                    contain_failed_resident_staged_front(
+                                                        retired, None,
+                                                    ),
+                                                ),
+                                            );
+                                        }
+                                    };
+                                    #[cfg(feature = "test-observability")]
+                                    if action.is_some()
+                                        && take_test_selected_resident_action_install_retry()
+                                    {
+                                        let owner = transaction.restore_and_take_owner_claim();
+                                        process.restore_arrival_owner_claim(owner);
+                                        return ResidentRootedStagedDrainStep::Terminal(
+                                            ResidentStagedDrainTransaction::Parked,
+                                        );
+                                    }
+                                    let publication = transaction.take_publication();
+                                    let plan = RootCountPlan::taskless(process);
+                                    let authorities = TasklessResidentRootAuthorities {
+                                        state: state.gc_root_authorities(),
+                                        store: store_roots,
+                                    };
+                                    let scope = RootScope::split_taskless(
+                                        process,
+                                        authorities,
+                                        TasklessNativeOwnerAuthority {
+                                            absence: absence.reborrow(),
+                                        },
+                                    );
+                                    let inventory = RunningRootInventory::new(scope, plan);
+                                    let installed = install_running_resident_inbox_publication(
+                                        publication,
+                                        &mut heap_scope,
+                                        term_lease,
+                                        atom_table,
+                                        inventory,
+                                    )
+                                    .map(InstalledRunningResidentInboxPublication::into_postcommit_parts);
+                                    match installed {
+                                        Ok((postcommit, obsolete_failure)) => {
+                                            let receive_trace =
+                                                selected_receive_trace_after_install(&postcommit, routes);
+                                            let incident = process
+                                                .prepare_scheduler_resident_inbox_postcommit(
+                                                    postcommit,
+                                                )
+                                                .publish();
+                                            let owner = transaction.commit_and_take_owner_claim();
+                                            process.restore_arrival_owner_claim(owner);
+                                            let retirement_incident = incident
+                                                || retire_obsolete_system_task_failure(
+                                                    obsolete_failure,
+                                                )
+                                                .is_err();
+                                            if let Some(receive_trace) = receive_trace {
+                                                process.install_selected_receive_trace_holder(receive_trace);
+                                                return ResidentRootedStagedDrainStep::Terminal(
+                                                    ResidentStagedDrainTransaction::Parked,
+                                                );
+                                            }
+                                            ResidentRootedStagedDrainStep::Published {
+                                                retirement_incident,
+                                                signal_boundary,
+                                            }
+                                        }
+                                        Err((failure, system_task_failure)) => {
+                                            match recover_running_resident_inbox_front(failure) {
+                                                Ok(mut entry) => {
+                                                    if let Some(failure) = system_task_failure {
+                                                        entry = StagedEntry::restore_selected_system_task_request(
+                                                            entry, failure,
+                                                        );
+                                                    }
+                                                    transaction.restore_retry(entry);
+                                                    let owner = transaction.restore_and_take_owner_claim();
+                                                    process.restore_arrival_owner_claim(owner);
+                                                    ResidentRootedStagedDrainStep::Terminal(
+                                                        ResidentStagedDrainTransaction::Parked,
+                                                    )
+                                                }
+                                                Err(()) => {
+                                                    let retired = transaction
+                                                        .seal_admission_after_source_transit();
+                                                    if let Some(action) = action.take() {
+                                                        action.complete();
+                                                    }
+                                                    ResidentRootedStagedDrainStep::Terminal(
+                                                        ResidentStagedDrainTransaction::Fatal(
+                                                            contain_failed_resident_staged_front(
+                                                                retired,
+                                                                system_task_failure,
+                                                            ),
+                                                        ),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                })
+                                .expect("the classified taskless resident keeps its execution");
+                            match step {
+                                ResidentRootedStagedDrainStep::Published {
+                                    retirement_incident: step_incident,
+                                    signal_boundary,
+                                } => {
+                                    retirement_incident |= step_incident;
+                                    if signal_boundary {
+                                        break ResidentStagedDrainTransaction::SignalBoundary {
+                                            retirement_incident,
+                                        };
+                                    }
+                                }
+                                ResidentRootedStagedDrainStep::Terminal(
+                                    ResidentStagedDrainTransaction::Drained { .. },
+                                ) => {
+                                    break ResidentStagedDrainTransaction::Drained {
+                                        retirement_incident,
+                                    };
+                                }
+                                ResidentRootedStagedDrainStep::Terminal(terminal) => {
+                                    break terminal;
+                                }
+                            }
+                        }
+                    }
+                    ResidentExecutionKind::Fiber
+                    | ResidentExecutionKind::RustHost
+                    | ResidentExecutionKind::PendingSpawn => unreachable!(),
+                };
+                    finish_selected_staged_action_lease(lease, kind, &transaction, action_owned)
+                        .expect("one staged action consumes its exact lease disposition");
+                    transaction
+                }
+                ResidentExecutionKind::RustHost => {
+                    let owner_exit = matches!(intent, ResidentStagedDrainIntent::OwnerExit);
+                    let identity = if owner_exit {
+                        self.residents
+                            .observe(target)
+                            .ok()
+                            .flatten()
+                            .and_then(|observation| {
+                                let directory = observation.directory_generation();
+                                self.host_attachments
+                                    .owner_exit_identity(target, directory)
+                                    .map(|key| (directory, key))
+                            })
+                    } else {
+                        self.host_attachments.active_identity(target)
+                    };
+                    let Some((directory, key)) = identity else {
+                        return ResidentStagedDrainOutcome::Parked;
+                    };
+                    let Ok((state, residents, native_owner)) = self
+                        .split_rust_host_gc_owner_for_source(
+                            target,
+                            directory,
+                            RustHostEffectPurpose::Live,
+                            None,
+                            owner_exit.then_some(key),
+                        )
+                    else {
+                        return ResidentStagedDrainOutcome::Parked;
+                    };
+                    let Some(mut lease) = residents
+                        .lease_pid(target)
+                        .expect("an active RustHost Action retains Store authority")
+                    else {
+                        return ResidentStagedDrainOutcome::Missing;
+                    };
+                    let atom_table = state.atom_table();
+                    let term_lease = state.term_domain_lease();
+                    let mut retirement_incident = false;
+                    let transaction = loop {
+                        let step = lease
+                            .with_rust_host_action_gc_scope(
+                                key,
+                                |process, mut heap_scope, mut store_roots, action| {
+                                    let mut action = action;
+                                    let Some(owner) = process.take_arrival_owner_claim() else {
+                                        if let Some(action) = action.take() {
+                                            action.complete();
+                                        }
+                                        return ResidentRootedStagedDrainStep::Terminal(
+                                            ResidentStagedDrainTransaction::Drained {
+                                                retirement_incident: false,
+                                            },
+                                        );
+                                    };
+                                    if process.has_selected_receive_trace_holder() {
+                                        process.restore_arrival_owner_claim(owner);
+                                        return ResidentRootedStagedDrainStep::Terminal(
+                                            ResidentStagedDrainTransaction::Parked,
+                                        );
+                                    }
+                                    let mut drain =
+                                        dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(
+                                            owner,
+                                        );
+                                    let Some(front) = drain.claim_front() else {
+                                        if let Some(action) = action.take() {
+                                            action.complete();
+                                        }
+                                        return ResidentRootedStagedDrainStep::Terminal(
+                                            ResidentStagedDrainTransaction::Drained {
+                                                retirement_incident: false,
+                                            },
+                                        );
+                                    };
+                                    let signal_boundary = matches!(intent, ResidentStagedDrainIntent::Service)
+                                        && front.is_signal()
+                                        && !matches!(process.status, ProcessStatus::Exiting(_) | ProcessStatus::Exited);
+                                    let front = match front
+                                        .retire_selected_system_task_request_and_take_owner()
+                                    {
+                                        Ok((retired, owner)) => {
+                                            process.restore_arrival_owner_claim(owner);
+                                            return ResidentRootedStagedDrainStep::Terminal(
+                                                ResidentStagedDrainTransaction::NativeSystemTaskRejected {
+                                                    retired,
+                                                },
+                                            );
+                                        }
+                                        Err(front) => front,
+                                    };
+                                    let routes = match prepare_selected_receive_trace_routes_for_drain(
+                                    intent,
+                                        receive_vm.as_deref(),
+                                        process,
+                                    ) {
+                                        Ok(routes) => routes,
+                                        Err(()) => {
+                                            let owner = front.restore_and_take_owner_claim();
+                                            process.restore_arrival_owner_claim(owner);
+                                            return ResidentRootedStagedDrainStep::Terminal(
+                                                ResidentStagedDrainTransaction::Parked,
+                                            );
+                                        }
+                                    };
+                                    let prepared_front = process
+                                        .prepare_running_resident_inbox(heap_scope.nil(), front);
+                                    let mut transaction = match prepared_front {
+                                        dreamvm_process::ResidentStagedFrontPreparation::Prepared(
+                                            transaction,
+                                        ) => transaction,
+                                        dreamvm_process::ResidentStagedFrontPreparation::Discard(front) => {
+                                            let (source, owner) = front.discard_and_take_owner_claim();
+                                            process.restore_arrival_owner_claim(owner);
+                                            return ResidentRootedStagedDrainStep::Terminal(
+                                                ResidentStagedDrainTransaction::Discarded { source });
+                                        }
+                                        dreamvm_process::ResidentStagedFrontPreparation::Retry(
+                                            front,
+                                        ) => {
+                                            let owner = front.restore_and_take_owner_claim();
+                                            process.restore_arrival_owner_claim(owner);
+                                            return ResidentRootedStagedDrainStep::Terminal(
+                                                ResidentStagedDrainTransaction::Parked,
+                                            );
+                                        }
+                                        dreamvm_process::ResidentStagedFrontPreparation::Fatal(
+                                            front,
+                                        ) => {
+                                            let retired = front.seal_admission_and_retire();
+                                            if let Some(action) = action.take() {
+                                                action.complete();
+                                            }
+                                            return ResidentRootedStagedDrainStep::Terminal(
+                                                ResidentStagedDrainTransaction::Fatal(
+                                                    contain_failed_resident_staged_front(
+                                                        retired, None,
+                                                    ),
+                                                ),
+                                            );
+                                        }
+                                    };
+                                    #[cfg(feature = "test-observability")]
+                                    if action.is_some()
+                                        && take_test_selected_resident_action_install_retry()
+                                    {
+                                        let owner = transaction.restore_and_take_owner_claim();
+                                        process.restore_arrival_owner_claim(owner);
+                                        return ResidentRootedStagedDrainStep::Terminal(
+                                            ResidentStagedDrainTransaction::Parked,
+                                        );
+                                    }
+                                    let publication = transaction.take_publication();
+                                    let plan = RootCountPlan::rust_host(process);
+                                    let authorities = RustHostResidentRootAuthorities {
+                                        state: state.gc_root_authorities(),
+                                        store: store_roots.reborrow(),
+                                    };
+                                    let scope = RootScope::split_rust_host(
+                                        process,
+                                        authorities,
+                                        native_owner.reborrow(),
+                                    );
+                                    let inventory = RustHostRootInventory::new(scope, plan);
+                                    let installed = install_running_resident_inbox_publication(
+                                        publication,
+                                        &mut heap_scope,
+                                        term_lease,
+                                        atom_table,
+                                        inventory,
+                                    )
+                                    .map(
+                                        InstalledRunningResidentInboxPublication::into_postcommit_parts,
+                                    );
+                                    match installed {
+                                        Ok((postcommit, obsolete_failure)) => {
+                                            let receive_trace =
+                                                selected_receive_trace_after_install(&postcommit, routes);
+                                            let incident = process
+                                                .prepare_scheduler_resident_inbox_postcommit(
+                                                    postcommit,
+                                                )
+                                                .publish();
+                                            let owner =
+                                                transaction.commit_and_take_owner_claim();
+                                            process.restore_arrival_owner_claim(owner);
+                                            let retirement_incident = incident
+                                                || retire_obsolete_system_task_failure(
+                                                    obsolete_failure,
+                                                )
+                                                .is_err();
+                                            if let Some(receive_trace) = receive_trace {
+                                                process.install_selected_receive_trace_holder(receive_trace);
+                                                return ResidentRootedStagedDrainStep::Terminal(
+                                                    ResidentStagedDrainTransaction::Parked,
+                                                );
+                                            }
+                                            ResidentRootedStagedDrainStep::Published {
+                                                retirement_incident,
+                                                signal_boundary,
+                                            }
+                                        }
+                                        Err((failure, system_task_failure)) => {
+                                            match recover_running_resident_inbox_front(failure) {
+                                                Ok(mut entry) => {
+                                                    if let Some(failure) = system_task_failure {
+                                                        entry = StagedEntry::restore_selected_system_task_request(
+                                                            entry, failure,
+                                                        );
+                                                    }
+                                                    transaction.restore_retry(entry);
+                                                    let owner = transaction
+                                                        .restore_and_take_owner_claim();
+                                                    process.restore_arrival_owner_claim(owner);
+                                                    ResidentRootedStagedDrainStep::Terminal(
+                                                        ResidentStagedDrainTransaction::Parked,
+                                                    )
+                                                }
+                                                Err(()) => {
+                                                    let retired = transaction
+                                                        .seal_admission_after_source_transit();
+                                                    if let Some(action) = action.take() {
+                                                        action.complete();
+                                                    }
+                                                    ResidentRootedStagedDrainStep::Terminal(
+                                                        ResidentStagedDrainTransaction::Fatal(
+                                                            contain_failed_resident_staged_front(
+                                                                retired,
+                                                                system_task_failure,
+                                                            ),
+                                                        ),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                            )
+                            .expect("the classified RustHost retains its exact attachment");
+                        match step {
+                            ResidentRootedStagedDrainStep::Published {
+                                retirement_incident: step_incident,
+                                signal_boundary: false,
+                            } => {
+                                retirement_incident |= step_incident;
+                            }
+                            ResidentRootedStagedDrainStep::Published {
+                                retirement_incident: step_incident,
+                                signal_boundary: true,
+                            } => {
+                                retirement_incident |= step_incident;
+                                lease.retain_immediate_general_service();
+                                break ResidentStagedDrainTransaction::SignalBoundary {
+                                    retirement_incident,
+                                };
+                            }
+                            ResidentRootedStagedDrainStep::Terminal(
+                                ResidentStagedDrainTransaction::Drained { .. },
+                            ) => {
+                                break ResidentStagedDrainTransaction::Drained {
+                                    retirement_incident,
+                                };
+                            }
+                            ResidentRootedStagedDrainStep::Terminal(terminal) => break terminal,
+                        }
+                    };
+                    finish_selected_staged_action_lease(lease, kind, &transaction, action_owned)
+                        .expect("one RustHost staged action consumes its exact lease disposition");
+                    transaction
+                }
+                ResidentExecutionKind::Fiber => {
+                    self.residents
+                        .claim_current_thread()
+                        .expect("the staging consumer runs on its resident owner");
+                    let Some(mut lease) = self
+                        .residents
+                        .lease_pid(target)
+                        .expect("a classified native destination retains Store authority")
+                    else {
+                        return ResidentStagedDrainOutcome::Missing;
+                    };
+                    let transaction = lease.with_exact_resident(|mut resident, _heap_scope| {
+                    let mut retirement_incident = false;
+                    let Some(owner) = resident.process_mut().take_arrival_owner_claim() else {
+                        if resident.has_current_pending_action() {
+                            resident.complete_current_pending_action();
+                        }
+                        return ResidentStagedDrainTransaction::Drained {
+                            retirement_incident: false,
+                        };
+                    };
+                    let mut drain = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
+                    loop {
+                        let Some(front) = drain.claim_front() else {
+                            if resident.has_current_pending_action() {
+                                resident.complete_current_pending_action();
+                            }
+                            break ResidentStagedDrainTransaction::Drained {
+                                retirement_incident,
+                            };
+                        };
+                        if front.is_selected_introspect_request() {
+                            match front.retire_selected_introspect_request_and_take_owner() {
+                                Ok((retired, owner)) => {
+                                    resident.process_mut().restore_arrival_owner_claim(owner);
+                                    break ResidentStagedDrainTransaction::NativeIntrospectRejected {
+                                        retired,
+                                    };
+                                }
+                                Err(_) => unreachable!(
+                                    "an introspection front retains its exact request carrier"
+                                ),
+                            }
+                        }
+                        let preparation = resident
+                            .process_mut()
+                            .prepare_running_rootless_resident_inbox(front);
+                        let publication = match preparation {
+                            dreamvm_process::ResidentRootlessStagedFrontPreparation::Prepared(
+                                publication,
+                            ) => publication,
+                            dreamvm_process::ResidentRootlessStagedFrontPreparation::Rooted(
+                                front,
+                            ) => {
+                                match front.retire_selected_system_task_request_and_take_owner() {
+                                    Ok((retired, owner)) => {
+                                        resident.process_mut().restore_arrival_owner_claim(owner);
+                                        break ResidentStagedDrainTransaction::NativeSystemTaskRejected {
+                                            retired,
+                                        };
+                                    }
+                                    Err(front) => {
+                                        let owner = front.restore_and_take_owner_claim();
+                                        resident.process_mut().restore_arrival_owner_claim(owner);
+                                        break ResidentStagedDrainTransaction::Parked;
+                                    }
+                                }
+                            }
+                            dreamvm_process::ResidentRootlessStagedFrontPreparation::Fatal(
+                                front,
+                            ) => {
+                                let retired = front.seal_admission_and_retire();
+                                if resident.has_current_pending_action() {
+                                    resident.complete_current_pending_action();
+                                }
+                                break ResidentStagedDrainTransaction::Fatal(
+                                    contain_failed_resident_staged_front(retired, None),
+                                );
+                            }
+                        };
+                        let publication = resident
+                            .process_mut()
+                            .publish_running_rootless_resident_inbox(publication);
+                        match publication {
+                            Ok(incident) => retirement_incident |= incident,
+                            Err(publication) => {
+                                let retired = publication.seal_admission_and_retire();
+                                if resident.has_current_pending_action() {
+                                    resident.complete_current_pending_action();
+                                }
+                                break ResidentStagedDrainTransaction::Fatal(
+                                    contain_failed_resident_staged_front(retired, None),
+                                );
+                            }
+                        };
+                    }
+                });
+                    finish_selected_staged_action_lease(lease, kind, &transaction, action_owned)
+                        .expect("one native staged action consumes its exact lease disposition");
+                    transaction
+                }
+                ResidentExecutionKind::PendingSpawn => unreachable!(),
+            };
+
+            return match transaction {
+                ResidentStagedDrainTransaction::Discarded { source } => {
+                    if let Some(incident) = retire_selected_send_values(source) {
+                        std::panic::resume_unwind(incident);
+                    }
+                    continue;
+                }
+                ResidentStagedDrainTransaction::Drained {
+                    retirement_incident,
+                } => ResidentStagedDrainOutcome::Drained {
+                    retirement_incident,
+                },
+                ResidentStagedDrainTransaction::SignalBoundary {
+                    retirement_incident,
+                } => ResidentStagedDrainOutcome::SignalBoundary {
+                    retirement_incident,
+                },
+                ResidentStagedDrainTransaction::Parked => ResidentStagedDrainOutcome::Parked,
+                ResidentStagedDrainTransaction::NativeSystemTaskRejected { retired } => {
+                    if let Err(incident) = self.with_resident_owner(|owner| {
+                        commit_retired_system_task_request(owner, retired)
+                    }) {
+                        std::panic::resume_unwind(incident);
+                    }
+                    continue;
+                }
+                ResidentStagedDrainTransaction::NativeIntrospectRejected { retired } => {
+                    match self.with_resident_owner(|owner| {
+                        commit_retired_introspect_request(owner, retired)
+                    }) {
+                        Ok(()) => continue,
+                        Err(incident) => {
+                            return ResidentStagedDrainOutcome::Fatal(
+                                ResidentRootlessStagedFatalContainment {
+                                    _producer_closed: ResidentStagedProducerClosed,
+                                    _source_retired: ResidentStagedSourceRetired,
+                                    retired: Vec::new(),
+                                    current_system_task_failure: None,
+                                    preclose_panic: Some(incident),
+                                    reason: ExitReason::SystemLimit,
+                                },
+                            );
+                        }
+                    }
+                }
+                ResidentStagedDrainTransaction::Fatal(containment) => {
+                    ResidentStagedDrainOutcome::Fatal(containment)
+                }
+            };
+        }
+    }
+
+    /// Clone the trusted native-host effect sender.
+    #[must_use]
+    pub fn host_op_sender(&self) -> dreamvm_node_substrate::HostOpSender {
+        self.external_ingress_active.store(true, Ordering::Relaxed);
+        self.captured_host_op_sender()
+    }
+
+    /// Capture this home's sender without activating application ingress.
+    pub(crate) fn captured_host_op_sender(&self) -> dreamvm_node_substrate::HostOpSender {
+        HostOpSenderCapture {
+            tx: &self.host_op_tx,
+            notify: &self.external_ingress_notify,
+            reply_scope: &self.reply_scope,
+            live_node: &self.live_node,
+            directory: self.state().pid_directory_handle(),
+            ingress_gate: &self.selected_ingress_gate,
+            #[cfg(feature = "beam")]
+            vm_registries: self.vm_registries.as_deref(),
+        }
+        .into_sender()
+    }
+
+    /// Select the trusted ingress owned by one exact live resident.
+    ///
+    /// Scheduler-local teardown uses this after ETS ownership has committed.
+    /// A sibling heir must receive the semantic transfer through its own open
+    /// ingress rather than through the retiring scheduler's receiver.
+    #[cfg(feature = "beam")]
+    pub(crate) fn host_op_sender_for_resident(
+        &self,
+        resident: &DreamPid,
+    ) -> Option<dreamvm_node_substrate::HostOpSender> {
+        if self.contains_resident(resident) {
+            // Standalone residents have no scheduler-set coordination row.
+            // Their installed Store is the exact local ingress authority.
+            return Some(self.host_op_sender());
+        }
+        let home = self.state.coordination_owner_home(resident)?;
+        let Some(router) = &self.host_op_router else {
+            return Some(self.host_op_sender());
+        };
+        if home == router.home {
+            return Some(self.host_op_sender());
+        }
+        router.senders.get(home).cloned()
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn raw_host_op_sender(&self) -> dreamvm_node_substrate::HostOpSender {
+        self.captured_host_op_sender()
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn install_host_op_router(
+        &mut self,
+        home: usize,
+        senders: Vec<RoutedHostOpSender>,
+        notifies: Vec<Arc<tokio::sync::Notify>>,
+        home_of: Arc<dyn Fn(&DreamPid) -> usize + Send + Sync>,
+        activity: Arc<CrossSchedulerActivity>,
+        quiescence_wakes: Vec<Arc<AtomicBool>>,
+    ) {
+        self.host_op_router = Some(HostOpRouter {
+            home,
+            senders,
+            notifies,
+            home_of,
+            activity,
+            quiescence_wakes,
+        });
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn quiescence_wake_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.quiescence_wake)
+    }
+
+    /// Clone the shutdown-fenced bounded off-VM ingress sender.
+    #[must_use]
+    pub fn host_op_bounded_sender(&self) -> dreamvm_node_substrate::SelectedBoundedHostOpSender {
+        self.external_ingress_active.store(true, Ordering::Relaxed);
+        dreamvm_node_substrate::SelectedBoundedHostOpSender::new(
+            self.bounded_tx.clone(),
+            self.selected_ingress_gate.clone(),
+        )
+    }
+
+    /// Clone the authoritative process-query sender.
+    #[must_use]
+    pub fn substrate_query_sender(&self) -> std::sync::mpsc::Sender<SubstrateQuery> {
+        self.query_tx.clone()
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn install_substrate_query_router(
+        &mut self,
+        home: usize,
+        senders: Vec<std::sync::mpsc::Sender<SubstrateQuery>>,
+        notifies: Vec<Arc<tokio::sync::Notify>>,
+    ) {
+        debug_assert!(home < senders.len());
+        debug_assert_eq!(senders.len(), notifies.len());
+        self.query_router = Some(SubstrateQueryRouter {
+            home,
+            senders,
+            notifies,
+        });
+    }
+
+    /// Forward a query to `home`, returning it only when this kernel owns it.
+    ///
+    /// A closed destination consumes and drops the request so its one-shot
+    /// receiver observes scheduler shutdown. Answering from this scheduler's
+    /// non-owning table would turn shutdown into a false authoritative result.
+    #[cfg(feature = "beam")]
+    pub(crate) fn route_substrate_query(
+        &self,
+        home: usize,
+        query: SubstrateQuery,
+    ) -> Option<SubstrateQuery> {
+        let Some(router) = &self.query_router else {
+            return Some(query);
+        };
+        if home == router.home {
+            return Some(query);
+        }
+        if let Some(sender) = router.senders.get(home)
+            && sender.send(query).is_ok()
+            && let Some(notify) = router.notifies.get(home)
+        {
+            notify.notify_one();
+        }
+        None
+    }
+
+    /// Apply a binding notification only on its exact current normal home.
+    pub(crate) fn service_selected_scheduler_binding(
+        &mut self,
+        domain: dreamvm_term::VmIdentityDomain,
+        home: usize,
+        generation: u64,
+        core: Option<u32>,
+    ) -> dreamvm_node_substrate::SchedulerBindingControlResult {
+        use dreamvm_node_substrate::SchedulerBindingControlResult as Result;
+        #[cfg(feature = "beam")]
+        {
+            let Some(router) = self.query_router.as_ref() else {
+                return Result::Domain;
+            };
+            let Some(vm) = self.vm_registries.as_deref() else {
+                return Result::Domain;
+            };
+            if !self.state.identity_domain().same_vm(&domain)
+                || home != router.home
+                || home >= router.senders.len()
+            {
+                return Result::Domain;
+            }
+            match crate::affinity::apply_current_binding(
+                &vm.scheduler_bindings,
+                home,
+                generation,
+                core,
+            ) {
+                Ok(_) => Result::Applied,
+                Err(crate::affinity::BindingApplyFailure::Stale) => Result::Stale,
+                Err(crate::affinity::BindingApplyFailure::Unsupported) => Result::Unsupported,
+                Err(crate::affinity::BindingApplyFailure::Os) => {
+                    tracing::warn!(
+                        home,
+                        generation,
+                        "scheduler CPU binding syscall failed; prior realized binding remains current"
+                    );
+                    Result::OsFailure
+                }
+                Err(crate::affinity::BindingApplyFailure::Owner) => Result::Domain,
+            }
+        }
+        #[cfg(not(feature = "beam"))]
+        {
+            let _ = (domain, home, generation, core);
+            Result::Unsupported
+        }
+    }
+
+    /// Commit one preadmitted allocator response on its actual normal home.
+    pub(crate) fn service_selected_allocator_observation(
+        &mut self,
+        domain: dreamvm_term::VmIdentityDomain,
+        home: usize,
+        delivery: dreamvm_process::PreparedResidentSignalDelivery,
+    ) -> Result<usize, dreamvm_node_substrate::AllocatorObservationFailure> {
+        use dreamvm_node_substrate::AllocatorObservationFailure as Failure;
+        #[cfg(feature = "beam")]
+        {
+            let router = self.query_router.as_ref().ok_or(Failure::Domain)?;
+            if !self.state.identity_domain().same_vm(&domain)
+                || router.home != home
+                || home >= router.senders.len()
+            {
+                return Err(Failure::Domain);
+            }
+            match self.with_resident_owner(|owner| {
+                dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+            }) {
+                Ok(true) => Ok(home),
+                Ok(false) => Err(Failure::DestinationGone),
+                Err(incident) => {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    Err(Failure::Publication)
+                }
+            }
+        }
+        #[cfg(not(feature = "beam"))]
+        {
+            let _ = (domain, home, delivery);
+            Err(Failure::Domain)
+        }
+    }
+
+    /// Observe only original installed heaps on this exact normal home.
+    pub(crate) fn service_process_heap_allocated_bytes(
+        &self,
+        domain: &dreamvm_term::VmIdentityDomain,
+        home: usize,
+    ) -> Option<(usize, usize)> {
+        #[cfg(feature = "beam")]
+        {
+            let router = self.query_router.as_ref()?;
+            if !self.state.identity_domain().same_vm(domain)
+                || router.home != home
+                || home >= router.senders.len()
+            {
+                return None;
+            }
+            let mut bytes = Some(0usize);
+            self.residents
+                .visit_residents_with_heap_observation(|_, heap| {
+                    bytes = bytes.and_then(|sum| {
+                        heap.and_then(|heap| sum.checked_add(heap.allocated_backing_bytes))
+                    });
+                });
+            bytes.map(|bytes| (home, bytes))
+        }
+        #[cfg(not(feature = "beam"))]
+        {
+            let _ = (domain, home);
+            None
+        }
+    }
+
+    /// Observe one home's heap-backed live processes without exporting words.
+    pub(crate) fn largest_local_process_memory(&self) -> Option<(DreamPid, usize)> {
+        let mut largest: Option<(DreamPid, usize)> = None;
+        self.residents
+            .visit_residents_with_heap_observation(|process, heap| {
+                if matches!(
+                    process.status,
+                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                ) {
+                    return;
+                }
+                let Some(heap) = heap else {
+                    return;
+                };
+                let bytes = heap
+                    .heap_bytes
+                    .saturating_add(process.inbox.message_len().saturating_mul(8));
+                let replace = largest.as_ref().is_none_or(|(pid, size)| {
+                    bytes > *size
+                        || (bytes == *size
+                            && (process.pid.id(), process.pid.serial()) < (pid.id(), pid.serial()))
+                });
+                if replace {
+                    largest = Some((process.pid.clone(), bytes));
+                }
+            });
+        largest
+    }
+
+    /// Complete the original largest-process query only after every home replies.
+    #[cfg(feature = "beam")]
+    pub(crate) fn fanout_largest_process_memory_query(&self, query: SubstrateQuery) {
+        let SubstrateQuery::LargestProcessMemory { reply } = query else {
+            unreachable!("largest-process fan-out retains the original query");
+        };
+        let Some(router) = &self.query_router else {
+            let _ = reply.send(self.largest_local_process_memory());
+            return;
+        };
+        let aggregation = Arc::new(
+            dreamvm_node_substrate::LargestProcessMemoryAggregation::new(
+                router.senders.len(),
+                reply,
+            ),
+        );
+        for (home, sender) in router.senders.iter().enumerate() {
+            if sender
+                .send(SubstrateQuery::LargestProcessMemoryPart {
+                    aggregation: Arc::clone(&aggregation),
+                })
+                .is_err()
+            {
+                aggregation.fail();
+                return;
+            }
+            if let Some(notify) = router.notifies.get(home) {
+                notify.notify_one();
+            }
+        }
+    }
+
+    /// Fan a node-wide memory read out to every scheduler.
+    ///
+    /// Each destination computes its own resident totals on its scheduler thread.
+    /// The last contribution completes the caller's original one-shot. A
+    /// closed destination aborts the aggregate so the caller observes
+    /// scheduler shutdown instead of a plausible but incomplete total.
+    #[cfg(feature = "beam")]
+    pub(crate) fn fanout_memory_query(&self, query: SubstrateQuery) {
+        let SubstrateQuery::Memory { reply } = query else {
+            unreachable!("memory fan-out requires a Memory query");
+        };
+        let Some(router) = &self.query_router else {
+            let _ = reply.send(self.resident_memory_stats());
+            return;
+        };
+        let aggregation = Arc::new(MemoryQueryAggregation::new(router.senders.len(), reply));
+        for (home, sender) in router.senders.iter().enumerate() {
+            if sender
+                .send(SubstrateQuery::MemoryPart {
+                    aggregation: Arc::clone(&aggregation),
+                })
+                .is_err()
+            {
+                aggregation.fail();
+                return;
+            }
+            if let Some(notify) = router.notifies.get(home) {
+                notify.notify_one();
+            }
+        }
+    }
+
+    /// Fan a node-wide process break-info or killer-list read out to every
+    /// scheduler.
+    ///
+    /// Each destination renders only records from its owned resident Store. The
+    /// shared aggregate orders those structured records globally after every
+    /// scheduler contributes. A closed destination aborts the aggregate so the
+    /// caller never receives a plausible but incomplete listing.
+    #[cfg(feature = "beam")]
+    pub(crate) fn fanout_process_list_query(
+        &self,
+        query: SubstrateQuery,
+    ) -> Option<SubstrateQuery> {
+        let Some(router) = &self.query_router else {
+            return Some(query);
+        };
+        let aggregation = Arc::new(match query {
+            SubstrateQuery::BreakInfo {
+                kind: dreamvm_node_substrate::BreakInfoKind::ProcInfo,
+                reply,
+            } => ProcessListQueryAggregation::proc_info(router.senders.len(), reply),
+            SubstrateQuery::ProcessKillerList { reply } => {
+                ProcessListQueryAggregation::killer_list(router.senders.len(), reply)
+            }
+            _ => unreachable!("process-list fan-out requires ProcInfo or ProcessKillerList"),
+        });
+
+        for (home, sender) in router.senders.iter().enumerate() {
+            if sender
+                .send(SubstrateQuery::ProcessListPart {
+                    aggregation: Arc::clone(&aggregation),
+                })
+                .is_err()
+            {
+                aggregation.fail();
+                return None;
+            }
+            if let Some(notify) = router.notifies.get(home) {
+                notify.notify_one();
+            }
+        }
+        None
+    }
+
+    /// Gather the process-owned portion of break-menu system info from every
+    /// scheduler while retaining one snapshot of the shared environment.
+    #[cfg(feature = "beam")]
+    pub(crate) fn fanout_system_info_query(
+        &self,
+        reply: std::sync::mpsc::Sender<String>,
+        shared: SystemInfoShared,
+    ) -> Option<(std::sync::mpsc::Sender<String>, SystemInfoShared)> {
+        let Some(router) = &self.query_router else {
+            return Some((reply, shared));
+        };
+        let aggregation = Arc::new(SystemInfoQueryAggregation::new(
+            router.senders.len(),
+            shared,
+            reply,
+        ));
+        for (home, sender) in router.senders.iter().enumerate() {
+            if sender
+                .send(SubstrateQuery::SystemInfoPart {
+                    aggregation: Arc::clone(&aggregation),
+                })
+                .is_err()
+            {
+                aggregation.fail();
+                return None;
+            }
+            if let Some(notify) = router.notifies.get(home) {
+                notify.notify_one();
+            }
+        }
+        None
+    }
+
+    /// Complete an ETS or port break-menu view across every scheduler.
+    ///
+    /// ETS entries are a single snapshot of the shared environment; the
+    /// fan-out is an availability barrier and siblings acknowledge with empty
+    /// contributions. Port entries start empty and come from each scheduler's
+    /// owned table. Either view aborts if a sibling has stopped.
+    #[cfg(feature = "beam")]
+    pub(crate) fn fanout_break_info_query(
+        &self,
+        kind: BreakInfoKind,
+        reply: std::sync::mpsc::Sender<String>,
+        shared_entries: Vec<BreakInfoEntry>,
+    ) -> Option<(BreakInfoKind, std::sync::mpsc::Sender<String>)> {
+        let Some(router) = &self.query_router else {
+            return Some((kind, reply));
+        };
+        let aggregation = Arc::new(match kind {
+            BreakInfoKind::DbTables => {
+                BreakInfoQueryAggregation::db_tables(router.senders.len(), shared_entries, reply)
+            }
+            BreakInfoKind::PortInfo => {
+                debug_assert!(shared_entries.is_empty());
+                BreakInfoQueryAggregation::ports(router.senders.len(), reply)
+            }
+            _ => unreachable!("break-info fan-out requires DbTables or PortInfo"),
+        });
+        for (home, sender) in router.senders.iter().enumerate() {
+            if sender
+                .send(SubstrateQuery::BreakInfoPart {
+                    kind,
+                    aggregation: Arc::clone(&aggregation),
+                })
+                .is_err()
+            {
+                aggregation.fail();
+                return None;
+            }
+            if let Some(notify) = router.notifies.get(home) {
+                notify.notify_one();
+            }
+        }
+        None
+    }
+
+    /// Clone the VM identity carried by reply capabilities and fibers.
+    #[cfg(any(test, feature = "beam"))]
+    pub(crate) fn reply_scope(&self) -> ReplyScope {
+        self.reply_scope.clone()
+    }
+
+    /// Borrow the wake signal used by application-facing ingress.
+    #[cfg(feature = "beam")]
+    pub(crate) fn external_ingress_notify(&self) -> &Arc<tokio::sync::Notify> {
+        &self.external_ingress_notify
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn external_ingress_is_active(&self) -> bool {
+        self.external_ingress_active.load(Ordering::Relaxed)
+    }
+
+    /// Join a qualified endpoint prompt to its original resident Service.
+    pub(crate) fn accept_native_service_wake(
+        &mut self,
+        pid: &DreamPid,
+        generation: DirectoryGeneration,
+    ) {
+        if self.state.pid_directory_handle().directory_generation(pid) != Some(generation)
+            || !self.host_attachments.contains(pid)
+        {
+            return;
+        }
+        self.release_runtime_host_gate_for_effect(pid, generation);
+        match self
+            .residents
+            .nominate_pending_service(pid, 0, dreamvm_timer::now_ms())
+        {
+            Ok(()) | Err(ResidentSeatError::StaleDirectory) => {}
+            Err(error) => panic!("an admitted native owner retains Service capacity: {error:?}"),
+        }
+    }
+
+    /// Whether one retained Rust-host send blocks every later HostOp.
+    pub(crate) fn selected_host_op_cutoff_active(&self) -> bool {
+        self.host_attachments.selected_operation_pending()
+            || self.pending_selected_host_relationship.is_some()
+            || {
+                #[cfg(feature = "beam")]
+                {
+                    self.pending_selected_off_vm_call.is_some()
+                        || self.pending_selected_off_vm_send.is_some()
+                        || self.pending_selected_off_vm_eval.is_some()
+                }
+                #[cfg(not(feature = "beam"))]
+                {
+                    self.pending_selected_off_vm_call.is_some()
+                        || self.pending_selected_off_vm_send.is_some()
+                }
+            }
+    }
+
+    /// Take at most one trusted HostOp without crossing the selected cutoff.
+    pub(crate) fn take_one_trusted_host_op(&mut self) -> Option<HostOp> {
+        if self.selected_host_op_cutoff_active() {
+            return None;
+        }
+        let operation = self.host_op_rx.try_recv().ok()?;
+        #[cfg(feature = "beam")]
+        let mut operation = operation;
+        // Channel acceptance establishes queued execution. Same-head retries
+        // bypass this boundary and preserve genuine immediate admission.
+        #[cfg(feature = "beam")]
+        if let HostOp::SelectedPortHome(request) = &mut operation {
+            request.command_execution =
+                dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued;
+        }
+        Some(operation)
+    }
+
+    /// Take at most one bounded HostOp without crossing the selected cutoff.
+    pub(crate) fn take_one_bounded_host_op(&mut self) -> Option<HostOp> {
+        if self.selected_host_op_cutoff_active()
+            || !self.external_ingress_active.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        let operation = self.bounded_rx.try_recv().ok()?;
+        #[cfg(feature = "beam")]
+        let mut operation = operation;
+        // Channel acceptance establishes queued execution. Same-head retries
+        // bypass this boundary and preserve genuine immediate admission.
+        #[cfg(feature = "beam")]
+        if let HostOp::SelectedPortHome(request) = &mut operation {
+            request.command_execution =
+                dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued;
+        }
+        Some(operation)
+    }
+
+    /// Accept a quiescence marker and fan its first round across the scheduler set.
+    pub(crate) fn accept_quiescence_fence(&mut self, ack: dreamvm_node_substrate::QuiescenceAck) {
+        let armed = if let Some(router) = &self.host_op_router {
+            ack.arm_with_snapshot(router.senders.len(), || router.activity.snapshot())
+        } else {
+            ack.arm_with_snapshot(1, || vec![0].into_boxed_slice())
+        };
+        if armed && let Some(router) = &self.host_op_router {
+            for (home, ((sender, notify), wake)) in router
+                .senders
+                .iter()
+                .zip(&router.notifies)
+                .zip(&router.quiescence_wakes)
+                .enumerate()
+            {
+                if home != router.home
+                    && sender
+                        .send(HostOp::QuiescenceFence { ack: ack.clone() })
+                        .is_ok()
+                {
+                    wake.store(true, Ordering::Release);
+                    notify.notify_one();
+                }
+            }
+        }
+        self.pending_quiescence_acks.push(ack);
+    }
+
+    /// Complete a stable applied-quiescence round, or start another round when
+    /// a scheduler routed new sibling work during the one that just finished.
+    pub(crate) fn finish_quiescence_fences(&mut self) {
+        #[cfg(feature = "beam")]
+        if self.has_pending_owner_transfer() {
+            return;
+        }
+        for ack in std::mem::take(&mut self.pending_quiescence_acks) {
+            let repeat = if let Some(router) = &self.host_op_router {
+                ack.finish_round_with_snapshot(|| router.activity.snapshot())
+            } else {
+                ack.finish_round_with_snapshot(|| vec![0].into_boxed_slice())
+            };
+            if repeat {
+                if let Some(router) = &self.host_op_router {
+                    for ((sender, notify), wake) in router
+                        .senders
+                        .iter()
+                        .zip(&router.notifies)
+                        .zip(&router.quiescence_wakes)
+                    {
+                        if sender
+                            .send(HostOp::QuiescenceFence { ack: ack.clone() })
+                            .is_ok()
+                        {
+                            wake.store(true, Ordering::Release);
+                            notify.notify_one();
+                        }
+                    }
+                } else {
+                    self.pending_quiescence_acks.push(ack);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_bounded_ingress_for_test(
+        &mut self,
+        capacity: usize,
+    ) -> dreamvm_node_substrate::SelectedBoundedHostOpSender {
+        let (sender, receiver) = tokio::sync::mpsc::channel(capacity);
+        self.bounded_tx = sender;
+        self.bounded_rx = receiver;
+        self.external_ingress_active.store(true, Ordering::Relaxed);
+        self.host_op_bounded_sender()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bounded_ingress_len_for_test(&self) -> usize {
+        self.bounded_rx.len()
+    }
+
+    #[cfg(not(feature = "beam"))]
+    pub(crate) fn drain_host_ops(&mut self) -> bool {
+        {
+            let mut progressed = false;
+            let mut external_taken = 0usize;
+            loop {
+                let mut round_progressed = false;
+                if let Some(pending) = self.pending_selected_host_relationship.take() {
+                    self.apply_host_op(pending.take());
+                    if self.pending_selected_host_relationship.is_some() {
+                        // The same FIFO head still owns its source and ack. A
+                        // capacity refusal cannot count as drain progress.
+                        break;
+                    }
+                    progressed = true;
+                    round_progressed = true;
+                }
+                if self.drive_selected_off_vm_send() {
+                    progressed = true;
+                    round_progressed = true;
+                }
+                match self.drive_selected_off_vm_call() {
+                    SelectedOffVmCallDrive::PhaseAdvanced => {
+                        progressed = true;
+                        continue;
+                    }
+                    SelectedOffVmCallDrive::Attempted => {
+                        progressed = true;
+                        round_progressed = true;
+                    }
+                    SelectedOffVmCallDrive::Idle => {}
+                }
+                if self.selected_host_op_cutoff_active() {
+                    break;
+                }
+                if let Some(op) = self.take_one_trusted_host_op() {
+                    self.apply_host_op(op);
+                    progressed = true;
+                    round_progressed = true;
+                }
+                if self.selected_host_op_cutoff_active() {
+                    break;
+                }
+                if external_taken < EXTERNAL_INGRESS_BOUND
+                    && let Some(op) = self.take_one_bounded_host_op()
+                {
+                    self.apply_host_op(op);
+                    external_taken += 1;
+                    progressed = true;
+                    round_progressed = true;
+                }
+                if self.selected_host_op_cutoff_active() || !round_progressed {
+                    break;
+                }
+            }
+            progressed
+        }
+    }
+
+    #[cfg(not(feature = "beam"))]
+    pub(crate) fn apply_host_op(&mut self, op: HostOp) {
+        let op = match op {
+            HostOp::Resident {
+                subject,
+                generation,
+                op,
+            } => {
+                self.release_runtime_host_gate_for_effect(&subject, generation);
+                let op = match op {
+                    dreamvm_node_substrate::ResidentHostOp::Service => {
+                        self.accept_native_service_wake(&subject, generation);
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::PrimitivePortConnectCompleted {
+                        outcome,
+                        ..
+                    } => {
+                        if let Err(incident) = outcome.retire() {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::CompleteHostedExitOwned => {
+                        if self.hosted_terminal_effect_matches(&subject, generation, false) {
+                            self.apply_host_op(HostOp::CompleteHostedExitOwned { pid: subject });
+                        }
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::SupervisedHostTaskStopped {
+                        role,
+                        outcome,
+                    } => {
+                        if self.hosted_terminal_effect_matches(&subject, generation, true) {
+                            self.apply_host_op(HostOp::SupervisedHostTaskStopped {
+                                pid: subject,
+                                role,
+                                outcome,
+                            });
+                        }
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::HostedCallbackSendSource {
+                        dest,
+                        source,
+                    } => {
+                        self.accept_hosted_callback_send_source(subject, generation, dest, source);
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::HostedCallbackCancelNativeTimer {
+                        ref_,
+                    } => {
+                        self.cancel_hosted_callback_timer(subject, generation, ref_);
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::SendSource { dest, source } => {
+                        self.accept_selected_rust_host_send_source(
+                            subject, generation, dest, source,
+                        );
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::ReplySource { target, source } => {
+                        self.accept_selected_rust_host_reply_source(
+                            subject, generation, target, source,
+                        );
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::ExitSource { to, source, ack } => {
+                        self.accept_selected_host_exit_source(subject, generation, to, source, ack);
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::TerminateSelfSource { envelope } => {
+                        #[cfg(feature = "beam")]
+                        self.accept_selected_native_exit_source(
+                            subject,
+                            generation,
+                            envelope.into_source(),
+                            None,
+                        );
+                        #[cfg(not(feature = "beam"))]
+                        {
+                            self.accept_selected_native_exit_source(
+                                subject,
+                                generation,
+                                envelope.into_source(),
+                                None,
+                            );
+                        }
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::ArmNativeTimerSource {
+                        ref_,
+                        destination,
+                        after_ms,
+                        source,
+                        wrapped,
+                        deferred,
+                        ack,
+                    } => {
+                        self.accept_selected_native_timer_source(
+                            subject,
+                            generation,
+                            ref_,
+                            destination,
+                            after_ms,
+                            source,
+                            wrapped,
+                            deferred,
+                            ack,
+                        );
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::CommitNativeTimer { ref_ } => {
+                        self.commit_selected_native_timer(subject, generation, ref_);
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::CancelNativeTimer { ref_, ack } => {
+                        self.access_selected_native_timer(subject, generation, ref_, true, ack);
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::ReadNativeTimer { ref_, ack } => {
+                        self.access_selected_native_timer(
+                            subject,
+                            generation,
+                            ref_,
+                            false,
+                            Some(ack),
+                        );
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::BeginHostedExitSource {
+                        source,
+                        ack,
+                    } => {
+                        self.accept_selected_rust_host_exit_source(
+                            subject, generation, source, ack,
+                        );
+                        return;
+                    }
+                    op => op,
+                };
+                if self
+                    .state()
+                    .pid_directory_handle()
+                    .directory_generation(&subject)
+                    != Some(generation)
+                    || !self.contains_resident(&subject)
+                {
+                    op.reject_process_gone();
+                    return;
+                }
+                self.apply_host_op(op.into_host_op(subject));
+                return;
+            }
+            op => op,
+        };
+        let Some(op) = self.route_substrate_timer_op(op) else {
+            return;
+        };
+        #[cfg(not(feature = "beam"))]
+        let Some(op) = self.apply_selected_native_host_relationship(op) else {
+            return;
+        };
+        match op {
+            HostOp::OffVmSendSource { from, dest, source } => {
+                self.accept_selected_off_vm_send(from, dest, source)
+            }
+
+            HostOp::Register { name, pid } => {
+                if let Ok(name) = self.atom_table.intern(name.as_str()) {
+                    let _ = self.with_resident_ops(|residents| residents.register_name(name, pid));
+                }
+            }
+            HostOp::Unregister { name } => {
+                let _ = self.services.unregister_name(&AtomIndex::pack(name, 0, 0));
+            }
+
+            HostOp::CompleteHostedExitOwned { pid } => {
+                if pid.local_parts(self.state().identity_domain()).is_some() {
+                    match self
+                        .select_hosted_exit_owned_completion(&pid)
+                        .expect("owned host completion retains exact terminal authority")
+                    {
+                        ResidentTerminalStart::Prepared(prepared) => {
+                            #[cfg(feature = "beam")]
+                            self.park_prepared_selected_owner_exit_retry(
+                                prepared,
+                                0,
+                                dreamvm_timer::now_ms(),
+                            );
+                            #[cfg(not(feature = "beam"))]
+                            self.finish_prepared_selected_resident_terminal(prepared);
+                        }
+                        ResidentTerminalStart::Missing => {}
+                        ResidentTerminalStart::Ready(_) | ResidentTerminalStart::Deferred => {
+                            unreachable!(
+                                "an owned host completion returns its prepared transaction"
+                            )
+                        }
+                    }
+                }
+            }
+
+            HostOp::BeginHostedExitSource { source, ack, .. } => {
+                // Selected hosted exits enter with an exact resident
+                // generation and settle in the Resident arm above. The
+                // generation-free direct form cannot safely attach an exit
+                // source to a recycled resident.
+                if let Some(ack) = ack {
+                    ack.complete(dreamvm_node_substrate::SelectedHostedExitBuildOutcome::Rejected);
+                }
+                if let Some(incident) = source.retire_with_incident() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
+            HostOp::SupervisedHostTaskStopped { pid, role, outcome } => {
+                if pid.local_parts(self.state().identity_domain()).is_none() {
+                    return;
+                }
+                match self
+                    .select_supervised_host_task_stopped(&pid, role, outcome)
+                    .expect("a supervised host watcher retains exact terminal authority")
+                {
+                    ResidentTerminalStart::Ready(selected) => {
+                        self.finish_selected_resident_terminal(selected)
+                    }
+
+                    ResidentTerminalStart::Prepared(prepared) => {
+                        self.finish_prepared_selected_resident_terminal(prepared)
+                    }
+                    ResidentTerminalStart::Missing => {}
+                    ResidentTerminalStart::Deferred => {}
+                }
+            }
+            #[cfg(not(feature = "beam"))]
+            HostOp::Monitor { .. }
+            | HostOp::CommitMonitor { .. }
+            | HostOp::Demonitor { .. }
+            | HostOp::Link { .. }
+            | HostOp::CommitLink { .. }
+            | HostOp::Unlink { .. } => {
+                unreachable!("selected native relationships settle at the HostOp FIFO cutoff")
+            }
+
+            HostOp::MonitorNodes { subscriber, ack } => {
+                let subscriber = self.local_pid_key(&subscriber);
+                let subscribed = subscriber.and_then(|subscriber| {
+                    self.with_resident_mut(subscriber, |process| {
+                        process.flags.monitor_nodes_subscribe(
+                            dreamvm_process::MonitorNodesOpts::NATIVE_FULL,
+                        );
+                        process.flags.arm_kernel(dreamvm_process::KernelMask::NODES);
+                    })
+                });
+                if subscribed.is_some() {
+                    ack.complete(Ok(ProcessEffectOutcome::NodeSnapshot(Vec::new())));
+                } else {
+                    ack.complete(Err(ProcessEffectError::ProcessGone));
+                }
+            }
+            HostOp::TrapSignal { ack, .. } => {
+                ack.complete(Err(ProcessEffectError::SignalUnsupported));
+            }
+
+            HostOp::ArmSubstrateTimer {
+                owner: _,
+                dest,
+                after_ms,
+                msg,
+                wrapped,
+                ack,
+            } => match self.arm_selected_substrate_timer(dest, after_ms, msg, wrapped) {
+                Some(ref_) => {
+                    ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Armed(ref_))
+                }
+                None => ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Rejected),
+            },
+
+            HostOp::CancelSubstrateTimer {
+                owner: _,
+                ref_,
+                ack,
+            } => {
+                let remaining = self.state_mut().access_native_timer(&ref_, true);
+                ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Cancelled(
+                    remaining,
+                ));
+            }
+
+            HostOp::MaterializeCallRequest {
+                alias,
+                from,
+                source,
+            } => {
+                self.accept_selected_off_vm_materialize(alias, from, source);
+            }
+            HostOp::Call {
+                alias,
+                from,
+                dest,
+                envelope,
+            } => {
+                self.accept_selected_off_vm_call(alias, from, dest, envelope);
+            }
+            HostOp::Wait {
+                alias,
+                watcher: _,
+                target,
+            } => {
+                if alias.local_parts(self.state().identity_domain()).is_none() {
+                    return;
+                }
+                let sender = self
+                    .eval_pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&alias);
+                if let Some(sender) = sender {
+                    if target.local_parts(self.state().identity_domain()).is_none() {
+                        sender.server_down_owned(OwnedTerm::portable_atom(
+                            erly_symbols::Atom::known("noconnection"),
+                        ));
+                        return;
+                    }
+                    if let Err(sender) = self
+                        .state_mut()
+                        .insert_monitored_channel_alias(alias, target, sender)
+                    {
+                        sender.server_down_owned(OwnedTerm::portable_atom(
+                            erly_symbols::Atom::known("noproc"),
+                        ));
+                    }
+                }
+            }
+            HostOp::CancelChannelAlias { alias } => {
+                self.eval_pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&alias);
+                let _ = self.state_mut().take_channel_alias(&alias);
+            }
+            HostOp::QuiescenceFence { ack } => self.accept_quiescence_fence(ack),
+            HostOp::Eval { alias, .. } => {
+                self.eval_pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&alias);
+            }
+            HostOp::ApplyInProcess { request, .. } => request
+                .ack
+                .complete(Err(dreamvm_node_substrate::ProcessApplyError::Unavailable)),
+            HostOp::CancelProcessApply { .. } => {}
+            HostOp::SpawnReply { .. }
+            | HostOp::ApplyMfa { .. }
+            | HostOp::ApplyMfaNative { .. }
+            | HostOp::ApplyFunNative { .. } => {
+                tracing::warn!("ignored BEAM-only host operation in native process kernel");
+            }
+            HostOp::Resident { .. } => {
+                unreachable!("resident effects are generation-validated before lowering")
+            }
+        }
+    }
+
+    /// Admit one source-free Rustler NIF send onto its parked caller's exact
+    /// running-owner transaction.
+    #[cfg(feature = "beam")]
+    pub(crate) fn admit_rustler_nif_send(
+        &mut self,
+        caller: DreamPid,
+        target: DreamPid,
+        source: dreamvm_nif::SelectedEncodeSource,
+        reply: std::sync::mpsc::Sender<bool>,
+    ) -> bool {
+        let local = self.services.identity_domain();
+        let parked = caller.local_parts(local).is_some()
+            && target.local_parts(local).is_some()
+            && self.with_resident(&caller, |process| {
+                process.status == ProcessStatus::TrapWaiting && process.pending_trap.is_some()
+            }) == Some(true)
+            && self.with_beam_task(&caller, |task| {
+                task.pending_resident_materialization.is_none()
+            }) == Some(true);
+        if !parked {
+            drop(source);
+            let _ = reply.send(false);
+            return false;
+        }
+
+        if self.with_beam_task_mut(&caller, |task| {
+            task.pending_resident_materialization.try_admit().is_ok()
+        }) != Some(true)
+        {
+            drop(source);
+            let _ = reply.send(false);
+            return false;
+        }
+
+        let recipe = match source.seal_in(self.services.identity_domain()) {
+            Ok(recipe) => recipe,
+            Err(failure) => {
+                drop(failure);
+                let _ = reply.send(false);
+                return false;
+            }
+        };
+        let mut pending = Some(crate::task::PendingResidentSend::rustler_nif(
+            target, recipe, reply,
+        ));
+        let installed = self.with_beam_task_mut(&caller, |task| {
+            if task.pending_resident_materialization.is_some() {
+                return false;
+            }
+            task.pending_resident_materialization.set(Some(
+                crate::task::PendingResidentMaterialization::Send(
+                    pending
+                        .take()
+                        .expect("one Rustler NIF query owns one pending send"),
+                ),
+            ));
+            true
+        }) == Some(true);
+        if !installed {
+            pending
+                .take()
+                .expect("a rejected Rustler NIF admission retains its send")
+                .reject_rustler_nif();
+            return false;
+        }
+
+        let scheduled = self.with_rescheduled_resident_mut(&caller, |process| {
+            if process.status != ProcessStatus::TrapWaiting || process.pending_trap.is_none() {
+                return false;
+            }
+            process.status = ProcessStatus::Runnable;
+            true
+        }) == Some(true);
+        if !scheduled {
+            let restored = self
+                .with_beam_task_mut(&caller, |task| task.pending_resident_materialization.take())
+                .flatten();
+            if let Some(crate::task::PendingResidentMaterialization::Send(pending)) = restored {
+                pending.reject_rustler_nif();
+            }
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn take_queries(&mut self) -> Vec<SubstrateQuery> {
+        self.query_rx.try_iter().collect()
+    }
+
+    #[cfg(not(feature = "beam"))]
+    pub(crate) fn drain_queries(&mut self) -> bool {
+        let queries = self.take_queries();
+        let progressed = !queries.is_empty();
+        for query in queries {
+            match query {
+                SubstrateQuery::BindDistSpawnConnection { reply, .. } => {
+                    let _ = reply
+                        .send(dreamvm_node_substrate::SelectedDistSpawnConnectionBinding::Retired);
+                }
+                SubstrateQuery::RustlerNifSend {
+                    caller,
+                    target,
+                    msg,
+                    reply,
+                } => {
+                    #[cfg(feature = "beam")]
+                    self.admit_rustler_nif_send(caller, target, msg, reply);
+
+                    #[cfg(not(feature = "beam"))]
+                    {
+                        let _ = (caller, target, msg);
+                        let _ = reply.send(false);
+                    }
+                }
+                SubstrateQuery::IsProcessAlive { pid, reply } => {
+                    let alive = pid.local_parts(self.services.identity_domain()).is_some()
+                        && self.with_resident_ops(|residents| residents.is_alive(&pid));
+                    let _ = reply.send(alive);
+                }
+                SubstrateQuery::CanonicalLocalPid { pid, reply } => {
+                    let canonical = self.services.canonical_local_pid(&pid);
+                    let _ = reply.send(canonical);
+                }
+                SubstrateQuery::Whereis { name, reply } => {
+                    let pid = match self.services.whereis_name(&AtomIndex::pack(name, 0, 0)) {
+                        Some(dreamvm_process::RegName::Pid(pid)) => Some(pid),
+                        _ => None,
+                    };
+                    let _ = reply.send(pid);
+                }
+                SubstrateQuery::Registered { reply } => {
+                    let _ = reply.send(self.services.registered_atoms());
+                }
+                SubstrateQuery::Nodes { reply } => {
+                    let _ = reply.send(Vec::new());
+                }
+                SubstrateQuery::ProcessSummary { pid, reply } => {
+                    let summary =
+                        self.with_resident_ops(|residents| residents.process_summary(&pid));
+                    let _ = reply.send(summary);
+                }
+
+                SubstrateQuery::SchedulerBindChange {
+                    domain,
+                    home,
+                    generation,
+                    core,
+                    reply,
+                } => {
+                    let _ = reply.send(
+                        self.service_selected_scheduler_binding(domain, home, generation, core),
+                    );
+                }
+
+                SubstrateQuery::ProcessHeapAllocatedBytes {
+                    domain,
+                    home,
+                    reply,
+                } => {
+                    let _ = reply.send(self.service_process_heap_allocated_bytes(&domain, home));
+                }
+                SubstrateQuery::AllocatorObservation {
+                    domain,
+                    home,
+                    delivery,
+                    reply,
+                } => {
+                    let _ = reply
+                        .send(self.service_selected_allocator_observation(domain, home, delivery));
+                }
+                SubstrateQuery::LargestProcessMemory { reply } => {
+                    #[cfg(feature = "beam")]
+                    self.fanout_largest_process_memory_query(
+                        SubstrateQuery::LargestProcessMemory { reply },
+                    );
+                    #[cfg(not(feature = "beam"))]
+                    let _ = reply.send(self.largest_local_process_memory());
+                }
+                SubstrateQuery::LargestProcessMemoryPart { aggregation } => {
+                    aggregation.contribute(self.largest_local_process_memory());
+                }
+                SubstrateQuery::Memory { reply } => {
+                    let _ = reply.send(self.resident_memory_stats());
+                }
+                SubstrateQuery::MemoryPart { aggregation } => {
+                    aggregation.contribute(self.resident_memory_stats());
+                }
+
+                SubstrateQuery::KillProcess { pid, reply } => {
+                    if self.local_pid_key(&pid).is_none() {
+                        let _ = reply.send(false);
+                        continue;
+                    }
+                    let alive = self.resident_is_alive(&pid);
+                    if alive {
+                        self.exit_process(&pid, ExitReason::Kill);
+                    }
+                    let _ = reply.send(alive);
+                }
+                SubstrateQuery::BreakInfo { reply, .. } => {
+                    let _ = reply.send("native DREAM process kernel\n".into());
+                }
+                SubstrateQuery::ProcessKillerList { reply } => {
+                    let _ = reply.send(Vec::new());
+                }
+                SubstrateQuery::ProcessListPart { aggregation } => {
+                    aggregation.contribute(Vec::new());
+                }
+                SubstrateQuery::SystemInfoPart { aggregation } => {
+                    aggregation.contribute(Default::default());
+                }
+                SubstrateQuery::BreakInfoPart { aggregation, .. } => {
+                    aggregation.contribute(Vec::new());
+                }
+            }
+        }
+        progressed
+    }
+
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    pub(crate) const fn resident_wake_observation(
+        &self,
+    ) -> crate::authority_observation::WakeMembershipSnapshot {
+        self.residents.wake_observation()
+    }
+
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    pub(crate) fn take_resident_wake_observation(
+        &mut self,
+    ) -> crate::authority_observation::WakeMembershipSnapshot {
+        self.residents.take_wake_observation()
+    }
+
+    /// Decide what this scheduler does with a native notice for `pid`: take it
+    /// when the process is resident here, leave it for a sibling scheduler
+    /// while the process is alive elsewhere, and discard it once the process
+    /// is gone from the VM, since no scheduler will ever hold it again.
+    pub(crate) fn drain_disposition(&self, pid: &DreamPid) -> DrainDisposition {
+        if pid.local_parts(self.state().identity_domain()).is_none() {
+            return DrainDisposition::Leave;
+        }
+        if self.contains_resident(pid) {
+            DrainDisposition::Take
+        } else if self.state().live_set_handle().contains(pid) {
+            DrainDisposition::Leave
+        } else {
+            DrainDisposition::Discard
+        }
+    }
+
+    /// Route one cross-scheduler signal to its owning sibling.
+    #[cfg(any(feature = "beam", test))]
+    pub(crate) fn try_route_cross_sched(
+        &self,
+        signal: dreamvm_resources::cross_sched::CrossSchedSignal,
+    ) -> bool {
+        if self.contains_resident(signal.target()) {
+            return false;
+        };
+
+        {
+            let Some(home) = self.state.coordination_owner_home(signal.target()) else {
+                return false;
+            };
+            if self.state.cross_sched_home() == Some(home) {
+                return false;
+            }
+            self.state.route_control_to_home(home, signal)
+        }
+    }
+}
