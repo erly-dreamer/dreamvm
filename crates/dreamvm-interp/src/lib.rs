@@ -9696,6 +9696,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
+        // A call whose body was settled outside this loop (a map update, a
+        // yielding BIF, a tail return) has already advanced past the
+        // instruction that paid for its admission, and nothing else consumes
+        // that receipt. One still naming the resume position is kept.
+        self.retire_paid_call_source_after_transition();
+
         if self
             .process
             .parked_direct_process_bif_trap

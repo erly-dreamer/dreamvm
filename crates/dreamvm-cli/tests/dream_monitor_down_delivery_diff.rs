@@ -115,3 +115,47 @@ fn every_local_monitor_delivers_its_down_like_otp() {
          the target is exiting or already dead"
     );
 }
+
+/// A pid monitor followed by a selective receive, run through the escript
+/// front door, reaches a tail `maps:remove/2` exactly when the slot budget
+/// runs out. The call's admission receipt must be retired once the map update
+/// settles outside the dispatch loop, or the next instruction trips the
+/// interpreter's receipt invariant and the node stops. The exact alignment
+/// depends on the compiler's reduction count, so this pins today's boundary;
+/// the monitor loops above cover the same law over thousands of shifted ones.
+#[test]
+fn escript_monitor_then_receive_survives_the_budget_boundary() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = support::executable_tempfile(
+        "monitor-receive",
+        ".escript",
+        r#"#!/usr/bin/env escript
+main(_) ->
+    P = spawn(fun() -> ok end),
+    monitor(process, P),
+    receive {_, _, process, _, _} -> io:format("DOWN~n")
+    after 500 -> io:format("LOST~n")
+    end.
+"#,
+    );
+    let output = Command::new(dream_bin())
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("RUST_LOG", "off")
+        .arg("escript")
+        .arg(&script)
+        .output()
+        .expect("run DREAM escript");
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "DOWN",
+        "status={:?} stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" | ")
+    );
+}
