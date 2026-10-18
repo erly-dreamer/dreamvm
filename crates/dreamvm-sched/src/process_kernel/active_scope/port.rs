@@ -1742,7 +1742,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let birth = match trace_sessions
                 .as_mut()
                 .expect("original trace guard")
-                .prepare_selected_port_trace_birth(identity, &domain)
+                .prepare_selected_port_trace_birth(identity, admission.identity_domain())
             {
                 Ok(birth) => birth,
                 Err(_) => {
