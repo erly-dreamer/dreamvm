@@ -23,7 +23,7 @@ use super::{DecodedFragmentStorageWord, FragmentStorageWord, OwnedTerm, Portable
 /// storage capability.
 #[doc(hidden)]
 pub enum OwnedTermVisitEvent {
-    /// Canonical signed i61 integer.
+    /// Canonical signed i60 integer.
     Small(i64),
     /// Canonical atom identity.
     Atom(Atom),
@@ -152,7 +152,7 @@ pub enum OwnedTermBoundedVisitEvent {
     /// Opaque retained Resource leaf, emitted only by diagnostic purposes.
     /// Carries no identity, payload, close operation or storage capability.
     Resource,
-    /// Canonical signed i61 integer.
+    /// Canonical signed i60 integer.
     Small(i64),
     /// Canonical atom identity.
     Atom(Atom),

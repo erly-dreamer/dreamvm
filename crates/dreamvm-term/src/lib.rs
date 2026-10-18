@@ -61,10 +61,10 @@ pub mod fixnum {
     pub const TAG_MASK: u64 = 7;
     /// Shift between a fixnum's value and its tagged word.
     pub const TAG_SHIFT: u32 = 3;
-    /// Inclusive lower bound of the fixnum value range (`-2^60`).
-    pub const FIXNUM_MIN: i64 = -(1i64 << 60);
-    /// Inclusive upper bound of the fixnum value range (`2^60 - 1`).
-    pub const FIXNUM_MAX: i64 = (1i64 << 60) - 1;
+    /// Inclusive lower bound of the canonical OTP Small range (`-2^59`).
+    pub const FIXNUM_MIN: i64 = -(1i64 << 59);
+    /// Inclusive upper bound of the canonical OTP Small range (`2^59 - 1`).
+    pub const FIXNUM_MAX: i64 = (1i64 << 59) - 1;
 }
 
 pub use arena::{

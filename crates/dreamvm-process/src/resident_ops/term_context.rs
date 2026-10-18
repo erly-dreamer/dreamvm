@@ -233,7 +233,7 @@ impl<'scope> ProcessTermContext<'scope> {
     ///
     /// # Errors
     ///
-    /// Rejects a value outside the signed i61 immediate range.
+    /// Rejects a value outside the signed i60 immediate range.
     #[doc(hidden)]
     pub fn small_word(
         &self,

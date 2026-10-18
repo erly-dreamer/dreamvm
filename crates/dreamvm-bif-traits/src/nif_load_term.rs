@@ -550,7 +550,7 @@ pub struct NifLoadFunHeader {
 /// Scalar or compound family retained in a source-free semantic document.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NifLoadTermNodeKind {
-    /// Canonical signed i61 integer.
+    /// Canonical signed i60 integer.
     Small(i64),
     /// Canonical atom identity.
     Atom(Atom),

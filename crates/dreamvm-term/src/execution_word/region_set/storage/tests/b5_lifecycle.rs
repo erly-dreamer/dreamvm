@@ -418,8 +418,8 @@ fn direct_magnitude_integer_build_normalizes_signed_edges() {
 
 #[test]
 fn direct_scalar_integer_build_preserves_full_boundaries_and_otp_tuple_shapes() {
-    const I61_MIN: i64 = -(1_i64 << 60);
-    const I61_MAX: i64 = (1_i64 << 60) - 1;
+    const I60_MIN: i64 = crate::fixnum::FIXNUM_MIN;
+    const I60_MAX: i64 = crate::fixnum::FIXNUM_MAX;
 
     let domain = Domain::new();
     let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
@@ -429,24 +429,24 @@ fn direct_scalar_integer_build_preserves_full_boundaries_and_otp_tuple_shapes() 
     let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
         let existing = builder.existing(roots.get(0).unwrap())?;
         let signed = [
-            builder.signed_integer(I61_MIN)?,
-            builder.signed_integer(I61_MAX)?,
-            builder.signed_integer(I61_MIN - 1)?,
-            builder.signed_integer(I61_MAX + 1)?,
+            builder.signed_integer(I60_MIN)?,
+            builder.signed_integer(I60_MAX)?,
+            builder.signed_integer(I60_MIN - 1)?,
+            builder.signed_integer(I60_MAX + 1)?,
             builder.signed_integer(i64::MIN)?,
             builder.signed_integer(i64::MAX)?,
         ];
         let unsigned = [
-            builder.unsigned_integer(I61_MAX as u64)?,
-            builder.unsigned_integer((I61_MAX as u64) + 1)?,
+            builder.unsigned_integer(I60_MAX as u64)?,
+            builder.unsigned_integer((I60_MAX as u64) + 1)?,
             builder.unsigned_integer(u64::MAX)?,
         ];
         let mut boundary_fields = Vec::from(signed);
         boundary_fields.extend(unsigned);
         let boundaries = builder.tuple(&boundary_fields)?;
 
-        let mega = builder.unsigned_integer(I61_MAX as u64)?;
-        let seconds = builder.unsigned_integer((I61_MAX as u64) + 1)?;
+        let mega = builder.unsigned_integer(I60_MAX as u64)?;
+        let seconds = builder.unsigned_integer((I60_MAX as u64) + 1)?;
         let microseconds = builder.unsigned_integer(u64::MAX)?;
         let timestamp = builder.tuple(&[mega, seconds, microseconds])?;
 
@@ -491,8 +491,8 @@ fn direct_scalar_integer_build_preserves_full_boundaries_and_otp_tuple_shapes() 
                 .with_tuple_element(1, |timestamp| {
                     assert_eq!(timestamp.tuple_arity().unwrap(), Some(3));
                     for (index, expected) in [
-                        NumBigInt::from(I61_MAX as u64),
-                        NumBigInt::from((I61_MAX as u64) + 1),
+                        NumBigInt::from(I60_MAX as u64),
+                        NumBigInt::from((I60_MAX as u64) + 1),
                         NumBigInt::from(u64::MAX),
                     ]
                     .into_iter()
@@ -529,14 +529,14 @@ fn direct_scalar_integer_build_preserves_full_boundaries_and_otp_tuple_shapes() 
             result
                 .with_tuple_element(3, |boundaries| {
                     let expected = [
-                        NumBigInt::from(I61_MIN),
-                        NumBigInt::from(I61_MAX),
-                        NumBigInt::from(I61_MIN - 1),
-                        NumBigInt::from(I61_MAX + 1),
+                        NumBigInt::from(I60_MIN),
+                        NumBigInt::from(I60_MAX),
+                        NumBigInt::from(I60_MIN - 1),
+                        NumBigInt::from(I60_MAX + 1),
                         NumBigInt::from(i64::MIN),
                         NumBigInt::from(i64::MAX),
-                        NumBigInt::from(I61_MAX as u64),
-                        NumBigInt::from((I61_MAX as u64) + 1),
+                        NumBigInt::from(I60_MAX as u64),
+                        NumBigInt::from((I60_MAX as u64) + 1),
                         NumBigInt::from(u64::MAX),
                     ];
                     assert_eq!(boundaries.tuple_arity().unwrap(), Some(expected.len()));

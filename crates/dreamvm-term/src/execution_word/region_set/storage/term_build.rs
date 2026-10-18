@@ -138,7 +138,7 @@ impl<'build> TermBuilder<'build> {
     ///
     /// # Errors
     ///
-    /// Returns a build rejection when `value` is outside the signed i61 range
+    /// Returns a build rejection when `value` is outside the signed i60 range
     /// or the semantic-plan value table cannot grow.
     pub fn small(&mut self, value: i64) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         ExecutionWord::small(value).map_err(|_| RegionSetTermBuildRejection::Capacity)?;
@@ -1239,7 +1239,7 @@ impl<'build> TermBuilder<'build> {
 
     /// Stage one exact signed machine integer.
     ///
-    /// Values in the canonical i61 execution-word range stay inline. Every
+    /// Values in the canonical i60 execution-word range stay inline. Every
     /// other value, including [`i64::MIN`], becomes one normalized resident
     /// bigint descriptor without narrowing or sign reconstruction.
     ///
@@ -1288,7 +1288,7 @@ impl<'build> TermBuilder<'build> {
 
     /// Stage one exact unsigned machine integer.
     ///
-    /// Values in the nonnegative i61 execution-word range stay inline. Larger
+    /// Values in the nonnegative i60 execution-word range stay inline. Larger
     /// values, including [`u64::MAX`], become one normalized positive resident
     /// bigint descriptor without narrowing through `i64`.
     ///

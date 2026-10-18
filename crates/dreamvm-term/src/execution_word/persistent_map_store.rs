@@ -189,9 +189,9 @@ impl fmt::Display for PersistentMapRejection {
                 formatter.write_str("persistent Fragment graph contains an invalid field word")
             }
             Self::NonCanonicalSmallInteger => formatter
-                .write_str("persistent map semantic source exposed a non-i61 small integer"),
+                .write_str("persistent map semantic source exposed a non-i60 small integer"),
             Self::NonCanonicalBoxedInteger => formatter
-                .write_str("persistent map semantic source exposed an i61 integer as a bignum"),
+                .write_str("persistent map semantic source exposed an i60 integer as a bignum"),
             Self::NonFiniteFloat => {
                 formatter.write_str("persistent map semantic source exposed a nonfinite float")
             }
@@ -1005,7 +1005,7 @@ impl CanonicalSmall {
 /// Borrowed canonical boxed-integer semantics from either selected owner.
 ///
 /// Both arms expose one sign and the same little-endian `u64` limb stream.
-/// Construction revalidates the nonempty, high-nonzero, outside-i61 contract
+/// Construction revalidates the nonempty, high-nonzero, outside-i60 contract
 /// before equality or routing can observe the value. This keeps the adapter
 /// allocation-free and prevents source representation from entering key
 /// identity.
@@ -2353,7 +2353,7 @@ where
 fn immediate_value<Object>(immediate: &PortableImmediate) -> SemanticValue<'_, Object> {
     if let Some(value) = immediate.as_small() {
         SemanticValue::Scalar(SemanticScalar::Small(
-            CanonicalSmall::new(value).expect("PortableImmediate small is canonical i61"),
+            CanonicalSmall::new(value).expect("PortableImmediate small is canonical i60"),
         ))
     } else if let Some(atom) = immediate.as_atom() {
         SemanticValue::Scalar(SemanticScalar::Atom(atom.as_str()))

@@ -63,7 +63,7 @@ impl PreparedTermTextArtifactBuild {
         let mut dimensions = current_static_artifact_dimensions(runtime);
         dimensions.product = NativeExecutionProduct::ScopedTermControlAbi30;
         dimensions.schemas =
-            ArtifactSchemaVersions::new(ARTIFACT_MANIFEST_ENCODING_VERSION, 4, 1, 1, 2, 2, 2, 2);
+            ArtifactSchemaVersions::new(ARTIFACT_MANIFEST_ENCODING_VERSION, 4, 1, 1, 3, 2, 2, 2);
         let key = PersistentArtifactKey::try_new_scoped_term_control(
             module.metadata.source_identity,
             dimensions,

@@ -3,7 +3,7 @@
 use super::*;
 
 // ---------------------------------------------------------------------------
-// Tier-2 cross-op unboxed lattice (carry raw i61 accumulators across the S3b
+// Tier-2 cross-op unboxed lattice (carry raw i60 accumulators across the S3b
 // self-tail-loop backedge so the body operates on raw values, not tagged Terms)
 // ---------------------------------------------------------------------------
 

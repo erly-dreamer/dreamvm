@@ -285,8 +285,8 @@ const HEADER_PAYLOAD_SHIFT: u32 = HEADER_KIND_SHIFT + HEADER_KIND_BITS;
 const HEADER_PAYLOAD_BITS: u32 = 64 - HEADER_PAYLOAD_SHIFT;
 const FORWARD_PAYLOAD_SHIFT: u32 = CONTROL_CLASS_SHIFT + CONTROL_CLASS_BITS;
 
-const SMALL_MIN: i64 = -(1_i64 << 60);
-const SMALL_MAX: i64 = (1_i64 << 60) - 1;
+const SMALL_MIN: i64 = crate::fixnum::FIXNUM_MIN;
+const SMALL_MAX: i64 = crate::fixnum::FIXNUM_MAX;
 
 /// Largest one-based external owner slot carried by an execution word.
 pub const MAX_EXECUTION_EXTERNAL_OWNER_SLOT: u32 = OWNER_SLOT_MASK as u32;
@@ -456,7 +456,7 @@ impl ExternalReference {
 pub enum DecodedExecutionWord {
     /// Direct address candidate. An owner scope must validate it.
     Direct(DirectReference),
-    /// Signed i61 immediate.
+    /// Signed i60 immediate.
     Small(i64),
     /// Canonical atom registry index.
     Atom(u32),
@@ -492,7 +492,7 @@ impl ExecutionWord {
         Self { raw }
     }
 
-    /// Encode a signed i61 immediate.
+    /// Encode a signed i60 immediate.
     ///
     /// # Errors
     ///
@@ -634,7 +634,10 @@ impl ExecutionWord {
     #[inline(always)]
     fn is_canonical_b5_trace_noop(self) -> bool {
         match self.raw & TAG_MASK {
-            tag if tag == ExecutionPrimaryTag::Small.bits() => true,
+            tag if tag == ExecutionPrimaryTag::Small.bits() => {
+                let value = (self.raw as i64) >> TAG_BITS;
+                (SMALL_MIN..=SMALL_MAX).contains(&value)
+            }
             tag if tag == ExecutionPrimaryTag::Atom.bits() => {
                 self.raw >> TAG_BITS <= MAX_ATOM_INDEX as u64
             }
@@ -686,7 +689,7 @@ pub const fn execution_word_proof() -> ExecutionWordProof {
 }
 
 impl ExecutionWordProof {
-    /// Mint a checked signed i61 immediate.
+    /// Mint a checked signed i60 immediate.
     ///
     /// # Errors
     ///
@@ -888,7 +891,11 @@ fn decode_execution_word(raw: u64) -> Result<DecodedExecutionWord, ExecutionWord
             }))
         }
         tag if tag == ExecutionPrimaryTag::Small.bits() => {
-            Ok(DecodedExecutionWord::Small((raw as i64) >> TAG_BITS))
+            let value = (raw as i64) >> TAG_BITS;
+            if !(SMALL_MIN..=SMALL_MAX).contains(&value) {
+                return Err(ExecutionWordError::SmallOutOfRange(value));
+            }
+            Ok(DecodedExecutionWord::Small(value))
         }
         tag if tag == ExecutionPrimaryTag::Atom.bits() => {
             let index = raw >> TAG_BITS;
@@ -1375,6 +1382,19 @@ mod tests {
             ExecutionWord::small(SMALL_MAX + 1),
             Err(ExecutionWordError::SmallOutOfRange(SMALL_MAX + 1))
         );
+        for value in [
+            SMALL_MIN - 1,
+            SMALL_MAX + 1,
+            -(1_i64 << 60),
+            (1_i64 << 60) - 1,
+        ] {
+            let raw = ((value as u64) << TAG_BITS) | ExecutionPrimaryTag::Small.bits();
+            assert_eq!(
+                ExecutionWord::from_raw(raw),
+                Err(ExecutionWordError::SmallOutOfRange(value))
+            );
+            assert!(!ExecutionWord::from_bits(raw).is_canonical_b5_trace_noop());
+        }
         assert_eq!(
             ExecutionWord::from_raw(
                 ((u64::from(MAX_ATOM_INDEX) + 1) << TAG_BITS) | ExecutionPrimaryTag::Atom.bits()
@@ -1599,7 +1619,7 @@ mod tests {
         }
 
         #[test]
-        fn every_i61_round_trips(value in SMALL_MIN..=SMALL_MAX) {
+        fn every_i60_round_trips(value in SMALL_MIN..=SMALL_MAX) {
             prop_assert_eq!(
                 ExecutionWord::small(value).unwrap().decode().unwrap(),
                 DecodedExecutionWord::Small(value)

@@ -55,7 +55,7 @@ fn selected_integer<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     value: i64,
 ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
-    if (-(1_i64 << 60)..(1_i64 << 60)).contains(&value) {
+    if (dreamvm_term::fixnum::FIXNUM_MIN..=dreamvm_term::fixnum::FIXNUM_MAX).contains(&value) {
         builder.small(value)
     } else {
         builder.bigint(num_bigint::BigInt::from(value))

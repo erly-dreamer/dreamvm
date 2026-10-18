@@ -9662,7 +9662,7 @@ impl RegionSetOwner {
     ///
     /// # Errors
     ///
-    /// Rejects values outside the signed i61 immediate range.
+    /// Rejects values outside the signed i60 immediate range.
     #[doc(hidden)]
     pub fn small_word(&self, value: i64) -> Result<ExecutionWord, ExecutionWordError> {
         let _ = self;

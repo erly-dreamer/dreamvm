@@ -1573,7 +1573,7 @@ pub(super) fn current_static_artifact_dimensions(runtime: RuntimeIdentity) -> Ar
             3,
             1,
             1,
-            1,
+            2,
             1,
             1,
             1,

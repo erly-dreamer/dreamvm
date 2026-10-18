@@ -53,7 +53,7 @@ impl fmt::Display for PortableImmediateRejection {
             Self::BoxedIntegerRequired { value } => {
                 write!(
                     formatter,
-                    "integer {value} does not fit the canonical i61 immediate"
+                    "integer {value} does not fit the canonical i60 immediate"
                 )
             }
         }
@@ -71,7 +71,7 @@ enum PortableImmediateRepr {
 
 /// Closed process-independent immediate admitted by a persistent map root.
 ///
-/// Small integers are limited to the canonical signed 61-bit execution-word
+/// Small integers are limited to the canonical signed 60-bit execution-word
 /// range. Atoms retain their canonical `erly-symbols` identity rather than a
 /// VM-local packed registry index. Nil is the only special value. Boxed terms,
 /// compounds, and the interpreter non-value have no constructor.
@@ -86,7 +86,7 @@ impl PortableImmediate {
     ///
     /// # Errors
     ///
-    /// Rejects an integer outside the signed i61 execution-word range.
+    /// Rejects an integer outside the signed i60 execution-word range.
     pub fn small(value: i64) -> Result<Self, PortableImmediateRejection> {
         if !(SMALL_MIN..=SMALL_MAX).contains(&value) {
             return Err(PortableImmediateRejection::BoxedIntegerRequired { value });
@@ -932,7 +932,7 @@ mod tests {
     }
 
     #[test]
-    fn portable_immediate_is_closed_to_i61_atom_and_nil() {
+    fn portable_immediate_is_closed_to_i60_atom_and_nil() {
         let minimum = PortableImmediate::small(SMALL_MIN).unwrap();
         let maximum = PortableImmediate::small(SMALL_MAX).unwrap();
         assert_eq!(minimum.as_small(), Some(SMALL_MIN));

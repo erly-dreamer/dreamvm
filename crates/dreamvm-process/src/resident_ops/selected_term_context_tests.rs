@@ -34,7 +34,7 @@ fn install_plan(
 }
 
 #[test]
-fn exact_process_term_context_mints_only_i61_immediates() {
+fn exact_process_term_context_mints_only_i60_immediates() {
     let table = ProcessTable::new(Arc::new(AtomTable::default()));
     let identity_domain = table.identity_domain().clone();
     let pid = identity_domain
@@ -60,7 +60,7 @@ fn exact_process_term_context_mints_only_i61_immediates() {
         ] {
             let word = context
                 .small_word(expected)
-                .expect("every signed i61 value is immediate");
+                .expect("every signed i60 value is immediate");
             let mut observed = None;
             context
                 .with_term_ref(word, &mut |term| observed = term.as_small())

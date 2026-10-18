@@ -193,6 +193,12 @@ separately reserved fixed process pool or atom text arena from which to derive
 free-space deductions. Vacant heap words and table capacity therefore do not
 reduce these live-block totals.
 
+`erts_debug:same/2` observes object identity, while `=:=` compares values.
+Integers from `-2^59` through `2^59-1` are immediate Small values. Larger
+integers are boxed, so separately rebuilt equal integers can have different
+object identities. For example, two runtime `binary_to_integer/1` calls on
+`<<"576460752303423488">>` produce equal values and distinct boxed objects.
+
 An embedded runtime returns `error:notsup` unless its adapter proves the actual
 global allocation provider is installed and certifies complete allocation
 contexts for its original VM account. Process inspection or native logical

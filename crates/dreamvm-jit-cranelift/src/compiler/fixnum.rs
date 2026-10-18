@@ -16,7 +16,7 @@ pub(super) enum FixnumOperand {
     /// `+` reads one operand from the frame it saved across the first
     /// recursive call), so it must not fall off to `shim_bif2`.
     YReg(usize),
-    /// A compile-time fixnum literal: its extracted i61 value (no runtime guard).
+    /// A compile-time fixnum literal: its extracted i60 value (no runtime guard).
     LitValue(i64),
 }
 
@@ -42,7 +42,7 @@ pub(super) fn classify_fixnum_operand(op: &Operand) -> Option<FixnumOperand> {
     }
 }
 
-/// Emit the extracted i61 value for one fixnum operand, plus its runtime guard.
+/// Emit the extracted i60 value for one fixnum operand, plus its runtime guard.
 ///
 /// For an X-register, loads the tagged word inline from the slab (base at
 /// `X_REGS_OFFSET`, 8-byte stride), returns the fixnum-tag predicate
@@ -241,18 +241,18 @@ fn record_cmp_success_lower_bound(
 
 /// Emit the fixnum `Add`/`Sub`/`Mul` fast path in place of a `shim_bif2` dispatch.
 ///
-/// Both operands' i61 values are extracted (X-registers loaded + guarded,
+/// Both operands' i60 values are extracted (X-registers loaded + guarded,
 /// literals folded, or -- when the unboxed lattice is active -- taken directly
 /// from the lattice with no load/guard); each X-register guard chains to
 /// `deopt_block` on a miss -- a non-fixnum operand is a *specialization* miss
 /// (e.g. float arithmetic), NOT a BEAM guard failure, so it must re-run the
 /// whole region in the interpreter rather than branch to the BIF fail label.
-/// `Add`/`Sub` are exact in `i64` for two freshly-guarded i61 operands, so no
+/// `Add`/`Sub` are exact in `i64` for two freshly-guarded i60 operands, so no
 /// overflow check is needed when the lattice is INACTIVE; but the lattice
 /// carries raw i64 accumulators across the S3b backedge, so when the lattice is
-/// ACTIVE an operand may have grown beyond i61 and `Add`/`Sub` must detect
+/// ACTIVE an operand may have grown beyond i60 and `Add`/`Sub` must detect
 /// signed i64 overflow and deopt (the interpreter then builds the bignum). `Mul`
-/// can overflow `i64` even for two i61 values, so it always deopts on overflow.
+/// can overflow `i64` even for two i60 values, so it always deopts on overflow.
 /// When the lattice is INACTIVE, `emit_store_int` writes an in-range fixnum
 /// directly over an old fixnum slot and falls back to `shim_store_int` for
 /// bignum promotion or heap-slot replacement, matching `InspectionIntegerOpcode::eval`. When
@@ -310,10 +310,10 @@ pub(super) fn emit_fixnum_arith(
         builder.set_srcloc(sources.beam);
     }
     let r = match op {
-        // For two freshly-guarded i61 operands the sum/difference cannot
+        // For two freshly-guarded i60 operands the sum/difference cannot
         // overflow i64, so NO overflow check is needed when the lattice is
         // INACTIVE. When the lattice is ACTIVE it carries raw i64 accumulators
-        // across the S3b backedge, so an operand may have grown beyond i61 over
+        // across the S3b backedge, so an operand may have grown beyond i60 over
         // iterations; detect signed i64 overflow and deopt so the interpreter
         // builds the bignum (mirrors the Mul overflow-deopt below).
         InspectionIntegerOpcode::Add => {
@@ -336,7 +336,7 @@ pub(super) fn emit_fixnum_arith(
                 }
                 sum
             } else {
-                // Two freshly-guarded i61 operands: the sum is exact in i64.
+                // Two freshly-guarded i60 operands: the sum is exact in i64.
                 builder.ins().iadd(va, vb)
             }
         }
@@ -362,13 +362,13 @@ pub(super) fn emit_fixnum_arith(
                 builder.ins().isub(va, vb)
             }
         }
-        // The product of two i61 values CAN exceed i64. Detect that with the
+        // The product of two i60 values CAN exceed i64. Detect that with the
         // high half (`smulhi`): the low 64 bits are a faithful product iff the
         // high 64 bits equal the sign-extension of the low bits. On overflow,
         // DEOPT -- the interpreter's `InspectionIntegerOpcode::eval` `Mul` takes its `None`
         // (checked_mul overflow) branch and builds the full bignum. On no
         // overflow the i64 product goes to `store_int`, which boxes it as a
-        // fixnum or (for an i61 < p <= i64 product) a bignum, matching eval's
+        // fixnum or (for an i60 < p <= i64 product) a bignum, matching eval's
         // `Some` branch with canonical integer construction.
         InspectionIntegerOpcode::Mul => {
             let lo = builder.ins().imul(va, vb);
@@ -391,9 +391,9 @@ pub(super) fn emit_fixnum_arith(
         }
         // Bitwise band/bor/bxor: NO overflow check. A bitwise op on two i64
         // values never grows beyond i64 (the result's magnitude is bounded by the
-        // operands'), and for two sign-extended i61 operands the result is itself
-        // i61 (bits 60..63 stay uniform), so it is a valid fixnum. When the
-        // lattice is active an operand may sit in (i61, i64] (a prior op that did
+        // operands'), and for two sign-extended i60 operands the result is itself
+        // i60 (bits 59..63 stay uniform), so it is a valid fixnum. When the
+        // lattice is active an operand may sit in (i60, i64] (a prior op that did
         // not overflow i64); `va op vb` on i64 is still the exact two's-complement
         // result and `emit_store_int`/the flush promotes it to a bignum if it
         // exceeds fixnum range -- byte-identical to `InspectionIntegerOpcode::eval`'s
@@ -720,7 +720,7 @@ pub(super) fn emit_fixnum_cmp_bool(
 /// Emit the fixnum comparison-guard fast path (`IsLt`/`IsGe`/integer
 /// `IsEqExact`) in place of a shim call.
 ///
-/// Both operands' i61 values are extracted (X-registers loaded + fixnum-guarded,
+/// Both operands' i60 values are extracted (X-registers loaded + fixnum-guarded,
 /// literals folded); each guard chains to `deopt_block` on a miss. On the
 /// all-fixnum path a native signed `icmp` (`cc`) decides the guard: for two
 /// fixnums BEAM term order IS numeric order, so `SignedLessThan` /

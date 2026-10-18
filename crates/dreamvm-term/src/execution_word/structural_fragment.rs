@@ -302,7 +302,7 @@ pub enum FragmentObjectShape {
     Tuple,
     /// Canonical finite IEEE-754 payload.
     Float,
-    /// Canonical signed magnitude outside the i61 immediate range.
+    /// Canonical signed magnitude outside the i60 immediate range.
     BigInt,
     /// Exact VM-local reference scalar shell.
     Ref,
@@ -2623,7 +2623,7 @@ impl ExecutionWordProof {
     /// Encode one little-endian magnitude limb for a Fragment bignum object.
     ///
     /// The consuming structural scanner checks that the complete limb slice
-    /// is nonempty, has a nonzero high limb, and lies outside canonical i61.
+    /// is nonempty, has a nonzero high limb, and lies outside canonical i60.
     #[must_use]
     pub const fn fragment_bigint_limb(&self, limb: u64) -> FragmentStorageWord {
         FragmentStorageWord::scalar_payload(limb)

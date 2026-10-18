@@ -230,7 +230,7 @@ fn owned_reason_roles_and_exit_envelope_commit_as_one_recipient_transaction() {
                     .with_tuple_element(2, |timestamp| {
                         assert_eq!(timestamp.tuple_arity().unwrap(), Some(3));
                         for (index, expected) in [
-                            RegionSetNumber::Small((1_i64 << 60) - 1),
+                            RegionSetNumber::BigInt(((1_i64 << 60) - 1).into()),
                             RegionSetNumber::BigInt((1_u64 << 60).into()),
                             RegionSetNumber::BigInt(u64::MAX.into()),
                         ]

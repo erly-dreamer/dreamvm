@@ -1671,7 +1671,7 @@ pub(crate) fn validate_integer_instruction(
     }
 }
 
-// Each register already holds a qualified i61 scalar. Exact admitted literals
+// Each register already holds a qualified i60 scalar. Exact admitted literals
 // narrow only this operation's mathematical range; no facts cross CFG edges.
 fn constant_arithmetic_checks(a: &Operand, b: &Operand, subtract: bool) -> (bool, bool) {
     let bounds = |operand: &Operand| match operand {

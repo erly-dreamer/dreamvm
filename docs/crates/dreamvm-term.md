@@ -1,5 +1,16 @@
 # `dreamvm-term`
 
+Canonical Small integers use OTP's signed i60 range, from `-2^59` through
+`2^59-1`. The selected three-bit word encoding retains its physical layout;
+its spare payload range is not admitted as Small. Machine and arbitrary
+integer builders box larger values through the same BigInt transaction.
+Module literals, Fragment imports and persistent map semantics use the same
+canonical boundary. Distinct runtime boxed values retain distinct identity
+for `erts_debug:same/2`. This follows OTP 29.0.5 `erl_term.h` and
+`beam_debug.c`; equal printed or ETF values alone do not prove identity or
+semantic heap costs. Exact cold-object word costs and generation accounting
+remain separate from this admission contract.
+
 The canonical tuple and ordered-atom-map recipe builders accept projected
 values from a fixed source slice. Slice-based callers share the same storage
 and handle validation; native wrappers need no temporary handle or atom-owner

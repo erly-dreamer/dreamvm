@@ -2833,7 +2833,7 @@ fn bigint_small(value: &EtfBigInt) -> Option<i64> {
     };
     i64::try_from(signed)
         .ok()
-        .filter(|value| (-(1_i64 << 60)..=(1_i64 << 60) - 1).contains(value))
+        .filter(|value| (crate::fixnum::FIXNUM_MIN..=crate::fixnum::FIXNUM_MAX).contains(value))
 }
 
 fn activated_roles<Error>(

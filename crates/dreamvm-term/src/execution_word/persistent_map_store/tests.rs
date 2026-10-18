@@ -5756,7 +5756,7 @@ fn nested_fragment_numerics_ignore_source_topology() {
 
 #[test]
 fn boxed_numeric_semantic_boundary_rejects_malformed_sources() {
-    let requires_box = 1_i64 << 60;
+    let requires_box = crate::fixnum::FIXNUM_MAX + 1;
     let malformed_small = IndependentSemanticSource {
         nodes: vec![IndependentNode::Small(requires_box)],
         root: 0,
@@ -7111,8 +7111,8 @@ proptest! {
     #[test]
     fn property_boxed_numeric_semantics_match_independent_source(
         integer in any::<i64>().prop_filter(
-            "integer must require the boxed i61 form",
-            |value| !(-(1_i64 << 60)..=((1_i64 << 60) - 1)).contains(value),
+            "integer must require the boxed i60 form",
+            |value| !(crate::fixnum::FIXNUM_MIN..=crate::fixnum::FIXNUM_MAX).contains(value),
         ),
         float_bits in any::<u64>().prop_filter(
             "float must be a valid finite BEAM value",

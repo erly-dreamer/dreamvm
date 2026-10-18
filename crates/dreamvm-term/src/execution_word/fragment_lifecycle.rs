@@ -4050,7 +4050,7 @@ impl OwnedTerm {
     ///
     /// # Errors
     ///
-    /// Rejects an integer outside the signed i61 immediate range.
+    /// Rejects an integer outside the signed i60 immediate range.
     pub fn portable_small(value: i64) -> Result<Self, PortableImmediateRejection> {
         Ok(Self {
             storage: OwnedTermStorage::Inline(PortableImmediate::small(value)?),
@@ -4637,12 +4637,12 @@ impl DetachedTerm {
     /// # Panics
     ///
     /// Panics only if an internally created detached small no longer satisfies
-    /// the canonical signed i61 invariant.
+    /// the canonical signed i60 invariant.
     pub fn into_owned(self) -> Result<OwnedTerm, OwnedTermPublicationRejection> {
         match self.storage {
             DetachedTermStorage::Inline(DetachedInlineTerm::Small(value)) => {
                 Ok(OwnedTerm::portable_small(value)
-                    .expect("a detached small already satisfies the canonical i61 bound"))
+                    .expect("a detached small already satisfies the canonical i60 bound"))
             }
             DetachedTermStorage::Inline(DetachedInlineTerm::Atom(atom)) => {
                 Ok(OwnedTerm::portable_atom(atom.atom().clone()))

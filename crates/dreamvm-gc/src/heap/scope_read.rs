@@ -233,7 +233,7 @@ impl ProcessTermScope<'_> {
     ///
     /// # Errors
     ///
-    /// Rejects values outside the signed i61 immediate range.
+    /// Rejects values outside the signed i60 immediate range.
     pub fn small(&self, value: i64) -> Result<ExecutionWord, ExecutionWordError> {
         self.heap.region_set.small_word(value)
     }

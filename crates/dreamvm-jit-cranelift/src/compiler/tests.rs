@@ -331,7 +331,7 @@ fn persistent_test_key_for_target(
         source,
         ArtifactDimensions {
             product: NativeExecutionProduct::LegacyOwningAbi12,
-            schemas: ArtifactSchemaVersions::new(1, 3, 1, 1, 1, 1, 1, 1),
+            schemas: ArtifactSchemaVersions::new(1, 3, 1, 1, 2, 1, 1, 1),
             compiler: CompilerIdentity {
                 backend: "cranelift".to_owned(),
                 version: cranelift_object::VERSION.to_owned(),
@@ -3377,6 +3377,44 @@ fn production_seams_revalidate_a_publicly_constructed_closed_schema() {
         error.inner,
         StaticArtifactEmissionErrorInner::Object(ArtifactObjectError::DimensionMismatch {
             kind: ArtifactDimensionKind::LoweringSchema,
+        })
+    ));
+}
+
+#[test]
+fn production_seams_reject_the_prior_small_admission_policy() {
+    let bif_table = BifTable::new();
+    let module = lowered_fixture_module("arith", &bif_table);
+    let current = persistent_test_key(module.metadata.source_identity);
+    let mut dimensions = current.dimensions().clone();
+    let schemas = dimensions.schemas;
+    dimensions.schemas = ArtifactSchemaVersions::new(
+        schemas.manifest(),
+        schemas.lowering(),
+        schemas.helper(),
+        schemas.dispatch(),
+        schemas.admission() - 1,
+        schemas.deopt(),
+        schemas.continuation(),
+        schemas.cost(),
+    );
+    let prior = PersistentArtifactKey::try_new(module.metadata.source_identity, dimensions)
+        .expect("the prior schema is a valid passive key");
+    assert_ne!(prior.digest(), current.digest());
+    let error = emit_static_module_artifact(&module, &prior, &bif_table)
+        .expect_err("old Small guards cannot enter current emission");
+    assert!(matches!(
+        error.inner,
+        StaticArtifactEmissionErrorInner::Object(ArtifactObjectError::DimensionMismatch {
+            kind: ArtifactDimensionKind::AdmissionSchema,
+        })
+    ));
+    let error = project_static_module_aot(&module, &prior, &bif_table)
+        .expect_err("old Small guards cannot enter current projection");
+    assert!(matches!(
+        error.inner,
+        StaticArtifactEmissionErrorInner::Object(ArtifactObjectError::DimensionMismatch {
+            kind: ArtifactDimensionKind::AdmissionSchema,
         })
     ));
 }

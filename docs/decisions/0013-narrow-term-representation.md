@@ -206,7 +206,7 @@ aligned, so the low 3 bits are a primary tag, mirroring OTP's split:
 |------------|------|----------------------------------|
 | `000` | **boxed** | the word, tag masked off, is a `*const BoxHeader` to a heap payload (bignum, float, tuple, map, binary, bitstring, fun, resource, **ref**, match-context). First word of the payload is a header discriminant (OTP's `TAG_PRIMARY_HEADER` boxed-object model). |
 | `001` | **cons** | the word, tag masked off, is a `*const [Term; 2]` (CAR, CDR). Separate tag so list traversal never reads a header word: OTP's `TAG_PRIMARY_LIST`. |
-| `010` | **small int** | bits `[63:3]` are a sign-extended `i61`. Range `[-2^60, 2^60-1]`; out-of-range integers box as `BigInt`, exactly as OTP `IS_SSMALL` does (`erl_arith.c:336`; OTP's own small is `i60`: `SMALL_BITS = 64-4`, `erl_term.h:263`). |
+| `010` | **small int** | bits `[63:3]` carry the sign-extended integer. Canonical admission uses OTP's `i60` range `[-2^59, 2^59-1]`; integers outside it box as `BigInt`. The selected three-bit tag layout leaves spare payload capacity, which is not an additional admitted integer range (`erl_term.h`, `SMALL_BITS` and `MAX_SMALL`). |
 | `011` | **atom** | bits `[63:3]` carry the 24-bit atom table index + 16-bit generation (the existing `AtomIndex.packed` low 40 bits). The canonical `Atom` (`Arc<str>`) is recovered through the atom table: the lossy-reverse direction ADR 0004 documents. |
 | `100` | **pid** | bits `[63:3]` carry `{ node_index:24, serial:16, id:21 }` for a node-local-or-remote pid whose node fits the dense node-index table (see §2). Pids that do not fit fall back to a `000`-boxed `Pid`. |
 | `101` | **port** | bits `[63:3]` carry `{ node_index:24, id:37 }`. Out-of-range ports box. |
@@ -226,7 +226,7 @@ node name atom's table index (§2).
 
 | BEAM value | disposition | why |
 |------------|-------------|-----|
-| small int (`i61`) | **immediate** | the measured fib lever; OTP `_TAG_IMMED1_SMALL` |
+| small int (`i60`) | **immediate** | the measured fib lever; OTP `_TAG_IMMED1_SMALL` |
 | atom | **immediate** (packed index) | OTP `_TAG_IMMED2_ATOM`; index already exists |
 | nil | **immediate** | OTP `_TAG_IMMED2_NIL` |
 | `non_value` sentinel | **immediate** | OTP `THE_NON_VALUE`; never a real BEAM term |
@@ -491,13 +491,15 @@ chunk; this ADR provides the posture decision they were blocked on.)
   `000`-`Pid` fallback). The fallback path must be tested against the
   differential oracle so a boxed pid and an immediate pid for the *same*
   identity compare/print/encode identically.
-- **`i61` small-int range vs OTP's `i60`.** DREAM's immediate small is
-  `i61` (3 tag bits) vs OTP's `i60` (4 tag bits). This is *wider* than
-  OTP, so any integer OTP keeps small, DREAM also keeps small: no
-  divergence (a DREAM small that OTP would bignum still prints/compares/
-  ETF-encodes identically because the value is the same; the small/big
-  boundary is not observable to Erlang). Verified against the oracle on
-  the `2^59..2^61` boundary fixtures.
+- **Canonical Small admission.** The selected three-bit tag has an `i61`
+  payload, but canonical integers use OTP's `i60` Small range. The former
+  claim that wider admission is unobservable is incorrect: two separate
+  runtime conversions of `2^59` produce distinct boxed objects under
+  `erts_debug:same/2`, and boxing contributes to heap-limit accounting.
+  Pinned OTP 29.0.5 `beam_debug.c::erts_debug_same_2` compares the original
+  term words; `erl_term.h` fixes the Small range. Constructors, imports,
+  persistent semantic validation and native result guards share that range.
+  The physical tag layout and audited allocation kernel remain selected.
 
 ## Alternatives considered
 

@@ -235,7 +235,7 @@ impl FragmentReference {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodedFragmentStorageWord {
-    /// Signed i61 immediate.
+    /// Signed i60 immediate.
     Small(i64),
     /// Canonical atom registry index.
     Atom(u32),
@@ -473,7 +473,7 @@ impl FragmentStorageWord {
 }
 
 impl ExecutionWordProof {
-    /// Mint a proof-only Fragment i61 immediate.
+    /// Mint a proof-only Fragment i60 immediate.
     ///
     /// # Errors
     ///
@@ -826,7 +826,7 @@ mod tests {
         }
 
         #[test]
-        fn every_fragment_i61_round_trips(value in SMALL_MIN..=SMALL_MAX) {
+        fn every_fragment_i60_round_trips(value in SMALL_MIN..=SMALL_MAX) {
             prop_assert_eq!(
                 FragmentStorageWord::small(value).unwrap().decode().unwrap(),
                 DecodedFragmentStorageWord::Small(value)
