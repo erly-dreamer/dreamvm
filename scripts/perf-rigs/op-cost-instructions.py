@@ -7,7 +7,12 @@ Each kind runs at N=1000 (startup control) and at a larger N chosen so the
 difference is at least 1.5G user instructions; the per-iteration cost is the
 difference divided by the extra iterations. Counts are `instructions:u`, so the
 result does not depend on host load. Compile the probe first:
-    erlc -o OUTDIR scripts/perf-rigs/op_cost_probe.erl
+    erlc -o OUTDIR scripts/perf-rigs/op_cost_probe.erl scripts/perf-rigs/op_cost_probe_peer.erl
+`remote` is a local call to `id/1`; `remote_self` and `remote_peer` are fully
+qualified calls to this module and to `op_cost_probe_peer`, from a native-candidate
+integer loop. The `trav_*` kinds make the same calls from an interpreter-path
+list traversal, which is where export resolution, rather than the native to
+interpreter boundary, is the cost.
 and run from OUTDIR (or pass -pa through DREAM_PROBE_DIR).
 """
 import os
@@ -17,7 +22,9 @@ import sys
 KINDS = [
     ("add", 2_000_000), ("element", 2_000_000), ("setelement", 200_000),
     ("tuple", 200_000), ("cons", 200_000), ("fun_", 100_000),
-    ("remote", 100_000), ("is_key_int", 50_000), ("get_atom", 50_000),
+    ("remote", 100_000), ("remote_self", 100_000), ("remote_peer", 100_000),
+    ("trav_none", 400_000), ("trav_local", 400_000), ("trav_remote", 400_000),
+    ("trav_peer", 400_000), ("is_key_int", 50_000), ("get_atom", 50_000),
     ("map_put", 20_000), ("length", 50_000), ("reverse8", 20_000),
     ("member8", 50_000), ("binpart", 50_000), ("atom_to_list", 50_000),
     ("ets_lookup", 20_000), ("phash2", 20_000), ("spawn_proc", 500),
