@@ -11,6 +11,7 @@ use tokio::sync::{OwnedMutexGuard, futures::OwnedNotified};
 
 type HalfLoan = Pin<Box<dyn Future<Output = OwnedMutexGuard<Option<OwnedReadHalf>>> + Send>>;
 type Notification = Pin<Box<OwnedNotified>>;
+type ActivePublication = Pin<Box<dyn Future<Output = (Vec<u8>, bool)> + Send>>;
 
 enum InputHalf {
     Acquiring {
@@ -41,31 +42,51 @@ pub enum ClassicTcpInputEvent {
     Error(std::io::Error),
 }
 
+/// Disposition of the same retained input under current active delivery.
+#[doc(hidden)]
+pub enum ClassicTcpActiveOutcome {
+    /// The original passive token still owns these bytes.
+    Passive,
+    /// The active framing/publication pass consumed this input event.
+    Consumed,
+    /// The existing active consumer reached its terminal disposition.
+    Stopped,
+}
+
 /// The original read half and selected event remain behind this same lender.
 /// No callback, token, deadline or delivery mode is copied into it.
 #[doc(hidden)]
 pub struct ClassicTcpInput {
+    resource: dreamvm_resources::Resource<crate::resource::SocketState>,
     inner: SocketInner,
     // Withdraw the selection before lending the actual half to another owner.
     selection: Option<ClassicReadSelection>,
     half: Option<InputHalf>,
     stopped: Notification,
     buffer: Vec<u8>,
+    active_publication: Option<ActivePublication>,
 }
 
 impl ClassicTcpInput {
-    pub(crate) fn prepare(inner: SocketInner) -> Result<Self, ()> {
+    pub(crate) fn prepare(
+        resource: dreamvm_resources::Resource<crate::resource::SocketState>,
+    ) -> Result<Self, ()> {
+        let inner = resource
+            .with_value(crate::resource::SocketState::clone_inner)
+            .map_err(|_| ())?;
         let mut buffer = Vec::new();
         buffer.try_reserve_exact(4096).map_err(|_| ())?;
         buffer.resize(4096, 0);
         let half = Some(InputHalf::acquire(&inner));
         let stopped = Box::pin(inner.shutdown.clone().notified_owned());
         Ok(Self {
+            resource,
             inner,
             selection: None,
             half,
             stopped,
             buffer,
+            active_publication: None,
         })
     }
 
@@ -204,6 +225,55 @@ impl ClassicTcpInput {
         self.selection.is_none() || self.inner.socket_fd.read_admission_pending()
     }
 
+    /// Publish one retained byte event through the original active channel.
+    /// Passive leaves that same event available for its original token.
+    /// No second descriptor attempt occurs while framing or delivery waits.
+    pub fn poll_active_input(
+        &mut self,
+        cx: &mut Context<'_>,
+        length: usize,
+    ) -> Poll<std::io::Result<ClassicTcpActiveOutcome>> {
+        if self.active_publication.is_none() {
+            if self.inner.active_budget.load(Ordering::SeqCst) == 0 {
+                return Poll::Ready(Ok(ClassicTcpActiveOutcome::Passive));
+            }
+            let route = match self.resource.with_value(|state| state.classic_delivery()) {
+                Ok(Some(route)) => route,
+                _ => {
+                    return Poll::Ready(Err(std::io::Error::other(
+                        "classic active input lacks its original delivery route",
+                    )));
+                }
+            };
+            assert!(
+                length <= self.buffer.len(),
+                "initialized original input bytes"
+            );
+            let buffer = std::mem::take(&mut self.buffer);
+            let inner = self.inner.clone();
+            self.active_publication = Some(Box::pin(async move {
+                let alive =
+                    crate::resource::publish_classic_active_input(&inner, &buffer, length, &route)
+                        .await;
+                (buffer, alive)
+            }));
+        }
+        let (buffer, alive) = std::task::ready!(
+            self.active_publication
+                .as_mut()
+                .expect("original active publication")
+                .as_mut()
+                .poll(cx)
+        );
+        self.buffer = buffer;
+        self.active_publication = None;
+        Poll::Ready(Ok(if alive {
+            ClassicTcpActiveOutcome::Consumed
+        } else {
+            ClassicTcpActiveOutcome::Stopped
+        }))
+    }
+
     /// Borrow only initialized bytes reported by this owner's last input.
     ///
     /// # Panics
@@ -235,7 +305,7 @@ impl ClassicPortResource {
         if inner.closed.load(Ordering::Acquire) {
             return Err(());
         }
-        ClassicTcpInput::prepare(inner)
+        ClassicTcpInput::prepare(resource.clone())
     }
 }
 
@@ -273,7 +343,8 @@ mod tests {
         )
         .unwrap();
         let inner = state.clone_inner();
-        let mut source = ClassicTcpInput::prepare(inner.clone()).unwrap();
+        let mut source =
+            ClassicTcpInput::prepare(dreamvm_resources::Resource::new_unregistered(state)).unwrap();
         assert_eq!(source.admit_accept().unwrap(), TcpRole::Listening);
         assert_eq!(source.current_role(), TcpRole::Accepting);
         assert!(source.admission_pending());
@@ -351,7 +422,9 @@ mod tests {
             } else {
                 None
             };
-            let mut source = ClassicTcpInput::prepare(inner.clone()).unwrap();
+            let mut source =
+                ClassicTcpInput::prepare(dreamvm_resources::Resource::new_unregistered(state))
+                    .unwrap();
             assert_eq!(source.admit_accept().unwrap(), TcpRole::Listening);
             if phase != 0 {
                 assert!(

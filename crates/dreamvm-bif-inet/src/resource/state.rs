@@ -234,12 +234,21 @@ impl Default for SoftOpts {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
+pub(crate) struct ClassicActiveDelivery {
+    pub(crate) sender: std::sync::mpsc::Sender<dreamvm_resources::socket_delivery::SocketMessage>,
+    pub(crate) waker: dreamvm_resources::socket_delivery::SocketDeliveryWaker,
+}
+
+#[derive(Clone)]
 enum ActiveOwner {
     // Before read admission, this allocation owns the descriptor's active
     // intent. After admission, the original delivery row owns its mode.
     Unregistered(dreamvm_resources::socket_delivery::ActiveMode),
-    Registered(u64),
+    Registered {
+        id: u64,
+        classic: Option<ClassicActiveDelivery>,
+    },
 }
 
 /// Resource state for a connected TCP socket.
@@ -494,35 +503,57 @@ impl SocketState {
 
     /// Return the active-mode delivery registration id, if a reader is armed.
     pub(crate) fn delivery_id(&self) -> Option<u64> {
-        match *self
+        match &*self
             .active_owner
             .lock()
             .expect("active owner mutex poisoned")
         {
             ActiveOwner::Unregistered(_) => None,
-            ActiveOwner::Registered(id) => Some(id),
+            ActiveOwner::Registered { id, .. } => Some(*id),
         }
     }
 
-    /// Record the active-mode delivery registration id (first arming only).
+    /// The native reader owns its Sender; canonical input lends it here.
     pub(crate) fn set_delivery_id(&self, id: u64) {
         *self
             .active_owner
             .lock()
-            .expect("active owner mutex poisoned") = ActiveOwner::Registered(id);
+            .expect("active owner mutex poisoned") = ActiveOwner::Registered { id, classic: None };
+    }
+
+    pub(crate) fn set_classic_delivery(&self, id: u64, route: ClassicActiveDelivery) {
+        *self
+            .active_owner
+            .lock()
+            .expect("active owner mutex poisoned") = ActiveOwner::Registered {
+            id,
+            classic: Some(route),
+        };
+    }
+
+    pub(crate) fn classic_delivery(&self) -> Option<ClassicActiveDelivery> {
+        match &*self
+            .active_owner
+            .lock()
+            .expect("active owner mutex poisoned")
+        {
+            ActiveOwner::Unregistered(_) => None,
+            ActiveOwner::Registered { classic, .. } => classic.clone(),
+        }
     }
 
     pub(crate) fn active_mode_with(
         &self,
         registered: impl FnOnce(u64) -> Option<dreamvm_resources::socket_delivery::ActiveMode>,
     ) -> dreamvm_resources::socket_delivery::ActiveMode {
-        let owner = *self
+        let owner = self
             .active_owner
             .lock()
-            .expect("active owner mutex poisoned");
+            .expect("active owner mutex poisoned")
+            .clone();
         match owner {
             ActiveOwner::Unregistered(mode) => mode,
-            ActiveOwner::Registered(id) => {
+            ActiveOwner::Registered { id, .. } => {
                 registered(id).unwrap_or(dreamvm_resources::socket_delivery::ActiveMode::Passive)
             }
         }

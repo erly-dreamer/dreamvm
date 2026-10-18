@@ -72,6 +72,18 @@ use reader::drain_active_frames_locked;
 #[cfg(test)]
 use reader::publish_active_terminal;
 pub use reader::{socket_local_addr, socket_peer_addr, spawn_socket_reader};
+pub(crate) async fn publish_classic_active_input(
+    inner: &SocketInner,
+    buffer: &[u8],
+    length: usize,
+    route: &ClassicActiveDelivery,
+) -> bool {
+    let Some(_activity) = reader::admit_active_reader_work(inner).await else {
+        return false;
+    };
+    reader::publish_active_input(inner, Ok(length), buffer, &route.sender, &route.waker).await
+}
+
 use sctp::unsupported_for_sctp;
 pub(crate) use sctp::{SctpDescriptor, SctpPendingConnectReceipt};
 pub(crate) use sendfile::{ClassicSendfileWorkerUnavailable, socket_sendfile_selected};
@@ -112,7 +124,7 @@ pub use setters::{
     not(any(target_os = "linux", target_os = "android"))
 ))]
 pub use setters::{socket_set_priority, socket_set_user_timeout};
-pub(crate) use state::active_budget_for;
+pub(crate) use state::{ClassicActiveDelivery, active_budget_for};
 pub use state::{PacketMode, SocketState, SoftOpts};
 use stats::publish_output_drain;
 pub(crate) use stats::{

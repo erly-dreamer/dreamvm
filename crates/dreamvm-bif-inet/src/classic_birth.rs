@@ -244,11 +244,7 @@ impl ClassicTcpAcceptRequest {
     /// # Errors
     /// Returns the original backing or allocation refusal before host input.
     pub fn prepare_input(&self) -> Result<crate::ClassicTcpInput, ClassicBirthFailure> {
-        let inner = self
-            .listener
-            .with_value(crate::resource::SocketState::clone_inner)
-            .map_err(|_| ClassicBirthFailure::Error(erly_symbols::Atom::known("closed")))?;
-        crate::ClassicTcpInput::prepare(inner)
+        crate::ClassicTcpInput::prepare(self.listener.clone())
             .map_err(|()| ClassicBirthFailure::Raise(ExceptionSpec::SystemLimit))
     }
 

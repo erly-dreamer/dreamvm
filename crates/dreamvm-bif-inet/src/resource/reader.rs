@@ -87,7 +87,6 @@ pub fn spawn_socket_reader(
     waker: dreamvm_resources::socket_delivery::SocketDeliveryWaker,
     handle: &tokio::runtime::Handle,
 ) {
-    use dreamvm_resources::socket_delivery::SocketMessage;
     use tokio::io::AsyncReadExt;
 
     let shutdown = Arc::clone(&inner.shutdown);
@@ -279,91 +278,8 @@ pub fn spawn_socket_reader(
             let Some(_activity) = admit_active_reader_work(&inner).await else {
                 break;
             };
-            match read_result {
-                Ok(0) => {
-                    inner.finish_peer_eof(PeerEofDelivery::ActiveReader);
-                    if publish_active_terminal(&inner, &tx) {
-                        waker.wake();
-                    }
-
-                    // exit_on_close = true (default): also close the write half
-                    // so the full socket goes away, matching OTP's
-                    // `driver_exit` path (`inet_drv.c:12725`).
-                    //
-                    // exit_on_close = false: drop only the read half (we break
-                    // below and `read_half` drops); the write half stays alive
-                    // so the owner can still call gen_tcp:send/2, matching
-                    // OTP's `desc_close_read` path (`inet_drv.c:12727`).
-                    if inner
-                        .exit_on_close
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                        != 0
-                    {
-                        // Take and immediately drop the write half to close it.
-                        let _ = inner.write_half.lock().await.take();
-                    }
-                    break;
-                }
-                Ok(n) => {
-                    // Count the wire bytes read for `inet:getstat` (OTP counts
-                    // at the driver read level, before framing). One read event
-                    // == one `recv_cnt` increment, matching the driver.
-                    inner.stats.record_recv(n);
-                    // Frame the freshly-read bytes the same way passive `recv`
-                    // does, so the active-mode message payload is byte-identical
-                    // to the passive result. The current packet mode is read
-                    // live (a mid-stream `setopts({packet, _})` takes effect on
-                    // the next frame), and framing stops at the active-mode
-                    // budget so any remainder is held raw for a later re-frame.
-                    let outcome = drain_active_frames_locked(&inner, &buf[..n], &tx).await;
-                    if outcome.packet_error {
-                        inner.finish_packet_too_large(IoErrorDelivery::ActiveReader);
-                        let _ = publish_active_terminal(&inner, &tx);
-                        waker.wake();
-                        if inner
-                            .exit_on_close
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                            != 0
-                        {
-                            let _ = inner.write_half.lock().await.take();
-                        }
-                        break;
-                    }
-                    if !outcome.alive {
-                        break; // receiver dropped: socket deregistered.
-                    }
-                    // Wake a parked scheduler so it drains the freshly-framed
-                    // data promptly. One wake per read event covers the whole
-                    // batch of frames pushed above: the scheduler's drain pulls
-                    // every buffered message for the socket in a single pass.
-                    // This is the active-mode delivery wakeup seam -- without it
-                    // a buffered read landing on the reactor thread while the
-                    // scheduler is parked idle (`park_for_io`) waits out the
-                    // bounded re-poll, stalling timing-sensitive `{active, once}`
-                    // protocols (ssh handshakes). Skip the wake when the budget
-                    // was exhausted and nothing was delivered (bytes held raw).
-                    if outcome.delivered {
-                        waker.wake();
-                    }
-                }
-                Err(e) => {
-                    let (e, terminal) =
-                        inner.finish_io_error(IoDirection::Read, e, IoErrorDelivery::ActiveReader);
-                    if terminal {
-                        let _ = publish_active_terminal(&inner, &tx);
-                    } else {
-                        let _ = tx.send(SocketMessage::ErrorThenClosed(crate::classic_error::classic_error_name(&e).to_string()));
-                    }
-                    waker.wake();
-                    if inner
-                        .exit_on_close
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                        != 0
-                    {
-                        let _ = inner.write_half.lock().await.take();
-                    }
-                    break;
-                }
+            if !publish_active_input(&inner, read_result, &buf, &tx, &waker).await {
+                break;
             }
         }
         // An armed `reader_half` drops here and closes the read side. When the
@@ -371,6 +287,107 @@ pub fn spawn_socket_reader(
         // follows the socket resource lifetime instead.
     })),
     });
+}
+
+/// Frame and publish one actual input result through the original delivery row.
+/// Both the native reader and canonical input bank lend this same consumer.
+pub(super) async fn publish_active_input(
+    inner: &SocketInner,
+    read_result: std::io::Result<usize>,
+    buf: &[u8],
+    tx: &std::sync::mpsc::Sender<dreamvm_resources::socket_delivery::SocketMessage>,
+    waker: &dreamvm_resources::socket_delivery::SocketDeliveryWaker,
+) -> bool {
+    use dreamvm_resources::socket_delivery::SocketMessage;
+    match read_result {
+        Ok(0) => {
+            inner.finish_peer_eof(PeerEofDelivery::ActiveReader);
+            if publish_active_terminal(&inner, &tx) {
+                waker.wake();
+            }
+
+            // exit_on_close = true (default): also close the write half
+            // so the full socket goes away, matching OTP's
+            // `driver_exit` path (`inet_drv.c:12725`).
+            //
+            // exit_on_close = false: drop only the read half (we break
+            // below and `read_half` drops); the write half stays alive
+            // so the owner can still call gen_tcp:send/2, matching
+            // OTP's `desc_close_read` path (`inet_drv.c:12727`).
+            if inner
+                .exit_on_close
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0
+            {
+                // Take and immediately drop the write half to close it.
+                let _ = inner.write_half.lock().await.take();
+            }
+            return false;
+        }
+        Ok(n) => {
+            // Count the wire bytes read for `inet:getstat` (OTP counts
+            // at the driver read level, before framing). One read event
+            // == one `recv_cnt` increment, matching the driver.
+            inner.stats.record_recv(n);
+            // Frame the freshly-read bytes the same way passive `recv`
+            // does, so the active-mode message payload is byte-identical
+            // to the passive result. The current packet mode is read
+            // live (a mid-stream `setopts({packet, _})` takes effect on
+            // the next frame), and framing stops at the active-mode
+            // budget so any remainder is held raw for a later re-frame.
+            let outcome = drain_active_frames_locked(&inner, &buf[..n], &tx).await;
+            if outcome.packet_error {
+                inner.finish_packet_too_large(IoErrorDelivery::ActiveReader);
+                let _ = publish_active_terminal(&inner, &tx);
+                waker.wake();
+                if inner
+                    .exit_on_close
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    != 0
+                {
+                    let _ = inner.write_half.lock().await.take();
+                }
+                return false;
+            }
+            if !outcome.alive {
+                return false; // receiver dropped: socket deregistered.
+            }
+            // Wake a parked scheduler so it drains the freshly-framed
+            // data promptly. One wake per read event covers the whole
+            // batch of frames pushed above: the scheduler's drain pulls
+            // every buffered message for the socket in a single pass.
+            // This is the active-mode delivery wakeup seam -- without it
+            // a buffered read landing on the reactor thread while the
+            // scheduler is parked idle (`park_for_io`) waits out the
+            // bounded re-poll, stalling timing-sensitive `{active, once}`
+            // protocols (ssh handshakes). Skip the wake when the budget
+            // was exhausted and nothing was delivered (bytes held raw).
+            if outcome.delivered {
+                waker.wake();
+            }
+        }
+        Err(e) => {
+            let (e, terminal) =
+                inner.finish_io_error(IoDirection::Read, e, IoErrorDelivery::ActiveReader);
+            if terminal {
+                let _ = publish_active_terminal(&inner, &tx);
+            } else {
+                let _ = tx.send(SocketMessage::ErrorThenClosed(
+                    crate::classic_error::classic_error_name(&e).to_string(),
+                ));
+            }
+            waker.wake();
+            if inner
+                .exit_on_close
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0
+            {
+                let _ = inner.write_half.lock().await.take();
+            }
+            return false;
+        }
+    }
+    true
 }
 
 /// The result of one [`drain_active_frames`] pass.

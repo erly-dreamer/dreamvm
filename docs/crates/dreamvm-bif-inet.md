@@ -28,6 +28,14 @@ suffix retains field effects without applying a fresh selection. Intermediate
 active changes cannot manufacture an event when the final mode is unchanged.
 The packet-only buffered trigger, physical first attempt and reply frontier
 remain unfinished with the canonical active delivery and byte consumer.
+The input lender retains its same strong SocketState Resource, whose inner
+state has no bank or lender back-edge. Short resource loans lend the original
+active channel capability before framing awaits; no resource mutex crosses
+suspension. Native and bank publication share the original read-result,
+framing and terminal consumer. The same pending publication owns the lender's
+existing buffer until completion. Canonical channel installation and bank
+eligibility still need the complete producer/consumer join; this preparation
+does not qualify active token delivery or closure.
 Unchanged exclusive owned sockets retain
 their direct registration. Its role transitions use the same role mutex, with
 role before selection and no guard across suspension. A new Listening ACCEPT resets a
