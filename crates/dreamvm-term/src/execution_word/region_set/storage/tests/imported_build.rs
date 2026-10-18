@@ -4212,6 +4212,203 @@ fn production_same_vm_owned_binary_install_preserves_shared_source_and_vheap() {
 }
 
 #[test]
+fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
+    use crate::ResidentPersistentTermStoreVersion;
+    use core::convert::Infallible;
+
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let mut seed = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let tag = builder.small(7)?;
+        let binary = builder.binary(OwnedBinaryBytes::from_vec(vec![0x71; 1024]))?;
+        let tuple = builder.tuple(&[tag, binary])?;
+        builder.select_result(tuple)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, Infallible> { unreachable!("the tuple has no atoms") },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let built = seed
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+    let value = seed
+        .detach_fragment_root_batch(&domain.lease, &[built.exported_root])
+        .unwrap()
+        .fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    seed.close();
+    let version = ResidentPersistentTermStoreVersion::new(domain.vm.clone())
+        .put(OwnedTerm::portable_small(1).unwrap(), value)
+        .unwrap()
+        .into_version()
+        .unwrap();
+    let lookup = || {
+        version
+            .lookup(OwnedTerm::portable_small(1).unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let ordinary = fragments
+        .sealed_tuple(&[42])
+        .0
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![lookup(), lookup(), ordinary],
+        |_| -> Result<AtomIndex, Infallible> { unreachable!("these roots have no atoms") },
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let imported = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let mut roots = imported.exported_roots.into_vec();
+    assert_eq!(roots[0], roots[1]);
+    assert_eq!(
+        owner.scan_binary_vheap(&roots).unwrap(),
+        B5BinaryVHeapScan::default()
+    );
+
+    let (_replacement, release) = version
+        .erase(OwnedTerm::portable_small(1).unwrap())
+        .unwrap()
+        .into_parts();
+    let release = release.unwrap();
+    let before = owner_projection_state(&owner);
+    let original_roots = roots.clone();
+    assert!(matches!(
+        owner.copy_retired_persistent_literals(&domain.lease, &mut roots, &release),
+        Err(RegionSetCollectionRejection::LiteralSourceNotReady)
+    ));
+    release.retire();
+    assert!(matches!(
+        owner.copy_retired_persistent_literals(&domain.lease, &mut roots, &release),
+        Err(RegionSetCollectionRejection::LiteralSourceNotReady)
+    ));
+    assert_eq!(owner_projection_state(&owner), before);
+    assert_eq!(roots, original_roots);
+
+    owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+        .unwrap();
+    let before = owner_projection_state(&owner);
+    let original_roots = roots.clone();
+    for fault in [
+        RelocationFaultPoint::AfterReachability,
+        RelocationFaultPoint::AfterDescriptorRecord(1),
+        RelocationFaultPoint::AfterCandidateValidation,
+        RelocationFaultPoint::BeforeSwap,
+    ] {
+        assert!(
+            owner
+                .copy_retired_persistent_literals_with_faults(
+                    &domain.lease,
+                    &mut roots,
+                    &release,
+                    &RelocationFaultSelector::selected(fault),
+                )
+                .is_err(),
+            "the original relocation fault must refuse at {fault:?}"
+        );
+        assert_eq!(owner_projection_state(&owner), before);
+        assert_eq!(roots, original_roots);
+        assert_eq!(
+            owner.scan_binary_vheap(&roots).unwrap(),
+            B5BinaryVHeapScan::default()
+        );
+    }
+    let copied = owner
+        .copy_retired_persistent_literals(&domain.lease, &mut roots, &release)
+        .unwrap();
+    assert!(!copied.retirement_incident);
+    assert_eq!(roots[0], roots[1]);
+    {
+        let source = LiveB5Source::open(&owner).unwrap();
+        let coordinate = |word: ExecutionWord| {
+            let DecodedExecutionWord::Direct(reference) = word.decode().unwrap() else {
+                panic!("the original tuples and binary retain direct coordinates");
+            };
+            source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .unwrap()
+        };
+        let (space, index, _) = coordinate(roots[0]);
+        assert_eq!(space, DirectSpace::Old);
+        assert_eq!(coordinate(roots[2]).0, DirectSpace::Young);
+        assert_eq!(
+            coordinate(
+                source
+                    .word(space, index + 2)
+                    .unwrap()
+                    .decode_execution()
+                    .unwrap()
+            )
+            .0,
+            DirectSpace::Old
+        );
+        assert_eq!(source.descriptor.young_len, 2);
+        assert_eq!(source.descriptor.young_survivor_words, 2);
+        assert!(
+            source
+                .literal_origins
+                .iter()
+                .all(|entry| { !entry.origin.matches_persistent_source(release.source()) })
+        );
+    }
+    let physical = owner.scan_binary_vheap(&roots).unwrap();
+    assert_eq!(
+        (
+            physical.young_words,
+            physical.old_words,
+            physical.old_leases
+        ),
+        (0, 128, 1)
+    );
+    owner
+        .with_owner_term_ref(roots[0], |value| {
+            assert_eq!(value.tuple_arity().unwrap(), Some(2));
+            assert_eq!(
+                value.with_tuple_element(0, |tag| tag.as_small()).unwrap(),
+                Some(Some(7))
+            );
+            assert_eq!(
+                value
+                    .with_tuple_element(1, |binary| binary.as_binary_bytes().unwrap())
+                    .unwrap(),
+                Some(Some(vec![0x71; 1024]))
+            );
+        })
+        .unwrap();
+    owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+        .unwrap();
+    let physical = owner.scan_binary_vheap(&roots).unwrap();
+    assert_eq!((physical.young_words, physical.old_words), (128, 0));
+    assert_eq!(roots[0], roots[1]);
+    owner.close();
+}
+
+#[test]
 fn persistent_value_import_reuses_binary_origin_through_full_collection() {
     use crate::ResidentPersistentTermStoreVersion;
     use core::convert::Infallible;

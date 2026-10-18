@@ -441,7 +441,7 @@ impl RegionSetOwner {
         })
     }
 
-    fn prepare_stopped_collection_with_admission(
+    pub(super) fn prepare_stopped_collection_with_admission(
         &self,
         lease: Option<&SchedulerTermLease>,
         roots: &[ExecutionWord],

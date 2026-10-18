@@ -10366,6 +10366,21 @@ impl RegionSetOwner {
         roots: &mut [ExecutionWord],
         release: &super::super::persistent_term_store::ResidentPersistentTermRelease,
     ) -> Result<RegionSetLiteralReleaseCommit, RegionSetCollectionRejection> {
+        self.copy_retired_persistent_literals_with_faults(
+            lease,
+            roots,
+            release,
+            &RelocationFaultSelector::default(),
+        )
+    }
+
+    fn copy_retired_persistent_literals_with_faults(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &mut [ExecutionWord],
+        release: &super::super::persistent_term_store::ResidentPersistentTermRelease,
+        faults: &RelocationFaultSelector,
+    ) -> Result<RegionSetLiteralReleaseCommit, RegionSetCollectionRejection> {
         let identity = self
             .root_scan_identity(lease)
             .map_err(RegionSetCollectionRejection::TermDomain)?;
@@ -10392,14 +10407,13 @@ impl RegionSetOwner {
         {
             return Err(RegionSetCollectionRejection::LiteralSourceNotReady);
         }
-        let faults = RelocationFaultSelector::default();
         let trace = match self
             .prepare_stopped_collection_with_admission(
                 Some(lease),
                 roots,
                 B5CollectionMode::Preserve,
                 None,
-                &faults,
+                faults,
                 |_| false,
             )
             .map_err(map_production_collection_rejection)?
@@ -10414,7 +10428,7 @@ impl RegionSetOwner {
                 source,
                 &trace,
                 Some(release.source()),
-                &faults,
+                faults,
             )
             .map_err(map_production_collection_rejection)?;
         let handle = self
