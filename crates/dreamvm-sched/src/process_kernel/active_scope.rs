@@ -10,3 +10,5 @@ mod nif;
 mod port;
 #[cfg(feature = "beam")]
 mod system;
+#[cfg(feature = "beam")]
+mod trace;
