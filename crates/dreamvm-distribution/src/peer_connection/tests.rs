@@ -1881,20 +1881,26 @@ async fn channel_monitor_send_and_rollback_preserve_process_monitors() {
         }) if watcher == &process_watcher && target == &remote_target.to_erly()
     ));
 
-    assert!(!peer
-        .rollback_channel_monitor_p(&channel_ref)
-        .await
-        .expect("an absent channel ref is a no-op"));
-    assert!(!peer
-        .rollback_channel_monitor_p(&process_ref)
-        .await
-        .expect("a process-owned ref is not a channel rollback"));
+    assert!(
+        !peer
+            .rollback_channel_monitor_p(&channel_ref)
+            .await
+            .expect("an absent channel ref is a no-op")
+    );
+    assert!(
+        !peer
+            .rollback_channel_monitor_p(&process_ref)
+            .await
+            .expect("a process-owned ref is not a channel rollback")
+    );
     assert!(peer.local_monitors.contains(&process_ref));
-    assert!(remote
-        .poll_with_timeout(Duration::from_millis(50))
-        .await
-        .expect("poll for an unexpected repeated demonitor")
-        .is_empty());
+    assert!(
+        remote
+            .poll_with_timeout(Duration::from_millis(50))
+            .await
+            .expect("poll for an unexpected repeated demonitor")
+            .is_empty()
+    );
 }
 
 /// The advertised handshake flags must include every bit OTP 26+ marks
