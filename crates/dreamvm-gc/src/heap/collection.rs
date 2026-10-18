@@ -74,6 +74,10 @@ impl core::fmt::Debug for ProcessRegionDeferredCollection {
 /// The sole original collection preparation or its one-use deferred phase.
 #[doc(hidden)]
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "move the original retained plan without another fallible phase-transfer allocation"
+)]
 pub enum ProcessRegionCollectionAdmission {
     Prepare(ProcessRegionCollectionRequest),
     Resume(ProcessRegionDeferredCollection),
@@ -82,6 +86,10 @@ pub enum ProcessRegionCollectionAdmission {
 /// An actual completed collection or the same preparation awaiting admission.
 #[doc(hidden)]
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "move the original retained plan without another fallible phase-transfer allocation"
+)]
 pub enum ProcessRegionCollectionOutcome {
     Completed(RegionSetGcCommit),
     Deferred(ProcessRegionDeferredCollection),

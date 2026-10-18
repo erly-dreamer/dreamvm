@@ -618,7 +618,10 @@ pub(crate) enum PendingSystemTaskGcPhase {
     Max(dreamvm_gc::ProcessRegionDeferredCollection),
     MinorEnd(dreamvm_gc::ProcessRegionDeferredCollection),
     MajorStart(dreamvm_gc::ProcessRegionDeferredCollection),
-    Completed { reductions: u32, retirement_incident: bool },
+    Completed {
+        reductions: u32,
+        retirement_incident: bool,
+    },
     Refused,
     Cancelled,
 }
@@ -636,15 +639,26 @@ impl PendingGc {
         }
     }
     pub(crate) fn post_dispatch(&self) -> Option<&PendingPostDispatchGc> {
-        match self { Self::PostDispatch(pending) => Some(pending), Self::SystemTask(_) => None }
+        match self {
+            Self::PostDispatch(pending) => Some(pending),
+            Self::SystemTask(_) => None,
+        }
     }
     pub(crate) fn post_dispatch_mut(&mut self) -> Option<&mut PendingPostDispatchGc> {
-        match self { Self::PostDispatch(pending) => Some(pending), Self::SystemTask(_) => None }
+        match self {
+            Self::PostDispatch(pending) => Some(pending),
+            Self::SystemTask(_) => None,
+        }
     }
     pub(crate) fn generation(&self) -> dreamvm_process::DirectoryGeneration {
-        match self { Self::PostDispatch(pending) => pending.generation, Self::SystemTask(pending) => pending.generation }
+        match self {
+            Self::PostDispatch(pending) => pending.generation,
+            Self::SystemTask(pending) => pending.generation,
+        }
     }
-    pub(crate) fn trace_mut(&mut self) -> Option<&mut Option<crate::process_kernel::PendingSelectedGcTrace>> {
+    pub(crate) fn trace_mut(
+        &mut self,
+    ) -> Option<&mut Option<crate::process_kernel::PendingSelectedGcTrace>> {
         match self {
             Self::PostDispatch(pending) => match pending.state.as_mut()? {
                 PendingPostDispatchGcState::BeforeCollection { trace, .. } => Some(trace),
@@ -654,13 +668,17 @@ impl PendingGc {
     }
     pub(crate) fn has_trace(&self) -> bool {
         match self {
-            Self::PostDispatch(pending) => matches!(pending.state.as_ref(), Some(PendingPostDispatchGcState::BeforeCollection { trace: Some(_), .. })),
-            Self::SystemTask(pending) => pending.trace.is_some() && !matches!(pending.phase, Some(PendingSystemTaskGcPhase::Cancelled)),
+            Self::PostDispatch(pending) => matches!(
+                pending.state.as_ref(),
+                Some(PendingPostDispatchGcState::BeforeCollection { trace: Some(_), .. })
+            ),
+            Self::SystemTask(pending) => {
+                pending.trace.is_some()
+                    && !matches!(pending.phase, Some(PendingSystemTaskGcPhase::Cancelled))
+            }
         }
     }
 }
-
-
 pub(crate) struct PendingPostDispatchGc {
     pub(crate) generation: dreamvm_process::DirectoryGeneration,
     pub(crate) result: Option<Result<(), InterpError>>,
