@@ -16,7 +16,8 @@
          running_minor_kill_phase/0, running_minor_fallback_phase/0,
          heap_reservation_boundaries/0, heap_reservation_target/2,
          message_fit_boundaries/0, message_fit_target/2,
-         heap_reservation_edges/0, message_fit_send_first_boundaries/0]).
+         heap_reservation_edges/0, message_fit_send_first_boundaries/0,
+         message_fit_strict_boundaries/0, message_fit_strict_target/2]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -678,16 +679,18 @@ message_fit_send_first_boundaries() ->
     [{Count, message_fit_send_first_boundary(Count)} || Count <- [92,93,94,95]].
 
 message_fit_send_first_boundary(Count) ->
+    message_fit_send_first_boundary(Count, message_fit_target, lists:seq(1, 20)).
+
+message_fit_send_first_boundary(Count, Target, Payload) ->
     Parent = self(),
     Tracer = spawn_opt(fun() -> collect_kill_events([]) end,
                        [{min_heap_size, 10000}]),
-    {Pid, Monitor} = spawn_opt(?MODULE, message_fit_target, [Parent, Count],
+    {Pid, Monitor} = spawn_opt(?MODULE, Target, [Parent, Count],
                                [monitor, {min_heap_size, 233}]),
     1 = erlang:trace(Pid, true, [garbage_collection, {tracer, Tracer}]),
     Pid ! go,
     receive ready -> ok after 5000 -> error(message_fit_ready_timeout) end,
     true = erlang:suspend_process(Pid),
-    Payload = lists:seq(1, 20),
     Pid ! Payload,
     {garbage_collection_info, After} = process_info(Pid, garbage_collection_info),
     Barrier = erlang:trace_delivered(Pid),
@@ -717,3 +720,26 @@ message_fit_send_first_boundary(Count) ->
     {heap_size, Occupied} = lists:keyfind(heap_size, 1, After),
     {mbuf_size, FragmentWords} = lists:keyfind(mbuf_size, 1, After),
     {Stack, Occupied - 2 * Count, FragmentWords}.
+
+
+%% A tuple and two copied ten-cell edges require exactly 43 words. The
+%% receiver has 45, 43 and 41 free words after its actual stack and redzone.
+%% The equal-size case must stay fragmented: HEAP_LIMIT requires free > size.
+message_fit_strict_boundaries() ->
+    process_flag(min_heap_size, 100000),
+    true = erlang:garbage_collect(),
+    List = lists:seq(1, 10),
+    [{Count, message_fit_send_first_boundary(Count, message_fit_strict_target,
+                                            {List, List})}
+     || Count <- [91,92,93]].
+
+message_fit_strict_target(Parent, Count) ->
+    receive go -> ok after 5000 -> error(message_fit_go_timeout) end,
+    process_flag(message_queue_data, on_heap),
+    true = erlang:garbage_collect(),
+    Data = lists:seq(1, Count),
+    Parent ! ready,
+    receive stop -> ok after 5000 -> error(message_fit_stop_timeout) end,
+    receive Payload when is_tuple(Payload) ->
+        Parent ! {message_fit_data, self(), Data, Payload}
+    after 5000 -> error(message_fit_payload_timeout) end.
