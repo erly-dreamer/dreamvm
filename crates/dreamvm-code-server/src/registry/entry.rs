@@ -302,7 +302,7 @@ impl ModuleEntry {
     /// retain or execute it.
     #[must_use]
     pub fn old_module(&self) -> Option<&ActivatedExecutionModule> {
-        self.old.as_ref().map(|old| old.module.as_ref())
+        self.old.as_ref().map(|old| old.module().as_ref())
     }
 
     /// Each callable record names exactly the generation in its own slot.
@@ -317,12 +317,6 @@ impl ModuleEntry {
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, &record.module))),
             "the current callable record must name the current generation"
-        );
-        debug_assert!(
-            self.old
-                .as_ref()
-                .is_none_or(|old| Arc::ptr_eq(&old.module, &old.callable.record().module)),
-            "the old callable record must name the old generation"
         );
     }
 
@@ -351,8 +345,11 @@ impl ModuleEntry {
         {
             record.abandon_prepared();
         }
+        debug_assert!(
+            Arc::ptr_eq(&module, &callable.module),
+            "the current callable record must name the current generation"
+        );
         self.old = Some(OldGeneration {
-            module,
             // A demoted module keeps running the generation it was demoted
             // from, so its callable authority follows the module to `old`
             // rather than closing.
@@ -397,7 +394,8 @@ impl ModuleEntry {
 /// `callable` out and back in place.
 #[derive(Debug)]
 pub(super) struct OldGeneration {
-    pub(super) module: Arc<ActivatedExecutionModule>,
+    /// Authority over the exact code of this generation; the record names the
+    /// activated module itself.
     pub(super) callable: CallableOldGeneration,
     pub(super) info: LoadedModuleInfo,
     /// The loaded-from filename recorded for this generation.
@@ -414,6 +412,10 @@ pub(super) struct OldGeneration {
 }
 
 impl OldGeneration {
+    pub(super) fn module(&self) -> &Arc<ActivatedExecutionModule> {
+        &self.callable.record().module
+    }
+
     /// A rejected on-load candidate occupying the old lane for hard purge.
     pub(super) fn failed_on_load(
         pending: PendingModule,
@@ -432,8 +434,8 @@ impl OldGeneration {
         debug_assert_eq!(on_load, Some(PendingOnLoadState::FailedAwaitingPurge));
         debug_assert_eq!(callable.identity.generation, generation);
         debug_assert!(Arc::ptr_eq(&callable.module, &module));
+        drop(module);
         Self {
-            module,
             callable: CallableOldGeneration::PurgePending {
                 record: callable,
                 attempt,
@@ -450,7 +452,6 @@ impl OldGeneration {
     /// The pending candidate this lane held before its purge was aborted.
     pub(super) fn into_failed_candidate(self) -> PendingModule {
         let Self {
-            module,
             callable,
             info,
             source_path,
@@ -465,9 +466,8 @@ impl OldGeneration {
         let CallableOldGeneration::Old(record) = callable else {
             unreachable!("an aborted failed candidate is reopened before it returns to pending")
         };
-        debug_assert!(Arc::ptr_eq(&module, &record.module));
         PendingModule {
-            module,
+            module: Arc::clone(&record.module),
             generation: record.identity.generation,
             callable: record,
             info,
@@ -481,7 +481,6 @@ impl OldGeneration {
     /// drop its code.
     pub(super) fn retire(self, resolution: CallablePurgeResolution) {
         let Self {
-            module,
             callable,
             info,
             source_path,
@@ -489,7 +488,7 @@ impl OldGeneration {
             native_generation_record,
             native_generation,
         } = self;
-        drop((module, info, source_path));
+        drop((info, source_path));
         match callable {
             CallableOldGeneration::PurgePending {
                 record, control, ..
@@ -749,7 +748,7 @@ impl CodeServer {
         if entry
             .old
             .as_ref()
-            .is_some_and(|old| std::ptr::eq(old.module.as_ref(), caller))
+            .is_some_and(|old| std::ptr::eq(old.module().as_ref(), caller))
         {
             return Ok(ModuleNifLoadResult::OldCode);
         }
@@ -1006,7 +1005,7 @@ impl CodeServer {
         } else if entry
             .old
             .as_ref()
-            .is_some_and(|old| std::ptr::eq(old.module.as_ref(), module))
+            .is_some_and(|old| std::ptr::eq(old.module().as_ref(), module))
         {
             entry.old.as_ref().and_then(|old| old.nif.as_ref())
         } else if entry

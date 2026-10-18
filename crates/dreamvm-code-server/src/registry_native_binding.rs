@@ -157,9 +157,6 @@ impl CodeServer {
                     }
                 }
             }
-            if !Arc::ptr_eq(&old.module, &callable.module) {
-                return Err(Error::ForeignGeneration);
-            }
             (
                 ModuleGeneration::Old,
                 old.native_generation.as_ref().ok_or(Error::Unsealed)?,

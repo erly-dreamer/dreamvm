@@ -1014,7 +1014,6 @@ impl CodeServer {
         // now being withdrawn.
         entry.callable = None;
         let OldGeneration {
-            module,
             callable,
             info,
             source_path,
@@ -1022,8 +1021,9 @@ impl CodeServer {
             native_generation_record,
             native_generation,
         } = old;
-        entry.curr = Some(module);
-        entry.callable = Some(callable.restore_to_current());
+        let record = callable.restore_to_current();
+        entry.curr = Some(Arc::clone(&record.module));
+        entry.callable = Some(record);
         entry.info = Some(info);
         entry.source_path = source_path;
         entry.nif = nif;
@@ -1075,7 +1075,7 @@ impl CodeServer {
         }
         Some(OldCodeScanIdentity {
             identity: self.modules.get(name)?.old_callable()?.record().identity,
-            module: Arc::clone(&self.modules.get(name)?.old.as_ref()?.module),
+            module: Arc::clone(self.modules.get(name)?.old.as_ref()?.module()),
         })
     }
 
@@ -1364,7 +1364,7 @@ impl CodeServer {
                     .then_some(entry.old.as_ref())
                     .flatten()
                     .map(|old| {
-                        (old.module.module().instructions.len() * std::mem::size_of::<usize>())
+                        (old.module().module().instructions.len() * std::mem::size_of::<usize>())
                             as u64
                     });
             out.push(ModuleSnapshot {
