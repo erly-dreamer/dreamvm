@@ -70,6 +70,18 @@ depths() ->
         {current_stacktrace, SelfZero} = process_info(self(), current_stacktrace),
         {backtrace, BacktraceZero} = process_info(B, backtrace),
         true = is_binary(BacktraceZero) andalso byte_size(BacktraceZero) > 0,
+        [{backtrace, MixedBacktraceFirst},
+         {current_stacktrace, MixedStackFirstTrace}] =
+            process_info(B, [backtrace, current_stacktrace]),
+        true = is_binary(MixedBacktraceFirst) andalso
+               byte_size(MixedBacktraceFirst) > 0,
+        [] = MixedStackFirstTrace,
+        [{current_stacktrace, MixedBacktraceSecondTrace},
+         {backtrace, MixedBacktraceSecond}] =
+            process_info(B, [current_stacktrace, backtrace]),
+        true = is_binary(MixedBacktraceSecond) andalso
+               byte_size(MixedBacktraceSecond) > 0,
+        [] = MixedBacktraceSecondTrace,
         0 = erlang:system_flag(backtrace_depth, 1),
         {current_stacktrace, One} = process_info(B, current_stacktrace),
         {current_stacktrace, SelfOne} = process_info(self(), current_stacktrace),

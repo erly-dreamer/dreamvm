@@ -57,6 +57,81 @@ const TARGET_HOME: usize = 1;
 const DRIVE_BUDGET: usize = 4_000;
 const FIXTURE: &str = "process_info_selected_transport";
 
+#[test]
+fn snapshot_stack_capture_matches_pinned_otp() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .expect("the pinned OTP installation is available");
+    otp.require_canonical_beam()
+        .expect("the process-info oracle must be C BEAM");
+    let erl = otp.executable("erl").expect("pinned erl executable");
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
+    let eval = format!(
+        r#"
+        {{module,process_info_selected_transport}} = code:load_abs("{}"),
+        Parent = self(),
+        Target = spawn(process_info_selected_transport, snapshot_stack_target,
+                       [Parent, 0]),
+        receive {{snapshot_ready, Target, []}} -> ok
+        after 5000 -> erlang:error(snapshot_ready_timeout) end,
+        {{current_stacktrace, Stack}} = erlang:process_info(Target, current_stacktrace),
+        {{backtrace, Backtrace}} = erlang:process_info(Target, backtrace),
+        Expected = [
+            {{process_info_selected_transport, snapshot_target_loop, 2}},
+            {{process_info_selected_transport, snapshot_capture_7, 2}},
+            {{process_info_selected_transport, snapshot_capture_6, 2}},
+            {{process_info_selected_transport, snapshot_capture_5, 2}},
+            {{process_info_selected_transport, snapshot_capture_4, 2}},
+            {{process_info_selected_transport, snapshot_capture_3, 2}},
+            {{process_info_selected_transport, snapshot_capture_2, 2}},
+            {{process_info_selected_transport, snapshot_capture_1, 2}}
+        ],
+        Expected = [{{M, F, A}} || {{M, F, A, _}} <- Stack],
+        true = lists:all(
+            fun(Marker) -> binary:match(Backtrace, Marker) =/= nomatch end,
+            [<<"process_info_selected_transport:snapshot_target_loop/2">>,
+             <<"process_info_selected_transport:snapshot_capture_1/2">>,
+             <<"process_info_selected_transport:snapshot_capture_2/2">>,
+             <<"process_info_selected_transport:snapshot_capture_3/2">>,
+             <<"process_info_selected_transport:snapshot_capture_4/2">>,
+             <<"process_info_selected_transport:snapshot_capture_5/2">>,
+             <<"process_info_selected_transport:snapshot_capture_6/2">>,
+             <<"process_info_selected_transport:snapshot_capture_7/2">>]),
+        Target ! {{snapshot_stop, Parent}},
+        receive {{snapshot_stopped, Target}} -> ok
+        after 5000 -> erlang:error(snapshot_stop_timeout) end,
+        io:format("F20_OTP_CAPTURE_PASS~n"),
+        halt(0).
+        "#,
+        fixture.display(),
+    );
+    let output = Command::new("timeout")
+        .arg("30s")
+        .arg(erl)
+        .args([
+            "-noinput",
+            "-noshell",
+            "-boot",
+            "no_dot_erlang",
+            "+S",
+            "1:1",
+            "-eval",
+        ])
+        .arg(eval)
+        .env_remove("ERL_FLAGS")
+        .env_remove("ERL_AFLAGS")
+        .output()
+        .expect("run pinned OTP selected process-info probe");
+    assert!(
+        output.status.success(),
+        "pinned OTP selected process-info probe failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert_eq!(
+        output.stdout, b"F20_OTP_CAPTURE_PASS\n",
+        "OTP probe must validate the exact frame chain and all backtrace markers"
+    );
+}
+
 type LocalPidKey = (u32, u32);
 type Placement = Arc<Mutex<HashMap<LocalPidKey, usize>>>;
 

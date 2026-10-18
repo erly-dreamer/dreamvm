@@ -19,6 +19,8 @@ selected-call-trace-and-or-bench = []
 resident-stacktrace-capture-bench = []
 # Shared owning-Harness consumer for real closure term_to_binary work.
 selected-etf-fun-env-index-consumer = []
+# Private default-off capture selection candidate for real process-info consumers.
+selected-introspect-demand-capture = []
 # Private consumer wiring for the owning backend's scoped term component.
 # This admits no invocation without its exact ready sealed artifact.
 scoped-term-control-jit = []

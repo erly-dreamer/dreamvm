@@ -79,12 +79,18 @@ user raises therefore have no caller at a root native entry, while a genuine
 BIF failure retains its own frame. Real BEAM callback frames remain unchanged.
 
 Selected execution snapshots read the current canonical VM backtrace depth at
-both running and parked target owners. The existing call-stack walk captures
-that bounded frame prefix, including an empty current stacktrace at depth zero
-and configured depths above the default. The textual backtrace retains its
-independent existing diagnostic prefix. No new snapshot owner or process-local
-depth cache is introduced. OTP's `erl_bif_info.c::current_stacktrace` supplies
-the configured `erts_backtrace_depth` to its frame builder.
+both running and parked target owners. The ordinary path captures the bounded
+frame prefix and independent textual backtrace prefix, including an empty
+current stacktrace at depth zero and configured depths above the default. The
+private default-off `selected-introspect-demand-capture` candidate selects
+execution capture from the already parsed keys: scalar-only requests still
+validate their dispatch owner but skip frame reservation, call-stack walking
+and backtrace formatting; requested nonzero stacktraces and backtraces retain
+the same frame cap and projections. Depth-zero stacktraces remain empty, while
+a simultaneously requested backtrace still captures its prefix. No new
+snapshot owner or process-local depth cache is introduced. OTP's
+`erl_bif_info.c::current_stacktrace` supplies the configured
+`erts_backtrace_depth` to its frame builder.
 
 Selected dictionary introspection shares one preparation helper between BEAM
 and native execution homes. It pins original dictionary words under the same

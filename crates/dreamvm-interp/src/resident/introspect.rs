@@ -801,92 +801,226 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         sensitive: bool,
         backtrace_depth: usize,
     ) -> Result<SelectedIntrospectExecutionSnapshot, ResidentStatelessBifFailure> {
-        let current_module = self
-            .dispatch_module
-            .as_ref()
-            .map(ExecutionModuleOwner::dispatch_borrow)
-            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        let current = if self.hibernate_park == Some(HibernateParkKind::Mfa) {
-            Some((
-                erly_symbols::Atom::known("erlang"),
-                erly_symbols::Atom::known("hibernate"),
-                3,
-            ))
-        } else {
-            current_module.function_at_ip(self.ip).map(|function| {
-                (
-                    current_module.atom(current_module.name).atom().clone(),
-                    current_module.atom(function.name).atom().clone(),
-                    function.arity,
-                )
-            })
-        };
-        // The textual diagnostic keeps its existing independent prefix.
-        // Current-stacktrace frames honor the current VM-wide depth, even
-        // when it exceeds the default or requests an empty frame list.
-        let cap = backtrace_depth.max(dreamvm_error::DEFAULT_BACKTRACE_SIZE);
-        let mut frames = Vec::new();
-        frames
-            .try_reserve_exact(cap)
-            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-        if self.hibernate_park != Some(HibernateParkKind::Mfa)
-            && let Some(frame) = current.clone()
-        {
-            frames.push(frame);
-        }
-        let mut active_module = None;
-        for frame in self.call_stack.iter().rev().take(
-            if self.hibernate_park == Some(HibernateParkKind::Mfa) {
-                0
+        #[cfg(not(feature = "selected-introspect-demand-capture"))]
+        let (current, frames, backtrace) = {
+            let current_module = self
+                .dispatch_module
+                .as_ref()
+                .map(ExecutionModuleOwner::dispatch_borrow)
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            let current = if self.hibernate_park == Some(HibernateParkKind::Mfa) {
+                Some((
+                    erly_symbols::Atom::known("erlang"),
+                    erly_symbols::Atom::known("hibernate"),
+                    3,
+                ))
             } else {
-                usize::MAX
-            },
-        ) {
-            if frames.len() == cap {
-                break;
-            }
-            let module = match &frame.return_module {
-                Some(owner) => {
-                    active_module = Some(owner.dispatch_borrow());
-                    active_module
-                        .as_ref()
-                        .expect("a return owner was installed")
-                }
-                None => active_module.as_ref().unwrap_or(&current_module),
+                current_module.function_at_ip(self.ip).map(|function| {
+                    (
+                        current_module.atom(current_module.name).atom().clone(),
+                        current_module.atom(function.name).atom().clone(),
+                        function.arity,
+                    )
+                })
             };
-            if let Some(function) = module.function_at_ip(frame.return_ip) {
-                frames.push((
-                    module.atom(module.name).atom().clone(),
-                    module.atom(function.name).atom().clone(),
-                    function.arity,
-                ));
+            // The textual diagnostic keeps its existing independent prefix.
+            // Current-stacktrace frames honor the current VM-wide depth, even
+            // when it exceeds the default or requests an empty frame list.
+            let cap = backtrace_depth.max(dreamvm_error::DEFAULT_BACKTRACE_SIZE);
+            let mut frames = Vec::new();
+            frames
+                .try_reserve_exact(cap)
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            if self.hibernate_park != Some(HibernateParkKind::Mfa)
+                && let Some(frame) = current.clone()
+            {
+                frames.push(frame);
             }
-        }
-        let mut backtrace = Vec::new();
-        for (module, function, arity) in frames.iter().take(dreamvm_error::DEFAULT_BACKTRACE_SIZE) {
-            use std::io::Write;
-            writeln!(
-                &mut backtrace,
-                "{}:{}/{}",
-                module.as_str(),
-                function.as_str(),
-                arity
-            )
-            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-        }
+            let mut active_module = None;
+            for frame in self.call_stack.iter().rev().take(
+                if self.hibernate_park == Some(HibernateParkKind::Mfa) {
+                    0
+                } else {
+                    usize::MAX
+                },
+            ) {
+                if frames.len() == cap {
+                    break;
+                }
+                let module = match &frame.return_module {
+                    Some(owner) => {
+                        active_module = Some(owner.dispatch_borrow());
+                        active_module
+                            .as_ref()
+                            .expect("a return owner was installed")
+                    }
+                    None => active_module.as_ref().unwrap_or(&current_module),
+                };
+                if let Some(function) = module.function_at_ip(frame.return_ip) {
+                    frames.push((
+                        module.atom(module.name).atom().clone(),
+                        module.atom(function.name).atom().clone(),
+                        function.arity,
+                    ));
+                }
+            }
+            let mut backtrace = Vec::new();
+            for (module, function, arity) in frames.iter().take(dreamvm_error::DEFAULT_BACKTRACE_SIZE) {
+                use std::io::Write;
+                writeln!(
+                    &mut backtrace,
+                    "{}:{}/{}",
+                    module.as_str(),
+                    function.as_str(),
+                    arity
+                )
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            }
 
-        normalize_captured_boot_tail(
-            &mut frames,
-            cap,
-            |(module, function, arity), expected_module, expected_function, expected_arity| {
-                module.as_str() == expected_module
-                    && function.as_str() == expected_function
-                    && i64::from(*arity) == expected_arity
-            },
-            |function, arity| (Atom::known("init"), Atom::known(function), arity as u32),
-        );
+            normalize_captured_boot_tail(
+                &mut frames,
+                cap,
+                |(module, function, arity), expected_module, expected_function, expected_arity| {
+                    module.as_str() == expected_module
+                        && function.as_str() == expected_function
+                        && i64::from(*arity) == expected_arity
+                },
+                |function, arity| (Atom::known("init"), Atom::known(function), arity as u32),
+            );
 
-        frames.truncate(backtrace_depth);
+            frames.truncate(backtrace_depth);
+            (current, frames, backtrace)
+        };
+        #[cfg(feature = "selected-introspect-demand-capture")]
+        let (current, frames, backtrace) = {
+            let (mut wants_current, mut wants_stacktrace, mut wants_backtrace) =
+                (false, false, false);
+            for key in &parsed.keys {
+                let SelectedIntrospectParsedKey::Atom(name) = key else {
+                    continue;
+                };
+                match name.as_str() {
+                    "current_function" | "current_location" => wants_current = true,
+                    "current_stacktrace" => wants_stacktrace = true,
+                    "backtrace" => wants_backtrace = true,
+                    _ => {}
+                }
+            }
+            let capture_frames = wants_backtrace || (wants_stacktrace && backtrace_depth != 0);
+            let current_needed = wants_current || capture_frames;
+
+            let current_module = self
+                .dispatch_module
+                .as_ref()
+                .map(ExecutionModuleOwner::dispatch_borrow)
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            let current = if current_needed {
+                if self.hibernate_park == Some(HibernateParkKind::Mfa) {
+                    Some((
+                        erly_symbols::Atom::known("erlang"),
+                        erly_symbols::Atom::known("hibernate"),
+                        3,
+                    ))
+                } else {
+                    current_module.function_at_ip(self.ip).map(|function| {
+                        (
+                            current_module.atom(current_module.name).atom().clone(),
+                            current_module.atom(function.name).atom().clone(),
+                            function.arity,
+                        )
+                    })
+                }
+            } else {
+                None
+            };
+
+            let cap = if capture_frames {
+                backtrace_depth.max(dreamvm_error::DEFAULT_BACKTRACE_SIZE)
+            } else {
+                0
+            };
+            let mut captured_frames = Vec::new();
+            if capture_frames {
+                captured_frames
+                    .try_reserve_exact(cap)
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                if self.hibernate_park != Some(HibernateParkKind::Mfa)
+                    && let Some(frame) = current.clone()
+                {
+                    captured_frames.push(frame);
+                }
+                let mut active_module = None;
+                for frame in self.call_stack.iter().rev().take(
+                    if self.hibernate_park == Some(HibernateParkKind::Mfa) {
+                        0
+                    } else {
+                        usize::MAX
+                    },
+                ) {
+                    if captured_frames.len() == cap {
+                        break;
+                    }
+                    let module = match &frame.return_module {
+                        Some(owner) => {
+                            active_module = Some(owner.dispatch_borrow());
+                            active_module
+                                .as_ref()
+                                .expect("a return owner was installed")
+                        }
+                        None => active_module.as_ref().unwrap_or(&current_module),
+                    };
+                    if let Some(function) = module.function_at_ip(frame.return_ip) {
+                        captured_frames.push((
+                            module.atom(module.name).atom().clone(),
+                            module.atom(function.name).atom().clone(),
+                            function.arity,
+                        ));
+                    }
+                }
+            }
+
+            // Build the textual prefix before boot-tail normalization, exactly
+            // as the existing backtrace projection does.
+            let mut backtrace = Vec::new();
+            if wants_backtrace {
+                for (module, function, arity) in captured_frames
+                    .iter()
+                    .take(dreamvm_error::DEFAULT_BACKTRACE_SIZE)
+                {
+                    use std::io::Write;
+                    writeln!(
+                        &mut backtrace,
+                        "{}:{}/{}",
+                        module.as_str(),
+                        function.as_str(),
+                        arity
+                    )
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                }
+            }
+
+            let frames = if wants_stacktrace {
+                if backtrace_depth != 0 {
+                    normalize_captured_boot_tail(
+                        &mut captured_frames,
+                        cap,
+                        |(module, function, arity), expected_module, expected_function, expected_arity| {
+                            module.as_str() == expected_module
+                                && function.as_str() == expected_function
+                                && i64::from(*arity) == expected_arity
+                        },
+                        |function, arity| {
+                            (Atom::known("init"), Atom::known(function), arity as u32)
+                        },
+                    );
+                }
+                captured_frames.truncate(backtrace_depth);
+                captured_frames
+            } else {
+                Vec::new()
+            };
+            (current, frames, backtrace)
+        };
         let dictionary =
             prepare_process_dictionary_introspection(&self.pdict, scope, parsed, pins, sensitive)?;
         Ok(SelectedIntrospectExecutionSnapshot {

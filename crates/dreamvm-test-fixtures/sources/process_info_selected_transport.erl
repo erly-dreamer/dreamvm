@@ -44,7 +44,8 @@
          request_then_kill/3, kill_then_request/3, hibernated_target/1,
          hibernated_target_resume/1, suspend_then_probe/3,
          sensitive_target/1, gc_requester/1, await_one/0,
-         snapshot_target/2, snapshot_peer/1, snapshot_mark/1, snapshot_queries/4]).
+         snapshot_target/2, snapshot_stack_target/2,
+         snapshot_peer/1, snapshot_mark/1, snapshot_queries/4]).
 
 target(ReadyTo) ->
     ReadyTo ! {target_ready, self()},
@@ -164,6 +165,15 @@ await_one() ->
 %% BEAM processes; the Rust driver supplies only placement, ordinary service,
 %% phase bounds and terminal validation. Monitor references never leave the VM.
 snapshot_target(Caller, Population) ->
+    snapshot_target_start(Caller, Population, false).
+
+%% The four F20 consumer rows use the same actual waiting target, but retain a
+%% known non-tail call chain while it is parked. The scalar status row can
+%% therefore prove that a request which asks for no frames does not need them.
+snapshot_stack_target(Caller, Population) ->
+    snapshot_target_start(Caller, Population, true).
+
+snapshot_target_start(Caller, Population, CaptureStack) ->
     true = group_leader(self(), self()),
     put(snapshot_payload, {graph, [1,2,3,4,5,6,7,8]}),
     Target = self(),
@@ -177,7 +187,10 @@ snapshot_target(Caller, Population) ->
     Caller ! {snapshot_ready, Target, Peers},
     0 = process_flag(save_calls, Population),
     snapshot_fill_history(Peers),
-    snapshot_target_loop(Caller, Pairs).
+    case CaptureStack of
+        true -> snapshot_capture_1(Caller, Pairs);
+        false -> snapshot_target_loop(Caller, Pairs)
+    end.
 
 snapshot_start_peers(0, _Target, Acc) -> lists:reverse(Acc);
 snapshot_start_peers(Left, Target, Acc) ->
@@ -209,6 +222,43 @@ snapshot_fill_history([_Peer | Rest]) ->
     snapshot_fill_history(Rest).
 
 snapshot_mark(Value) -> Value.
+
+%% The result-dependent dictionary write prevents tail-call elimination. It runs
+%% only after the controller releases the stopped target for teardown.
+snapshot_capture_1(Caller, Pairs) ->
+    Result = snapshot_capture_2(Caller, Pairs),
+    put(snapshot_capture_unwind, 1),
+    Result.
+
+snapshot_capture_2(Caller, Pairs) ->
+    Result = snapshot_capture_3(Caller, Pairs),
+    put(snapshot_capture_unwind, 2),
+    Result.
+
+snapshot_capture_3(Caller, Pairs) ->
+    Result = snapshot_capture_4(Caller, Pairs),
+    put(snapshot_capture_unwind, 3),
+    Result.
+
+snapshot_capture_4(Caller, Pairs) ->
+    Result = snapshot_capture_5(Caller, Pairs),
+    put(snapshot_capture_unwind, 4),
+    Result.
+
+snapshot_capture_5(Caller, Pairs) ->
+    Result = snapshot_capture_6(Caller, Pairs),
+    put(snapshot_capture_unwind, 5),
+    Result.
+
+snapshot_capture_6(Caller, Pairs) ->
+    Result = snapshot_capture_7(Caller, Pairs),
+    put(snapshot_capture_unwind, 6),
+    Result.
+
+snapshot_capture_7(Caller, Pairs) ->
+    Result = snapshot_target_loop(Caller, Pairs),
+    put(snapshot_capture_unwind, 7),
+    Result.
 
 snapshot_target_loop(Caller, Pairs) ->
     receive
@@ -290,6 +340,10 @@ snapshot_validate_value(_Target, _Peers, dictionary, Value) ->
     Value =:= [{snapshot_payload, {graph, [1,2,3,4,5,6,7,8]}}];
 snapshot_validate_value(_Target, _Peers, current_function, Value) ->
     Value =:= {?MODULE, snapshot_target_loop, 2};
+snapshot_validate_value(_Target, _Peers, current_stacktrace, Value) ->
+    snapshot_capture_stacktrace(Value);
+snapshot_validate_value(_Target, _Peers, backtrace, Value) when is_binary(Value) ->
+    snapshot_capture_backtrace(Value);
 snapshot_validate_value(_Target, _Peers, initial_call, Value) ->
     Value =:= {?MODULE, snapshot_target, 2};
 snapshot_validate_value(_Target, _Peers, trap_exit, false) -> true;
@@ -316,3 +370,38 @@ snapshot_validate_value(_Target, _Peers, garbage_collection, Value) ->
         ({_Key, Count}) -> true = is_integer(Count) andalso Count >= 0
     end, Value),
     true.
+
+snapshot_capture_stacktrace([
+    {?MODULE, snapshot_target_loop, TargetArity, _},
+    {?MODULE, snapshot_capture_7, CaptureArity7, _},
+    {?MODULE, snapshot_capture_6, CaptureArity6, _},
+    {?MODULE, snapshot_capture_5, CaptureArity5, _},
+    {?MODULE, snapshot_capture_4, CaptureArity4, _},
+    {?MODULE, snapshot_capture_3, CaptureArity3, _},
+    {?MODULE, snapshot_capture_2, CaptureArity2, _},
+    {?MODULE, snapshot_capture_1, CaptureArity1, _}
+]) ->
+    snapshot_arity_is(TargetArity, 2) andalso
+        snapshot_arity_is(CaptureArity1, 2) andalso
+        snapshot_arity_is(CaptureArity2, 2) andalso
+        snapshot_arity_is(CaptureArity3, 2) andalso
+        snapshot_arity_is(CaptureArity4, 2) andalso
+        snapshot_arity_is(CaptureArity5, 2) andalso
+        snapshot_arity_is(CaptureArity6, 2) andalso
+        snapshot_arity_is(CaptureArity7, 2);
+snapshot_capture_stacktrace(_) -> false.
+
+snapshot_arity_is(Value, Expected) when is_integer(Value) -> Value =:= Expected;
+snapshot_arity_is(Args, Expected) when is_list(Args) -> length(Args) =:= Expected.
+
+snapshot_capture_backtrace(Backtrace) ->
+    lists:all(
+        fun(Marker) -> binary:match(Backtrace, Marker) =/= nomatch end,
+        [<<"process_info_selected_transport:snapshot_target_loop/2">>,
+         <<"process_info_selected_transport:snapshot_capture_1/2">>,
+         <<"process_info_selected_transport:snapshot_capture_2/2">>,
+         <<"process_info_selected_transport:snapshot_capture_3/2">>,
+         <<"process_info_selected_transport:snapshot_capture_4/2">>,
+         <<"process_info_selected_transport:snapshot_capture_5/2">>,
+         <<"process_info_selected_transport:snapshot_capture_6/2">>,
+         <<"process_info_selected_transport:snapshot_capture_7/2">>]).

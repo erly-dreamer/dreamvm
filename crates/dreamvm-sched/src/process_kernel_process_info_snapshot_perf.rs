@@ -108,6 +108,7 @@ struct Worker {
     home: usize,
     count: usize,
     population: usize,
+    capture_stack: bool,
     birth: Birth,
     target: Option<DreamPid>,
     requested: Option<Ready>,
@@ -121,6 +122,7 @@ struct Worker {
     prepared: bool,
     work_done: bool,
     caller_done: bool,
+    last_result_etf_hex: Option<String>,
 }
 
 impl Worker {
@@ -230,6 +232,13 @@ impl Worker {
                     // graph check; no opaque suffix is replaced by a digest.
                     let last = dreamvm_etf::owned_to_etf(fields.next().unwrap()).unwrap();
                     assert_ne!(last, atom("undefined"));
+                    if self.capture_stack {
+                        let mut encoded = Vec::new();
+                        erly_etf::encode_term(&last, &mut encoded);
+                        self.last_result_etf_hex = Some(
+                            encoded.iter().map(|byte| format!("{byte:02x}")).collect(),
+                        );
+                    }
                     std::hint::black_box(last);
                     assert!(fields.next().is_none());
                     assert!(self.work_done && !self.caller_done);
@@ -355,10 +364,15 @@ impl Worker {
             match commands.try_recv() {
                 Ok(Command::Setup { caller }) => {
                     assert!(self.target.is_none());
+                    let target_function = if self.capture_stack {
+                        "snapshot_stack_target"
+                    } else {
+                        "snapshot_target"
+                    };
                     let target = Self::spawn(
                         &mut self.scheduler,
                         &self.module,
-                        "snapshot_target",
+                        target_function,
                         &[Term::Pid(caller.to_erly()), integer(self.population)],
                     );
                     report
@@ -404,7 +418,7 @@ impl Worker {
                         "global LiveSet and every actual home retire all original births"
                     );
                     assert!(self.physically_absent(self.all_births.as_ref().unwrap()));
-                    return format!(
+                    let receipt = format!(
                         "home={} queries={} peers={} service_steps={} other_run_results={} drained_parks={} all_originals_retired=true results_verified=true",
                         self.scheduler.id.0,
                         self.count,
@@ -413,6 +427,14 @@ impl Worker {
                         self.idle,
                         self.parks
                     );
+                    if self.capture_stack {
+                        let last_result_etf_hex = self
+                            .last_result_etf_hex
+                            .as_deref()
+                            .expect("the actual BEAM loop returned a fully inspected result");
+                        return format!("{receipt} last_result_etf_hex={last_result_etf_hex}");
+                    }
+                    return receipt;
                 }
                 Err(TryRecvError::Disconnected) => {
                     panic!("controller stopped; no sibling waits forever")
@@ -473,6 +495,10 @@ pub(crate) fn run_from_env() {
     let prep_deadline = Instant::now() + PREP;
     let read = |name: &str| std::env::var(name).unwrap();
     let name = read("DREAM_PROCESS_INFO_CASE");
+    let capture_stack = matches!(
+        name.as_str(),
+        "capture-status" | "current-stacktrace" | "backtrace" | "stacktrace-and-backtrace"
+    );
     let population: usize = read("DREAM_PROCESS_INFO_POPULATION").parse().unwrap();
     let total: usize = read("DREAM_PROCESS_INFO_TOTAL").parse().unwrap();
     let cpus = read("DREAM_PROCESS_INFO_CPUS")
@@ -484,8 +510,15 @@ pub(crate) fn run_from_env() {
     assert!(matches!(population, 0 | 64 | 4096));
     assert!(total > 0 && total <= 4096 && total.is_multiple_of(owners));
     assert!(owners == 1 || (name == "status" && population == 4096));
+    assert!(
+        !capture_stack || (owners == 1 && population == 0 && total == 4096),
+        "fixed demand-capture rows use one owner, no related peers, and 4096 actual BIF queries"
+    );
     let items = match name.as_str() {
-        "status" => atom("status"),
+        "capture-status" | "status" => atom("status"),
+        "current-stacktrace" => atom("current_stacktrace"),
+        "backtrace" => atom("backtrace"),
+        "stacktrace-and-backtrace" => list(vec![atom("current_stacktrace"), atom("backtrace")]),
         "message_queue_len" => atom("message_queue_len"),
         "all-collections" => list(
             [
@@ -574,6 +607,7 @@ pub(crate) fn run_from_env() {
                                 home,
                                 count: total / owners,
                                 population,
+                                capture_stack,
                                 birth,
                                 target: None,
                                 requested: None,
@@ -587,6 +621,7 @@ pub(crate) fn run_from_env() {
                                 prepared: false,
                                 work_done: false,
                                 caller_done: false,
+                                last_result_etf_hex: None,
                             }
                             .run(
                                 receiver,
