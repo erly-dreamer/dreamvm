@@ -2752,8 +2752,9 @@ fn dream_socket_global_info_tracks_live_descriptors_like_otp() {
 
 /// The sorted `supports_protocols=` line DREAM must print: every name and alias
 /// of `/etc/protocols` (comments and malformed lines skipped, duplicates kept),
-/// then `ip`, `ipv6`, `tcp`, `udp` and, when the kernel can open SCTP, `sctp`,
-/// for the names the file does not carry. The flag says whether `sctp` is in
+/// plus the defaults OTP always prepends: `mptcp`, `igmp`, `udp`, `tcp`,
+/// `ipv6`, `ip` and, when the kernel can open SCTP, `sctp`. The flag says
+/// whether `sctp` is in
 /// the list, which is what `is_supported(protocols, sctp)` reports.
 fn host_protocol_list(has_sctp: bool) -> (String, bool) {
     let database = std::fs::read_to_string("/etc/protocols").unwrap_or_default();
@@ -2772,11 +2773,8 @@ fn host_protocol_list(has_sctp: bool) -> (String, bool) {
         })
         .flatten()
         .collect();
-    for default in ["ip", "ipv6", "tcp", "udp", "sctp"] {
-        if default == "sctp" && !has_sctp {
-            continue;
-        }
-        if !names.iter().any(|name| name == default) {
+    for default in ["mptcp", "igmp", "sctp", "udp", "tcp", "ipv6", "ip"] {
+        if default != "sctp" || has_sctp {
             names.push(default.to_owned());
         }
     }

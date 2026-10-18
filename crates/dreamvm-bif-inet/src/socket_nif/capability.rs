@@ -11,33 +11,35 @@ use std::sync::OnceLock;
 /// protocol number.
 pub(super) type ProtocolEntry = (Vec<String>, i32);
 
-/// Protocols the host knows, as OTP's `esock_supports_protocols` reports them:
-/// every entry of the host protocol database, then the built-in defaults for
-/// the names that database does not carry. The sctp default exists only when
-/// the host can open an SCTP socket, as OTP's exists only in an SCTP build.
+/// Protocols the host knows, in the order OTP's `esock_supports_protocols`
+/// returns them: the built-in defaults first, then every entry of the host
+/// protocol database in reverse. OTP builds the list by prepending, so the
+/// defaults it prepends last come first, and a later `maps:from_list/1` lets a
+/// database entry override a default of the same name. Each entry's names are
+/// the protocol name followed by its aliases, last alias first. The sctp
+/// default exists only when the host can open an SCTP socket, as OTP's exists
+/// only in an SCTP build; `mptcp` is `IPPROTO_MPTCP` on Linux.
 pub(super) fn host_protocols() -> &'static [ProtocolEntry] {
     static TABLE: OnceLock<Vec<ProtocolEntry>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let mut entries =
-            parse_protocol_database(&std::fs::read_to_string("/etc/protocols").unwrap_or_default());
-        let defaults = [
-            ("ip", libc::IPPROTO_IP),
-            ("ipv6", libc::IPPROTO_IPV6),
-            ("tcp", libc::IPPROTO_TCP),
-            ("udp", libc::IPPROTO_UDP),
-            ("sctp", IPPROTO_SCTP),
+        const IPPROTO_MPTCP: i32 = 262;
+        let mut entries = vec![
+            (vec!["mptcp".to_owned()], IPPROTO_MPTCP),
+            (vec!["igmp".to_owned()], libc::IPPROTO_IGMP),
         ];
-        for (name, number) in defaults {
-            if name == "sctp" && !host_supports_sctp() {
-                continue;
-            }
-            if !entries
-                .iter()
-                .any(|(names, _)| names.iter().any(|candidate| candidate == name))
-            {
-                entries.push((vec![name.to_owned()], number));
-            }
+        if host_supports_sctp() {
+            entries.push((vec!["sctp".to_owned()], IPPROTO_SCTP));
         }
+        entries.extend([
+            (vec!["udp".to_owned()], libc::IPPROTO_UDP),
+            (vec!["tcp".to_owned()], libc::IPPROTO_TCP),
+            (vec!["ipv6".to_owned()], libc::IPPROTO_IPV6),
+            (vec!["ip".to_owned()], libc::IPPROTO_IP),
+        ]);
+        let mut database =
+            parse_protocol_database(&std::fs::read_to_string("/etc/protocols").unwrap_or_default());
+        database.reverse();
+        entries.extend(database);
         entries
     })
 }
@@ -48,8 +50,10 @@ fn parse_protocol_database(text: &str) -> Vec<ProtocolEntry> {
             let mut fields = line.split('#').next()?.split_whitespace();
             let name = fields.next()?;
             let number = fields.next()?.parse().ok()?;
+            let mut aliases: Vec<&str> = fields.collect();
+            aliases.reverse();
             let names = std::iter::once(name)
-                .chain(fields)
+                .chain(aliases)
                 .map(str::to_owned)
                 .collect();
             Some((names, number))
