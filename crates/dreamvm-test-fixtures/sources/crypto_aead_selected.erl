@@ -1,7 +1,7 @@
-%% Deterministic public-wrapper AEAD differential against pinned OTP 29.0.5.
-%% The reusable GCM state and short ChaCha tag both pass through private NIFs.
+%% Deterministic public-wrapper crypto differential against pinned OTP 29.0.5.
+%% Covers reusable AEAD state, direct data boundaries, and AES feedback modes.
 -module(crypto_aead_selected).
--export([run/0, direct_data/0]).
+-export([run/0, direct_data/0, feedback_modes/0]).
 
 run() ->
     {stateful_gcm(), short_chacha_tag()}.
@@ -96,6 +96,49 @@ direct_data_errors() ->
      observe_data(one_time_data_before_cipher,
                   fun() -> crypto:crypto_one_time(invalid_cipher, Key, IV,
                                                   LateTail, true) end)].
+
+%% AES feedback modes share the selected AES block-encryption helper. Exercise
+%% every OTP key size with empty, partial, and multi-block byte streams, and
+%% compare one-shot encryption with updates split at non-block boundaries.
+feedback_modes() ->
+    Ciphers = [{aes_128_cfb8, 16}, {aes_192_cfb8, 24}, {aes_256_cfb8, 32},
+               {aes_128_cfb128, 16}, {aes_192_cfb128, 24}, {aes_256_cfb128, 32},
+               {aes_128_ofb, 16}, {aes_192_ofb, 24}, {aes_256_ofb, 32}],
+    DataCases = [<<>>, <<1, 2, 3, 4, 5, 6, 7>>, binary:copy(<<16#A5>>, 37)],
+    [feedback_case(Cipher, KeyLength, Data)
+     || {Cipher, KeyLength} <- Ciphers, Data <- DataCases].
+
+feedback_case(Cipher, KeyLength, Data) ->
+    #{key_length := KeyLength, iv_length := IVLength} = crypto:cipher_info(Cipher),
+    Key = binary:copy(<<0>>, KeyLength),
+    IV = binary:copy(<<0>>, IVLength),
+    OneShot = crypto:crypto_one_time(Cipher, Key, IV, Data, true),
+    State = crypto:crypto_init(Cipher, Key, IV, true),
+    Size = byte_size(Data),
+    FirstSize = min(1, Size),
+    SecondSize = min(16, Size - FirstSize),
+    FirstData = binary:part(Data, 0, FirstSize),
+    SecondData = binary:part(Data, FirstSize, SecondSize),
+    ThirdData = binary:part(Data, FirstSize + SecondSize,
+                            Size - FirstSize - SecondSize),
+    EncFirst = crypto:crypto_update(State, FirstData),
+    EncSecond = crypto:crypto_update(State, SecondData),
+    EncThird = crypto:crypto_update(State, ThirdData),
+    OneShot = <<EncFirst/binary, EncSecond/binary, EncThird/binary>>,
+    <<>> = crypto:crypto_final(State),
+    Data = crypto:crypto_one_time(Cipher, Key, IV, OneShot, false),
+    DecryptState = crypto:crypto_init(Cipher, Key, IV, false),
+    FirstCipher = binary:part(OneShot, 0, FirstSize),
+    SecondCipher = binary:part(OneShot, FirstSize, SecondSize),
+    ThirdCipher = binary:part(OneShot, FirstSize + SecondSize,
+                              Size - FirstSize - SecondSize),
+    DecFirst = crypto:crypto_update(DecryptState, FirstCipher),
+    DecSecond = crypto:crypto_update(DecryptState, SecondCipher),
+    DecThird = crypto:crypto_update(DecryptState, ThirdCipher),
+    Data = <<DecFirst/binary, DecSecond/binary, DecThird/binary>>,
+    <<>> = crypto:crypto_final(DecryptState),
+    {Cipher, KeyLength, Size, OneShot,
+     EncFirst, EncSecond, EncThird, DecFirst, DecSecond, DecThird}.
 
 observe_data(Label, Fun) ->
     try Fun() of

@@ -1,7 +1,6 @@
-//! Public `crypto.beam` AEAD behavior on the same committed bytecode in DREAM
-//! and pinned OTP 29.0.5. The fixture covers reusable GCM resources and
-//! truncated ChaCha20-Poly1305 tags, including authentication failure, plus
-//! direct/dirty MAC and cipher data boundaries and source-view value parity.
+//! Public `crypto.beam` behavior on the same committed bytecode in DREAM and
+//! pinned OTP 29.0.5. The fixture covers reusable GCM resources, truncated
+//! ChaCha20-Poly1305 tags, direct data boundaries, and AES feedback modes.
 
 use std::{path::Path, process::Command};
 
@@ -33,6 +32,11 @@ fn direct_crypto_data_boundaries_and_errors_match_pinned_otp() {
     compare_entry("direct_data");
 }
 
+#[test]
+fn feedback_cipher_modes_match_pinned_otp() {
+    compare_entry("feedback_modes");
+}
+
 fn compare_entry(entry: &str) {
     let otp = OtpInstallation::discover().expect("pinned OTP installation");
     otp.require_pinned_version().expect("workspace OTP pin");
@@ -51,10 +55,10 @@ fn compare_entry(entry: &str) {
         .arg("-eval")
         .arg(eval)
         .output()
-        .expect("run pinned AEAD oracle");
+        .expect("run pinned crypto oracle");
     assert!(
         output.status.success(),
-        "pinned OTP AEAD oracle failed:\nstdout:\n{}\nstderr:\n{}",
+        "pinned OTP crypto oracle failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -75,10 +79,10 @@ fn compare_entry(entry: &str) {
         .expect("pinned OTP crypto.beam");
     vm.load(&crypto_beam).expect("pinned crypto.beam loads");
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
-        .expect("committed AEAD fixture loads");
+        .expect("committed crypto fixture loads");
     let actual = selected_value::into_etf(
         vm.run_scheduled(FIXTURE, entry, &[])
-            .expect("AEAD fixture completes on DREAM"),
+            .expect("crypto fixture completes on DREAM"),
     );
-    assert_eq!(actual, expected, "selected AEAD diverged from pinned OTP");
+    assert_eq!(actual, expected, "selected crypto diverged from pinned OTP");
 }
