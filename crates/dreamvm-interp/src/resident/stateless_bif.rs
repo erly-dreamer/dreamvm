@@ -202,6 +202,9 @@ impl PublishedStatelessBifRequest {
         }
     }
 
+    // This audit deliberately checks the exact owned scalar container types,
+    // rather than accepting a coerced slice that could hide a new root role.
+    #[allow(clippy::borrowed_box)]
     pub(crate) fn assert_detached_root_contract(&self) {
         let Self {
             generation,

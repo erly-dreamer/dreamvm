@@ -2168,10 +2168,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[doc(hidden)]
     pub fn has_unadmitted_native_external_call(&self) -> bool {
         self.paid_call_source.is_none()
-            && !self
+            && self
                 .resident_stateless_bif
                 .as_ref()
-                .is_some_and(|holder| holder.prebody_request.is_some())
+                .is_none_or(|holder| holder.prebody_request.is_none())
             && !self
                 .parked_direct_process_bif_trap
                 .as_ref()

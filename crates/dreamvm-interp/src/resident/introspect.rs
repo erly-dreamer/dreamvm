@@ -974,7 +974,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             .map_err(|_| ResidentStatelessBifFailure::Dispatch)?,
                         Atom::from_utf8(entry.function.as_bytes())
                             .map_err(|_| ResidentStatelessBifFailure::Dispatch)?,
-                        u32::from(entry.arity),
+                        entry.arity,
                     ))
                 } else if let Some((entry, _)) = self.inspected_process_bif_prebody(process_bifs)? {
                     Some((
