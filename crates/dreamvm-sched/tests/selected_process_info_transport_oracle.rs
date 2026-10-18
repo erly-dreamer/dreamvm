@@ -47,7 +47,7 @@ use dreamvm_sched::{InterpError, RunResult, Scheduler, SchedulerExitReason, Sche
 use dreamvm_term::RegionSetTermBuildRejection;
 use dreamvm_term::{
     BifResolver, OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Pid as DreamPid,
-    VmIdentityDomain,
+    Port as DreamPort, VmIdentityDomain,
 };
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -302,6 +302,16 @@ fn lower_fixture(bifs: &BifTable) -> DreamModule {
     lower(&repr, bifs).expect("lower process-info transport fixture")
 }
 
+fn activate_erlang_wrappers(scheduler: &mut Scheduler) {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
+        .expect("parse committed pinned erlang wrappers");
+    let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower public erlang wrappers");
+    scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate public erlang wrappers for Port fixture");
+}
+
 fn function_body<'module>(
     module: &'module DreamModule,
     name: &str,
@@ -422,6 +432,95 @@ fn run_pinned_otp_direct_continuations() -> Option<String> {
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
 }
 
+fn run_pinned_otp_port_relationship_oracle() -> Option<()> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().ok()?;
+    otp.require_canonical_beam().ok()?;
+    let erl = otp.executable("erl").ok()?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
+    let scratch = std::env::var_os("TMPDIR")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_dir() && !path.starts_with("/tmp"))
+        .expect("Cargo must provide an on-disk, non-tmpfs TMPDIR");
+    let eval = format!(
+        r#"
+        {{module,process_info_selected_transport}} = code:load_abs("{}"),
+        Target = spawn(process_info_selected_transport, port_relationship_target, [self()]),
+        receive
+            {{port_relationship_ready, Target, Port, Peer}} -> ok
+        after 5000 -> erlang:error(port_relationship_ready_timeout)
+        end,
+        WaitWaiting = fun Poll(0) -> erlang:error(port_relationship_wait_timeout);
+                          Poll(Attempts) ->
+                              case erlang:process_info(Target, status) of
+                                  {{status, waiting}} -> ok;
+                                  _ -> receive after 1 -> Poll(Attempts - 1) end
+                              end
+                      end,
+        WaitWaiting(5000),
+        true = erlang:is_port(Port),
+        true = erlang:is_pid(Peer),
+        Initial = erlang:process_info(Target, [status, links, monitors, links, monitors]),
+        [{{status, waiting}}, {{links, Links}}, {{monitors, Monitors}},
+         {{links, LinksAgain}}, {{monitors, MonitorsAgain}}] = Initial,
+        [status, links, monitors, links, monitors] = [Key || {{Key, _}} <- Initial],
+        [Port] = Links,
+        Links = LinksAgain,
+        Monitors = MonitorsAgain,
+        2 = length(Monitors),
+        true = lists:member({{port, Port}}, Monitors),
+        true = lists:member({{process, Peer}}, Monitors),
+        Target ! {{port_relationship_close, self()}},
+        receive
+            {{port_relationship_closed, Target, Port}} -> ok
+        after 5000 -> erlang:error(port_relationship_close_timeout)
+        end,
+        WaitWaiting(5000),
+        [{{status, waiting}}, {{links, []}}, {{monitors, AfterClose}},
+         {{links, []}}, {{monitors, AfterClose}}] =
+            erlang:process_info(Target, [status, links, monitors, links, monitors]),
+        [{{process, Peer}}] = AfterClose,
+        Target ! {{port_relationship_stop, self()}},
+        receive
+            {{port_relationship_stopped, Target, Peer}} -> ok
+        after 5000 -> erlang:error(port_relationship_stop_timeout)
+        end,
+        io:format("F303_OTP_PORT_RELATIONSHIPS_PASS~n"),
+        halt(0).
+        "#,
+        fixture.display(),
+    );
+    let output = Command::new("timeout")
+        .args(["--kill-after=5s", "30s"])
+        .arg(erl)
+        .args(["-noinput", "-noshell", "-boot", "no_dot_erlang", "+S", "1:1", "-eval"])
+        .arg(eval)
+        .env_clear()
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", otp.root().join("bin").display()),
+        )
+        .env("HOME", &scratch)
+        .env("TMPDIR", &scratch)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .env("ERL_CRASH_DUMP", "/dev/null")
+        .env("ERL_CRASH_DUMP_SECONDS", "0")
+        .current_dir(&scratch)
+        .output()
+        .expect("run pinned OTP Port process-info oracle");
+    assert!(
+        output.status.success(),
+        "pinned OTP Port process-info oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert_eq!(
+        output.stdout,
+        b"F303_OTP_PORT_RELATIONSHIPS_PASS\n",
+        "OTP oracle must validate ordered duplicate keys and Port-monitor retirement"
+    );
+    Some(())
+}
+
 struct Scenario {
     schedulers: Vec<Scheduler>,
     placement: Placement,
@@ -430,10 +529,21 @@ struct Scenario {
 
 impl Scenario {
     fn new() -> Self {
+        Self::build(false)
+    }
+
+    fn new_with_port_bifs() -> Self {
+        Self::build(true)
+    }
+
+    fn build(activate_port_bifs: bool) -> Self {
         let atoms = AtomTable::default();
         let bifs = fixture_bif_table();
         let module = lower_fixture(&bifs);
         let mut primary = Scheduler::new(atoms, bifs).expect("qualified test VM clock");
+        if activate_port_bifs {
+            activate_erlang_wrappers(&mut primary);
+        }
         let module = primary
             .activate_portable_module(Arc::new(module))
             .expect("publish the fixture through joined activation");
@@ -789,6 +899,7 @@ enum Value {
     Atom(String),
     Nil,
     Pid(DreamPid),
+    Port(DreamPort),
     Tuple(Vec<Self>),
     Cons(Box<Self>, Box<Self>),
     Map(Vec<(Self, Self)>),
@@ -826,6 +937,7 @@ impl OwnedTermVisitor for TokenVisitor {
             }
             OwnedTermVisitEvent::Nil => Token::Value(Value::Nil),
             OwnedTermVisitEvent::Pid(value) => Token::Value(Value::Pid(value)),
+            OwnedTermVisitEvent::Port(value) => Token::Value(Value::Port(value)),
             OwnedTermVisitEvent::BeginTuple { arity } => Token::BeginTuple(arity),
             OwnedTermVisitEvent::BeginCons => Token::BeginCons,
             OwnedTermVisitEvent::BeginMap { pair_count } => Token::BeginMap(pair_count),
@@ -833,7 +945,6 @@ impl OwnedTermVisitor for TokenVisitor {
             OwnedTermVisitEvent::Float(_)
             | OwnedTermVisitEvent::BigInt { .. }
             | OwnedTermVisitEvent::Reference(_)
-            | OwnedTermVisitEvent::Port(_)
             | OwnedTermVisitEvent::Binary { .. }
             | OwnedTermVisitEvent::BeginFun(_)
             | OwnedTermVisitEvent::BeginNativeRecord(_) => {
@@ -944,6 +1055,80 @@ fn info_items() -> EtfTerm {
     atom_list(&["status", "messages", "message_queue_len"])
 }
 
+fn process_info_row_value<'a>(row: &'a Value, key: &str) -> &'a Value {
+    let Value::Tuple(fields) = row else {
+        panic!("expected process-info {key} pair, found {row:?}");
+    };
+    assert_eq!(fields.len(), 2, "process-info {key} pair arity");
+    assert_eq!(fields[0], Value::atom(key), "process-info row key");
+    &fields[1]
+}
+
+fn assert_monitor_rows(value: &Value, expected: &[Value]) {
+    let rows = proper_list(value);
+    assert_eq!(rows.len(), expected.len(), "exact outgoing monitor count");
+    for expected in expected {
+        assert!(
+            rows.iter().any(|actual| *actual == expected),
+            "missing monitor row {expected:?} in {rows:?}"
+        );
+    }
+}
+
+fn assert_port_relationship_snapshot(
+    result: &Value,
+    requester: &DreamPid,
+    target: &DreamPid,
+    port: &DreamPort,
+    peer: &DreamPid,
+    after_close: bool,
+) {
+    let reply = envelope_fields(result, "process_info_reply", 4);
+    assert_eq!(reply[1], Value::Pid(requester.clone()));
+    assert_eq!(reply[2], Value::Pid(target.clone()));
+
+    let rows = proper_list(&reply[3]);
+    assert_eq!(rows.len(), 5, "all requested rows, including duplicates");
+    let keys = ["status", "links", "monitors", "links", "monitors"];
+    for (row, key) in rows.iter().zip(keys) {
+        let _ = process_info_row_value(row, key);
+    }
+    assert_eq!(
+        process_info_row_value(rows[0], "status"),
+        &Value::atom("waiting"),
+        "the target is parked in its receive between observations"
+    );
+
+    let links = process_info_row_value(rows[1], "links");
+    let monitor_rows = process_info_row_value(rows[2], "monitors");
+    if after_close {
+        assert_eq!(links, &Value::Nil, "closing the Port removes the link");
+        assert_monitor_rows(
+            monitor_rows,
+            &[Value::tuple(vec![
+                Value::atom("process"),
+                Value::Pid(peer.clone()),
+            ])],
+        );
+    } else {
+        let links = proper_list(links);
+        assert_eq!(links.len(), 1, "only the explicitly linked Port is present");
+        assert_eq!(links[0], &Value::Port(port.clone()));
+        assert_monitor_rows(
+            monitor_rows,
+            &[
+                Value::tuple(vec![Value::atom("process"), Value::Pid(peer.clone())]),
+                Value::tuple(vec![Value::atom("port"), Value::Port(port.clone())]),
+            ],
+        );
+    }
+    assert_eq!(rows[1], rows[3], "duplicate links keys retain their values");
+    assert_eq!(
+        rows[2], rows[4],
+        "duplicate monitors keys retain their values"
+    );
+}
+
 fn run_probe(scenario: &mut Scenario, target: &DreamPid, items: EtfTerm) -> Value {
     let observer = scenario.spawn_observer();
     let requester = scenario.spawn_fixture(
@@ -1018,6 +1203,103 @@ fn direct_process_bif_non_tail_and_tail_continuations_resume_once() {
         !tail.schedulers[CALLER_HOME].test_contains_resident(&requester),
         "one resumed tail continuation exits once and retains no parked holder",
     );
+}
+
+#[test]
+fn selected_process_info_includes_real_port_links_and_monitors_until_close() {
+    if run_pinned_otp_port_relationship_oracle().is_none() {
+        eprintln!("skipping pinned OTP Port comparison: OTP toolchain unavailable");
+        return;
+    }
+
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime for real Port I/O");
+    let _runtime_guard = runtime.enter();
+    let mut scenario = Scenario::new_with_port_bifs();
+
+    let ready_observer = scenario.spawn_observer();
+    let target = scenario.spawn_fixture(
+        TARGET_HOME,
+        "port_relationship_target",
+        vec![EtfTerm::Pid(ready_observer.to_erly())],
+    );
+    let exits = scenario.drive_until_exits(std::slice::from_ref(&ready_observer));
+    let ready = envelope_fields(exits.value(&ready_observer), "port_relationship_ready", 4);
+    assert_eq!(ready[1], Value::Pid(target.clone()));
+    let port = match &ready[2] {
+        Value::Port(port) => port.clone(),
+        other => panic!("the fixture must return its live Port identity, got {other:?}"),
+    };
+    let peer = match &ready[3] {
+        Value::Pid(peer) => peer.clone(),
+        other => panic!("the fixture must return its live monitor target, got {other:?}"),
+    };
+    scenario.drive_until_status(TARGET_HOME, &target, ProcessStatus::Waiting);
+
+    let items = atom_list(&["status", "links", "monitors", "links", "monitors"]);
+    let initial = run_probe(&mut scenario, &target, items.clone());
+    let requester = match &envelope_fields(&initial, "process_info_reply", 4)[1] {
+        Value::Pid(requester) => requester.clone(),
+        other => panic!("process-info reply must identify its requester, got {other:?}"),
+    };
+    assert_port_relationship_snapshot(&initial, &requester, &target, &port, &peer, false);
+
+    let close_observer = scenario.spawn_observer();
+    let closer = scenario.spawn_fixture(
+        CALLER_HOME,
+        "port_relationship_close",
+        vec![
+            EtfTerm::Pid(close_observer.to_erly()),
+            EtfTerm::Pid(target.to_erly()),
+        ],
+    );
+    let exits = scenario.drive_until_exits(&[closer.clone(), close_observer.clone()]);
+    assert_eq!(exits.value(&closer), &Value::atom("ok"));
+    let closed = envelope_fields(
+        exits.value(&close_observer),
+        "port_relationship_closed",
+        3,
+    );
+    assert_eq!(closed[1], Value::Pid(target.clone()));
+    assert_eq!(closed[2], Value::Port(port.clone()));
+    scenario.drive_until_status(TARGET_HOME, &target, ProcessStatus::Waiting);
+
+    let after_close = run_probe(&mut scenario, &target, items);
+    let requester = match &envelope_fields(&after_close, "process_info_reply", 4)[1] {
+        Value::Pid(requester) => requester.clone(),
+        other => panic!("process-info reply must identify its requester, got {other:?}"),
+    };
+    assert_port_relationship_snapshot(
+        &after_close,
+        &requester,
+        &target,
+        &port,
+        &peer,
+        true,
+    );
+
+    let stop_observer = scenario.spawn_observer();
+    let stopper = scenario.spawn_fixture(
+        CALLER_HOME,
+        "port_relationship_stop",
+        vec![
+            EtfTerm::Pid(stop_observer.to_erly()),
+            EtfTerm::Pid(target.to_erly()),
+        ],
+    );
+    let exits = scenario.drive_until_exits(&[
+        target.clone(),
+        stopper.clone(),
+        stop_observer.clone(),
+    ]);
+    assert_eq!(exits.value(&target), &Value::atom("ok"));
+    assert_eq!(exits.value(&stopper), &Value::atom("ok"));
+    let stopped = envelope_fields(
+        exits.value(&stop_observer),
+        "port_relationship_stopped",
+        3,
+    );
+    assert_eq!(stopped[1], Value::Pid(target));
+    assert_eq!(stopped[2], Value::Pid(peer));
 }
 
 #[cfg(feature = "test-observability")]

@@ -45,7 +45,9 @@
          hibernated_target_resume/1, suspend_then_probe/3,
          sensitive_target/1, gc_requester/1, await_one/0,
          snapshot_target/2, snapshot_stack_target/2,
-         snapshot_peer/1, snapshot_mark/1, snapshot_queries/4]).
+         snapshot_peer/1, snapshot_mark/1, snapshot_queries/4,
+         port_relationship_target/1, port_relationship_close/2,
+         port_relationship_stop/2]).
 
 target(ReadyTo) ->
     ReadyTo ! {target_ready, self()},
@@ -160,6 +162,71 @@ await_one() ->
     receive
         Message -> Message
     end.
+
+%% Real Port monitor relationship control for the selected process-info path.
+%% The Rust Scheduler test reads these runtime-created identities from the
+%% ready message; no PID, Port or monitor reference is reconstructed there.
+port_relationship_target(ReadyTo) ->
+    false = process_flag(trap_exit, true),
+    Port = erlang:open_port({spawn_executable, "/bin/cat"}, [binary]),
+    true = erlang:link(Port),
+    Peer = spawn(?MODULE, port_relationship_peer, []),
+    PeerRef = erlang:monitor(process, Peer),
+    PortRef = erlang:monitor(port, Port),
+    ReadyTo ! {port_relationship_ready, self(), Port, Peer},
+    port_relationship_open_wait(Port, PortRef, Peer, PeerRef).
+
+port_relationship_peer() ->
+    receive
+        stop -> ok
+    end.
+
+port_relationship_open_wait(Port, PortRef, Peer, PeerRef) ->
+    receive
+        {port_relationship_close, ReplyTo} ->
+            true = erlang:port_close(Port),
+            port_relationship_wait_down(Port, PortRef),
+            ReplyTo ! {port_relationship_closed, self(), Port},
+            port_relationship_closed_wait(Peer, PeerRef);
+        {port_relationship_stop, ReplyTo} ->
+            Peer ! stop,
+            receive
+                {'DOWN', PeerRef, process, Peer, normal} -> ok
+            after 5000 ->
+                erlang:error(port_relationship_peer_stop_timeout)
+            end,
+            ReplyTo ! {port_relationship_stopped, self(), Peer},
+            ok
+    end.
+
+port_relationship_closed_wait(Peer, PeerRef) ->
+    receive
+        {port_relationship_stop, ReplyTo} ->
+            Peer ! stop,
+            receive
+                {'DOWN', PeerRef, process, Peer, normal} -> ok
+            after 5000 ->
+                erlang:error(port_relationship_peer_stop_timeout)
+            end,
+            ReplyTo ! {port_relationship_stopped, self(), Peer},
+            ok
+    end.
+
+port_relationship_wait_down(Port, PortRef) ->
+    receive
+        {'DOWN', PortRef, port, Port, _Reason} -> ok;
+        {'EXIT', Port, _Reason} -> port_relationship_wait_down(Port, PortRef)
+    after 5000 ->
+        erlang:error(port_relationship_down_timeout)
+    end.
+
+port_relationship_close(ReplyTo, Target) ->
+    Target ! {port_relationship_close, ReplyTo},
+    ok.
+
+port_relationship_stop(ReplyTo, Target) ->
+    Target ! {port_relationship_stop, ReplyTo},
+    ok.
 
 %% Owning process-info workload. All relationships are created by these real
 %% BEAM processes; the Rust driver supplies only placement, ordinary service,
