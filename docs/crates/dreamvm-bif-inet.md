@@ -64,6 +64,17 @@ Native retirement either releases it or transfers it to the existing queued
 backlog before writer serialization ends. No second output queue or byte count is
 introduced. Complete control and cross-role runtime qualification remain open.
 
+Write selections now retain actual admitted descriptor events independently
+of the current-data wake, under that same SocketSelection. An initial output
+EAGAIN selects its original descriptor; an old-event callback which gets
+EAGAIN on the replacement does not select another descriptor. A second FDOPEN
+retargets only the disposable wake. Current queued-zero or native retirement
+withdraws only the current event. Both event-vector capacity and any old owned
+observer are prepared before accepted replacement releases ownership. The
+real Unix-socket law drains and refills the old donor to distinguish actual
+selection from a writable proxy. CONNECT admission and its current-event
+withdrawal still require the original bank consumer cut.
+
 
 Canonical classic weak publication borrows the already reserved empty slot.
 Its original registry lock and VM qualification precede the lifecycle loan;

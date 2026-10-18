@@ -175,7 +175,8 @@ struct SocketSelection {
     supplied_type: Option<(u8, u8)>,
     read: std::sync::Arc<SocketReadiness>,
     write: std::sync::Arc<SocketReadiness>,
-    selected_read: Vec<SelectedReadEvent>,
+    selected_read: Vec<SelectedSocketEvent>,
+    selected_write: Vec<SelectedSocketEvent>,
     read_wait: Option<ReadWait>,
     write_wait: Option<SocketWait>,
     ignored: bool,
@@ -229,10 +230,14 @@ impl SocketReadiness {
         }
     }
 
-    fn actual_read_ready(&self, cx: &mut std::task::Context<'_>) -> io::Result<bool> {
+    fn actual_ready(&self, cx: &mut std::task::Context<'_>, write: bool) -> io::Result<bool> {
         match self {
             Self::Unregistered => Ok(false),
-            Self::Direct(queue) => match queue.poll_read_ready(cx) {
+            Self::Direct(queue) => match if write {
+                queue.poll_write_ready(cx)
+            } else {
+                queue.poll_read_ready(cx)
+            } {
                 std::task::Poll::Pending => Ok(false),
                 std::task::Poll::Ready(Ok(_)) => Ok(true),
                 std::task::Poll::Ready(Err(error)) => Err(error),
@@ -266,21 +271,21 @@ impl SocketReadiness {
 
 // These are admitted descriptor events, not caller or delivery-mode state.
 // FDOPEN changes the current descriptor without withdrawing earlier events.
-struct SelectedReadEvent {
+struct SelectedSocketEvent {
     descriptor: Nonowning,
     queue: std::sync::Arc<SocketReadiness>,
 }
 
-enum ReadPhase {
+enum SelectionPhase {
     Initial(Nonowning),
     Selected,
-    // An old selected event is readable but current input returned EAGAIN.
-    // Current data readiness wakes this same wait; it grants no eligibility.
+    // An old selected event qualified but current I/O returned EAGAIN.
+    // Current readiness wakes this same wait; it grants no eligibility.
     CurrentData(std::sync::Arc<SocketReadiness>),
 }
 
 struct ReadWait {
-    phase: ReadPhase,
+    phase: SelectionPhase,
     waker: Option<std::task::Waker>,
 }
 
@@ -292,8 +297,7 @@ enum WriteWaitOwner {
 
 struct SocketWait {
     owner: WriteWaitOwner,
-    queue: std::sync::Arc<SocketReadiness>,
-    first_attempt: Option<Nonowning>,
+    phase: SelectionPhase,
     waker: Option<std::task::Waker>,
 }
 
@@ -346,6 +350,10 @@ impl ClassicSocket {
         if selected_read.try_reserve_exact(1).is_err() {
             return Err((socket, io::Error::from_raw_os_error(libc::ENOMEM)));
         }
+        let mut selected_write = Vec::new();
+        if selected_write.try_reserve_exact(1).is_err() {
+            return Err((socket, io::Error::from_raw_os_error(libc::ENOMEM)));
+        }
         let descriptor = Nonowning(socket.as_raw_fd());
         let registration = (|| {
             descriptor.nonblocking()?;
@@ -367,6 +375,7 @@ impl ClassicSocket {
             registration.clone(),
             registration,
             selected_read,
+            selected_write,
         ))
     }
 
@@ -407,6 +416,10 @@ impl ClassicSocket {
         selected_read
             .try_reserve_exact(1)
             .map_err(|_| io::Error::from_raw_os_error(libc::ENOMEM))?;
+        let mut selected_write = Vec::new();
+        selected_write
+            .try_reserve_exact(1)
+            .map_err(|_| io::Error::from_raw_os_error(libc::ENOMEM))?;
         let (read, write) = Self::queues(descriptor)?;
         descriptor.nonblocking()?;
         #[cfg(target_vendor = "apple")]
@@ -417,6 +430,7 @@ impl ClassicSocket {
             read,
             write,
             selected_read,
+            selected_write,
         ))
     }
 
@@ -425,7 +439,8 @@ impl ClassicSocket {
         owner: Option<socket2::Socket>,
         read: std::sync::Arc<SocketReadiness>,
         write: std::sync::Arc<SocketReadiness>,
-        selected_read: Vec<SelectedReadEvent>,
+        selected_read: Vec<SelectedSocketEvent>,
+        selected_write: Vec<SelectedSocketEvent>,
     ) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             selection: std::sync::Mutex::new(SocketSelection {
@@ -435,6 +450,7 @@ impl ClassicSocket {
                 read,
                 write,
                 selected_read,
+                selected_write,
                 read_wait: None,
                 write_wait: None,
                 ignored: false,
@@ -468,7 +484,7 @@ impl ClassicSocket {
         let mut state = self.selection.lock().expect("classic selection poisoned");
         Self::select_current_read(&mut state);
         state.read_wait = Some(ReadWait {
-            phase: ReadPhase::Initial(state.descriptor),
+            phase: SelectionPhase::Initial(state.descriptor),
             waker: None,
         });
         ClassicReadSelection(self.clone())
@@ -481,7 +497,7 @@ impl ClassicSocket {
         if state.read_wait.is_none() {
             Self::select_current_read(&mut state);
             state.read_wait = Some(ReadWait {
-                phase: ReadPhase::Initial(state.descriptor),
+                phase: SelectionPhase::Initial(state.descriptor),
                 waker: None,
             });
         }
@@ -508,15 +524,15 @@ impl ClassicSocket {
     ) -> Option<std::task::Waker> {
         let mut state = self.selection.lock().expect("classic selection poisoned");
         let mut wait = state.read_wait.take().unwrap_or(ReadWait {
-            phase: ReadPhase::Selected,
+            phase: SelectionPhase::Selected,
             waker: None,
         });
         if active {
             Self::select_current_read(&mut state);
             wait.phase = if attempt_current {
-                ReadPhase::Initial(state.descriptor)
+                SelectionPhase::Initial(state.descriptor)
             } else {
-                ReadPhase::Selected
+                SelectionPhase::Selected
             };
         } else {
             let current = state.descriptor.0;
@@ -524,7 +540,7 @@ impl ClassicSocket {
                 .selected_read
                 .retain(|selected| selected.descriptor.0 != current);
             // A withdrawn current event cannot justify a delayed first read.
-            wait.phase = ReadPhase::Selected;
+            wait.phase = SelectionPhase::Selected;
         }
         let wake = wait.waker.clone();
         state.read_wait = Some(wait);
@@ -546,7 +562,7 @@ impl ClassicSocket {
             && state
                 .read_wait
                 .as_ref()
-                .is_some_and(|wait| matches!(wait.phase, ReadPhase::Initial(_)))
+                .is_some_and(|wait| matches!(wait.phase, SelectionPhase::Initial(_)))
     }
 
     /// Commit the validated FDOPEN callback without closing the overwritten fd.
@@ -557,6 +573,10 @@ impl ClassicSocket {
         let mut state = self.selection.lock().expect("classic selection poisoned");
         state
             .selected_read
+            .try_reserve(1)
+            .map_err(|_| io::Error::from_raw_os_error(libc::ENOMEM))?;
+        state
+            .selected_write
             .try_reserve(1)
             .map_err(|_| io::Error::from_raw_os_error(libc::ENOMEM))?;
         let original_read = state.read.clone();
@@ -573,9 +593,9 @@ impl ClassicSocket {
         };
         let old_write = if state.owner.is_some()
             && state
-                .write_wait
-                .as_ref()
-                .is_some_and(|wait| std::sync::Arc::ptr_eq(&wait.queue, &original_write))
+                .selected_write
+                .iter()
+                .any(|selected| std::sync::Arc::ptr_eq(&selected.queue, &original_write))
         {
             Some(Self::prebound_queue(state.descriptor, true)?)
         } else {
@@ -591,8 +611,12 @@ impl ClassicSocket {
                 }
             }
         }
-        if let (Some(old_write), Some(wait)) = (old_write, &mut state.write_wait) {
-            wait.queue = old_write;
+        if let Some(old_write) = old_write {
+            for selected in &mut state.selected_write {
+                if std::sync::Arc::ptr_eq(&selected.queue, &original_write) {
+                    selected.queue = old_write.clone();
+                }
+            }
         }
         let released = state.owner.take();
         // OTP inet_ctl_fdopen overwrites s/event and sets prebound. The old
@@ -606,12 +630,20 @@ impl ClassicSocket {
         state.write = write;
         let current = state.read.clone();
         if let Some(ReadWait {
-            phase: ReadPhase::CurrentData(queue),
+            phase: SelectionPhase::CurrentData(queue),
             ..
         }) = &mut state.read_wait
         {
             // This queue is only a current-data wake. Actual admitted events
             // remain unchanged, including across repeated replacement.
+            *queue = current;
+        }
+        let current = state.write.clone();
+        if let Some(SocketWait {
+            phase: SelectionPhase::CurrentData(queue),
+            ..
+        }) = &mut state.write_wait
+        {
             *queue = current;
         }
         Ok(())
@@ -696,6 +728,11 @@ impl ClassicSocket {
                     selected.queue = queue.clone();
                 }
             }
+            for selected in &mut state.selected_write {
+                if std::sync::Arc::ptr_eq(&selected.queue, &state.write) {
+                    selected.queue = queue.clone();
+                }
+            }
             state.read = queue.clone();
             state.write = queue;
         }
@@ -714,9 +751,27 @@ impl ClassicSocket {
             state.selected_read.len() < state.selected_read.capacity(),
             "read event storage precedes descriptor admission"
         );
-        state.selected_read.push(SelectedReadEvent {
+        state.selected_read.push(SelectedSocketEvent {
             descriptor: state.descriptor,
             queue: state.read.clone(),
+        });
+    }
+
+    fn select_current_write(state: &mut SocketSelection) {
+        if state
+            .selected_write
+            .iter()
+            .any(|selected| selected.descriptor.0 == state.descriptor.0)
+        {
+            return;
+        }
+        assert!(
+            state.selected_write.len() < state.selected_write.capacity(),
+            "write event storage precedes descriptor admission"
+        );
+        state.selected_write.push(SelectedSocketEvent {
+            descriptor: state.descriptor,
+            queue: state.write.clone(),
         });
     }
 
@@ -734,7 +789,7 @@ impl ClassicSocket {
         let mut wait = state.read_wait.take().unwrap_or_else(|| {
             Self::select_current_read(&mut state);
             ReadWait {
-                phase: ReadPhase::Initial(state.descriptor),
+                phase: SelectionPhase::Initial(state.descriptor),
                 waker: None,
             }
         });
@@ -745,10 +800,10 @@ impl ClassicSocket {
                 return Poll::Pending;
             }
             Self::register_owned_selection(&mut state)?;
-            let phase = std::mem::replace(&mut wait.phase, ReadPhase::Selected);
+            let phase = std::mem::replace(&mut wait.phase, SelectionPhase::Selected);
             let (attempted, result) = match phase {
-                ReadPhase::Initial(descriptor) => (descriptor, operation(descriptor)),
-                ReadPhase::Selected => {
+                SelectionPhase::Initial(descriptor) => (descriptor, operation(descriptor)),
+                SelectionPhase::Selected => {
                     let current = state.descriptor;
                     let mut result = None;
                     for selected in &state.selected_read {
@@ -766,10 +821,10 @@ impl ClassicSocket {
                     };
                     (current, result)
                 }
-                ReadPhase::CurrentData(queue) => {
+                SelectionPhase::CurrentData(queue) => {
                     let mut eligible = false;
                     for selected in &state.selected_read {
-                        eligible |= selected.queue.actual_read_ready(cx)?;
+                        eligible |= selected.queue.actual_ready(cx, false)?;
                     }
                     if !eligible {
                         // Arm the actual old-source wakers, not the proxy's
@@ -778,7 +833,7 @@ impl ClassicSocket {
                     }
                     match queue.poll_attempt(cx, false, || operation(state.descriptor)) {
                         Poll::Pending => {
-                            wait.phase = ReadPhase::CurrentData(queue);
+                            wait.phase = SelectionPhase::CurrentData(queue);
                             state.read_wait = Some(wait);
                             return Poll::Pending;
                         }
@@ -788,10 +843,10 @@ impl ClassicSocket {
             };
             match result {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    wait.phase = ReadPhase::Initial(attempted);
+                    wait.phase = SelectionPhase::Initial(attempted);
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    wait.phase = ReadPhase::CurrentData(state.read.clone());
+                    wait.phase = SelectionPhase::CurrentData(state.read.clone());
                 }
                 result => {
                     state.read_wait = Some(wait);
@@ -812,57 +867,78 @@ impl ClassicSocket {
         let mut state = self.selection.lock().expect("classic selection poisoned");
         let mut wait = state.write_wait.take().unwrap_or_else(|| SocketWait {
             owner,
-            queue: state.write.clone(),
-            first_attempt: Some(state.descriptor),
+            phase: SelectionPhase::Initial(state.descriptor),
             waker: None,
         });
         wait.owner = owner;
         wait.waker = Some(cx.waker().clone());
         loop {
-            if !enabled || (state.ignored && wait.first_attempt.is_none()) {
+            if !enabled || (state.ignored && !matches!(wait.phase, SelectionPhase::Initial(_))) {
                 state.write_wait = Some(wait);
                 return Poll::Pending;
             }
-            let descriptor = wait.first_attempt.take();
-            let result = if let Some(descriptor) = descriptor {
-                operation(descriptor)
-            } else {
-                if matches!(wait.queue.as_ref(), SocketReadiness::Unregistered) {
+            let phase = std::mem::replace(&mut wait.phase, SelectionPhase::Selected);
+            let (attempted, initial, result) = match phase {
+                SelectionPhase::Initial(descriptor) => (descriptor, true, operation(descriptor)),
+                SelectionPhase::Selected => {
                     Self::register_owned_selection(&mut state)?;
-                    wait.queue = state.write.clone();
-                }
-                match wait
-                    .queue
-                    .poll_attempt(cx, true, || operation(state.descriptor))
-                {
-                    Poll::Pending => {
+                    let current = state.descriptor;
+                    let mut result = None;
+                    for selected in &state.selected_write {
+                        if let Poll::Ready(ready) =
+                            selected.queue.poll_attempt(cx, true, || operation(current))
+                        {
+                            result = Some(ready);
+                            break;
+                        }
+                    }
+                    let Some(result) = result else {
                         state.write_wait = Some(wait);
                         return Poll::Pending;
+                    };
+                    (current, false, result)
+                }
+                SelectionPhase::CurrentData(queue) => {
+                    let mut eligible = false;
+                    for selected in &state.selected_write {
+                        eligible |= selected.queue.actual_ready(cx, true)?;
                     }
-                    Poll::Ready(result) => result,
+                    if !eligible {
+                        continue;
+                    }
+                    match queue.poll_attempt(cx, true, || operation(state.descriptor)) {
+                        Poll::Pending => {
+                            wait.phase = SelectionPhase::CurrentData(queue);
+                            state.write_wait = Some(wait);
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(result) => (state.descriptor, false, result),
+                    }
                 }
             };
-            let descriptor = descriptor.unwrap_or(state.descriptor);
+            let mut result = result;
+            while result
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
+            {
+                result = operation(attempted);
+            }
             match result {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    wait.first_attempt = Some(descriptor);
-                }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    // Once the old subscription has qualified a retry, an
-                    // empty replacement waits on its own queue rather than
-                    // spinning on an unread old donor's level-triggered event.
-                    if descriptor.0 == state.descriptor.0
-                        && !std::sync::Arc::ptr_eq(&wait.queue, &state.write)
-                    {
-                        wait.queue = state.write.clone();
+                    if initial {
+                        Self::select_current_write(&mut state);
                     }
+                    wait.phase = SelectionPhase::CurrentData(state.write.clone());
                 }
                 result => {
-                    if result.is_ok() {
-                        // Progress does not retire an output operation. Its
-                        // queued-zero or native-scope owner withdraws this wait.
-                        state.write_wait = Some(wait);
+                    // Progress and errors both retain the original retirement
+                    // purpose until queued-zero or native-scope cleanup.
+                    if result.is_ok() && initial {
+                        // A successful initial syscall has not selected
+                        // output yet. Keep attempting until actual EAGAIN.
+                        wait.phase = SelectionPhase::Initial(state.descriptor);
                     }
+                    state.write_wait = Some(wait);
                     return Poll::Ready(result);
                 }
             }
@@ -877,6 +953,10 @@ impl ClassicSocket {
             .is_some_and(|wait| wait.owner == WriteWaitOwner::Queued)
         {
             state.write_wait = None;
+            let current = state.descriptor.0;
+            state
+                .selected_write
+                .retain(|selected| selected.descriptor.0 != current);
         }
     }
 
@@ -894,6 +974,10 @@ impl ClassicSocket {
                 wait.owner = WriteWaitOwner::Queued;
             } else {
                 state.write_wait = None;
+                let current = state.descriptor.0;
+                state
+                    .selected_write
+                    .retain(|selected| selected.descriptor.0 != current);
             }
         }
     }
@@ -1026,10 +1110,10 @@ impl ClassicSocket {
         {
             // Capture the actual EAGAIN source before a detached writer can
             // be polled or FDOPEN can replace the current descriptor.
+            Self::select_current_write(&mut state);
             state.write_wait = Some(SocketWait {
                 owner: WriteWaitOwner::Queued,
-                queue: state.write.clone(),
-                first_attempt: None,
+                phase: SelectionPhase::Selected,
                 waker: None,
             });
         }
@@ -1265,6 +1349,104 @@ mod tests {
         assert_eq!(&result, b"current");
         drop(socket);
         assert!(old.peer_addr().is_ok());
+        assert!(current.peer_addr().is_ok());
+    }
+
+    #[tokio::test]
+    async fn repeated_write_replacement_preserves_selection_and_retargets_current_wake() {
+        use std::io::{Read, Write};
+        fn fill(mut write: impl FnMut(&[u8]) -> io::Result<usize>) -> usize {
+            let mut filled = 0;
+            loop {
+                match write(&[3; 4096]) {
+                    Ok(n) => {
+                        assert!(n > 0);
+                        filled += n;
+                        assert!(filled <= 1 << 20);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return filled,
+                    result => panic!("bounded physical fill: {result:?}"),
+                }
+            }
+        }
+        let (old, mut old_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (mut middle, mut middle_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (current, mut current_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let socket = ClassicSocket::new(old.as_raw_fd(), (5, 1)).unwrap();
+        socket
+            .descriptor()
+            .write_integer_option(libc::SOL_SOCKET, libc::SO_SNDBUF, 4096)
+            .unwrap();
+        let filled = fill(|bytes| socket.try_write(bytes));
+        middle.set_nonblocking(true).unwrap();
+        Nonowning(middle.as_raw_fd())
+            .write_integer_option(libc::SOL_SOCKET, libc::SO_SNDBUF, 4096)
+            .unwrap();
+        let middle_filled = fill(|bytes| middle.write(bytes));
+        socket.replace(middle.as_raw_fd(), (5, 1)).unwrap();
+        old_peer
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        old_peer.read_exact(&mut vec![0; filled]).unwrap();
+        let mut interrupted = false;
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                std::future::poll_fn(|cx| {
+                    socket.poll_write_input(cx, true, WriteWaitOwner::Queued, |descriptor| {
+                        if !interrupted {
+                            interrupted = true;
+                            return Err(io::ErrorKind::Interrupted.into());
+                        }
+                        ClassicSocket::send(
+                            descriptor,
+                            b"current",
+                            nix::sys::socket::MsgFlags::empty(),
+                        )
+                    })
+                }),
+            )
+            .await
+            .is_err(),
+            "the old selected event qualifies only an EAGAIN on the full middle donor"
+        );
+        let mut old_writer = &old;
+        let refilled = fill(|bytes| old_writer.write(bytes));
+        socket.replace(current.as_raw_fd(), (5, 1)).unwrap();
+        middle_peer
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        middle_peer.read_exact(&mut vec![0; middle_filled]).unwrap();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                std::future::poll_fn(|cx| socket.poll_write(cx, b"current", true)),
+            )
+            .await
+            .is_err(),
+            "the proxy's old donor never acquired independent write selection"
+        );
+        old_peer.read_exact(&mut vec![0; refilled]).unwrap();
+        assert_eq!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                std::future::poll_fn(|cx| socket.poll_write(cx, b"current", true)),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+            7,
+            "a quiet middle donor cannot strand the same writer after replacement"
+        );
+        current_peer
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut result = [0; 7];
+        current_peer.read_exact(&mut result).unwrap();
+        assert_eq!(&result, b"current");
+        drop(socket);
+        assert!(old.peer_addr().is_ok());
+        assert!(middle.peer_addr().is_ok());
         assert!(current.peer_addr().is_ok());
     }
 
