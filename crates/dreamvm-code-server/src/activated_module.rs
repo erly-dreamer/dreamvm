@@ -1,6 +1,7 @@
 //! VM-qualified executable module generation.
 
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwapOption;
@@ -87,6 +88,11 @@ pub struct ActivatedExecutionModule {
     /// Resolved fully qualified call targets, one slot per instruction offset
     /// of this module, filled by the interpreter on first use.
     remote_call_sites: OnceLock<Box<[ArcSwapOption<RemoteCallTarget>]>>,
+    /// Call sites already seen to name neither a static nor a process BIF.
+    ///
+    /// The BIF tables are fixed once a VM is running, so a site that missed
+    /// both once misses them on every later call and can skip the lookups.
+    plain_user_sites: OnceLock<Box<[AtomicBool]>>,
 }
 
 /// What a call site resolved to, valid while the callable epoch it was
@@ -281,7 +287,32 @@ impl ActivatedExecutionModule {
             code_server_id,
             generation,
             remote_call_sites: OnceLock::new(),
+            plain_user_sites: OnceLock::new(),
         }))
+    }
+
+    /// Whether the call at `ip` was recorded as naming no BIF.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn is_plain_user_site(&self, ip: usize) -> bool {
+        self.plain_user_sites
+            .get()
+            .and_then(|sites| sites.get(ip))
+            .is_some_and(|site| site.load(Ordering::Relaxed))
+    }
+
+    /// Record that the call at `ip` missed both BIF tables.
+    #[doc(hidden)]
+    pub fn mark_plain_user_site(&self, ip: usize) {
+        let sites = self.plain_user_sites.get_or_init(|| {
+            (0..self.module.instructions.len())
+                .map(|_| AtomicBool::new(false))
+                .collect()
+        });
+        if let Some(site) = sites.get(ip) {
+            site.store(true, Ordering::Relaxed);
+        }
     }
 
     /// The target a fully qualified call at instruction offset `ip` resolved to

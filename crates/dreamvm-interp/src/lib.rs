@@ -8211,9 +8211,9 @@ fn resolve_direct_mfa_target(
     code_load_epoch: &CodeLoadEpoch,
     code_server: Option<&Mutex<dreamvm_code_server::CodeServer>>,
     dest: &ExtFunc,
+    target_module: &AtomIndex,
+    target_function: &AtomIndex,
 ) -> DirectMfaTargetResolution {
-    let target_module = caller_module.atom(dest.module);
-    let target_function = caller_module.atom(dest.function);
     if let Some(server) = code_server {
         // Read the epoch before taking the lock. A change that lands after this
         // read can only make what is stored below look older than it is, so a
@@ -12850,12 +12850,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         tail_call: bool,
         include_global: bool,
     ) -> Result<Option<Box<ReturnTraceMark>>, InterpError> {
+        // The idle gate comes first: an untraced call is the ordinary case and
+        // needs no function lookup. `target_ip` is an export entry the loader
+        // resolved, so the lookup below cannot miss for it; the assertion keeps
+        // the check the gate skips.
+        if self.selected_call_trace_is_idle() {
+            debug_assert!(
+                callee_module.function_at_ip(target_ip).is_some(),
+                "a resolved call target lies inside a function"
+            );
+            return Ok(None);
+        }
         let function = callee_module
             .function_at_ip(target_ip)
             .ok_or(InterpError::InvalidLabel(Label(target_ip as u32)))?;
-        if self.selected_call_trace_is_idle() {
-            return Ok(None);
-        }
         let module = callee_module.atom(callee_module.name).atom().clone();
         let name = callee_module.atom(function.name).atom().clone();
         if let Some(entry) = self.process.selected_completed_call_trace_entry.take()
@@ -16878,8 +16886,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // direct process-BIF call site has `process_bif_hint`, so skip the
         // static-table miss probe and fall through to the process-BIF table below.
         // Dynamic sites (apply) have no hints and keep the real lookup.
+        // A direct site that missed both tables on an earlier call misses them
+        // again: the tables do not change while a VM runs.
+        let plain_user_site = site.is_direct()
+            && self
+                .cur_module
+                .owner()
+                .activated_module()
+                .is_plain_user_site(self.process.ip);
         let static_bif_ref = static_bif_hint.or_else(|| {
-            if process_bif_hint.is_some() {
+            if process_bif_hint.is_some() || plain_user_site {
                 None
             } else {
                 self.bif_table.lookup(module_name, func_name, dest_arity)
@@ -16906,9 +16922,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         // --- Process-BIF / HO tables / ETS (require proc_ctx) ---
         if let Some(ctx) = self.proc_ctx.as_mut() {
-            let process_bif_idx = process_bif_hint
-                .map(|idx| idx as usize)
-                .or_else(|| ctx.process_bif_table.lookup(module_name, func_name, arity));
+            let process_bif_idx = process_bif_hint.map(|idx| idx as usize).or_else(|| {
+                if plain_user_site {
+                    None
+                } else {
+                    ctx.process_bif_table.lookup(module_name, func_name, arity)
+                }
+            });
             if let Some(idx) = process_bif_idx {
                 if ctx.process_bif_table.rustler_call(idx).is_some()
                     && current_loaded_resource_call_route(
@@ -16964,6 +16984,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
 
                 return FallThrough;
+            }
+            if site.is_direct()
+                && !plain_user_site
+                && static_bif_ref.is_none()
+                && process_bif_hint.is_none()
+                && process_bif_idx.is_none()
+            {
+                self.cur_module
+                    .owner()
+                    .activated_module()
+                    .mark_plain_user_site(self.process.ip);
             }
         }
 
@@ -18200,7 +18231,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             prepared_scope,
         ) {
             MfaDispatchOutcome::Handled(step) => step,
-            MfaDispatchOutcome::FallThrough => self.op_call_ext_user_module_fallback(dest, module),
+            MfaDispatchOutcome::FallThrough => {
+                self.op_call_ext_user_module_fallback(dest, target_module, target_function)
+            }
         }
     }
 
@@ -18215,10 +18248,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn op_call_ext_user_module_fallback(
         &mut self,
         dest: &ExtFunc,
-        caller_module: &ExecutionModuleDispatchBorrow,
+        target_module: &AtomIndex,
+        target_function: &AtomIndex,
     ) -> Result<DispatchStep, InterpError> {
-        let target_module = caller_module.atom(dest.module);
-        let target_function = caller_module.atom(dest.function);
         let module_name: &str = target_module.atom().as_str();
         let func_name: &str = target_function.atom().as_str();
         let dest_arity: u32 = dest.arity;
@@ -18233,6 +18265,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.code_load_epoch(),
             code_server,
             dest,
+            target_module,
+            target_function,
         );
 
         if let Some(ctx) = self.proc_ctx.as_mut() {
@@ -18556,7 +18590,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => {
-                self.op_call_ext_only_user_module_fallback(dest, module)
+                self.op_call_ext_only_user_module_fallback(dest, target_module, target_function)
             }
         }
     }
@@ -18570,10 +18604,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn op_call_ext_only_user_module_fallback(
         &mut self,
         dest: &ExtFunc,
-        caller_module: &ExecutionModuleDispatchBorrow,
+        target_module: &AtomIndex,
+        target_function: &AtomIndex,
     ) -> Result<DispatchStep, InterpError> {
-        let target_module = caller_module.atom(dest.module);
-        let target_function = caller_module.atom(dest.function);
         let module_name: &str = target_module.atom().as_str();
         let func_name: &str = target_function.atom().as_str();
         let dest_arity: u32 = dest.arity;
@@ -18588,6 +18621,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.code_load_epoch(),
             code_server,
             dest,
+            target_module,
+            target_function,
         );
         if let Some(ctx) = self.proc_ctx.as_mut() {
             // Read up front, because this is the only thing the not-dispatched
