@@ -2679,8 +2679,7 @@ mod selected_tests {
         assert!(!store.terminal_callback_matches(&original, &pid, other_directory));
         let refused = store
             .install_selected_send(&pid, directory, pending())
-            .err()
-            .expect("ordinary late sends cannot cross the close");
+            .expect_err("ordinary late sends cannot cross the close");
         drop(refused);
         store
             .install_selected_send(&pid, directory, pending().for_terminal_callback())
