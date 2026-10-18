@@ -75,6 +75,20 @@ real Unix-socket law drains and refills the old donor to distinguish actual
 selection from a writable proxy. CONNECT admission and its current-event
 withdrawal still require the original bank consumer cut.
 
+The CONNECT lender now borrows that same output wait without taking the
+writer half. Its Connecting purpose retains the parked writer's original
+purpose and waker; queued-zero and native retirement update only that return
+capability. Output readiness reads current SO_ERROR without peername, then
+releases the borrowed purpose after the current-role guard ends. Successful
+current Connecting callbacks select current input; other current roles return
+to their existing writer without inventing a CONNECT result. A writer which
+has not attempted I/O retains no descriptor snapshot merely because its role
+parked it. Real socket laws keep the writer half borrowed through CONNECT and
+replace an unattempted writer's donor before resuming it. These primitives
+are not yet nominated by canonical OPEN/CONNECT: original token admission,
+shared driver-alarm set/cancel and owned versus prebound timeout cleanup
+remain unfinished in the same bank.
+
 
 Canonical classic weak publication borrows the already reserved empty slot.
 Its original registry lock and VM qualification precede the lifecycle loan;

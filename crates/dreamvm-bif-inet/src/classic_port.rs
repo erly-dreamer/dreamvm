@@ -310,6 +310,20 @@ impl ClassicPortResource {
         }
     }
 
+    /// Validate canonical CONNECT without borrowing or starting a native writer.
+    #[doc(hidden)]
+    pub fn prepare_banked_tcp_connect(
+        &self,
+        data: &[u8],
+    ) -> Result<crate::ClassicTcpConnectRequest, erly_symbols::Atom> {
+        match &self.resource {
+            ClassicResource::Connected(socket) => {
+                crate::ClassicTcpConnectRequest::prepare(socket, data)
+            }
+            _ => Err(erly_symbols::Atom::known("exbadport")),
+        }
+    }
+
     /// Clone only the original canonical driver's existing notice route.
     #[doc(hidden)]
     #[must_use]

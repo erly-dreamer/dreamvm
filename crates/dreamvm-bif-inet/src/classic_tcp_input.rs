@@ -2,7 +2,7 @@
 
 use crate::classic_port::{ClassicPortResource, ClassicResource};
 use crate::resource::{OwnedReadHalf, SocketInner};
-use crate::socket_descriptor::ClassicReadSelection;
+use crate::socket_descriptor::{ClassicConnectSelection, ClassicReadSelection};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
@@ -13,6 +13,67 @@ type HalfLoan = Pin<Box<dyn Future<Output = OwnedMutexGuard<Option<OwnedReadHalf
 type Notification = Pin<Box<OwnedNotified>>;
 type PassiveFraming = Pin<Box<dyn Future<Output = OwnedMutexGuard<Vec<u8>>> + Send>>;
 type ActivePublication = Pin<Box<dyn Future<Output = (Vec<u8>, bool)> + Send>>;
+
+/// Validated CONNECT operands for the original single-token bank.
+#[doc(hidden)]
+pub struct ClassicTcpConnectRequest {
+    address: socket2::SockAddr,
+    timeout: Option<u64>,
+}
+
+impl ClassicTcpConnectRequest {
+    pub(crate) fn prepare(
+        resource: &dreamvm_resources::Resource<crate::resource::SocketState>,
+        data: &[u8],
+    ) -> Result<Self, erly_symbols::Atom> {
+        resource
+            .with_value(|state| {
+                let inner = state.inner();
+                let role = inner.role.lock().expect("TCP role mutex poisoned");
+                if inner.closed.load(Ordering::Acquire) {
+                    return Err(erly_symbols::Atom::known("exbadport"));
+                }
+                match *role {
+                    crate::TcpRole::Connected => return Err(erly_symbols::Atom::known("eisconn")),
+                    crate::TcpRole::Connecting => return Err(erly_symbols::Atom::known("einval")),
+                    _ => {}
+                }
+                if data.len() < 6 {
+                    return Err(erly_symbols::Atom::known("einval"));
+                }
+                let timeout = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                let (address, _) = crate::inet_driver_selected::linked_address(
+                    &data[4..],
+                    inner.socket_fd.address_family(),
+                )
+                .map_err(|error| {
+                    erly_symbols::Atom::known(crate::classic_descriptor_control::bind_error_name(
+                        error,
+                    ))
+                })?;
+                Ok(Self {
+                    address,
+                    timeout: (timeout != u32::MAX).then_some(u64::from(timeout)),
+                })
+            })
+            .map_err(|_| erly_symbols::Atom::known("closed"))?
+    }
+
+    /// The original CONNECT timer begins after its first pending syscall.
+    #[must_use]
+    pub fn timeout(&self) -> Option<u64> {
+        self.timeout
+    }
+}
+
+/// Output dispatch through the current role, independently of token origin.
+#[doc(hidden)]
+pub enum ClassicTcpOutputEvent {
+    /// Current Connecting callback reads SO_ERROR on the current descriptor.
+    Connect(std::io::Result<()>),
+    /// Another current role releases the original output writer.
+    Writer,
+}
 
 enum InputHalf {
     Acquiring {
@@ -54,6 +115,7 @@ pub struct ClassicTcpInput {
     inner: SocketInner,
     // Withdraw the selection before lending the actual half to another owner.
     selection: Option<ClassicReadSelection>,
+    output_selection: Option<ClassicConnectSelection>,
     half: Option<InputHalf>,
     stopped: Notification,
     rearmed: Notification,
@@ -83,6 +145,7 @@ impl ClassicTcpInput {
             runtime,
             inner,
             selection: None,
+            output_selection: None,
             half,
             stopped,
             rearmed,
@@ -104,6 +167,92 @@ impl ClassicTcpInput {
     #[must_use]
     pub fn current_role(&self) -> crate::TcpRole {
         *self.inner.role.lock().expect("TCP role mutex poisoned")
+    }
+
+    /// Execute the admitted CONNECT through the same descriptor selection.
+    /// Returns true for an immediate success, without an asynchronous token.
+    ///
+    /// # Errors
+    /// Retains the current-role refusal or the original connect syscall errno.
+    pub fn admit_connect(
+        &mut self,
+        request: &ClassicTcpConnectRequest,
+    ) -> Result<bool, erly_symbols::Atom> {
+        let mut role = self.inner.role.lock().expect("TCP role mutex poisoned");
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(erly_symbols::Atom::known("exbadport"));
+        }
+        if self.output_selection.is_some() {
+            return Err(erly_symbols::Atom::known("einval"));
+        }
+        match *role {
+            crate::TcpRole::Connected => return Err(erly_symbols::Atom::known("eisconn")),
+            crate::TcpRole::Connecting => return Err(erly_symbols::Atom::known("einval")),
+            _ => {}
+        }
+        let output = self
+            .inner
+            .socket_fd
+            .start_connect(&request.address)
+            .map_err(|error| {
+                erly_symbols::Atom::known(crate::classic_error::classic_error_name(&error))
+            })?;
+        let immediate = output.is_none();
+        self.output_selection = output;
+        *role = if immediate {
+            crate::TcpRole::Connected
+        } else {
+            crate::TcpRole::Connecting
+        };
+        let wake = if immediate && !self.is_passive() {
+            self.inner.socket_fd.set_read_interest(true, false)
+        } else {
+            None
+        };
+        drop(role);
+        if let Some(wake) = wake {
+            wake.wake();
+        }
+        Ok(immediate)
+    }
+
+    /// Poll current-role output without borrowing the parked writer's half.
+    /// The bank still owns the original single token and its deadline.
+    pub fn poll_output(&mut self, cx: &mut Context<'_>) -> Poll<ClassicTcpOutputEvent> {
+        let Some(output) = self.output_selection.as_ref() else {
+            return Poll::Pending;
+        };
+        let mut role = self.inner.role.lock().expect("TCP role mutex poisoned");
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Poll::Pending;
+        }
+        let connecting = *role == crate::TcpRole::Connecting;
+        let result = std::task::ready!(output.poll_output(cx, connecting));
+        let mut wake = None;
+        if connecting {
+            *role = if result.is_ok() {
+                crate::TcpRole::Connected
+            } else {
+                crate::TcpRole::Open
+            };
+            if result.is_ok() && !self.is_passive() {
+                wake = self.inner.socket_fd.set_read_interest(true, false);
+            }
+        }
+        let withdraw_current = connecting || *role != crate::TcpRole::Connected;
+        drop(role);
+        self.output_selection
+            .take()
+            .expect("same selected output")
+            .release(withdraw_current);
+        if let Some(wake) = wake {
+            wake.wake();
+        }
+        Poll::Ready(if connecting {
+            ClassicTcpOutputEvent::Connect(result)
+        } else {
+            ClassicTcpOutputEvent::Writer
+        })
     }
 
     /// Observe the current framing budget under the original socket owner.
@@ -470,6 +619,58 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn connect_uses_original_selection_while_writer_half_remains_borrowed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let opened = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        let descriptor = opened.as_raw_fd();
+        let socket = ClassicSocket::try_owned_open(opened)
+            .map_err(|(_, error)| error)
+            .unwrap();
+        let state = SocketState::new_with_role(
+            AcceptedStream::External(socket),
+            None,
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+            TcpRole::Open,
+        )
+        .unwrap();
+        let inner = state.clone_inner();
+        let resource = dreamvm_resources::Resource::new_unregistered(state);
+        let mut source =
+            ClassicTcpInput::prepare(resource.clone(), tokio::runtime::Handle::current()).unwrap();
+        let _original_writer = inner.write_half.lock().await;
+        let mut data = 1000u32.to_be_bytes().to_vec();
+        data.push(1);
+        data.extend_from_slice(&listener.local_addr().unwrap().port().to_be_bytes());
+        data.extend_from_slice(&[127, 0, 0, 1]);
+        let request = ClassicTcpConnectRequest::prepare(&resource, &data).unwrap();
+        assert_eq!(request.timeout(), Some(1000));
+        let immediate = source.admit_connect(&request).unwrap();
+        let (_peer, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        if !immediate {
+            let event = tokio::time::timeout(
+                Duration::from_secs(3),
+                std::future::poll_fn(|cx| source.poll_output(cx)),
+            )
+            .await
+            .unwrap();
+            let ClassicTcpOutputEvent::Connect(result) = event else {
+                panic!("original CONNECT callback")
+            };
+            result.unwrap();
+        }
+        assert_eq!(source.current_role(), TcpRole::Connected);
+        assert_eq!(inner.socket_fd.as_raw_fd(), descriptor);
     }
 
     #[tokio::test]

@@ -295,10 +295,89 @@ enum WriteWaitOwner {
     Native,
 }
 
-struct SocketWait {
+enum WriteWaitPurpose {
+    Writer(WriteWaitOwner),
+    Connecting { parked: Option<ParkedWriter> },
+}
+
+struct ParkedWriter {
     owner: WriteWaitOwner,
-    phase: SelectionPhase,
     waker: Option<std::task::Waker>,
+}
+
+enum WritePhase {
+    // A parked writer has not selected any descriptor by merely being polled.
+    Initial,
+    Selected,
+    CurrentData(std::sync::Arc<SocketReadiness>),
+}
+
+struct SocketWait {
+    purpose: WriteWaitPurpose,
+    phase: WritePhase,
+    waker: Option<std::task::Waker>,
+}
+
+/// The original CONNECT record lends the same output selection, not its half.
+pub(crate) struct ClassicConnectSelection(Option<std::sync::Arc<ClassicSocket>>);
+
+impl Drop for ClassicConnectSelection {
+    fn drop(&mut self) {
+        if let Some(socket) = self.0.take() {
+            socket.finish_connect_selection(true);
+        }
+    }
+}
+
+impl ClassicConnectSelection {
+    // Retire after releasing the current-role guard. FDOPEN itself does not
+    // withdraw output; a current Connected callback resumes its queued writer.
+    pub(crate) fn release(mut self, withdraw_current: bool) {
+        if let Some(socket) = self.0.take() {
+            socket.finish_connect_selection(withdraw_current);
+        }
+    }
+
+    pub(crate) fn poll_output(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        connecting: bool,
+    ) -> std::task::Poll<io::Result<()>> {
+        use std::task::Poll;
+        let mut state = self
+            .0
+            .as_ref()
+            .expect("original output selection")
+            .selection
+            .lock()
+            .expect("classic selection poisoned");
+        let Some(wait) = state.write_wait.as_mut() else {
+            return Poll::Pending;
+        };
+        if !matches!(wait.purpose, WriteWaitPurpose::Connecting { .. }) {
+            return Poll::Pending;
+        }
+        wait.waker = Some(cx.waker().clone());
+        if state.ignored {
+            return Poll::Pending;
+        }
+        let current = state.descriptor;
+        for selected in &state.selected_write {
+            let result = selected.queue.poll_attempt(cx, true, || {
+                if !connecting {
+                    return Ok(());
+                }
+                match current.read_integer_option(libc::SOL_SOCKET, libc::SO_ERROR)? {
+                    0 => Ok(()),
+                    error => Err(io::Error::from_raw_os_error(error)),
+                }
+            });
+            if result.is_ready() {
+                return result;
+            }
+        }
+        Poll::Pending
+    }
 }
 
 /// Retires the exact passive selection before its original slot is released.
@@ -472,6 +551,23 @@ impl ClassicSocket {
             .supplied_type
     }
 
+    pub(crate) fn address_family(&self) -> Option<u8> {
+        let state = self.selection.lock().expect("classic selection poisoned");
+        state.supplied_type.map(|(family, _)| family).or_else(|| {
+            state.descriptor.address(false).ok().and_then(|address| {
+                if address.is_ipv4() {
+                    Some(1)
+                } else if address.is_ipv6() {
+                    Some(2)
+                } else if address.is_unix() {
+                    Some(5)
+                } else {
+                    None
+                }
+            })
+        })
+    }
+
     pub(crate) fn prebound(&self) -> bool {
         self.selection
             .lock()
@@ -640,7 +736,7 @@ impl ClassicSocket {
         }
         let current = state.write.clone();
         if let Some(SocketWait {
-            phase: SelectionPhase::CurrentData(queue),
+            phase: WritePhase::CurrentData(queue),
             ..
         }) = &mut state.write_wait
         {
@@ -866,21 +962,32 @@ impl ClassicSocket {
         use std::task::Poll;
         let mut state = self.selection.lock().expect("classic selection poisoned");
         let mut wait = state.write_wait.take().unwrap_or_else(|| SocketWait {
-            owner,
-            phase: SelectionPhase::Initial(state.descriptor),
+            purpose: WriteWaitPurpose::Writer(owner),
+            phase: WritePhase::Initial,
             waker: None,
         });
-        wait.owner = owner;
+        if let WriteWaitPurpose::Connecting { parked } = &mut wait.purpose {
+            if parked.is_none() {
+                wait.phase = WritePhase::Initial;
+            }
+            *parked = Some(ParkedWriter {
+                owner,
+                waker: Some(cx.waker().clone()),
+            });
+            state.write_wait = Some(wait);
+            return Poll::Pending;
+        }
+        wait.purpose = WriteWaitPurpose::Writer(owner);
         wait.waker = Some(cx.waker().clone());
         loop {
-            if !enabled || (state.ignored && !matches!(wait.phase, SelectionPhase::Initial(_))) {
+            if !enabled || (state.ignored && !matches!(wait.phase, WritePhase::Initial)) {
                 state.write_wait = Some(wait);
                 return Poll::Pending;
             }
-            let phase = std::mem::replace(&mut wait.phase, SelectionPhase::Selected);
+            let phase = std::mem::replace(&mut wait.phase, WritePhase::Selected);
             let (attempted, initial, result) = match phase {
-                SelectionPhase::Initial(descriptor) => (descriptor, true, operation(descriptor)),
-                SelectionPhase::Selected => {
+                WritePhase::Initial => (state.descriptor, true, operation(state.descriptor)),
+                WritePhase::Selected => {
                     Self::register_owned_selection(&mut state)?;
                     let current = state.descriptor;
                     let mut result = None;
@@ -898,7 +1005,7 @@ impl ClassicSocket {
                     };
                     (current, false, result)
                 }
-                SelectionPhase::CurrentData(queue) => {
+                WritePhase::CurrentData(queue) => {
                     let mut eligible = false;
                     for selected in &state.selected_write {
                         eligible |= selected.queue.actual_ready(cx, true)?;
@@ -908,7 +1015,7 @@ impl ClassicSocket {
                     }
                     match queue.poll_attempt(cx, true, || operation(state.descriptor)) {
                         Poll::Pending => {
-                            wait.phase = SelectionPhase::CurrentData(queue);
+                            wait.phase = WritePhase::CurrentData(queue);
                             state.write_wait = Some(wait);
                             return Poll::Pending;
                         }
@@ -928,7 +1035,7 @@ impl ClassicSocket {
                     if initial {
                         Self::select_current_write(&mut state);
                     }
-                    wait.phase = SelectionPhase::CurrentData(state.write.clone());
+                    wait.phase = WritePhase::CurrentData(state.write.clone());
                 }
                 result => {
                     // Progress and errors both retain the original retirement
@@ -936,7 +1043,7 @@ impl ClassicSocket {
                     if result.is_ok() && initial {
                         // A successful initial syscall has not selected
                         // output yet. Keep attempting until actual EAGAIN.
-                        wait.phase = SelectionPhase::Initial(state.descriptor);
+                        wait.phase = WritePhase::Initial;
                     }
                     state.write_wait = Some(wait);
                     return Poll::Ready(result);
@@ -947,38 +1054,156 @@ impl ClassicSocket {
 
     pub(crate) fn clear_queued_write(&self) {
         let mut state = self.selection.lock().expect("classic selection poisoned");
-        if state
-            .write_wait
-            .as_ref()
-            .is_some_and(|wait| wait.owner == WriteWaitOwner::Queued)
-        {
-            state.write_wait = None;
-            let current = state.descriptor.0;
-            state
-                .selected_write
-                .retain(|selected| selected.descriptor.0 != current);
+        let Some(wait) = state.write_wait.as_mut() else {
+            return;
+        };
+        match &mut wait.purpose {
+            WriteWaitPurpose::Connecting { parked } => {
+                if parked
+                    .as_ref()
+                    .is_some_and(|writer| writer.owner == WriteWaitOwner::Queued)
+                {
+                    *parked = None;
+                }
+            }
+            WriteWaitPurpose::Writer(WriteWaitOwner::Queued) => {
+                state.write_wait = None;
+                Self::withdraw_current_write(&mut state);
+            }
+            WriteWaitPurpose::Writer(WriteWaitOwner::Native) => {}
         }
     }
 
     pub(crate) fn begin_native_write(&self) {
         let mut state = self.selection.lock().expect("classic selection poisoned");
         if let Some(wait) = state.write_wait.as_mut() {
-            wait.owner = WriteWaitOwner::Native;
+            match &mut wait.purpose {
+                WriteWaitPurpose::Writer(owner) => *owner = WriteWaitOwner::Native,
+                WriteWaitPurpose::Connecting { parked } => {
+                    if parked.is_none() {
+                        wait.phase = WritePhase::Initial;
+                    }
+                    let writer = parked.get_or_insert(ParkedWriter {
+                        owner: WriteWaitOwner::Native,
+                        waker: None,
+                    });
+                    writer.owner = WriteWaitOwner::Native;
+                }
+            }
         }
     }
 
     pub(crate) fn finish_native_write(&self, queued: bool) {
         let mut state = self.selection.lock().expect("classic selection poisoned");
-        if let Some(wait) = state.write_wait.as_mut() {
-            if queued {
-                wait.owner = WriteWaitOwner::Queued;
-            } else {
-                state.write_wait = None;
-                let current = state.descriptor.0;
-                state
-                    .selected_write
-                    .retain(|selected| selected.descriptor.0 != current);
+        let Some(wait) = state.write_wait.as_mut() else {
+            return;
+        };
+        match &mut wait.purpose {
+            WriteWaitPurpose::Connecting { parked } => {
+                if queued {
+                    let writer = parked.get_or_insert(ParkedWriter {
+                        owner: WriteWaitOwner::Queued,
+                        waker: None,
+                    });
+                    writer.owner = WriteWaitOwner::Queued;
+                } else {
+                    *parked = None;
+                }
             }
+            WriteWaitPurpose::Writer(owner) if queued => *owner = WriteWaitOwner::Queued,
+            WriteWaitPurpose::Writer(_) => {
+                state.write_wait = None;
+                Self::withdraw_current_write(&mut state);
+            }
+        }
+    }
+
+    fn withdraw_current_write(state: &mut SocketSelection) {
+        let current = state.descriptor.0;
+        state
+            .selected_write
+            .retain(|selected| selected.descriptor.0 != current);
+    }
+
+    // The accepted bank request has already reserved its reply and token seat.
+    // Prepare every fallible registration before the one connect syscall.
+    pub(crate) fn start_connect(
+        self: &std::sync::Arc<Self>,
+        address: &socket2::SockAddr,
+    ) -> io::Result<Option<ClassicConnectSelection>> {
+        let mut state = self.selection.lock().expect("classic selection poisoned");
+        if state
+            .write_wait
+            .as_ref()
+            .is_some_and(|wait| matches!(wait.purpose, WriteWaitPurpose::Connecting { .. }))
+        {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        state
+            .selected_write
+            .try_reserve(1)
+            .map_err(|_| io::Error::from_raw_os_error(libc::ENOMEM))?;
+        Self::register_owned_selection(&mut state)?;
+        match state.descriptor.connect(address) {
+            Ok(()) => Ok(None),
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.raw_os_error() == Some(libc::EINPROGRESS) =>
+            {
+                Self::select_current_write(&mut state);
+                let (parked, phase) = match state.write_wait.take() {
+                    Some(wait) => {
+                        let WriteWaitPurpose::Writer(owner) = wait.purpose else {
+                            unreachable!("qualified original wait")
+                        };
+                        (
+                            Some(ParkedWriter {
+                                owner,
+                                waker: wait.waker,
+                            }),
+                            wait.phase,
+                        )
+                    }
+                    None => (None, WritePhase::Selected),
+                };
+                let mut wait = SocketWait {
+                    purpose: WriteWaitPurpose::Connecting { parked: None },
+                    phase,
+                    waker: None,
+                };
+                wait.purpose = WriteWaitPurpose::Connecting { parked };
+                state.write_wait = Some(wait);
+                Ok(Some(ClassicConnectSelection(Some(self.clone()))))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn finish_connect_selection(&self, withdraw_current: bool) {
+        let wake = {
+            let mut state = self.selection.lock().expect("classic selection poisoned");
+            let Some(mut wait) = state.write_wait.take() else {
+                return;
+            };
+            let WriteWaitPurpose::Connecting { parked } = wait.purpose else {
+                state.write_wait = Some(wait);
+                return;
+            };
+            if withdraw_current || parked.is_none() {
+                Self::withdraw_current_write(&mut state);
+            }
+            if let Some(writer) = parked {
+                wait.purpose = WriteWaitPurpose::Writer(writer.owner);
+                wait.waker = writer.waker;
+                let wake = wait.waker.clone();
+                state.write_wait = Some(wait);
+                wake
+            } else {
+                None
+            }
+        };
+        if let Some(wake) = wake {
+            wake.wake();
         }
     }
 
@@ -1112,8 +1337,8 @@ impl ClassicSocket {
             // be polled or FDOPEN can replace the current descriptor.
             Self::select_current_write(&mut state);
             state.write_wait = Some(SocketWait {
-                owner: WriteWaitOwner::Queued,
-                phase: SelectionPhase::Selected,
+                purpose: WriteWaitPurpose::Writer(WriteWaitOwner::Queued),
+                phase: WritePhase::Selected,
                 waker: None,
             });
         }
@@ -1350,6 +1575,42 @@ mod tests {
         drop(socket);
         assert!(old.peer_addr().is_ok());
         assert!(current.peer_addr().is_ok());
+    }
+
+    #[tokio::test]
+    async fn unattempted_writer_uses_current_descriptor_after_role_park() {
+        use std::io::Read;
+        let (old, mut old_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (current, mut current_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let socket = ClassicSocket::new(old.as_raw_fd(), (5, 1)).unwrap();
+        assert!(
+            std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(socket.poll_write(cx, b"new", false).is_pending())
+            })
+            .await
+        );
+        socket.replace(current.as_raw_fd(), (5, 1)).unwrap();
+        assert_eq!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                std::future::poll_fn(|cx| socket.poll_write(cx, b"new", true))
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+            3
+        );
+        old_peer.set_nonblocking(true).unwrap();
+        assert_eq!(
+            old_peer.read(&mut [0; 3]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        current_peer
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut result = [0; 3];
+        current_peer.read_exact(&mut result).unwrap();
+        assert_eq!(&result, b"new");
     }
 
     #[tokio::test]

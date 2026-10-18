@@ -204,22 +204,7 @@ impl ClassicPortResource {
             }
         } else if operation == 0x03f1_a306 {
             let socket = socket.as_ref().expect("admitted original descriptor");
-            let family = socket
-                .supplied_type()
-                .map(|(family, _)| family)
-                .or_else(|| {
-                    socket.descriptor().address(false).ok().and_then(|address| {
-                        if address.is_ipv4() {
-                            Some(1)
-                        } else if address.is_ipv6() {
-                            Some(2)
-                        } else if address.is_unix() {
-                            Some(5)
-                        } else {
-                            None
-                        }
-                    })
-                });
+            let family = socket.address_family();
             match crate::inet_driver_selected::linked_address(data, family) {
                 Ok((address, requested_port)) => DescriptorAction::Bind {
                     address,
@@ -260,7 +245,7 @@ impl ClassicPortResource {
     }
 }
 
-fn bind_error_name(error: crate::InetDriverBindError) -> &'static str {
+pub(crate) fn bind_error_name(error: crate::InetDriverBindError) -> &'static str {
     match error {
         crate::InetDriverBindError::Invalid => "einval",
         crate::InetDriverBindError::BadPort => "exbadport",
