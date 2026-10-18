@@ -1648,6 +1648,10 @@ where
 
 /// Import owned source roles and build one mailbox value in a single install.
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "complete inventory, source recipe and original incoming fit stay explicit at the sole mailbox installation"
+)]
 pub(crate) fn install_selected_owned_built_mailbox_message<'roots, I>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
