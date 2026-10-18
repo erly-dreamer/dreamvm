@@ -911,6 +911,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn owned_open_registers_the_same_descriptor_after_connect() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let owned = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        let descriptor = owned.as_raw_fd();
+        let socket = ClassicSocket::try_owned_open(owned)
+            .map_err(|(_, error)| error)
+            .unwrap();
+        assert!(matches!(
+            socket.selection.lock().unwrap().read.as_ref(),
+            SocketReadiness::Unregistered
+        ));
+        match socket
+            .descriptor()
+            .connect(&listener.local_addr().unwrap().into())
+        {
+            Ok(()) => {}
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.raw_os_error() == Some(libc::EINPROGRESS) => {}
+            Err(error) => panic!("original connect: {error}"),
+        }
+        let (mut peer, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        let (read, waiting) = parked_read(socket.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(3), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let selected = socket.selection.lock().unwrap();
+            assert!(matches!(selected.read.as_ref(), SocketReadiness::Direct(_)));
+            assert!(std::sync::Arc::ptr_eq(&selected.read, &selected.write));
+            assert_eq!(selected.owner.as_ref().unwrap().as_raw_fd(), descriptor);
+        }
+        peer.write_all(b"connected").await.unwrap();
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(3), read)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, b"connected");
+        assert_eq!(socket.as_raw_fd(), descriptor);
+    }
+
+    #[tokio::test]
     async fn stale_readiness_rearms_the_original_waiter() {
         use std::io::{Read, Write};
         let (mut donor, mut peer) = pair();
