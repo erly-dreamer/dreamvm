@@ -2139,6 +2139,13 @@ definition is `badrecord`, an unknown supplied field overrides a delayed
 failure is a `ResidentException`; a committed record retries the same IP and
 writes its destination once. Record update remains on its existing path.
 
+The direct default-off `native-record-admission-buffer-reuse` candidate uses
+exact-capacity caller vectors as the admitted activated and root buffers,
+growing the root vector for its final nil seat after destination reservation.
+Non-exact caller vectors retain the ordinary exact-buffer preparation. This
+private experiment changes no public contract and still requires a matched
+real-record comparison before adoption.
+
 ## Exceptions and stack traces
 
 BEAM exceptions remain values until they cross the process boundary.
