@@ -120,6 +120,14 @@ const PROBE_BODY: &str = r#"
     io:format("START_WS_NE_HEAP=~p~n", [lists:any(Ne, Starts)]),
     io:format("END_WS_NE_HEAP=~p~n", [lists:any(Ne, Ends)]),
 
+    %% recent_size is the original high-water prefix, not all young words.
+    %% This allocation loop leaves fresh words both at a GC start and at the
+    %% final parked process-info observation.
+    Fresh = fun(L) -> proplists:get_value(recent_size, L) <
+                      proplists:get_value(heap_size, L) end,
+    io:format("START_HAS_FRESH_WORDS=~p~n", [lists:any(Fresh, Starts)]),
+    io:format("GCI_HAS_FRESH_WORDS=~p~n", [Fresh(GCI)]),
+
     halt(0).
 
 burn(0) -> ok;
@@ -193,6 +201,8 @@ fn gc_trace_info_agrees_with_process_info_like_otp() {
         "BIN_VHEAP_BLOCK_GT0=true",
         "START_WS_NE_HEAP=true",
         "END_WS_NE_HEAP=true",
+        "START_HAS_FRESH_WORDS=true",
+        "GCI_HAS_FRESH_WORDS=true",
     ] {
         assert!(
             otp.contains(expected),
