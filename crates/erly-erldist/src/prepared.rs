@@ -449,6 +449,33 @@ pub fn prepared_dist_spawn_request_term_budget(
     Ok(adapter_budget.min(body_budget))
 }
 
+pub(crate) fn prepared_dist_spawn_reply_term_budget(
+    flags: DFlags,
+    reply: &PreparedDistSpawnReply,
+    max_frame_bytes: usize,
+) -> Result<usize, PreparedDistSpawnReplyFailureKind> {
+    if !flags.contains(DFlag::Spawn) {
+        return Err(PreparedDistSpawnReplyFailureKind::FeatureNotNegotiated(
+            DFlag::Spawn,
+        ));
+    }
+    let has_dist_header =
+        flags.contains(DFlag::DistHdrAtomCache) || flags.contains(DFlag::Fragments);
+    let dist_prefix_len: usize = if has_dist_header { 3 } else { 2 };
+    let control_len = spawn_reply_control_len(reply);
+    let fixed = 4usize
+        .checked_add(dist_prefix_len)
+        .and_then(|len| len.checked_add(control_len))
+        .ok_or(PreparedDistSpawnReplyFailureKind::FrameTooLarge)?;
+    let adapter_budget = max_frame_bytes
+        .checked_sub(fixed)
+        .ok_or(PreparedDistSpawnReplyFailureKind::FrameTooLarge)?;
+    let body_budget = (u32::MAX as usize)
+        .checked_sub(dist_prefix_len + control_len)
+        .ok_or(PreparedDistSpawnReplyFailureKind::FrameTooLarge)?;
+    Ok(adapter_budget.min(body_budget))
+}
+
 /// One source-conserving spawn request whose variable ETF terms are encoded.
 #[doc(hidden)]
 #[derive(Debug)]

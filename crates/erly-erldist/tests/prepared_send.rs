@@ -586,6 +586,61 @@ fn prepared_spawn_budget_is_exact_for_segmented_control_and_payload() {
 }
 
 #[test]
+fn prepared_spawn_reply_budget_matches_its_exact_control_prefix() {
+    let node = Atom::known("sender@host");
+    let to = pid(&node, 7);
+    let request_id = Ref::new(node, 1, &[41, 42]).expect("request ref");
+    for header in [false, true] {
+        let mut flags = DFlags::default().set(DFlag::Spawn);
+        if !header {
+            flags = flags.clear(DFlag::DistHdrAtomCache).clear(DFlag::Fragments);
+        } else {
+            flags = flags.set(DFlag::DistHdrAtomCache);
+        }
+        for result in [
+            SpawnResult::Spawned(to.clone()),
+            SpawnResult::Error(Atom::known("system_limit")),
+        ] {
+            let sender = Connection::establish(flags, 1, 1);
+            let reply = PreparedDistSpawnReply::new(
+                request_id.clone(),
+                to.clone(),
+                SpawnReplyFlags::from_raw(3),
+                result,
+            );
+            let budget = sender
+                .prepared_spawn_reply_term_budget(&reply, 4096)
+                .expect("negotiated reply allowance");
+            let token =
+                PreencodedEtfTerm::try_from_chunks(vec![vec![97; budget].into_boxed_slice()])
+                    .expect("nonempty token segment");
+            let frame = sender
+                .prepare_preencoded_spawn_reply(reply.with_trace_token(token))
+                .expect("exact allowance frames");
+            assert_eq!(frame.remaining_len(), 4096);
+        }
+    }
+    let disabled = Connection::establish(DFlags::default().clear(DFlag::Spawn), 1, 1);
+    let reply = PreparedDistSpawnReply::new(
+        request_id,
+        to,
+        SpawnReplyFlags::from_raw(0),
+        SpawnResult::Error(Atom::known("badopt")),
+    );
+    assert_eq!(
+        disabled.prepared_spawn_reply_term_budget(&reply, 4096),
+        Err(PreparedDistSpawnReplyFailureKind::FeatureNotNegotiated(
+            DFlag::Spawn
+        ))
+    );
+    let sender = Connection::establish(DFlags::default().set(DFlag::Spawn), 1, 1);
+    assert_eq!(
+        sender.prepared_spawn_reply_term_budget(&reply, 0),
+        Err(PreparedDistSpawnReplyFailureKind::FrameTooLarge)
+    );
+}
+
+#[test]
 fn prepared_spawn_reply_is_a_control_only_round_trip() {
     let node = Atom::known("sender@host");
     let to = pid(&node, 7);

@@ -339,7 +339,7 @@ where
         self.state.prepared_send_term_budget(from, target, traced)
     }
 
-    /// Compute the exact options-plus-arguments allowance for one prepared
+    /// Compute the exact options, token, and arguments allowance for one prepared
     /// spawn request on this live negotiated connection.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)] // The fields are the op-29 wire tuple.
@@ -360,6 +360,15 @@ where
             function,
             arity,
         )
+    }
+
+    /// Bound this reply's optional token by the original live write cap.
+    #[doc(hidden)]
+    pub fn prepared_spawn_reply_term_budget(
+        &self,
+        reply: &PreparedDistSpawnReply,
+    ) -> Result<usize, erly_erldist::PreparedDistSpawnReplyFailureKind> {
+        self.state.prepared_spawn_reply_term_budget(reply)
     }
 
     /// Queue one OTP net-ticktime transition auxiliary tick without flushing.

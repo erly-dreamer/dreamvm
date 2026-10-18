@@ -477,6 +477,20 @@ impl Connection {
         )
     }
 
+    /// Compute the exact optional token allowance after this spawn reply's fields.
+    #[doc(hidden)]
+    pub fn prepared_spawn_reply_term_budget(
+        &self,
+        reply: &crate::PreparedDistSpawnReply,
+        max_frame_bytes: usize,
+    ) -> Result<usize, crate::PreparedDistSpawnReplyFailureKind> {
+        crate::prepared::prepared_dist_spawn_reply_term_budget(
+            self.negotiated_flags,
+            reply,
+            max_frame_bytes,
+        )
+    }
+
     /// Whether `frame` was prepared by this exact negotiated connection.
     #[doc(hidden)]
     pub fn owns_prepared_frame(&self, frame: &PreparedDistFrame) -> bool {

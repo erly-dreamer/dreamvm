@@ -353,6 +353,17 @@ impl AsyncDistState {
         )
     }
 
+    pub(crate) fn prepared_spawn_reply_term_budget(
+        &self,
+        reply: &erly_erldist::PreparedDistSpawnReply,
+    ) -> Result<usize, erly_erldist::PreparedDistSpawnReplyFailureKind> {
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or(erly_erldist::PreparedDistSpawnReplyFailureKind::ConnectionClosed)?;
+        connection.prepared_spawn_reply_term_budget(reply, self.max_pending_writes_bytes)
+    }
+
     pub(crate) fn install_prepared_frame(&mut self, frame: PreparedDistFrame) {
         self.prepared_write = Some(frame);
         self.messages_sent += 1;
@@ -1062,6 +1073,21 @@ mod tests {
                 .flat_map(|chunk| chunk.iter().copied())
                 .collect::<Vec<_>>();
             state.max_pending_writes_bytes = untraced.remaining_len();
+            if reply {
+                let source = PreparedDistSpawnReply::new(
+                    reference.clone(),
+                    from.clone(),
+                    SpawnReplyFlags::from_raw(0),
+                    SpawnResult::Error(Atom::known("badopt")),
+                );
+                assert_eq!(state.prepared_spawn_reply_term_budget(&source), Ok(0));
+                state.max_pending_writes_bytes = traced.remaining_len();
+                assert_eq!(
+                    state.prepared_spawn_reply_term_budget(&source),
+                    Ok(traced.remaining_len() - untraced.remaining_len()),
+                );
+                state.max_pending_writes_bytes = untraced.remaining_len();
+            }
             assert!(traced.remaining_len() > state.max_pending_writes_bytes);
             let (kind, returned) = state
                 .admit_prepared_frame(traced)
