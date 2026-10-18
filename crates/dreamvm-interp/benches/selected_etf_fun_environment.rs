@@ -96,12 +96,19 @@ fn main() {
         );
     }
 
-    let environment = Term::List {
-        elements: fun.free_vars.clone(),
-        tail: Box::new(Term::Nil),
-    };
-    let environment_etf = erly_etf::encode_with_prefix(&environment);
-    let environment_digest = hex(&Sha256::digest(environment_etf));
+    // Hash the fixture's known small-integer captures in emitted order without
+    // cloning the decoded ETF terms.
+    let mut environment_values = Vec::with_capacity(32 + 8 * fun.free_vars.len());
+    environment_values.extend_from_slice(b"small-integer-captures-v1");
+    environment_values.extend_from_slice(&(fun.free_vars.len() as u64).to_le_bytes());
+    for captured in &fun.free_vars {
+        let Term::SmallInteger(value) = captured else {
+            panic!("fixture captures must remain small integers: {captured:?}");
+        };
+        environment_values.push(b'i');
+        environment_values.extend_from_slice(&i64::from(*value).to_le_bytes());
+    }
+    let environment_digest = hex(&Sha256::digest(environment_values));
 
     println!(
         "schema=dreamvm-perf-v1 workload=term-to-binary-fun-environment row={} repetitions={} captures={} environment_sha256={}",

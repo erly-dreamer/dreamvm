@@ -44,18 +44,28 @@ fn repeated_fun_environment_serialization_matches_pinned_otp() {
         "ok=file:write_file(Output,term_to_binary(Rows)),",
         "halt(0)."
     );
+    let erl = otp.executable("erl").expect("pinned erl");
     #[cfg(unix)]
     let mut command = {
         let mut command = Command::new("timeout");
         command
-            .arg("5s")
-            .arg(otp.executable("erl").expect("pinned erl"));
+            .args(["--kill-after=5s", "20s"])
+            .arg(erl);
         command
     };
     #[cfg(not(unix))]
-    let mut command = Command::new(otp.executable("erl").expect("pinned erl"));
+    let mut command = Command::new(erl);
+    let path = std::env::var_os("PATH").expect("PATH is required to start OTP helper tools");
     let oracle = command
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", directory.path())
+        .env("TMPDIR", directory.path())
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
         .args([
+            "+S",
+            "2:2",
             "-noshell",
             "-boot",
             "no_dot_erlang",
@@ -65,6 +75,7 @@ fn repeated_fun_environment_serialization_matches_pinned_otp() {
         ])
         .arg(&beam_path)
         .arg(&oracle_path)
+        .current_dir(directory.path())
         .output()
         .expect("run pinned OTP oracle");
     assert!(
