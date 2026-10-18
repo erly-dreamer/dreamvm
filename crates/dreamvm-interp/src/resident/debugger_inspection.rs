@@ -546,6 +546,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         suspended: bool,
         pins: &mut Vec<dreamvm_term::RegionSetPinnedTerm>,
     ) -> Result<PreparedTermBuildPlan, ResidentStatelessBifFailure> {
+        if matches!(query, DebuggerInspection::XCount)
+            && std::env::var_os("DREAM_DEBUGGER_DIAGNOSTIC").is_some()
+        {
+            eprintln!(
+                "DEBUGGER PROCESS count pid={:?} suspended={suspended} ip={} fcalls={} paid={} stateless={} process={:?}",
+                self.pid,
+                self.ip,
+                self.fcalls,
+                self.paid_call_source.is_some(),
+                self.resident_stateless_bif.is_some(),
+                self.parked_direct_process_bif_trap
+                    .as_ref()
+                    .map(|holder| (&holder.call, holder.stage))
+            );
+        }
         if !suspended {
             return Answer::Atom("running").plan(pins.len());
         }
