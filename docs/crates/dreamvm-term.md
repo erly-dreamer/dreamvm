@@ -1780,8 +1780,8 @@ cannot supply this quantity.
 
 HAMT container geometry follows the canonical routing owner. A Hybrid map's
 disjoint Store and resident-origin routes contribute one logical head and
-merged prefix/collision structure, rather than two physical heads. Only cached
-scalar routes are staged; original key/value graphs remain borrowed. The
+merged prefix/collision structure, rather than two physical heads. Only scalar
+routes are staged; original key/value graphs remain borrowed. The
 observer memoizes completed subtree sizes within the loan, adding the result
 again for each incoming edge. Large resident Flat descriptors and raw Fragment
 pair payloads have no cached route table; their keys use the same bounded

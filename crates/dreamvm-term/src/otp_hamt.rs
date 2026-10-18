@@ -5151,8 +5151,8 @@ pub(crate) fn nibble_reversed_route(hash: MapKeyHash64) -> u64 {
 
 /// Count BEAM copied-container words for one logical HAMT route union.
 ///
-/// The inputs borrow cached canonical routes, including disjoint resident
-/// overlay routes. Only scalar route order is staged; no key or value is
+/// The inputs carry canonical routes supplied by the owner, including
+/// disjoint resident overlay routes. Only scalar route order is staged; no key or value is
 /// copied or rehashed. Child graphs are counted separately by the caller.
 /// These are logical BEAM words, not this kernel's Rust allocation bytes.
 pub(crate) fn flat_copy_container_words(
