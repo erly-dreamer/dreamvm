@@ -142,6 +142,41 @@ impl ResidentGcTraceInfo {
     ];
 }
 
+/// Exact collection trace edge, including a refused prospective allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ResidentGcTraceOperation {
+    MinorStart,
+    MinorEnd,
+    MajorStart,
+    MajorEnd,
+    MaxHeapSize,
+}
+
+impl ResidentGcTraceOperation {
+    #[must_use]
+    pub fn atom_name(self) -> &'static str {
+        match self {
+            Self::MinorStart => "gc_minor_start",
+            Self::MinorEnd => "gc_minor_end",
+            Self::MajorStart => "gc_major_start",
+            Self::MajorEnd => "gc_major_end",
+            Self::MaxHeapSize => "gc_max_heap_size",
+        }
+    }
+
+    #[must_use]
+    pub fn fields(
+        self,
+        info: ResidentGcTraceInfo,
+    ) -> impl DoubleEndedIterator<Item = (&'static str, usize)> + ExactSizeIterator {
+        ResidentGcTraceInfo::KEYS
+            .into_iter()
+            .zip(info.values)
+            .skip(usize::from(self == Self::MaxHeapSize))
+    }
+}
+
 /// One OTP process relationship event observed at its ordered publication.
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
@@ -226,8 +261,7 @@ pub(super) enum ResidentCallTraceRecipeKind {
         arguments: OwnedTerm,
     },
     GarbageCollection {
-        major: bool,
-        start: bool,
+        operation: ResidentGcTraceOperation,
         info: ResidentGcTraceInfo,
     },
     Schedule {
@@ -303,8 +337,7 @@ pub(super) enum ResidentCallTraceShape {
         function: erly_symbols::Atom,
     },
     GarbageCollection {
-        major: bool,
-        start: bool,
+        operation: ResidentGcTraceOperation,
         info: ResidentGcTraceInfo,
     },
     Schedule {
@@ -510,8 +543,7 @@ pub enum ResidentTracePortParts {
     /// Frozen GC event and its physical heap counters.
     GarbageCollection {
         tracee: dreamvm_term::Pid,
-        major: bool,
-        start: bool,
+        operation: ResidentGcTraceOperation,
         info: ResidentGcTraceInfo,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     },
@@ -1636,11 +1668,10 @@ impl ResidentCallTraceRecipe {
                 }
             }
 
-            ResidentCallTraceRecipeKind::GarbageCollection { major, start, info } => {
+            ResidentCallTraceRecipeKind::GarbageCollection { operation, info } => {
                 ResidentTracePortParts::GarbageCollection {
                     tracee: self.tracee.into_process(),
-                    major,
-                    start,
+                    operation,
                     info,
                     timestamp: self.timestamp,
                 }
@@ -1943,10 +1974,27 @@ impl ResidentCallTraceRecipe {
         info: ResidentGcTraceInfo,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
+        let operation = match (major, start) {
+            (true, true) => ResidentGcTraceOperation::MajorStart,
+            (true, false) => ResidentGcTraceOperation::MajorEnd,
+            (false, true) => ResidentGcTraceOperation::MinorStart,
+            (false, false) => ResidentGcTraceOperation::MinorEnd,
+        };
+        Self::garbage_collection_edge(tracee, operation, info, timestamp)
+    }
+
+    /// Freeze a collection edge on its original publication routes.
+    #[doc(hidden)]
+    pub fn garbage_collection_edge(
+        tracee: dreamvm_term::Pid,
+        operation: ResidentGcTraceOperation,
+        info: ResidentGcTraceInfo,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
         Self {
             tracee: ResidentTraceIdentity::Process(tracee),
             timestamp,
-            kind: ResidentCallTraceRecipeKind::GarbageCollection { major, start, info },
+            kind: ResidentCallTraceRecipeKind::GarbageCollection { operation, info },
         }
     }
 
@@ -2151,10 +2199,9 @@ impl ResidentCallTraceRecipe {
             },
             ResidentCallTraceRecipeKind::PortReceive { .. } => ResidentCallTraceShape::PortReceive,
             ResidentCallTraceRecipeKind::PortClosed { .. } => ResidentCallTraceShape::PortClosed,
-            ResidentCallTraceRecipeKind::GarbageCollection { major, start, info } => {
+            ResidentCallTraceRecipeKind::GarbageCollection { operation, info } => {
                 ResidentCallTraceShape::GarbageCollection {
-                    major: *major,
-                    start: *start,
+                    operation: *operation,
                     info: *info,
                 }
             }
@@ -2276,13 +2323,8 @@ impl ResidentCallTraceRecipe {
                 ResidentCallTraceShape::PortOpen { .. } => "open",
                 ResidentCallTraceShape::PortClosed => "closed",
                 ResidentCallTraceShape::PortReceive => "receive",
-                ResidentCallTraceShape::GarbageCollection { major, start, .. } => {
-                    match (*major, *start) {
-                        (true, true) => "gc_major_start",
-                        (true, false) => "gc_major_end",
-                        (false, true) => "gc_minor_start",
-                        (false, false) => "gc_minor_end",
-                    }
+                ResidentCallTraceShape::GarbageCollection { operation, .. } => {
+                    operation.atom_name()
                 }
                 ResidentCallTraceShape::Schedule { operation, .. } => operation.atom_name(),
                 ResidentCallTraceShape::Spawn { spawned, .. } => {
@@ -2339,10 +2381,9 @@ impl ResidentCallTraceRecipe {
                         .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                 )?,
                 ResidentCallTraceShape::Spawn { child, .. } => builder.pid(child.clone())?,
-                ResidentCallTraceShape::GarbageCollection { info, .. } => {
+                ResidentCallTraceShape::GarbageCollection { operation, info } => {
                     let mut list = builder.nil()?;
-                    for (key, value) in ResidentGcTraceInfo::KEYS.into_iter().zip(info.values).rev()
-                    {
+                    for (key, value) in operation.fields(*info).rev() {
                         let key = builder.atom(erly_symbols::Atom::known(key))?;
                         let value = builder.unsigned_integer(value as u64)?;
                         let pair = builder.tuple(&[key, value])?;
@@ -2622,9 +2663,9 @@ impl ResidentCallTraceRecipe {
                     arguments,
                 }
             }
-            ResidentCallTraceShape::GarbageCollection { major, start, info } => {
+            ResidentCallTraceShape::GarbageCollection { operation, info } => {
                 debug_assert!(roots.is_empty());
-                ResidentCallTraceRecipeKind::GarbageCollection { major, start, info }
+                ResidentCallTraceRecipeKind::GarbageCollection { operation, info }
             }
             ResidentCallTraceShape::Schedule {
                 operation,

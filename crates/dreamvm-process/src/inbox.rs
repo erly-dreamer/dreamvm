@@ -122,12 +122,12 @@ use trace_recipes::{
 pub use trace_recipes::{
     ResidentCallTraceRecipe, ResidentCallTraceRecipeFailure, ResidentExceptionFromTraceRecipe,
     ResidentExitTraceRecipe, ResidentExitTraceRecipeFailure, ResidentGcTraceInfo,
-    ResidentPortScheduleWhere, ResidentRelationshipTraceOperation, ResidentRelationshipTraceTarget,
-    ResidentSendTraceOperation, ResidentSendTraceRecipe, ResidentSendTraceRecipeFailure,
-    ResidentSendTraceTarget, ResidentSeqTraceReceiveRecipe, ResidentSeqTraceReceiveRecipeFailure,
-    ResidentSeqTraceSendReceiver, ResidentSeqTraceSendRecipe, ResidentSeqTraceSendRecipeFailure,
-    ResidentSystemTaskReplyRecipe, ResidentSystemTaskReplyRecipeFailure, ResidentTracePortParts,
-    ResidentTracePortTarget,
+    ResidentGcTraceOperation, ResidentPortScheduleWhere, ResidentRelationshipTraceOperation,
+    ResidentRelationshipTraceTarget, ResidentSendTraceOperation, ResidentSendTraceRecipe,
+    ResidentSendTraceRecipeFailure, ResidentSendTraceTarget, ResidentSeqTraceReceiveRecipe,
+    ResidentSeqTraceReceiveRecipeFailure, ResidentSeqTraceSendReceiver, ResidentSeqTraceSendRecipe,
+    ResidentSeqTraceSendRecipeFailure, ResidentSystemTaskReplyRecipe,
+    ResidentSystemTaskReplyRecipeFailure, ResidentTracePortParts, ResidentTracePortTarget,
 };
 mod signal_recipes;
 pub use signal_recipes::{

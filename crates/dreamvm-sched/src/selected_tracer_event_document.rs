@@ -8,8 +8,8 @@ use dreamvm_bif_traits::{
     NifLoadTermNode, NifLoadTermNodeId, NifLoadTermNodeKind,
 };
 use dreamvm_process::inbox::{
-    ResidentGcTraceInfo, ResidentRelationshipTraceTarget, ResidentSendTraceOperation,
-    ResidentSendTraceTarget, ResidentTracePortParts, ResidentTracePortTarget,
+    ResidentRelationshipTraceTarget, ResidentSendTraceOperation, ResidentSendTraceTarget,
+    ResidentTracePortParts, ResidentTracePortTarget,
 };
 use dreamvm_term::OwnedTerm;
 use erly_symbols::Atom;
@@ -458,24 +458,23 @@ impl SelectedTracerEventDocumentSession {
             ),
             ResidentTracePortParts::GarbageCollection {
                 tracee,
-                major,
-                start,
+                operation,
                 info,
                 ..
             } => {
-                let tag = match (*major, *start) {
-                    (true, true) => "gc_major_start",
-                    (true, false) => "gc_major_end",
-                    (false, true) => "gc_minor_start",
-                    (false, false) => "gc_minor_end",
-                };
                 let mut rows = Vec::new();
-                rows.try_reserve_exact(ResidentGcTraceInfo::KEYS.len())
-                    .map_err(|_| ())?;
-                for (key, value) in ResidentGcTraceInfo::KEYS.iter().zip(info.values) {
+                let info_fields = operation.fields(*info);
+                rows.try_reserve_exact(info_fields.len()).map_err(|_| ())?;
+                for (key, value) in info_fields {
                     rows.push(Plan::Tuple(fields([atom(key), integer(value)])?));
                 }
-                (tag, pid(tracee), Plan::List(rows), None, None)
+                (
+                    operation.atom_name(),
+                    pid(tracee),
+                    Plan::List(rows),
+                    None,
+                    None,
+                )
             }
             ResidentTracePortParts::Schedule {
                 tracee,

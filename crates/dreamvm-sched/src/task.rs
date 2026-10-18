@@ -3568,19 +3568,13 @@ impl PendingSelectedPortTrace {
             Parts::GarbageCollection {
                 tracee,
                 timestamp,
-                major,
-                start,
+                operation,
                 ..
             } => (
                 Event::Pid(tracee.clone()),
                 *timestamp,
                 4,
-                match (*major, *start) {
-                    (true, true) => "gc_major_start",
-                    (true, false) => "gc_major_end",
-                    (false, true) => "gc_minor_start",
-                    (false, false) => "gc_minor_end",
-                },
+                operation.atom_name(),
             ),
             Parts::Schedule {
                 tracee,
@@ -3709,12 +3703,10 @@ impl PendingSelectedPortTrace {
             Event::Atom(erly_symbols::Atom::known(operation)),
         )?;
         match &self.parts {
-            Parts::GarbageCollection { info, .. } => {
-                push_port_trace_header(&mut segments, &[108, 0, 0, 0, 12])?;
-                for (key, value) in dreamvm_process::inbox::ResidentGcTraceInfo::KEYS
-                    .into_iter()
-                    .zip(info.values)
-                {
+            Parts::GarbageCollection { operation, info, .. } => {
+                let fields = operation.fields(*info);
+                push_port_trace_header(&mut segments, &[108, 0, 0, 0, fields.len() as u8])?;
+                for (key, value) in fields {
                     push_port_trace_tuple(&mut segments, 2)?;
                     push_port_trace_scalar(
                         &mut segments,

@@ -574,6 +574,14 @@ impl PendingSelectedScheduleTrace {
     }
 }
 
+#[cfg(feature = "beam")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectedGcTraceEdge {
+    Start,
+    MaxHeap,
+    End,
+}
+
 /// Exact routes and scalar collection edge retained across publication refusal.
 #[cfg(feature = "beam")]
 pub(crate) struct PendingSelectedGcTrace {
@@ -582,7 +590,7 @@ pub(crate) struct PendingSelectedGcTrace {
     pub(crate) routes: Vec<dreamvm_trace::registry::SelectedProcTraceRoute>,
     timestamps: Vec<dreamvm_trace::message::TraceTimestampSnapshot>,
     major: bool,
-    start: bool,
+    edge: SelectedGcTraceEdge,
     info: dreamvm_process::inbox::ResidentGcTraceInfo,
 }
 
@@ -624,23 +632,41 @@ impl PendingSelectedGcTrace {
             routes,
             timestamps,
             major,
-            start: true,
+            edge: SelectedGcTraceEdge::Start,
             info,
         })
     }
 
     pub(crate) fn finish_collection(&mut self, info: dreamvm_process::inbox::ResidentGcTraceInfo) {
-        assert!(self.start, "a collection changes its retained edge once");
-        // Postlease delivery has consumed every start route before collection.
-        // The end edge owns a fresh preparation from the same frozen routes.
+        assert!(
+            self.edge != SelectedGcTraceEdge::End,
+            "a collection completes once"
+        );
+        self.advance_edge(SelectedGcTraceEdge::End, info);
+    }
+
+    pub(crate) fn max_heap_size(&mut self, info: dreamvm_process::inbox::ResidentGcTraceInfo) {
+        assert!(
+            self.edge == SelectedGcTraceEdge::Start,
+            "a collection admits one prospective allocation"
+        );
+        self.advance_edge(SelectedGcTraceEdge::MaxHeap, info);
+    }
+
+    fn advance_edge(
+        &mut self,
+        edge: SelectedGcTraceEdge,
+        info: dreamvm_process::inbox::ResidentGcTraceInfo,
+    ) {
+        // Only a fully accepted edge can advance on the same frozen routes.
         if let Some(prepared) = self.prepared.take() {
             assert_eq!(
                 prepared.cursor,
                 prepared.events.len(),
-                "a collection waits for its start trace"
+                "a collection waits for its retained trace edge"
             );
         }
-        self.start = false;
+        self.edge = edge;
         self.info = info;
         for (timestamp, route) in self.timestamps.iter_mut().zip(&self.routes) {
             *timestamp = dreamvm_trace::message::snapshot_timestamp(dreamvm_trace::flags::ts_type(
@@ -662,10 +688,25 @@ impl PendingSelectedGcTrace {
             Some(&self.tracee),
             &self.routes,
             |index, _| {
-                dreamvm_process::ResidentCallTraceRecipe::garbage_collection(
+                dreamvm_process::ResidentCallTraceRecipe::garbage_collection_edge(
                     self.tracee.clone(),
-                    self.major,
-                    self.start,
+                    match (self.major, self.edge) {
+                        (true, SelectedGcTraceEdge::Start) => {
+                            dreamvm_process::inbox::ResidentGcTraceOperation::MajorStart
+                        }
+                        (false, SelectedGcTraceEdge::Start) => {
+                            dreamvm_process::inbox::ResidentGcTraceOperation::MinorStart
+                        }
+                        (true, SelectedGcTraceEdge::End) => {
+                            dreamvm_process::inbox::ResidentGcTraceOperation::MajorEnd
+                        }
+                        (false, SelectedGcTraceEdge::End) => {
+                            dreamvm_process::inbox::ResidentGcTraceOperation::MinorEnd
+                        }
+                        (_, SelectedGcTraceEdge::MaxHeap) => {
+                            dreamvm_process::inbox::ResidentGcTraceOperation::MaxHeapSize
+                        }
+                    },
                     self.info,
                     self.timestamps[index],
                 )
