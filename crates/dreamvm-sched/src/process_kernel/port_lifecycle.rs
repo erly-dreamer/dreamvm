@@ -238,6 +238,15 @@ impl PreparedSelectedPortCloseTrace {
         let domain = table.identity_domain().clone();
         let identity = dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain)
             .ok_or(None)?;
+        let mut prepared = Self::prepare_header()?;
+        match sessions.selected_port_trace_routes(&identity, &domain, class) {
+            Ok(routes) => prepared.storage[0].routes = Some(routes),
+            Err(_) => return Err(Some(prepared)),
+        }
+        Ok(prepared)
+    }
+
+    fn prepare_header() -> Result<Self, Option<Self>> {
         let mut storage = Vec::new();
         storage.try_reserve_exact(1).map_err(|_| None)?;
         storage.push(SelectedPortCloseTraceState {
@@ -264,12 +273,20 @@ impl PreparedSelectedPortCloseTrace {
             input: None,
             control_schedule: None,
         });
-        let mut prepared = Self { storage };
-        match sessions.selected_port_trace_routes(&identity, &domain, class) {
-            Ok(routes) => prepared.storage[0].routes = Some(routes),
-            Err(_) => return Err(Some(prepared)),
-        }
-        Ok(prepared)
+        Ok(Self { storage })
+    }
+
+    #[cfg(feature = "port-read-header-reuse")]
+    fn prepare_port_header_and_identity(
+        table: &dreamvm_port::PortTable,
+        port: &dreamvm_term::Port,
+    ) -> Result<(Self, dreamvm_trace::registry::SelectedPortTraceIdentity), Option<Self>> {
+        let identity = dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(
+            port,
+            table.identity_domain(),
+        )
+        .ok_or(None)?;
+        Ok((Self::prepare_header()?, identity))
     }
 
     #[allow(clippy::too_many_arguments)]
