@@ -837,7 +837,7 @@ sync_dacs([]) ->
     {[], [], []};
 sync_dacs(Appls) ->
     Peers = introduce_me(nodes(), Appls),
-    RStarted = wait_dacs(Peers, [], []),
+    RStarted = wait_dacs(Peers, []),
     {Appls, Peers, RStarted}.
 
 %% introduce_me/2 -- announce ourselves to every peer that runs a dist_ac.
@@ -869,9 +869,9 @@ introduce_me(Nodes, Appls) ->
 %% that never answers must not hold the cluster-wide lock open.  A peer that
 %% times out contributes nothing to the merge; placement then falls back to the
 %% positional election, which is the behaviour without any sync at all.
-wait_dacs([], _Known, RStarted) ->
+wait_dacs([], RStarted) ->
     RStarted;
-wait_dacs([Node | Rest], Known, RStarted) ->
+wait_dacs([Node | Rest], RStarted) ->
     NRStarted =
         receive
             {dist_ac_new_node, _Vsn, Node, _HisAppls, HisStarted} ->
@@ -879,7 +879,7 @@ wait_dacs([Node | Rest], Known, RStarted) ->
         after ?SYNC_PEER_TIMEOUT ->
             RStarted
         end,
-    wait_dacs(Rest, [Node | Known], NRStarted).
+    wait_dacs(Rest, NRStarted).
 
 %% my_started/1 -- the `[{node(), AppName}]` set of apps running HERE.
 %%
@@ -1090,4 +1090,3 @@ send_timeout(To, Time, Msg) ->
     receive
     after Time -> To ! Msg
     end.
-
