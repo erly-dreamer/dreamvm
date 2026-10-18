@@ -21,7 +21,7 @@
 %%     Instr  = {prim_load, [Module :: atom()]}
 %%            | {kernel_process, Server :: atom(), {Mod, Fun, Args}}
 %%            | {apply, {Mod, Fun, Args}}
-%%            | boot_status_begin | {progress, Info :: term()}
+%%            | boot_status_begin | boot_status_begin_deferred | {progress, Info :: term()}
 %%
 %% Successful boot: the driver returns `ok` (its caller observes a
 %% normal exit). Failure: the driver `exit({boot_failed, Reason})` so
@@ -181,6 +181,9 @@ eval_script([], _Init) ->
     ok;
 eval_script([boot_status_begin | Rest], Init) ->
     publish_boot_status(Init, begin_boot),
+    eval_script(Rest, Init);
+eval_script([boot_status_begin_deferred | Rest], Init) ->
+    publish_boot_status(Init, begin_boot_deferred),
     eval_script(Rest, Init);
 eval_script([{progress, Info} | Rest], Init) ->
     publish_boot_status(Init, {progress, Info}),

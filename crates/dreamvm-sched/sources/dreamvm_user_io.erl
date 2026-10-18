@@ -398,6 +398,14 @@ init_sink_loop(Heart, {Internal, Provided} = Status, Boot, Subscribed) ->
             Monitor = monitor(process, Driver),
             Driver ! {dreamvm_boot_status, Ref, ok},
             init_sink_loop(Heart, Status, {Driver, Monitor}, Subscribed);
+        {dreamvm_boot_status, Driver, Ref, begin_boot_deferred}
+          when is_pid(Driver), is_reference(Ref), Boot =:= undefined ->
+            %% The system boot script is not the whole of startup: `-eval`,
+            %% `-s`, `-run` and an escript run in the boot process before init
+            %% reports `started`. This boot's exit leaves the status alone.
+            Monitor = monitor(process, Driver),
+            Driver ! {dreamvm_boot_status, Ref, ok},
+            init_sink_loop(Heart, Status, {Driver, Monitor, deferred}, Subscribed);
         {dreamvm_boot_status, Driver, Ref, {progress, Info}}
           when is_pid(Driver), is_reference(Ref),
                is_tuple(Boot), element(1, Boot) =:= Driver ->
@@ -417,6 +425,9 @@ init_sink_loop(Heart, {Internal, Provided} = Status, Boot, Subscribed) ->
           when Boot =:= {Driver, Monitor} ->
             notify_started_targets(Subscribed),
             init_sink_loop(Heart, {started, Provided}, undefined, []);
+        {'DOWN', Monitor, process, Driver, _Reason}
+          when Boot =:= {Driver, Monitor, deferred} ->
+            init_sink_loop(Heart, Status, undefined, Subscribed);
         {'DOWN', Monitor, process, Driver, _Reason}
           when Boot =:= {Driver, Monitor} ->
             init_sink_loop(Heart, Status, undefined, Subscribed);
@@ -496,7 +507,7 @@ shutdown_sink_loop(Provided, Boot, Subscribed) ->
             From ! {init, {stopping, Provided}},
             shutdown_sink_loop(Provided, Boot, Subscribed);
         {'DOWN', Monitor, process, Driver, _Reason}
-          when Boot =:= {Driver, Monitor} ->
+          when Boot =:= {Driver, Monitor}; Boot =:= {Driver, Monitor, deferred} ->
             shutdown_sink_loop(Provided, undefined, Subscribed);
         {dreamvm_boot_status, Driver, Ref, _Update}
           when is_pid(Driver), is_reference(Ref) ->

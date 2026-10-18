@@ -334,7 +334,19 @@ pub struct BootExecutor<'a> {
     idle_hook: Option<&'a mut BootIdleHook<'a>>,
     /// Optional per-slot progress hook (see [`BootProgressHook`]).
     progress_hook: Option<&'a mut BootProgressHook<'a>>,
-    publishes_boot_status: bool,
+    init_status: InitStatusLifecycle,
+}
+
+/// Whether, and how, a boot reports its progress and completion to init.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InitStatusLifecycle {
+    /// An ordinary apply helper: init's status is not touched.
+    Unpublished,
+    /// The boot's exit completes startup (`init:get_status/0` becomes `started`).
+    Completing,
+    /// More startup (`-eval`, `-s`, `-run`, an escript) follows; this boot's
+    /// exit leaves the status at `starting`.
+    Deferring,
 }
 
 impl<'a> BootExecutor<'a> {
@@ -348,7 +360,7 @@ impl<'a> BootExecutor<'a> {
             boot_vars: std::collections::HashMap::new(),
             idle_hook: None,
             progress_hook: None,
-            publishes_boot_status: false,
+            init_status: InitStatusLifecycle::Unpublished,
         }
     }
 
@@ -358,7 +370,17 @@ impl<'a> BootExecutor<'a> {
     /// bootstrap. Ordinary apply helpers retain the existing init lifecycle.
     #[must_use]
     pub fn with_init_status_lifecycle(mut self) -> Self {
-        self.publishes_boot_status = true;
+        self.init_status = InitStatusLifecycle::Completing;
+        self
+    }
+
+    /// Like [`Self::with_init_status_lifecycle`] for a boot that is followed
+    /// by startup flags run in a later executor: OTP evaluates those inside
+    /// the boot process, so init stays `starting` until the last of them
+    /// finishes. The later executor completes startup.
+    #[must_use]
+    pub fn with_deferred_init_status_lifecycle(mut self) -> Self {
+        self.init_status = InitStatusLifecycle::Deferring;
         self
     }
 
@@ -435,6 +457,27 @@ impl<'a> BootExecutor<'a> {
         start_boot_driver(scheduler, script, None, &std::collections::HashMap::new())
     }
 
+    /// [`Self::start_concurrent`] for the startup flags that complete init's
+    /// status: init reports `started` when the returned driver exits.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start_concurrent`].
+    pub fn start_concurrent_completing_init_status(
+        scheduler: &mut Scheduler,
+        script: &BootScript,
+    ) -> Result<dreamvm_term::Pid, BootExecError> {
+        let pid = start_boot_driver_with_init_status(
+            scheduler,
+            script,
+            None,
+            &std::collections::HashMap::new(),
+            InitStatusLifecycle::Completing,
+        )?;
+        scheduler.env.init_started_gate.admit_relay_lifecycle();
+        Ok(pid)
+    }
+
     /// Run `script` on the embedded `dreamvm_boot_driver` BEAM process.
     ///
     /// Each `primLoad`, `kernelProcess`, and `apply` directive executes inline
@@ -471,7 +514,7 @@ impl<'a> BootExecutor<'a> {
             boot_vars,
             idle_hook,
             progress_hook,
-            publishes_boot_status,
+            init_status,
         } = self;
 
         let driver_pid = start_boot_driver_with_init_status(
@@ -479,9 +522,9 @@ impl<'a> BootExecutor<'a> {
             script,
             root_dir.as_deref(),
             &boot_vars,
-            publishes_boot_status,
+            init_status,
         )?;
-        if publishes_boot_status {
+        if init_status != InitStatusLifecycle::Unpublished {
             scheduler.env.init_started_gate.admit_relay_lifecycle();
         }
 
@@ -528,7 +571,13 @@ fn start_boot_driver(
     root_dir: Option<&std::path::Path>,
     boot_vars: &std::collections::HashMap<String, std::path::PathBuf>,
 ) -> Result<dreamvm_term::Pid, BootExecError> {
-    start_boot_driver_with_init_status(scheduler, script, root_dir, boot_vars, false)
+    start_boot_driver_with_init_status(
+        scheduler,
+        script,
+        root_dir,
+        boot_vars,
+        InitStatusLifecycle::Unpublished,
+    )
 }
 
 fn start_boot_driver_with_init_status(
@@ -536,7 +585,7 @@ fn start_boot_driver_with_init_status(
     script: &BootScript,
     root_dir: Option<&std::path::Path>,
     boot_vars: &std::collections::HashMap<String, std::path::PathBuf>,
-    publishes_boot_status: bool,
+    init_status: InitStatusLifecycle,
 ) -> Result<dreamvm_term::Pid, BootExecError> {
     // OTP starts erl_prim_loader before init walks the boot script. DREAM does
     // not run that server, so seed its persistent config before any script can
@@ -556,7 +605,7 @@ fn start_boot_driver_with_init_status(
         )
     });
 
-    let script_term = build_script_etf(scheduler, script, publishes_boot_status);
+    let script_term = build_script_etf(scheduler, script, init_status);
 
     let driver_idx = scheduler
         .atom_table()
@@ -753,14 +802,16 @@ fn apply_path_directives(
 fn build_script_etf(
     scheduler: &Scheduler,
     script: &BootScript,
-    publishes_boot_status: bool,
+    init_status: InitStatusLifecycle,
 ) -> erly_etf::Term {
     let atom = |name: &str| erly_etf::Term::Atom(Atom::known(name));
     let mut items = Vec::with_capacity(script.instructions.len());
     let embedded = scheduler.env.boot_mode.get() == dreamvm_config::BootMode::Embedded;
     let mut prim_load = true;
-    if publishes_boot_status {
-        items.push(atom("boot_status_begin"));
+    match init_status {
+        InitStatusLifecycle::Unpublished => {}
+        InitStatusLifecycle::Completing => items.push(atom("boot_status_begin")),
+        InitStatusLifecycle::Deferring => items.push(atom("boot_status_begin_deferred")),
     }
 
     for instruction in &script.instructions {
@@ -790,7 +841,7 @@ fn build_script_etf(
                 ]));
             }
             BootInstruction::Progress(info) => {
-                if publishes_boot_status {
+                if init_status != InitStatusLifecycle::Unpublished {
                     items.push(erly_etf::Term::Tuple(vec![atom("progress"), info.clone()]));
                 }
             }

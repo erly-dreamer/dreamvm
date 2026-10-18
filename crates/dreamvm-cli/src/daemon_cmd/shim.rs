@@ -590,6 +590,15 @@ pub(super) fn run_erl_shim_flags(
     )
 }
 
+/// Whether any `-s` / `-run` / `-S` / `-eval` entry will run after boot.
+pub(super) fn startup_flags_follow(
+    args: &DaemonArgs,
+    effective_vm_args: Option<&Path>,
+) -> Result<bool, DaemonError> {
+    let entries = collect_shim_entries(args, effective_vm_args)?;
+    Ok(!shim_entries_to_mfas(&entries)?.is_empty())
+}
+
 /// Collect the ordered stream of `-s` / `-run` / `-S` / `-eval` / `-noshell` flags from
 /// both sources (vm.args file first, then inline `erl_flags`), preserving
 /// inter-flag order. Shared by the synchronous shim ([`run_erl_shim_flags`], the
@@ -711,6 +720,7 @@ pub(super) fn run_erl_shim_inner(
     };
 
     match BootExecutor::new(scheduler)
+        .with_init_status_lifecycle()
         .with_idle_hook(&mut idle_hook)
         .run(&script)
     {
@@ -927,7 +937,7 @@ pub(super) fn spawn_erl_shim_flags_concurrent(
         instructions,
     };
 
-    let runner = BootExecutor::start_concurrent(scheduler, &script)
+    let runner = BootExecutor::start_concurrent_completing_init_status(scheduler, &script)
         .map_err(|e| DaemonError::load(format!("erl shim flag spawn: {e}")))?;
 
     daemon_note!(

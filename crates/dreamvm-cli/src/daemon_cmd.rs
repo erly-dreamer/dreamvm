@@ -188,6 +188,7 @@ use shim::terminal_s_flag_to_mfa;
 use shim::{
     DynamicDistPrimaryCadence, DynamicDistWorkers, ShimSiblings, read_erlang_startup_file,
     run_erl_shim_flags_scaled, spawn_erl_shim_flags_concurrent, spawn_sibling_scheduler,
+    startup_flags_follow,
 };
 #[cfg(test)]
 use signals::OOM_CRASHDUMP_PATH;
@@ -1883,6 +1884,7 @@ async fn run_node(
     // ADR 0012: the OTP path is canonical. Drive the `.boot`-script executor
     // when a boot file is configured; otherwise continue with lazy-load-only.
     let boot_script_ran = args.boot.is_some();
+    let startup_flags_follow = startup_flags_follow(&args, effective_vm_args)?;
     run_boot_script(
         &mut scheduler,
         &args,
@@ -1890,6 +1892,7 @@ async fn run_node(
         &env_tuples,
         &bundle,
         early_distribution.as_mut(),
+        startup_flags_follow,
     )?;
 
     // Phase 6.0: auto-start apps via `application:ensure_all_started/1`.
@@ -1920,6 +1923,7 @@ async fn run_node(
         boot_script_ran,
         &env_tuples,
         early_distribution.as_mut(),
+        startup_flags_follow,
     )?;
 
     // A completed kernel startup has already evaluated user_sup's selector.
@@ -7021,7 +7025,7 @@ mod tests {
         let mut sched = test_scheduler();
         let config = dreamvm_config::VmConfig::default();
 
-        let result = run_start_apps(&mut sched, &args, &config, false, &[], None);
+        let result = run_start_apps(&mut sched, &args, &config, false, &[], None, false);
 
         assert!(
             result.is_err(),

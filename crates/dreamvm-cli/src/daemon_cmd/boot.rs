@@ -154,6 +154,21 @@ pub(super) fn run_boot_executor_with_distribution(
     })
 }
 
+/// Report this boot's progress and completion to init. Startup flags
+/// (`-eval`, `-s`, `-run`, an escript) that follow run inside OTP's boot
+/// process, so init must stay `starting` until they finish; the executor that
+/// runs them completes the status instead.
+fn init_status_lifecycle(
+    executor: dreamvm_sched::BootExecutor<'_>,
+    startup_flags_follow: bool,
+) -> dreamvm_sched::BootExecutor<'_> {
+    if startup_flags_follow {
+        executor.with_deferred_init_status_lifecycle()
+    } else {
+        executor.with_init_status_lifecycle()
+    }
+}
+
 /// Build a boot executor, let `configure` set it up, and run `script`,
 /// attaching the configured distribution progress hook when one is retained.
 /// The single home of that hook.
@@ -203,6 +218,7 @@ pub(super) fn run_boot_script(
     env_tuples: &[EnvTuple],
     bundle: &dreamvm_code_server::RuntimeBundle,
     boot_distribution: Option<&mut BootDistribution>,
+    startup_flags_follow: bool,
 ) -> Result<(), DaemonError> {
     use dreamvm_code_server::parse_boot_script;
 
@@ -341,7 +357,7 @@ pub(super) fn run_boot_script(
         .map(|pair| (pair[0].clone(), std::path::PathBuf::from(&pair[1])))
         .collect();
     let result = run_configured_boot_executor(scheduler, &script, boot_distribution, |executor| {
-        let mut executor = executor.with_init_status_lifecycle();
+        let mut executor = init_status_lifecycle(executor, startup_flags_follow);
         if let Some(root) = root_dir {
             executor = executor.with_root_dir(root);
         }
@@ -410,6 +426,7 @@ pub(super) fn run_start_apps(
     boot_script_ran: bool,
     env_tuples: &[EnvTuple],
     boot_distribution: Option<&mut BootDistribution>,
+    startup_flags_follow: bool,
 ) -> Result<Vec<String>, DaemonError> {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
     use dreamvm_sched::{kernel_app_keys_from_code_path, pack_app_descriptor_etf};
@@ -641,8 +658,14 @@ pub(super) fn run_start_apps(
         );
     }
 
-    run_boot_executor_with_distribution(scheduler, &script, boot_distribution, !boot_script_ran)
-        .map_err(|e| DaemonError::load(format!("start_apps: {e}")))?;
+    run_configured_boot_executor(scheduler, &script, boot_distribution, |executor| {
+        if boot_script_ran {
+            executor
+        } else {
+            init_status_lifecycle(executor, startup_flags_follow)
+        }
+    })
+    .map_err(|e| DaemonError::load(format!("start_apps: {e}")))?;
 
     for app in &apps {
         daemon_note!("dreamvm daemon: started application {app}");
