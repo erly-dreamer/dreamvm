@@ -3493,6 +3493,16 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
         .expect("forwarded original origins need no import preparation");
     assert_eq!(borrowed.as_ref(), &[forwarded_root, forwarded_root]);
     assert_eq!(owner_projection_state(&collected.owner), before_reimport);
+    // The read-only query answers with the word the batch reuse returned.
+    let selection = cohort
+        .select_role(&cohort.roles()[0])
+        .expect("the cohort lends its first role");
+    assert_eq!(
+        collected.owner.reused_module_literal_word(&selection),
+        Some(forwarded_root),
+        "the inline query returns the reused word for a surviving origin"
+    );
+    assert_eq!(owner_projection_state(&collected.owner), before_reimport);
     for fault in [
         FragmentHeapCopyFaultPoint::AfterPlanning,
         FragmentHeapCopyFaultPoint::AfterExportedRoot(1),
@@ -3535,6 +3545,11 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
             )
             .unwrap()
             .is_none()
+    );
+    assert_eq!(owner_projection_state(&missing), missing_before);
+    assert!(
+        missing.reused_module_literal_word(&selection).is_none(),
+        "the inline query declines a literal that was never copied"
     );
     assert_eq!(owner_projection_state(&missing), missing_before);
     missing.close();

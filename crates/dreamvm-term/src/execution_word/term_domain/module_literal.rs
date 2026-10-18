@@ -948,6 +948,22 @@ impl ActivatedModuleLiteralSelection<'_> {
     pub(in crate::execution_word) fn qualify_reused_roots(
         &self,
         lease: &SchedulerTermLease,
+        visit: impl FnMut(
+            &Arc<()>,
+            &VmIdentityDomain,
+            UniqueFragmentIdentity,
+            super::super::structural_fragment::ResolvedFragmentRoot,
+        ) -> Result<bool, ModuleLiteralImportPreparationRejection>,
+        charge: impl FnMut(usize),
+    ) -> Result<bool, ModuleLiteralImportPreparationRejection> {
+        self.qualify_reused_roots_in_vm(self.matches_reuse_vm(lease), visit, charge)
+    }
+
+    /// The qualification of [`Self::qualify_reused_roots`] with the VM decision
+    /// already made by the caller.
+    pub(in crate::execution_word) fn qualify_reused_roots_in_vm(
+        &self,
+        vm_matches: bool,
         mut visit: impl FnMut(
             &Arc<()>,
             &VmIdentityDomain,
@@ -957,7 +973,7 @@ impl ActivatedModuleLiteralSelection<'_> {
         mut charge: impl FnMut(usize),
     ) -> Result<bool, ModuleLiteralImportPreparationRejection> {
         charge(128);
-        if !lease.belongs_to_vm(&self.state.vm) {
+        if !vm_matches {
             return Err(ModuleLiteralImportPreparationRejection::MixedBacking);
         }
         let ActivatedModuleLiteralSelectionStorage::Role(role) = &self.storage else {

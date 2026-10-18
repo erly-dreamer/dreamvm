@@ -762,6 +762,113 @@ impl RegionSetOwner {
         )
     }
 
+    /// The word of the copy an earlier move of this activated literal left in
+    /// the process, qualified against the open source loan, or `None` when no
+    /// surviving origin exists.
+    ///
+    /// This is the one qualification both the batch reuse and the inline query
+    /// run: the selection's VM, the surviving literal-origin lookup, and the
+    /// destination-side coordinate check. Work is reported through the two
+    /// counters so a caller that charges for it can; a caller that does not
+    /// ignores them.
+    fn reused_literal_word<'activation>(
+        &self,
+        vm_matches: bool,
+        selection: &crate::ActivatedModuleLiteralSelection<'activation>,
+        source: &LiveB5Source<'_>,
+        lookup_work: &mut usize,
+        qualification_work: &mut usize,
+    ) -> Result<Option<ExecutionWord>, FragmentHeapCopyRejection> {
+        if !vm_matches {
+            return Err(FragmentHeapCopyRejection::Admission(
+                FragmentHeapCopyAdmissionRejection::SourceVmMismatch,
+            ));
+        }
+        let mut lookup_failure = None;
+        let mut reused_word = None;
+        let reused = selection.qualify_reused_roots_in_vm(
+            vm_matches,
+            |qualification, vm, fragment, root| {
+                match source.lookup_borrowed_literal_origin(
+                    qualification,
+                    vm,
+                    fragment,
+                    root,
+                    |work| *lookup_work = lookup_work.saturating_add(work),
+                ) {
+                    Ok(word) => {
+                        reused_word = word;
+                        Ok(word.is_some())
+                    }
+                    Err(failure) => {
+                        lookup_failure = Some(failure);
+                        Err(crate::execution_word::fragment_lifecycle::ModuleLiteralImportPreparationRejection::InvalidRoot)
+                    }
+                }
+            },
+            |work| *qualification_work = qualification_work.saturating_add(work),
+        );
+        if let Some(failure) = lookup_failure {
+            return Err(failure);
+        }
+        if !reused.map_err(|_| FragmentHeapCopyRejection::InvalidRoot)? {
+            return Ok(None);
+        }
+        selection
+            .with_reused_output(
+                |inline| match inline {
+                    ActivatedModuleLiteralInline::Small(value) => self
+                        .small_word(*value)
+                        .map_err(|_| FragmentHeapCopyRejection::Destination),
+                    ActivatedModuleLiteralInline::Atom(atom) => self
+                        .atom_word(atom)
+                        .map_err(|_| FragmentHeapCopyRejection::Destination),
+                    ActivatedModuleLiteralInline::Nil => Ok(self.nil_word()),
+                },
+                |_, _, _, _| {
+                    // The same immutable selection just qualified this exact
+                    // source root and its current destination word.
+                    reused_word.ok_or(FragmentHeapCopyRejection::InvalidReference)
+                },
+            )
+            .map_err(|_| FragmentHeapCopyRejection::InvalidRoot)?
+            .map(Some)
+    }
+
+    /// The copy an earlier move of this activated literal left in the process,
+    /// read without publishing anything.
+    ///
+    /// Returns the word that `try_reuse_activated_module_literals` would hand
+    /// back for the same selection, and `None` for a literal never copied, one
+    /// whose copy a collection moved or dropped, and every refusal. A `None`
+    /// is not an error: the caller runs the installing path, which refreshes
+    /// the origin and reports any real failure. Nothing is bound or reserved,
+    /// because the word already belongs to this owner and the caller writes it
+    /// to a register before any collection can run.
+    ///
+    /// The caller is the running process on its own heap and has already
+    /// established that the selection's module belongs to its VM. A literal
+    /// origin records the VM it was copied for, and the lookup requires it to
+    /// match the selection's, so a selection from another VM finds none.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn reused_module_literal_word(
+        &self,
+        selection: &crate::ActivatedModuleLiteralSelection<'_>,
+    ) -> Option<ExecutionWord> {
+        let source = LiveB5Source::open_region_set_detach(self).ok()?;
+        let (mut lookup_work, mut qualification_work) = (0, 0);
+        self.reused_literal_word(
+            true,
+            selection,
+            &source,
+            &mut lookup_work,
+            &mut qualification_work,
+        )
+        .ok()
+        .flatten()
+    }
+
     /// Reuse a complete borrowed activated selection without import preparation.
     ///
     /// `select` must lend the same ordered selection on every call.
@@ -847,45 +954,21 @@ impl RegionSetOwner {
                         FragmentHeapCopyAdmissionRejection::SourceVmMismatch,
                     ));
                 }
-                let mut lookup_failure = None;
-                let mut reused_word = None;
                 let mut lookup_work = 0_usize;
                 let mut qualification_work = 0_usize;
-                let reused = selection.qualify_reused_roots(lease, |qualification, vm, fragment, root| {
-                    match source.lookup_borrowed_literal_origin(qualification, vm, fragment, root, |work| {
-                        lookup_work = lookup_work.saturating_add(work);
-                    }) {
-                        Ok(word) => { reused_word = word; Ok(word.is_some()) },
-                        Err(failure) => { lookup_failure = Some(failure); Err(crate::execution_word::fragment_lifecycle::ModuleLiteralImportPreparationRejection::InvalidRoot) }
-                    }
-                }, |work| qualification_work = qualification_work.saturating_add(work));
+                let word = self.reused_literal_word(
+                    selection.matches_reuse_vm(lease),
+                    &selection,
+                    &source,
+                    &mut lookup_work,
+                    &mut qualification_work,
+                );
                 // Retain attempted work even when the qualified lookup refuses.
                 charge(lookup_work.saturating_add(qualification_work));
-                if let Some(failure) = lookup_failure {
-                    return Err(failure);
-                }
-                if !reused.map_err(|_| FragmentHeapCopyRejection::InvalidRoot)? {
+                let Some(word) = word? else {
                     return Ok(None);
-                }
+                };
                 if output_scratch_ready {
-                    let word = selection
-                        .with_reused_output(
-                            |inline| match inline {
-                                ActivatedModuleLiteralInline::Small(value) => self
-                                    .small_word(*value)
-                                    .map_err(|_| FragmentHeapCopyRejection::Destination),
-                                ActivatedModuleLiteralInline::Atom(atom) => self
-                                    .atom_word(atom)
-                                    .map_err(|_| FragmentHeapCopyRejection::Destination),
-                                ActivatedModuleLiteralInline::Nil => Ok(self.nil_word()),
-                            },
-                            |_, _, _, _| {
-                                // The same immutable selection just qualified this
-                                // exact source root and its current destination word.
-                                reused_word.ok_or(FragmentHeapCopyRejection::InvalidReference)
-                            },
-                        )
-                        .map_err(|_| FragmentHeapCopyRejection::InvalidRoot)??;
                     // The source loan and destination binding remain immutable
                     // until final publication validation; retain this qualified
                     // word instead of repeating its qualification and lookup.
