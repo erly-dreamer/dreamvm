@@ -4270,9 +4270,11 @@ impl DreamNode {
                     // millisecond tick, so awaiting it costs about a
                     // millisecond whenever nothing is readable. The read is
                     // cancel-safe; polling it once gives the same answer
-                    // without the wait.
-                    peer.conn
-                        .poll_events(read_window)
+                    // without the wait. It runs outside tokio's cooperative
+                    // budget: a caller that drives in a loop without yielding
+                    // exhausts the budget, after which every socket read
+                    // reports Pending and inbound frames are never seen.
+                    tokio::task::unconstrained(peer.conn.poll_events(read_window))
                         .now_or_never()
                         .unwrap_or_else(|| Ok(Vec::new()))
                 } else {
