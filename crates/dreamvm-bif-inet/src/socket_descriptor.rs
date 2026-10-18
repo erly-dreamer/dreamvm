@@ -177,6 +177,8 @@ struct SocketSelection {
     write: std::sync::Arc<SocketReadiness>,
     selected_read: Vec<SelectedSocketEvent>,
     selected_write: Vec<SelectedSocketEvent>,
+    // The driver event mask survives FDOPEN independently of old registrations.
+    write_interest: bool,
     read_wait: Option<ReadWait>,
     write_wait: Option<SocketWait>,
     ignored: bool,
@@ -543,6 +545,7 @@ impl ClassicSocket {
                 write,
                 selected_read,
                 selected_write,
+                write_interest: false,
                 read_wait: None,
                 write_wait: None,
                 ignored: false,
@@ -579,6 +582,14 @@ impl ClassicSocket {
                 }
             })
         })
+    }
+
+    // tcp_inet_flush tests the global FD_WRITE mask, not the surviving event
+    // registrations. CONNECT can withdraw the current event while an older
+    // selected descriptor still wakes after FDOPEN.
+    pub(crate) fn has_write_interest(&self) -> bool {
+        let state = self.selection.lock().expect("classic selection poisoned");
+        state.write_interest && !state.ignored
     }
 
     pub(crate) fn prebound(&self) -> bool {
@@ -786,6 +797,9 @@ impl ClassicSocket {
             }
             state.ignored = ignored;
             if ignored {
+                // INET_REQ_IGNOREFD withdraws FD_WRITE. A later output
+                // admission can retain new interest for unignore.
+                state.write_interest = false;
                 (None, None)
             } else {
                 (
@@ -867,6 +881,7 @@ impl ClassicSocket {
     }
 
     fn select_current_write(state: &mut SocketSelection) {
+        state.write_interest = true;
         if state
             .selected_write
             .iter()
@@ -1136,6 +1151,7 @@ impl ClassicSocket {
     }
 
     fn withdraw_current_write(state: &mut SocketSelection) {
+        state.write_interest = false;
         let current = state.descriptor.0;
         state
             .selected_write
@@ -1796,6 +1812,49 @@ mod tests {
             Ok(bytes[..length].to_vec())
         });
         (task, ready)
+    }
+
+    #[tokio::test]
+    async fn logical_write_interest_withdrawal_preserves_old_descriptor_events() {
+        let (old, _old_peer) = pair();
+        let (replacement, _replacement_peer) = pair();
+        let socket = ClassicSocket::new(old.as_raw_fd(), (5, 1)).unwrap();
+        {
+            let mut state = socket.selection.lock().unwrap();
+            ClassicSocket::select_current_write(&mut state);
+        }
+        assert!(socket.has_write_interest());
+        socket.replace(replacement.as_raw_fd(), (5, 1)).unwrap();
+        {
+            let mut state = socket.selection.lock().unwrap();
+            ClassicSocket::select_current_write(&mut state);
+            ClassicSocket::withdraw_current_write(&mut state);
+            assert_eq!(state.selected_write.len(), 1);
+            assert_eq!(state.selected_write[0].descriptor.0, old.as_raw_fd());
+        }
+        assert!(!socket.has_write_interest());
+        socket.replace(old.as_raw_fd(), (5, 1)).unwrap();
+        assert!(!socket.has_write_interest());
+        {
+            let mut state = socket.selection.lock().unwrap();
+            // Re-selecting the retained fd changes the logical mask even
+            // though its original physical registration already exists.
+            ClassicSocket::select_current_write(&mut state);
+            assert_eq!(state.selected_write.len(), 1);
+        }
+        assert!(socket.has_write_interest());
+        socket.set_ignored(true).unwrap();
+        assert!(!socket.has_write_interest());
+        socket.set_ignored(false).unwrap();
+        assert!(!socket.has_write_interest());
+        socket.set_ignored(true).unwrap();
+        {
+            let mut state = socket.selection.lock().unwrap();
+            ClassicSocket::select_current_write(&mut state);
+        }
+        assert!(!socket.has_write_interest());
+        socket.set_ignored(false).unwrap();
+        assert!(socket.has_write_interest());
     }
 
     #[tokio::test]

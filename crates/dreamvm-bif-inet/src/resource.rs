@@ -462,13 +462,17 @@ impl PreparedSocketOutputClear {
     }
 
     pub(crate) fn clear(self) {
+        self.clear_if(|_| true);
+    }
+
+    fn clear_if(self, discard: impl FnOnce(&SocketDescriptor) -> bool) {
         let (old, retired, first, batches) = {
             let mut history = self
                 .stats
                 .history
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !Arc::ptr_eq(&history.output_cohort, &self.original) {
+            if !Arc::ptr_eq(&history.output_cohort, &self.original) || !discard(&self.socket) {
                 // A retained old publication must not revoke a replacement.
                 // Its unused prepared cohort retires after this loan ends.
                 drop(history);
@@ -493,9 +497,14 @@ impl PreparedSocketOutputClear {
                 history.empty_out_batches.take(),
             )
         };
-        old.changed.notify_waiters();
-        drop(retired);
-        publish_output_drain(None, first, batches);
+        PendingOutputDrain {
+            retired,
+            wake: Some(old),
+            deferred: None,
+            first,
+            batches,
+        }
+        .finish();
     }
 }
 
@@ -1544,6 +1553,17 @@ pub fn socket_close(inner: &SocketInner) {
     inner.shutdown.notify_waiters();
     // The halves drop when the last Arc clone of SocketInner releases after
     // the resource table entry is removed by the caller.
+}
+
+/// Close the canonical TCP Port using its original driver flush disposition.
+///
+/// Old descriptor registrations retained by FDOPEN do not themselves authorize
+/// flushing. The history loan fences revocation against a ready queued syscall.
+/// Native Resource close retains its separate completion contract.
+pub(crate) fn socket_close_classic(inner: &SocketInner) {
+    let clear = PreparedSocketOutputClear::prepare(inner);
+    socket_close(inner);
+    clear.clear_if(|socket| !socket.has_write_interest() || socket.abortive());
 }
 
 /// Close a socket and discard any output still queued behind a stalled peer.

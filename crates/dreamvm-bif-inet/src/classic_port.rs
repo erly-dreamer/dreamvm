@@ -985,7 +985,7 @@ impl ClassicPortResource {
                     if let Some(id) = delivery {
                         contain(&mut || self.deliveries.deregister(id));
                     }
-                    contain(&mut || crate::resource::socket_close(&inner));
+                    contain(&mut || crate::resource::socket_close_classic(&inner));
                 }
             }
             ClassicResource::Listener(resource) => {

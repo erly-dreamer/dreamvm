@@ -2894,3 +2894,53 @@ async fn revoked_output_cannot_consume_replacement_delayed_error() {
         std::io::ErrorKind::NotConnected
     );
 }
+
+#[tokio::test]
+async fn classic_close_flushes_only_with_original_write_interest() {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    for (selected, linger_zero) in [(false, false), (true, false), (true, true)] {
+        let (mut donor, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        socket_set_linger(&donor, linger_zero, 0);
+        let socket = SocketDescriptor::new(donor.as_raw_fd(), (5, 1)).unwrap();
+        let inner = SocketState::new(
+            AcceptedStream::External(socket),
+            None,
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        )
+        .unwrap()
+        .clone_inner();
+        if selected {
+            let mut filled = 0;
+            loop {
+                match inner.socket_fd.try_write(&[7; 4096]) {
+                    Ok(n) => {
+                        assert!(n > 0);
+                        filled += n;
+                        assert!(filled <= 1 << 20);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    result => panic!("bounded physical fill: {result:?}"),
+                }
+            }
+        }
+        let pending = PendingSocketSend::admit(&inner, 3).unwrap();
+        socket_close_classic(&inner);
+        let flush = selected && !linger_zero;
+        assert_eq!(pending.cohort.is_revoked(), !flush);
+        assert_eq!(
+            inner.stats.pending_output_bytes(),
+            if flush { 3 } else { 0 }
+        );
+        drop(pending);
+        assert_eq!(inner.stats.pending_output_bytes(), 0);
+        // Closing the wrapper neither closes nor shuts down its donor.
+        peer.write_all(b"d").unwrap();
+        donor
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut byte = [0];
+        donor.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"d");
+    }
+}
