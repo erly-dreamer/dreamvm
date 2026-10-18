@@ -2711,7 +2711,7 @@ mod tests {
         let mut saw_published_ref_before_payload = false;
         let mut saw_recycled_capacity_after_payload = false;
 
-        let delivery = drive_one_unit::<i64>(call, KernelMask::EMPTY, |pending| {
+        let mut observe = |pending: &SelectedDeliverySession<i64>| {
             let SelectedDeliveryPhase::Probe { probe, .. } = &pending.phase else {
                 return;
             };
@@ -2723,7 +2723,64 @@ mod tests {
                 assert!(probe.role_scratch.capacity() >= 3);
                 saw_recycled_capacity_after_payload = true;
             }
-        });
+        };
+        let mut session = classify::<i64>(call, KernelMask::EMPTY);
+        let mut delivery = None;
+        for _ in 0..64 {
+            let progress = session.resume(1);
+            match progress {
+                SelectedDeliveryProgress::Pending {
+                    session: pending,
+                    work_charged,
+                } => {
+                    assert!(work_charged <= 1);
+                    observe(&pending);
+                    session = pending;
+                }
+                SelectedDeliveryProgress::NeedCapacity {
+                    session: pending,
+                    request: OwnedDecodeCapacityRequest::CursorWork(required),
+                    ..
+                } => {
+                    observe(&pending);
+                    session = pending.reserve_cursor_capacity(required);
+                }
+                SelectedDeliveryProgress::NeedCapacity {
+                    session: pending, ..
+                } => {
+                    observe(&pending);
+                    session = pending;
+                }
+                progress @ SelectedDeliveryProgress::RoleSelectionFailed { .. } => {
+                    match progress.retry_role_selection() {
+                        SelectedDeliveryProgress::Ready {
+                            delivery: ready,
+                            retired_source,
+                            ..
+                        } => {
+                            drop(retired_source);
+                            delivery = Some(ready);
+                            break;
+                        }
+                        SelectedDeliveryProgress::RoleSelectionFailed { failure, .. } => {
+                            panic!("role selection rejected: {:?}", failure.rejection)
+                        }
+                        _ => unreachable!("role retry terminal"),
+                    }
+                }
+                SelectedDeliveryProgress::Ready {
+                    delivery: ready,
+                    retired_source,
+                    ..
+                } => {
+                    drop(retired_source);
+                    delivery = Some(ready);
+                    break;
+                }
+                SelectedDeliveryProgress::Failed { .. } => panic!("delivery decode failed"),
+            }
+        }
+        let delivery = delivery.expect("bounded one-unit driver completes selected call");
 
         assert!(saw_published_ref_before_payload);
         assert!(saw_recycled_capacity_after_payload);
