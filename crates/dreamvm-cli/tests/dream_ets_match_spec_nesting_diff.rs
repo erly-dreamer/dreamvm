@@ -266,7 +266,7 @@ fn sparse_match_variables_rewrite_the_complete_execution_source_like_otp() {
 
 #[test]
 fn match_spec_test_retains_arguments_and_results_through_apply_replay() {
-    let Some(installation) = canonical_otp() else {
+    let Some(installation) = support::canonical_otp() else {
         return;
     };
     let otp = run_nesting_fixture(installation.root(), false, "apply_replay");
