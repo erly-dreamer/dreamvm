@@ -443,7 +443,11 @@ A minor collection promotes live survivors from the previous collection to
 old space. Newer live allocations remain young and become survivors for the
 next collection. Stopped growth preserves that boundary; full and hibernate
 collection reset retained objects to young survivors. This follows OTP's
-original high-water boundary, including the age of copied binary owners.
+original high-water boundary for direct words and resident binary-lease slots.
+Opaque map Store payloads still use an enclosing descriptor census, which
+cannot represent the age or identity of nested binary shells shared by map
+versions. Their process-copy bindings remain unfinished in the
+[term scope](dreamvm-term.md).
 Minor collection retains old direct and cold objects through their original
 children until a full collection can reclaim them. It escalates to a
 major collection when old space is full or `max_minor_gcs` has been reached.

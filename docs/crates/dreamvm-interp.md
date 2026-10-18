@@ -684,6 +684,13 @@ preserve the arguments, completed detachment, and other completed pre-table
 stages. A selected table allocation failure restores the exact cohort and
 retries `Action::Point`; work inside that failed table attempt may repeat.
 
+Table-owned compound lookup results still enter generic owned-term import
+without their persistent literal-area provenance. Repeated map lookups can
+therefore lose the original map and binary header identity and charge global
+binary payload to the caller. Point results and borrowed values within the
+fresh list and pair containers of `get/0` need that original immutable-value
+qualification through the existing holder and build plan.
+
 Ordinary selected lexical pair and hash operations use a separate rooted
 semantic holder when an operand graph reaches a resident Hybrid map. It owns
 the exact operand words and each descendant admitted by the shared Hybrid

@@ -1232,6 +1232,13 @@ Without a supplied baseline, binary-bearing Stores keep complete-root
 replacement accounting, even when incoming origin roles are immediate.
 All original owner, extent, fault and commit gates remain.
 
+This physical Store-retention policy does not establish BEAM binary-shell
+identity or allocation age. An immediate-key update of a received large map
+can charge its retained binary again, and nested projections can create
+distinct headers for the original and updated map. Process-copy imports need
+original resident shell bindings, distinct from globally borrowed immutable
+values. Equal payloads or a shared backing cannot establish those bindings.
+
 Direct Tuple/Cons role canonicalization lazily opens the same invocation-local
 reader that subsequent rooted operand reads borrow. Each role still checks its
 live domain marker, direct coordinate and selected header. Unrelated callers
