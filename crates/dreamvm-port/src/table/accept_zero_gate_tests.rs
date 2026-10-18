@@ -648,3 +648,72 @@ fn completed_reply_reservation_preserves_next_original_input_attempt() {
     count(&f.table, 0);
     f.close();
 }
+
+#[test]
+fn close_after_fdopen_to_open_retires_original_accept_without_reply() {
+    use std::os::fd::AsRawFd;
+    let mut f = Fixture::new();
+    let caller = f.caller();
+    f.install(&caller);
+    let donor = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut data = vec![1, 1];
+    data.extend_from_slice(&donor.as_raw_fd().to_be_bytes());
+    let prepared = f
+        .table
+        .prepare_classic_descriptor_control(&f.listener, 0x03f1_a30d, &data)
+        .unwrap()
+        .unwrap();
+    {
+        let _entered = f.runtime.enter();
+        assert_eq!(prepared.execute(), [1]);
+    }
+    f.close();
+    assert!(
+        f.table.classic_async_accept_front().is_none(),
+        "OTP tcp_close_check leaves the original single token unanswered in Open"
+    );
+    count(&f.table, 0);
+    assert_eq!(
+        f.table
+            .pending_port_delivery_credits
+            .load(Ordering::Acquire),
+        0
+    );
+    assert!(donor.local_addr().is_ok());
+}
+
+#[test]
+fn close_after_fdopen_connected_retires_original_multi_accepts_without_reply() {
+    use std::os::fd::AsRawFd;
+    let mut f = Fixture::new();
+    let caller = f.caller();
+    f.install(&caller);
+    f.install(&caller);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let donor = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (_peer, _) = listener.accept().unwrap();
+    let mut data = vec![1, 1];
+    data.extend_from_slice(&donor.as_raw_fd().to_be_bytes());
+    let prepared = f
+        .table
+        .prepare_classic_descriptor_control(&f.listener, 0x03f1_a30d, &data)
+        .unwrap()
+        .unwrap();
+    {
+        let _entered = f.runtime.enter();
+        assert_eq!(prepared.execute(), [1]);
+    }
+    f.close();
+    assert!(
+        f.table.classic_async_accept_front().is_none(),
+        "OTP Connected close drains the single async queue, not the old multi list"
+    );
+    count(&f.table, 0);
+    assert_eq!(
+        f.table
+            .pending_port_delivery_credits
+            .load(Ordering::Acquire),
+        0
+    );
+    assert!(donor.peer_addr().is_ok());
+}
