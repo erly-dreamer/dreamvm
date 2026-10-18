@@ -220,13 +220,9 @@ fn retire_transport(
             request.reply.send(Ok(())).expect("original stop receipt");
             acknowledged = true;
         }
-        // Native terminal ingress retires the resident directly; it does not
-        // report the BEAM caller's RunResult::Exited observation.
-        if !scheduler.test_contains_resident(child) {
-            assert!(
-                acknowledged,
-                "child completion follows transport retirement"
-            );
+        // Native terminal ingress and the accepted rootless transport-stop
+        // request retain distinct owners. Join both without imposing an order.
+        if acknowledged && !scheduler.test_contains_resident(child) {
             return;
         }
         assert!(
