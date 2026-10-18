@@ -1,4 +1,9 @@
 // Owning real-BEAM process_info consumer; no synthetic Task or relationship writes.
+#![allow(
+    clippy::mutable_key_type,
+    reason = "this benchmark stores only local PIDs from one VM identity domain; equality short-circuits there and hashing uses immutable serial/id",
+)]
+
 use super::*;
 use dreamvm_nif::{Decode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession};
 use erly_etf::Term;
@@ -235,9 +240,8 @@ impl Worker {
                     if self.capture_stack {
                         let mut encoded = Vec::new();
                         erly_etf::encode_term(&last, &mut encoded);
-                        self.last_result_etf_hex = Some(
-                            encoded.iter().map(|byte| format!("{byte:02x}")).collect(),
-                        );
+                        self.last_result_etf_hex =
+                            Some(encoded.iter().map(|byte| format!("{byte:02x}")).collect());
                     }
                     std::hint::black_box(last);
                     assert!(fields.next().is_none());
