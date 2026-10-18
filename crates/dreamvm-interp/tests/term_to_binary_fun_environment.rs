@@ -133,7 +133,7 @@ fn assert_row_matches_otp(mode: &str, dream: &Term, otp: &Term) {
         assert!(bytes_per_term > 0);
         assert_eq!(integer(&fields[3]), REPETITIONS * bytes_per_term);
         assert_eq!(integer(&fields[1]), captures as i64);
-        assert_eq!(fields[4], &expected_value(captures));
+        assert_eq!(fields[4], expected_value(captures));
         assert_fun_payload(&fields[5], captures);
     }
 

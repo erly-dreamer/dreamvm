@@ -84,8 +84,8 @@ fn main() {
     let result = harness
         .run_scheduled_etf("guards", "boolean_guard_repeat", &args)
         .expect_ok();
-    let result = dreamvm_etf::owned_to_etf(result)
-        .expect("fixed guard count must be representable as ETF");
+    let result =
+        dreamvm_etf::owned_to_etf(result).expect("fixed guard count must be representable as ETF");
     let actual_guard_passes = integer_value(&result);
     assert_eq!(
         actual_guard_passes, expected_guard_passes,

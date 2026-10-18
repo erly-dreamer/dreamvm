@@ -80,14 +80,15 @@ is_pid_false() -> is_pid(x).
 is_reference_true() -> is_reference(make_ref()).
 is_reference_false() -> is_reference(x).
 
-%% Keep the tested value outside the wrapper so the compiler cannot fold a
-%% literal is_boolean/1 call before emitting the guard opcode.
-boolean_guard(X) when is_boolean(X) -> true;
-boolean_guard(_) -> false.
+%% Distinct non-boolean branch results keep the compiler from rewriting this
+%% guarded function into the value-producing is_boolean/1 BIF. The wrappers
+%% below preserve the boolean oracle contract.
+boolean_guard(X) when is_boolean(X) -> boolean_value;
+boolean_guard(_) -> not_boolean_value.
 
-is_boolean_true() -> boolean_guard(true).
-is_boolean_false_atom() -> boolean_guard(false).
-is_boolean_false() -> boolean_guard(x).
+is_boolean_true() -> boolean_guard(true) =:= boolean_value.
+is_boolean_false_atom() -> boolean_guard(false) =:= boolean_value.
+is_boolean_false() -> boolean_guard(x) =:= boolean_value.
 
 %% Fixed-work consumer for the real is_boolean guard opcode. Values come from
 %% the runtime caller so the compiler cannot fold the tested value. The values
@@ -101,8 +102,8 @@ boolean_guard_repeat_loop([], Values, Repeats, TrueCount) ->
     boolean_guard_repeat_loop(Values, Values, Repeats, TrueCount);
 boolean_guard_repeat_loop([Value|Rest], Values, Repeats, TrueCount) ->
     NextTrueCount = case boolean_guard(Value) of
-                        true -> TrueCount + 1;
-                        false -> TrueCount
+                        boolean_value -> TrueCount + 1;
+                        not_boolean_value -> TrueCount
                     end,
     boolean_guard_repeat_loop(Rest, Values, Repeats - 1, NextTrueCount).
 

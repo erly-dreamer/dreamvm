@@ -273,7 +273,6 @@ fn interp_oracle_passes() {
     );
 }
 
-
 fn fixture_function_instructions<'a>(
     module: &'a dreamvm_ir::DreamModule,
     name: &str,
@@ -326,12 +325,14 @@ fn guards_fixture_ir_reaches_boolean_guard() {
     let (_, loop_instructions) =
         fixture_function_instructions(&module, "boolean_guard_repeat_loop", 4);
     assert!(
-        loop_instructions.iter().any(|instruction| match instruction {
-            dreamvm_ir::Instruction::Call { label, .. }
-            | dreamvm_ir::Instruction::CallOnly { label, .. } => *label == guard.entry,
-            dreamvm_ir::Instruction::IsBoolean { .. } => true,
-            _ => false,
-        }),
+        loop_instructions
+            .iter()
+            .any(|instruction| match instruction {
+                dreamvm_ir::Instruction::Call { label, .. }
+                | dreamvm_ir::Instruction::CallOnly { label, .. } => *label == guard.entry,
+                dreamvm_ir::Instruction::IsBoolean { .. } => true,
+                _ => false,
+            }),
         "boolean_guard_repeat_loop/4 must call boolean_guard/1 or inline IsBoolean"
     );
 }
