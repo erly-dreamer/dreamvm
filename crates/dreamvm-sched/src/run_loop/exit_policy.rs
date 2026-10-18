@@ -1090,9 +1090,8 @@ impl Scheduler {
             self.schedule_timer_wake(delay);
             return None;
         }
-        let pid = prepared.pid().clone();
         let capture = crate::process_kernel::PendingSelectedScheduleCapture {
-            tracee: pid.clone(),
+            tracee: prepared.pid().clone(),
             resume_generation: None,
             operation: dreamvm_trace::registry::SelectedScheduleTraceOperation::OutExited,
             mfa: None,
@@ -1105,6 +1104,7 @@ impl Scheduler {
             Ok(Some(event)) => self.pending_profile_events.push_schedule(event),
             Err(()) => self.pending_profile_events.push_capture(capture),
         }
+        let pid = prepared.pid().clone();
         self.pending_profile_events
             .push_completed_slot(crate::PendingSelectedCompletedSlot {
                 driven: crate::process_kernel::DrivenBeam {
