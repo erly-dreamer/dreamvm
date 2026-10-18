@@ -5624,19 +5624,24 @@ mod tests {
         (plan, runtime_receiver)
     }
 
+    /// Run `operation` on its own thread while this thread plays the owning
+    /// scheduler. The bound is wall time, not a count of slots: on a loaded host
+    /// the transaction thread can be descheduled for far longer than a thousand
+    /// idle slots take, which once failed this helper's callers in 26ms.
     fn drive_blocking<T: Send + 'static>(
         scheduler: &mut crate::Scheduler,
         operation: impl FnOnce() -> T + Send + 'static,
     ) -> T {
         let operation = std::thread::spawn(operation);
-        for _ in 0..1_000 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
             let _ = scheduler.run_one();
             if operation.is_finished() {
                 return operation
                     .join()
                     .expect("the transaction thread does not panic");
             }
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_micros(50));
         }
         panic!("the blocking child transaction did not complete");
     }
