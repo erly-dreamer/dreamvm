@@ -1766,7 +1766,6 @@ main(_) ->
     DreamContract =
         {{socket:is_supported(ipv6), socket:is_supported(local),
           socket:is_supported(netns), socket:is_supported(sendfile)},
-         True(socket:supports(protocols)),
          True(socket:supports(options)),
          True(socket:supports(options, socket)),
          True(socket:supports(options, ip)),
@@ -1779,6 +1778,12 @@ main(_) ->
          socket:is_supported(msg_flags, peek),
          socket:is_supported(ioctl_requests, nread)},
     io:format("dream_contract=~0p~n", [DreamContract]),
+    %% The protocol list is the host protocol database plus the built-in
+    %% defaults, as esock_supports_protocols builds it. The database is the
+    %% host libc's, so OTP's own build can read a different one: the line is
+    %% checked against the host file, not against OTP.
+    io:format("supports_protocols=~0p~n",
+              [[atom_to_list(K) || K <- True(socket:supports(protocols))]]),
     halt(0).
 "#;
 
@@ -2745,6 +2750,45 @@ fn dream_socket_global_info_tracks_live_descriptors_like_otp() {
     );
 }
 
+/// The sorted `supports_protocols=` line DREAM must print: every name and alias
+/// of `/etc/protocols` (comments and malformed lines skipped, duplicates kept),
+/// then `ip`, `ipv6`, `tcp`, `udp` and, when the kernel can open SCTP, `sctp`,
+/// for the names the file does not carry. The flag says whether `sctp` is in
+/// the list, which is what `is_supported(protocols, sctp)` reports.
+fn host_protocol_list(has_sctp: bool) -> (String, bool) {
+    let database = std::fs::read_to_string("/etc/protocols").unwrap_or_default();
+    let mut names: Vec<String> = database
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('#').next()?.split_whitespace();
+            let name = fields.next()?;
+            fields.next()?.parse::<i32>().ok()?;
+            Some(
+                std::iter::once(name)
+                    .chain(fields)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .flatten()
+        .collect();
+    for default in ["ip", "ipv6", "tcp", "udp", "sctp"] {
+        if default == "sctp" && !has_sctp {
+            continue;
+        }
+        if !names.iter().any(|name| name == default) {
+            names.push(default.to_owned());
+        }
+    }
+    names.sort();
+    let sctp_listed = names.iter().any(|name| name == "sctp");
+    let quoted: Vec<String> = names.iter().map(|name| format!("\"{name}\"")).collect();
+    (
+        format!("supports_protocols=[{}]", quoted.join(",")),
+        sctp_listed,
+    )
+}
+
 /// The query surface keeps OTP's public shapes and common answers while
 /// reporting DREAM's actual smaller capability set. In particular, entries
 /// that the host merely parses or ignores must not be advertised as usable.
@@ -2758,6 +2802,8 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     let otp = otp_line(&otp_root, &script, "supports_common=");
     let dream = dream_line(&script, "supports_common=");
     let dream_contract = dream_line(&script, "dream_contract=");
+    let otp_protocols = otp_line(&otp_root, &script, "supports_protocols=");
+    let dream_protocols = dream_line(&script, "supports_protocols=");
     let otp_sendfile = otp_line(&otp_root, &script, "supports_sendfile=");
     let dream_sendfile = dream_line(&script, "supports_sendfile=");
 
@@ -2954,13 +3000,24 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     } else {
         "[{cmsg_cloexec,false},{confirm,false},{ctrunc,false},{dontroute,false},{eor,false},{errqueue,false},{more,false},{nosignal,false},{oob,false},{peek,false},{trunc,false},{notification,false}]"
     };
-    // Every protocol named here has a working `socket:open/3` behind it, so
-    // `sctp` appears exactly when this kernel can create an SCTP socket.
-    let protocols = if dream_has_sctp {
-        "[ip,sctp,tcp,udp]"
-    } else {
-        "[ip,tcp,udp]"
-    };
+    // The protocol list is not part of the smaller contract. DREAM reports the
+    // host protocol database plus the built-in defaults, as OTP's
+    // `esock_supports_protocols` does. OTP's build may read a different libc
+    // database than `/etc/protocols`, so the list is checked against the file
+    // and OTP is held only to the protocols every database carries.
+    let (expected_protocols, sctp_protocol_listed) = host_protocol_list(dream_has_sctp);
+    assert_eq!(
+        dream_protocols.as_deref(),
+        Some(expected_protocols.as_str()),
+        "DREAM must report the host protocol database and the built-in defaults"
+    );
+    let otp_protocols = otp_protocols.expect("OTP must print its protocol list");
+    for name in ["ip", "tcp", "udp"] {
+        assert!(
+            otp_protocols.contains(&format!("\"{name}\"")),
+            "sanity: OTP's protocol list lacks {name}: {otp_protocols}"
+        );
+    }
     // The `ioctl` request and flag tables are the implementation: every name
     // reported supported has a real `ioctl(2)` behind it. `sifnetmask` and
     // `sifhwaddr` are absent because `prim_socket_nif.c` never registers them
@@ -2979,7 +3036,7 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
         )
     };
     let expected_contract = format!(
-        "dream_contract={{{{true,true,false,true}},{protocols},{option_pairs},{socket_options},{ip_options},{ipv6_options},{msg_flags},{ioctl_requests},{ioctl_flags},{dream_has_sctp},true,{},{nread_supported}}}",
+        "dream_contract={{{{true,true,false,true}},{option_pairs},{socket_options},{ip_options},{ipv6_options},{msg_flags},{ioctl_requests},{ioctl_flags},{sctp_protocol_listed},true,{},{nread_supported}}}",
         cfg!(target_os = "linux")
     );
     assert_eq!(
