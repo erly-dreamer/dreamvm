@@ -927,6 +927,19 @@ impl<'view> TermRef<'view> {
         self.joined.exact_equal(other.joined)
     }
 
+    /// Decide BEAM exact equality inside this borrow when it fits a fixed
+    /// work bound, or return `None` without having changed anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when either resident graph is invalid.
+    pub fn exact_equal_bounded(
+        self,
+        other: Self,
+    ) -> Result<Option<bool>, RegionSetTermProjectionRejection> {
+        self.joined.exact_equal_bounded(other.joined)
+    }
+
     /// Compare two values with BEAM numeric-equivalence equality.
     ///
     /// # Errors

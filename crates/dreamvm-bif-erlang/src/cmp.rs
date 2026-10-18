@@ -206,16 +206,17 @@ pub(crate) fn start_exact_order() -> YieldingBifStart {
 
 // A validated scalar pair completes one semantic step. Compound values use
 // the rooted, reduction-bounded continuation, including shared-word inputs.
+fn is_scalar(value: TermRef<'_>) -> bool {
+    value.as_small().is_some()
+        || matches!(
+            value.class(),
+            Ok(LexicalTermClass::Float | LexicalTermClass::Atom | LexicalTermClass::Nil)
+        )
+}
+
 fn bounded_equality(args: BifArgs<'_>, operator: ComparisonOperator) -> Option<bool> {
     args.with_term_ref_pair(0, 1, |left, right| {
-        let scalar = |value: TermRef<'_>| {
-            value.as_small().is_some()
-                || matches!(
-                    value.class(),
-                    Ok(LexicalTermClass::Float | LexicalTermClass::Atom | LexicalTermClass::Nil)
-                )
-        };
-        if !scalar(left) || !scalar(right) {
+        if !is_scalar(left) || !is_scalar(right) {
             return Ok(None);
         }
         match operator {
@@ -223,6 +224,22 @@ fn bounded_equality(args: BifArgs<'_>, operator: ComparisonOperator) -> Option<b
             ComparisonOperator::ExactEq => left.exact_equal(right).map(Some),
             _ => Ok(None),
         }
+    })
+    .ok()?
+    .ok()?
+}
+
+/// Compound exact equality that fits the term crate's work bound settles in
+/// this call, as OTP's `eq` does: it charges no extra reduction and exits no
+/// slot. `None` leaves the pair to the rooted continuation untouched.
+fn bounded_compound_exact_equality(args: BifArgs<'_>) -> Option<bool> {
+    args.with_term_ref_pair(0, 1, |left, right| {
+        // A scalar pair was already decided above; a refused terminal for it
+        // keeps the original single attempt and takes the rooted path.
+        if is_scalar(left) && is_scalar(right) {
+            return Ok(None);
+        }
+        left.exact_equal_bounded(right)
     })
     .ok()?
     .ok()?
@@ -266,6 +283,11 @@ pub fn bif_exact_eq_selected<'call>(
         return call
             .return_bool(args, equal)
             .expect("one bounded semantic pair installs its boolean");
+    }
+    if let Some(equal) = bounded_compound_exact_equality(args)
+        && let Ok(outcome) = call.return_bool(args, equal)
+    {
+        return outcome;
     }
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_comparison(
         ComparisonOperator::ExactEq,
@@ -316,6 +338,11 @@ pub fn bif_exact_ne_selected<'call>(
             _call.charge_extra_reductions(1);
             return outcome;
         }
+    }
+    if let Some(equal) = bounded_compound_exact_equality(_args)
+        && let Ok(outcome) = _call.return_bool(_args, !equal)
+    {
+        return outcome;
     }
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_comparison(
         ComparisonOperator::ExactNe,

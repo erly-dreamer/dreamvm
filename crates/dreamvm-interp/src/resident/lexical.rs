@@ -1399,6 +1399,48 @@ pub(crate) fn shared_selected_semantic_pair<P: SchedulingPolicy>(
     }
 }
 
+/// Decide `=:=` for two operands inside one read loan, or decline.
+///
+/// `None` leaves the pair to the resumable engine untouched: an undecided
+/// attempt creates no holder, barrier, root or debit. A rejection is also
+/// left to the engine, which reports malformed storage as it always has.
+#[allow(
+    clippy::result_large_err,
+    reason = "the interpreter error is moved whole"
+)]
+fn inline_exact_equality<P: SchedulingPolicy>(
+    process: &ProcessImpl<P>,
+    module: &ActivatedExecutionModule,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    left: &Operand,
+    right: &Operand,
+) -> Result<Option<bool>, InterpError> {
+    let left = resolve_lexical_semantic_operand(left, process, module)?;
+    let right = resolve_lexical_semantic_operand(right, process, module)?;
+    Ok(terms.with_term_read_loan(|loan| match (&left, &right) {
+        (LexicalSemanticOperand::Resident(left), LexicalSemanticOperand::Resident(right)) => loan
+            .with_term_ref_pair(*left, *right, |left, right| {
+                left.exact_equal_bounded(&right)
+            })
+            .ok()
+            .and_then(Result::ok)
+            .flatten(),
+        (LexicalSemanticOperand::Resident(word), LexicalSemanticOperand::Activated(literal))
+        | (LexicalSemanticOperand::Activated(literal), LexicalSemanticOperand::Resident(word)) => {
+            loan.with_term_ref(*word, |resident| {
+                literal
+                    .with_term_ref(|literal| resident.exact_equal_activated_bounded(&literal))
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten()
+            })
+            .ok()
+            .flatten()
+        }
+        (LexicalSemanticOperand::Activated(_), LexicalSemanticOperand::Activated(_)) => None,
+    }))
+}
+
 #[allow(
     clippy::too_many_arguments,
     clippy::result_large_err,
@@ -1455,6 +1497,12 @@ pub(crate) fn shared_selected_equality<P: SchedulingPolicy>(
                 // OTP's immediate is_eq_exact/is_ne_exact guards compare and
                 // branch without a reduction debit. Compound comparisons
                 // retain the selected operation's bounded work receipts.
+                return Ok(equal);
+            }
+            // A compound pair that fits the term crate's work bound settles
+            // inside one read loan, as OTP's `eq` does: no holder, barrier,
+            // debit or slot exit exists to unwind when it declines.
+            if let Some(equal) = inline_exact_equality(process, module, terms, left, right)? {
                 return Ok(equal);
             }
         }
