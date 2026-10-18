@@ -2719,7 +2719,7 @@ mod tests {
             } = &session.phase
                 && !pids.is_empty()
             {
-                assert_eq!(pids.as_slice(), &[member.clone()]);
+                assert_eq!(pids.as_slice(), std::slice::from_ref(&member));
                 saw_valid_member_prefix = true;
             }
         });
@@ -2763,10 +2763,16 @@ mod tests {
                 let reason_pair = builder.tuple(&[reason_key, reason_value])?;
 
                 let nil = builder.nil()?;
-                let pairs = [reason_pair, node_type_pair, final_pair, ignored_pair, first_pair];
-                let info = pairs.into_iter().try_fold(nil, |tail, pair| {
-                    builder.cons(pair, tail)
-                })?;
+                let pairs = [
+                    reason_pair,
+                    node_type_pair,
+                    final_pair,
+                    ignored_pair,
+                    first_pair,
+                ];
+                let info = pairs
+                    .into_iter()
+                    .try_fold(nil, |tail, pair| builder.cons(pair, tail))?;
                 let nodedown = builder.atom(Atom::known("nodedown"))?;
                 let node = builder.atom(Atom::known("node@messaging.test"))?;
                 let event = builder.tuple(&[nodedown, node, info])?;
@@ -2825,11 +2831,13 @@ mod tests {
         drop(expected_reason_owner);
         drop(source);
         drop(fixture);
-        assert!(reason
-            .as_resource_ref()
-            .unwrap()
-            .unwrap()
-            .ptr_eq(&expected_reason));
+        assert!(
+            reason
+                .as_resource_ref()
+                .unwrap()
+                .unwrap()
+                .ptr_eq(&expected_reason)
+        );
     }
 
     #[test]
