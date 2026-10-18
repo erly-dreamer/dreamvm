@@ -23,6 +23,17 @@ history cohort. Neither delayed activation nor Drop withdraws a later FDOPEN
 source. The current-role output and timer bank consumers remain unfinished;
 this receipt alone does not qualify the full CONNECT lifecycle.
 
+Canonical TCP close reads the original SocketSelection's logical write
+interest, independently of retained old descriptor events. The output history
+loan fences that decision and original cohort revocation against queued
+syscalls. A CONNECT callback can withdraw current logical interest while an
+older event registration survives FDOPEN; restoring that old fd does not
+reselect output. Close then discards the original queued tail without closing
+or shutting down the donor. The complete original CONNECT differential now
+matches both readiness arms and cleanup. This does not qualify sticky linger,
+sendfile or kill flush policy, owned descriptor absence, or the remaining
+shared alarm and role transitions.
+
 The original cohort now polls selected output before current-role input. A
 Connecting callback completes the same single token and cancels the current
 driver alarm without reconstructing retained multi deadlines. If input or an

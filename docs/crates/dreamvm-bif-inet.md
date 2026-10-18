@@ -40,6 +40,15 @@ the same lender and active publication path, without another descriptor read.
 Canonical channel installation and bank
 eligibility still need the complete producer/consumer join; this preparation
 does not qualify active token delivery or closure.
+The lender's existing Vec length captures the first physical input extent.
+Positive RECV length takes precedence over the current buffer option and
+limits read-ahead; otherwise a new allocation uses current SoftOpts.buffer.
+EAGAIN and incomplete framing retain the original extent. Only actual logical
+buffer retirement clears it, including settlement of a retained active
+publication. A later allocation then observes the updated option. The original
+half loan precedes the receive-buffer loan, and a mode change retires only the
+unconsumed framing waiter before active publication takes that same buffer.
+
 Input preparation preserves the original closed-versus-capacity distinction:
 an inaccessible Resource returns closed, while only buffer reservation raises
 SystemLimit. Scalar mode queries do not clone channel capabilities. The lender
@@ -88,8 +97,23 @@ replace an unattempted writer's donor before resuming it. These primitives
 serve raw CONNECT on an installed canonical TCP backing. Canonical OPEN
 still uses its original setup owner; there is no inactive alternative OPEN
 promotion recipe. Shared driver-alarm set/cancel and owned versus prebound
-timeout cleanup remain incomplete in the same bank. The real old-output-ready
-CONNECT arm still times out instead of returning pinned OTP's logical ok.
+timeout cleanup remain incomplete in the same bank. The original causal
+old-output-ready CONNECT differential now matches both timeout and logical-ok
+arms, including its complete original donor cleanup.
+
+SocketSelection retains the logical FD_WRITE interest independently of old
+physical event registrations. Explicit selection sets it even when the current
+fd is already registered; current withdrawal and accepted IGNOREFD clear it.
+Unignore does not manufacture old interest, but can expose new output intent
+authored while ignored. FDOPEN preserves the original logical fact. Canonical
+Port close uses that fact under the same output history loan as ordinary
+syscalls, then revokes the original cohort when output is no longer selected.
+The old worker cannot write after that revocation or debit a replacement.
+Prepared drain retirement and notices use their original independent incident
+containment after guards end. Borrowed linger-zero queue discard does not
+imply donor shutdown; native Resource close retains its physical-completion
+contract. Exact sticky linger inheritance across FDOPEN, sendfile and kill
+flush dispositions remain unfinished alongside the full role and alarm gaps.
 
 
 Canonical classic weak publication borrows the already reserved empty slot.
@@ -2156,14 +2180,13 @@ acknowledgement, explicit zero-timeout reply, busy-before-malformed-nosuspend
 refusal and ordered retained tails. Ordinary command controls retain a
 separately admitted busy reply while a fourth command is suspended; trapped
 exit recovery revisits the same call instruction, and caller kill retires
-that unsent command. The old-output-ready CONNECT arm still returns timeout
-where pinned OTP returns ok, despite the matching current peername failure.
-That mismatch remains distinct from these output-admission results.
+that unsent command. The separate original CONNECT differential now matches
+both readiness arms and its full donor cleanup. Its current-role callback
+can report logical ok while peername still reports enotconn, as OTP does.
 
-The complete CONNECT differential and FDOPEN's distinction between driver
-state BUSY and the Port busy flag remain unqualified by these real-socket
-admission laws. The original full role/token/timer/output boundary remains
-open.
+FDOPEN's distinction between driver state BUSY and the Port busy flag remains
+unqualified by these real-socket admission laws. The original full
+role/token/timer/output boundary remains open.
 
 Ordinary output cancellation can revoke the current cohort under the same
 SocketStats history that admits its pending-byte total. A prepared clear
@@ -2180,9 +2203,9 @@ its original history, as tcp_clear_output does not execute tcp_shutdown_async.
 The original CONNECT completion retains this disposition through its existing
 result FIFO. Callback-time withdrawal affects the then-current event; the
 parked writer returns only when original publication settles and contained
-retirement applies its disposition. The old-output-ready CONNECT differential
-remains red, so these custody joins do not qualify the complete timeout and
-current-role protocol.
+retirement applies its disposition. The original old-output-ready CONNECT
+differential now qualifies this callback and cleanup boundary, while shared
+alarm interactions and the complete timeout/current-role protocol remain open.
 
 Successful raw TCP SETOPTS returns its original final callback trigger to the
 Home owner. Buffered delivery and a physical input attempt remain distinct;

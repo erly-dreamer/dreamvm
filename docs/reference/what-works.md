@@ -190,12 +190,24 @@ delivers a frame, `active` already reads back as `false` when the call returns.
 An invalid option suffix preserves its accepted prefix without running the
 successful callback's buffered-input trigger.
 
+TCP input captures the configured `buffer` size when a new input allocation
+begins. Changing that option preserves an ongoing incomplete frame; the next
+allocation uses the new size. A positive passive receive length instead limits
+how much input that receive reads ahead.
+
 A TCP send into an empty driver queue can acknowledge accepted bytes while
 physical output is still blocked. Later output waits at the configured busy
 watermarks. A busy append with zero send timeout reports `{error, timeout}`;
 `port_command/3` with `nosuspend` returns `false` before decoding command data.
 A blocked ordinary command survives a trapped exit and retries its original
 bytes when output drains. Killing its caller retires the unsent command.
+
+A retained old writable event can complete CONNECT against the current
+FDOPEN descriptor. This can report `ok` even when `peername` still reports
+`enotconn`, matching OTP. Closing the wrapper discards its remaining queued
+bytes when the callback has withdrawn write interest, even if the old event
+registration survives. The borrowed donor stays open. A Port `DOWN` is not a
+flush acknowledgement.
 
 Other descriptor-state transitions remain in the
 [linked-driver compatibility gaps](otp-parity-gaps.md).
