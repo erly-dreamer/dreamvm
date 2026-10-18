@@ -157,6 +157,63 @@ monitor_cases() ->
      {monitor, [time_offset, not_clock_service, [bad_option]]},
      {monitor, [process, not_a_pid, [bad_option | improper]]}].
 
+spawn_cases() ->
+    [{spawn_opt, [bad_fun, []]},
+     {spawn_opt, [bad_fun, [a | b]]},
+     {spawn_opt, [bad_fun, [bad_option]]},
+     {spawn_opt, [fun() -> ok end, [bad_option]]},
+     {spawn_opt, [0, 1, 2, bad_options]},
+     {spawn_opt, [0, 1, 2, [bad_option]]},
+     {spawn_opt, [0, 1, 2, []]},
+     {spawn_opt, [erlang, apply, [], [bad_option]]},
+     {spawn_opt, [erlang, apply, not_a_list, []]},
+     {spawn_opt, [erlang, apply, [], [{min_heap_size, 1000}, {max_heap_size, 233}]]},
+     {spawn_opt, [0, 1, 2, [{min_heap_size, 1000}, {max_heap_size, 233}]]}].
+
+trace_cases() ->
+    [{trace_pattern, [a, b]},
+     {trace_pattern, [a, b, c]},
+     {trace_pattern, [a, b, []]},
+     {trace_pattern, [a, true, []]},
+     {trace_pattern, [a, true, [bad_option]]},
+     {trace_pattern, [a, b, [bad_option | improper]]},
+     {trace_pattern, [a, true, [local, global]]},
+     {trace_pattern, [{?MODULE, '_', '_'}, b, [local]]},
+     {trace_pattern, [{?MODULE, '_', '_'}, [{[self(), '_'], [], []}], [call_count]]},
+     {trace_info, [self(), bad_item]},
+     {trace_info, [bad_tracee_spec, flags]},
+     {trace_info, [42, flags]},
+     {trace_info, [bad_tracee_spec, 42]},
+     {trace_info, [self(), 42]},
+     {trace_info, [new, bad_item]},
+     {trace_info, [on_load, bad_item]}].
+
+hibernate_cases() ->
+    [{hibernate, [1, 2, a]},
+     {hibernate, [erlang, 42, []]},
+     {hibernate, [erlang, self, not_a_list]},
+     {hibernate, [erlang, self, [one | improper]]},
+     {hibernate, [erlang, self, lists:duplicate(300, x)]}].
+
+%% Both spawn entry points share option parsing. Keep a successful asynchronous
+%% admission, its custom reply tag and original monitor alongside the errors.
+spawn_request_control() ->
+    Tag = {?MODULE, make_ref()},
+    Ref = spawn_request(erlang, apply,
+                        [fun() -> receive release -> ok end end, []],
+                        [{priority, low}, {reply_tag, Tag}, monitor]),
+    receive
+        {Tag, Ref, ok, Pid} ->
+            {priority, Priority} = process_info(Pid, priority),
+            Pid ! release,
+            Reason = receive
+                {'DOWN', Ref, process, Pid, DownReason} -> DownReason
+            after 2000 -> down_timeout
+            end,
+            io:format("spawn_request_options => ~p~n", [{is_reference(Ref), Priority, Reason}])
+    after 2000 -> error(spawn_reply_timeout)
+    end.
+
 %% The rendered exception: what a user sees, and what the error_info map's
 %% marker and cause unlock.
 render(M, F, Args) ->
@@ -186,6 +243,10 @@ scrub(Bin) ->
 main() ->
     [render(erlang, F, A) || {F, A} <- erlang_cases()],
     [render(erlang, F, A) || {F, A} <- monitor_cases()],
+    [render(erlang, F, A) || {F, A} <- spawn_cases()],
+    [render(erlang, F, A) || {F, A} <- trace_cases()],
+    [render(erlang, F, A) || {F, A} <- hibernate_cases()],
+    spawn_request_control(),
     [render(unicode, F, A) || {F, A} <- unicode_cases()],
     [render(os, F, A) || {F, A} <- os_cases()],
     [render(re, F, A) || {F, A} <- re_cases()],
