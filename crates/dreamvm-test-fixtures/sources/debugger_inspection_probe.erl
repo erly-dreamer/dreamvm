@@ -1,5 +1,5 @@
 -module(debugger_inspection_probe).
--export([main/0, disabled/0, outer/1, inner/1, hibernate/0, finish/2, flat_sizes/0, flat_thresholds/0, hibernate_value/1, spinning_context/0, spinning_shape/0, spinning/1, spin/2]).
+-export([main/0, disabled/0, outer/1, inner/1, hibernate/0, finish/2, flat_sizes/0, flat_thresholds/0, hibernate_value/1, spinning_context/0, spinning_shape/0, spinning/1, spin/2, inspect_spinning/1]).
 -compile(nowarn_deprecated_catch).
 
 %% Ordinary suspension, not debugger registration or a breakpoint, grants
@@ -265,3 +265,44 @@ wait_function(Pid, Function, Deadline) ->
                 false -> error({function_timeout, Function, Other})
             end
     end.
+
+%% The owning runtime control first proves actual target execution with or
+%% without its native service, then admits this original BEAM requester.
+inspect_spinning(Pid) ->
+    wait_function(Pid, {?MODULE, spin, 2}, erlang:monotonic_time(millisecond) + 5000),
+    Ref = monitor(process, Pid),
+    true = erlang:suspend_process(Pid),
+    {status, suspended} = process_info(Pid, status),
+    2 = erl_debugger:xregs_count(Pid),
+    Marker = erl_debugger:peek_xreg(Pid, 0, 100),
+    Counter = erl_debugger:peek_xreg(Pid, 1, 100),
+    Marker = erl_debugger:peek_xreg(Pid, 0, 100),
+    Counter = erl_debugger:peek_xreg(Pid, 1, 100),
+    {value, -7} = Marker,
+    {value, Iteration} = Counter,
+    true = is_integer(Iteration) andalso Iteration >= 0,
+    undefined = erl_debugger:peek_xreg(Pid, 2, 100),
+    Frames = erl_debugger:stack_frames(Pid, 100),
+    Frames = erl_debugger:stack_frames(Pid, 100),
+    Shape = spinning_frames_shape(Frames),
+    exit(Pid, kill),
+    receive
+        {'DOWN', Ref, process, Pid, Reason} ->
+            killed = Reason,
+            {2, [Marker, {value, counter}], Shape, Reason}
+    after 5000 -> error(inspected_spin_exit_timeout)
+    end.
+
+spinning_frames_shape([{1, Info, Top}, {0, Internal, Bottom}]) ->
+    #{function := {?MODULE, spin, 2}, line := Line} = Info,
+    2 = map_size(Info),
+    #{code := Code, slots := []} = Top,
+    2 = map_size(Top),
+    #{code := Terminal, slots := []} = Bottom,
+    2 = map_size(Bottom),
+    true = is_integer(Code) andalso Code > 0,
+    true = is_integer(Terminal) andalso Terminal > 0,
+    false = Code =:= Terminal,
+    '<terminate process normally>' = Internal,
+    [{1, [{function, {?MODULE, spin, 2}}, {line, Line}], #{code => {opaque, 1}, slots => []}},
+     {0, Internal, #{code => {opaque, 0}, slots => []}}].

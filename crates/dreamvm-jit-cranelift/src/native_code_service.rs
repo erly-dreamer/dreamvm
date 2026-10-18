@@ -6532,6 +6532,123 @@ mod tests {
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
+    fn real_scheduler_spinning_inspection(native: bool) -> erly_etf::Term {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let module = lowered_fixture_module("debugger_inspection_probe", &bifs);
+        let source = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            _ => panic!("real committed loop source"),
+        };
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut scheduler = if native {
+            let plan = production_plan(&bifs);
+            let (construction, provider) =
+                execution_word_invocation::build_selected((*plan).clone());
+            let service = provider.upgrade().expect("original native service");
+            let NativeTextRequest::Pending(waiter) =
+                service.request_module(&module, &bifs, declaration(plan.limits()))
+            else {
+                panic!("cold committed loop must retain its original preparation waiter");
+            };
+            assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+            drop(waiter);
+            drop(service);
+            Scheduler::with_environment_and_native_code_service(
+                dreamvm_atom_table::AtomTable::default(),
+                bifs,
+                environment,
+                construction,
+            )
+            .expect("original native runtime")
+        } else {
+            Scheduler::with_environment(dreamvm_atom_table::AtomTable::default(), bifs, environment)
+                .expect("independent interpreter control")
+        };
+        scheduler.vm_registries().set_debugger_enabled(true);
+        let activated = scheduler
+            .activate_portable_module(module)
+            .expect("original generation");
+        let function = scheduler
+            .atom_table()
+            .intern("spin")
+            .expect("real loop entry");
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                function,
+                &[erly_etf::Term::Integer(-7), erly_etf::Term::SmallInteger(0)],
+            )
+            .expect("original loop arguments");
+        let target = scheduler
+            .try_spawn_activated_boot_driver(Arc::clone(&activated), entry)
+            .expect("original target");
+        execution_word_invocation::observation::begin(source, 256);
+        let mut witnessed = false;
+        for _ in 0..1000 {
+            let result = scheduler.run_one();
+            let counts = execution_word_invocation::observation::snapshot();
+            if native {
+                if counts.calls > 0 && counts.exits[1] > 0 {
+                    witnessed = true;
+                    break;
+                }
+            } else if matches!(result, RunResult::Yielded(ref pid) if pid == &target) {
+                assert_eq!(counts.calls, 0);
+                witnessed = true;
+                break;
+            }
+            assert!(
+                !matches!(result, RunResult::Exited(ref pid, _, _) | RunResult::Exception(ref pid, _) if pid == &target),
+                "original loop exited before inspection"
+            );
+        }
+        assert!(
+            witnessed,
+            "actual selected execution before requester admission: {:?}",
+            execution_word_invocation::observation::snapshot()
+        );
+
+        // Only the target existed while the native invocation was witnessed.
+        // The real BEAM requester now performs ordinary suspend/query/kill.
+        let function = scheduler
+            .atom_table()
+            .intern("inspect_spinning")
+            .expect("requester entry");
+        let entry = scheduler
+            .prepare_selected_direct_entry(function, &[erly_etf::Term::Pid(target.to_erly())])
+            .expect("original target identity");
+        let requester = scheduler
+            .try_spawn_activated_boot_driver(activated, entry)
+            .expect("original requester");
+        for _ in 0..10000 {
+            match scheduler.run_one() {
+                RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == requester => {
+                    return dreamvm_etf::owned_to_etf(value).expect("complete inspection report");
+                }
+                RunResult::Exception(pid, error) if pid == requester => {
+                    panic!("inspection requester raised {error:?}");
+                }
+                RunResult::Drained => scheduler.park_for_io_public(1),
+                _ => {}
+            }
+        }
+        panic!("original inspection and killed receipt did not complete");
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn real_scheduler_native_loop_inspection_matches_interpreter() {
+        let interpreted = real_scheduler_spinning_inspection(false);
+        let native = real_scheduler_spinning_inspection(true);
+        assert_eq!(native, interpreted);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
     #[test]
     fn real_scheduler_opaque_parent_survives_yield_and_major_gc() {
         let counts = real_scheduler_opaque_parent_term(Some(4096), true);
