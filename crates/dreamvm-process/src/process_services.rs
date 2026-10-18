@@ -9,10 +9,10 @@
 
 use std::borrow::Borrow;
 
-use dreamvm_bif_traits::LocalPidDomain;
-use dreamvm_term::{AtomIndex, Pid, Port, Ref as DreamRef, VmIdentityDomain};
 use crate::name_registry::{RegisteredId, SharedNameRegistry};
 use crate::table::{NameRegError, RegName};
+use dreamvm_bif_traits::LocalPidDomain;
+use dreamvm_term::{AtomIndex, Pid, Port, Ref as DreamRef, VmIdentityDomain};
 
 /// Identity and registered-name services shared by every scheduler in one VM.
 ///
@@ -213,10 +213,7 @@ pub(crate) fn unregister_name(name_registry: &SharedNameRegistry, name: &AtomInd
         .unregister(name)
 }
 
-pub(crate) fn whereis_name<Q>(
-    name_registry: &SharedNameRegistry,
-    name: &Q,
-) -> Option<RegName>
+pub(crate) fn whereis_name<Q>(name_registry: &SharedNameRegistry, name: &Q) -> Option<RegName>
 where
     AtomIndex: Borrow<Q>,
     Q: Eq + std::hash::Hash + ?Sized,
