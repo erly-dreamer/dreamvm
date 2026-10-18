@@ -1405,12 +1405,17 @@ The remaining items share the current `DistEvent::SpawnRequest` /
 
   DREAM already has the token primitives this needs
   (`Process::advance_seq_trace_for_send`, `inherit_seq_trace_token`,
-  `set_seq_trace_serial`) and `erly-erldist` already codecs ops 30/32 with
-  the `trace_token` field, so the work is threading the token through
-  `DistEvent::SpawnRequest`, `PendingDistSpawnRequest`, the reply path, and
-  the two `client.rs` senders -- plus deciding how DREAM's receiver, which
-  decodes the argument list in the router rather than delivering it to the
-  child as a message, expresses OTP's second seq-trace message.
+  `set_seq_trace_serial`). The ordinary `erly-erldist` message codec supports
+  ops 30/32 with `trace_token`, but its selected `PreparedDistSpawnRequest`
+  and `PreparedDistSpawnReply` owners do not carry a token. Extend those
+  canonical wire owners in erly rather than adding another DREAM encoder.
+  Their current consumers are the spawn request/reply stages in
+  `dreamvm-node/src/driver.rs`. Thread the token through those stages, the
+  runtime's existing spawn owners and inbound `DistEvent` projection, which
+  currently discards it. Preserve the source-order stamp and once-only
+  publication. DREAM decodes arguments in the router instead of delivering
+  them to the child as a message; the implementation must still emit OTP's
+  second seq-trace message and retain its serial and child-clock meaning.
 
 - **A wire-level improper spawn `Opts` is unreachable from a conforming
   sender.** `dream_dist_spawn_opts_diff.rs` now drives the improper-tail and
