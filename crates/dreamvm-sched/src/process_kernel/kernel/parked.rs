@@ -1837,7 +1837,7 @@ impl ProcessKernel {
             return Ok(false);
         };
         let term_lease = state.term_domain_lease();
-        let atom_table = state.arc_atom_table();
+        let atom_table = state.atom_table();
         let registered_name = state.registered_name(pid);
         let local_node = state.local_node();
         let source_preparation =
@@ -2114,7 +2114,7 @@ impl ProcessKernel {
             return Ok(false);
         };
         let term_lease = state.term_domain_lease();
-        let atom_table = state.arc_atom_table();
+        let atom_table = state.atom_table();
         let registered_name = state.registered_name(pid);
         let local_node = state.local_node();
         let transaction = lease
