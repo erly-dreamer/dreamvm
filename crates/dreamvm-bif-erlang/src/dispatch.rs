@@ -359,6 +359,16 @@ fn original_saved_call_dispatch(
     }
 }
 
+/// Whether the authored call instruction owns a registration's entry baseline:
+/// an ordinary canonical light BIF whose declared cost is the constant one. A
+/// custom provider, a heavy or yield export and a variable cost keep their full
+/// declared charge.
+fn owns_call_entry_baseline(entry: &BifRegistration) -> bool {
+    original_saved_call_dispatch(entry.module, entry.function, entry.arity, entry.native_impl)
+        == SavedCallDispatch::Ordinary
+        && entry.cost_model.constant() == Some(1)
+}
+
 /// BIF dispatch table built from the inventory-collected BIF registrations
 /// (all `#[bif]`-annotated functions in linked crates), plus any additional
 /// entries registered at runtime via [`BifTable::extend_entries`].
@@ -391,6 +401,12 @@ pub struct BifTable {
     entries: Vec<BifRegistration>,
     /// Construction-time resolution result parallel to `entries`.
     entry_cost_provenance: Vec<ResolvedBifCostProvenance>,
+    /// Per registration, in `BifRef` order across `entries` then `ext`: whether
+    /// an authored call instruction owns this BIF's fixed-one entry baseline
+    /// (see [`BifTable::external_call_body_cost`]). Decided once when the row is
+    /// registered, because the answer is a function of the row alone and the
+    /// call path asks on every call.
+    owns_call_entry: Vec<bool>,
     /// Runtime-added entries (from [`BifTable::extend_entries`]), indexed at N..M.
     ///
     /// Extensions use the same complete descriptor as inventory entries. This
@@ -551,6 +567,7 @@ impl BifTable {
             enabled.iter().map(|tag| (*tag).to_string()).collect();
         let mut entries = Vec::with_capacity(raw.len());
         let mut entry_cost_provenance = Vec::with_capacity(raw.len());
+        let mut owns_call_entry = Vec::with_capacity(raw.len());
         for (idx, reg) in raw.iter().enumerate() {
             let bif_ref = BifRef::new(idx as u32);
             let admitted = match reg.capability {
@@ -598,6 +615,7 @@ impl BifTable {
                 origin: reg.origin,
             });
             entry_cost_provenance.push(resolved_provenance);
+            owns_call_entry.push(owns_call_entry_baseline(&entries[entries.len() - 1]));
         }
 
         // Pre-compute the pdict BifRef set. These are the MFAs that the
@@ -639,6 +657,7 @@ impl BifTable {
             nif_by_mfa,
             entries,
             entry_cost_provenance,
+            owns_call_entry,
             ext: Vec::new(),
             ext_cost_provenance: Vec::new(),
             cost_overlay,
@@ -773,10 +792,11 @@ impl BifTable {
     /// Fixed BIF opcodes do not use this external-call policy.
     #[doc(hidden)]
     pub fn external_call_body_cost(&self, bif: BifRef, declared: u32) -> u32 {
-        if self.saved_call_dispatch(bif) == Some(SavedCallDispatch::Ordinary)
-            && self
-                .entry_view(bif)
-                .is_some_and(|entry| entry.cost_model.constant() == Some(1))
+        if self
+            .owns_call_entry
+            .get(bif.index() as usize)
+            .copied()
+            .unwrap_or(false)
         {
             declared.saturating_sub(1)
         } else {
@@ -890,6 +910,7 @@ impl BifTable {
                 resolve_registration_cost(self.cost_overlay, &entry);
             entry.cost_model = resolved_model;
             self.invalidate_abi_fingerprint();
+            self.owns_call_entry.push(owns_call_entry_baseline(&entry));
             self.ext.push(entry);
             self.ext_cost_provenance.push(resolved_provenance);
         }
@@ -952,6 +973,7 @@ impl BifTable {
                 resolve_registration_cost(self.cost_overlay, &entry);
             entry.cost_model = resolved_model;
             self.invalidate_abi_fingerprint();
+            self.owns_call_entry.push(owns_call_entry_baseline(&entry));
             self.ext.push(entry);
             self.ext_cost_provenance.push(resolved_provenance);
         }
@@ -1564,6 +1586,43 @@ impl BifSymbolizer for BifTable {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod call_entry_baseline_tests {
+    use super::*;
+
+    /// The precomputed per-registration answer equals the definition it
+    /// replaced (an ordinary canonical light BIF with constant cost one) for
+    /// every registration, and a reference outside the table owns nothing.
+    #[test]
+    fn precomputed_call_entry_baseline_matches_its_definition() {
+        let table = BifTable::new();
+        let mut owning = 0;
+        for index in 0..table.owns_call_entry.len() {
+            let bif = BifRef::new(index as u32);
+            let view = table
+                .entry_view(bif)
+                .expect("every precomputed row has a view");
+            let defined = table.saved_call_dispatch(bif) == Some(SavedCallDispatch::Ordinary)
+                && view.cost_model.constant() == Some(1);
+            assert_eq!(
+                table.external_call_body_cost(bif, 7),
+                if defined { 6 } else { 7 },
+                "{}:{}/{}",
+                view.module,
+                view.function,
+                view.arity
+            );
+            owning += usize::from(defined);
+        }
+        assert!(owning > 0, "some canonical light BIFs own their entry");
+        assert_eq!(
+            table.owns_call_entry.len(),
+            table.entries.len() + table.ext.len()
+        );
+        assert_eq!(table.external_call_body_cost(BifRef::new(u32::MAX), 7), 7);
+    }
+}
 
 #[cfg(test)]
 mod selected_tests {
