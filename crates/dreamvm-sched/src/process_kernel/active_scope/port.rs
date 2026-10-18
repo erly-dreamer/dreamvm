@@ -2560,7 +2560,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
                 let domain = prepared_open.table_for_traces().identity_domain().clone();
                 let port = prepared_open.port().clone();
-                let trace_owner = self.process().pid.clone();
+                let trace_owner = &self
+                    .context
+                    .residents
+                    .current_process()
+                    .expect("an active BEAM scope owns its current process")
+                    .pid;
                 let mut trace_sessions = Some(
                     vm.trace
                         .write()
@@ -2614,7 +2619,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &port,
                             admission.routes(),
                             SelectedPortLifecycleTrace::Open {
-                                owner: &trace_owner,
+                                owner: trace_owner,
                                 driver: &driver,
                             },
                             self.tracer_scheduler_id,
@@ -2645,7 +2650,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         admission.routes(),
                         SelectedPortLifecycleTrace::Process {
                             operation: &erly_symbols::Atom::known("getting_linked"),
-                            peer: &trace_owner,
+                            peer: trace_owner,
                         },
                         self.tracer_scheduler_id,
                         self.host_op_router.map(|router| router.senders.as_slice()),
@@ -2693,7 +2698,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         identity: None,
                         handle: Some(handle.clone()),
                         armed: None,
-                        caller: trace_owner.clone(),
+                        caller: (*trace_owner).clone(),
                         resume_ip,
                         out: None,
                         linked: link_trace.take(),
