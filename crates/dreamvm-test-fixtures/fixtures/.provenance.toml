@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-17T03:53:09Z"
-git_commit       = "040a08f89cb2262e16e55613fa626977081529d5"
+generated_at     = "2026-10-18T01:55:30Z"
+git_commit       = "2b66c9c7dcee8736e769e82e7e98e6b6dda9971d"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -17,6 +17,7 @@ application_get_env_probe = "d81717d840782b56e9f328c8eb1309728b2ad46bd0cdff405bf
 apply_intercept_dispatch_test = "7ed08d3ba80eddfa1d736322ce556fe82ae46b5a6446c47dbed70ef010e8b40d"
 arith = "d29cc628d9deec097a3cf05b97d5e6120cf89470d21a3d4eff09590e3a206974"
 async_bif_trap = "947201e9eb35ff071ff94331fd02c4a42a9082f615c764bbdda604db1777d7b8"
+auth = "4f9ad5c40796cef32dea4805f08e8b9d8fe95aaebe5e9af985eefa6e409ae94f"
 auth_initialization_order = "c1d22afb66daa3b24225d0a7a8d772c86981f6f49ffda4be6e4f8b9535a5d9b3"
 base64_differential = "30a511ea2e14126b0df6176fc5010f473955d541d53fe50db2f557cb0387d2f8"
 bif0_dispatch_perf = "0d247d8b786696bb16955a36000ec110ef2fc76ea9214ce1a0dd6ec98697cd1e"

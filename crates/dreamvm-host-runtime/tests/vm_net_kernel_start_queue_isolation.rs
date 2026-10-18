@@ -23,9 +23,24 @@ fn atom(name: &str) -> EtfTerm {
 fn scheduler(runtime: &tokio::runtime::Runtime) -> Scheduler {
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let scheduler = Scheduler::new(AtomTable::default(), bifs).expect("qualified VM");
+    let mut scheduler = Scheduler::new(AtomTable::default(), bifs).expect("qualified VM");
     install_compiled_native_child_factories(&scheduler, runtime.handle());
+    load_cookie_sync_stand_in(&mut scheduler);
     scheduler
+}
+
+/// The admitted child synchronizes the cookie through `auth:sync_cookie/0`
+/// before it reports readiness. This bare VM runs no kernel auth server, so
+/// load the one-function stand-in; the test still drives the real child
+/// factory, transport queue and original requester.
+fn load_cookie_sync_stand_in(scheduler: &mut Scheduler) {
+    let parsed = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("auth"))
+        .expect("auth stand-in parses");
+    let module = dreamvm_ir::lower(&parsed, &BifTable::new()).expect("auth stand-in lowers");
+    let activated = scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("auth stand-in activates");
+    scheduler.register_module(activated);
 }
 
 fn runtime() -> tokio::runtime::Runtime {
