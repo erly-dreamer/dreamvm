@@ -238,9 +238,9 @@ pub(crate) fn decode_selected_atom_list(
         let measured = list
             .visit_list(usize::MAX, |item| match item {
                 RegionSetListItem::Element(module) => {
-                    let valid = module.atom_registry_index().is_some_and(|index| {
-                        dreamvm_term::atom_registry::resolve(index).is_some()
-                    });
+                    let valid = module
+                        .atom_registry_index()
+                        .is_some_and(|index| dreamvm_term::atom_registry::resolve(index).is_some());
                     if !valid {
                         rejected = true;
                     }

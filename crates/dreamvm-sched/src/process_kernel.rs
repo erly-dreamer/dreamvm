@@ -51198,7 +51198,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Write::Return(Admission::Trap(future)) => (future, false),
                     _ => unreachable!("prepared writer owns its original trap"),
                 };
-                if let Err(future) = self.install_pending_direct_process_bif_trap(&task.pid, future) {
+                if let Err(future) = self.install_pending_direct_process_bif_trap(&task.pid, future)
+                {
                     source.restore_write(
                         if command {
                             Write::Command(Admission::Trap(future))
