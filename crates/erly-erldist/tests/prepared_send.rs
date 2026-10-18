@@ -764,3 +764,56 @@ fn prepared_traced_spawn_frames_preserve_segment_order_and_rejection() {
         }
     }
 }
+
+#[test]
+fn borrowed_spawn_options_preserve_order_unknown_graphs_and_improper_heads() {
+    use erly_erldist::SpawnOptList;
+    use erly_etf::decode_term;
+
+    let unknown = Term::Tuple(vec![
+        Term::Atom(Atom::known("custom")),
+        Term::List {
+            elements: vec![Term::Binary(vec![1, 2, 3])],
+            tail: Box::new(Term::Nil),
+        },
+    ]);
+    for tail in [Term::Nil, Term::Atom(Atom::known("bad_tail"))] {
+        let source = SpawnOptList::improper(
+            vec![
+                SpawnOption::Link,
+                SpawnOption::Other(unknown.clone()),
+                SpawnOption::Link,
+            ],
+            tail.clone(),
+        );
+        let expected = Term::List {
+            elements: vec![
+                Term::Atom(Atom::known("link")),
+                unknown.clone(),
+                Term::Atom(Atom::known("link")),
+            ],
+            tail: Box::new(tail),
+        };
+        let mut first = Vec::new();
+        source
+            .encode_term(&mut first)
+            .expect("original list fits ETF width");
+        let mut second = Vec::new();
+        source
+            .encode_term(&mut second)
+            .expect("retry retains the same source");
+        assert_eq!(first, second);
+        let (decoded, rest) = decode_term(&first).expect("encoded exact option list");
+        assert!(rest.is_empty());
+        assert_eq!(decoded, expected);
+    }
+    let source = SpawnOptList::improper(Vec::new(), Term::Atom(Atom::known("not_a_list")));
+    let mut bytes = Vec::new();
+    source
+        .encode_term(&mut bytes)
+        .expect("empty improper source has only its tail");
+    assert_eq!(
+        decode_term(&bytes).expect("tail decodes").0,
+        Term::Atom(Atom::known("not_a_list"))
+    );
+}

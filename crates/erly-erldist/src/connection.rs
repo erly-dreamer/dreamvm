@@ -2619,6 +2619,29 @@ fn encode_spawn_opts(opts: SpawnOptList) -> Term {
     }
 }
 
+pub(crate) fn encode_spawn_opts_borrowed(
+    opts: &SpawnOptList,
+    output: &mut Vec<u8>,
+) -> Result<(), std::num::TryFromIntError> {
+    let (options, tail) = opts.parts();
+    let length = u32::try_from(options.len())?;
+    if length != 0 {
+        output.push(108); // LIST_EXT
+        output.extend_from_slice(&length.to_be_bytes());
+        for option in options {
+            // The existing serializer owns every recognized option shape.
+            // Only those scalar variants are cloned; arbitrary Other graphs
+            // stay under their original decoded-message retry owner.
+            match option {
+                SpawnOption::Other(term) => erly_etf::encode_term(term, output),
+                option => erly_etf::encode_term(&encode_one_spawn_opt(option.clone()), output),
+            }
+        }
+    }
+    erly_etf::encode_term(tail.unwrap_or(&Term::Nil), output);
+    Ok(())
+}
+
 fn encode_one_spawn_opt(opt: SpawnOption) -> Term {
     match opt {
         SpawnOption::Link => Term::Atom(Atom::from_utf8(b"link").expect("static")),

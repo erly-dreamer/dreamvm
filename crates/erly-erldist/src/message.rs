@@ -129,6 +129,23 @@ impl SpawnOptList {
         self.improper_tail.is_none()
     }
 
+    /// Encode the original ordered option list without consuming its retry source.
+    ///
+    /// Unknown option terms and an improper tail are borrowed directly. The
+    /// output has no ETF version byte, like [`erly_etf::encode_term`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an integer-width error before appending bytes if the option
+    /// count exceeds the ETF list width.
+    pub fn encode_term(&self, output: &mut Vec<u8>) -> Result<(), std::num::TryFromIntError> {
+        crate::connection::encode_spawn_opts_borrowed(self, output)
+    }
+
+    pub(crate) fn parts(&self) -> (&[SpawnOption], Option<&Term>) {
+        (&self.options, self.improper_tail.as_ref())
+    }
+
     /// Consume into the option sequence, or the improper tail.
     pub fn into_options(self) -> Result<Vec<SpawnOption>, Term> {
         match self.improper_tail {

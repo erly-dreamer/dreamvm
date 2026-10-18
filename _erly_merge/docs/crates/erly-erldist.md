@@ -79,6 +79,10 @@ public surface and the OTP-source-cited subset each item maps to.
   op 32 after its scalar reply fields. Both keep token chunks in the original
   frame cursor, and rejection returns the complete unchanged source. The
   spawn-request term allowance covers options, token, and arguments together.
+  `SpawnOptList::encode_term` borrows the original ordered option source for
+  receiver trace recipes, including unknown graphs and improper-list heads.
+  It shares the canonical recognized-option serializer and leaves the decoded
+  message intact for admission retry.
   `Connection::prepare_preencoded_send` and
   `Connection::prepare_preencoded_spawn_request` construct exact-connection,
   cache-neutral frames without rebuilding or flattening any term. When
