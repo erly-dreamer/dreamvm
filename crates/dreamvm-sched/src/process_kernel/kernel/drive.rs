@@ -43,12 +43,7 @@ impl ProcessKernel {
             .as_ref()
             .cloned()
             .expect("native nomination requires the paired execution consumer");
-        if self.residents.observe(pid)? != Some(address)
-            || self.residents.resident_has_pending_owner_exit(pid)?
-        {
-            return Err(ResidentSeatError::AdmissionMismatch);
-        }
-        let Some(mut lease) = self.residents.lease_pid(pid)? else {
+        let Some(mut lease) = self.residents.lease_exact(pid, address)? else {
             return Err(ResidentSeatError::AdmissionMismatch);
         };
         if !lease.origin_is_queued()
@@ -357,14 +352,7 @@ impl ProcessKernel {
         };
         residents.claim_current_thread()?;
         let Some(mut lease) = (match exact {
-            Some((pid, address)) => {
-                if residents.observe(pid)? != Some(address)
-                    || residents.resident_has_pending_owner_exit(pid)?
-                {
-                    return Ok(None);
-                }
-                residents.lease_pid(pid)?
-            }
+            Some((pid, address)) => residents.lease_exact(pid, address)?,
             None if trace_lifecycle_progress => residents.dequeue_trace_lifecycle_progress()?,
             None => residents.dequeue_online(online_count)?,
         }) else {

@@ -5351,6 +5351,14 @@ impl ResidentStore {
     }
 
     pub(crate) fn observe(&self, pid: &Pid) -> Result<Option<ResidentAddress>, ResidentSeatError> {
+        Ok(self.observe_with_route(pid)?.map(|(address, _)| address))
+    }
+
+    /// [`Self::observe`], also returning the route observation that proved it.
+    pub(crate) fn observe_with_route(
+        &self,
+        pid: &Pid,
+    ) -> Result<Option<(ResidentAddress, Option<ResolvedPidRoute>)>, ResidentSeatError> {
         let Some(key) = self.pid_key(pid) else {
             return Err(ResidentSeatError::ForeignPid);
         };
@@ -5364,7 +5372,7 @@ impl ResidentStore {
         ) {
             return Ok(None);
         }
-        self.current_address(slot).map(Some)
+        self.current_address_and_route(slot).map(Some)
     }
 
     /// Resolve one resident that may still be withdrawn for an owner write.
@@ -5511,10 +5519,43 @@ impl ResidentStore {
         &mut self,
         pid: &Pid,
     ) -> Result<Option<RunLease<'_>>, ResidentSeatError> {
-        let Some(address) = self.observe(pid)? else {
+        let Some((address, route)) = self.observe_with_route(pid)? else {
             return Ok(None);
         };
-        self.lease(address).map(Some)
+        self.lease_observed(address, route).map(Some)
+    }
+
+    /// Lease the resident only if it is still exactly `expected` and no
+    /// stronger terminal purpose owns it.
+    ///
+    /// One route observation proves the address, answers the terminal question
+    /// and becomes the lease's retained route. `None` is a refusal to lease.
+    #[cfg(feature = "beam")]
+    pub(crate) fn lease_exact(
+        &mut self,
+        pid: &Pid,
+        expected: ResidentAddress,
+    ) -> Result<Option<RunLease<'_>>, ResidentSeatError> {
+        let Some((address, route)) = self.observe_with_route(pid)? else {
+            return Ok(None);
+        };
+        if address != expected
+            || self.resident_has_pending_owner_exit_observed(pid, Some(address))?
+        {
+            return Ok(None);
+        }
+        self.lease_observed(address, route).map(Some)
+    }
+
+    /// Lease an address observed by the caller in this same call: the route
+    /// half of the proof is not repeated, and the observation is retained.
+    fn lease_observed(
+        &mut self,
+        address: ResidentAddress,
+        route: Option<ResolvedPidRoute>,
+    ) -> Result<RunLease<'_>, ResidentSeatError> {
+        self.prevalidate_lease_with(address, true)?;
+        Ok(self.lease_prevalidated(address, route))
     }
 
     /// Lease the exact child already pinned by its directory activation.
@@ -7255,6 +7296,16 @@ impl ResidentStore {
         &self,
         pid: &Pid,
     ) -> Result<bool, ResidentSeatError> {
+        self.resident_has_pending_owner_exit_observed(pid, None)
+    }
+
+    /// [`Self::resident_has_pending_owner_exit`] for a caller that observed
+    /// `address` in this same call and needs no second observation.
+    pub(crate) fn resident_has_pending_owner_exit_observed(
+        &self,
+        pid: &Pid,
+        observed: Option<ResidentAddress>,
+    ) -> Result<bool, ResidentSeatError> {
         let key = self.pid_key(pid).ok_or(ResidentSeatError::ForeignPid)?;
         let Some(slot_id) = self.index.get(&key).copied() else {
             return Ok(false);
@@ -7290,10 +7341,16 @@ impl ResidentStore {
             )?;
             return Ok(true);
         }
-        let Some(address) = self.observe(pid)? else {
-            return Ok(false);
+        let address = match observed {
+            Some(address) => address,
+            None => {
+                let Some(address) = self.observe(pid)? else {
+                    return Ok(false);
+                };
+                self.prevalidate_address(address)?;
+                address
+            }
         };
-        self.prevalidate_address(address)?;
         let body = self.resident_body(address);
         Ok(self.pending_owner_exit.members.contains(&address.slot)
             || body.pending_owner_exit.is_some()
@@ -7624,11 +7681,25 @@ impl ResidentStore {
 
     /// Qualify an ordinary lease without withdrawing its resident body.
     fn prevalidate_lease(&self, address: ResidentAddress) -> Result<(), ResidentSeatError> {
+        self.prevalidate_lease_with(address, false)
+    }
+
+    /// `fresh` marks an address observed in this same call, which needs only
+    /// its slot-local coordinates requalified, not a second route resolution.
+    fn prevalidate_lease_with(
+        &self,
+        address: ResidentAddress,
+        fresh: bool,
+    ) -> Result<(), ResidentSeatError> {
         self.require_home()?;
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
         }
-        self.prevalidate_address(address)?;
+        if fresh {
+            self.prevalidate_address_local(address)?;
+        } else {
+            self.prevalidate_address(address)?;
+        }
         let origin = match self.arena[address.slot.index()].membership {
             Membership::Parked => LeaseOrigin::Parked,
             Membership::Queued(gap) => LeaseOrigin::Queued(gap),
@@ -7968,11 +8039,8 @@ impl ResidentStore {
         self.prevalidate_address_with_runtime(address, None)
     }
 
-    fn prevalidate_address_with_runtime(
-        &self,
-        address: ResidentAddress,
-        runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
-    ) -> Result<(), ResidentSeatError> {
+    /// Requalify the slot-local coordinates of `address`, without the route.
+    fn prevalidate_address_local(&self, address: ResidentAddress) -> Result<(), ResidentSeatError> {
         let Some(indexed) = self.index.get(&address.key) else {
             return Err(ResidentSeatError::StaleDirectory);
         };
@@ -7988,6 +8056,15 @@ impl ResidentStore {
         {
             return Err(ResidentSeatError::StaleDirectory);
         }
+        Ok(())
+    }
+
+    fn prevalidate_address_with_runtime(
+        &self,
+        address: ResidentAddress,
+        runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
+    ) -> Result<(), ResidentSeatError> {
+        self.prevalidate_address_local(address)?;
         let current = self.current_address_with_runtime(address.slot, runtime_owner)?;
         (current == address)
             .then_some(())

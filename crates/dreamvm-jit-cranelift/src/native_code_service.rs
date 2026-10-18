@@ -5987,7 +5987,7 @@ mod tests {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerSet};
         // Route resolutions allowed for one generated external call, taken as
         // the difference between a short and a long run of the same loop.
-        const MAX_ROUTE_RESOLUTIONS_PER_EXTERNAL_CALL: f64 = 6.0;
+        const MAX_ROUTE_RESOLUTIONS_PER_EXTERNAL_CALL: f64 = 2.0;
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
         let plan = production_plan(&bifs);
