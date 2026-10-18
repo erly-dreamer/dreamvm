@@ -2725,7 +2725,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // typed failure edge that could strand already committed state.
         // This actual terminal supersedes the admitted callee before any
         // handler register/IP publication. Unfinished entry hooks must not run.
-        self.admitted_local_call_entry = None;
+        self.admitted_beam_call_entry = None;
+        self.paid_call_source = None;
         if self
             .resident_stateless_bif
             .as_ref()

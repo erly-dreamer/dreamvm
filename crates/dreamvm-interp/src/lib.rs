@@ -4316,30 +4316,72 @@ impl PendingLoadBinaryPurge {
     }
 }
 
-/// A local call whose trace and frame transition have committed, but whose
-/// original entry hooks have not run. Arguments remain in the original X bank.
-struct AdmittedLocalCallEntry {
+/// The original entry hooks remaining after actual BEAM target admission.
+enum AdmittedBeamEntryHooks {
+    Local {
+        label: Label,
+        kind: NativeLocalCallKind,
+    },
+    Native {
+        argument_arity: u32,
+        kind: NativeLocalCallKind,
+    },
+    None,
+}
+
+/// A call whose original frame and target-IP transition have committed.
+/// Arguments remain in the original X bank under the exact target generation.
+struct AdmittedBeamCallEntry {
     owner: Arc<ExecutionModuleOwnerRecord>,
     ip: usize,
     arity: u32,
-    label: Label,
-    kind: NativeLocalCallKind,
+    hooks: AdmittedBeamEntryHooks,
 }
 
-impl AdmittedLocalCallEntry {
+impl AdmittedBeamCallEntry {
     fn assert_detached_root_contract(&self) {
         let Self {
             owner,
             ip,
             arity,
-            label,
-            kind,
+            hooks,
         } = self;
         let _: &Arc<ExecutionModuleOwnerRecord> = owner;
         let _: &usize = ip;
         let _: &u32 = arity;
-        let _: &Label = label;
-        let _: &NativeLocalCallKind = kind;
+        match hooks {
+            AdmittedBeamEntryHooks::Local { label, kind } => {
+                let _: &Label = label;
+                let _: &NativeLocalCallKind = kind;
+            }
+            AdmittedBeamEntryHooks::Native {
+                argument_arity,
+                kind,
+            } => {
+                let _: &u32 = argument_arity;
+                let _: &NativeLocalCallKind = kind;
+            }
+            AdmittedBeamEntryHooks::None => {}
+        }
+    }
+}
+
+/// Paid source of one original call still undergoing same-IP admission.
+/// This contains neither arguments nor an independently resolved target.
+struct PaidCallSource {
+    owner: Arc<ExecutionModuleOwnerRecord>,
+    ip: usize,
+}
+
+impl PaidCallSource {
+    fn matches(&self, owner: &ExecutionModuleOwner, ip: usize) -> bool {
+        self.ip == ip && Arc::ptr_eq(&self.owner, &owner.record)
+    }
+
+    fn assert_detached_root_contract(&self) {
+        let Self { owner, ip } = self;
+        let _: &Arc<ExecutionModuleOwnerRecord> = owner;
+        let _: &usize = ip;
     }
 }
 
@@ -4434,7 +4476,8 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// when virtual work restores the normalized exhausted-budget floor.
     virtual_reduction_adjustment: i64,
     debugger_x_context: Option<SavedDebuggerXContext>,
-    admitted_local_call_entry: Option<AdmittedLocalCallEntry>,
+    paid_call_source: Option<PaidCallSource>,
+    admitted_beam_call_entry: Option<AdmittedBeamCallEntry>,
     /// Instruction pointer: offset into `DreamModule::instructions`.
     pub ip: usize,
     /// Process identity.
@@ -5979,7 +6022,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             fcalls: _fcalls,
             virtual_reduction_adjustment: _virtual_reduction_adjustment,
             debugger_x_context: _debugger_x_context,
-            admitted_local_call_entry: _admitted_local_call_entry,
+            paid_call_source: _paid_call_source,
+            admitted_beam_call_entry: _admitted_beam_call_entry,
             ip: _ip,
             pid: _pid,
             exception: _exception,
@@ -6125,8 +6169,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             _policy,
         } = self;
         let _ = _policy;
-        if let Some(entry) = _admitted_local_call_entry {
+        if let Some(entry) = _admitted_beam_call_entry {
             entry.assert_detached_root_contract();
+        }
+        if let Some(source) = _paid_call_source {
+            source.assert_detached_root_contract();
         }
         if let Some(context) = _debugger_x_context {
             context.assert_detached_root_contract();
@@ -6431,7 +6478,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             fcalls: P::SLOT_BUDGET,
             virtual_reduction_adjustment: 0,
             debugger_x_context: None,
-            admitted_local_call_entry: None,
+            paid_call_source: None,
+            admitted_beam_call_entry: None,
             ip: 0,
             pid,
             exception: None,
@@ -9840,16 +9888,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
             let resumed_local_entry =
                 self.process
-                    .admitted_local_call_entry
+                    .admitted_beam_call_entry
                     .as_ref()
                     .is_some_and(|entry| {
                         entry.ip == ip && Arc::ptr_eq(&entry.owner, &self.cur_module.owner().record)
                     });
             assert!(
-                self.process.admitted_local_call_entry.is_none() || resumed_local_entry,
+                self.process.admitted_beam_call_entry.is_none() || resumed_local_entry,
                 "unfinished local entry retains its exact admitted owner and IP"
             );
-            let fcalls_before_instruction = fcalls;
+            let paid_call_source = self
+                .process
+                .paid_call_source
+                .as_ref()
+                .is_some_and(|source| source.matches(self.cur_module.owner(), ip));
+            assert!(
+                self.process.paid_call_source.is_none() || paid_call_source,
+                "unfinished call admission retains its exact paid source"
+            );
+            let mut fcalls_before_instruction = fcalls;
             let semantic_continuation = matches!(
                 instr,
                 Instruction::IsEqExact { .. } | Instruction::IsNeExact { .. }
@@ -9896,7 +9953,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             && holder.resume_ip == ip
                             && holder.owner.same_owner(self.cur_module.owner())
                     });
-            let cost = if semantic_continuation || resumed_local_entry || paid_stateless_source {
+            let mut cost = if semantic_continuation
+                || resumed_local_entry
+                || paid_stateless_source
+                || paid_call_source
+            {
                 0
             } else {
                 retained_binary_match_debit
@@ -9919,10 +9980,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // gen. `young_alloc_pressure()` reads a thread-local bool (a single
             // `Cell::get`). The selected term owner raises it when the
             // running young generation crosses its soft cap.
-            let call_or_return_admission = matches!(
+            let external_call_admission = matches!(
                 instr,
-                Instruction::Call { .. } | Instruction::CallOnly { .. } | Instruction::Return
+                Instruction::CallExt { .. }
+                    | Instruction::CallExtOnly { .. }
+                    | Instruction::CallFun { .. }
+                    | Instruction::CallFun2 { .. }
+                    | Instruction::CallFunLast { .. }
+                    | Instruction::CallFun2Last { .. }
+                    | Instruction::Apply { .. }
+                    | Instruction::ApplyLast { .. }
             );
+            let call_or_return_admission = external_call_admission
+                || matches!(
+                    instr,
+                    Instruction::Call { .. } | Instruction::CallOnly { .. } | Instruction::Return
+                );
             if self.preemptible
                 && P::ALLOW_PREEMPTION
                 && !resumed_local_entry
@@ -9950,6 +10023,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(InterpError::Yielded { resume_ip: ip });
             }
 
+            if !paid_stateless_source
+                && (paid_call_source
+                    || (external_call_admission
+                        && self.preemptible
+                        && P::ALLOW_PREEMPTION
+                        && P::YieldStrategy::should_yield(fcalls)))
+            {
+                if self.process.paid_call_source.is_none() {
+                    self.process.paid_call_source = Some(PaidCallSource {
+                        owner: Arc::clone(&self.cur_module.owner().record),
+                        ip,
+                    });
+                }
+                // The actual source debit precedes admission. Same-IP services
+                // neither refund it nor debit it again when their body resumes.
+                fcalls_before_instruction = fcalls;
+                cost = 0;
+            }
             let deferred_saved_call_refresh = self.process.saved_call_refresh_pending;
             // The retirement record is a large by-value struct. With no native
             // call state published there is nothing to retire, so skip building
@@ -10151,6 +10242,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         self.process
                             .park_stateless_bif_prebody(request)
                             .map_err(InterpError::StatelessBifDispatchFailed)?;
+                        self.process.paid_call_source = None;
                         self.save_dispatch_module();
                         return self.finalize_step(DispatchStep::Yield { resume_ip: ip });
                     }
@@ -10276,6 +10368,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         self.slot_steps = steps;
                         return Err(e);
                     }
+                    self.save_dispatch_module();
+                    return Err(e);
+                }
+                Err(DispatchStop::Error(e @ InterpError::ProcessBifSettlementReady { .. })) => {
+                    // The completed original call owns its destination and
+                    // continuation; it never re-executes this source opcode.
+                    self.process.paid_call_source = None;
                     self.save_dispatch_module();
                     return Err(e);
                 }
@@ -11328,25 +11427,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // than the trivial/guard path, so the flush/reload they pay is off the
         // hottest path.
 
-        if self.process.admitted_local_call_entry.is_some() {
+        if self.process.admitted_beam_call_entry.is_some() {
             return self.with_canonical_dispatch(ip, fcalls, |s| {
                 let entry = s
                     .process
-                    .admitted_local_call_entry
+                    .admitted_beam_call_entry
                     .take()
                     .expect("validated original local entry");
-                s.finish_local_call_entry(
-                    entry.arity,
-                    entry.label,
-                    entry.ip,
-                    entry.kind,
-                    None,
-                    false,
-                )
-                .map(|step| match step {
-                    NativeTermCallOnlyStep::Dispatch(step) => step,
-                    _ => unreachable!("resumed entry uses ordinary native admission"),
-                })
+                match entry.hooks {
+                    AdmittedBeamEntryHooks::Local { label, kind } => s
+                        .finish_local_call_entry(entry.arity, label, entry.ip, kind, None, false)
+                        .map(|step| match step {
+                            NativeTermCallOnlyStep::Dispatch(step) => step,
+                            _ => unreachable!("resumed entry uses ordinary native admission"),
+                        }),
+                    AdmittedBeamEntryHooks::Native {
+                        argument_arity,
+                        kind,
+                    } => s.selected_native_local_call_entry(argument_arity, entry.ip, kind),
+                    AdmittedBeamEntryHooks::None => Ok(DispatchStep::Continue),
+                }
             });
         }
 
@@ -11493,6 +11593,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.process.ip = *ip;
         self.process.fcalls = *fcalls;
         let r = f(self);
+        self.retire_paid_call_source_after_transition();
         self.process.retire_uncommitted_native_external_caller(
             self.cur_module.0.as_ref(),
             matches!(
@@ -14395,15 +14496,67 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         // The exact target generation, trace admission, frame and argument bank
         // are already committed. Resume only the remaining original entry hooks.
-        self.process.admitted_local_call_entry = Some(AdmittedLocalCallEntry {
+        self.process.admitted_beam_call_entry = Some(AdmittedBeamCallEntry {
             owner: Arc::clone(&self.cur_module.owner().record),
             ip: target_ip,
             arity,
-            label,
-            kind,
+            hooks: AdmittedBeamEntryHooks::Local { label, kind },
         });
         self.drain_admitted_stop_signals()?;
         Ok(true)
+    }
+
+    fn finish_resolved_beam_entry(
+        &mut self,
+        argument_arity: u32,
+        entry_ip: usize,
+        native: Option<NativeLocalCallKind>,
+    ) -> Result<DispatchStep, InterpError> {
+        if self.prebody_budget_due() {
+            let arity = self
+                .cur_module
+                .function_at_ip(entry_ip)
+                .expect("an admitted BEAM entry retains its func_info")
+                .arity;
+            let hooks = native.map_or(AdmittedBeamEntryHooks::None, |kind| {
+                AdmittedBeamEntryHooks::Native {
+                    argument_arity,
+                    kind,
+                }
+            });
+            self.process.admitted_beam_call_entry = Some(AdmittedBeamCallEntry {
+                owner: Arc::clone(&self.cur_module.owner().record),
+                ip: entry_ip,
+                arity,
+                hooks,
+            });
+            self.drain_admitted_stop_signals()?;
+            return Ok(DispatchStep::Yield {
+                resume_ip: entry_ip,
+            });
+        }
+        match native {
+            Some(kind) => self.selected_native_local_call_entry(argument_arity, entry_ip, kind),
+            None => Ok(DispatchStep::Continue),
+        }
+    }
+
+    fn retire_paid_call_source_after_transition(&mut self) {
+        if let Some(source) = &self.process.paid_call_source {
+            let owner = self
+                .cur_module
+                .0
+                .as_ref()
+                .or(self.process.dispatch_module.as_ref())
+                .expect("call admission retains its actual active or saved owner");
+            if !source.matches(owner, self.process.ip) {
+                self.process.paid_call_source = None;
+            }
+        }
+    }
+
+    fn paid_call_prebody_yield(&self, step: &Result<DispatchStep, InterpError>) -> bool {
+        matches!(step, Err(InterpError::Yielded { resume_ip }) if self.process.paid_call_source.as_ref().is_some_and(|source| source.matches(self.cur_module.owner(), *resume_ip)))
     }
 
     fn drain_admitted_stop_signals(&mut self) -> Result<(), InterpError> {
@@ -15981,7 +16134,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             });
         }
         self.process.ip = entry_ip;
-        Ok(DispatchStep::Continue)
+        self.finish_resolved_beam_entry(arity, entry_ip, None)
     }
 
     /// Root one outer dynamic-apply input frame before target dispatch may
@@ -16036,7 +16189,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         | ParkedResidentProcessBifTrapStage::Declined
                 )
             });
-        if selected_dynamic_apply_retains_outer(step) || ets_retirement_yield || process_prebody {
+        if selected_dynamic_apply_retains_outer(step)
+            || ets_retirement_yield
+            || process_prebody
+            || self.paid_call_prebody_yield(step)
+        {
             self.process.pending_dynamic_apply_ready_result = None;
             self.process.pending_dynamic_apply_replay = true;
         } else if self.process.pending_dynamic_apply_replay {
@@ -16174,7 +16331,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.finish_selected_dynamic_apply_outer(&step);
         let activation_pending = matches!(&step, Err(InterpError::ModuleActivationPending { .. }));
         let callable_pending = matches!(&step, Err(InterpError::CallablePurgePending { .. }));
-        let retry_same_instruction = selected_dynamic_mfa_requires_register_restore(&step);
+        let retry_same_instruction = selected_dynamic_mfa_requires_register_restore(&step)
+            || self.paid_call_prebody_yield(&step);
         if activation_pending {
             self.process.rebase_module_activation_retry_on_registers();
         }
@@ -16337,7 +16495,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.finish_selected_dynamic_apply_outer(&step);
         let activation_pending = matches!(&step, Err(InterpError::ModuleActivationPending { .. }));
         let callable_pending = matches!(&step, Err(InterpError::CallablePurgePending { .. }));
-        let retry_same_instruction = selected_dynamic_mfa_requires_register_restore(&step);
+        let retry_same_instruction = selected_dynamic_mfa_requires_register_restore(&step)
+            || self.paid_call_prebody_yield(&step);
         if activation_pending {
             self.process.rebase_module_activation_retry_on_registers();
         }
@@ -16833,6 +16992,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 native_entry_intercept_kind(module_name, func_name, arity),
                 Some(NativeEntryInterceptKind::Apply2 | NativeEntryInterceptKind::Apply3)
             );
+        if self.prebody_budget_due()
+            && self.process.paid_call_source.is_some()
+            && !is_apply_instruction
+            && Self::module_may_intercept(module_name)
+        {
+            return MfaDispatchOutcome::Handled(Err(InterpError::Yielded {
+                resume_ip: self.process.ip,
+            }));
+        }
         if self.process.saved_call_refresh_pending
             && self
                 .bif_table
@@ -17620,6 +17788,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         let call = retained.expect("decline retains its original process call");
         let result = self.resume_process_bif_mfa_fallback(&fallback);
+        self.retire_paid_call_source_after_transition();
         let still_at_source = self.process.ip == call.resume_ip
             && self.process.dispatch_module.as_ref().map_or_else(
                 || call.owner.same_owner(self.cur_module.owner()),
@@ -17734,6 +17903,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process
                 .validate_direct_process_bif_invocation(call, &current_owner)?;
             assert!(self.process.parked_direct_process_bif_trap.is_none());
+            self.process.paid_call_source = None;
             self.process.parked_direct_process_bif_trap = Some(ParkedResidentProcessBifTrap {
                 call: retained.take().expect("validated original prebody call"),
                 stage: ParkedResidentProcessBifTrapStage::BeforeBody,
@@ -18806,10 +18976,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.ip = entry_ip;
                 // The original caller boundary and exact callee owner are
                 // committed before the selected consumer borrows this entry.
-                return self.selected_native_local_call_entry(
+                return self.finish_resolved_beam_entry(
                     dest_arity,
                     entry_ip,
-                    NativeLocalCallKind::Call,
+                    Some(NativeLocalCallKind::Call),
                 );
             } else {
                 false
@@ -19146,10 +19316,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.ip = entry_ip;
                 // The original caller boundary and exact callee owner are
                 // committed before the selected consumer borrows this entry.
-                return self.selected_native_local_call_entry(
+                return self.finish_resolved_beam_entry(
                     dest_arity,
                     entry_ip,
-                    NativeLocalCallKind::Only,
+                    Some(NativeLocalCallKind::Only),
                 );
             } else {
                 false
@@ -21003,17 +21173,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 self.process.ip = entry_ip;
                 #[cfg(feature = "scoped-term-control-jit")]
-                return self.selected_native_local_call_entry(
+                return self.finish_resolved_beam_entry(
                     arity,
                     entry_ip,
-                    if site.is_tail() {
+                    Some(if site.is_tail() {
                         NativeLocalCallKind::Only
                     } else {
                         NativeLocalCallKind::Call
-                    },
+                    }),
                 );
                 #[cfg(not(feature = "scoped-term-control-jit"))]
-                return Ok(DispatchStep::Continue);
+                return self.finish_resolved_beam_entry(arity, entry_ip, None);
             }
 
             let already_failed = self.process.autoload_already_failed(&metadata.module);
@@ -21174,7 +21344,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             });
         }
         self.process.ip = entry_ip;
-        Ok(DispatchStep::Continue)
+        self.finish_resolved_beam_entry(arity, entry_ip, None)
     }
 
     /// call_fun2 {tag, arity, fun_reg} -- call fun with static annotation.

@@ -246,7 +246,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::Dispatch)?
             .dispatch_borrow();
-        if let Some(entry) = &self.admitted_local_call_entry
+        if let Some(entry) = &self.admitted_beam_call_entry
             && entry.ip == self.ip
             && self
                 .dispatch_module

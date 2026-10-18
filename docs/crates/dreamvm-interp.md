@@ -2536,7 +2536,7 @@ before exposing those registers. Hibernate's visible `M,F,Args` context can be
 reconstructed from its original target generation and retained argument roots;
 it must not be replaced by the target's argument prefix alone.
 
-The suspended-inspection prototype retains a local call's unfinished entry
+The suspended-inspection prototype retains a BEAM call's unfinished entry
 hooks only after its original trace, frame and target-IP transition commits.
 The retained continuation owns the exact admitted generation and argument
 count; inspection projects that count rather than attaching the callee's
@@ -2553,8 +2553,8 @@ call can park before its provider. A declined provider retains the same call
 and original MFA/site fallback through source-preserving loading services,
 without another invocation or call trace. Expanded dynamic-apply arguments
 stay in the original bank and outer roots until that phase settles. This
-private phase does not yet define a BIF debugger frame or enable generic
-external-call budget deferral; intercepted and trap contexts remain open.
+private phase does not yet define a BIF debugger frame; intercepted and trap
+contexts remain open.
 
 A stateless callback's prebody budget stop publishes its existing argument
 admission into the same resident holder, then retains the original packet's
@@ -2563,8 +2563,21 @@ inline admission structurally, avoiding recursive ownership of its own holder.
 The holder retains the original paid opcode receipt through callback and
 terminal retry; ready replay does not debit that source again. Slot entry
 processes original signals before consuming the packet, and rejects a stale
-owner or IP without consuming it. This phase does not enable generic dynamic
-call deferral or establish their debugger frame semantics.
+owner or IP without consuming it. This phase does not by itself establish a
+BIF debugger frame.
+
+An exhausted external, fun or apply call retains its already paid source
+through the original same-IP preparation services. The receipt owns only its
+actual executing generation and instruction coordinate, not another target or
+argument bank. A potential intercept yields before named tracing and body
+hooks, with original dynamic-apply inputs retained for replay. A resolved BEAM
+call instead stops after its actual frame, arranged arguments and callee IP
+are installed. Its retained entry distinguishes original local hooks, native
+entry hooks and routes with no further hook. The observable extent comes from
+that admitted generation's actual function metadata; native hook argument
+arity remains its original separate input. Actual target transitions,
+completed process-call handoffs and validated exception terminals consume the
+source receipt. Body and GC work keep their existing owners.
 
 Validated integer-native before-instruction publication still records its
 bounded source policy after restoring the original bank, source, debit and
