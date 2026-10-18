@@ -49815,10 +49815,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_error::{RESIDENT_EXCEPTION_TERM_CAPACITY, ResidentExceptionInstallMetadata};
         use dreamvm_interp::ResidentStatelessBifFailure;
         use dreamvm_term::PreparedTermBuildPlan;
-        if matches!(
+        let is_cookie_distribution_error = matches!(
             spec,
             dreamvm_bif_traits::ExceptionSpec::CookieDistributionNotStarted
-        ) {
+        );
+        if is_cookie_distribution_error
+            && (module.as_str() != "erlang"
+                || function.as_str() != "set_cookie"
+                || !matches!(arity, 1 | 2)
+                || value.is_some())
+        {
             return Err(ResidentStatelessBifFailure::Dispatch);
         }
         let error_info_module =
@@ -49854,7 +49860,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dreamvm_bif_traits::ExceptionSpec::NoRuntime => ("no_runtime", 0, false),
             dreamvm_bif_traits::ExceptionSpec::ErrorName(name) => (name, 0, false),
             dreamvm_bif_traits::ExceptionSpec::CookieDistributionNotStarted => {
-                return Err(ResidentStatelessBifFailure::Dispatch);
+                ("distribution_not_started", 0, false)
             }
             dreamvm_bif_traits::ExceptionSpec::NifError => ("undefined", 0, false),
             dreamvm_bif_traits::ExceptionSpec::SocketInvalidState => ("invalid", 0, false),
@@ -49873,9 +49879,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         });
         let plan = PreparedTermBuildPlan::build(selected.len(), move |builder, roots| {
             let mut args = builder.nil()?;
-            for ordinal in (0..arity).rev() {
-                let argument = selected_existing_build_root(builder, roots, ordinal)?;
-                args = builder.cons(argument, args)?;
+            if !is_cookie_distribution_error {
+                for ordinal in (0..arity).rev() {
+                    let argument = selected_existing_build_root(builder, roots, ordinal)?;
+                    args = builder.cons(argument, args)?;
+                }
             }
             let tag = builder.atom(erly_symbols::Atom::known(reason.0))?;
             let built_reason = if is_nif_error {
@@ -49927,7 +49935,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
             let module = builder.atom(module.clone())?;
             let function = builder.atom(function.clone())?;
-            let roles = if is_exit || is_crypto_nif || is_socket_invalid || is_rustler {
+            let roles = if is_cookie_distribution_error {
+                // The raising frame is auth:set_cookie/N, as in pinned OTP:
+                // {auth, set_cookie, N, [{file,"auth.erl"},{line,L}]}.
+                let auth = builder.atom(erly_symbols::Atom::known("auth"))?;
+                let file_key = builder.atom(erly_symbols::Atom::known("file"))?;
+                let file = selected_static_charlist(builder, "auth.erl")?;
+                let file_row = builder.tuple(&[file_key, file])?;
+                let line_key = builder.atom(erly_symbols::Atom::known("line"))?;
+                let line = builder.small(if arity == 1 { 174 } else { 187 })?;
+                let line_row = builder.tuple(&[line_key, line])?;
+                let nil = builder.nil()?;
+                let with_line = builder.cons(line_row, nil)?;
+                let location = builder.cons(file_row, with_line)?;
+                let arity = builder.small(arity as i64)?;
+                let frame = builder.tuple(&[auth, function, arity, location])?;
+                builder.tuple(&[built_reason, frame])?
+            } else if is_exit || is_crypto_nif || is_socket_invalid || is_rustler {
                 builder.tuple(&[built_reason, module, function, args])?
             } else {
                 let error_module = builder.atom(erly_symbols::Atom::known(error_info_module))?;
@@ -49963,7 +49987,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let owner_nil = heap_scope.nil();
         let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
         let mut roles = [owner_nil; 5];
-        let role_count = if is_exit || is_crypto_nif || is_socket_invalid || is_rustler {
+        let role_count = if is_cookie_distribution_error {
+            2
+        } else if is_exit || is_crypto_nif || is_socket_invalid || is_rustler {
             4
         } else {
             5
@@ -49981,6 +50007,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         installed[..role_count].copy_from_slice(&roles[..role_count]);
         let metadata = if is_exit {
             ResidentExceptionInstallMetadata::bif_exit_with_synthetic_frame()
+        } else if is_cookie_distribution_error {
+            ResidentExceptionInstallMetadata::cookie_distribution_not_started()
         } else if is_rustler {
             ResidentExceptionInstallMetadata::private_nif_error(reason.1, nif_start_intercept)
         } else if is_crypto_nif {
