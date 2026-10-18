@@ -1804,6 +1804,98 @@ async fn monitor_exit_requires_the_recorded_watcher_before_retiring_channel() {
     );
 }
 
+#[tokio::test]
+async fn channel_monitor_send_and_rollback_preserve_process_monitors() {
+    use std::time::Duration;
+
+    let (mut peer, mut remote) = connected_test_peer().await;
+    let local_node = Atom::known("client@127.0.0.1");
+    let remote_node = Atom::known("server@127.0.0.1");
+    let process_watcher = DreamPid::external(ErlPid::new(local_node.clone(), 91, 0, 1));
+    let channel_watcher = DreamPid::external(ErlPid::new(local_node.clone(), 92, 0, 1));
+    let remote_target = DreamPid::external(ErlPid::new(remote_node, 93, 0, 2));
+    let process_ref = DreamRef::external(
+        ErlRef::new(local_node.clone(), 3, &[94]).expect("valid process monitor ref"),
+    );
+    let channel_ref = DreamRef::external(
+        ErlRef::new(local_node, 3, &[95]).expect("valid channel monitor ref"),
+    );
+
+    peer.send_monitor_p(
+        &process_watcher,
+        &DistMonitorTarget::Pid(remote_target.clone()),
+        process_ref.clone(),
+    )
+    .await
+    .expect("the process monitor is sent and recorded");
+    assert!(matches!(
+        next_test_message(&mut remote).await,
+        DistMessage::MonitorP { from, to, ref_ }
+            if from == process_watcher.to_erly()
+                && to == MonitorTarget::Pid(remote_target.to_erly())
+                && ref_ == process_ref.to_erly()
+    ));
+
+    peer.send_channel_monitor_p(
+        &channel_watcher,
+        &OffVmRemoteChannelTarget::Pid(remote_target.clone()),
+        channel_ref.clone(),
+    )
+    .await
+    .expect("the channel monitor is sent and recorded");
+    assert!(matches!(
+        next_test_message(&mut remote).await,
+        DistMessage::MonitorP { from, to, ref_ }
+            if from == channel_watcher.to_erly()
+                && to == MonitorTarget::Pid(remote_target.to_erly())
+                && ref_ == channel_ref.to_erly()
+    ));
+    assert!(matches!(
+        peer.local_monitors.entry(&channel_ref),
+        Some(DistLocalMonitorEntry {
+            recipient: DistLocalMonitorRecipient::ChannelAlias { wire_watcher },
+            wire_target: MonitorTarget::Pid(target),
+            ..
+        }) if wire_watcher == &channel_watcher && target == &remote_target.to_erly()
+    ));
+
+    assert!(peer
+        .rollback_channel_monitor_p(&channel_ref)
+        .await
+        .expect("the channel monitor rollback is sent"));
+    assert!(matches!(
+        next_test_message(&mut remote).await,
+        DistMessage::DemonitorP { from, to, ref_ }
+            if from == channel_watcher.to_erly()
+                && to == MonitorTarget::Pid(remote_target.to_erly())
+                && ref_ == channel_ref.to_erly()
+    ));
+    assert!(!peer.local_monitors.contains(&channel_ref));
+    assert!(matches!(
+        peer.local_monitors.entry(&process_ref),
+        Some(DistLocalMonitorEntry {
+            recipient: DistLocalMonitorRecipient::Process(watcher),
+            wire_target: MonitorTarget::Pid(target),
+            ..
+        }) if watcher == &process_watcher && target == &remote_target.to_erly()
+    ));
+
+    assert!(!peer
+        .rollback_channel_monitor_p(&channel_ref)
+        .await
+        .expect("an absent channel ref is a no-op"));
+    assert!(!peer
+        .rollback_channel_monitor_p(&process_ref)
+        .await
+        .expect("a process-owned ref is not a channel rollback"));
+    assert!(peer.local_monitors.contains(&process_ref));
+    assert!(remote
+        .poll_with_timeout(Duration::from_millis(50))
+        .await
+        .expect("poll for an unexpected repeated demonitor")
+        .is_empty());
+}
+
 /// The advertised handshake flags must include every bit OTP 26+ marks
 /// mandatory.  `DFLAG_DIST_MANDATORY = DFLAG_DIST_MANDATORY_25 |
 /// DFLAG_DIST_MANDATORY_26`; the OTP-26 additions are `DFLAG_V4_NC` and
