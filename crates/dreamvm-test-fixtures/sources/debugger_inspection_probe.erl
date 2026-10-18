@@ -1,5 +1,5 @@
 -module(debugger_inspection_probe).
--export([main/0, disabled/0, outer/1, inner/1, hibernate/0, finish/2, flat_sizes/0, flat_thresholds/0, hibernate_value/1]).
+-export([main/0, disabled/0, outer/1, inner/1, hibernate/0, finish/2, flat_sizes/0, flat_thresholds/0, hibernate_value/1, spinning_context/0, spinning/1, spin/2]).
 -compile(nowarn_deprecated_catch).
 
 %% Ordinary suspension, not debugger registration or a breakpoint, grants
@@ -205,3 +205,43 @@ function_shape(Internal) -> Internal.
 
 slot_shape({'catch', Info}) -> {'catch', function_shape(Info)};
 slot_shape(Value) -> Value.
+
+%% Bind both homes and witness the actual loop before ordinary suspension.
+%% Keep the raw register and frame views for stop-context qualification.
+spinning_context() ->
+    register(?MODULE, self()),
+    0 = process_flag(scheduler, 1),
+    1 = erlang:system_info(scheduler_id),
+    Pid = spawn_opt(?MODULE, spinning, [-7], [{scheduler, 2}]),
+    receive {spin_ready, Pid, 2} -> ok after 5000 -> error(spin_ready_timeout) end,
+    wait_function(Pid, {?MODULE, spin, 2}, erlang:monotonic_time(millisecond) + 5000),
+    true = erlang:suspend_process(Pid),
+    {status, suspended} = process_info(Pid, status),
+    Count = result(fun() -> erl_debugger:xregs_count(Pid) end),
+    Registers = case Count of
+        N when is_integer(N) -> [erl_debugger:peek_xreg(Pid, I, 100) || I <- lists:seq(0, N - 1)];
+        Other -> Other
+    end,
+    Frames = result(fun() -> erl_debugger:stack_frames(Pid, 100) end),
+    Frames = result(fun() -> erl_debugger:stack_frames(Pid, 100) end),
+    io:format("spinning_raw=~0tp~n", [{Count, Registers, Frames}]),
+    Ref = monitor(process, Pid),
+    exit(Pid, kill),
+    receive {'DOWN', Ref, process, Pid, killed} -> ok after 5000 -> error(spin_exit_timeout) end,
+    halt().
+
+spinning(Marker) ->
+    ?MODULE ! {spin_ready, self(), erlang:system_info(scheduler_id)},
+    spin(Marker, 0).
+
+spin(Marker, Count) when is_integer(Marker), Marker < 0, is_integer(Count) -> spin(Marker, Count + 1); spin(Marker, Count) -> {Marker, Count}.
+
+wait_function(Pid, Function, Deadline) ->
+    case process_info(Pid, current_function) of
+        {current_function, Function} -> ok;
+        Other ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> receive after 1 -> wait_function(Pid, Function, Deadline) end;
+                false -> error({function_timeout, Function, Other})
+            end
+    end.
