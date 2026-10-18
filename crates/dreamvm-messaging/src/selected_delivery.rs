@@ -2186,6 +2186,74 @@ mod tests {
         }
     }
 
+    fn assert_session_retains_source<T: Decode>(
+        session: &SelectedDeliverySession<T>,
+        source: &OwnedTerm,
+    ) {
+        let retained = match &session.phase {
+            SelectedDeliveryPhase::Probe { source, .. }
+            | SelectedDeliveryPhase::Metadata { source, .. }
+            | SelectedDeliveryPhase::Typed { source, .. } => source,
+        };
+        assert!(retained.has_same_retained_root(source));
+    }
+
+    fn drive_one_unit<T: Decode>(
+        source: OwnedTerm,
+        mask: KernelMask,
+        mut observe: impl FnMut(&SelectedDeliverySession<T>),
+    ) -> Delivery<T> {
+        let original = source.clone();
+        let mut session = classify(source, mask);
+        let mut slices = 0;
+        loop {
+            slices += 1;
+            assert!(slices <= 64, "bounded source walk exceeded its test limit");
+            match session.resume(1) {
+                SelectedDeliveryProgress::Pending {
+                    session: pending,
+                    work_charged,
+                } => {
+                    assert!(work_charged <= 1);
+                    assert_session_retains_source(&pending, &original);
+                    observe(&pending);
+                    session = pending;
+                }
+                SelectedDeliveryProgress::NeedCapacity {
+                    session: pending,
+                    request,
+                    work_charged,
+                } => {
+                    assert!(work_charged <= 1);
+                    assert_session_retains_source(&pending, &original);
+                    observe(&pending);
+                    session = match request {
+                        OwnedDecodeCapacityRequest::CursorWork(required) => {
+                            pending.reserve_cursor_capacity(required)
+                        }
+                        _ => panic!("unexpected typed-decode capacity request"),
+                    };
+                }
+                SelectedDeliveryProgress::Ready {
+                    delivery,
+                    retired_source,
+                    work_charged,
+                } => {
+                    assert!(work_charged <= 1);
+                    drop(retired_source);
+                    return delivery;
+                }
+                SelectedDeliveryProgress::RoleSelectionFailed { .. } => {
+                    panic!("one-unit source selection unexpectedly refused")
+                }
+                SelectedDeliveryProgress::Failed { source, .. } => {
+                    assert!(source.has_same_retained_root(&original));
+                    panic!("one-unit source classification failed")
+                }
+            }
+        }
+    }
+
     fn drive_open(mut session: OpenGenServerDeliverySession) -> OpenGenServerDelivery {
         loop {
             match session.resume(2) {
@@ -2612,5 +2680,197 @@ mod tests {
         let (tag, id) = decode_owned::<(Atom, i64)>(OwnedDecodeSession::new(group));
         assert_eq!(tag.as_str(), "group");
         assert_eq!(id, 47);
+    }
+
+    #[test]
+    fn pg_improper_member_tail_after_valid_prefix_falls_back_to_exact_source() {
+        let domain = VmIdentityDomain::new();
+        let subscription = domain.mint_ref_words(&[41, 43, 47]).unwrap();
+        let member = domain.mint_pid(53, 0).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, {
+            let subscription = subscription.clone();
+            let member = member.clone();
+            move |builder, roots| {
+                assert!(roots.is_empty());
+                let subscription = builder.reference(subscription)?;
+                let join = builder.atom(Atom::known("join"))?;
+                let group_tag = builder.atom(Atom::known("group"))?;
+                let group_id = builder.small(59)?;
+                let group = builder.tuple(&[group_tag, group_id])?;
+                let member = builder.pid(member)?;
+                let invalid_tail = builder.atom(Atom::known("not_a_list_tail"))?;
+                let members = builder.cons(member, invalid_tail)?;
+                let event = builder.tuple(&[subscription, join, group, members])?;
+                builder.select_result(event)
+            }
+        })
+        .unwrap();
+        let (source, _fixture) = materialize(domain, plan);
+        let original = source.clone();
+        let mut saw_valid_member_prefix = false;
+        let delivery = drive_one_unit::<()>(source, KernelMask::PG, |session| {
+            if let SelectedDeliveryPhase::Metadata {
+                state:
+                    SelectedMetadata {
+                        kind: MetadataKind::Pg { pids, .. },
+                        ..
+                    },
+                ..
+            } = &session.phase
+                && !pids.is_empty()
+            {
+                assert_eq!(pids.as_slice(), &[member.clone()]);
+                saw_valid_member_prefix = true;
+            }
+        });
+        assert!(saw_valid_member_prefix);
+        let Delivery::Foreign(foreign) = delivery else {
+            panic!("an improper member tail must fall back to the original message")
+        };
+        assert!(foreign.has_same_retained_root(&original));
+    }
+
+    #[test]
+    fn node_list_preserves_pair_order_and_retains_unknown_reason_child() {
+        let domain = VmIdentityDomain::new();
+        let ignored_resource = dreamvm_nif::Resource::new_unregistered(67_u64);
+        let reason_resource = dreamvm_nif::Resource::new_unregistered(71_u64);
+        let expected_ignored = ignored_resource.as_resource_ref();
+        let expected_reason = reason_resource.as_resource_ref();
+        let plan = PreparedTermBuildPlan::build(0, {
+            let ignored_resource = expected_ignored.clone();
+            let reason_resource = expected_reason.clone();
+            move |builder, roots| {
+                assert!(roots.is_empty());
+                let connection_id = builder.atom(Atom::known("connection_id"))?;
+                let first_id = builder.small(73)?;
+                let first_pair = builder.tuple(&[connection_id, first_id])?;
+
+                let ignored_key = builder.atom(Atom::known("extension"))?;
+                let ignored_value = builder.resource(ignored_resource)?;
+                let ignored_pair = builder.tuple(&[ignored_key, ignored_value])?;
+
+                let connection_id = builder.atom(Atom::known("connection_id"))?;
+                let final_id = builder.small(79)?;
+                let final_pair = builder.tuple(&[connection_id, final_id])?;
+
+                let node_type = builder.atom(Atom::known("node_type"))?;
+                let visible = builder.atom(Atom::known("visible"))?;
+                let node_type_pair = builder.tuple(&[node_type, visible])?;
+
+                let reason_key = builder.atom(Atom::known("nodedown_reason"))?;
+                let reason_value = builder.resource(reason_resource)?;
+                let reason_pair = builder.tuple(&[reason_key, reason_value])?;
+
+                let nil = builder.nil()?;
+                let pairs = [reason_pair, node_type_pair, final_pair, ignored_pair, first_pair];
+                let info = pairs.into_iter().try_fold(nil, |tail, pair| {
+                    builder.cons(pair, tail)
+                })?;
+                let nodedown = builder.atom(Atom::known("nodedown"))?;
+                let node = builder.atom(Atom::known("node@messaging.test"))?;
+                let event = builder.tuple(&[nodedown, node, info])?;
+                builder.select_result(event)
+            }
+        })
+        .unwrap();
+        let (source, fixture) = materialize(domain, plan);
+        let mut reason_path = OwnedTermRolePath::root().tuple_field(2).unwrap();
+        for _ in 0..4 {
+            reason_path = reason_path.cons_tail().unwrap();
+        }
+        reason_path = reason_path.cons_head().unwrap().tuple_field(1).unwrap();
+        let expected_reason_owner = source
+            .clone()
+            .select_same_backing_roles(vec![reason_path].into_boxed_slice())
+            .unwrap()
+            .into_roles()
+            .pop()
+            .unwrap();
+
+        let mut observed_connection_ids = Vec::new();
+        let Delivery::NodeDown {
+            node: actual_node,
+            info,
+        } = drive_one_unit::<()>(source.clone(), KernelMask::NODES, |session| {
+            if let SelectedDeliveryPhase::Metadata {
+                source: active_source,
+                state:
+                    SelectedMetadata {
+                        kind: MetadataKind::Node { info, .. },
+                        ..
+                    },
+                ..
+            } = &session.phase
+                && let Some(connection_id) = info.connection_id
+            {
+                assert!(active_source.has_same_retained_root(&source));
+                if observed_connection_ids.last() != Some(&connection_id) {
+                    observed_connection_ids.push(connection_id);
+                }
+            }
+        })
+        else {
+            panic!("expected a classified node-down event")
+        };
+        assert_eq!(observed_connection_ids, [73, 79]);
+        assert_eq!(actual_node, NodeName::parse("node@messaging.test").unwrap());
+        assert_eq!(info.connection_id, Some(79));
+        assert_eq!(info.node_type, Some(NodeType::Visible));
+        let Some(NodeDownReason::Foreign(reason)) = info.reason else {
+            panic!("an unknown node-down reason remains an owned foreign value")
+        };
+        assert!(reason.has_same_retained_root(&expected_reason_owner));
+
+        drop(expected_reason_owner);
+        drop(source);
+        drop(fixture);
+        assert!(reason
+            .as_resource_ref()
+            .unwrap()
+            .unwrap()
+            .ptr_eq(&expected_reason));
+    }
+
+    #[test]
+    fn malformed_node_list_falls_back_after_a_bounded_valid_prefix() {
+        let domain = VmIdentityDomain::new();
+        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+            assert!(roots.is_empty());
+            let key = builder.atom(Atom::known("connection_id"))?;
+            let connection_id = builder.small(83)?;
+            let pair = builder.tuple(&[key, connection_id])?;
+            let improper_tail = builder.small(89)?;
+            let info = builder.cons(pair, improper_tail)?;
+            let nodedown = builder.atom(Atom::known("nodedown"))?;
+            let node = builder.atom(Atom::known("node@messaging.test"))?;
+            let event = builder.tuple(&[nodedown, node, info])?;
+            builder.select_result(event)
+        })
+        .unwrap();
+        let (source, _fixture) = materialize(domain, plan);
+        let original = source.clone();
+        let mut saw_valid_metadata_prefix = false;
+        let delivery = drive_one_unit::<()>(source, KernelMask::NODES, |session| {
+            if let SelectedDeliveryPhase::Metadata {
+                source,
+                state:
+                    SelectedMetadata {
+                        kind: MetadataKind::Node { info, .. },
+                        ..
+                    },
+            } = &session.phase
+                && info.connection_id.is_some()
+            {
+                assert!(source.has_same_retained_root(&original));
+                assert_eq!(info.connection_id, Some(83));
+                saw_valid_metadata_prefix = true;
+            }
+        });
+        assert!(saw_valid_metadata_prefix);
+        let Delivery::Foreign(foreign) = delivery else {
+            panic!("an improper node-info tail must fall back to the original message")
+        };
+        assert!(foreign.has_same_retained_root(&original));
     }
 }
