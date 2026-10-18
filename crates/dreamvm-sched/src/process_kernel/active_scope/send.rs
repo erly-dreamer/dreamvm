@@ -849,7 +849,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             peer.inbox.prepare_same_owner_arrival_install(&locator)
                         {
                             target
-                                .with_prepared_resident_graph_copy(
+                                .with_prepared_resident_message_copy(
                                     source,
                                     lease,
                                     &[message],

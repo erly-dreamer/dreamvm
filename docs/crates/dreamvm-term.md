@@ -1781,6 +1781,17 @@ The dependency scanner's unique node-to-hybrid map and visited set already
 ensure that each dependency is appended once. Root inventories, graph order,
 lease custody and the canonical tail writer retain their existing contracts.
 
+Actual incoming messages select a separate copy purpose from an ordinary
+alias-preserving graph copy. The on-heap fit receipt is optional for an
+off-heap queue; its absence does not change that message purpose. Qualified
+nonliteral cons and nonempty-tuple graphs expand each child and root occurrence
+into the same prepared writer arrays. The original vacant direct and descriptor
+extents bound expansion before the commit loan, and the sole tail commit
+publishes the actual copied objects with their birth placement. A failed or
+dropped preparation leaves both owners unchanged. Literal, zero-word tuple,
+identity and other cold graphs still use their original delivery fallback;
+their complete message-purpose fit and copying remain unfinished.
+
 [Term preparation and ownership follow-ups](../plans/term-preparation-and-ownership.md)
 own the remaining private scaling changes and unused proof machinery; the
 repeated-field hash gap lives in the parity register.

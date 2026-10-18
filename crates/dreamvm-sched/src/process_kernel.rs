@@ -2235,7 +2235,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 )
                                 .ok()?;
                             target
-                                .with_prepared_resident_graph_copy(
+                                .with_prepared_resident_message_copy(
                                     source,
                                     lease,
                                     &[message],

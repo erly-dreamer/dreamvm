@@ -974,6 +974,13 @@ the copied payload and live label in the receiver's canonical inventoried
 arrival custody before either loan ends; no collection occurs inside this
 boundary and no source storage is attached to the receiver.
 
+The actual send and alias consumers select message copying explicitly. Repeated
+nonliteral cons and nonempty-tuple edges produce separate destination objects
+through the same prepared tail; ordinary graph copying retains its aliases.
+Off-heap message purpose remains explicit without an on-heap fit receipt.
+Unsupported message families retain the original detached path. This boundary
+does not establish complete cold, literal or zero-word identity copy geometry.
+
 The existing ProcessTermScope cons and tuple writers also serve ordinary inline
 dispatch through ProcessTermContext. Their canonical nonmoving preparation,
 final publication checks and construction accounting are unchanged. A fitting

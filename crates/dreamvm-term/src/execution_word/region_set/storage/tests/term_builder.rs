@@ -530,17 +530,11 @@ fn lexical_peer_graph_copy_preserves_aliases_and_miss_owners() {
         .exported_root;
     let source_before = owner_projection_state(&sender);
     let target_before = owner_projection_state(&receiver);
-    let dropped = receiver.with_prepared_resident_graph_copy(
-        &sender,
-        &domain.lease,
-        &[root],
-        base,
-        None,
-        |loan| {
+    let dropped =
+        receiver.with_prepared_resident_graph_copy(&sender, &domain.lease, &[root], base, |loan| {
             assert!(loan.is_some());
             drop(loan);
-        },
-    );
+        });
     assert!(dropped.is_ok());
     assert_eq!(owner_projection_state(&receiver), target_before);
     assert_eq!(owner_projection_state(&sender), source_before);
@@ -583,9 +577,9 @@ fn lexical_peer_graph_copy_preserves_aliases_and_miss_owners() {
 #[test]
 fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
     let domain = Domain::new();
-    let build = || {
+    let build = |capacity| {
         let mut young = FreshDirectInput::empty();
-        young.capacity = 128;
+        young.capacity = capacity;
         RegionSetOwner::build(
             &domain.lease,
             FreshB5Input {
@@ -598,7 +592,7 @@ fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
         )
         .unwrap()
     };
-    let mut sender = build();
+    let mut sender = build(128);
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
         let item = builder.small(7)?;
         let mut list = builder.nil()?;
@@ -629,17 +623,18 @@ fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
     );
     let source_before = owner_projection_state(&sender);
     for (roots, free, expected_fragment) in [
-        (&[root][..], 24, 43),
-        (&[root][..], 43, 43),
-        (&[root][..], 44, 0),
-        (&[root, root][..], 44, 86),
-        (&[root, root][..], 87, 0),
+        (&[root][..], Some(24), 43),
+        (&[root][..], Some(43), 43),
+        (&[root][..], Some(44), 0),
+        (&[root, root][..], Some(44), 86),
+        (&[root, root][..], Some(87), 0),
+        (&[root][..], None, 0),
     ] {
-        let mut receiver = build();
+        let mut receiver = build(128);
         let before = owner_projection_state(&receiver);
-        let incoming = Some(RegionSetIncomingMessageAllocation::new(free));
+        let incoming = free.map(RegionSetIncomingMessageAllocation::new);
         receiver
-            .with_prepared_resident_graph_copy(
+            .with_prepared_resident_message_copy(
                 &sender,
                 &domain.lease,
                 roots,
@@ -654,7 +649,7 @@ fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
             .unwrap();
         assert_eq!(owner_projection_state(&receiver), before);
         let mut commit = receiver
-            .with_prepared_resident_graph_copy(
+            .with_prepared_resident_message_copy(
                 &sender,
                 &domain.lease,
                 roots,
@@ -709,7 +704,68 @@ fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
         assert_eq!(owner_projection_state(&sender), source_before);
         receiver.close();
     }
+    let mut receiver = build(32);
+    let before = owner_projection_state(&receiver);
+    receiver
+        .with_prepared_resident_message_copy(
+            &sender,
+            &domain.lease,
+            &[root],
+            base,
+            Some(RegionSetIncomingMessageAllocation::new(44)),
+            |loan| assert!(loan.is_none(), "the actual flattened tail does not fit"),
+        )
+        .unwrap();
+    assert_eq!(owner_projection_state(&receiver), before);
+    assert_eq!(owner_projection_state(&sender), source_before);
+    receiver.close();
     sender.close();
+}
+
+#[test]
+fn lexical_peer_message_copy_retains_original_shell_fallbacks() {
+    let domain = Domain::new();
+    for family in 0..3 {
+        let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = match family {
+                0 => builder.tuple(&[])?,
+                1 => builder.pid(domain.vm.mint_pid(0, 0).unwrap())?,
+                _ => builder.reference(domain.vm.mint_ref_words(&[17]).unwrap())?,
+            };
+            let pair = builder.tuple(&[value, value])?;
+            builder.select_result(pair)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            0,
+            0,
+        )
+        .unwrap();
+        let base = RegionSetFragmentInstallVHeapBase::default();
+        let root = sender
+            .install_prepared_term_build(&domain.lease, Box::new([]), base, plan)
+            .unwrap()
+            .exported_root;
+        let source_before = owner_projection_state(&sender);
+        let before = owner_projection_state(&receiver);
+        receiver
+            .with_prepared_resident_message_copy(
+                &sender,
+                &domain.lease,
+                &[root],
+                base,
+                Some(RegionSetIncomingMessageAllocation::new(usize::MAX)),
+                |loan| assert!(loan.is_none()),
+            )
+            .unwrap();
+        assert_eq!(owner_projection_state(&receiver), before);
+        assert_eq!(owner_projection_state(&sender), source_before);
+        sender.close();
+        receiver.close();
+    }
 }
 
 #[test]
@@ -754,7 +810,7 @@ fn lexical_peer_message_copy_refuses_flattened_overflow_without_mutation() {
     assert_eq!(sender.heap_word_observation().young_words, 195);
     let source_before = owner_projection_state(&sender);
     let target_before = owner_projection_state(&receiver);
-    let refused = receiver.with_prepared_resident_graph_copy(
+    let refused = receiver.with_prepared_resident_message_copy(
         &sender,
         &domain.lease,
         &[root],

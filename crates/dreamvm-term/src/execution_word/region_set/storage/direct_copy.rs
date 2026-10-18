@@ -42,6 +42,12 @@ enum ScalarTupleCopyPreparation {
     },
 }
 
+#[derive(Clone, Copy)]
+enum ResidentGraphCopyPurpose {
+    Ordinary,
+    Message(Option<RegionSetIncomingMessageAllocation>),
+}
+
 impl RegionSetGraphCopyCommitLoan<'_> {
     /// Consume the original staged tail inside guarded arrival admission.
     /// This operation allocates no storage.
@@ -117,6 +123,145 @@ fn graph_value(
     let index = values.len();
     values.push(value);
     Ok(index)
+}
+
+fn message_copy_value(
+    source_value: usize,
+    values: &mut BuildVec<PreparedTermBuildValue>,
+    work: &mut BuildVec<(usize, usize)>,
+) -> Result<usize, RegionSetTermBuildRejection> {
+    values
+        .try_reserve(1)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    work.try_reserve(1)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    let destination = values.len();
+    // These unpublished scalar slots are filled by the same finite worklist
+    // before a destination commit loan can exist.
+    values.push(PreparedTermBuildValue::Inline(ExecutionWord::non_value()));
+    work.push((source_value, destination));
+    Ok(destination)
+}
+
+// The source graph has already passed the canonical trace and nonliteral
+// family admission. Ordinary copies retain that graph's aliases. A message
+// instead materializes every child and root occurrence in these same writer
+// arrays. Destination extents bound expansion before any commit loan exists.
+fn flatten_message_graph(
+    plan: &mut PreparedTermBuild,
+    direct_capacity: usize,
+    cold_capacity: usize,
+) -> Result<bool, RegionSetTermBuildRejection> {
+    let allocator = plan.nodes.allocator().clone();
+    let mut values = BuildVec::new_in(allocator.clone());
+    let mut nodes = BuildVec::new_in(allocator.clone());
+    let mut placements = BuildVec::new_in(allocator.clone());
+    let mut starts = BuildVec::new_in(allocator.clone());
+    let mut outputs = BuildVec::new_in(allocator.clone());
+    let mut work = BuildVec::new_in(allocator.clone());
+    let original_outputs = &plan
+        .cohort_outputs
+        .as_ref()
+        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+        .values;
+    outputs
+        .try_reserve_exact(original_outputs.len())
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    for source_value in original_outputs.iter().copied() {
+        outputs.push(message_copy_value(source_value, &mut values, &mut work)?);
+    }
+    let mut direct_words = 0usize;
+    let mut cold_descriptors = 0usize;
+    let mut young_binary_words = 0usize;
+    let mut allocation_words = 0usize;
+    while let Some((source_value, destination)) = work.pop() {
+        let original = plan
+            .values
+            .get(source_value)
+            .copied()
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let PreparedTermBuildValue::Node(index) = original else {
+            if !matches!(original, PreparedTermBuildValue::Inline(_)) {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            values[destination] = original;
+            continue;
+        };
+        let original = plan
+            .nodes
+            .get(index)
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let placement = original.selected_seal_placement(
+            &mut direct_words,
+            &mut cold_descriptors,
+            &mut young_binary_words,
+        )?;
+        if direct_words > direct_capacity || cold_descriptors > cold_capacity {
+            return Ok(false);
+        }
+        nodes
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        placements
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let node = match original {
+            TermBuildNode::Cons { head, tail } => TermBuildNode::Cons {
+                head: message_copy_value(*head, &mut values, &mut work)?,
+                tail: message_copy_value(*tail, &mut values, &mut work)?,
+            },
+            TermBuildNode::Tuple { fields } => {
+                let mut copied = BuildVec::new_in(allocator.clone());
+                copied
+                    .try_reserve_exact(fields.len())
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                for field in fields.iter().copied() {
+                    copied.push(message_copy_value(field, &mut values, &mut work)?);
+                }
+                TermBuildNode::Tuple {
+                    fields: finish_exact_build_box(copied, fields.len())
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+                }
+            }
+            _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+        };
+        allocation_words = allocation_words
+            .checked_add(node.allocation_words()?)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if let Some((shape, words)) = node.selected_seal_direct_shape()? {
+            starts
+                .try_reserve(words)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            starts.push(shape);
+            starts.extend(core::iter::repeat_n(DirectStartShape::Interior, words - 1));
+        }
+        values[destination] = PreparedTermBuildValue::Node(nodes.len());
+        placements.push(placement);
+        nodes.push(node);
+    }
+    let value_count = values.len();
+    let node_count = nodes.len();
+    let start_count = starts.len();
+    let output_count = outputs.len();
+    let values = finish_exact_build_box(values, value_count)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    let placements = finish_exact_build_box(placements, node_count)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    let starts = finish_exact_build_box(starts, start_count)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    let outputs = finish_exact_build_box(outputs, output_count)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    plan.root = outputs[0];
+    plan.values = values;
+    plan.nodes = nodes;
+    plan.node_placements = placements;
+    plan.direct_starts = starts;
+    plan.direct_words = direct_words;
+    plan.cold_descriptors = cold_descriptors;
+    plan.young_binary_words = young_binary_words;
+    plan.allocation_words = allocation_words;
+    plan.cohort_outputs.as_mut().unwrap().values = outputs;
+    Ok(true)
 }
 
 impl RegionSetOwner {
@@ -242,9 +387,58 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
         binary_base: RegionSetFragmentInstallVHeapBase,
+        callback: impl for<'loan> FnOnce(Option<RegionSetGraphCopyCommitLoan<'loan>>) -> R,
+    ) -> Result<R, RegionSetTermBuildRejection> {
+        self.with_prepared_resident_copy(
+            source_owner,
+            lease,
+            roots,
+            binary_base,
+            ResidentGraphCopyPurpose::Ordinary,
+            callback,
+        )
+    }
+
+    /// Copy each nonliteral incoming message edge into its own destination object.
+    /// An off-heap message still copies every edge without an on-heap fit receipt.
+    /// Literal and unsupported graphs retain the original detached delivery path.
+    /// # Errors
+    /// Returns source, domain, allocation or checked extent refusal before writing.
+    /// # Panics
+    /// Panics only if an admitted graph violates its internal object invariants.
+    #[doc(hidden)]
+    pub fn with_prepared_resident_message_copy<R>(
+        &mut self,
+        source_owner: &Self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+        binary_base: RegionSetFragmentInstallVHeapBase,
         incoming_message_allocation: Option<RegionSetIncomingMessageAllocation>,
         callback: impl for<'loan> FnOnce(Option<RegionSetGraphCopyCommitLoan<'loan>>) -> R,
     ) -> Result<R, RegionSetTermBuildRejection> {
+        self.with_prepared_resident_copy(
+            source_owner,
+            lease,
+            roots,
+            binary_base,
+            ResidentGraphCopyPurpose::Message(incoming_message_allocation),
+            callback,
+        )
+    }
+
+    fn with_prepared_resident_copy<R>(
+        &mut self,
+        source_owner: &Self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+        binary_base: RegionSetFragmentInstallVHeapBase,
+        purpose: ResidentGraphCopyPurpose,
+        callback: impl for<'loan> FnOnce(Option<RegionSetGraphCopyCommitLoan<'loan>>) -> R,
+    ) -> Result<R, RegionSetTermBuildRejection> {
+        let incoming_message_allocation = match purpose {
+            ResidentGraphCopyPurpose::Ordinary => None,
+            ResidentGraphCopyPurpose::Message(allocation) => allocation,
+        };
         let source_identity = source_owner
             .root_scan_identity(lease)
             .map_err(RegionSetTermBuildRejection::TermDomain)?;
@@ -336,6 +530,18 @@ impl RegionSetOwner {
         }) {
             return Ok(callback(None));
         }
+        if matches!(purpose, ResidentGraphCopyPurpose::Message(_))
+            && traversal.nodes.iter().any(|node| {
+                !matches!(
+                    node.shape,
+                    FragmentObjectShape::Cons | FragmentObjectShape::Tuple
+                ) || (node.shape == FragmentObjectShape::Tuple && node.source_span == 1)
+            })
+        {
+            // Zero-word global tuples and identity records need their original
+            // semantic shell policy, not expansion of physical B5 records.
+            return Ok(callback(None));
+        }
         // Coordinate qualification and hashing cost more than a short word
         // scan. Keep that bounded scan for small graphs; above it, probe the
         // existing trace index once per origin rather than once per node.
@@ -381,7 +587,7 @@ impl RegionSetOwner {
         // This admission has proved that every supported child is nonliteral.
         // The borrowed copied-word observer therefore has the same purpose as
         // the original incoming copy, including repeated child occurrences.
-        let placement = if let Some(allocation) = incoming_message_allocation {
+        let placement = if let ResidentGraphCopyPurpose::Message(allocation) = purpose {
             let mut words = 0usize;
             for root in roots {
                 let copied = source_owner
@@ -409,7 +615,9 @@ impl RegionSetOwner {
                     )
                     .ok_or(RegionSetTermBuildRejection::Capacity)?;
             }
-            allocation.placement(Some(words))
+            allocation.map_or(HeapObjectPlacement::Heap, |allocation| {
+                allocation.placement(Some(words))
+            })
         } else {
             HeapObjectPlacement::Heap
         };
@@ -583,6 +791,17 @@ impl RegionSetOwner {
         // the original tail writer mutates the target after all checks pass.
         let target = LiveB5Source::open_region_set_detach(self)
             .map_err(map_term_build_relocation_rejection)?;
+        if matches!(purpose, ResidentGraphCopyPurpose::Message(_))
+            && !flatten_message_graph(
+                &mut plan,
+                target.descriptor.young_capacity - target.descriptor.young_len,
+                target.descriptor.cold_capacity - target.descriptor.cold_len,
+            )?
+        {
+            drop(target);
+            drop(reader);
+            return Ok(callback(None));
+        }
         let mut stage = Self::prepare_term_tail_in_source(
             lease,
             &[],
@@ -618,13 +837,8 @@ impl RegionSetOwner {
         roots: &[ExecutionWord],
         binary_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
-        self.with_prepared_resident_graph_copy(
-            source_owner,
-            lease,
-            roots,
-            binary_base,
-            None,
-            |loan| loan.map(RegionSetGraphCopyCommitLoan::commit).transpose(),
-        )?
+        self.with_prepared_resident_graph_copy(source_owner, lease, roots, binary_base, |loan| {
+            loan.map(RegionSetGraphCopyCommitLoan::commit).transpose()
+        })?
     }
 }

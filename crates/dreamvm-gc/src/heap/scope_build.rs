@@ -650,13 +650,13 @@ impl ProcessTermScope<'_> {
         })))
     }
 
-    /// Copy an original stopped peer's complete lexical graph cohort without
+    /// Copy each incoming message edge from an original stopped peer without
     /// intermediate Fragment backing or collection of either owner.
     /// The receiver must root the returned cohort before its body loan ends.
     /// # Errors
     /// Returns domain, source graph, allocation or vacant-tail refusal.
     #[doc(hidden)]
-    pub fn with_prepared_resident_graph_copy<R>(
+    pub fn with_prepared_resident_message_copy<R>(
         &mut self,
         source: &ProcessTermScope<'_>,
         lease: &SchedulerTermLease,
@@ -671,7 +671,7 @@ impl ProcessTermScope<'_> {
             binary_vheap_policy,
             ..
         } = self.heap;
-        region_set.with_prepared_resident_graph_copy(
+        region_set.with_prepared_resident_message_copy(
             &source.heap.region_set,
             lease,
             roots,

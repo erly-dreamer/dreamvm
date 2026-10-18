@@ -529,7 +529,7 @@ pub(crate) fn commit_owner_local_send_copy(
                     return (false, false);
                 };
                 let accepted = target
-                    .with_prepared_resident_graph_copy(
+                    .with_prepared_resident_message_copy(
                         source,
                         lease,
                         &[message],
@@ -675,7 +675,7 @@ pub(crate) fn try_commit_owner_local_direct_message(
         })
     };
     let completes_without_trace = receive_trace.is_none();
-    match target.with_prepared_resident_graph_copy(source, lease, &[message], incoming, |copy| {
+    match target.with_prepared_resident_message_copy(source, lease, &[message], incoming, |copy| {
         let copy = copy?;
         let Ok(built) = copy.commit() else {
             return None;
