@@ -1922,10 +1922,10 @@ impl SelectedDistSpawnHead {
 
 impl Drop for SelectedDistSpawnHead {
     fn drop(&mut self) {
-        if let Some(token) = self.trace_token.take() {
-            if retire_selected_owned(token.label) {
-                tracing::error!(target: "dreamvm_distribution::dist_spawn_request", "contained spawn token retirement panic");
-            }
+        if let Some(token) = self.trace_token.take()
+            && retire_selected_owned(token.label)
+        {
+            tracing::error!(target: "dreamvm_distribution::dist_spawn_request", "contained spawn token retirement panic");
         }
         let Some(stage) = self.stage.take() else {
             return;
