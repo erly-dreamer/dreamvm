@@ -3408,7 +3408,9 @@ producers, and every root-bearing publisher remain open; the legacy/default
 completion disposition is not a selected migration adapter.
 
 Trap futures are manually polled with a rootless waker for the original home's
-existing trap readiness notification. Async readiness wakes its parked owner;
+existing trap readiness notification. The I/O owner constructs that stable waker
+once at assembly; polling clones its capability without allocating or changing
+its identity. Async readiness wakes its parked owner;
 the canonical pending-trap set still owns polling, cancellation and settlement.
 Interrupted nonfiber polls retain that same wake contract. Manual polls do not
 replenish Tokio's cooperative budget. Prefer a spawned producer plus a

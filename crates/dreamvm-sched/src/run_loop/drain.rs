@@ -40,19 +40,6 @@ use erly_symbols::{Atom, NodeName};
 
 use crate::Scheduler;
 
-/// Rootless readiness for the original home's existing trap park source.
-struct TrapCompletionWake(Arc<tokio::sync::Notify>);
-
-impl std::task::Wake for TrapCompletionWake {
-    fn wake(self: Arc<Self>) {
-        self.0.notify_one();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.notify_one();
-    }
-}
-
 #[cfg(feature = "beam")]
 type SelectedPortHomeExitSettlement = (
     dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
@@ -15388,9 +15375,7 @@ impl Scheduler {
             return;
         }
 
-        let wake = std::task::Waker::from(Arc::new(TrapCompletionWake(Arc::clone(
-            &self.io.socket_delivery_notify,
-        ))));
+        let wake = self.io.trap_completion_waker.clone();
         let mut context = std::task::Context::from_waker(&wake);
 
         for pid in self.kernel.pids_with_pending_traps() {
@@ -17062,9 +17047,7 @@ impl Scheduler {
             return;
         }
 
-        let wake = std::task::Waker::from(Arc::new(TrapCompletionWake(Arc::clone(
-            &self.io.socket_delivery_notify,
-        ))));
+        let wake = self.io.trap_completion_waker.clone();
         let mut context = std::task::Context::from_waker(&wake);
 
         // A mailbox-awaiting process (`TrapWaiting` plus `mailbox_await`,

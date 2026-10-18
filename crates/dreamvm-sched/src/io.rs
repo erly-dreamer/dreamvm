@@ -765,6 +765,8 @@ pub struct SchedulerIo {
     /// Lives in the scheduler crate so `dreamvm-resources` stays sans-IO: the
     /// registry holds only a type-erased `Fn()`.
     pub socket_delivery_notify: Arc<tokio::sync::Notify>,
+    /// One stable rootless waker for this home's original trap notification.
+    pub trap_completion_waker: std::task::Waker,
 
     /// Pending halt code from `init:stop/{0,1}` or `init:reboot/0`.
     ///
@@ -1102,6 +1104,19 @@ pub struct HaltDrain {
     pub slots_left: u32,
 }
 
+/// Rootless readiness for the original home's existing trap park source.
+struct TrapCompletionWake(Arc<tokio::sync::Notify>);
+
+impl std::task::Wake for TrapCompletionWake {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
 impl SchedulerIo {
     /// Construct scheduler I/O with fresh channels, empty queues, and the VM's
     /// shared port-ID sequence.
@@ -1127,6 +1142,10 @@ impl SchedulerIo {
         let (trace_delivered_completion_tx, trace_delivered_completion_rx) =
             Channel::<Arc<SelectedTraceDeliveredResult>>::new();
         let sched_inbox_notify = Arc::new(tokio::sync::Notify::new());
+        let socket_delivery_notify = Arc::new(tokio::sync::Notify::new());
+        let trap_completion_waker = std::task::Waker::from(Arc::new(TrapCompletionWake(
+            Arc::clone(&socket_delivery_notify),
+        )));
 
         let trace_delivered_routes = Arc::from([SelectedTraceDeliveredRoute {
             sender: trace_delivered_participant_tx.clone(),
@@ -1202,7 +1221,8 @@ impl SchedulerIo {
             inet_control_rx,
 
             pending_inet_control_quiescence: None,
-            socket_delivery_notify: Arc::new(tokio::sync::Notify::new()),
+            socket_delivery_notify,
+            trap_completion_waker,
             pending_halt: None,
             pending_node_termination: None,
             halt_drain: None,
