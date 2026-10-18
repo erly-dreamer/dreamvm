@@ -1440,7 +1440,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Phase::Completed(completion) => match &completion.result {
                 ResultSource::Demonitor {
                     reference, options, ..
-                } => Some((reference.clone(), *options)),
+                } => Some((reference, *options)),
                 _ => None,
             },
             _ => None,
@@ -1461,10 +1461,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         if let Some((reference, options)) = demonitor {
             self.process_mut()
-                .take_selected_port_monitor_origin(&reference);
+                .take_selected_port_monitor_origin(reference);
             if options.flush {
                 self.with_resident_ops(heap_scope, |residents| {
-                    residents.remove_exact_current_delivered_monitor_down(&reference)
+                    residents.remove_exact_current_delivered_monitor_down(reference)
                 });
             }
         }
