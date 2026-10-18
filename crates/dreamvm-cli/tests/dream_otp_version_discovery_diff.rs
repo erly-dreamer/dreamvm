@@ -38,7 +38,7 @@ mod support;
 use support::otp_root;
 
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The probe emitted on both runtimes. Reads documented version
 /// facts and ABI metadata, printing one `RELVER:` line for each. The `OTP_VERSION` read is rendered
@@ -58,35 +58,14 @@ BadAbi = fun(Q) -> try erlang:system_info(Q), false catch error:badarg -> true e
 io:format(\"RELVER:abi=~0p~n\", [{erlang:system_info(machine), erlang:system_info(driver_version), erlang:system_info(nif_version), erlang:system_info(wordsize), erlang:system_info({wordsize,internal}), erlang:system_info({wordsize,external}), lists:all(BadAbi,[{wordsize},{wordsize,internal,extra},{wordsize,bogus},{wordsize,42},wordsize_external,wordsize_internal])}]), \
 io:format(\"RELVER:otp_version=~s~n\", [OtpVer]).";
 
-/// Run `cmd` with a wall-clock bound and return combined stdout+stderr. The
-/// `-s init stop` in the argv makes a healthy run exit promptly; the bound only
-/// protects against a wedged regression.
-fn run_bounded(mut cmd: Command, label: &str) -> String {
-    use std::io::Read;
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let mut child = cmd.spawn().unwrap_or_else(|e| panic!("spawn {label}: {e}"));
-    let deadline = Instant::now() + Duration::from_secs(90);
-    loop {
-        if child.try_wait().expect("try_wait").is_some() {
-            break;
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let mut buf = Vec::new();
-    if let Some(mut o) = child.stdout.take() {
-        let _ = o.read_to_end(&mut buf);
-    }
-    if let Some(mut e) = child.stderr.take() {
-        let _ = e.read_to_end(&mut buf);
-    }
-    String::from_utf8_lossy(&buf).into_owned()
-}
+/// Wall bound for the pinned OTP leg. Flat: DREAM's build profile does not
+/// touch it. Measured 0.16 s in a debug build on an idle host.
+const ORACLE_WALL: Duration = Duration::from_secs(10);
+
+/// Base wall bound for the DREAM leg, scaled by [`support::scaled`]. Measured
+/// 2.6 s in a debug build on an idle host; the scaled bound keeps the previous
+/// 90 s debug-build budget. The legs sum to 100 s, under nextest's 180 s cap.
+const DREAM_WALL_BASE: Duration = Duration::from_secs(9);
 
 /// Extract the sorted `RELVER:` lines from a combined output stream.
 fn relver_lines(output: &str) -> Vec<String> {
@@ -115,7 +94,7 @@ fn otp_version_discovery_matches_otp() {
         .arg("init")
         .arg("stop")
         .env("LANG", "C.UTF-8");
-    let otp_out = run_bounded(otp_cmd, "otp erl");
+    let otp_out = support::run_bounded(otp_cmd, ORACLE_WALL).combined();
     let otp = relver_lines(&otp_out);
 
     // DREAM: the shipped single binary's EMBEDDED OTP (no DREAM_OTP_ROOT). This
@@ -133,7 +112,7 @@ fn otp_version_discovery_matches_otp() {
         .env_remove("DREAM_OTP_ROOT")
         .env("LANG", "C.UTF-8")
         .env("RUST_LOG", "off");
-    let dream_out = run_bounded(dream_cmd, "dreamvm erl");
+    let dream_out = support::run_bounded(dream_cmd, support::scaled(DREAM_WALL_BASE)).combined();
     let dream = relver_lines(&dream_out);
 
     // The oracle must actually have produced every fact; an empty oracle
