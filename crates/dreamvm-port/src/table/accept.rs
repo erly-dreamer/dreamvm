@@ -544,6 +544,12 @@ impl PreparedClassicOperationWork {
         {
             return None;
         }
+        // Cancellation consumes this same nominated bank turn just as a host
+        // poll does. Rearming remaining work below nominates it again; an empty
+        // bank must not retain the cancelled request's structural wake.
+        if let Some(wake) = self.operations.tcp_wake.as_ref() {
+            wake.nominated.swap(false, Ordering::AcqRel);
+        }
         let cancelled = self.operations.operations.remove(index);
         let runtime = cancelled.runtime.clone();
         let _runtime = runtime.enter();
