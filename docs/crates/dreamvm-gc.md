@@ -832,8 +832,9 @@ The original process's semantic capacity history supplies unused space. The
 base already charges stopped stack and guard words once; the shared GC helper
 subtracts them from unused young space. Physical B5 growth headroom remains
 separate. Existing reservations and off-heap exclusions retain their original
-owners. Full geometry still differs for F_HEAP_GROW. Minor unused-space and
-potential old-block geometry, cold occupancy and maturity remain unfinished.
+owners. Deferred Full growth and compatibility with OTP's selected frame
+reserve remain unfinished. Minor unused-space and potential old-block
+geometry, cold occupancy and maturity remain unfinished.
 
 Process heap observation carries the exact requested layout extent of the
 sole published B5 allocation. It includes the coallocated header and reserved
