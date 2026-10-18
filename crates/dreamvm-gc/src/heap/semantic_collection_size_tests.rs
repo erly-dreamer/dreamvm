@@ -409,7 +409,11 @@ fn incoming_mailbox_fragment_waits_for_the_original_collection() {
                 &lease,
                 RegionSetCollectionKind::Full,
                 INITIAL_HEAP_SIZE,
-                ProcessRegionCollectionCapacity::new(1, 1, 0),
+                ProcessRegionCollectionCapacity::new(
+                    crate::STACK_HEAP_RESERVED_WORDS,
+                    crate::STACK_HEAP_RESERVED_WORDS,
+                    0,
+                ),
                 |admission| {
                     let mut roots = Rootset::with_capacity(messages.len());
                     for message in &mut messages {

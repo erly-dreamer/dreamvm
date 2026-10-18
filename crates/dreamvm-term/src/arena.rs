@@ -303,7 +303,7 @@ mod tests {
     #[test]
     fn snapshot_request_matches_canonical_saturating_capacity_order() {
         let fits = YoungCapacitySnapshot {
-            cap_words: 11,
+            cap_words: 14,
             occupied_words: 5,
             base_stack_words: 3,
             pressure: false,
@@ -331,7 +331,7 @@ mod tests {
     #[test]
     fn request_and_snapshot_share_fit_and_failure_side_effects() {
         super::clear_young_alloc_cap();
-        super::set_young_alloc_cap(11, 5);
+        super::set_young_alloc_cap(14, 5);
         super::set_young_stack_words(3);
         let snapshot = super::snapshot_young_capacity(0).expect("base stack fits");
 
@@ -339,7 +339,7 @@ mod tests {
         assert!(super::request_young_capacity(2));
         assert!(!super::request_young_capacity(3));
         let request = super::take_young_capacity_request().unwrap();
-        assert_eq!(request.reserved_words(), 7);
+        assert_eq!(request.reserved_words(), 10);
         assert_eq!(request.additional_words(), 3);
         assert!(super::young_alloc_pressure());
 
@@ -353,21 +353,21 @@ mod tests {
 
     #[test]
     fn original_request_keeps_additional_need_when_the_stack_changes() {
-        super::set_young_alloc_cap(11, 5);
+        super::set_young_alloc_cap(14, 5);
         super::set_young_stack_words(8);
         assert!(!super::request_young_capacity(100));
         super::set_young_stack_words(1);
         assert!(!super::request_young_capacity(50));
         let request = super::take_young_capacity_request().unwrap();
         assert_eq!(request.additional_words(), 100);
-        assert_eq!(request.reserved_words(), 109);
+        assert_eq!(request.reserved_words(), 112);
         assert_eq!(super::take_young_capacity_request(), None);
         super::clear_young_alloc_cap();
     }
 
     #[test]
     fn checked_build_refresh_and_commit_preserve_original_capacity_debt() {
-        super::set_young_alloc_cap(11, 5);
+        super::set_young_alloc_cap(14, 5);
         super::set_young_stack_words(3);
         assert!(!super::request_young_capacity(100));
         super::refresh_young_alloc_occupancy(1);
@@ -375,13 +375,13 @@ mod tests {
         let snapshot = super::snapshot_young_capacity(0).unwrap();
         assert_eq!(snapshot.occupied_words(), 5);
         assert_eq!(snapshot.base_stack_words(), 3);
-        assert_eq!(snapshot.cap_words(), 11);
+        assert_eq!(snapshot.cap_words(), 14);
         assert!(snapshot.pressure());
         assert!(super::request_young_capacity(2));
         assert!(!super::request_young_capacity(3));
         let request = super::take_young_capacity_request().unwrap();
         assert_eq!(request.additional_words(), 100);
-        assert_eq!(request.reserved_words(), 104);
+        assert_eq!(request.reserved_words(), 107);
         super::clear_young_alloc_cap();
     }
 }

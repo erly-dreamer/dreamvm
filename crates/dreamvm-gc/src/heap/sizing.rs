@@ -723,10 +723,14 @@ mod selected_max_heap_limit_tests {
             young_survivor_words: 100,
         };
         assert!(minor_collection_exceeds_old_space(before, 233));
-        let capacity = ProcessRegionCollectionCapacity::new(2, 1_002, 1_000);
+        let stack_guard = 1 + crate::STACK_HEAP_RESERVED_WORDS;
+        let capacity =
+            ProcessRegionCollectionCapacity::new(stack_guard, stack_guard + 1_000, 1_000);
         let minor = minor_collection_max_heap_words(100, 0, 100, 1_598, 233, 233, capacity);
-        let full =
-            100 + 200 + 2 + full_collection_max_heap_extra_words(100, 0, 200, 1_598, 233, 1, 233);
+        let full = 100
+            + 200
+            + stack_guard
+            + full_collection_max_heap_extra_words(100, 0, 200, 1_598, 233, 1, 233);
         assert_eq!(minor, 2_919);
         assert_eq!(full, 2_207);
         assert!(full < 2_500 && minor > 2_500);

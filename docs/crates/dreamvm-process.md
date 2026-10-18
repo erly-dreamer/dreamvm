@@ -2213,8 +2213,11 @@ blocks to original capacity. The scheduler owns phase order, frozen routes
 and publication retirement; this recipe does not decide collection admission.
 GC-info snapshots and trace metadata project `recent_size` from the original
 mature young prefix in the same direct-word units as `heap_size`, not from the
-fresh suffix or total young usage. This correction does not qualify boxed-cold
-or message-fragment semantic geometry, and introduces no second maturity census.
+fresh suffix or total young usage. Contiguous heap and direct message-fragment
+words are projected separately from the original placement descriptor. Actual
+collection clears Fragment placement before publishing its surviving mature
+prefix. This does not qualify boxed-cold or literal semantic geometry and
+introduces no second maturity or placement census.
 
 Ordinary send and receive recipes can retain one detached match-spec result
 beside their original message and authored target. The result follows those

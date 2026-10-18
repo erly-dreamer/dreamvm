@@ -443,9 +443,12 @@ The pinned Linux x86 runtime reports `jit:ns` without frame pointers. OTP's
 `erl_vm.h` selects one CP word and a three-CP redzone for that native-stack
 build, so bytecode checks and GC use `S_RESERVED = 4`. Runtime message fitting
 instead uses `HEAP_LIMIT`, subtracting `S_REDZONE = 3` before its strict fit
-comparison. DREAM's current shared one-word reserve does not distinguish those
-consumers. It is soft pressure accounting, not physical stack safety: the
-interpreter stack and RegionSet backing have separate owners.
+comparison. The original bytecode/GC producers use the former quantity,
+while original message-fit producers use the latter. The standalone Rust-host
+GC soft threshold remains one word under its own named contract. None is a
+Rust physical stack-safety rule: interpreter stack and RegionSet backing have
+separate owners. Other OTP builds can select different CP/redzone sizes; the
+boundary oracle explicitly requires the pinned no-frame-pointer native JIT.
 
 The external-MFA reservation fixture establishes an empty traced Full baseline
 and retains every adjacent Sequence boundary row. Its compiled target trims
@@ -454,16 +457,21 @@ each original four-, two- or one-cell group. The explicit baseline Full reports
 stack size five in OTP and three in DREAM, a separate existing wrapper-frame
 observation. Neither that baseline nor these allocation boundaries establish
 the cause of the retained-list Minor fallback mismatch. Purpose-specific
-reserve correction and message-fit qualification remain pending.
+reserve and message-fit controls are independent of that unresolved history.
 
 The first suspended-message probe also witnesses an independent observation
 side effect: DREAM's initial `garbage_collection_info` reply leaves its
 proplist and reply words in the target heap, so a second read includes those
 words as well as the new payload. OTP's target occupancy is unchanged by that
-first query. The parked snapshot also reports only the Y words, omitting the
-CP reported by OTP. Message-fit qualification must avoid that preliminary
-allocating read; these provider differences remain open rather than becoming
-an inferred guard or placement result.
+first query. The committed before-query control remains an explicit known-red
+regression. A separate send-first control takes only one snapshot after the
+arrival, avoiding that interference without removing the original witness.
+Snapshots use the original logical stack count, including saved continuations.
+GC-info and trace heap_size exclude original direct Fragment placement and
+mbuf_size reports those words instead. Actual Minor/Full collection converts
+that placement to Heap before publishing the mature prefix; an owning law
+retains complete message roots across both transitions. Cold/literal semantic
+geometry and the allocating introspection reply remain separate obligations.
 
 A minor collection promotes live survivors from the previous collection to
 old space. Newer live allocations remain young and become survivors for the

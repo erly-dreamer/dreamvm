@@ -287,7 +287,9 @@ complete across scheduler yields without repeating the call or charging its
 entry again. The `recent_size` field in GC traces and
 `process_info(Pid, garbage_collection_info)` reports the mature young prefix,
 excluding fresh appends, in the same direct-word units as `heap_size`.
-Boxed-cold and message-fragment geometry remain tracked in the
+Installed direct message-fragment words appear in `mbuf_size` until collection
+incorporates them into the contiguous `heap_size`. The stack reading includes
+saved continuation words. Boxed-cold and literal geometry remain tracked in the
 [parity gaps](otp-parity-gaps.md).
 
 `maps:put/3` on a received large map preserves the binary header for an
