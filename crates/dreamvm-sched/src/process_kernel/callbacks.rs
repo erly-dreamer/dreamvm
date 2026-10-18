@@ -1,0 +1,2333 @@
+//! The resident callback seam: ResidentAccess and ResidentCallbackContext.
+
+use crate::process_kernel::*;
+
+/// Stack-only L7 callback context for one exact resident lease.
+///
+/// Production run slices construct this from the exact withdrawn resident;
+/// boundary work constructs it from the same store with no current lease.
+///
+/// The two halves are disjoint fields, so the borrow checker alone separates
+/// the resident-independent state from the resident owner: shared callbacks
+/// receive `&Self` and reach the lease's read surface, mutating callbacks
+/// receive `&mut Self` and reach its withdrawal surface. There is no interior
+/// mutability and therefore no dynamic-borrow failure mode. Higher-ranked
+/// visitors keep every resident reference inside its call.
+/// The resident half of one callback context.
+///
+/// A scheduler reaches its residents in exactly two situations, and the
+/// difference is structural rather than incidental. Inside a run slice one
+/// resident is leased out of the arena, so it is reached through the lease and
+/// every other resident by withdrawal beneath it. At a slot boundary -- drain,
+/// routing, introspection, shutdown -- no resident is leased at all, so every
+/// resident is reached directly through the store.
+///
+/// Both situations have to answer the same 99 semantic callbacks: the
+/// production scheduler binds `ResidentOps` with a current resident once per
+/// slot and without one at its boundary sites. Keeping one enum
+/// rather than two contexts is what stops those callbacks from being derived
+/// twice, which is the failure the backend differential exists to catch.
+///
+/// Self-directed state -- the custom monitor tags and the three one-shot self
+/// requests -- lives in the current resident's body and is therefore reachable
+/// only from the leased arm. Those operations originate in a BIF body, so an
+/// unleased context reaching one is a scheduler bug, not a runtime condition.
+pub(crate) enum ResidentAccess<'store> {
+    /// One resident is leased for its run slice.
+    Current(ActiveBeamResidentScope<'store>),
+    /// No resident is leased; the store is reached directly.
+    Unleased(&'store mut ResidentStore),
+}
+
+impl ResidentAccess<'_> {
+    /// The exact current resident, when one is leased.
+    #[cfg(feature = "beam")]
+    pub(crate) fn current_process(&self) -> Option<&dreamvm_process::Process> {
+        match self {
+            Self::Current(lease) => Some(lease.process()),
+            Self::Unleased(_) => None,
+        }
+    }
+
+    fn is_current_pid(&self, _pid: &DreamPid) -> bool {
+        match self {
+            Self::Current(lease) => lease.is_current_pid(_pid),
+            Self::Unleased(_) => false,
+        }
+    }
+
+    fn visit_any_process(
+        &self,
+        pid: &DreamPid,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident dreamvm_process::Process>),
+    ) {
+        match self {
+            Self::Current(lease) => lease.visit_any_process(pid, visit),
+            Self::Unleased(store) => store.visit_any_process(pid, visit),
+        }
+    }
+
+    fn visit_any_process_mut(
+        &mut self,
+        pid: &DreamPid,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut dreamvm_process::Process>),
+    ) {
+        match self {
+            Self::Current(lease) => lease.visit_any_process_mut(pid, visit),
+            Self::Unleased(store) => store.visit_any_process_mut(pid, visit),
+        }
+    }
+
+    fn visit_any_process_by_key(
+        &self,
+        key: &LocalPidKey,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident dreamvm_process::Process>),
+    ) {
+        match self {
+            Self::Current(lease) => lease.visit_any_process_by_key(key, visit),
+            Self::Unleased(store) => store.visit_any_process_by_key(key, visit),
+        }
+    }
+
+    fn visit_any_process_by_key_mut(
+        &mut self,
+        key: &LocalPidKey,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut dreamvm_process::Process>),
+    ) {
+        match self {
+            Self::Current(lease) => lease.visit_any_process_by_key_mut(key, visit),
+            Self::Unleased(store) => store.visit_any_process_by_key_mut(key, visit),
+        }
+    }
+
+    /// Mutate one noncurrent resident and name its exact membership.
+    ///
+    /// `current` is the leased resident's own process when one is leased. A
+    /// caller only reads it on a branch it already established is current, so
+    /// the unleased arm passing `None` cannot silently change an answer.
+    fn with_noncurrent_process_mut<R>(
+        &mut self,
+        pid: &DreamPid,
+        visit: impl FnOnce(
+            Option<&mut dreamvm_process::Process>,
+            &mut dreamvm_process::Process,
+        ) -> (R, PeerDisposition),
+    ) -> Result<Option<R>, ResidentSeatError> {
+        match self {
+            Self::Current(lease) => {
+                lease.with_peer_process_mut(pid, |current, peer| visit(Some(current), peer))
+            }
+            Self::Unleased(store) => store
+                .with_resident_body_disposed(pid, |resident| visit(None, &mut resident.process)),
+        }
+    }
+
+    /// Mutate one noncurrent resident body and name its exact membership.
+    #[cfg(feature = "beam")]
+    pub(crate) fn with_stopped_peer_terms<R>(
+        &mut self,
+        pid: &DreamPid,
+        visit: impl for<'heap> FnOnce(
+            &mut dreamvm_process::Process,
+            dreamvm_gc::ProcessTermScope<'heap>,
+            bool,
+        ) -> R,
+    ) -> Result<Option<R>, ResidentSeatError> {
+        match self {
+            Self::Current(lease) => lease.with_stopped_peer_terms(pid, visit),
+            Self::Unleased(_) => Ok(None),
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn with_stopped_send_peer_terms<R>(
+        &mut self,
+        pid: &DreamPid,
+        action: PreparedPendingResident,
+        visit: impl for<'heap> FnOnce(
+            &mut dreamvm_process::Process,
+            dreamvm_gc::ProcessTermScope<'heap>,
+            bool,
+        ) -> (R, bool),
+    ) -> Result<Option<(R, bool)>, ResidentSeatError> {
+        match self {
+            Self::Current(lease) => lease.with_stopped_send_peer_terms(pid, action, visit),
+            Self::Unleased(_) => Ok(None),
+        }
+    }
+
+    fn with_noncurrent_body_mut<R>(
+        &mut self,
+        pid: &DreamPid,
+        visit: impl FnOnce(
+            Option<CurrentResidentProjection<'_>>,
+            &mut ResidentBody,
+        ) -> (R, PeerDisposition),
+    ) -> Result<Option<R>, ResidentSeatError> {
+        match self {
+            Self::Current(lease) => {
+                lease.with_peer_body_mut(pid, |current, peer| visit(Some(current), peer))
+            }
+            Self::Unleased(store) => {
+                store.with_resident_body_disposed(pid, |resident| visit(None, resident))
+            }
+        }
+    }
+
+    /// Mutate two noncurrent resident bodies as one unwind-safe operation.
+    fn with_two_noncurrent_bodies_mut<R>(
+        &mut self,
+        first: &DreamPid,
+        second: &DreamPid,
+        visit: impl FnOnce(
+            Option<CurrentResidentProjection<'_>>,
+            &mut ResidentBody,
+            &mut ResidentBody,
+        ) -> R,
+    ) -> Result<Option<R>, ResidentSeatError> {
+        match self {
+            Self::Current(lease) => {
+                lease.with_two_peer_bodies_mut(first, second, |current, first, second| {
+                    visit(Some(current), first, second)
+                })
+            }
+            Self::Unleased(store) => {
+                store.with_two_resident_bodies_mut(first, second, |a, b| visit(None, a, b))
+            }
+        }
+    }
+
+    fn has_pending(&self, kind: crate::resident_store::PendingResidentKind) -> bool {
+        match self {
+            Self::Current(lease) => lease.has_pending(kind),
+            Self::Unleased(store) => store.has_pending(kind),
+        }
+    }
+
+    /// Seat one already reserved runtime mailbox under this owner.
+    ///
+    /// The nonresident file-device bridge is the only caller, and it drives no
+    /// slice, so it always reaches this through the unleased arm. A resident
+    /// running its own slice does not mint device mailboxes.
+    fn publish_runtime_mailbox(
+        &mut self,
+        state: &mut ProcessState,
+        pid: &DreamPid,
+        reservation: dreamvm_process::FreshPidReservation,
+    ) -> bool {
+        match self {
+            Self::Current(_) => {
+                drop(reservation);
+                Self::no_unleased_owner("seating a runtime mailbox")
+            }
+            Self::Unleased(store) => store.publish_runtime_mailbox(state, pid, reservation),
+        }
+    }
+
+    fn resident_pids(&self) -> Vec<DreamPid> {
+        match self {
+            Self::Current(lease) => lease.resident_pids(),
+            Self::Unleased(store) => store.resident_pid_list(),
+        }
+    }
+
+    fn resident_count(&self) -> usize {
+        match self {
+            Self::Current(lease) => lease.resident_count(),
+            Self::Unleased(store) => store.resident_count(),
+        }
+    }
+
+    pub(crate) fn visit_residents_with_heap_observation(
+        &self,
+        visit: impl for<'resident> FnMut(
+            &'resident dreamvm_process::Process,
+            Option<dreamvm_process::ProcessHeapObservation>,
+        ),
+    ) {
+        match self {
+            Self::Current(lease) => lease.visit_residents_with_heap_observation(visit),
+            Self::Unleased(store) => store.visit_residents_with_heap_observation(visit),
+        }
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original reserved reconcile route without allocating another owner"
+    )]
+    fn prepare_postlease_reconcile(
+        &mut self,
+        request: dreamvm_process::PreparedResidentPostleaseReconcile,
+    ) -> Result<
+        crate::resident_store::PreparedResidentReconcile,
+        dreamvm_process::PreparedResidentPostleaseReconcile,
+    > {
+        match self {
+            Self::Current(lease) => lease.prepare_postlease_reconcile(request),
+            Self::Unleased(store) => store.prepare_postlease_reconcile(request),
+        }
+    }
+
+    fn queue_fiber_apply_cancel(&mut self, runner: DreamPid) {
+        match self {
+            Self::Current(lease) => lease.queue_fiber_apply_cancel(runner),
+            Self::Unleased(store) => store.queue_fiber_apply_cancel(runner),
+        }
+    }
+
+    fn commit_prepared_fiber_apply_cancels(
+        &mut self,
+        runners: dreamvm_resources::PreparedOwnedBatch<DreamPid>,
+    ) {
+        match self {
+            Self::Current(lease) => lease.commit_prepared_fiber_apply_cancels(runners),
+            Self::Unleased(store) => store.commit_prepared_fiber_apply_cancels(runners),
+        }
+    }
+
+    pub(crate) fn prepare_pending_pid(
+        &mut self,
+        pid: &DreamPid,
+        kind: crate::resident_store::PendingResidentKind,
+    ) -> Result<PreparedPendingResident, ResidentSeatError> {
+        match self {
+            Self::Current(lease) => lease.prepare_pending_pid(pid, kind),
+            Self::Unleased(store) => store.prepare_pending_pid(pid, kind),
+        }
+    }
+
+    pub(crate) fn commit_pending(&mut self, prepared: PreparedPendingResident) {
+        match self {
+            Self::Current(lease) => lease.commit_pending(prepared),
+            Self::Unleased(store) => store.commit_prepared_pending(prepared),
+        }
+    }
+
+    fn pending_pids(&mut self, kind: crate::resident_store::PendingResidentKind) -> Vec<DreamPid> {
+        match self {
+            Self::Current(lease) => lease.pending_pids(kind),
+            Self::Unleased(store) => store.pending_pids(kind),
+        }
+    }
+
+    /// Self-directed state lives in the current resident's body.
+    ///
+    /// Custom monitor tags and the three one-shot self requests are produced
+    /// by a BIF running in the resident that owns them, so an unleased
+    /// boundary context reaching one means the operation lost its owner on the
+    /// way in. That is a scheduler bug, not a runtime condition.
+    fn no_leased_owner(operation: &'static str) -> ! {
+        panic!("{operation} is self-directed and needs the leased resident that owns it")
+    }
+
+    /// Nonresident boundary work has no resident to run under.
+    ///
+    /// The file-device bridge owns no process and drives no slice, so reaching
+    /// one of its operations from a leased owner means the operation acquired
+    /// a resident on the way in. That is a scheduler bug, not a runtime
+    /// condition.
+    fn no_unleased_owner(operation: &'static str) -> ! {
+        panic!("{operation} is nonresident boundary work and cannot run under a leased resident")
+    }
+
+    fn request_self_gc(&mut self) {
+        match self {
+            Self::Current(lease) => lease.request_self_gc(),
+            Self::Unleased(_) => Self::no_leased_owner("a self garbage-collection request"),
+        }
+    }
+
+    fn take_self_gc(&mut self) -> bool {
+        match self {
+            Self::Current(lease) => lease.take_self_gc(),
+            Self::Unleased(_) => Self::no_leased_owner("a self garbage-collection request"),
+        }
+    }
+
+    fn request_self_system_task(&mut self) {
+        match self {
+            Self::Current(lease) => lease.request_self_system_task(),
+            Self::Unleased(_) => Self::no_leased_owner("a self system-task yield"),
+        }
+    }
+
+    fn take_self_system_task(&mut self) -> bool {
+        match self {
+            Self::Current(lease) => lease.take_self_system_task(),
+            Self::Unleased(_) => Self::no_leased_owner("a self system-task yield"),
+        }
+    }
+
+    pub(crate) fn request_self_signal_drain(&mut self) {
+        match self {
+            Self::Current(lease) => lease.request_self_signal_drain(),
+            Self::Unleased(_) => Self::no_leased_owner("a self signal drain"),
+        }
+    }
+
+    pub(crate) fn take_self_signal_drain(&mut self) -> bool {
+        match self {
+            Self::Current(lease) => lease.take_self_signal_drain(),
+            Self::Unleased(_) => Self::no_leased_owner("a self signal drain"),
+        }
+    }
+}
+
+pub(crate) struct ResidentCallbackContext<'context, 'store> {
+    pub(crate) state: &'context mut ProcessState,
+    pub(crate) residents: ResidentAccess<'store>,
+    pub(crate) current_disposition: Cell<CurrentLeaseDisposition>,
+}
+
+impl ResidentCallbackContext<'_, '_> {
+    pub(crate) const CALLBACKS: ResidentCallbacks<Self> = Self::callbacks();
+
+    fn with_term_domain_lease(
+        &mut self,
+        visit: &mut dyn for<'lease> FnMut(&'lease dreamvm_term::SchedulerTermLease),
+    ) {
+        visit(self.state.term_domain_lease());
+    }
+
+    #[cfg(feature = "beam")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_selected_dist_spawn_child(
+        &mut self,
+        opts: SpawnOpts,
+        intent: dreamvm_process::SpawnIntent,
+        peer_node: erly_symbols::NodeName,
+        remote_parent: DreamPid,
+        group_leader: DreamPid,
+        request_ref: DreamRef,
+        link: bool,
+        monitor: bool,
+        reply: dreamvm_process::SelectedDistSpawnReplyAdmission,
+        trace: Option<(&SelectedInboundDistSpawnTraceRoles, &OwnedTerm)>,
+        vm: Option<&dreamvm_bif_erlang::VmRegistries>,
+    ) -> Result<DreamPid, crate::resident_store::SelectedDistSpawnAdmissionFailure> {
+        let (child, trace_events) = match &mut self.residents {
+            ResidentAccess::Current(lease) => lease.admit_selected_dist_spawn_child(
+                self.state,
+                opts,
+                intent,
+                peer_node,
+                remote_parent,
+                group_leader,
+                request_ref,
+                link,
+                monitor,
+                reply,
+                trace,
+                vm,
+            ),
+            ResidentAccess::Unleased(store) => store.admit_selected_dist_spawn_child(
+                self.state,
+                opts,
+                intent,
+                peer_node,
+                remote_parent,
+                group_leader,
+                request_ref,
+                link,
+                monitor,
+                reply,
+                trace,
+                vm,
+            ),
+        }?;
+        if let Some(events) = trace_events
+            && let Err(incident) = publish_selected_relationship_trace(self, None, events)
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+            return Err(crate::resident_store::SelectedDistSpawnAdmissionFailure::Fatal);
+        }
+        Ok(child)
+    }
+
+    /// Assemble the resident callbacks this context answers `ResidentOps` with.
+    ///
+    /// The selective-receive observation callbacks are installed in a separate
+    /// step because `dreamvm-process` can carry `test-observability` through a
+    /// sibling dependency while this crate does not. Supplying them through
+    /// the constructor would make its arity depend on which of the two is
+    /// enabled, and a build that skews them would not compile.
+    const fn callbacks() -> ResidentCallbacks<Self> {
+        #[allow(unused_mut)]
+        let mut callbacks = ResidentCallbacks::new(
+            Self::visit_process,
+            Self::visit_process_mut,
+            Self::visit_process_by_key,
+            Self::visit_process_by_key_mut,
+            |context| context.state.identity_domain(),
+            |context| context.state.atom_table(),
+            |context| context.state.arc_atom_table(),
+            |context| context.state.export_lookup(),
+            |context| context.state.trace_code_barrier(),
+            ResidentSemanticCallbacks {
+                with_term_domain_lease: Self::with_term_domain_lease,
+                is_alive: Self::is_alive,
+                is_alive_observed: Self::is_alive_observed,
+                registered_name: Self::registered_name,
+                whereis_name: Self::whereis_name,
+                name_of_pid: Self::name_of_pid,
+                registered_names: Self::registered_names,
+
+                selected_registered_atoms: Self::selected_registered_atoms,
+                resolve_alias: Self::resolve_alias,
+                is_priority_alias: Self::is_priority_alias,
+
+                record_dist_spawn_cleanup: Self::record_dist_spawn_cleanup,
+                inbox_directory_installed: Self::inbox_directory_installed,
+
+                resident_pids: Self::resident_pids,
+                resident_count: Self::resident_count,
+                process_limit: Self::process_limit,
+                process_snapshots: Self::process_snapshots,
+                process_summary: Self::process_summary,
+                memory_stats: Self::memory_stats,
+                live_set_handle: Self::live_set_handle,
+                spawn_defaults: Self::spawn_defaults,
+                process_heap_observation: Self::process_heap_observation,
+                set_default_fullsweep_after: Self::set_default_fullsweep_after,
+                set_default_min_heap_size: Self::set_default_min_heap_size,
+                set_default_min_bin_vheap_size: Self::set_default_min_bin_vheap_size,
+                set_default_backtrace_depth: Self::set_default_backtrace_depth,
+                set_default_max_heap: Self::set_default_max_heap,
+                target_is_home_local: Self::target_is_home_local,
+                timer_is_sibling_owned: Self::timer_is_sibling_owned,
+                has_due_timer: Self::has_due_timer,
+                has_pending_trap_candidates: Self::has_pending_trap_candidates,
+
+                has_pending_resident_actions: Self::has_pending_resident_actions,
+
+                register_name: Self::register_name,
+                set_process_fullsweep_after: Self::set_process_fullsweep_after,
+                set_process_min_bin_vheap_size: Self::set_process_min_bin_vheap_size,
+                register_port: Self::register_port,
+                unregister_name: Self::unregister_name,
+                insert_alias: Self::insert_alias,
+                insert_priority_alias: Self::insert_priority_alias,
+                remove_alias: Self::remove_alias,
+
+                publish_runtime_mailbox: Self::publish_runtime_mailbox,
+
+                link: Self::link,
+                unlink: Self::unlink,
+                mark_link_priority: Self::mark_link_priority,
+                monitor: Self::monitor,
+                mark_monitor_priority: Self::mark_monitor_priority,
+
+                record_dist_spawn_reply_state: Self::record_dist_spawn_reply_state,
+                take_dist_spawn_reply_state: Self::take_dist_spawn_reply_state,
+                queue_dist_spawn_request: Self::queue_dist_spawn_request,
+                cancel_queued_dist_spawn_request: Self::cancel_queued_dist_spawn_request,
+
+                admit_next_selected_introspect: Self::admit_next_selected_introspect,
+                publish_pending_trap: Self::publish_pending_trap,
+
+                publish_process_liveness_reply: Self::publish_process_liveness_reply,
+
+                publish_group_leader_reply: Self::publish_group_leader_reply,
+                publish_native_info_reply: Self::publish_native_info_reply,
+
+                publish_selected_trace_change: Self::publish_selected_trace_change,
+                request_internal_system_code_check: Self::request_internal_system_code_check,
+
+                publish_hard_purge_kills: Self::publish_hard_purge_kills,
+                subscribe_signal: Self::subscribe_signal,
+
+                access_native_timer: Self::access_native_timer,
+
+                cancel_receive_timer_ref: Self::cancel_receive_timer_ref,
+                take_instruction_action: Self::take_instruction_action,
+
+                clear_slot_entry_one_shots: Self::clear_slot_entry_one_shots,
+                arm_pending_self_gc: Self::arm_pending_self_gc,
+                arm_pending_self_system_task: Self::arm_pending_self_system_task,
+                arm_pending_self_signal_drain: Self::arm_pending_self_signal_drain,
+
+                queue_dist_monitor: Self::queue_dist_monitor,
+                queue_dist_demonitor: Self::queue_dist_demonitor,
+                queue_dist_link: Self::queue_dist_link,
+                queue_dist_unlink: Self::queue_dist_unlink,
+                queue_dist_exit: Self::queue_dist_exit,
+                queue_dist_relationship_noproc: Self::queue_dist_relationship_noproc,
+                access_local_timer: Self::access_local_timer,
+            },
+        );
+        #[cfg(feature = "test-observability")]
+        {
+            callbacks = callbacks.observing_selective_receive(
+                |context, found| context.state.record_selective_receive_scan(found),
+                |context| context.state.record_selective_receive_removal(),
+            );
+        }
+
+        {
+            callbacks = callbacks.with_native_mailbox_take(Self::take_native_mailbox_message);
+        }
+        callbacks
+    }
+
+    fn take_native_mailbox_message(
+        context: &mut Self,
+        pid: &DreamPid,
+        heap: dreamvm_process::ResidentNativeMailboxTermScope<'_>,
+    ) -> Result<
+        Option<(
+            dreamvm_term::OwnedTerm,
+            Option<dreamvm_process::OwnedSeqTraceToken>,
+        )>,
+        dreamvm_process::ResidentNativeMailboxTakeFailure,
+    > {
+        let Self {
+            state,
+            residents,
+            current_disposition: _,
+        } = context;
+        let identity_domain = state.identity_domain();
+        let term_lease = state.term_domain_lease();
+        let ResidentAccess::Current(resident) = residents else {
+            return Ok(None);
+        };
+        if resident.process().pid != *pid {
+            return Ok(None);
+        }
+        heap.take(resident.process_mut(), term_lease, identity_domain)
+    }
+
+    fn visit_process(
+        &self,
+        pid: &DreamPid,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident dreamvm_process::Process>),
+    ) {
+        self.residents.visit_any_process(pid, visit);
+    }
+
+    fn visit_process_mut(
+        &mut self,
+        pid: &DreamPid,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut dreamvm_process::Process>),
+    ) {
+        self.residents.visit_any_process_mut(pid, visit);
+    }
+
+    fn visit_process_by_key(
+        &self,
+        key: &LocalPidKey,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident dreamvm_process::Process>),
+    ) {
+        self.residents.visit_any_process_by_key(key, visit);
+    }
+
+    fn visit_process_by_key_mut(
+        &mut self,
+        key: &LocalPidKey,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut dreamvm_process::Process>),
+    ) {
+        self.residents.visit_any_process_by_key_mut(key, visit);
+    }
+
+    fn record_demonitor(&mut self) {
+        #[cfg(feature = "test-observability")]
+        self.state.record_demonitor();
+    }
+
+    fn retire_selected_monitor_tag(&mut self, observer: &DreamPid, monitor_ref: &DreamRef) {
+        let tag = self.write_process(observer, |process| {
+            process?
+                .rare_opt_mut()?
+                .selected_monitor_tags
+                .remove(monitor_ref)
+        });
+        if let Some(tag) = tag
+            && let Some(incident) = retire_selected_send_values(tag)
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+
+    pub(crate) fn read_process<R>(
+        &self,
+        pid: &DreamPid,
+        read: impl for<'resident> FnOnce(Option<&'resident dreamvm_process::Process>) -> R,
+    ) -> R {
+        let mut read = Some(read);
+        let mut output = None;
+        self.visit_process(pid, &mut |process| {
+            output = Some(read.take().expect("one resident read runs once")(process));
+        });
+        output.expect("one resident read runs once")
+    }
+
+    pub(crate) fn write_process<R>(
+        &mut self,
+        pid: &DreamPid,
+        write: impl for<'resident> FnOnce(Option<&'resident mut dreamvm_process::Process>) -> R,
+    ) -> R {
+        let mut write = Some(write);
+        let mut output = None;
+        self.visit_process_mut(pid, &mut |process| {
+            output = Some(write.take().expect("one resident write runs once")(process));
+        });
+        output.expect("one resident write runs once")
+    }
+
+    /// Write one resident of this owner and derive its run-lane membership
+    /// from the status the write left behind.
+    ///
+    /// This is what `ResidentOwner::with_resident_mut` means under the store.
+    /// It deliberately is NOT `ResidentStore::with_resident_mut`: the removal
+    /// walks flip a peer to `Runnable` inside the visit and nominate its wake
+    /// on the statement after it, and that primitive's tripwire rejects
+    /// exactly such a write, correctly -- republishing prior membership around
+    /// a status flip leaves a runnable resident on no lane, which is a wake
+    /// that is lost rather than late.
+    ///
+    /// A closure the walk supplies is opaque, so the only thing to derive the
+    /// membership from is the transition it produced:
+    ///
+    /// - not runnable -> runnable: the walk owes it a slot, so it takes the
+    ///   membership the former deferred wake drain would have given it. The walk also
+    ///   nominates the same resident through `queue_wakeup`; under the store
+    ///   that nomination is an already-honoured request, so the pair is
+    ///   idempotent rather than a double schedule.
+    /// - runnable -> not runnable: it must leave every lane, or a dequeue
+    ///   hands the scheduler a resident that is no longer eligible to run.
+    /// - unchanged: its exact prior membership is republished.
+    ///
+    /// The leased resident has no lane membership to name while it is out of
+    /// the arena, so its flip is recorded as the lease disposition the run
+    /// loop applies at the end of the slice instead.
+    pub(crate) fn write_process_by_status<R>(
+        &mut self,
+        pid: &DreamPid,
+        write: impl FnOnce(&mut dreamvm_process::Process) -> R,
+    ) -> Option<R> {
+        self.write_process_disposed(pid, |process| {
+            let before = process.status.clone();
+            let value = write(process);
+            (value, membership_for_status(&before, &process.status))
+        })
+    }
+
+    /// Install one direct process-BIF future without consuming it on refusal.
+    ///
+    /// The interpreter arms the paired continuation before this publication,
+    /// so a failed seat or stale resident must return the future intact. The
+    /// caller can then abort the continuation before it retires the future,
+    /// including when the future's destructor panics.
+    #[cfg(any(feature = "beam", test))]
+    pub(crate) fn install_pending_direct_process_bif_trap(
+        &mut self,
+        pid: &DreamPid,
+        future: dreamvm_process::TrapFuture,
+    ) -> Result<(), dreamvm_process::TrapFuture> {
+        self.install_pending_trap_recovering(pid, future)
+    }
+
+    /// Install one selected trap future without consuming it on refusal.
+    #[cfg(any(feature = "beam", test))]
+    pub(crate) fn install_pending_trap_recovering(
+        &mut self,
+        pid: &DreamPid,
+        future: dreamvm_process::TrapFuture,
+    ) -> Result<(), dreamvm_process::TrapFuture> {
+        let prepared = match self
+            .residents
+            .prepare_pending_pid(pid, crate::resident_store::PendingResidentKind::Trap)
+        {
+            Ok(prepared) => prepared,
+            Err(_) => return Err(future),
+        };
+        let mut future = Some(future);
+        let installed = self.write_process_by_status(pid, |process| {
+            if process.pending_trap.is_some() {
+                return false;
+            }
+            process.busy_port_send = None;
+            process.pending_trap = future.take();
+            process.status = ProcessStatus::TrapWaiting;
+            true
+        });
+        if installed != Some(true) {
+            return Err(future.expect("a refused direct process-BIF trap retains its exact future"));
+        }
+        self.residents.commit_pending(prepared);
+        Ok(())
+    }
+
+    /// Consume one prepared exact address under a status-derived disposition.
+    ///
+    /// The semantic action already proved the resident generation and route.
+    /// Committing through this surface never falls back to PID lookup or a
+    /// second directory observation.
+    fn write_exact_process_by_status<R>(
+        &mut self,
+        address: crate::resident_store::ResidentAddress,
+        write: impl FnOnce(&mut dreamvm_process::Process) -> R,
+    ) -> Result<R, ResidentSeatError> {
+        match &mut self.residents {
+            ResidentAccess::Current(resident) if resident.is_current_address(address) => {
+                resident.prevalidate_close()?;
+                let (value, disposition) = apply_status_disposed(resident.process_mut(), write);
+                match disposition {
+                    PeerDisposition::Restore => {}
+                    PeerDisposition::Parked => self
+                        .current_disposition
+                        .set(CurrentLeaseDisposition::Parked),
+                    PeerDisposition::Queued { .. } => self
+                        .current_disposition
+                        .set(CurrentLeaseDisposition::Queued),
+                    #[cfg(all(test, feature = "test-observability"))]
+                    PeerDisposition::Close => unreachable!(
+                        "a selected semantic action cannot close its destination resident"
+                    ),
+                }
+                Ok(value)
+            }
+            ResidentAccess::Current(resident) => resident
+                .with_peer_process_address_mut(address, |_, process| {
+                    apply_status_disposed(process, write)
+                }),
+            ResidentAccess::Unleased(store) => store
+                .with_resident_address_disposed(address, |resident| {
+                    apply_status_disposed(&mut resident.process, write)
+                }),
+        }
+    }
+
+    /// Write one resident of this owner -- current or not -- and name its
+    /// exact run-lane membership.
+    ///
+    /// The peer surfaces reject the current resident, because a lease cannot
+    /// withdraw itself. That makes `is_current_pid(a)` an incomplete guard
+    /// whenever an operation names two residents: an operation between a peer
+    /// and the leased resident selects the peer path and then asks the peer
+    /// path for the leased resident, which is a hard error rather than an
+    /// answer. Routing through here instead lets an operation name the
+    /// resident it means and leave the arm to the access.
+    ///
+    /// The leased resident holds no lane membership while it is out of the
+    /// arena, so `Queued` becomes the lease disposition its own slice applies
+    /// and the two parked dispositions are already what returning it does.
+    fn write_process_disposed<R>(
+        &mut self,
+        pid: &DreamPid,
+        write: impl FnOnce(&mut dreamvm_process::Process) -> (R, PeerDisposition),
+    ) -> Option<R> {
+        if self.residents.is_current_pid(pid) {
+            let outcome = self.write_process(pid, |process| Some(write(process?)));
+            return outcome.map(|(value, disposition)| {
+                if matches!(disposition, PeerDisposition::Queued { .. }) {
+                    self.current_disposition
+                        .set(CurrentLeaseDisposition::Queued);
+                }
+                value
+            });
+        }
+        self.residents
+            .with_noncurrent_process_mut(pid, |_, process| write(process))
+            .expect("an owner write observes a coherent resident address")
+    }
+
+    pub(crate) fn is_alive(&self, pid: &DreamPid) -> bool {
+        self.read_process(pid, |process| {
+            process.is_some_and(|process| {
+                matches!(
+                    process.status,
+                    ProcessStatus::Created
+                        | ProcessStatus::Runnable
+                        | ProcessStatus::Running
+                        | ProcessStatus::Waiting
+                        | ProcessStatus::TrapWaiting
+                        | ProcessStatus::Hibernated
+                        | ProcessStatus::Suspended
+                )
+            })
+        })
+    }
+
+    pub(crate) fn is_alive_observed(&self, pid: &DreamPid) -> bool {
+        self.read_process(pid, |process| match process {
+            Some(process) => {
+                matches!(
+                    process.status,
+                    ProcessStatus::Created
+                        | ProcessStatus::Runnable
+                        | ProcessStatus::Running
+                        | ProcessStatus::Waiting
+                        | ProcessStatus::TrapWaiting
+                        | ProcessStatus::Hibernated
+                        | ProcessStatus::Suspended
+                ) && !process.has_pending_fatal_exit()
+            }
+            None => self.state.live_set_handle().contains(pid),
+        })
+    }
+
+    fn resident_pids(&self) -> Vec<DreamPid> {
+        self.residents.resident_pids()
+    }
+
+    fn resident_count(&self) -> usize {
+        self.residents.resident_count()
+    }
+
+    fn target_is_home_local(&self, target: &DreamPid) -> bool {
+        if target.local_parts(self.state.identity_domain()).is_none() {
+            return false;
+        }
+        if self.read_process(target, |process| process.is_some()) {
+            return true;
+        }
+        self.state.cross_sched_home().is_none()
+            || self.state.coordination_owner_home(target) == self.state.cross_sched_home()
+    }
+
+    fn process_summary(&self, pid: &DreamPid) -> Option<dreamvm_bif_traits::ProcessSummary> {
+        let heap_words = self
+            .process_heap_observation(pid)
+            .map_or(0, |heap| heap.live_words);
+        self.read_process(pid, |process| {
+            let process = process?;
+            let pending = self
+                .state
+                .pending_work_defaults()
+                .effective(process.pending_work_limits());
+            Some(dreamvm_bif_traits::ProcessSummary {
+                pid: pid.to_erly(),
+                registered_name: self.state.registered_name(&process.pid),
+                status: match process.status {
+                    ProcessStatus::Created => "created",
+                    ProcessStatus::Runnable => "runnable",
+                    ProcessStatus::Running => "running",
+                    ProcessStatus::Waiting => "waiting",
+                    ProcessStatus::TrapWaiting => "trap_waiting",
+                    ProcessStatus::Hibernated => "hibernated",
+                    ProcessStatus::Suspended => "suspended",
+                    ProcessStatus::Exiting(_) => "exiting",
+                    ProcessStatus::Exited => "exited",
+                },
+                message_queue_len: process.inbox.message_len(),
+                pending_message_count: process.pending_message_len(),
+                pending_signal_count: process.pending_signal_len(),
+                pending_message_limit: pending.pending_messages().map(|limit| limit.get()),
+                pending_signal_limit: pending.pending_signals().map(|limit| limit.get()),
+
+                heap_words,
+                reductions: process.reductions,
+                initial_call: process
+                    .initial_call
+                    .as_ref()
+                    .map(|(module, function, arity)| {
+                        (module.atom().clone(), function.atom().clone(), *arity)
+                    }),
+                trap_exit: process.flags.trap_exit,
+            })
+        })
+    }
+
+    fn memory_stats(&self) -> dreamvm_bif_traits::MemoryStats {
+        let mut stats = dreamvm_bif_traits::MemoryStats {
+            process_count: 0,
+            total_heap_words: 0,
+            total_message_queue_len: 0,
+        };
+
+        self.residents
+            .visit_residents_with_heap_observation(|process, heap| {
+                stats.process_count += 1;
+                stats.total_heap_words += heap.map_or(0, |heap| heap.live_words);
+                stats.total_message_queue_len += process.inbox.message_len();
+            });
+        stats
+    }
+
+    fn registered_name(&self, pid: &DreamPid) -> Option<erly_symbols::Atom> {
+        self.state.registered_name(pid)
+    }
+
+    fn whereis_name(&self, name: &AtomIndex) -> Option<RegName> {
+        self.state.whereis_name(name)
+    }
+
+    fn name_of_pid(&self, pid: &DreamPid) -> Option<AtomIndex> {
+        self.state.name_of_pid(pid)
+    }
+
+    fn registered_names(&self) -> Vec<AtomIndex> {
+        self.state.registered_names()
+    }
+
+    fn resolve_alias(&self, alias: &DreamRef) -> Option<DreamPid> {
+        self.state.resolve_alias(alias)
+    }
+
+    fn is_priority_alias(&self, alias: &DreamRef) -> bool {
+        self.state.is_priority_alias(alias)
+    }
+
+    fn record_dist_spawn_reply_state(
+        &mut self,
+        requester: &DreamPid,
+        request_ref: DreamRef,
+        state: dreamvm_process::DistSpawnReplyState,
+    ) -> bool {
+        self.write_process(requester, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            process
+                .rare_mut()
+                .dist_spawn_reply_state
+                .insert(request_ref, state);
+            true
+        })
+    }
+
+    fn take_dist_spawn_reply_state(
+        &mut self,
+        requester: &DreamPid,
+        request_ref: &DreamRef,
+    ) -> Option<dreamvm_process::DistSpawnReplyState> {
+        self.write_process(requester, |process| {
+            process?
+                .rare_opt_mut()?
+                .dist_spawn_reply_state
+                .remove(request_ref)
+        })
+    }
+
+    fn queue_dist_spawn_request(&mut self, request: dreamvm_process::PendingDistSpawnRequest) {
+        self.state.queue_dist_spawn_request(request);
+    }
+
+    fn cancel_queued_dist_spawn_request(
+        &mut self,
+        requester: &DreamPid,
+        request_ref: &DreamRef,
+    ) -> bool {
+        self.state
+            .cancel_queued_dist_spawn_request(requester, request_ref)
+    }
+
+    pub(crate) fn admit_next_selected_introspect(
+        context: &mut Self,
+        pid: &DreamPid,
+    ) -> dreamvm_process::SelectedSignalAdmission {
+        use dreamvm_process::SelectedSignalAdmission as Admission;
+
+        let classification = context.read_process(pid, |process| {
+            let Some(process) = process else {
+                return Admission::Exiting;
+            };
+            if !process.next_signal_is_selected_introspect_request() {
+                return Admission::NotFront;
+            }
+            if matches!(
+                process.status,
+                ProcessStatus::Exiting(_) | ProcessStatus::Exited
+            ) {
+                Admission::Exiting
+            } else {
+                Admission::Accepted
+            }
+        });
+        match classification {
+            Admission::NotFront => return Admission::NotFront,
+            Admission::Exiting => return Admission::Exiting,
+            Admission::Accepted => {}
+            Admission::Retry => unreachable!("classification performs no reservation"),
+        }
+
+        let armed = context.write_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            process.prepare_selected_introspect_admission_status();
+            true
+        });
+        if !armed {
+            return Admission::Exiting;
+        }
+
+        let prepared = match context
+            .residents
+            .prepare_pending_pid(pid, crate::resident_store::PendingResidentKind::Introspect)
+        {
+            Ok(prepared) => prepared,
+            Err(_) => return Admission::Retry,
+        };
+        let committed = context.write_process(pid, |process| {
+            let process = process?;
+            if process.try_reserve_selected_pending_introspect().is_err() {
+                return Some(false);
+            }
+            assert!(
+                process.commit_next_selected_introspect_request(),
+                "the boxed request remains installed through both reservations"
+            );
+            Some(true)
+        });
+        match committed {
+            Some(true) => {
+                context.residents.commit_pending(prepared);
+                Admission::Accepted
+            }
+            Some(false) => Admission::Retry,
+            None => Admission::Exiting,
+        }
+    }
+
+    fn publish_pending_trap(&mut self, pid: &DreamPid) -> bool {
+        let prepared = match self
+            .residents
+            .prepare_pending_pid(pid, crate::resident_store::PendingResidentKind::Trap)
+        {
+            Ok(prepared) => prepared,
+            Err(_) => return false,
+        };
+        self.residents.commit_pending(prepared);
+        true
+    }
+
+    pub(crate) fn publish_process_liveness_reply(
+        &mut self,
+        mut reply: dreamvm_process::PreparedResidentSignalDelivery,
+        alive: bool,
+    ) -> std::thread::Result<bool> {
+        if alive {
+            reply.mark_process_liveness_alive();
+        }
+        dreamvm_process::commit_prepared_resident_signal_delivery(self, reply)
+    }
+
+    fn publish_group_leader_reply(
+        &mut self,
+        mut reply: dreamvm_process::PreparedResidentSignalDelivery,
+        changed: bool,
+    ) -> std::thread::Result<bool> {
+        if changed {
+            reply.select_suspension_tag_status(erly_symbols::Atom::known("true"));
+        }
+        dreamvm_process::commit_prepared_resident_signal_delivery(self, reply)
+    }
+
+    fn publish_native_info_reply(
+        &mut self,
+        mut reply: dreamvm_process::PreparedResidentSignalDelivery,
+        snapshot: Option<dreamvm_process::NativeResidentSnapshot>,
+    ) -> std::thread::Result<bool> {
+        reply.select_native_info_snapshot(snapshot);
+        dreamvm_process::commit_prepared_resident_signal_delivery(self, reply)
+    }
+
+    fn publish_selected_trace_change(
+        &mut self,
+        target: &DreamPid,
+        request: &mut Option<dreamvm_process::SelectedTraceChangeRequest>,
+    ) -> Result<std::thread::Result<bool>, dreamvm_error::SelectedTraceChangeOutcome> {
+        use dreamvm_error::SelectedTraceChangeOutcome as Outcome;
+        let route = self
+            .state
+            .prepare_resident_delivery_route(target)
+            .map_err(|_| Outcome::Allocation)?
+            .ok_or(Outcome::TargetGone)?;
+        let source = request
+            .take()
+            .expect("one trace admission retains its transfer source");
+        let delivery = match route.prepare_selected_trace_change(source) {
+            Ok(delivery) => delivery,
+            Err(source) => {
+                *request = Some(source);
+                return Err(Outcome::Allocation);
+            }
+        };
+        let published = dreamvm_process::commit_prepared_resident_signal_delivery(self, delivery);
+
+        Ok(published)
+    }
+
+    #[cfg(feature = "beam")]
+    fn request_internal_system_code_check(
+        &mut self,
+        requester: &DreamPid,
+        target: &DreamPid,
+        module: AtomIndex,
+    ) -> Result<dreamvm_resources::ProcessLivenessWait, ()> {
+        let (ack, wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        let request_route = self.state.prepare_resident_delivery_route(target)?;
+        let reply_route = if request_route.is_some() {
+            self.state
+                .prepare_transferable_resident_delivery_route(requester)?
+        } else {
+            self.state.prepare_resident_delivery_route(requester)?
+        };
+        let reply = reply_route.ok_or(())?.prepare_process_liveness_reply(ack)?;
+        let request = match request_route {
+            Some(route) => route.prepare_internal_system_task_request(
+                SystemTaskKind::CheckProcessCode { module },
+                reply,
+            )?,
+            None => {
+                dreamvm_process::commit_prepared_resident_signal_delivery(self, reply)
+                    .map_err(|_| ())?;
+                return Ok(wait);
+            }
+        };
+        dreamvm_process::commit_prepared_resident_signal_delivery(self, request).map_err(|_| ())?;
+        Ok(wait)
+    }
+
+    #[cfg(not(feature = "beam"))]
+    fn request_internal_system_code_check(
+        &mut self,
+        _requester: &DreamPid,
+        _target: &DreamPid,
+        _module: AtomIndex,
+    ) -> Result<dreamvm_resources::ProcessLivenessWait, ()> {
+        Err(())
+    }
+
+    fn publish_hard_purge_kills(&mut self, residents: &[DreamPid]) -> Result<bool, ()> {
+        let from = DreamPid::external(erly_symbols::Pid::new(
+            erly_symbols::Atom::known("nonode@nohost"),
+            0,
+            0,
+            0,
+        ));
+        let mut deliveries = Vec::new();
+        deliveries
+            .try_reserve_exact(residents.len())
+            .map_err(|_| ())?;
+        for resident in residents {
+            if resident.local_parts(self.state.identity_domain()).is_none() {
+                continue;
+            }
+            let Some(route) = self.state.prepare_resident_delivery_route(resident)? else {
+                continue;
+            };
+            deliveries.push(
+                route
+                    .prepare_hard_purge_kill(from.clone())
+                    .map_err(|_| ())?,
+            );
+        }
+        let mut retirement_incident = false;
+        for delivery in deliveries {
+            if dreamvm_process::commit_prepared_resident_signal_delivery(self, delivery).is_err() {
+                retirement_incident = true;
+            }
+        }
+        Ok(retirement_incident)
+    }
+
+    fn clear_slot_entry_one_shots(&mut self) {
+        let lease = &mut self.residents;
+        let _ = lease.take_self_gc();
+        let _ = lease.take_self_system_task();
+        let _ = lease.take_self_signal_drain();
+    }
+
+    fn record_dist_spawn_cleanup(
+        &self,
+        requester: DreamPid,
+        request_ref: DreamRef,
+        state: dreamvm_process::DistSpawnCleanupState,
+    ) -> bool {
+        self.state
+            .record_dist_spawn_cleanup(requester, request_ref, state)
+    }
+
+    fn inbox_directory_installed(&self) -> bool {
+        self.state.inbox_directory_installed()
+    }
+
+    fn process_limit(&self) -> u32 {
+        self.state.max_processes()
+    }
+
+    fn process_snapshots(&self) -> Vec<dreamvm_process::ProcessSnapshot> {
+        // Keyed by the packed local coordinate rather than the PID: one
+        // registry read for the whole snapshot, and no interior-mutable key.
+        let domain = self.state.identity_domain();
+        let names: HashMap<(u32, u32), AtomIndex> = self
+            .state
+            .registered_process_names()
+            .into_iter()
+            .filter_map(|(pid, name)| Some((pid.local_parts(domain)?, name)))
+            .collect();
+        let mut snapshots = Vec::new();
+
+        self.residents
+            .visit_residents_with_heap_observation(|process, heap| {
+                let local_key = process.pid.local_parts(domain);
+                let status = match process.status {
+                    ProcessStatus::Created => "Created",
+                    ProcessStatus::Runnable => "Runnable",
+                    ProcessStatus::Running => "Running",
+                    ProcessStatus::Waiting => "Waiting",
+                    ProcessStatus::TrapWaiting => "TrapWaiting",
+                    ProcessStatus::Hibernated => "Hibernated",
+                    ProcessStatus::Suspended => "Suspended",
+                    ProcessStatus::Exiting(_) => "Exiting",
+                    ProcessStatus::Exited => "Exited",
+                };
+                snapshots.push(dreamvm_process::ProcessSnapshot {
+                    pid: process.pid.to_erly().to_string(),
+                    registered_name: local_key
+                        .as_ref()
+                        .and_then(|key| names.get(key))
+                        .map(|name| name.atom().as_str().to_owned()),
+                    state: status.to_owned(),
+                    message_queue_len: process.inbox.message_len() as u64,
+                    spawned_as: process
+                        .initial_call
+                        .as_ref()
+                        .map(|(module, function, arity)| {
+                            format!(
+                                "{}:{}/{}",
+                                module.atom().as_str(),
+                                function.atom().as_str(),
+                                arity
+                            )
+                        }),
+                    reductions: process.reductions,
+
+                    stack_heap_words: local_key.and(heap).map_or(0, |heap| heap.live_words as u64),
+                });
+            });
+        snapshots
+    }
+
+    fn live_set_handle(&self) -> dreamvm_process::SharedLiveSet {
+        self.state.live_set_handle()
+    }
+
+    fn spawn_defaults(&self) -> dreamvm_process::SpawnDefaults {
+        self.state.spawn_defaults().get()
+    }
+
+    fn process_heap_observation(
+        &self,
+        pid: &DreamPid,
+    ) -> Option<dreamvm_process::ProcessHeapObservation> {
+        match &self.residents {
+            ResidentAccess::Current(resident) => resident
+                .process_heap_observation(pid)
+                .expect("an active resident callback observes a coherent store"),
+            ResidentAccess::Unleased(store) => store
+                .process_heap_observation(pid)
+                .expect("an idle resident callback observes a coherent store"),
+        }
+    }
+
+    fn set_process_fullsweep_after(&mut self, pid: &DreamPid, value: u32) -> Option<u32> {
+        match &mut self.residents {
+            ResidentAccess::Current(resident) => resident
+                .set_process_fullsweep_after(pid, value)
+                .expect("an active resident callback mutates a coherent store"),
+            ResidentAccess::Unleased(store) => store
+                .set_process_fullsweep_after(pid, value)
+                .expect("an idle resident callback mutates a coherent store"),
+        }
+    }
+
+    fn set_process_min_bin_vheap_size(
+        &mut self,
+        pid: &DreamPid,
+        value: usize,
+        vm_floor: usize,
+    ) -> Option<usize> {
+        match &mut self.residents {
+            ResidentAccess::Current(resident) => resident
+                .set_process_min_bin_vheap_size(pid, value, vm_floor)
+                .expect("an active resident callback mutates a coherent store"),
+            ResidentAccess::Unleased(store) => store
+                .set_process_min_bin_vheap_size(pid, value, vm_floor)
+                .expect("an idle resident callback mutates a coherent store"),
+        }
+    }
+
+    fn set_default_fullsweep_after(&self, value: u32) -> u32 {
+        self.state
+            .spawn_defaults()
+            .with_mut(|defaults| std::mem::replace(&mut defaults.fullsweep_after, value))
+    }
+
+    fn set_default_min_heap_size(&self, value: usize) -> usize {
+        self.state
+            .spawn_defaults()
+            .with_mut(|defaults| std::mem::replace(&mut defaults.min_heap_size, value))
+    }
+
+    fn set_default_min_bin_vheap_size(&self, value: usize) -> usize {
+        self.state.replace_default_min_bin_vheap_size(value)
+    }
+
+    fn set_default_backtrace_depth(&self, value: usize) -> usize {
+        self.state
+            .spawn_defaults()
+            .with_mut(|defaults| std::mem::replace(&mut defaults.backtrace_depth, value))
+    }
+
+    fn set_default_max_heap(
+        &self,
+        size: usize,
+        kill: bool,
+        error_logger: bool,
+        include_shared_binaries: bool,
+    ) -> (usize, bool, bool, bool) {
+        self.state.spawn_defaults().with_mut(|defaults| {
+            let prior = (
+                defaults.max_heap_size,
+                defaults.max_heap_size_kill,
+                defaults.max_heap_size_error_logger,
+                defaults.max_heap_size_include_shared_binaries,
+            );
+            defaults.max_heap_size = size;
+            defaults.max_heap_size_kill = kill;
+            defaults.max_heap_size_error_logger = error_logger;
+            defaults.max_heap_size_include_shared_binaries = include_shared_binaries;
+            prior
+        })
+    }
+
+    fn timer_is_sibling_owned(&self, arming_home: usize) -> bool {
+        self.state
+            .cross_sched_home()
+            .is_some_and(|current| current != arming_home)
+    }
+
+    fn has_due_timer(&self) -> bool {
+        self.state.has_due_timer()
+    }
+
+    fn has_pending_trap_candidates(&self) -> bool {
+        self.residents
+            .has_pending(crate::resident_store::PendingResidentKind::Trap)
+    }
+
+    fn has_pending_resident_actions(&self) -> bool {
+        self.residents.has_pending(PendingResidentKind::Action)
+    }
+
+    fn selected_registered_atoms(
+        &self,
+    ) -> Result<
+        Vec<erly_symbols::Atom>,
+        dreamvm_process::name_registry::SelectedNameRegistryRejection,
+    > {
+        self.state
+            .name_registry()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .selected_atoms()
+    }
+
+    pub(crate) fn register_name(
+        &mut self,
+        name: AtomIndex,
+        pid: DreamPid,
+    ) -> Result<(), NameRegError> {
+        let mut registry = self
+            .state
+            .name_registry()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.is_alive_observed(&pid) {
+            return Err(NameRegError::ProcessNotAlive);
+        }
+        registry.register_process(name, pid)
+    }
+
+    fn register_port(
+        &mut self,
+        name: AtomIndex,
+        port: dreamvm_term::Port,
+    ) -> Result<(), NameRegError> {
+        self.state.register_port(name, port)
+    }
+
+    pub(crate) fn unregister_name(&mut self, name: &AtomIndex) -> bool {
+        self.state.unregister_name(name)
+    }
+
+    fn insert_alias(&mut self, alias: DreamRef, owner: DreamPid) -> bool {
+        self.state.insert_alias(alias, owner)
+    }
+
+    fn insert_priority_alias(&mut self, alias: DreamRef, owner: DreamPid) -> bool {
+        self.state.insert_priority_alias(alias, owner)
+    }
+
+    fn remove_alias(&mut self, alias: &DreamRef) -> Option<DreamPid> {
+        self.state.remove_alias(alias)
+    }
+
+    /// Classify one delivery wake without granting native execution a BEAM
+    /// run-lane disposition.
+    #[cfg(feature = "beam")]
+    pub(crate) fn classify_delivery_wake(
+        kind: ResidentExecutionKind,
+        process: &mut dreamvm_process::Process,
+        wake_target: bool,
+    ) -> (ResidentDeliveryWake, PeerDisposition) {
+        if !wake_target {
+            return (ResidentDeliveryWake::None, PeerDisposition::Restore);
+        }
+        // A native host has no BEAM run-lane entry while its Rust body waits.
+        // Its Runnable status therefore still needs owner Service after direct
+        // publication; it is not evidence of an already queued interpreter.
+        let eligible = process.wake_eligible()
+            || ((process.flags.is_fiber
+                || matches!(
+                    kind,
+                    ResidentExecutionKind::Fiber | ResidentExecutionKind::RustHost
+                ))
+                && process.status == ProcessStatus::Runnable);
+        if !eligible {
+            return (ResidentDeliveryWake::None, PeerDisposition::Restore);
+        }
+        // A selected mailbox await retains its native call at the saved IP.
+        // Owner Service scans the committed message before resuming that call;
+        // ordinary BEAM dispatch must not replay the parked instruction.
+        if kind == ResidentExecutionKind::Beam
+            && process.status == ProcessStatus::TrapWaiting
+            && process.selected_mailbox_await_status().is_some()
+        {
+            return (ResidentDeliveryWake::Owner, PeerDisposition::Parked);
+        }
+        // The BEAM-enabled fiber tier retains a small synthetic Task for the
+        // bootstrap and terminal tail, so its Store execution kind is Beam.
+        // Once `pending_trap` owns the real body, `is_fiber` is the authority:
+        // an event republishes that trap and must never lane the synthetic
+        // bytecode tail. Native-only fibers have the same owner-wake contract
+        // through their explicit execution kind.
+        if process.flags.is_fiber || kind == ResidentExecutionKind::Fiber {
+            process.status = ProcessStatus::TrapWaiting;
+            return (ResidentDeliveryWake::Owner, PeerDisposition::Parked);
+        }
+        match kind {
+            #[cfg(feature = "beam")]
+            ResidentExecutionKind::Beam => {
+                process.status = ProcessStatus::Runnable;
+                (
+                    ResidentDeliveryWake::BeamQueued(process.flags.priority),
+                    PeerDisposition::Queued { front: false },
+                )
+            }
+            ResidentExecutionKind::Fiber => unreachable!("fiber classified above"),
+            ResidentExecutionKind::RustHost | ResidentExecutionKind::Taskless => {
+                (ResidentDeliveryWake::Owner, PeerDisposition::Parked)
+            }
+            ResidentExecutionKind::PendingSpawn => {
+                (ResidentDeliveryWake::None, PeerDisposition::Restore)
+            }
+        }
+    }
+
+    fn publish_runtime_mailbox(
+        &mut self,
+        pid: &DreamPid,
+        reservation: dreamvm_process::FreshPidReservation,
+    ) -> bool {
+        self.residents
+            .publish_runtime_mailbox(self.state, pid, reservation)
+    }
+
+    pub(crate) fn link(&mut self, left: &DreamPid, right: &DreamPid) -> bool {
+        if left.local_parts(self.state.identity_domain()).is_none()
+            || right.local_parts(self.state.identity_domain()).is_none()
+        {
+            return false;
+        }
+        if left == right {
+            return self.read_process(left, |process| process.is_some());
+        }
+        let current_is_left = self.residents.is_current_pid(left);
+        let current_is_right = self.residents.is_current_pid(right);
+        if !current_is_left && !current_is_right {
+            // Neither endpoint is the leased resident. Both peers are withdrawn
+            // as one unwind-safe operation, so the pair is linked exactly as the
+            // table backend links two disjoint residents.
+            return self
+                .residents
+                .with_two_noncurrent_bodies_mut(left, right, |_current, left, right| {
+                    SignalDispatch::link(&mut left.process, &mut right.process);
+                    true
+                })
+                .expect("link endpoints retain coherent resident addresses")
+                .unwrap_or(false);
+        }
+        let peer = if current_is_left { right } else { left };
+        self.residents
+            .with_noncurrent_process_mut(peer, |current, peer| {
+                let current = current
+                    .expect("a branch selected by the current resident runs only under its lease");
+                if current_is_left {
+                    SignalDispatch::link(current, peer);
+                } else {
+                    SignalDispatch::link(peer, current);
+                }
+                (true, crate::resident_store::PeerDisposition::Restore)
+            })
+            .expect("link endpoints retain coherent resident addresses")
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn unlink(&mut self, left: &DreamPid, right: &DreamPid) -> bool {
+        if left.local_parts(self.state.identity_domain()).is_none()
+            || right.local_parts(self.state.identity_domain()).is_none()
+        {
+            return false;
+        }
+        if left == right {
+            return self.read_process(left, |process| process.is_some());
+        }
+        let current_is_left = self.residents.is_current_pid(left);
+        let current_is_right = self.residents.is_current_pid(right);
+        if current_is_left {
+            let result = self
+                .residents
+                .with_noncurrent_process_mut(right, |current, peer| {
+                    let current = current.expect(
+                        "a branch selected by the current resident runs only under its lease",
+                    );
+                    SignalDispatch::unlink(current, peer);
+                    current.rare_mut().links_unlinking.remove(&peer.pid);
+                    peer.rare_mut().links_unlinking.remove(&current.pid);
+                    (true, crate::resident_store::PeerDisposition::Restore)
+                })
+                .expect("unlink endpoints retain coherent resident addresses");
+            if let Some(result) = result {
+                return result;
+            }
+            return self.write_process(left, |process| {
+                let Some(process) = process else {
+                    return false;
+                };
+                let rare = process.rare_mut();
+                rare.links.remove(right);
+                rare.priority_links.remove(right);
+                rare.links_unlinking.remove(right);
+                true
+            });
+        }
+        if current_is_right {
+            return self
+                .residents
+                .with_noncurrent_process_mut(left, |current, peer| {
+                    let current = current.expect(
+                        "a branch selected by the current resident runs only under its lease",
+                    );
+                    SignalDispatch::unlink(peer, current);
+                    peer.rare_mut().links_unlinking.remove(&current.pid);
+                    current.rare_mut().links_unlinking.remove(&peer.pid);
+                    (true, crate::resident_store::PeerDisposition::Restore)
+                })
+                .expect("unlink endpoints retain coherent resident addresses")
+                .unwrap_or(false);
+        }
+        // Neither endpoint is the leased resident.
+        let paired = self
+            .residents
+            .with_two_noncurrent_bodies_mut(left, right, |_current, left, right| {
+                SignalDispatch::unlink(&mut left.process, &mut right.process);
+                left.process
+                    .rare_mut()
+                    .links_unlinking
+                    .remove(&right.process.pid);
+                right
+                    .process
+                    .rare_mut()
+                    .links_unlinking
+                    .remove(&left.process.pid);
+                true
+            })
+            .expect("unlink endpoints retain coherent resident addresses");
+        if let Some(paired) = paired {
+            return paired;
+        }
+        // One endpoint is gone. The table backend clears the surviving left
+        // half and answers true; an absent left answers false.
+        self.residents
+            .with_noncurrent_body_mut(left, |_current, left| {
+                let rare = left.process.rare_mut();
+                rare.links.remove(right);
+                rare.priority_links.remove(right);
+                rare.links_unlinking.remove(right);
+                ((), crate::resident_store::PeerDisposition::Restore)
+            })
+            .expect("unlink endpoints retain coherent resident addresses")
+            .is_some()
+    }
+
+    fn mark_link_priority(&mut self, linker: &DreamPid, peer: &DreamPid) {
+        if linker.local_parts(self.state.identity_domain()).is_some()
+            && peer.local_parts(self.state.identity_domain()).is_some()
+        {
+            self.write_process(linker, |process| {
+                if let Some(process) = process {
+                    process.rare_mut().priority_links.insert(peer.clone());
+                }
+            });
+        }
+    }
+
+    pub(crate) fn monitor(
+        &mut self,
+        observer: &DreamPid,
+        target: &DreamPid,
+        monitor_ref: DreamRef,
+        registered_name: Option<AtomIndex>,
+    ) -> Option<MonitorRef> {
+        monitor_ref.local_parts(self.state.identity_domain())?;
+        let registered_identity =
+            registered_name.map(|name| (name, AtomIndex::pack(self.state.local_node(), 0, 0)));
+        if observer == target {
+            let established = self.write_process(observer, |process| {
+                let process = process?;
+                let pid = process.pid.clone();
+                let incoming_name = registered_identity
+                    .as_ref()
+                    .map(|(name, _node)| name.clone());
+                let outgoing_target = match registered_identity.clone() {
+                    Some((name, node)) => dreamvm_process::OutgoingMonitorTarget::Name {
+                        name,
+                        node,
+                        resolved_local_pid: Some(pid.clone()),
+                    },
+                    None => dreamvm_process::OutgoingMonitorTarget::Pid(pid.clone()),
+                };
+                process
+                    .rare_mut()
+                    .monitors_out
+                    .insert(monitor_ref.clone(), outgoing_target);
+                process.record_incoming_monitor(monitor_ref.clone(), pid, incoming_name);
+                Some(MonitorRef(monitor_ref))
+            });
+            // The table backend records the attempt, not the outcome.
+            #[cfg(feature = "test-observability")]
+            self.state.record_monitor_setup();
+            return established;
+        }
+        let current_is_observer = self.residents.is_current_pid(observer);
+        let current_is_target = self.residents.is_current_pid(target);
+        if !current_is_observer && !current_is_target {
+            // Neither endpoint is the leased resident: withdraw both at once,
+            // exactly as the table backend takes two disjoint records.
+            let established = self
+                .residents
+                .with_two_noncurrent_bodies_mut(observer, target, |_current, observer, target| {
+                    SignalDispatch::monitor(
+                        &mut observer.process,
+                        &mut target.process,
+                        monitor_ref,
+                        registered_identity,
+                    )
+                })
+                .expect("monitor endpoints retain coherent resident addresses");
+            #[cfg(feature = "test-observability")]
+            self.state.record_monitor_setup();
+            return established;
+        }
+        let peer = if current_is_observer {
+            target
+        } else {
+            observer
+        };
+        let established = self
+            .residents
+            .with_noncurrent_process_mut(peer, |current, peer| {
+                let current = current
+                    .expect("a branch selected by the current resident runs only under its lease");
+                let monitor = if current_is_observer {
+                    SignalDispatch::monitor(current, peer, monitor_ref, registered_identity)
+                } else {
+                    SignalDispatch::monitor(peer, current, monitor_ref, registered_identity)
+                };
+                (
+                    Some(monitor),
+                    crate::resident_store::PeerDisposition::Restore,
+                )
+            })
+            .expect("monitor endpoints retain coherent resident addresses")
+            .flatten();
+        #[cfg(feature = "test-observability")]
+        self.state.record_monitor_setup();
+        established
+    }
+
+    pub(crate) fn mark_monitor_priority(&mut self, observer: &DreamPid, monitor_ref: &DreamRef) {
+        if monitor_ref
+            .local_parts(self.state.identity_domain())
+            .is_some()
+        {
+            self.write_process(observer, |process| {
+                if let Some(process) = process {
+                    process
+                        .rare_mut()
+                        .priority_monitors_out
+                        .insert(monitor_ref.clone());
+                }
+            });
+        }
+    }
+
+    /// Commit one selected process-monitor origin after its target teardown.
+    ///
+    /// Every selected caller has already reserved and published the sibling or
+    /// distributed demonitor before entering this allocation-free terminal.
+    /// A same-home target is removed directly first. Passing no target records
+    /// that the remote, sibling, or dead-target half has already settled.
+    pub(crate) fn commit_selected_process_demonitor(
+        &mut self,
+        observer: &DreamPid,
+        target: Option<&DreamPid>,
+        monitor_ref: &DreamRef,
+        flush: bool,
+    ) -> bool {
+        if monitor_ref
+            .local_parts(self.state.identity_domain())
+            .is_none()
+        {
+            return false;
+        }
+        let (active, auto_alias) = self.read_process(observer, |process| {
+            process
+                .and_then(dreamvm_process::Process::rare_opt)
+                .map(|rare| {
+                    (
+                        rare.monitors_out.contains_key(monitor_ref),
+                        rare.alias_monitors_out.contains_key(monitor_ref),
+                    )
+                })
+                .unwrap_or((false, false))
+        });
+        if active {
+            if target == Some(observer) {
+                self.write_process(observer, |process| {
+                    let Some(process) = process else {
+                        return;
+                    };
+                    process.remove_incoming_monitor(monitor_ref);
+                    process.commit_selected_process_demonitor_origin(monitor_ref, flush);
+                });
+            } else {
+                if let Some(target) = target {
+                    self.write_process(target, |process| {
+                        if let Some(process) = process {
+                            process.remove_incoming_monitor(monitor_ref);
+                        }
+                    });
+                }
+                self.write_process(observer, |process| {
+                    if let Some(process) = process {
+                        process.commit_selected_process_demonitor_origin(monitor_ref, flush);
+                    }
+                });
+            }
+        } else if flush {
+            self.write_process(observer, |process| {
+                if let Some(process) = process {
+                    process.commit_selected_process_demonitor_origin(monitor_ref, true);
+                }
+            });
+        }
+        if active {
+            // OTP bif.c::demonitor keeps explicit_unalias aliases, but
+            // demonitor and reply_demonitor aliases cease to accept sends.
+            if auto_alias {
+                self.state.remove_alias(monitor_ref);
+            }
+            self.retire_selected_monitor_tag(observer, monitor_ref);
+            self.record_demonitor();
+        }
+        active
+    }
+
+    fn subscribe_signal(&mut self, pid: DreamPid, signal: &str) {
+        self.state.subscribe_signal(pid, signal);
+    }
+
+    fn access_native_timer(&mut self, timer_ref: &DreamRef, cancel: bool) -> Option<u64> {
+        self.state.access_native_timer(timer_ref, cancel)
+    }
+
+    pub(crate) fn cancel_receive_timer_ref(&mut self, timer_ref: &DreamRef) {
+        let prepared = match &mut self.residents {
+            ResidentAccess::Current(resident) => resident
+                .process_mut()
+                .commit_prepared_timer_cancellation(timer_ref),
+            ResidentAccess::Unleased(_) => None,
+        };
+        match prepared {
+            Some(Ok(Some(home))) => self.state.wake_timer_cancellation_home(home),
+            Some(Ok(None)) => {}
+            Some(Err(())) => {
+                panic!(
+                    "original timer receiver closed before its exact wheel retired; custody retained"
+                );
+            }
+            None => {
+                assert!(
+                    self.state.cross_sched_home().is_none_or(|local| {
+                        dreamvm_timer::arming_home_of_ref(timer_ref)
+                            .is_none_or(|home| home == local)
+                    }),
+                    "a moved armed timer requires original preadmitted cancellation custody"
+                );
+                self.state.cancel_receive_timer_ref(timer_ref);
+            }
+        }
+    }
+
+    fn take_instruction_action(
+        &mut self,
+        preemptible: bool,
+    ) -> dreamvm_process::ResidentInstructionAction {
+        use dreamvm_process::ResidentInstructionAction;
+        if preemptible && (self.residents.take_self_gc() || self.residents.take_self_system_task())
+        {
+            ResidentInstructionAction::Yield
+        } else if self.residents.take_self_signal_drain() {
+            ResidentInstructionAction::DrainSignals
+        } else {
+            ResidentInstructionAction::Continue
+        }
+    }
+
+    fn arm_pending_self_gc(&mut self) {
+        self.residents.request_self_gc();
+    }
+
+    fn arm_pending_self_system_task(&mut self) {
+        self.residents.request_self_system_task();
+    }
+
+    fn arm_pending_self_signal_drain(&mut self) {
+        self.residents.request_self_signal_drain();
+    }
+
+    fn queue_dist_monitor(&mut self, pending: dreamvm_process::PendingDistMonitor) {
+        self.state.queue_dist_monitor(pending);
+    }
+
+    fn queue_dist_demonitor(&mut self, pending: dreamvm_process::PendingDistDemonitor) {
+        self.state.queue_dist_demonitor(pending);
+    }
+
+    fn queue_dist_link(&mut self, pending: dreamvm_process::PendingDistLink) {
+        self.state.queue_dist_link(pending);
+    }
+
+    fn queue_dist_unlink(&mut self, pending: dreamvm_process::PendingDistUnlink) {
+        self.state.queue_dist_unlink(pending);
+    }
+
+    fn queue_dist_exit(&mut self, pending: dreamvm_process::PendingDistExit) {
+        self.state.queue_dist_exit(pending);
+    }
+
+    fn queue_dist_relationship_noproc(
+        &mut self,
+        pending: dreamvm_process::PendingDistRelationshipNoproc,
+    ) {
+        self.state.queue_dist_relationship_noproc(pending);
+    }
+
+    fn access_local_timer(&mut self, timer_ref: &DreamRef, now: u64, cancel: bool) -> Option<u64> {
+        if cancel {
+            self.state.timers_mut().cancel(timer_ref, now)
+        } else {
+            self.state.timers().read(timer_ref, now)
+        }
+    }
+}
+
+/// The store-backed half of the resident-owner seam.
+///
+/// Standalone `ProcessTable` and this Store-backed production context implement the same
+/// resident-owner contract, and the removal walks (`exit_process` and
+/// `remove_process_halted`) are written once against
+/// [`ResidentOwner`](dreamvm_process::ResidentOwner) so both run the same
+/// body. Nothing here is a second implementation of exit semantics: every
+/// method either forwards to the same semantic callback the run slice already
+/// uses, or names the store's own membership.
+///
+/// The context is the natural owner because the walks need both halves at
+/// once. Delivery, ingest, routing and tracing reach `ProcessState` and the
+/// residents together, and a value that borrowed only the resident fields
+/// could not produce them at all.
+impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
+    type PreparedPostleaseReconcile = crate::resident_store::PreparedResidentReconcile;
+
+    type PreparedOwnerLocalArrival = crate::resident_store::PreparedPendingResident;
+
+    fn prepare_suspension_timer_release(
+        &mut self,
+        target: &DreamPid,
+        suspender: &DreamPid,
+    ) -> bool {
+        if !self
+            .with_resident(target, |process| {
+                process.suspender_exit_releases_timers(suspender)
+            })
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        let admitted = match &mut self.residents {
+            ResidentAccess::Current(resident) => {
+                resident.prepare_suspension_timer_release_service(target)
+            }
+            ResidentAccess::Unleased(store) => store.nominate_pending_service(target, 0, 0),
+        };
+        admitted.is_ok()
+    }
+
+    fn state(&self) -> &ProcessState {
+        self.state
+    }
+
+    fn state_mut(&mut self) -> &mut ProcessState {
+        self.state
+    }
+
+    fn with_resident<R>(
+        &self,
+        pid: &DreamPid,
+        visit: impl FnOnce(&dreamvm_process::Process) -> R,
+    ) -> Option<R> {
+        self.read_process(pid, |process| process.map(visit))
+    }
+
+    fn with_resident_mut<R>(
+        &mut self,
+        pid: &DreamPid,
+        visit: impl FnOnce(&mut dreamvm_process::Process) -> R,
+    ) -> Option<R> {
+        self.write_process_by_status(pid, visit)
+    }
+
+    fn queue_fiber_apply_cancel(&mut self, runner: DreamPid) {
+        self.residents.queue_fiber_apply_cancel(runner);
+    }
+
+    fn commit_prepared_fiber_apply_cancels(
+        &mut self,
+        runners: dreamvm_resources::PreparedOwnedBatch<DreamPid>,
+    ) {
+        self.residents.commit_prepared_fiber_apply_cancels(runners);
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original reserved reconcile route without allocating another owner"
+    )]
+    fn prepare_postlease_reconcile(
+        &mut self,
+        request: dreamvm_process::PreparedResidentPostleaseReconcile,
+    ) -> Result<Self::PreparedPostleaseReconcile, dreamvm_process::PreparedResidentPostleaseReconcile>
+    {
+        if let dreamvm_process::ResidentPostleaseReconcileCause::ReleaseSuspend { suspender } =
+            request.cause()
+        {
+            let target = request.route().key().pid().clone();
+            if !self.prepare_suspension_timer_release(&target, suspender) {
+                return Err(request);
+            }
+        }
+        self.residents.prepare_postlease_reconcile(request)
+    }
+
+    fn commit_postlease_reconcile(&mut self, prepared: Self::PreparedPostleaseReconcile) {
+        use crate::resident_store::PreparedResidentReconcile;
+        use dreamvm_process::ResidentPostleaseReconcileCause;
+
+        match prepared {
+            PreparedResidentReconcile::Semantic { address, cause } => {
+                let dist_cleanup = match cause {
+                    ResidentPostleaseReconcileCause::ReleaseSuspend { suspender } => {
+                        self.write_exact_process_by_status(address, |process| {
+                            if process
+                                .rare_opt_mut()
+                                .is_some_and(|rare| rare.suspenders.remove(&suspender).is_some())
+                                && !process.has_suspend_hold()
+                                && process.status == ProcessStatus::Suspended
+                                && !process.has_suspension_timer_custody()
+                            {
+                                process.status = if process.pending_trap.is_some() {
+                                    ProcessStatus::TrapWaiting
+                                } else {
+                                    ProcessStatus::Runnable
+                                };
+                            }
+                        })
+                        .expect("a prepared suspend release retains its exact resident");
+                        None
+                    }
+                    ResidentPostleaseReconcileCause::ReleaseDistBusyHold { port } => {
+                        let target = self
+                            .write_exact_process_by_status(address, |process| {
+                                let target = process.pid.clone();
+                                let removed = process
+                                    .rare_opt_mut()
+                                    .is_some_and(|rare| rare.dist_busy_ports.remove(&port));
+                                if removed
+                                    && !process.has_suspend_hold()
+                                    && process.status == ProcessStatus::Suspended
+                                    && !process.has_suspension_timer_custody()
+                                {
+                                    process.status = if process.pending_trap.is_some() {
+                                        ProcessStatus::TrapWaiting
+                                    } else {
+                                        ProcessStatus::Runnable
+                                    };
+                                }
+                                target
+                            })
+                            .expect("a prepared distribution resume retains its exact resident");
+                        Some((target, port))
+                    }
+                    ResidentPostleaseReconcileCause::AutoloadReady => {
+                        self.write_exact_process_by_status(address, |process| {
+                            if process.wake_eligible() {
+                                process.status = ProcessStatus::Runnable;
+                            }
+                        })
+                        .expect("a prepared autoload wake retains its exact resident");
+                        None
+                    }
+                };
+                if let Some((target, port)) = dist_cleanup {
+                    self.state.commit_selected_dist_port_resume(&target, &port);
+                }
+            }
+        }
+    }
+
+    fn commit_arrival_owner_claim(&mut self, claim: dreamvm_process::RoutedArrivalOwnerClaim) {
+        assert_eq!(
+            claim.action().route(),
+            claim.route(),
+            "an arrival claim retains its exact-route Action proof"
+        );
+        assert!(matches!(
+            self.state.re_resolve_pid_route(claim.route()),
+            dreamvm_process::PidRouteRelation::Current
+        ));
+        let prepared = self
+            .residents
+            .prepare_pending_pid(
+                claim.route().key().pid(),
+                crate::resident_store::PendingResidentKind::Action,
+            )
+            .expect("resident seating reserves one exact arrival Action entry");
+        let installed = self
+            .write_exact_process_by_status(prepared.address(), |process| {
+                process.install_arrival_owner_claim(claim)
+            })
+            .expect("an arrival owner claim retains its exact resident");
+        assert!(installed, "one ingress generation installs one owner claim");
+        self.residents.commit_pending(prepared);
+    }
+
+    fn prepare_owner_local_arrival(
+        &mut self,
+        target: &DreamPid,
+    ) -> Result<Option<crate::resident_store::PreparedPendingResident>, ()> {
+        match self
+            .residents
+            .prepare_pending_pid(target, crate::resident_store::PendingResidentKind::Action)
+        {
+            Ok(prepared) => Ok(Some(prepared)),
+            Err(crate::resident_store::ResidentSeatError::StaleDirectory) => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+
+    fn commit_prepared_owner_local_arrival(
+        &mut self,
+        prepared: crate::resident_store::PreparedPendingResident,
+        batch: dreamvm_process::PreparedOwnerLocalArrivalBatch,
+        storage: &mut Option<dreamvm_process::PreparedOwnerLocalArrivalStorage>,
+    ) -> std::thread::Result<dreamvm_process::OwnerLocalArrivalCommit> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut batch = Some(batch);
+            let accepted = match self.write_exact_process_by_status(prepared.address(), |process| {
+                process.commit_owner_local_arrival_prepared(
+                    batch.take().expect("one exact prepared local arrival"),
+                    storage,
+                )
+            }) {
+                Ok(Ok(_)) => true,
+                Ok(Err(rejected)) => {
+                    batch = Some(rejected);
+                    false
+                }
+                Err(_) => false,
+            };
+            if accepted {
+                self.residents.commit_pending(prepared);
+                dreamvm_process::OwnerLocalArrivalCommit::Accepted
+            } else {
+                dreamvm_process::OwnerLocalArrivalCommit::Rejected(
+                    batch.expect("a refused prepared arrival retains its original batch"),
+                )
+            }
+        }))
+    }
+
+    fn commit_prepared_owner_local_arrival_with(
+        &mut self,
+        prepared: crate::resident_store::PreparedPendingResident,
+        batch: dreamvm_process::PreparedOwnerLocalArrivalBatch,
+        storage: &mut Option<dreamvm_process::PreparedOwnerLocalArrivalStorage>,
+        publish: impl FnOnce() -> bool,
+    ) -> std::thread::Result<dreamvm_process::OwnerLocalArrivalCommit> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut batch = Some(batch);
+            let accepted = match self.write_exact_process_by_status(prepared.address(), |process| {
+                process.commit_owner_local_arrival_prepared_with(
+                    batch.take().expect("one exact prepared local arrival"),
+                    storage,
+                    publish,
+                )
+            }) {
+                Ok(Ok(_)) => true,
+                Ok(Err(rejected)) => {
+                    batch = Some(rejected);
+                    false
+                }
+                Err(_) => false,
+            };
+            if accepted {
+                self.residents.commit_pending(prepared);
+                dreamvm_process::OwnerLocalArrivalCommit::Accepted
+            } else {
+                dreamvm_process::OwnerLocalArrivalCommit::Rejected(
+                    batch.expect("a refused prepared arrival retains its original batch"),
+                )
+            }
+        }))
+    }
+
+    fn commit_owner_local_arrival(
+        &mut self,
+        target: &DreamPid,
+        batch: dreamvm_process::PreparedOwnerLocalArrivalBatch,
+    ) -> std::thread::Result<dreamvm_process::OwnerLocalArrivalCommit> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let prepared = match self
+                .residents
+                .prepare_pending_pid(target, crate::resident_store::PendingResidentKind::Action)
+            {
+                Ok(prepared) => prepared,
+                Err(_) => {
+                    return dreamvm_process::OwnerLocalArrivalCommit::Rejected(batch);
+                }
+            };
+            let address = prepared.address();
+            let mut batch = Some(batch);
+            let accepted = match self.write_exact_process_by_status(address, |process| {
+                process.commit_owner_local_arrival(
+                    batch
+                        .take()
+                        .expect("one exact local arrival retains its prepared batch"),
+                )
+            }) {
+                Ok(Ok(_new_claim)) => true,
+                Ok(Err(rejected)) => {
+                    batch = Some(rejected);
+                    false
+                }
+                Err(_) => false,
+            };
+            if accepted {
+                self.residents.commit_pending(prepared);
+                dreamvm_process::OwnerLocalArrivalCommit::Accepted
+            } else {
+                dreamvm_process::OwnerLocalArrivalCommit::Rejected(
+                    batch.expect("a refused local arrival returns its exact prepared batch"),
+                )
+            }
+        }))
+    }
+
+    fn home_is_local(&self, target: &DreamPid) -> bool {
+        Self::target_is_home_local(self, target)
+    }
+
+    fn install_pending_trap(
+        &mut self,
+        pid: &DreamPid,
+        future: dreamvm_process::TrapFuture,
+    ) -> bool {
+        // Preflight the publication before the write, exactly as parked
+        // introspection does: the address has to resolve while the resident is
+        // certainly seated, so the mutation cannot be left published against a
+        // slot the store then refuses.
+        let Ok(prepared) = self
+            .residents
+            .prepare_pending_pid(pid, crate::resident_store::PendingResidentKind::Trap)
+        else {
+            return false;
+        };
+        let parked = self.write_process_by_status(pid, |process| {
+            process.status = ProcessStatus::TrapWaiting;
+            process.pending_trap = Some(future);
+        });
+        if parked.is_none() {
+            return false;
+        }
+        self.residents.commit_pending(prepared);
+        true
+    }
+
+    fn publish_spawn_intent(&mut self, pid: &DreamPid) {
+        let Ok(prepared) = self
+            .residents
+            .prepare_pending_pid(pid, crate::resident_store::PendingResidentKind::Spawn)
+        else {
+            return;
+        };
+        self.residents.commit_pending(prepared);
+    }
+
+    fn pids_with_pending_traps(&mut self) -> Vec<DreamPid> {
+        self.residents
+            .pending_pids(crate::resident_store::PendingResidentKind::Trap)
+    }
+
+    fn pids_with_pending_introspect(&mut self) -> Vec<DreamPid> {
+        self.residents
+            .pending_pids(crate::resident_store::PendingResidentKind::Introspect)
+    }
+
+    fn pids_with_spawn_intents(&mut self) -> Vec<DreamPid> {
+        self.residents
+            .pending_pids(crate::resident_store::PendingResidentKind::Spawn)
+    }
+
+    fn publish_pending_trap(&mut self, pid: &DreamPid) -> bool {
+        Self::publish_pending_trap(self, pid)
+    }
+
+    fn monitor_by_name(
+        &mut self,
+        observer: &DreamPid,
+        name: &AtomIndex,
+        monitor_ref: DreamRef,
+    ) -> bool {
+        let Some(RegName::Pid(target)) = self.state.whereis_name(name) else {
+            return false;
+        };
+        if Self::monitor(self, observer, &target, monitor_ref, Some(name.clone())).is_none() {
+            return false;
+        }
+        true
+    }
+}
