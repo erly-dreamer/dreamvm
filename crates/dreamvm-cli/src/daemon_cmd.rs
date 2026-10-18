@@ -4355,6 +4355,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn canceled_configured_child_cannot_publish_the_listener() {
+        let node_name = "canceled_static@127.0.0.1";
+        let mut args = bare_daemon_args();
+        args.boot = Some(PathBuf::from("no_dot_erlang"));
+        let mut config = VmConfig {
+            node: Some(node_name.to_owned()),
+            cookie: Some("canceled_static_cookie".to_owned()),
+            node_name_mode: NodeNameMode::Long,
+            ..VmConfig::default()
+        };
+        config.dist.epmd = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+        config.dist.epmd_mode = EpmdMode::Embedded;
+        let mut scheduler = test_scheduler();
+        scheduler.set_init_args(
+            dreamvm_interp::InitArgs::new().with_node_name_mode(Some(NodeNameMode::Long)),
+        );
+        let prior = scheduler.eval_handle().vm_identity_domain().wire_identity();
+        let mut distribution =
+            prepare_static_configured_distribution(&mut scheduler, &args, &config, node_name)
+                .await
+                .unwrap();
+        install_native_net_kernel_host(&mut scheduler, node_name, true);
+        let Some(dreamvm_process::RegName::Pid(child)) =
+            scheduler
+                .process_services()
+                .whereis_name(&dreamvm_term::AtomIndex::pack(
+                    erly_symbols::Atom::known("net_kernel"),
+                    0,
+                    0,
+                ))
+        else {
+            panic!("the original query host must actually register");
+        };
+        let effects = dreamvm_node_substrate::ResidentHostEffects::try_bind_current(
+            scheduler.host_op_sender(),
+            child.clone(),
+        )
+        .unwrap();
+        let lifecycle = dreamvm_resources::net_kernel_lifecycle::NetKernelHostLifecycle::new();
+        let mut reply = dreamvm_bif_erlang::lifecycle::request_net_kernel_child_start(
+            &scheduler.net_kernel_start_queue(),
+            node_name,
+            dreamvm_bif_erlang::NetKernelStartOpts::default(),
+            erly_symbols::Atom::known("erl_epmd"),
+            child,
+            effects.generation(),
+            lifecycle.clone(),
+        )
+        .unwrap();
+        lifecycle.begin_stop();
+
+        distribution.progress(&mut scheduler).await.unwrap();
+
+        assert!(matches!(
+            reply.try_recv(),
+            Ok(Err(dreamvm_bif_erlang::NetKernelStartError::Failure(reason)))
+                if reason == "nodistribution"
+        ));
+        assert!(
+            !distribution.node().is_listening(),
+            "a canceled original startup claim cannot publish a listener"
+        );
+        assert_eq!(
+            scheduler.eval_handle().vm_identity_domain().wire_identity(),
+            prior,
+            "a refused startup claim cannot activate the VM identity"
+        );
+    }
+
+    #[tokio::test]
     async fn rejected_on_demand_start_keeps_preexisting_handles_dormant() {
         let mut scheduler = test_scheduler();
         scheduler.set_init_args(dreamvm_interp::InitArgs::from_pairs([(
