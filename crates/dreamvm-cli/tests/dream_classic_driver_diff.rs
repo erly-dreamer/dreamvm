@@ -781,3 +781,13 @@ fn linked_prim_inet_descriptor_roles_preserve_actual_read_selection() {
         stock
     );
 }
+
+#[test]
+fn linked_prim_inet_descriptor_roles_park_existing_active_read_in_open_role() {
+    let stock = verdict(&run_descriptor_fixture("active_open_role", false));
+    assert_eq!(stock, "ACTIVE_OPEN_ROLE={quiet,true,<<\"original\">>}");
+    assert_eq!(
+        verdict(&run_descriptor_fixture("active_open_role", true)),
+        stock
+    );
+}
