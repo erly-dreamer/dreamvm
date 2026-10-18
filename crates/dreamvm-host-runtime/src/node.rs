@@ -939,7 +939,7 @@ impl ProcessHandle {
     /// Dropping this future unregisters its monitor and does not stop the
     /// target process.
     pub async fn wait(&self) -> Result<OwnedTerm, WaitError> {
-        let eval = self.node.eval.clone();
+        let eval = &self.node.eval;
         let alias = eval.mint_alias().map_err(|_| WaitError::VmStopped)?;
         let mut cancellation = eval.cancel_on_drop(alias.clone());
         let (sender, rx) = monitored_completion_channel();
@@ -1004,7 +1004,7 @@ impl ProcessHandle {
     /// Multi-thread Tokio tasks hand their worker off while this call runs.
     pub fn wait_blocking(&self) -> Result<OwnedTerm, WaitError> {
         crate::blocking::run(|| {
-            let eval = self.node.eval.clone();
+            let eval = &self.node.eval;
             let alias = eval.mint_alias().map_err(|_| WaitError::VmStopped)?;
             let mut cancellation = eval.cancel_on_drop(alias.clone());
             let (sender, rx) = blocking_monitored_completion_channel();
@@ -1052,7 +1052,7 @@ impl ProcessHandle {
     pub fn wait_timeout_blocking(&self, timeout: Duration) -> Result<OwnedTerm, WaitError> {
         crate::blocking::run(|| {
             let deadline = BlockingDeadline::new(timeout);
-            let eval = self.node.eval.clone();
+            let eval = &self.node.eval;
             let alias = eval.mint_alias().map_err(|_| WaitError::VmStopped)?;
             let mut cancellation = eval.cancel_on_drop(alias.clone());
             let (sender, rx) = blocking_monitored_completion_channel();
@@ -2466,7 +2466,7 @@ impl Node {
         req: R,
         deadline: AsyncDeadline,
     ) -> impl Future<Output = Result<T, CallError>> + Send {
-        let eval = self.eval.clone();
+        let eval = &self.eval;
         let prepared = eval
             .mint_alias()
             .map_err(|_| CallError::VmStopped)
