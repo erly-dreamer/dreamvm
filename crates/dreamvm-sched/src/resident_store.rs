@@ -4853,7 +4853,18 @@ impl ResidentStore {
         link: bool,
         monitor: bool,
         reply: dreamvm_process::SelectedDistSpawnReplyAdmission,
-    ) -> Result<Pid, SelectedDistSpawnAdmissionFailure> {
+        trace: Option<(
+            &crate::process_kernel::SelectedInboundDistSpawnTraceRoles,
+            &dreamvm_term::OwnedTerm,
+        )>,
+        vm: Option<&dreamvm_bif_erlang::VmRegistries>,
+    ) -> Result<
+        (
+            Pid,
+            Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
+        ),
+        SelectedDistSpawnAdmissionFailure,
+    > {
         let pending_storage = match PreparedPendingPlanStorage::try_new() {
             Ok(storage) => storage,
             Err(_) => return Err(SelectedDistSpawnAdmissionFailure::SystemLimit(reply)),
@@ -4880,11 +4891,38 @@ impl ResidentStore {
             return Err(SelectedDistSpawnAdmissionFailure::SystemLimit(reply));
         }
         let child = candidate.pid().clone();
+        let prepared_trace = if let Some((roles, arguments)) = trace {
+            let Some(vm) = vm else {
+                return Err(SelectedDistSpawnAdmissionFailure::Fatal);
+            };
+            match crate::process_kernel::prepare_selected_inbound_dist_spawn_trace(
+                state,
+                vm,
+                roles,
+                child.clone().into(),
+                &remote_parent,
+                &request_ref,
+                Ok(&child),
+                Some(arguments),
+            ) {
+                Ok(prepared) => Some(prepared),
+                Err(dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation) => {
+                    return Err(SelectedDistSpawnAdmissionFailure::SystemLimit(reply));
+                }
+                Err(_) => return Err(SelectedDistSpawnAdmissionFailure::Fatal),
+            }
+        } else {
+            None
+        };
+        let pending_token = trace.map(|(roles, _)| PendingBeamSeqTrace {
+            label: roles.label.clone(),
+            metadata: roles.metadata.clone(),
+        });
         let seat = match self.prepare_runtime_seat(
             candidate,
             &publication,
             ResidentExecution::PendingSpawn(
-                pending_storage.install(PendingPlan::Beam(intent, None)),
+                pending_storage.install(PendingPlan::Beam(intent, pending_token)),
             ),
             InitialMembership::Parked,
         ) {
@@ -4895,6 +4933,10 @@ impl ResidentStore {
         if !publication.try_publish() {
             return Err(SelectedDistSpawnAdmissionFailure::Fatal);
         }
+        let (events, trace_token) = match prepared_trace {
+            Some(prepared) => (Some(prepared.events), Some(prepared.reply_token)),
+            None => (None, None),
+        };
         let reply = reply.fill(dreamvm_process::PendingDistSpawnReply {
             peer_node,
             to: remote_parent,
@@ -4903,11 +4945,11 @@ impl ResidentStore {
             error_reason: erly_symbols::Atom::known("undefined"),
             link_setup: link,
             monitor_setup: monitor,
-            trace_token: None,
+            trace_token,
         });
         state.commit_selected_dist_spawn_reply(reply);
         let _ = resident.commit();
-        Ok(child)
+        Ok((child, events))
     }
 
     pub(crate) fn prepare_runtime_seat<'store, 'publication>(
@@ -11940,7 +11982,18 @@ impl ActiveBeamResidentScope<'_> {
         link: bool,
         monitor: bool,
         reply: dreamvm_process::SelectedDistSpawnReplyAdmission,
-    ) -> Result<Pid, SelectedDistSpawnAdmissionFailure> {
+        trace: Option<(
+            &crate::process_kernel::SelectedInboundDistSpawnTraceRoles,
+            &dreamvm_term::OwnedTerm,
+        )>,
+        vm: Option<&dreamvm_bif_erlang::VmRegistries>,
+    ) -> Result<
+        (
+            Pid,
+            Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
+        ),
+        SelectedDistSpawnAdmissionFailure,
+    > {
         if self.prevalidate().is_err() {
             return Err(SelectedDistSpawnAdmissionFailure::SystemLimit(reply));
         }
@@ -11955,6 +12008,8 @@ impl ActiveBeamResidentScope<'_> {
             link,
             monitor,
             reply,
+            trace,
+            vm,
         )
     }
 }

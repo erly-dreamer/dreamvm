@@ -407,7 +407,11 @@ impl ResidentSeqTraceMetadata {
             .is_none_or(|stamp| stamp.is_current())
     }
 
-    fn admit_destination(&mut self, service: &crate::SeqTraceResetGeneration) {
+    /// Bind a retained inbound token to the original destination reset owner.
+    /// Synthetic distribution events and pending wire replies use the same
+    /// admission as ordinary destination mailbox tokens.
+    #[doc(hidden)]
+    pub fn admit_destination(&mut self, service: &crate::SeqTraceResetGeneration) {
         match &self.generation {
             None => self.generation = Some(service.stamp()),
             Some(stamp) if stamp.belongs_to(service) => {}

@@ -682,27 +682,6 @@ fn selected_inbound_dist_spawn_options(
     })
 }
 
-fn commit_selected_inbound_dist_spawn_rejection(
-    state: &mut dreamvm_process::ProcessState,
-    admission: dreamvm_process::SelectedDistSpawnReplyAdmission,
-    peer_node: NodeName,
-    remote_parent: DreamPid,
-    request_ref: DreamRef,
-    reason: Atom,
-) {
-    let reply = admission.fill(PendingDistSpawnReply {
-        peer_node,
-        to: remote_parent,
-        request_id: request_ref,
-        result: None,
-        error_reason: reason,
-        link_setup: false,
-        monitor_setup: false,
-        trace_token: None,
-    });
-    state.commit_selected_dist_spawn_reply(reply);
-}
-
 fn selected_spawn_argument_plan(arity: usize) -> Result<PreparedTermBuildPlan, ()> {
     PreparedTermBuildPlan::build(arity, move |builder, roots| {
         let mut arguments = Vec::new();
@@ -7937,7 +7916,10 @@ impl Scheduler {
                 result,
                 incident,
             } => {
-                let ready = self.io.port_table.linked_setup_is_ready(&port, operation, &result);
+                let ready = self
+                    .io
+                    .port_table
+                    .linked_setup_is_ready(&port, operation, &result);
                 if matches!(ready, Ok(false)) {
                     self.kernel.retain_pending_port_home(
                         dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
@@ -11251,14 +11233,12 @@ impl Scheduler {
             rare.links.insert(to.clone());
             rare.links_unlinking.remove(to);
         });
-        self.kernel
-            .state_mut()
-            .queue_dist_link(PendingDistLink {
-                target_node: NodeName::parse(to.node_atom().as_str())
-                    .map_err(|_| ProcessEffectError::RemoteUnsupported)?,
-                local: from.clone(),
-                remote: to.clone(),
-            });
+        self.kernel.state_mut().queue_dist_link(PendingDistLink {
+            target_node: NodeName::parse(to.node_atom().as_str())
+                .map_err(|_| ProcessEffectError::RemoteUnsupported)?,
+            local: from.clone(),
+            remote: to.clone(),
+        });
         Ok(ProcessEffectOutcome::Done)
     }
 
@@ -12267,6 +12247,7 @@ impl Scheduler {
                 from,
                 group_leader,
                 request,
+                trace,
             } => {
                 use dreamvm_resources::{
                     SelectedInboundDistSpawnRejection as Rejection,
@@ -12276,6 +12257,26 @@ impl Scheduler {
                 let admission = match self.kernel.state().prepare_selected_dist_spawn_reply() {
                     Ok(admission) => admission,
                     Err(()) => return Err(event),
+                };
+                let trace_roles = if let Some(trace) = trace {
+                    match self.kernel.prepare_selected_inbound_dist_spawn_trace_roles(
+                        trace,
+                        from,
+                        group_leader,
+                        request_id,
+                    ) {
+                        Ok(roles) => Some(roles),
+                        Err(crate::process_kernel::SelectedInboundExitRoleBuildFailure::Retry) => {
+                            return Err(event);
+                        }
+                        Err(crate::process_kernel::SelectedInboundExitRoleBuildFailure::Fatal) => {
+                            tracing::error!(target: "dreamvm_sched::distribution",
+                                "inbound spawn trace source failed after qualification");
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    None
                 };
                 let Request::Build {
                     module,
@@ -12290,14 +12291,24 @@ impl Scheduler {
                         Request::Reject(Rejection::SystemLimit) => Atom::known("system_limit"),
                         Request::Build { .. } => unreachable!(),
                     };
-                    commit_selected_inbound_dist_spawn_rejection(
-                        self.kernel.state_mut(),
+                    match self.kernel.commit_selected_inbound_dist_spawn_rejection(
                         admission,
                         peer_node.clone(),
                         from.clone(),
                         request_id.clone(),
                         reason,
-                    );
+                        trace_roles.as_ref(),
+                    ) {
+                        Ok(()) => {}
+                        Err(crate::process_kernel::SelectedInboundExitRoleBuildFailure::Retry) => {
+                            return Err(event);
+                        }
+                        Err(crate::process_kernel::SelectedInboundExitRoleBuildFailure::Fatal) => {
+                            tracing::error!(target: "dreamvm_sched::distribution",
+                                    "inbound spawn refusal failed after trace qualification");
+                            return Ok(());
+                        }
+                    }
                     return Ok(());
                 };
 
@@ -12309,14 +12320,26 @@ impl Scheduler {
                 ) {
                     Ok(spawn) => spawn,
                     Err(reason) => {
-                        commit_selected_inbound_dist_spawn_rejection(
-                            self.kernel.state_mut(),
+                        match self.kernel.commit_selected_inbound_dist_spawn_rejection(
                             admission,
                             peer_node.clone(),
                             from.clone(),
                             request_id.clone(),
                             reason,
-                        );
+                            trace_roles.as_ref(),
+                        ) {
+                            Ok(()) => {}
+                            Err(
+                                crate::process_kernel::SelectedInboundExitRoleBuildFailure::Retry,
+                            ) => return Err(event),
+                            Err(
+                                crate::process_kernel::SelectedInboundExitRoleBuildFailure::Fatal,
+                            ) => {
+                                tracing::error!(target: "dreamvm_sched::distribution",
+                                    "inbound spawn refusal failed after trace qualification");
+                                return Ok(());
+                            }
+                        }
                         return Ok(());
                     }
                 };
@@ -12346,6 +12369,7 @@ impl Scheduler {
                         return Ok(());
                     }
                 };
+                let trace_arguments = trace_roles.as_ref().map(|_| source.clone());
                 let argument_count = usize::try_from(*arity)
                     .expect("the selected ETF recipe has a host-sized argument count");
                 let arguments = if argument_count == 0 {
@@ -12423,19 +12447,32 @@ impl Scheduler {
                     spawn.link,
                     spawn.monitor,
                     admission,
+                    trace_roles.as_ref().zip(trace_arguments.as_ref()),
                 ) {
                     Ok(_) => Ok(()),
                     Err(crate::resident_store::SelectedDistSpawnAdmissionFailure::SystemLimit(
                         admission,
                     )) => {
-                        commit_selected_inbound_dist_spawn_rejection(
-                            self.kernel.state_mut(),
+                        match self.kernel.commit_selected_inbound_dist_spawn_rejection(
                             admission,
                             peer_node.clone(),
                             from.clone(),
                             request_id.clone(),
                             Atom::known("system_limit"),
-                        );
+                            trace_roles.as_ref(),
+                        ) {
+                            Ok(()) => {}
+                            Err(
+                                crate::process_kernel::SelectedInboundExitRoleBuildFailure::Retry,
+                            ) => return Err(event),
+                            Err(
+                                crate::process_kernel::SelectedInboundExitRoleBuildFailure::Fatal,
+                            ) => {
+                                tracing::error!(target: "dreamvm_sched::distribution",
+                                    "inbound spawn refusal failed after trace qualification");
+                                return Ok(());
+                            }
+                        }
                         Ok(())
                     }
                     Err(crate::resident_store::SelectedDistSpawnAdmissionFailure::Fatal) => {
@@ -12477,6 +12514,7 @@ impl Scheduler {
                 error_reason,
                 link,
                 monitor,
+                trace_token,
             } => {
                 if match self.forward_dist_event_to_owner(&event, to) {
                     Ok(forwarded) => forwarded,

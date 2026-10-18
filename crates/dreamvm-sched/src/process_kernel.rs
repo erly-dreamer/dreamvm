@@ -6021,8 +6021,10 @@ impl ResidentCallbackContext<'_, '_> {
         link: bool,
         monitor: bool,
         reply: dreamvm_process::SelectedDistSpawnReplyAdmission,
+        trace: Option<(&SelectedInboundDistSpawnTraceRoles, &OwnedTerm)>,
+        vm: Option<&dreamvm_bif_erlang::VmRegistries>,
     ) -> Result<DreamPid, crate::resident_store::SelectedDistSpawnAdmissionFailure> {
-        match &mut self.residents {
+        let (child, trace_events) = match &mut self.residents {
             ResidentAccess::Current(lease) => lease.admit_selected_dist_spawn_child(
                 self.state,
                 opts,
@@ -6034,6 +6036,8 @@ impl ResidentCallbackContext<'_, '_> {
                 link,
                 monitor,
                 reply,
+                trace,
+                vm,
             ),
             ResidentAccess::Unleased(store) => store.admit_selected_dist_spawn_child(
                 self.state,
@@ -6046,8 +6050,17 @@ impl ResidentCallbackContext<'_, '_> {
                 link,
                 monitor,
                 reply,
+                trace,
+                vm,
             ),
+        }?;
+        if let Some(events) = trace_events
+            && let Err(incident) = publish_selected_relationship_trace(self, None, events)
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+            return Err(crate::resident_store::SelectedDistSpawnAdmissionFailure::Fatal);
         }
+        Ok(child)
     }
 
     /// Assemble the resident callbacks this context answers `ResidentOps` with.
@@ -68746,10 +68759,8 @@ impl ProcessKernel {
         );
         let option_incident = retire_selected_send_values(options);
         match (request, option_incident) {
-            (Ok(request), None) => Ok(SelectedInboundDistSpawnTraceRoles {
-                request,
-                label,
-                metadata: dreamvm_process::ResidentSeqTraceMetadata::new_unadmitted(
+            (Ok(request), None) => {
+                let mut metadata = dreamvm_process::ResidentSeqTraceMetadata::new_unadmitted(
                     previous,
                     current,
                     send,
@@ -68759,8 +68770,14 @@ impl ProcessKernel {
                     monotonic,
                     strict_monotonic,
                     sender,
-                ),
-            }),
+                );
+                metadata.admit_destination(&self.state.seq_trace_generation());
+                Ok(SelectedInboundDistSpawnTraceRoles {
+                    request,
+                    label,
+                    metadata,
+                })
+            }
             (request, incident) => {
                 let retry = matches!(
                     request,
@@ -101016,6 +101033,74 @@ impl ProcessKernel {
         self.with_resident_owner(|owner| owner.install_pending_trap_recovering(pid, future))
     }
 
+    /// Commit one reply-producing refusal with its original node-attributed
+    /// trace events prepared before the existing reply-seat publication.
+    #[cfg(feature = "beam")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_selected_inbound_dist_spawn_rejection(
+        &mut self,
+        admission: dreamvm_process::SelectedDistSpawnReplyAdmission,
+        peer_node: erly_symbols::NodeName,
+        parent: DreamPid,
+        reference: DreamRef,
+        reason: erly_symbols::Atom,
+        trace: Option<&SelectedInboundDistSpawnTraceRoles>,
+    ) -> Result<(), SelectedInboundExitRoleBuildFailure> {
+        use SelectedInboundExitRoleBuildFailure as Failure;
+        let prepared = if let Some(trace) = trace {
+            let Some(vm) = self.vm_registries.as_deref() else {
+                return Err(Failure::Fatal);
+            };
+            let receiver =
+                dreamvm_resources::SeqTraceSender::Node(self.state.identity_domain().node_atom());
+            match prepare_selected_inbound_dist_spawn_trace(
+                &mut self.state,
+                vm,
+                trace,
+                receiver,
+                &parent,
+                &reference,
+                Err(&reason),
+                None,
+            ) {
+                Ok(prepared) => Some(prepared),
+                Err(dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation) => {
+                    return Err(Failure::Retry);
+                }
+                Err(_) => return Err(Failure::Fatal),
+            }
+        } else {
+            None
+        };
+        let (events, trace_token) = match prepared {
+            Some(prepared) => (Some(prepared.events), Some(prepared.reply_token)),
+            None => (None, None),
+        };
+        let reply = admission.fill(dreamvm_process::PendingDistSpawnReply {
+            peer_node,
+            to: parent,
+            request_id: reference,
+            result: None,
+            error_reason: reason,
+            link_setup: false,
+            monitor_setup: false,
+            trace_token,
+        });
+        self.state.commit_selected_dist_spawn_reply(reply);
+        if let Some(events) = events {
+            let incident = self
+                .with_resident_owner(|owner| {
+                    publish_selected_relationship_trace(owner, None, events)
+                })
+                .err();
+            if let Some(incident) = incident {
+                crate::host_attachment::retire_panic_contained(incident);
+                return Err(Failure::Fatal);
+            }
+        }
+        Ok(())
+    }
+
     /// Publish one configured inbound distributed-spawn child and its
     /// allocation-complete reply seat through the same owner transaction.
     #[cfg(feature = "beam")]
@@ -101031,7 +101116,9 @@ impl ProcessKernel {
         link: bool,
         monitor: bool,
         reply: dreamvm_process::SelectedDistSpawnReplyAdmission,
+        trace: Option<(&SelectedInboundDistSpawnTraceRoles, &OwnedTerm)>,
     ) -> Result<DreamPid, crate::resident_store::SelectedDistSpawnAdmissionFailure> {
+        let vm = self.vm_registries.clone();
         self.with_resident_owner(|owner| {
             owner.admit_selected_dist_spawn_child(
                 opts,
@@ -101043,6 +101130,8 @@ impl ProcessKernel {
                 link,
                 monitor,
                 reply,
+                trace,
+                vm.as_deref(),
             )
         })
     }
