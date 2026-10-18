@@ -6929,6 +6929,10 @@ it until a later Task scan. Active callee control remains separate from parked
 caller custody. Both move with the complete stopped Task owner. Directory
 growth is fallible and proportional to admitted nested frames; no readiness,
 callee-generation or root authority is cached there.
+Native return searches parked caller controls newest-first with the exact
+invocation and owner predicate, then removes only the matching control. This
+preserves out-of-order identity matching while prioritizing ordinary nested
+returns.
 
 The generated external-caller retirement cell uses the existing locked
 `triomphe` implementation's safe fallible shared allocation. Ordinary
