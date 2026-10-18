@@ -27,6 +27,14 @@ project an independently owned `OwnedTerm` after releasing it. Snapshot and
 `info/0` cursors likewise retain one coherent version for bounded work.
 Separate VM identity domains cannot share table publication.
 
+Compound lookup results currently lose their persistent literal-area
+provenance when the interpreter imports the returned `OwnedTerm`. Repeated
+lookups can produce distinct map and binary headers and charge the binary to
+the caller's heap. OTP returns the original table-owned value directly.
+Preserving that immutable origin through process import remains unfinished;
+the fresh list and pair containers of `get/0` must remain distinct from their
+table-owned values. See the [parity register](../reference/otp-parity-gaps.md).
+
 Every Cargo composition uses this table authority. The crate has no heap
 migration feature or alternate callback and Store implementation.
 
