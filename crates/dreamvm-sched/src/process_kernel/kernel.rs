@@ -8,4 +8,5 @@ mod port;
 mod publish;
 mod residents;
 mod rust_host;
+mod spawn;
 mod test_hooks;
