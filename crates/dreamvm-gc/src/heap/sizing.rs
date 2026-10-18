@@ -582,7 +582,7 @@ pub(super) fn adjust_after_fullsweep(
         // grows with ~2x headroom so a still-growing live set runs minor GCs
         // between fullsweeps instead of escalating to a major almost every slot.
         // Unmeasured against OTP's exact rule; see the doc comment above and the
-        // DEFERRED row in the parity register before changing this.
+        // max_heap_size row in the parity register before changing this.
         // `grow_to_fit` guarantees the result fits the occupancy and never drops
         // below the current limit.
         grow_to_fit(heap_size, double)
