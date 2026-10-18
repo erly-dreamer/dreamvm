@@ -241,10 +241,10 @@ impl GenServer for CpuSup {
 
     fn handle_call(
         mut state: Self::State,
-        call: Call,
+        mut call: Call,
         context: &mut Context<'_>,
     ) -> CallReply<Self::State> {
-        let request = call.request.clone();
+        let request = std::mem::replace(&mut call.request, EtfTerm::Nil);
         if let Ok(command) = erly_etf::decode_string(&request) {
             let load = || read_loadavg().ok();
             let reply = match command.as_str() {
@@ -525,10 +525,10 @@ impl GenServer for DiskSup {
 
     fn handle_call(
         mut state: Self::State,
-        call: Call,
+        mut call: Call,
         context: &mut Context<'_>,
     ) -> CallReply<Self::State> {
-        let request = call.request.clone();
+        let request = std::mem::replace(&mut call.request, EtfTerm::Nil);
         let reply = match &request {
             EtfTerm::Atom(value) if value.as_str() == "get_disk_data" => {
                 if state.collecting {
@@ -824,10 +824,10 @@ impl GenServer for MemSup {
 
     fn handle_call(
         mut state: Self::State,
-        call: Call,
+        mut call: Call,
         context: &mut Context<'_>,
     ) -> CallReply<Self::State> {
-        let request = call.request.clone();
+        let request = std::mem::replace(&mut call.request, EtfTerm::Nil);
         let reply = match &request {
             EtfTerm::Atom(value) if value.as_str() == "get_memory_data" => {
                 if let Some(value) = state.cached.clone() {
