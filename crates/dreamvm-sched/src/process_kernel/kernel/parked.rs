@@ -2143,6 +2143,9 @@ impl ProcessKernel {
         pid: &DreamPid,
         port_table: Option<&dreamvm_port::PortTable>,
     ) -> Result<bool, SelectedIntrospectTargetBuildFailure> {
+        if self.gc_source_is_frozen(pid) {
+            return Err(SelectedIntrospectTargetBuildFailure::Retry);
+        }
         use dreamvm_gc::{
             ProcessDetachedTermBuildFailure,
             ProcessRegionOwnedTermTermBuildPreparationFailure as ImportPreparationFailure,
@@ -2585,326 +2588,310 @@ impl ProcessKernel {
         })
     }
 
-    /// Collect one parked selected BEAM process under its exact resident and
-    /// interpreter root inventory.
+    /// Drive the original parked system collection, including trace refusal.
     #[cfg(feature = "beam")]
     pub(crate) fn collect_parked_beam_process(
         &mut self,
         pid: &DreamPid,
         mode: dreamvm_process::GcRequest,
+        port_table: &mut dreamvm_port::PortTable,
     ) -> Result<Option<ParkedBeamGcOutcome>, TasklessGcBlock> {
-        let gc_accounting = Arc::clone(&self.gc_accounting);
-        let (state, residents, absence) = self.split_resident_gc_owner(pid)?;
-        let Some(mut lease) = residents
-            .lease_pid(pid)
-            .expect("parked BEAM GC observes coherent resident authority")
-        else {
-            return Ok(None);
-        };
-        lease
-            .prevalidate_gc_root_scope()
-            .map_err(|_| TasklessGcBlock::NotBeam)?;
-        let state_roots = state.gc_root_authorities();
-        let term_lease = state.term_domain_lease();
-        let native_owner = TaskNativeOwnerAuthority { absence };
-        let prepared_replies = lease
-            .with_active_beam(|scope| {
-                let (task, mut heap_scope, store, mut resident) = scope.into_parts();
-                let pending = resident
-                    .process()
-                    .prepare_selected_pending_system_gc()
-                    .ok()?;
-                if pending.is_empty() {
-                    return Some((pending, Vec::new()));
-                }
-                let mut routes = Vec::new();
-                routes.try_reserve_exact(pending.len()).ok()?;
-                for request in &pending {
-                    routes.push(
-                        state
-                            .prepare_resident_delivery_route(&request.requester)
-                            .ok()?,
-                    );
-                }
-                let mut roots = Vec::new();
-                roots.try_reserve_exact(pending.len()).ok()?;
-                roots.extend(pending.iter().map(|request| request.request_id));
-                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                let root_plan =
-                    RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent, task.parked_apply_task());
-                let root_authorities = BeamResidentRootAuthorities {
-                    state: state.gc_root_authorities(),
-                    store,
-                };
-                let mut task_roots = task.split_gc_roots();
-                let scope = RootScope::split_running(
-                    resident.process_mut(),
-                    &mut task_roots,
-                    TaskNativeOwnerAuthority { absence: native_owner.absence.reborrow() },
-                    x_extent,
-                    y_extent,
-                    root_authorities,
-                );
-                let inventory = RunningRootInventory::new(scope, root_plan);
-                let ids = heap_scope
-                    .detach_owned_term_cohort(term_lease, &roots)
-                    .ok()?;
-                #[allow(
-                    clippy::drop_non_drop,
-                    reason = "the complete lexical root proof ends before its resident owners resume access"
-                )]
-                drop(inventory);
-                let mut ids = ids.into_terms();
-                let mut deliveries = Vec::new();
-                deliveries.try_reserve_exact(pending.len()).ok()?;
-                for (request, route) in pending.iter().zip(routes) {
-                    let id = ids.next()?;
-                    if let Some(route) = route {
-                        deliveries.push(
-                            route
-                                .prepare_system_task_reply(id, &request.kind, true)
-                                .ok()?,
-                        );
-                    }
-                }
-                if ids.next().is_some() {
-                    return None;
-                }
-                Some((pending, deliveries))
-            })
-            .map_err(|_| TasklessGcBlock::NotBeam)?;
-        let Some((mut pending, deliveries)) = prepared_replies else {
-            lease
-                .restore_origin()
-                .expect("parked GC reply refusal restores membership");
-            return Ok(None);
-        };
-        let collected = lease
-            .with_active_beam(|scope| {
-                let (task, mut heap_scope, store, mut resident) = scope.into_parts();
-                let requested_mode = resident.process_mut().take_gc_request()?;
-                let before = heap_scope.observation();
-                let min_heap_size = resident.process().flags.min_heap_size;
-                let message_queue_data_off_heap =
-                    resident.process().flags.message_queue_data_off_heap;
-                let current_stack_words = task.interp.stack_words;
-                let reserved_young_words =
-                    current_stack_words.saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
-                debug_assert_eq!(requested_mode, mode);
-                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                let root_plan = RootCountPlan::running(
-                    resident.process(),
-                    &task.interp,
-                    x_extent,
-                    y_extent,
-                    task.parked_apply_task(),
-                );
-                let root_authorities = BeamResidentRootAuthorities {
-                    state: state_roots,
-                    store,
-                };
-                let lexical_authority =
-                    task.interp.current_dispatch_literal_semantic_authority()?;
-                let mut task = task.split_gc_roots();
-                let scope = RootScope::split_running(
-                    resident.process_mut(),
-                    &mut task,
-                    native_owner,
-                    x_extent,
-                    y_extent,
-                    root_authorities,
-                );
-                let inventory = RunningRootInventory::new(scope, root_plan);
-                let stopped_heap_words = heap_scope.collection_heap_words();
-                let minor_old_space_exhausted = dreamvm_gc::minor_collection_exceeds_old_space(
-                    stopped_heap_words,
-                    before.max_heap_old_limit,
-                );
-                let kind = match requested_mode {
-                    dreamvm_process::GcRequest::Minor
-                        if !before.minor_escalates && !minor_old_space_exhausted =>
-                    {
-                        dreamvm_term::RegionSetCollectionKind::Minor
-                    }
-                    dreamvm_process::GcRequest::Minor => {
-                        dreamvm_term::RegionSetCollectionKind::Full
-                    }
-                    dreamvm_process::GcRequest::Major => {
-                        dreamvm_term::RegionSetCollectionKind::Full
-                    }
-                };
-                let mut retained_zero_roots = None;
-                let commit = match lexical_authority.consume(|capability| {
-                    heap_scope.collect_with_region_root_inventory_and_max_heap_semantics_lexical(
-                        term_lease,
-                        &capability,
-                        kind,
-                        min_heap_size,
-                        dreamvm_gc::ProcessRegionCollectionCapacity::new(
-                            reserved_young_words,
-                            reserved_young_words,
-                            0,
-                        ),
-                        |admission| {
-                            let inventory = inventory.admit(admission)?;
-                            let excluded_roots = message_queue_data_off_heap
-                                .then(|| inventory.selected_mailbox_root_range());
-                            let (roots, zero_roots, post_collection) =
-                                inventory.into_process_region_collection_parts();
-                            retained_zero_roots = Some(zero_roots);
-                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
-                                roots,
-                                post_collection,
-                                excluded_roots,
-                            ))
-                        },
-                    )
-                }) {
-                    Ok(commit) => commit,
-                    Err(_) => {
-                        resident.process_mut().request_gc(requested_mode);
+        use crate::run_loop::{PendingGc, PendingSystemTaskGc, PendingSystemTaskGcPhase as Phase};
+        let vm = self.vm_registries.clone();
+        // Allocate the original continuation seat before admitting any edge.
+        if !self
+            .with_beam_task(pid, |task| task.pending_post_dispatch_gc.is_some())
+            .unwrap_or(false)
+        {
+            let mut values = Vec::new();
+            if values.try_reserve_exact(1).is_err() || values.capacity() != 1 {
+                return Ok(None);
+            }
+            values.push(None);
+            let mut seat: crate::run_loop::GcRetrySeat = values
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| panic!("one admitted GC seat"));
+            let (state, residents, _) = self.split_resident_gc_owner(pid)?;
+            let Some(mut lease) = residents.lease_pid(pid).expect("coherent parked GC owner")
+            else {
+                return Ok(None);
+            };
+            let initialized = lease
+                .with_active_beam(|scope| {
+                    let (task, heap, _, resident) = scope.into_parts();
+                    let process = resident.process();
+                    if process.flags.gc_request.is_none() || !process.has_pending_system_gc() {
                         return None;
                     }
-                };
-                drop(retained_zero_roots);
-                let before_fallback = if kind == dreamvm_term::RegionSetCollectionKind::Full
-                    && requested_mode == dreamvm_process::GcRequest::Minor
-                    && before.minor_gcs < before.max_minor_gcs
-                {
-                    dreamvm_gc::minor_collection_max_heap_words(
-                        commit.heap_before.young_words,
-                        commit.heap_before.young_fragment_words,
-                        commit.heap_before.young_survivor_words,
-                        before.max_heap_young_limit,
-                        before.max_heap_old_limit,
-                        min_heap_size,
-                        dreamvm_gc::ProcessRegionCollectionCapacity::new(
-                            reserved_young_words,
-                            reserved_young_words,
+                    let before = heap.observation();
+                    let kind = match mode {
+                        dreamvm_process::GcRequest::Minor
+                            if !before.minor_escalates
+                                && !dreamvm_gc::minor_collection_exceeds_old_space(
+                                    heap.collection_heap_words(),
+                                    before.max_heap_old_limit,
+                                ) =>
+                        {
+                            dreamvm_term::RegionSetCollectionKind::Minor
+                        }
+                        _ => dreamvm_term::RegionSetCollectionKind::Full,
+                    };
+                    let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                    let start_info =
+                        crate::run_loop::selected_gc_trace_info(before, task.interp.stack_words, 0);
+                    let trace = match vm.as_ref() {
+                        Some(vm) => Some(
+                            PendingSelectedGcTrace::capture(
+                                vm,
+                                pid.clone(),
+                                kind != dreamvm_term::RegionSetCollectionKind::Minor,
+                                start_info,
+                            )
+                            .ok()?,
+                        ),
+                        None => None,
+                    };
+                    let stack_guard = task
+                        .interp
+                        .stack_words
+                        .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
+                    let request = dreamvm_gc::ProcessRegionCollectionRequest {
+                        kind,
+                        min_heap_size: process.flags.min_heap_size,
+                        capacity: dreamvm_gc::ProcessRegionCollectionCapacity::new(
+                            stack_guard,
+                            stack_guard,
                             0,
                         ),
-                    )
-                } else {
-                    0
-                };
-                let after = heap_scope.observation();
-                let excluded = commit.excluded;
-                let excluded_before = if message_queue_data_off_heap {
-                    excluded
-                        .young_heap_words_before
-                        .saturating_add(excluded.old_heap_words_before)
-                } else {
-                    0
-                };
-                let excluded_after = if message_queue_data_off_heap {
-                    excluded
-                        .young_heap_words_after
-                        .saturating_add(excluded.old_heap_words_after)
-                } else {
-                    0
-                };
-                let peak = commit
-                    .heap_before
-                    .young_words
-                    .saturating_add(commit.heap_before.old_words)
-                    .saturating_sub(excluded_before);
-                let live = commit
-                    .heap_after
-                    .young_words
-                    .saturating_add(commit.heap_after.old_words)
-                    .saturating_sub(excluded_after);
-                let logical = peak.max(live).saturating_add(reserved_young_words);
-                // Running and parked collections consume the same original
-                // block charge. Off-heap mailbox storage retains its exact
-                // exclusive-root and binary-payload subtraction.
-                let mut total = if message_queue_data_off_heap {
-                    logical.max(
-                        after.max_heap_young_limit.saturating_add(
-                            commit
-                                .heap_after
-                                .old_words
-                                .saturating_sub(excluded.old_heap_words_after),
-                        ),
-                    )
-                } else {
-                    commit.max_heap_words.max(before_fallback)
-                };
-                let flags = &resident.process().flags;
-                if flags.max_heap_size_include_shared_binaries {
-                    let excluded_binary = if message_queue_data_off_heap {
-                        excluded
-                            .young_binary_words_after
-                            .saturating_add(excluded.old_binary_words_after)
-                    } else {
-                        0
+                        max_heap: dreamvm_gc::ProcessRegionMaxHeapPolicy {
+                            limit: process.flags.max_heap_size,
+                            kill: process.flags.max_heap_size_kill,
+                            include_shared_binaries: process
+                                .flags
+                                .max_heap_size_include_shared_binaries,
+                            off_heap_mailbox: process.flags.message_queue_data_off_heap,
+                            check_minor_before_full: kind
+                                == dreamvm_term::RegionSetCollectionKind::Full
+                                && mode == dreamvm_process::GcRequest::Minor
+                                && before.minor_gcs < before.max_minor_gcs,
+                        },
                     };
-                    total = total.saturating_add(
-                        after
-                            .bin_vheap
-                            .saturating_add(after.bin_old_vheap)
-                            .saturating_sub(excluded_binary),
-                    );
-                }
-                let kill = flags
-                    .max_heap_size
-                    .is_some_and(|limit| total > limit && flags.max_heap_size_kill);
-                if let Some(limit) = flags.max_heap_size.filter(|limit| total > *limit)
-                    && flags.max_heap_size_error_logger
-                {
-                    tracing::error!(
-                        total_heap_words = total,
-                        limit_words = limit,
-                        kill,
-                        "max_heap_size limit reached"
-                    );
-                }
-                if kill {
-                    // OTP erl_process.c executes GC, marks the target exiting,
-                    // and still notifies this executed system task with true.
-                    resident.process_mut().transition_to_exiting(
-                        dreamvm_process::ExitStatusReason { is_normal: false },
-                    );
-                }
-                resident
-                    .process()
-                    .refresh_selected_pending_system_gc_after_collection(&mut pending);
-                resident
-                    .process_mut()
-                    .commit_selected_pending_system_gc(&pending);
-                let reductions = u32::try_from(commit.stats.reduction_cost()).unwrap_or(u32::MAX);
-                Some((commit.stats, reductions, commit.retirement_incident, kill))
-            })
-            .map_err(|_| TasklessGcBlock::NotBeam)?;
-        lease
-            .restore_origin()
-            .expect("parked BEAM GC restores exact resident membership");
-        let Some((stats, reductions, retirement_incident, kill)) = collected else {
-            return Ok(None);
-        };
-        // OTP erl_process.c completes scheduler_gc_proc before notifying the
-        // system task. A sibling requester must observe this collection before
-        // its successful reply, even when later publication is contained.
-        gc_accounting.record(&stats);
-        let mut context = ResidentCallbackContext {
-            state,
-            residents: ResidentAccess::Unleased(residents),
-            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
-        };
-        let mut first = if retirement_incident {
-            std::panic::catch_unwind(|| {
-                panic!("selected parked collection retired a contained destructor panic")
-            })
-            .err()
-        } else {
-            None
-        };
-        for delivery in deliveries {
-            let result =
-                dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery)
-                    .map(|_| ());
-            retain_first_panic(result, &mut first);
+                    seat[0] = Some(PendingGc::SystemTask(PendingSystemTaskGc {
+                        requested_mode: mode,
+                        start_info,
+                        generation: resident.directory_generation(),
+                        x_extent,
+                        y_extent,
+                        trace,
+                        phase: Some(Phase::Start(request)),
+                    }));
+                    task.pending_post_dispatch_gc = Some(seat);
+                    Some(())
+                })
+                .map_err(|_| TasklessGcBlock::NotBeam)?;
+            lease
+                .restore_origin()
+                .expect("GC purpose restores original membership");
+            let _ = state;
+            if initialized.is_none() {
+                return Ok(None);
+            }
         }
-        Ok(Some((reductions, kill, first)))
+        // Each successful iteration consumes an original phase; publication
+        // refusal keeps that exact phase and its accepted route cursor.
+        loop {
+            if let Some(result) = self.advance_pending_gc_start_trace(pid, port_table) {
+                match result {
+                    Err(()) => return Ok(None),
+                    Ok((_, Err(incident))) => return Ok(Some((0, false, Some(incident)))),
+                    Ok((_, Ok(()))) => {}
+                }
+            }
+            let terminal = self
+                .with_beam_task(pid, |task| {
+                    let pending = task.pending_post_dispatch_gc.as_ref()?[0].as_ref()?;
+                    let PendingGc::SystemTask(pending) = pending else {
+                        return None;
+                    };
+                    match pending.phase.as_ref()? {
+                        Phase::Completed {
+                            reductions,
+                            retirement_incident,
+                        } => Some((*reductions, false, *retirement_incident)),
+                        Phase::Refused => Some((0, true, false)),
+                        _ => None,
+                    }
+                })
+                .flatten();
+            if let Some((reductions, kill, retired)) = terminal {
+                match self.complete_parked_selected_system_gc(pid)? {
+                    SelectedSystemTaskService::Retry => return Ok(None),
+                    SelectedSystemTaskService::Contained(incident) => {
+                        return Ok(Some((reductions, kill, Some(incident))));
+                    }
+                    SelectedSystemTaskService::Completed => {}
+                }
+                let _ = self.with_beam_task_mut(pid, |task| {
+                    task.pending_post_dispatch_gc.take();
+                });
+                let incident = retired.then(|| {
+                    std::panic::catch_unwind(|| {
+                        panic!("selected parked collection retired a contained destructor panic")
+                    })
+                    .unwrap_err()
+                });
+                return Ok(Some((reductions, kill, incident)));
+            }
+            let accounting = Arc::clone(&self.gc_accounting);
+            let (state, residents, absence) = self.split_resident_gc_owner(pid)?;
+            let Some(mut lease) = residents.lease_pid(pid).expect("coherent parked GC phase")
+            else {
+                return Ok(None);
+            };
+            lease
+                .prevalidate_gc_root_scope()
+                .map_err(|_| TasklessGcBlock::NotBeam)?;
+            let term_lease = state.term_domain_lease();
+            let progress = lease
+                .with_active_beam(|scope| {
+                    let (task, mut heap, store, mut resident) = scope.into_parts();
+                    let mut seat = task
+                        .pending_post_dispatch_gc
+                        .take()
+                        .expect("original GC purpose");
+                    let Some(PendingGc::SystemTask(pending)) = seat[0].as_mut() else {
+                        panic!("parked GC keeps its original system purpose");
+                    };
+                    assert_eq!(pending.generation, resident.directory_generation());
+                    let phase = pending.phase.take().expect("one original phase");
+                    let admission = match phase {
+                        Phase::Start(request) => {
+                            dreamvm_gc::ProcessRegionCollectionAdmission::Prepare(request)
+                        }
+                        Phase::Admission(admission) => admission,
+                        Phase::Max(deferred) if deferred.admission.kill => {
+                            drop(deferred);
+                            resident.process_mut().take_gc_request();
+                            pending.phase = Some(Phase::Refused);
+                            task.pending_post_dispatch_gc = Some(seat);
+                            return Some(None);
+                        }
+                        Phase::Max(deferred) => {
+                            dreamvm_gc::ProcessRegionCollectionAdmission::Resume(deferred)
+                        }
+                        _ => unreachable!("completed GC settles outside its lease"),
+                    };
+                    let root_plan = RootCountPlan::running(
+                        resident.process(),
+                        &task.interp,
+                        pending.x_extent,
+                        pending.y_extent,
+                        task.parked_apply_task(),
+                    );
+                    let Some(authority) = task.interp.current_dispatch_literal_semantic_authority()
+                    else {
+                        pending.phase = Some(Phase::Admission(admission));
+                        task.pending_post_dispatch_gc = Some(seat);
+                        return None;
+                    };
+                    let off_heap = resident.process().flags.message_queue_data_off_heap;
+                    let mut task_roots = task.split_gc_roots();
+                    let roots = RootScope::split_running(
+                        resident.process_mut(),
+                        &mut task_roots,
+                        TaskNativeOwnerAuthority { absence },
+                        pending.x_extent,
+                        pending.y_extent,
+                        BeamResidentRootAuthorities {
+                            state: state.gc_root_authorities(),
+                            store,
+                        },
+                    );
+                    let inventory = RunningRootInventory::new(roots, root_plan);
+                    let mut zero = None;
+                    let outcome = authority.consume(|capability| {
+                        heap.collect_region_roots_with_admission_lexical(
+                            term_lease,
+                            &capability,
+                            admission,
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let excluded =
+                                    off_heap.then(|| inventory.selected_mailbox_root_range());
+                                let (roots, zero_roots, post) =
+                                    inventory.into_process_region_collection_parts();
+                                zero = Some(zero_roots);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                    roots, post, excluded,
+                                ))
+                            },
+                        )
+                    });
+                    drop(zero);
+                    let stats = match outcome {
+                        Err((admission, _)) => {
+                            pending.phase = Some(Phase::Admission(admission));
+                            task.pending_post_dispatch_gc = Some(seat);
+                            return None;
+                        }
+                        Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Deferred(deferred)) => {
+                            let mut info = pending.start_info;
+                            info.values[1] =
+                                info.values[1].saturating_add(deferred.admission.extra_old_words);
+                            info.values[2] =
+                                info.values[2].saturating_add(deferred.admission.extra_young_words);
+                            if let Some(trace) = &mut pending.trace {
+                                trace.max_heap_size(info);
+                            }
+                            if resident.process().flags.max_heap_size_error_logger {
+                                tracing::error!(
+                                    total_heap_words = deferred.admission.total_words,
+                                    limit_words = deferred.admission.limit,
+                                    kill = deferred.admission.kill,
+                                    "max_heap_size limit reached"
+                                );
+                            }
+                            pending.phase = Some(Phase::Max(deferred));
+                            None
+                        }
+                        Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Completed(commit)) => {
+                            resident.process_mut().take_gc_request();
+                            let reductions =
+                                u32::try_from(commit.stats.reduction_cost()).unwrap_or(u32::MAX);
+                            if let Some(trace) = &mut pending.trace {
+                                trace.finish_collection(crate::run_loop::selected_gc_trace_info(
+                                    heap.observation(),
+                                    task.interp.stack_words,
+                                    pending.start_info.values[7]
+                                        .saturating_add(pending.start_info.values[6])
+                                        .saturating_sub(
+                                            heap.observation()
+                                                .young_len
+                                                .saturating_add(heap.observation().old_len),
+                                        ),
+                                ));
+                            }
+                            pending.phase = Some(Phase::Completed {
+                                reductions,
+                                retirement_incident: commit.retirement_incident,
+                            });
+                            Some(commit.stats)
+                        }
+                    };
+                    task.pending_post_dispatch_gc = Some(seat);
+                    Some(stats)
+                })
+                .map_err(|_| TasklessGcBlock::NotBeam)?;
+            lease
+                .restore_origin()
+                .expect("original GC phase restores membership");
+            match progress {
+                Some(Some(stats)) => accounting.record(&stats),
+                Some(None) => {}
+                None => return Ok(None),
+            }
+        }
     }
 
     /// Settle the exact root-free CPC dependency without folding a fatal exit.
@@ -2964,6 +2951,9 @@ impl ProcessKernel {
         pid: &DreamPid,
         code_server: &std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
     ) -> Result<Option<SelectedSystemCodeCheckCompletion>, TasklessGcBlock> {
+        if self.gc_source_is_frozen(pid) {
+            return Ok(None);
+        }
         let (state, residents, absence) = self.split_resident_gc_owner(pid)?;
         let Some(mut lease) = residents
             .lease_pid(pid)

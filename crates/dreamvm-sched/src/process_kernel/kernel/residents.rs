@@ -188,6 +188,19 @@ impl ProcessKernel {
         self.residents.with_beam_task_mut(pid, write).ok().flatten()
     }
 
+    /// The original admitted collection excludes heap mutation until its
+    /// phase completes or a proven terminal discards its retained marks.
+    #[cfg(feature = "beam")]
+    pub(crate) fn gc_source_is_frozen(&self, pid: &DreamPid) -> bool {
+        self.with_beam_task(pid, |task| {
+            task.pending_post_dispatch_gc
+                .as_ref()
+                .and_then(|seat| seat[0].as_ref())
+                .is_some_and(crate::run_loop::PendingGc::freezes_source)
+        })
+        .unwrap_or(false)
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn beam_task_count(&self) -> usize {
         self.residents.beam_task_count()

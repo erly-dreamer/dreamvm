@@ -410,6 +410,9 @@ impl ProcessKernel {
         &mut self,
         pid: &DreamPid,
     ) -> DeferredMessageSliceOutcome {
+        if self.gc_source_is_frozen(pid) {
+            return DeferredMessageSliceOutcome::Retry;
+        }
         let Some(kind) = self.resident_execution_kind(pid) else {
             return DeferredMessageSliceOutcome::Absent;
         };
@@ -1803,6 +1806,27 @@ impl ProcessKernel {
             &Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
         >,
     ) -> bool {
+        #[cfg(feature = "beam")]
+        if self.gc_source_is_frozen(resident_pid) {
+            let terminal = self.resident_has_staged_high_priority_signal(resident_pid)
+                || self
+                    .with_resident(resident_pid, |process| {
+                        process.has_high_priority_signal() || process.has_pending_fatal_exit()
+                    })
+                    .unwrap_or(false);
+            if !terminal {
+                return false;
+            }
+            self.with_beam_task_mut(resident_pid, |task| {
+                if let Some(pending) = task
+                    .pending_post_dispatch_gc
+                    .as_mut()
+                    .and_then(|seat| seat[0].as_mut())
+                {
+                    pending.cancel_source_for_terminal();
+                }
+            });
+        }
         // Complete admitted final release before another arm can join the
         // recipient cohort. Direct kill retains its original resource-free
         // prefix drain; paused payloads then retire with that terminal.

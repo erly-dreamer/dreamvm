@@ -602,11 +602,13 @@ pub(crate) enum PendingGc {
 }
 
 pub(crate) struct PendingSystemTaskGc {
+    pub(crate) requested_mode: dreamvm_process::GcRequest,
+    pub(crate) start_info: dreamvm_process::inbox::ResidentGcTraceInfo,
     pub(crate) generation: dreamvm_process::DirectoryGeneration,
     pub(crate) x_extent: usize,
     pub(crate) y_extent: usize,
     pub(crate) trace: Option<crate::process_kernel::PendingSelectedGcTrace>,
-    pub(crate) phase: PendingSystemTaskGcPhase,
+    pub(crate) phase: Option<PendingSystemTaskGcPhase>,
 }
 
 pub(crate) enum PendingSystemTaskGcPhase {
@@ -615,9 +617,21 @@ pub(crate) enum PendingSystemTaskGcPhase {
     Max(dreamvm_gc::ProcessRegionDeferredCollection),
     Completed { reductions: u32, retirement_incident: bool },
     Refused,
+    Cancelled,
 }
 
 impl PendingGc {
+    pub(crate) fn freezes_source(&self) -> bool {
+        matches!(self, Self::SystemTask(pending) if !matches!(pending.phase, Some(PendingSystemTaskGcPhase::Cancelled)))
+    }
+
+    pub(crate) fn cancel_source_for_terminal(&mut self) {
+        if let Self::SystemTask(pending) = self {
+            // A proven terminal owns retirement of the frozen trace. Its mark
+            // plan must end before terminal service can mutate the old heap.
+            pending.phase = Some(PendingSystemTaskGcPhase::Cancelled);
+        }
+    }
     pub(crate) fn post_dispatch(&self) -> Option<&PendingPostDispatchGc> {
         match self { Self::PostDispatch(pending) => Some(pending), Self::SystemTask(_) => None }
     }
@@ -638,7 +652,7 @@ impl PendingGc {
     pub(crate) fn has_trace(&self) -> bool {
         match self {
             Self::PostDispatch(pending) => matches!(pending.state.as_ref(), Some(PendingPostDispatchGcState::BeforeCollection { trace: Some(_), .. })),
-            Self::SystemTask(pending) => pending.trace.is_some(),
+            Self::SystemTask(pending) => pending.trace.is_some() && !matches!(pending.phase, Some(PendingSystemTaskGcPhase::Cancelled)),
         }
     }
 }
@@ -935,7 +949,7 @@ pub(crate) struct RunningGcSnapshot {
     message_queue_data_off_heap: bool,
 }
 
-fn selected_gc_trace_info(
+pub(crate) fn selected_gc_trace_info(
     heap: dreamvm_gc::ProcessHeapObservation,
     stack_words: usize,
     wordsize: usize,
@@ -6047,22 +6061,7 @@ impl Scheduler {
                         if let Some(seat) = gc_retry_seat.take() {
                             slot.pending_profile_events.restore_gc_retry_seat(seat);
                         }
-                        selected_gc_start_trace.set(
-                            task.pending_post_dispatch_gc
-                                .as_ref()
-                                .and_then(|seat| seat[0].as_ref())
-                                .and_then(PendingGc::post_dispatch)
-                                .and_then(|pending| pending.state.as_ref())
-                                .is_some_and(|state| {
-                                    matches!(
-                                        state,
-                                        PendingPostDispatchGcState::BeforeCollection {
-                                            trace: Some(_),
-                                            ..
-                                        }
-                                    )
-                                }),
-                        );
+                        selected_gc_start_trace.set(task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()).is_some_and(PendingGc::has_trace));
                         return (result, post_effect);
                     }};
                 }
@@ -6323,8 +6322,16 @@ impl Scheduler {
                         let process = active_kernel.process();
                         process.has_high_priority_signal() || process.has_pending_fatal_exit()
                     };
+                    if terminal_signal_pending && let Some(pending) = task.pending_post_dispatch_gc.as_mut().and_then(|seat| seat[0].as_mut()) {
+                        pending.cancel_source_for_terminal();
+                    }
                     running_slot.drain_high_priority_signals_before_dispatch =
                         terminal_signal_pending;
+                    if task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()).is_some_and(PendingGc::freezes_source) && !terminal_signal_pending {
+                        active_kernel.process_mut().status = ProcessStatus::Waiting;
+                        selected_system_task_retry.replace(Some(erl_pid.clone()));
+                        finish_slot!(RunResult::Waiting(erl_pid));
+                    }
                     let service_retry_pending = active_kernel.has_pending_resident_service();
                     let retained_load_binary_barrier =
                         task.interp.has_retained_load_binary_signal_barrier()
@@ -11556,19 +11563,7 @@ impl Scheduler {
                 {
                     on_load_terminal_effect.replace(Some(effect));
                 }
-                selected_gc_start_trace.set(
-                    task.pending_post_dispatch_gc
-                        .as_ref()
-                        .and_then(|seat| seat[0].as_ref())
-                        .and_then(PendingGc::post_dispatch)
-                                .and_then(|pending| pending.state.as_ref())
-                        .is_some_and(|state| {
-                            matches!(
-                                state,
-                                PendingPostDispatchGcState::BeforeCollection { trace: Some(_), .. }
-                            )
-                        }),
-                );
+                selected_gc_start_trace.set(task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()).is_some_and(PendingGc::has_trace));
                 (slot_result, post_effect)
             };
             let process_scope = process_accounting.enter();
@@ -13555,7 +13550,7 @@ mod suspended_signal_service_tests {
             );
             let outcome = sched
                 .kernel
-                .collect_parked_beam_process(&target, GcRequest::Major)
+                .collect_parked_beam_process(&target, GcRequest::Major, &mut sched.io.port_table)
                 .expect("the original parked BEAM owner admits collection")
                 .expect("the accepted system GC completes");
             assert!(!outcome.1, "this collection must not kill its target");
@@ -13592,7 +13587,7 @@ mod suspended_signal_service_tests {
             assert!(
                 sched
                     .kernel
-                    .collect_parked_beam_process(&target, GcRequest::Major)
+                    .collect_parked_beam_process(&target, GcRequest::Major, &mut sched.io.port_table)
                     .expect("the parked owner remains available")
                     .is_none()
             );

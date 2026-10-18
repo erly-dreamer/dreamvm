@@ -1837,11 +1837,13 @@ impl Scheduler {
         if pending_gc {
             let requested = self
                 .kernel
-                .with_resident(pid, |process| process.flags.gc_request)
-                .flatten();
+                .with_beam_task(pid, |task| match task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()) {
+                    Some(crate::run_loop::PendingGc::SystemTask(pending)) => Some(pending.requested_mode),
+                    _ => None,
+                }).flatten().or_else(|| self.kernel.with_resident(pid, |process| process.flags.gc_request).flatten());
             if let Some(mode) = requested {
                 let Ok(Some((gc_reductions, kill, incident))) =
-                    self.kernel.collect_parked_beam_process(pid, mode)
+                    self.kernel.collect_parked_beam_process(pid, mode, &mut self.io.port_table)
                 else {
                     return false;
                 };
@@ -2069,7 +2071,12 @@ impl Scheduler {
                 continue;
             }
             let mut trace_progress = false;
-            let mut completed = match self
+            let mut completed = if self.kernel.gc_source_is_frozen(pid)
+                && !self.kernel.resident_has_staged_high_priority_signal(pid)
+                && !self.kernel.with_resident(pid, |process| process.has_high_priority_signal() || process.has_pending_fatal_exit()).unwrap_or(false)
+            {
+                self.service_selected_parked_system_tasks(pid)
+            } else { match self
                 .kernel
                 .drain_selected_resident_staging_with_tracer_context(
                     pid,
@@ -2165,7 +2172,7 @@ impl Scheduler {
                         self.finish_drained_resident_signal_wakeup(pid, true, &mut trace_progress)
                     }
                 }
-            };
+            }};
 
             if completed
                 && matches!(
@@ -2361,6 +2368,13 @@ impl Scheduler {
         pid: &DreamPid,
         progress: &mut bool,
     ) -> ParkedFoldOutcome {
+        if self.kernel.gc_source_is_frozen(pid)
+            && !self.kernel.resident_has_staged_high_priority_signal(pid)
+            && !self.kernel.with_resident(pid, |process| process.has_high_priority_signal() || process.has_pending_fatal_exit()).unwrap_or(false)
+        {
+            if !self.service_selected_parked_system_tasks(pid) { return ParkedFoldOutcome::Yielded; }
+            if !self.kernel.resident_is_alive(pid) || self.kernel.resident_has_pending_owner_exit(pid) { return ParkedFoldOutcome::Terminated; }
+        }
         {
             // Selected signal payloads and live tokens never cross back into
             // the interpreter. The ProcessKernel owns their exact resident

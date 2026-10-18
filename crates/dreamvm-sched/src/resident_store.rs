@@ -11685,6 +11685,9 @@ impl ActiveBeamResidentScope<'_> {
         ) -> R,
     ) -> Result<Option<R>, ResidentSeatError> {
         self.with_peer_body_mut(pid, |_, peer| {
+            if matches!(&peer.execution, ResidentExecution::Active(ActiveExecution::Beam(task)) if task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()).is_some_and(crate::run_loop::PendingGc::freezes_source)) {
+                return (None, PeerDisposition::Restore);
+            }
             let stopped_stack_words = match &peer.execution {
                 ResidentExecution::Active(ActiveExecution::Beam(task)) => {
                     Some(task.interp.stack_words)
@@ -11704,8 +11707,8 @@ impl ActiveBeamResidentScope<'_> {
             let value = heap.with_term_scope(|scope| {
                 visit(process, scope, stopped_stack_words, front_publication_ready)
             });
-            (value, PeerDisposition::Restore)
-        })
+            (Some(value), PeerDisposition::Restore)
+        }).map(Option::flatten)
     }
 
     /// Complete only this send's newly nominated Action under the original peer.
@@ -11739,6 +11742,12 @@ impl ActiveBeamResidentScope<'_> {
                 .members
                 .contains(&address.slot);
         let body = peer.body_mut();
+        if matches!(&body.execution, ResidentExecution::Active(ActiveExecution::Beam(task)) if task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()).is_some_and(crate::run_loop::PendingGc::freezes_source))
+        {
+            // Drop restores the untouched peer and leaves the original Action
+            // for owned Inbox publication after the collection phase.
+            return Ok(None);
+        }
         let stopped_stack_words = match &body.execution {
             ResidentExecution::Active(ActiveExecution::Beam(task)) => Some(task.interp.stack_words),
             _ => None,

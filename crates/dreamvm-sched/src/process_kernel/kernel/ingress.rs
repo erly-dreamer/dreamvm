@@ -297,6 +297,38 @@ impl ProcessKernel {
         context: Option<&crate::selected_tracer_event::SelectedTracerEventContext>,
         scheduler_id: Option<u32>,
     ) -> ResidentStagedDrainOutcome {
+        let frozen_gc = self
+            .with_beam_task(target, |task| {
+                task.pending_post_dispatch_gc
+                    .as_ref()
+                    .and_then(|seat| seat[0].as_ref())
+                    .is_some_and(crate::run_loop::PendingGc::freezes_source)
+            })
+            .unwrap_or(false);
+        if frozen_gc {
+            let terminal = matches!(intent, ResidentStagedDrainIntent::OwnerExit)
+                || self.resident_has_staged_high_priority_signal(target)
+                || self
+                    .with_resident(target, |process| {
+                        process.has_high_priority_signal() || process.has_pending_fatal_exit()
+                    })
+                    .unwrap_or(false);
+            if !terminal {
+                return ResidentStagedDrainOutcome::Parked;
+            }
+            // The staged high-priority scalar certifies a direct kill without
+            // importing its prefix. Discard only marks now; the original
+            // terminal owner retires the same trace after its heap loan ends.
+            self.with_beam_task_mut(target, |task| {
+                if let Some(pending) = task
+                    .pending_post_dispatch_gc
+                    .as_mut()
+                    .and_then(|seat| seat[0].as_mut())
+                {
+                    pending.cancel_source_for_terminal();
+                }
+            });
+        }
         match self.service_selected_receive_trace(target, port_table, context, scheduler_id) {
             SelectedReceiveTraceService::None | SelectedReceiveTraceService::Completed => {}
             SelectedReceiveTraceService::Pending => return ResidentStagedDrainOutcome::Parked,
