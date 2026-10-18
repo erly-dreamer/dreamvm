@@ -383,7 +383,20 @@ fn decode_selected_trace_token(
                 }
                 Err(_) => return Ok(None),
             }
-            Some(domain.classify_pid(pid.clone(), None)?)
+            Some(dreamvm_resources::SeqTraceSender::Pid(
+                domain.classify_pid(pid.clone(), None)?,
+            ))
+        }
+        erly_etf::Term::Atom(node) => {
+            match atom_table.intern(node.as_str()) {
+                Ok(_) => {}
+                Err(AtomTableError::CapExceeded { .. })
+                | Err(AtomTableError::ProcessCapacityExceeded { .. }) => {
+                    return Err(DistError::AtomCapExceeded);
+                }
+                Err(_) => return Ok(None),
+            }
+            Some(dreamvm_resources::SeqTraceSender::Node(node.clone()))
         }
         _ => None,
     };

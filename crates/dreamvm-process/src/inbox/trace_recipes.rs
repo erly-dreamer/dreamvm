@@ -380,6 +380,8 @@ pub enum ResidentSendTraceTarget {
 #[doc(hidden)]
 pub enum ResidentSeqTraceSendReceiver {
     Pid(dreamvm_term::Pid),
+    /// Distributed spawn sends its synthetic request or reply to a node.
+    Node(erly_symbols::Atom),
     /// Any resolved BEAM reference identity, including a MagicRef identity.
     Alias(dreamvm_term::Ref),
     Port(dreamvm_term::Port),
@@ -622,7 +624,7 @@ pub struct ResidentSeqTraceSendRecipe {
     label: OwnedTerm,
     last_count: i64,
     serial: i64,
-    sender: dreamvm_term::Pid,
+    sender: dreamvm_resources::SeqTraceSender,
     receiver: ResidentSeqTraceSendReceiver,
     timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
 }
@@ -643,7 +645,7 @@ pub struct ResidentExitTraceRecipe {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ResidentSeqTraceEventTarget {
-    Receive(dreamvm_term::Pid),
+    Receive(dreamvm_resources::SeqTraceSender),
     Print,
 }
 
@@ -661,7 +663,7 @@ pub struct ResidentSeqTraceReceiveRecipe {
     label: OwnedTerm,
     last_count: i64,
     serial: i64,
-    sender: Option<dreamvm_term::Pid>,
+    sender: Option<dreamvm_resources::SeqTraceSender>,
     receiver: ResidentSeqTraceEventTarget,
     timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
 }
@@ -1034,7 +1036,7 @@ pub(super) type ResidentSeqTraceSendPreparedParts = (
     PreparedTermBuildPlan,
     i64,
     i64,
-    dreamvm_term::Pid,
+    dreamvm_resources::SeqTraceSender,
     ResidentSeqTraceSendReceiver,
     dreamvm_trace::message::TraceTimestampSnapshot,
 );
@@ -1054,7 +1056,7 @@ impl ResidentSeqTraceSendRecipe {
         label: OwnedTerm,
         last_count: i64,
         serial: i64,
-        sender: dreamvm_term::Pid,
+        sender: dreamvm_resources::SeqTraceSender,
         receiver: ResidentSeqTraceSendReceiver,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
@@ -1095,9 +1097,13 @@ impl ResidentSeqTraceSendRecipe {
             let last_count = builder.signed_integer(last_count)?;
             let serial = builder.signed_integer(serial)?;
             let counters = builder.tuple(&[last_count, serial])?;
-            let sender = builder.pid(sender)?;
+            let sender = match sender {
+                dreamvm_resources::SeqTraceSender::Pid(pid) => builder.pid(pid)?,
+                dreamvm_resources::SeqTraceSender::Node(node) => builder.atom(node)?,
+            };
             let receiver = match receiver {
                 ResidentSeqTraceSendReceiver::Pid(pid) => builder.pid(pid)?,
+                ResidentSeqTraceSendReceiver::Node(node) => builder.atom(node)?,
                 ResidentSeqTraceSendReceiver::Alias(alias) => builder.reference(alias)?,
                 ResidentSeqTraceSendReceiver::Port(port) => builder.port(port)?,
                 ResidentSeqTraceSendReceiver::RegisteredAtNode { name, node } => {
@@ -1165,7 +1171,7 @@ impl ResidentSeqTraceSendRecipe {
         roots: Vec<OwnedTerm>,
         last_count: i64,
         serial: i64,
-        sender: dreamvm_term::Pid,
+        sender: dreamvm_resources::SeqTraceSender,
         receiver: ResidentSeqTraceSendReceiver,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
@@ -1270,7 +1276,7 @@ pub(super) type ResidentSeqTraceReceivePreparedParts = (
     PreparedTermBuildPlan,
     i64,
     i64,
-    Option<dreamvm_term::Pid>,
+    Option<dreamvm_resources::SeqTraceSender>,
     ResidentSeqTraceEventTarget,
     dreamvm_trace::message::TraceTimestampSnapshot,
 );
@@ -1290,8 +1296,8 @@ impl ResidentSeqTraceReceiveRecipe {
         label: OwnedTerm,
         last_count: i64,
         serial: i64,
-        sender: Option<dreamvm_term::Pid>,
-        receiver: dreamvm_term::Pid,
+        sender: Option<dreamvm_resources::SeqTraceSender>,
+        receiver: impl Into<dreamvm_resources::SeqTraceSender>,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
         Self {
@@ -1301,7 +1307,7 @@ impl ResidentSeqTraceReceiveRecipe {
             last_count,
             serial,
             sender,
-            receiver: ResidentSeqTraceEventTarget::Receive(receiver),
+            receiver: ResidentSeqTraceEventTarget::Receive(receiver.into()),
             timestamp,
         }
     }
@@ -1313,7 +1319,7 @@ impl ResidentSeqTraceReceiveRecipe {
         label: OwnedTerm,
         last_count: i64,
         serial: i64,
-        sender: dreamvm_term::Pid,
+        sender: dreamvm_resources::SeqTraceSender,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
         Self {
@@ -1358,11 +1364,17 @@ impl ResidentSeqTraceReceiveRecipe {
             let serial = builder.signed_integer(serial)?;
             let counters = builder.tuple(&[last_count, serial])?;
             let sender = match plan_sender {
-                Some(sender) => builder.pid(sender)?,
+                Some(dreamvm_resources::SeqTraceSender::Pid(pid)) => builder.pid(pid)?,
+                Some(dreamvm_resources::SeqTraceSender::Node(node)) => builder.atom(node)?,
                 None => builder.atom(erly_symbols::Atom::known("undefined"))?,
             };
             let receiver = match plan_receiver {
-                ResidentSeqTraceEventTarget::Receive(receiver) => builder.pid(receiver)?,
+                ResidentSeqTraceEventTarget::Receive(dreamvm_resources::SeqTraceSender::Pid(
+                    pid,
+                )) => builder.pid(pid)?,
+                ResidentSeqTraceEventTarget::Receive(dreamvm_resources::SeqTraceSender::Node(
+                    node,
+                )) => builder.atom(node)?,
                 ResidentSeqTraceEventTarget::Print => builder.nil()?,
             };
             let message = builder.existing(
@@ -1426,7 +1438,7 @@ impl ResidentSeqTraceReceiveRecipe {
         roots: Vec<OwnedTerm>,
         last_count: i64,
         serial: i64,
-        sender: Option<dreamvm_term::Pid>,
+        sender: Option<dreamvm_resources::SeqTraceSender>,
         receiver: ResidentSeqTraceEventTarget,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {

@@ -1446,7 +1446,7 @@ pub struct SelectedProcessInfoSeqTraceSnapshot {
     pub label_pin: usize,
     pub flags: i64,
     pub serial: i64,
-    pub sender: Pid,
+    pub sender: dreamvm_resources::SeqTraceSender,
     pub last_count: i64,
 }
 

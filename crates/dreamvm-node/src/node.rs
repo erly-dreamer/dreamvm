@@ -66,7 +66,10 @@ fn owned_seq_trace_to_etf(
         scalar(flags)?,
         owned_to_etf(label)?,
         scalar(serial)?,
-        EtfTerm::Pid(sender.to_erly()),
+        match sender {
+            dreamvm_resources::SeqTraceSender::Pid(pid) => EtfTerm::Pid(pid.to_erly()),
+            dreamvm_resources::SeqTraceSender::Node(node) => EtfTerm::Atom(node),
+        },
         scalar(last_count)?,
     ]))
 }

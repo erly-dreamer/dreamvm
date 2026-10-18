@@ -2097,7 +2097,11 @@ does not defer the detach until the queue is drained.
 Sequential-trace serial state follows OTP's split representation. The
 process-local clock and last-count live in the lazy cold-state cluster and stay
 with the process on its admission scheduler; `SeqTraceToken` carries only the
-latest event/wire snapshot. A send increments the clock without moving the
+latest event/wire snapshot. Its rootless sender identity distinguishes a
+process PID from the node atom used by a refused distributed-spawn reply;
+introspection, trace recipes, and wire conversion preserve that variant. The
+arbitrary label remains under the same original roots and detached owners.
+A send increments the clock without moving the
 last-count, a receive installs the arriving snapshot unchanged while updating
 the counters beneath it, and spawn inheritance seeds both child counters from
 the inherited Serial. Clearing one process's token preserves its counters;

@@ -5422,7 +5422,10 @@ fn prepare_selected_introspect_plan(
                                     token.label_pin,
                                 )?;
                                 let serial = builder.signed_integer(token.serial)?;
-                                let sender = builder.pid(token.sender.clone())?;
+                                let sender = match &token.sender {
+                                    dreamvm_resources::SeqTraceSender::Pid(pid) => builder.pid(pid.clone())?,
+                                    dreamvm_resources::SeqTraceSender::Node(node) => builder.atom(node.clone())?,
+                                };
                                 let last_count = builder.signed_integer(token.last_count)?;
                                 builder.tuple(&[flags, label, serial, sender, last_count])?
                             }
@@ -43398,7 +43401,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         metadata.selected_flag(Flag::Timestamp),
                         metadata.selected_flag(Flag::MonotonicTimestamp),
                         metadata.selected_flag(Flag::StrictMonotonicTimestamp),
-                        Some(child.clone()),
+                        Some(child.clone().into()),
                     ),
                 )
             } else {
@@ -46127,7 +46130,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                         )?;
                         let serial = builder.signed_integer(serial_pair.1)?;
-                        let sender = builder.pid(metadata.selected_sender(owner))?;
+                        let sender = match metadata.selected_sender(owner) {
+                            dreamvm_resources::SeqTraceSender::Pid(pid) => builder.pid(pid)?,
+                            dreamvm_resources::SeqTraceSender::Node(node) => builder.atom(node)?,
+                        };
                         let previous = builder.signed_integer(serial_pair.0)?;
                         builder.tuple(&[flags, label, serial, sender, previous])?
                     }

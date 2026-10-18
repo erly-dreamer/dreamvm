@@ -323,7 +323,7 @@ pub fn prepare_selected_print_event(
             label,
             last_count,
             serial,
-            sender.clone(),
+            sender.clone().into(),
             timestamp,
         )
         .with_generation(generation),

@@ -227,7 +227,7 @@ pub struct ResidentSeqTraceMetadata {
     timestamp: bool,
     monotonic_timestamp: bool,
     strict_monotonic_timestamp: bool,
-    sender: Option<dreamvm_term::Pid>,
+    sender: Option<dreamvm_resources::SeqTraceSender>,
 }
 
 /// Exact sequence-token purpose for a scheduler-owned mailbox insertion.
@@ -264,7 +264,7 @@ impl ResidentSeqTraceMetadata {
         timestamp: bool,
         monotonic_timestamp: bool,
         strict_monotonic_timestamp: bool,
-        sender: Option<dreamvm_term::Pid>,
+        sender: Option<dreamvm_resources::SeqTraceSender>,
     ) -> Self {
         Self {
             generation: None,
@@ -295,7 +295,7 @@ impl ResidentSeqTraceMetadata {
             timestamp: false,
             monotonic_timestamp: false,
             strict_monotonic_timestamp: false,
-            sender: Some(sender),
+            sender: Some(sender.into()),
         }
     }
 
@@ -356,7 +356,7 @@ impl ResidentSeqTraceMetadata {
         reply.serial_curr = seq_trace_serial_from_counter(
             seq_trace_counter_from_serial(self.serial_curr).wrapping_add(1),
         );
-        reply.sender = Some(child);
+        reply.sender = Some(child.into());
         reply
     }
 
@@ -375,8 +375,8 @@ impl ResidentSeqTraceMetadata {
 
     /// Read the token sender, using the exact current owner for a fresh token.
     #[doc(hidden)]
-    pub fn selected_sender(&self, owner: &dreamvm_term::Pid) -> dreamvm_term::Pid {
-        self.sender.clone().unwrap_or_else(|| owner.clone())
+    pub fn selected_sender(&self, owner: &dreamvm_term::Pid) -> dreamvm_resources::SeqTraceSender {
+        self.sender.clone().unwrap_or_else(|| owner.clone().into())
     }
 
     pub(crate) fn generation_stamp(
@@ -451,7 +451,7 @@ impl ResidentSeqTraceMetadata {
         let _: &bool = timestamp;
         let _: &bool = monotonic_timestamp;
         let _: &bool = strict_monotonic_timestamp;
-        let _: &Option<dreamvm_term::Pid> = sender;
+        let _: &Option<dreamvm_resources::SeqTraceSender> = sender;
     }
 
     /// Serial installed in the receiver's process-local trace counters.
@@ -459,7 +459,10 @@ impl ResidentSeqTraceMetadata {
         seq_trace_counter_from_serial(self.serial_curr)
     }
 
-    fn into_wire_parts(self, owner: dreamvm_term::Pid) -> (i64, i64, dreamvm_term::Pid, i64) {
+    fn into_wire_parts(
+        self,
+        owner: dreamvm_term::Pid,
+    ) -> (i64, i64, dreamvm_resources::SeqTraceSender, i64) {
         let ts_bits = (if self.timestamp { 0x08 } else { 0 })
             | (if self.strict_monotonic_timestamp {
                 0x10
@@ -474,12 +477,14 @@ impl ResidentSeqTraceMetadata {
         (
             flags,
             self.serial_curr,
-            self.sender.unwrap_or(owner),
+            self.sender.unwrap_or_else(|| owner.into()),
             self.serial_prev,
         )
     }
 
-    fn into_receive_event_parts(self) -> (i64, i64, Option<dreamvm_term::Pid>, i64) {
+    fn into_receive_event_parts(
+        self,
+    ) -> (i64, i64, Option<dreamvm_resources::SeqTraceSender>, i64) {
         let ts_bits = (if self.timestamp { 0x08 } else { 0 })
             | (if self.strict_monotonic_timestamp {
                 0x10
@@ -497,7 +502,7 @@ impl ResidentSeqTraceMetadata {
     pub(crate) fn selected_introspect_parts(
         &self,
         owner: dreamvm_term::Pid,
-    ) -> (i64, i64, dreamvm_term::Pid, i64) {
+    ) -> (i64, i64, dreamvm_resources::SeqTraceSender, i64) {
         let ts_bits = (if self.timestamp { 0x08 } else { 0 })
             | (if self.strict_monotonic_timestamp {
                 0x10
@@ -512,7 +517,7 @@ impl ResidentSeqTraceMetadata {
         (
             flags,
             self.serial_curr,
-            self.sender.clone().unwrap_or(owner),
+            self.sender.clone().unwrap_or_else(|| owner.into()),
             self.serial_prev,
         )
     }
@@ -555,7 +560,7 @@ impl OwnedSeqTraceToken {
         label: OwnedTerm,
         serial_prev: i64,
         serial_curr: i64,
-        sender: Option<dreamvm_term::Pid>,
+        sender: Option<dreamvm_resources::SeqTraceSender>,
         send: bool,
     ) -> Self {
         Self {
@@ -580,7 +585,7 @@ impl OwnedSeqTraceToken {
     pub fn into_wire_parts(
         self,
         owner: dreamvm_term::Pid,
-    ) -> (OwnedTerm, i64, i64, dreamvm_term::Pid, i64) {
+    ) -> (OwnedTerm, i64, i64, dreamvm_resources::SeqTraceSender, i64) {
         let Self { label, metadata } = self;
         let (flags, serial, sender, last_count) = metadata.into_wire_parts(owner);
         (label, flags, serial, sender, last_count)
@@ -591,7 +596,15 @@ impl OwnedSeqTraceToken {
     /// Unlike the distribution wire form, a missing sender stays absent so
     /// the destination builder can emit OTP's `undefined` atom.
     #[doc(hidden)]
-    pub fn into_receive_event_parts(self) -> (OwnedTerm, i64, i64, Option<dreamvm_term::Pid>, i64) {
+    pub fn into_receive_event_parts(
+        self,
+    ) -> (
+        OwnedTerm,
+        i64,
+        i64,
+        Option<dreamvm_resources::SeqTraceSender>,
+        i64,
+    ) {
         let Self { label, metadata } = self;
         let (flags, serial, sender, last_count) = metadata.into_receive_event_parts();
         (label, flags, serial, sender, last_count)
@@ -605,7 +618,7 @@ impl OwnedSeqTraceToken {
     #[doc(hidden)]
     pub fn try_into_send_event_parts(
         self,
-    ) -> Result<(OwnedTerm, i64, i64, dreamvm_term::Pid, i64), Self> {
+    ) -> Result<(OwnedTerm, i64, i64, dreamvm_resources::SeqTraceSender, i64), Self> {
         if self.metadata.sender.is_none() {
             return Err(self);
         }
@@ -809,7 +822,7 @@ impl ResidentSeqTraceToken {
     pub(crate) fn advance_for_send(&mut self, sender: dreamvm_term::Pid, clock: u64, lastcnt: u64) {
         self.metadata.serial_curr = seq_trace_serial_from_counter(clock);
         self.metadata.serial_prev = seq_trace_serial_from_counter(lastcnt);
-        self.metadata.sender = Some(sender);
+        self.metadata.sender = Some(sender.into());
     }
 
     pub(crate) fn fanout_parts(&self) -> (ExecutionWord, ResidentSeqTraceMetadata) {

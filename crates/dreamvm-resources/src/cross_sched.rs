@@ -129,6 +129,23 @@ impl StagedToken {
     }
 }
 
+/// Rootless sender identity carried by OTP's sequential-trace token.
+///
+/// Ordinary sends name their process. A refused distributed spawn replies on
+/// behalf of the receiving node, so its token retains the node atom instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SeqTraceSender {
+    Pid(Pid),
+    Node(Atom),
+}
+
+impl From<Pid> for SeqTraceSender {
+    fn from(pid: Pid) -> Self {
+        Self::Pid(pid)
+    }
+}
+
 /// Typed selected sequence-trace token with a compiled inbound ETF label.
 #[derive(Debug, Clone)]
 #[doc(hidden)]
@@ -142,7 +159,7 @@ pub struct SelectedEtfSeqTraceToken {
     timestamp: bool,
     monotonic_timestamp: bool,
     strict_monotonic_timestamp: bool,
-    sender: Option<Pid>,
+    sender: Option<SeqTraceSender>,
 }
 
 /// Selected inbound distribution exit reason before destination materialization.
@@ -262,7 +279,7 @@ impl SelectedEtfSeqTraceToken {
         timestamp: bool,
         monotonic_timestamp: bool,
         strict_monotonic_timestamp: bool,
-        sender: Option<Pid>,
+        sender: Option<SeqTraceSender>,
     ) -> Self {
         Self {
             label,
@@ -293,7 +310,7 @@ impl SelectedEtfSeqTraceToken {
         bool,
         bool,
         bool,
-        Option<Pid>,
+        Option<SeqTraceSender>,
     ) {
         (
             self.label,
@@ -332,7 +349,7 @@ pub struct OwnedSeqTraceToken {
     timestamp: bool,
     monotonic_timestamp: bool,
     strict_monotonic_timestamp: bool,
-    sender: Option<Pid>,
+    sender: Option<SeqTraceSender>,
 }
 
 impl OwnedSeqTraceToken {
@@ -349,7 +366,7 @@ impl OwnedSeqTraceToken {
         timestamp: bool,
         monotonic_timestamp: bool,
         strict_monotonic_timestamp: bool,
-        sender: Option<Pid>,
+        sender: Option<SeqTraceSender>,
     ) -> Self {
         Self {
             label,
@@ -386,7 +403,7 @@ impl OwnedSeqTraceToken {
         bool,
         bool,
         bool,
-        Option<Pid>,
+        Option<SeqTraceSender>,
     ) {
         (
             self.label,
@@ -424,7 +441,7 @@ impl OwnedSeqTraceToken {
         let _: &bool = timestamp;
         let _: &bool = monotonic_timestamp;
         let _: &bool = strict_monotonic_timestamp;
-        let _: &Option<Pid> = sender;
+        let _: &Option<SeqTraceSender> = sender;
     }
 }
 

@@ -107,7 +107,7 @@ struct SelectedSeqTokenParts {
     label: OwnedTerm,
     flags: i64,
     serial: i64,
-    sender: DreamPid,
+    sender: dreamvm_resources::SeqTraceSender,
     last_count: i64,
 }
 
@@ -2159,12 +2159,15 @@ fn write_selected_dist_pid(pid: &erly_symbols::Pid, out: &mut Vec<u8>) -> Option
 fn selected_dist_token_envelope(
     token: SelectedSeqTokenParts,
 ) -> Result<SelectedSeqTokenEnvelope, SelectedSeqTokenParts> {
-    let sender = token.sender.to_erly();
+    let sender_len = match &token.sender {
+        dreamvm_resources::SeqTraceSender::Pid(pid) => selected_dist_pid_wire_len(&pid.to_erly()),
+        dreamvm_resources::SeqTraceSender::Node(node) => selected_dist_atom_wire_len(node),
+    };
     let Some(prefix_len) = 2usize.checked_add(selected_dist_i64_wire_len(token.flags)) else {
         return Err(token);
     };
     let Some(suffix_len) = selected_dist_i64_wire_len(token.serial)
-        .checked_add(selected_dist_pid_wire_len(&sender).unwrap_or(usize::MAX))
+        .checked_add(sender_len.unwrap_or(usize::MAX))
         .and_then(|len| len.checked_add(selected_dist_i64_wire_len(token.last_count)))
     else {
         return Err(token);
@@ -2179,7 +2182,15 @@ fn selected_dist_token_envelope(
     prefix.extend_from_slice(&[104, 5]);
     write_selected_dist_i64(token.flags, &mut prefix);
     write_selected_dist_i64(token.serial, &mut suffix);
-    if write_selected_dist_pid(&sender, &mut suffix).is_none() {
+    let written = match &token.sender {
+        dreamvm_resources::SeqTraceSender::Pid(pid) => {
+            write_selected_dist_pid(&pid.to_erly(), &mut suffix)
+        }
+        dreamvm_resources::SeqTraceSender::Node(node) => {
+            write_selected_dist_atom(node, &mut suffix)
+        }
+    };
+    if written.is_none() {
         return Err(token);
     }
     write_selected_dist_i64(token.last_count, &mut suffix);
