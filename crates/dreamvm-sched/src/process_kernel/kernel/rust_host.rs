@@ -2515,7 +2515,7 @@ impl ProcessKernel {
         let transaction = lease.with_rust_host_gc_scope(key,
                 |process,
                  mut heap_scope,
-                 mut store_roots|
+                 _store_roots|
                  -> Result<
                     Option<(
                         dreamvm_process::PreparedResidentSignalDelivery,

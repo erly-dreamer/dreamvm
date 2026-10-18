@@ -1955,7 +1955,7 @@ impl ProcessKernel {
         let transaction = lease.with_taskless_gc_scope(
                 |process,
                  mut heap_scope,
-                 store_roots|
+                 _store_roots|
                  -> Result<
                     Option<(
                         dreamvm_process::PreparedResidentSignalDelivery,

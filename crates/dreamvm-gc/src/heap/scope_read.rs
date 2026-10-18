@@ -356,7 +356,8 @@ impl ProcessTermScope<'_> {
     /// Capture one lexical resident value for this call's terminal build.
     ///
     /// The returned pin is opaque, move-only, and accepted only by
-    /// [`Self::prepare_term_build_with_pins`] against this exact owner state.
+    /// [`Self::prepare_term_build_with_pins`] or
+    /// [`Self::build_detached_reply_with_pins`] against this exact owner state.
     ///
     /// # Errors
     ///
