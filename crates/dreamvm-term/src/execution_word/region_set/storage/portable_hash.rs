@@ -284,50 +284,6 @@ const _: () = {
     assert_send::<RegionSetPortableHashSessionTransfer>();
 };
 
-impl RegionSetPortableHashSession {
-    /// Preserve the complete hash transaction; refusal retains its source.
-    #[doc(hidden)]
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal preserves exact portable hash progress"
-    )]
-    pub fn prepare_owner_transfer(
-        self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        RegionSetPortableHashSessionTransfer,
-        (RegionSetSemanticWorkspaceTransferRejection, Self),
-    > {
-        let storage = match self.prepare_owner_transfer_storage(owner, lease) {
-            Ok(storage) => storage,
-            Err(rejection) => return Err((rejection, self)),
-        };
-        Ok(self.into_prepared_owner_transfer(storage))
-    }
-}
-
-impl RegionSetPortableHashSessionTransfer {
-    /// Preserve the complete hash transaction; refusal retains its source.
-    #[doc(hidden)]
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal preserves exact portable hash progress"
-    )]
-    pub fn restore_owner_transfer(
-        self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<RegionSetPortableHashSession, (RegionSetSemanticWorkspaceTransferRejection, Self)>
-    {
-        let storage = match self.prepare_owner_restore_storage(owner, lease) {
-            Ok(storage) => storage,
-            Err(rejection) => return Err((rejection, self)),
-        };
-        Ok(self.into_prepared_owner_restore(storage))
-    }
-}
-
 /// Scalar coordinates for one already-inventoried portable-hash semantic
 /// root. The caller uses these only to join the placeholder to its complete
 /// process root inventory; no resident word or owner capability escapes.

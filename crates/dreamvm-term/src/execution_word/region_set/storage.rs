@@ -4461,28 +4461,6 @@ fn validate_semantic_transfer_identity(
 }
 
 impl PreparedLexicalSemanticWorkspace {
-    /// Withdraw exact semantic progress after admitting all carrier storage.
-    /// Refusal returns the original workspace without consuming any pin.
-    #[doc(hidden)]
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal preserves exact semantic progress"
-    )]
-    pub fn prepare_owner_transfer(
-        self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        PreparedLexicalSemanticWorkspaceTransfer,
-        (RegionSetSemanticWorkspaceTransferRejection, Self),
-    > {
-        let values = match self.transfer_storage(owner, lease) {
-            Ok(values) => values,
-            Err(rejection) => return Err((rejection, self)),
-        };
-        Ok(self.into_prepared_transfer(values))
-    }
-
     fn transfer_storage(
         &self,
         owner: &RegionSetOwner,
@@ -4614,26 +4592,6 @@ impl PreparedLexicalSemanticWorkspace {
 }
 
 impl PreparedLexicalSemanticWorkspaceTransfer {
-    /// Recover exact progress after the original heap has been seated.
-    /// Refusal preserves the entire inert carrier for an unchanged retry.
-    #[doc(hidden)]
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal preserves exact semantic custody"
-    )]
-    pub fn restore_owner_transfer(
-        self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<PreparedLexicalSemanticWorkspace, (RegionSetSemanticWorkspaceTransferRejection, Self)>
-    {
-        let values = match self.transfer_storage(owner, lease) {
-            Ok(values) => values,
-            Err(rejection) => return Err((rejection, self)),
-        };
-        Ok(self.into_prepared_transfer(values))
-    }
-
     fn transfer_storage(
         &self,
         owner: &RegionSetOwner,
@@ -4815,52 +4773,6 @@ const _: () = {
     const fn assert_send<T: Send>() {}
     assert_send::<PreparedGetMapElementsSelectionBatchTransfer>();
 };
-
-impl PreparedGetMapElementsSelectionBatch {
-    /// Preserve the completed cohort; refusal retains every original pin.
-    #[doc(hidden)]
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal preserves the complete selection"
-    )]
-    pub fn prepare_owner_transfer(
-        self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        PreparedGetMapElementsSelectionBatchTransfer,
-        (RegionSetSemanticWorkspaceTransferRejection, Self),
-    > {
-        let storage = match self.prepare_owner_transfer_storage(owner, lease) {
-            Ok(storage) => storage,
-            Err(rejection) => return Err((rejection, self)),
-        };
-        Ok(self.into_prepared_owner_transfer(storage))
-    }
-}
-
-impl PreparedGetMapElementsSelectionBatchTransfer {
-    /// Preserve the completed cohort; refusal retains every original pin.
-    #[doc(hidden)]
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal preserves the complete selection"
-    )]
-    pub fn restore_owner_transfer(
-        self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        PreparedGetMapElementsSelectionBatch,
-        (RegionSetSemanticWorkspaceTransferRejection, Self),
-    > {
-        let storage = match self.prepare_owner_restore_storage(owner, lease) {
-            Ok(storage) => storage,
-            Err(rejection) => return Err((rejection, self)),
-        };
-        Ok(self.into_prepared_owner_restore(storage))
-    }
-}
 
 /// Publication-bound semantic plan retained for one selected map update.
 ///
@@ -5294,27 +5206,6 @@ struct CandidateSemanticTransferScratch<V, S> {
 }
 
 impl PreparedMapUpdateCandidateSemanticWorkspace {
-    /// Preserve exact candidate progress; refusal retains the complete source.
-    #[doc(hidden)]
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal preserves exact candidate progress"
-    )]
-    pub fn prepare_owner_transfer(
-        self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        PreparedMapUpdateCandidateSemanticWorkspaceTransfer,
-        (RegionSetSemanticWorkspaceTransferRejection, Self),
-    > {
-        let scratch = match self.transfer_storage(owner, lease) {
-            Ok(scratch) => scratch,
-            Err(rejection) => return Err((rejection, self)),
-        };
-        Ok(self.into_prepared_transfer(scratch))
-    }
-
     fn transfer_storage(
         &self,
         owner: &RegionSetOwner,
@@ -5458,27 +5349,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
 }
 
 impl PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
-    /// Preserve exact candidate progress; refusal retains the complete source.
-    #[doc(hidden)]
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal preserves exact candidate progress"
-    )]
-    pub fn restore_owner_transfer(
-        self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        PreparedMapUpdateCandidateSemanticWorkspace,
-        (RegionSetSemanticWorkspaceTransferRejection, Self),
-    > {
-        let scratch = match self.transfer_storage(owner, lease) {
-            Ok(scratch) => scratch,
-            Err(rejection) => return Err((rejection, self)),
-        };
-        Ok(self.into_prepared_transfer(scratch))
-    }
-
     fn transfer_storage(
         &self,
         owner: &RegionSetOwner,
@@ -54353,52 +54223,6 @@ const _: () = {
     const fn assert_send<T: Send>() {}
     assert_send::<RegionSetFragmentDetachSessionTransfer>();
 };
-
-impl RegionSetFragmentDetachSession {
-    /// Preserve exact roots, charged traversal, Hybrid progress and source owners.
-    /// Refusal returns the complete original transaction.
-    #[doc(hidden)]
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal preserves the complete detach transaction"
-    )]
-    pub fn prepare_owner_transfer(
-        self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        RegionSetFragmentDetachSessionTransfer,
-        (RegionSetSemanticWorkspaceTransferRejection, Self),
-    > {
-        let storage = match self.prepare_owner_transfer_storage(owner, lease) {
-            Ok(storage) => storage,
-            Err(rejection) => return Err((rejection, self)),
-        };
-        Ok(self.into_prepared_owner_transfer(storage))
-    }
-}
-
-impl RegionSetFragmentDetachSessionTransfer {
-    /// Preserve exact roots, charged traversal, Hybrid progress and source owners.
-    /// Refusal returns the complete original transaction.
-    #[doc(hidden)]
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal preserves the complete detach transaction"
-    )]
-    pub fn restore_owner_transfer(
-        self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<RegionSetFragmentDetachSession, (RegionSetSemanticWorkspaceTransferRejection, Self)>
-    {
-        let storage = match self.prepare_owner_restore_storage(owner, lease) {
-            Ok(storage) => storage,
-            Err(rejection) => return Err((rejection, self)),
-        };
-        Ok(self.into_prepared_owner_restore(storage))
-    }
-}
 
 /// Immutable sources withdrawn from a cancelled detach transaction.
 /// No execution word, heap coordinate or resumable session is retained.

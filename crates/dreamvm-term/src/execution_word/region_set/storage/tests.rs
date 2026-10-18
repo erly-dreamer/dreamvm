@@ -28497,6 +28497,50 @@ fn term_build_recipe_transfer_preserves_storage_and_qualified_root_roles() {
     owner.close();
 }
 
+/// Withdraw a workspace in one step; refusal returns the intact source.
+#[allow(
+    clippy::result_large_err,
+    reason = "refusal preserves exact semantic progress"
+)]
+fn withdraw_semantic_workspace(
+    workspace: PreparedLexicalSemanticWorkspace,
+    owner: &RegionSetOwner,
+    lease: &SchedulerTermLease,
+) -> Result<
+    PreparedLexicalSemanticWorkspaceTransfer,
+    (
+        RegionSetSemanticWorkspaceTransferRejection,
+        PreparedLexicalSemanticWorkspace,
+    ),
+> {
+    match workspace.prepare_owner_transfer_storage(owner, lease) {
+        Ok(storage) => Ok(workspace.into_prepared_owner_transfer(storage)),
+        Err(rejection) => Err((rejection, workspace)),
+    }
+}
+
+/// Rejoin a workspace in one step; refusal returns the intact custody.
+#[allow(
+    clippy::result_large_err,
+    reason = "refusal preserves exact semantic custody"
+)]
+fn rejoin_semantic_workspace(
+    transfer: PreparedLexicalSemanticWorkspaceTransfer,
+    owner: &RegionSetOwner,
+    lease: &SchedulerTermLease,
+) -> Result<
+    PreparedLexicalSemanticWorkspace,
+    (
+        RegionSetSemanticWorkspaceTransferRejection,
+        PreparedLexicalSemanticWorkspaceTransfer,
+    ),
+> {
+    match transfer.prepare_owner_restore_storage(owner, lease) {
+        Ok(storage) => Ok(transfer.into_prepared_owner_restore(storage)),
+        Err(rejection) => Err((rejection, transfer)),
+    }
+}
+
 #[test]
 fn semantic_workspace_transfer_preserves_selection_and_foreign_refusal() {
     let domain = Domain::new();
@@ -28513,7 +28557,7 @@ fn semantic_workspace_transfer_preserves_selection_and_foreign_refusal() {
     });
     operation_only.hash_returned = Some(991);
     let (rejection, operation_only) =
-        match operation_only.prepare_owner_transfer(&sibling, &domain.lease) {
+        match withdraw_semantic_workspace(operation_only, &sibling, &domain.lease) {
             Err(failure) => failure,
             Ok(_) => panic!("operation publication must qualify without a selection"),
         };
@@ -28524,11 +28568,10 @@ fn semantic_workspace_transfer_preserves_selection_and_foreign_refusal() {
         )
     ));
     assert_eq!(operation_only.hash_returned, Some(991));
-    let operation_transfer = operation_only
-        .prepare_owner_transfer(&owner, &domain.lease)
+    let operation_transfer = withdraw_semantic_workspace(operation_only, &owner, &domain.lease)
         .unwrap_or_else(|(rejection, _)| panic!("operation transfer retry: {rejection:?}"));
     let (rejection, operation_transfer) =
-        match operation_transfer.restore_owner_transfer(&sibling, &domain.lease) {
+        match rejoin_semantic_workspace(operation_transfer, &sibling, &domain.lease) {
             Err(failure) => failure,
             Ok(_) => panic!("operation publication must rejoin its original heap"),
         };
@@ -28538,8 +28581,7 @@ fn semantic_workspace_transfer_preserves_selection_and_foreign_refusal() {
             RegionRootValidationRejection::OwnerGenerationMismatch { .. }
         )
     ));
-    let operation_only = operation_transfer
-        .restore_owner_transfer(&owner, &domain.lease)
+    let operation_only = rejoin_semantic_workspace(operation_transfer, &owner, &domain.lease)
         .unwrap_or_else(|(rejection, _)| panic!("operation restore retry: {rejection:?}"));
     assert_eq!(operation_only.hash_returned, Some(991));
     assert!(operation_only.get_map_elements.is_none());
@@ -28573,7 +28615,7 @@ fn semantic_workspace_transfer_preserves_selection_and_foreign_refusal() {
         .unwrap();
     let inverse_values = inverse.0.as_ptr();
     let transfer = workspace.into_prepared_owner_transfer(forward);
-    let (rejection, transfer) = match transfer.restore_owner_transfer(&sibling, &domain.lease) {
+    let (rejection, transfer) = match rejoin_semantic_workspace(transfer, &sibling, &domain.lease) {
         Err(failure) => failure,
         Ok(_) => panic!("foreign owner cannot restore semantic custody"),
     };
@@ -28593,14 +28635,12 @@ fn semantic_workspace_transfer_preserves_selection_and_foreign_refusal() {
         inverse_values
     );
     assert_eq!(workspace.hash_returned, Some(71));
-    let transfer = workspace
-        .prepare_owner_transfer(&owner, &domain.lease)
+    let transfer = withdraw_semantic_workspace(workspace, &owner, &domain.lease)
         .unwrap_or_else(|(rejection, _)| panic!("semantic transfer after rollback: {rejection:?}"));
     sibling.close();
     let lease = domain.owner.acquire_scheduler_lease().unwrap();
     let owner = std::thread::spawn(move || {
-        let workspace = transfer
-            .restore_owner_transfer(&owner, &lease)
+        let workspace = rejoin_semantic_workspace(transfer, &owner, &lease)
             .unwrap_or_else(|(rejection, _)| panic!("semantic restore: {rejection:?}"));
         assert_eq!(
             workspace.instruction_barrier,
