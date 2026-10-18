@@ -2287,6 +2287,22 @@ pub struct RegionSetPortableHashSessionOwnerRestoreStorage(
     >,
 );
 
+#[cfg(test)]
+impl RegionSetPortableHashSessionOwnerRestoreStorage {
+    pub(super) fn frames_pointer_for_test(&self) -> *const () {
+        self.0.frames.as_ptr().cast()
+    }
+
+    pub(super) fn workspaces_for_test(
+        &self,
+    ) -> &[CandidateSemanticTransferScratch<
+        PreparedGetMapElementsValueSelection,
+        PreparedMapUpdateHybridSchedule,
+    >] {
+        &self.0.workspaces
+    }
+}
+
 impl RegionSetPortableHashSession {
     fn prepare_hash_storage<F, V, S>(
         &self,

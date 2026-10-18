@@ -28630,6 +28630,785 @@ fn semantic_workspace_transfer_preserves_selection_and_foreign_refusal() {
     owner.close();
 }
 
+fn custody_selection(
+    owner: &RegionSetOwner,
+    lease: &SchedulerTermLease,
+    word: ExecutionWord,
+    qualification: &Arc<()>,
+) -> PreparedGetMapElementsSelectionState {
+    let pin = owner
+        .with_owner_term_ref(word, |value| value.pin().unwrap())
+        .unwrap();
+    PreparedGetMapElementsSelectionState {
+        expected: 2,
+        identity: Some(owner.root_scan_identity(lease).unwrap()),
+        qualification: Some(Arc::clone(qualification)),
+        matches: Vec::new(),
+        values: vec![PreparedGetMapElementsValueSelection::Resident(pin)],
+    }
+}
+
+fn custody_hybrid_schedule(parent_role: usize) -> PreparedMapUpdateHybridSchedule {
+    PreparedMapUpdateHybridSchedule {
+        parent_role,
+        requester: PreparedMapUpdateSemanticTaskTarget::Main,
+        version: PreparedMapUpdateHybridVersion {
+            store: Weak::new(),
+            plan: Weak::new(),
+            overlay: PreparedMapUpdateHybridOverlayVersion::Detached,
+            base_len: 0,
+            overlay_len: 0,
+            logical_len: 0,
+        },
+        entries: Vec::new(),
+        state: PreparedMapUpdateHybridScheduleState::ReadyOrdered,
+        mode: PreparedMapUpdateHybridScheduleMode::Ordered,
+        bindings: PersistentSemanticPlanBindingSession::new(),
+        order_semantic: PreparedLexicalSemanticWorkspace::new(),
+    }
+}
+
+/// A candidate workspace whose main and Hybrid-order lexical workspaces each
+/// hold one resident pin.
+fn custody_candidate_workspace(
+    owner: &RegionSetOwner,
+    lease: &SchedulerTermLease,
+    word: ExecutionWord,
+    qualification: &Arc<()>,
+    hybrid_schedules: usize,
+) -> PreparedMapUpdateCandidateSemanticWorkspace {
+    let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+    workspace.receipt_update_generation = Some(3);
+    workspace.candidate = Some(7);
+    workspace.resident_publication = Some(owner.root_scan_identity(lease).unwrap());
+    workspace.semantic.hash_returned = Some(71);
+    workspace.semantic.get_map_elements =
+        Some(custody_selection(owner, lease, word, qualification));
+    for index in 0..hybrid_schedules {
+        let mut schedule = custody_hybrid_schedule(11 + index);
+        schedule.order_semantic.hash_returned = Some(72 + index as u64);
+        schedule.order_semantic.get_map_elements =
+            Some(custody_selection(owner, lease, word, qualification));
+        workspace.hybrid_schedules.push(schedule);
+        workspace.hybrid_schedule_indices.insert(11 + index, index);
+    }
+    workspace
+}
+
+fn assert_foreign_owner_refusal<T>(result: Result<T, RegionSetSemanticWorkspaceTransferRejection>) {
+    assert!(matches!(
+        result.err(),
+        Some(RegionSetSemanticWorkspaceTransferRejection::Root(
+            RegionRootValidationRejection::OwnerGenerationMismatch { .. }
+        ))
+    ));
+}
+
+fn assert_restored_candidate_workspace(
+    workspace: &PreparedMapUpdateCandidateSemanticWorkspace,
+    owner: &RegionSetOwner,
+    word: ExecutionWord,
+    qualification: &Arc<()>,
+) {
+    assert_eq!(workspace.receipt_update_generation, Some(3));
+    assert_eq!(workspace.candidate, Some(7));
+    assert_eq!(workspace.semantic.hash_returned, Some(71));
+    assert_eq!(workspace.hybrid_schedules.len(), 1);
+    assert_eq!(workspace.hybrid_schedules[0].parent_role, 11);
+    assert_eq!(workspace.hybrid_schedule_indices.get(&11), Some(&0));
+    assert_eq!(
+        workspace.hybrid_schedules[0].order_semantic.hash_returned,
+        Some(72)
+    );
+    for selection in [
+        workspace.semantic.get_map_elements.as_ref().unwrap(),
+        workspace.hybrid_schedules[0]
+            .order_semantic
+            .get_map_elements
+            .as_ref()
+            .unwrap(),
+    ] {
+        assert!(Arc::ptr_eq(
+            selection.qualification.as_ref().unwrap(),
+            qualification
+        ));
+        assert_eq!(selection.values.len(), 1);
+        let PreparedGetMapElementsValueSelection::Resident(pin) = &selection.values[0] else {
+            panic!("original selected pin must survive");
+        };
+        owner
+            .with_owner_pinned_term_ref_pair(pin, word, |left, right| {
+                assert!(left.exact_equal(&right).unwrap());
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn candidate_workspace_custody_refuses_foreign_owner_and_round_trips_across_threads() {
+    let domain = Domain::new();
+    let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+    let sibling = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let word = external_word(1);
+    let qualification = Arc::new(());
+    let workspace = custody_candidate_workspace(&owner, &domain.lease, word, &qualification, 1);
+
+    assert_foreign_owner_refusal(workspace.prepare_owner_transfer_storage(&sibling, &domain.lease));
+    assert_foreign_owner_refusal(workspace.prepare_owner_rollback_storage(&sibling, &domain.lease));
+    assert_eq!(
+        workspace.candidate,
+        Some(7),
+        "refusal leaves the source intact"
+    );
+
+    let forward = workspace
+        .prepare_owner_transfer_storage(&owner, &domain.lease)
+        .unwrap();
+    let inverse = workspace
+        .prepare_owner_rollback_storage(&owner, &domain.lease)
+        .unwrap();
+    let inverse_buffers = candidate_storage_buffers(&inverse);
+    let transfer = workspace.into_prepared_owner_transfer(forward);
+    assert_foreign_owner_refusal(transfer.prepare_owner_restore_storage(&sibling, &domain.lease));
+    transfer
+        .validate_owner_restore(&owner, &domain.lease)
+        .unwrap();
+    let restored = transfer.into_prepared_owner_restore(inverse);
+    assert_eq!(
+        candidate_workspace_buffers(&restored),
+        inverse_buffers,
+        "rollback reuses the preadmitted inverse buffers"
+    );
+    assert_restored_candidate_workspace(&restored, &owner, word, &qualification);
+
+    let forward = restored
+        .prepare_owner_transfer_storage(&owner, &domain.lease)
+        .unwrap();
+    let transfer = restored.into_prepared_owner_transfer(forward);
+    sibling.close();
+    let lease = domain.owner.acquire_scheduler_lease().unwrap();
+    let owner = std::thread::spawn(move || {
+        let inverse = transfer
+            .prepare_owner_restore_storage(&owner, &lease)
+            .unwrap();
+        let restored = transfer.into_prepared_owner_restore(inverse);
+        assert_restored_candidate_workspace(&restored, &owner, word, &qualification);
+        drop(restored);
+        owner
+    })
+    .join()
+    .unwrap();
+    owner.close();
+}
+
+#[test]
+fn candidate_workspace_custody_storage_must_match_the_converted_source() {
+    let domain = Domain::new();
+    let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+    let word = external_word(1);
+    let qualification = Arc::new(());
+    let two = custody_candidate_workspace(&owner, &domain.lease, word, &qualification, 2);
+    let one = custody_candidate_workspace(&owner, &domain.lease, word, &qualification, 1);
+    let storage_for_two = two
+        .prepare_owner_transfer_storage(&owner, &domain.lease)
+        .unwrap();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(one.into_prepared_owner_transfer(storage_for_two));
+    }));
+    assert!(
+        panicked.is_err(),
+        "storage sized for another source must be refused"
+    );
+    drop(two);
+    owner.close();
+}
+
+fn custody_batch(
+    owner: &RegionSetOwner,
+    lease: &SchedulerTermLease,
+    word: ExecutionWord,
+    qualification: &Arc<()>,
+    imported: usize,
+) -> PreparedGetMapElementsSelectionBatch {
+    let pin = owner
+        .with_owner_term_ref(word, |value| value.pin().unwrap())
+        .unwrap();
+    let mut values = vec![PreparedGetMapElementsValueSelection::Resident(pin)];
+    for index in 0..imported {
+        values.push(PreparedGetMapElementsValueSelection::Imported(
+            PersistentMapPairRoot::Inline(PortableImmediate::small(index as i64).unwrap()),
+        ));
+    }
+    PreparedGetMapElementsSelectionBatch {
+        identity: owner.root_scan_identity(lease).unwrap(),
+        qualification: Arc::clone(qualification),
+        values,
+    }
+}
+
+fn assert_restored_batch(
+    batch: &PreparedGetMapElementsSelectionBatch,
+    owner: &RegionSetOwner,
+    word: ExecutionWord,
+    qualification: &Arc<()>,
+) {
+    assert!(Arc::ptr_eq(&batch.qualification, qualification));
+    assert_eq!(batch.values.len(), 2);
+    let PreparedGetMapElementsValueSelection::Resident(pin) = &batch.values[0] else {
+        panic!("original selected pin must survive");
+    };
+    owner
+        .with_owner_pinned_term_ref_pair(pin, word, |left, right| {
+            assert!(left.exact_equal(&right).unwrap());
+        })
+        .unwrap();
+    assert!(matches!(
+        &batch.values[1],
+        PreparedGetMapElementsValueSelection::Imported(PersistentMapPairRoot::Inline(root))
+            if root.as_small() == Some(0)
+    ));
+}
+
+#[test]
+fn selection_batch_custody_refuses_foreign_owner_and_round_trips_across_threads() {
+    let domain = Domain::new();
+    let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+    let sibling = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let word = external_word(1);
+    let qualification = Arc::new(());
+    let batch = custody_batch(&owner, &domain.lease, word, &qualification, 1);
+
+    assert_foreign_owner_refusal(batch.prepare_owner_transfer_storage(&sibling, &domain.lease));
+    assert_foreign_owner_refusal(batch.prepare_owner_rollback_storage(&sibling, &domain.lease));
+    assert_eq!(batch.values.len(), 2, "refusal leaves the source intact");
+
+    let forward = batch
+        .prepare_owner_transfer_storage(&owner, &domain.lease)
+        .unwrap();
+    let inverse = batch
+        .prepare_owner_rollback_storage(&owner, &domain.lease)
+        .unwrap();
+    let inverse_values = inverse.0.as_ptr();
+    let transfer = batch.into_prepared_owner_transfer(forward);
+    assert_foreign_owner_refusal(transfer.prepare_owner_restore_storage(&sibling, &domain.lease));
+    transfer
+        .validate_owner_restore(&owner, &domain.lease)
+        .unwrap();
+    let restored = transfer.into_prepared_owner_restore(inverse);
+    assert_eq!(
+        restored.values.as_ptr(),
+        inverse_values,
+        "rollback reuses the preadmitted inverse buffer"
+    );
+    assert_restored_batch(&restored, &owner, word, &qualification);
+
+    let forward = restored
+        .prepare_owner_transfer_storage(&owner, &domain.lease)
+        .unwrap();
+    let transfer = restored.into_prepared_owner_transfer(forward);
+    sibling.close();
+    let lease = domain.owner.acquire_scheduler_lease().unwrap();
+    let owner = std::thread::spawn(move || {
+        let inverse = transfer
+            .prepare_owner_restore_storage(&owner, &lease)
+            .unwrap();
+        let restored = transfer.into_prepared_owner_restore(inverse);
+        assert_restored_batch(&restored, &owner, word, &qualification);
+        drop(restored);
+        owner
+    })
+    .join()
+    .unwrap();
+    owner.close();
+}
+
+#[test]
+fn selection_batch_custody_storage_must_hold_the_converted_source() {
+    let domain = Domain::new();
+    let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+    let word = external_word(1);
+    let qualification = Arc::new(());
+    let small = custody_batch(&owner, &domain.lease, word, &qualification, 0);
+    let large = custody_batch(&owner, &domain.lease, word, &qualification, 1);
+    let storage_for_small = small
+        .prepare_owner_transfer_storage(&owner, &domain.lease)
+        .unwrap();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(large.into_prepared_owner_transfer(storage_for_small));
+    }));
+    assert!(
+        panicked.is_err(),
+        "storage too small for the source must be refused"
+    );
+    drop(small);
+    owner.close();
+}
+
+fn hybrid_detach_fixture(domain: &Domain) -> (RegionSetOwner, ExecutionWord) {
+    let base = Arc::new(
+        PersistentMapStore::from_hamt_pairs_last_wins(
+            domain.vm.clone(),
+            vec![(persistent_small(2), persistent_small(20))],
+        )
+        .unwrap(),
+    );
+    let overlay_hash = base.map_update_hash_for_test(&persistent_small(1)).unwrap();
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
+                ResidentMapOriginDescriptor::new([
+                    ExecutionWord::small(1).unwrap(),
+                    ExecutionWord::small(99).unwrap(),
+                ]),
+            ))]
+            .into_boxed_slice(),
+            hamt_descriptors: vec![hybrid_hamt_descriptor_for_store_origin_hash(
+                base,
+                1,
+                1,
+                overlay_hash,
+            )]
+            .into_boxed_slice(),
+            descriptor_capacity: 2,
+        },
+    )
+    .unwrap();
+    (owner, external_word(2))
+}
+
+/// Advance a detach session one bounded step; false once it is Ready.
+fn step_fragment_detach_session_for_test(
+    owner: &mut RegionSetOwner,
+    lease: &SchedulerTermLease,
+    session: &mut RegionSetFragmentDetachSession,
+) -> bool {
+    match owner
+        .advance_fragment_root_batch_detach(lease, session)
+        .unwrap()
+    {
+        RegionSetFragmentDetachProgress::Pending { .. } => {}
+        RegionSetFragmentDetachProgress::NeedCapacity { need, .. } => owner
+            .try_reserve_fragment_root_batch_detach_capacity(session, need)
+            .unwrap(),
+        RegionSetFragmentDetachProgress::NeedResidentSemanticRoot {
+            need,
+            placeholder_prepared: false,
+            ..
+        } => owner
+            .prepare_fragment_root_batch_detach_semantic_root(session, &need)
+            .unwrap(),
+        RegionSetFragmentDetachProgress::NeedResidentSemanticRoot {
+            need,
+            placeholder_prepared: true,
+            ..
+        } => owner
+            .fulfill_fragment_root_batch_detach_semantic_root(lease, session, &need)
+            .unwrap(),
+        RegionSetFragmentDetachProgress::Ready { .. } => return false,
+        RegionSetFragmentDetachProgress::NeedEntryAllocation { .. } => {
+            panic!("the fixture never exhausts entry allocation")
+        }
+    }
+    true
+}
+
+fn start_midway_detach_session(
+    owner: &mut RegionSetOwner,
+    lease: &SchedulerTermLease,
+    root: ExecutionWord,
+) -> RegionSetFragmentDetachSession {
+    let mut session = owner
+        .start_fragment_root_batch_detach(lease, vec![root])
+        .unwrap();
+    for _ in 0..16_384 {
+        if let Some(current) = session.hybrid.current.as_mut() {
+            // Give the suspended candidate workspace a resident pin to carry.
+            current.workspace.semantic.get_map_elements =
+                Some(custody_selection(owner, lease, root, &Arc::new(())));
+            return session;
+        }
+        assert!(step_fragment_detach_session_for_test(
+            owner,
+            lease,
+            &mut session
+        ));
+    }
+    panic!("the fixture never reached a Hybrid map in progress");
+}
+
+fn detach_progress_marker(session: &RegionSetFragmentDetachSession) -> (usize, usize, usize) {
+    let current = session.hybrid.current.as_ref().unwrap();
+    (
+        session.hybrid.cursor,
+        current.hybrid_ordinal,
+        current.position,
+    )
+}
+
+#[test]
+fn detach_session_custody_refuses_foreign_owner_and_resumes_across_threads() {
+    let domain = Domain::new();
+    let (mut owner, root) = hybrid_detach_fixture(&domain);
+    let sibling = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let session = start_midway_detach_session(&mut owner, &domain.lease, root);
+    let marker = detach_progress_marker(&session);
+
+    assert_foreign_owner_refusal(session.prepare_owner_transfer_storage(&sibling, &domain.lease));
+    assert_foreign_owner_refusal(session.prepare_owner_rollback_storage(&sibling, &domain.lease));
+    assert_eq!(detach_progress_marker(&session), marker);
+
+    let forward = session
+        .prepare_owner_transfer_storage(&owner, &domain.lease)
+        .unwrap();
+    let inverse = session
+        .prepare_owner_rollback_storage(&owner, &domain.lease)
+        .unwrap();
+    let inverse_buffers = detach_storage_buffers(&inverse);
+    let transfer = session.into_prepared_owner_transfer(forward);
+    assert_foreign_owner_refusal(transfer.prepare_owner_restore_storage(&sibling, &domain.lease));
+    assert_foreign_owner_refusal(
+        transfer
+            .validate_owner_restore(&sibling, &domain.lease)
+            .map(|()| 0),
+    );
+    transfer
+        .validate_owner_restore(&owner, &domain.lease)
+        .unwrap();
+    let session = transfer.into_prepared_owner_restore(inverse);
+    assert_eq!(detach_progress_marker(&session), marker);
+    assert_eq!(
+        detach_session_buffers(&session),
+        inverse_buffers,
+        "rollback reuses the preadmitted inverse buffers"
+    );
+
+    let forward = session
+        .prepare_owner_transfer_storage(&owner, &domain.lease)
+        .unwrap();
+    let transfer = session.into_prepared_owner_transfer(forward);
+    sibling.close();
+    let lease = domain.owner.acquire_scheduler_lease().unwrap();
+    let (owner, detached) = std::thread::spawn(move || {
+        let inverse = transfer
+            .prepare_owner_restore_storage(&owner, &lease)
+            .unwrap();
+        let mut session = transfer.into_prepared_owner_restore(inverse);
+        assert_eq!(detach_progress_marker(&session), marker);
+        finish_fragment_detach_session_for_test(&mut owner, &lease, &mut session);
+        let detached = owner
+            .finish_fragment_root_batch_detach(&lease, session)
+            .unwrap();
+        (owner, detached)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        detached.report.exported_roots, 1,
+        "only the final map root is published"
+    );
+    drop(detached);
+    owner.close();
+}
+
+#[test]
+fn detach_session_custody_storage_must_match_the_converted_source() {
+    let domain = Domain::new();
+    let (mut owner, root) = hybrid_detach_fixture(&domain);
+    let midway = start_midway_detach_session(&mut owner, &domain.lease, root);
+    let fresh = owner
+        .start_fragment_root_batch_detach(&domain.lease, vec![root])
+        .unwrap();
+    assert!(fresh.hybrid.current.is_none());
+    let storage_for_midway = midway
+        .prepare_owner_transfer_storage(&owner, &domain.lease)
+        .unwrap();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(fresh.into_prepared_owner_transfer(storage_for_midway));
+    }));
+    assert!(
+        panicked.is_err(),
+        "populated storage cannot convert an empty session"
+    );
+    owner.cancel_fragment_root_batch_detach(midway);
+    owner.close();
+}
+
+fn portable_hash_fixture(domain: &Domain) -> (RegionSetOwner, ExecutionWord) {
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
+                ResidentMapOriginDescriptor::new([
+                    ExecutionWord::small(8).unwrap(),
+                    ExecutionWord::small(80).unwrap(),
+                ]),
+            ))]
+            .into_boxed_slice(),
+            hamt_descriptors: vec![hybrid_hamt_descriptor_for_origin(domain, 1, 1)]
+                .into_boxed_slice(),
+            descriptor_capacity: 2,
+        },
+    )
+    .unwrap();
+    (owner, external_word(2))
+}
+
+/// Advance a portable-hash session until `done`, returning the hash if it
+/// finished first.
+fn advance_portable_hash_until_for_test(
+    owner: &RegionSetOwner,
+    lease: &SchedulerTermLease,
+    session: &mut RegionSetPortableHashSession,
+    done: impl Fn(&RegionSetPortableHashSession) -> bool,
+) -> Option<u32> {
+    for _ in 0..32_768 {
+        if done(session) {
+            return None;
+        }
+        match owner
+            .advance_portable_hash_session(lease, session, 1)
+            .unwrap()
+        {
+            RegionSetPortableHashProgress::Pending { .. } => {}
+            RegionSetPortableHashProgress::NeedCapacity { need, .. } => {
+                session.try_reserve_capacity(need).unwrap();
+            }
+            RegionSetPortableHashProgress::NeedResidentSemanticRoot {
+                placeholder_prepared: false,
+                ..
+            } => {}
+            RegionSetPortableHashProgress::NeedResidentSemanticRoot {
+                frame,
+                need,
+                placeholder_prepared: true,
+                ..
+            } => owner
+                .fulfill_portable_hash_resident_semantic_root(lease, session, frame, &need)
+                .unwrap(),
+            RegionSetPortableHashProgress::Ready { hash, .. } => return Some(hash),
+        }
+    }
+    panic!("resident portable hash did not remain bounded");
+}
+
+fn start_midway_portable_hash_session(
+    owner: &RegionSetOwner,
+    lease: &SchedulerTermLease,
+    source: ExecutionWord,
+) -> RegionSetPortableHashSession {
+    let mut session = owner
+        .start_portable_hash_session(lease, source, RegionSetPortableHashAlgorithm::Hash2)
+        .unwrap();
+    assert!(
+        advance_portable_hash_until_for_test(owner, lease, &mut session, |session| {
+            !session.maps.is_empty()
+        })
+        .is_none(),
+        "the fixture suspends a resident map frame before finishing"
+    );
+    // Give the suspended frame a resident pin to carry.
+    session.maps[0].workspace.semantic.get_map_elements =
+        Some(custody_selection(owner, lease, source, &Arc::new(())));
+    session
+}
+
+fn portable_hash_progress_marker(
+    session: &RegionSetPortableHashSession,
+) -> (usize, usize, bool, bool) {
+    (
+        session.maps.len(),
+        session.descendants.len(),
+        session.root_count() == 0,
+        session.maps.iter().any(|frame| frame.ready),
+    )
+}
+
+#[test]
+fn portable_hash_session_custody_refuses_foreign_owner_and_resumes_across_threads() {
+    let domain = Domain::new();
+    let (owner, source) = portable_hash_fixture(&domain);
+    let sibling = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let session = start_midway_portable_hash_session(&owner, &domain.lease, source);
+    let marker = portable_hash_progress_marker(&session);
+
+    assert_foreign_owner_refusal(session.prepare_owner_transfer_storage(&sibling, &domain.lease));
+    assert_foreign_owner_refusal(session.prepare_owner_rollback_storage(&sibling, &domain.lease));
+    assert_eq!(portable_hash_progress_marker(&session), marker);
+
+    let forward = session
+        .prepare_owner_transfer_storage(&owner, &domain.lease)
+        .unwrap();
+    let inverse = session
+        .prepare_owner_rollback_storage(&owner, &domain.lease)
+        .unwrap();
+    let inverse_buffers = portable_hash_storage_buffers(&inverse);
+    let transfer = session.into_prepared_owner_transfer(forward);
+    assert_foreign_owner_refusal(transfer.prepare_owner_restore_storage(&sibling, &domain.lease));
+    assert_foreign_owner_refusal(
+        transfer
+            .validate_owner_restore(&sibling, &domain.lease)
+            .map(|()| 0),
+    );
+    transfer
+        .validate_owner_restore(&owner, &domain.lease)
+        .unwrap();
+    let session = transfer.into_prepared_owner_restore(inverse);
+    assert_eq!(portable_hash_progress_marker(&session), marker);
+    assert_eq!(
+        portable_hash_session_buffers(&session),
+        inverse_buffers,
+        "rollback reuses the preadmitted inverse buffers"
+    );
+
+    let forward = session
+        .prepare_owner_transfer_storage(&owner, &domain.lease)
+        .unwrap();
+    let transfer = session.into_prepared_owner_transfer(forward);
+    sibling.close();
+    let lease = domain.owner.acquire_scheduler_lease().unwrap();
+    let (owner, actual) = std::thread::spawn(move || {
+        let inverse = transfer
+            .prepare_owner_restore_storage(&owner, &lease)
+            .unwrap();
+        let mut session = transfer.into_prepared_owner_restore(inverse);
+        assert_eq!(portable_hash_progress_marker(&session), marker);
+        let actual = finish_resident_portable_hash_for_test(&owner, &lease, &mut session);
+        (owner, actual)
+    })
+    .join()
+    .unwrap();
+    let expected = expected_portable_hash(
+        PortableHashAlgorithm::Hash2,
+        [
+            PortableHashEvent::BeginMap { pair_count: 2 },
+            PortableHashEvent::Integer(1),
+            PortableHashEvent::Integer(10),
+            PortableHashEvent::Integer(8),
+            PortableHashEvent::Integer(80),
+            PortableHashEvent::End,
+        ],
+    );
+    assert_eq!(
+        actual, expected,
+        "the resumed hash equals an uninterrupted one"
+    );
+    owner.close();
+}
+
+#[test]
+fn portable_hash_session_custody_storage_must_match_the_converted_source() {
+    let domain = Domain::new();
+    let (owner, source) = portable_hash_fixture(&domain);
+    let midway = start_midway_portable_hash_session(&owner, &domain.lease, source);
+    let fresh = owner
+        .start_portable_hash_session(&domain.lease, source, RegionSetPortableHashAlgorithm::Hash2)
+        .unwrap();
+    let storage_for_midway = midway
+        .prepare_owner_transfer_storage(&owner, &domain.lease)
+        .unwrap();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(fresh.into_prepared_owner_transfer(storage_for_midway));
+    }));
+    assert!(
+        panicked.is_err(),
+        "storage for one map frame cannot convert zero frames"
+    );
+    drop(midway);
+    owner.close();
+}
+
+// Buffer-identity probes. Only these helpers know how the preadmitted
+// conversion storage is laid out.
+
+type CandidateBuffers = (*const (), Vec<*const ()>, *const ());
+
+fn selection_values_pointer(workspace: &PreparedLexicalSemanticWorkspace) -> *const () {
+    let empty = Vec::<PreparedGetMapElementsValueSelection>::new();
+    workspace.get_map_elements.as_ref().map_or_else(
+        || empty.as_ptr().cast(),
+        |selection| selection.values.as_ptr().cast(),
+    )
+}
+
+fn candidate_scratch_buffers<V, S>(
+    scratch: &CandidateSemanticTransferScratch<V, S>,
+) -> CandidateBuffers {
+    (
+        scratch.semantic.as_ptr().cast(),
+        scratch
+            .hybrid_semantics
+            .iter()
+            .map(|values| values.as_ptr().cast())
+            .collect(),
+        scratch.hybrid_schedules.as_ptr().cast(),
+    )
+}
+
+fn candidate_storage_buffers(
+    storage: &PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
+) -> CandidateBuffers {
+    candidate_scratch_buffers(&storage.0)
+}
+
+fn candidate_workspace_buffers(
+    workspace: &PreparedMapUpdateCandidateSemanticWorkspace,
+) -> CandidateBuffers {
+    (
+        selection_values_pointer(&workspace.semantic),
+        workspace
+            .hybrid_schedules
+            .iter()
+            .map(|schedule| selection_values_pointer(&schedule.order_semantic))
+            .collect(),
+        workspace.hybrid_schedules.as_ptr().cast(),
+    )
+}
+
+fn detach_storage_buffers(
+    storage: &RegionSetFragmentDetachSessionOwnerRestoreStorage,
+) -> Option<CandidateBuffers> {
+    storage.0.as_ref().map(candidate_storage_buffers)
+}
+
+fn detach_session_buffers(session: &RegionSetFragmentDetachSession) -> Option<CandidateBuffers> {
+    session
+        .hybrid
+        .current
+        .as_ref()
+        .map(|current| candidate_workspace_buffers(&current.workspace))
+}
+
+fn portable_hash_storage_buffers(
+    storage: &RegionSetPortableHashSessionOwnerRestoreStorage,
+) -> (*const (), Vec<CandidateBuffers>) {
+    (
+        storage.frames_pointer_for_test(),
+        storage
+            .workspaces_for_test()
+            .iter()
+            .map(candidate_scratch_buffers)
+            .collect(),
+    )
+}
+
+fn portable_hash_session_buffers(
+    session: &RegionSetPortableHashSession,
+) -> (*const (), Vec<CandidateBuffers>) {
+    (
+        session.maps.as_ptr().cast(),
+        session
+            .maps
+            .iter()
+            .map(|frame| candidate_workspace_buffers(&frame.workspace))
+            .collect(),
+    )
+}
+
 #[test]
 fn pinned_term_borrowed_custody_refuses_foreign_owner_and_preserves_source_inverse() {
     let domain = Domain::new();
