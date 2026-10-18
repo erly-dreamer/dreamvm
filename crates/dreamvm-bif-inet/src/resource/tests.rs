@@ -2270,3 +2270,124 @@ async fn queued_output_role_parks_the_original_ready_writer_until_connected() {
     .unwrap();
     assert_eq!(result, *b"x");
 }
+
+#[tokio::test]
+async fn original_output_backlog_keeps_selection_across_writer_handoff() {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use tokio::io::AsyncWrite;
+    let (old, mut old_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (next, mut next_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (current, mut current_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let socket = SocketDescriptor::new(old.as_raw_fd(), (5, 1)).unwrap();
+    let inner = SocketState::new(
+        AcceptedStream::External(socket),
+        None,
+        Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+    )
+    .unwrap()
+    .clone_inner();
+    inner
+        .socket_fd
+        .descriptor()
+        .write_integer_option(libc::SOL_SOCKET, libc::SO_SNDBUF, 4096)
+        .unwrap();
+    let mut writer = inner.write_half.lock().await;
+    let half = writer.as_mut().unwrap();
+    let bytes = [6; 4096];
+    let mut filled = 0;
+    loop {
+        match half.try_write(&bytes) {
+            Ok(n) => {
+                assert!(n > 0);
+                filled += n;
+                assert!(filled <= 1 << 20);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            result => panic!("bounded original fill: {result:?}"),
+        }
+    }
+    let mut first = PendingSocketSend::admit(Arc::clone(&inner.stats), 1).unwrap();
+    let mut second = PendingSocketSend::admit(Arc::clone(&inner.stats), 1).unwrap();
+    inner.socket_fd.replace(next.as_raw_fd(), (5, 1)).unwrap();
+    old_peer
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .unwrap();
+    let mut drained = vec![0; filled];
+    old_peer.read_exact(&mut drained).unwrap();
+    assert_eq!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            std::future::poll_fn(|cx| Pin::new(&mut *half).poll_write(cx, b"a")),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        1
+    );
+    first.written(1);
+    assert_eq!(inner.stats.pending_output_bytes(), 1);
+    // The external donor can consume its readiness independently. A cached
+    // notification is not evidence that this original event is still ready.
+    let mut refilled = 0;
+    let mut donor = &old;
+    loop {
+        match donor.write(&bytes) {
+            Ok(n) => {
+                assert!(n > 0);
+                refilled += n;
+                assert!(refilled <= 1 << 20);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            result => panic!("bounded donor refill: {result:?}"),
+        }
+    }
+    inner
+        .socket_fd
+        .replace(current.as_raw_fd(), (5, 1))
+        .unwrap();
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            std::future::poll_fn(|cx| Pin::new(&mut *half).poll_write(cx, b"b")),
+        )
+        .await
+        .is_err(),
+        "the remaining original backlog must not select a fresh current event"
+    );
+    let mut drained = vec![0; refilled];
+    old_peer.read_exact(&mut drained).unwrap();
+    assert_eq!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            std::future::poll_fn(|cx| Pin::new(&mut *half).poll_write(cx, b"b")),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        1
+    );
+    second.written(1);
+    assert_eq!(inner.stats.pending_output_bytes(), 0);
+    drop(writer);
+    attributed_send(&inner, b"c".to_vec()).await.unwrap();
+    next_peer
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .unwrap();
+    current_peer
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .unwrap();
+    let mut first_bytes = [0];
+    next_peer.read_exact(&mut first_bytes).unwrap();
+    assert_eq!(&first_bytes, b"a");
+    let mut later_bytes = [0; 2];
+    current_peer.read_exact(&mut later_bytes).unwrap();
+    assert_eq!(&later_bytes, b"bc");
+    assert_eq!(
+        inner
+            .stats
+            .send_cnt
+            .load(std::sync::atomic::Ordering::Relaxed),
+        3
+    );
+}
