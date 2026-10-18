@@ -752,3 +752,16 @@ fn linked_prim_inet_descriptor_roles_preserve_datagram_token() {
     );
     assert_eq!(verdict(&run_descriptor_fixture("datagram", true)), stock);
 }
+
+#[test]
+fn linked_prim_inet_descriptor_roles_inherit_current_accept_options() {
+    let stock = verdict(&run_descriptor_fixture("accept_options", false));
+    assert_eq!(
+        stock,
+        "ACCEPT_OPTIONS={{ok,[{mode,binary},{packet,2},{active,false}]},{ok,<<\"one\">>}}"
+    );
+    assert_eq!(
+        verdict(&run_descriptor_fixture("accept_options", true)),
+        stock
+    );
+}

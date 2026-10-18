@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0]).
+-export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -217,3 +217,17 @@ datagram(OldReady) ->
     {ok,{{127,0,0,1},SenderPort,<<"donor-stays">>}}=gen_udp:recv(Donor,0,3000),
     io:format("DATAGRAM_ROLE_~p=~0p~n",[OldReady,{Original,Later,Names,Restored}]),
     gen_udp:close(Sender),gen_udp:close(Donor).
+
+accept_options() ->
+    {ok,L}=gen_tcp:listen(0,[list,{active,true},{packet,0}]),{ok,P}=inet:port(L),
+    {ok,Ref}=prim_inet:async_accept(L,3000),
+    %% tcp_inet_copy inherits the current framing at the accepted callback.
+    %% Active is applied later by the loaded accept_opts wrapper, not by the
+    %% raw async_accept result itself.
+    ok=prim_inet:setopts(L,[{mode,binary},{packet,2}]),
+    {ok,C}=gen_tcp:connect({127,0,0,1},P,[binary,{active,false}],3000),
+    S=receive {inet_async,L,Ref,{ok,Accepted}} -> Accepted after 3000 -> error(missing_accept) end,
+    Options=prim_inet:getopts(S,[mode,packet,active]),
+    ok=gen_tcp:send(C,<<0,3,"one">>),Read=prim_inet:recv(S,0,3000),
+    io:format("ACCEPT_OPTIONS=~0p~n",[{Options,Read}]),
+    prim_inet:close(S),gen_tcp:close(C),gen_tcp:close(L).
