@@ -7413,6 +7413,16 @@ impl Scheduler {
                             match yielding_slice {
                                 Ok(crate::process_kernel::RunningYieldingSlice::Yielded) => {
                                     let elapsed = resume_start.map(|start| start.elapsed());
+                                    if task.interp.fcalls > 0 && !surrender_slot_per_yielded_slice() {
+                                        // One bounded slice is done, not the slot:
+                                        // a yielding BIF traps only when it runs
+                                        // out of reductions. Signals are serviced
+                                        // by the check at the top of this loop.
+                                        if let Some(elapsed) = elapsed {
+                                            operand_materialization_elapsed += elapsed;
+                                        }
+                                        continue;
+                                    }
                                     break (
                                         Err(InterpError::Yielded {
                                             resume_ip: task.interp.ip,
@@ -9792,7 +9802,8 @@ impl Scheduler {
                                 }
                                 // The holder has transferred every argument root to the
                                 // continuation. Resume it under this withdrawn slot;
-                                // only its own Yielded step surrenders the scheduler.
+                                // a Yielded step surrenders the scheduler only once the
+                                // reduction budget is spent.
                                 continue;
                             }
                             other => {
@@ -14246,3 +14257,27 @@ mod suspended_signal_service_tests {
 #[cfg(test)]
 #[path = "timer_park_wake_tests.rs"]
 mod timer_park_wake_tests;
+
+#[cfg(feature = "test-observability")]
+thread_local! {
+    static SURRENDER_SLOT_PER_YIELDED_SLICE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Test seam: end the slot after every yielded BIF slice, so a test can observe
+/// and interrupt the parked continuation between slices instead of only when
+/// the reduction budget is spent.
+#[cfg(feature = "test-observability")]
+pub(crate) fn set_surrender_slot_per_yielded_slice(on: bool) {
+    SURRENDER_SLOT_PER_YIELDED_SLICE.with(|flag| flag.set(on));
+}
+
+#[cfg(feature = "test-observability")]
+fn surrender_slot_per_yielded_slice() -> bool {
+    SURRENDER_SLOT_PER_YIELDED_SLICE.with(std::cell::Cell::get)
+}
+
+#[cfg(not(feature = "test-observability"))]
+const fn surrender_slot_per_yielded_slice() -> bool {
+    false
+}

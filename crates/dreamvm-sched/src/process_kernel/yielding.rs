@@ -8,6 +8,8 @@ use crate::process_kernel::*;
 // allocating after effects or during exact-owner restoration.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum RunningYieldingSlice {
+    /// One bounded slice ended and its continuation is parked again. The
+    /// scheduler resumes it in the same slot while reductions remain.
     Yielded,
     TrapInstalled,
     Complete {

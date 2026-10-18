@@ -4926,6 +4926,14 @@ impl Scheduler {
         self.kernel.test_with_rust_host_term_scope(pid, inspect)
     }
 
+    /// Make the scheduler end the slot after every yielded BIF slice on this
+    /// thread, so a test observes a parked continuation between slices.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_surrender_slot_per_yielded_slice(&self, on: bool) {
+        crate::run_loop::set_surrender_slot_per_yielded_slice(on);
+    }
+
     /// Observe whether one selected BEAM task retains a resident yielding BIF.
     ///
     /// This scalar test projection exposes neither the interpreter nor task

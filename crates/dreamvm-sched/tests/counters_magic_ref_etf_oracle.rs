@@ -615,6 +615,9 @@ fn assert_large_codec_interleaves(
     expected_tag: &str,
 ) -> EtfTerm {
     let mut scenario = Scenario::new();
+    scenario
+        .scheduler
+        .test_surrender_slot_per_yielded_slice(true);
     let observer = scenario.spawn("wait", &[]);
     let worker_args = std::iter::once(EtfTerm::Pid(observer.to_erly()))
         .chain(args)
@@ -710,6 +713,9 @@ fn assert_large_codec_survives_major_gc(
     expected_tag: &str,
 ) -> EtfTerm {
     let mut scenario = Scenario::new();
+    scenario
+        .scheduler
+        .test_surrender_slot_per_yielded_slice(true);
     let observer = scenario.spawn("wait", &[]);
     let worker_args = std::iter::once(EtfTerm::Pid(observer.to_erly()))
         .chain(args)

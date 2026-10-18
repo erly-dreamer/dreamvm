@@ -3934,6 +3934,10 @@ mod ets_slot_rank_tests;
 #[path = "process_kernel/subtract_root_tests.rs"]
 mod subtract_root_tests;
 
+#[cfg(all(test, feature = "beam"))]
+#[path = "process_kernel/yielding_slice_tests.rs"]
+mod yielding_slice_tests;
+
 #[cfg(all(
     feature = "lists-seq-admission-bench",
     target_os = "linux",

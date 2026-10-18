@@ -33,6 +33,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 )
             } else if subtract_root_tests::targets_subtract(&destination) {
                 subtract_root_tests::resume_observing_roots(continuation.as_mut(), &mut destination)
+            } else if yielding_slice_tests::targets_reverse(&destination) {
+                yielding_slice_tests::resume_reporting_no_work(
+                    continuation.as_mut(),
+                    &mut destination,
+                )
             } else {
                 #[cfg(feature = "test-observability")]
                 if bitstring_window_tests::targets_window(&destination) {
@@ -64,7 +69,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Ok(dreamvm_error::YieldingBifStep::Yielded { reductions }),
                 dreamvm_error::YieldingResumeTerminal::Active,
             ) => {
-                task.interp.charge_resident_yielding_reductions(reductions);
+                // Every slice charges at least one reduction: the scheduler
+                // continues a yielded slice inside the open slot, so a
+                // continuation that reports no work must still spend budget
+                // or it could spin the slot without end.
+                task.interp
+                    .charge_resident_yielding_reductions(reductions.max(1));
                 task.interp
                     .restore_resident_yielding_continuation(continuation)?;
                 if let Some(retry) = task.interp.take_resident_yielding_trace_admission_retry() {

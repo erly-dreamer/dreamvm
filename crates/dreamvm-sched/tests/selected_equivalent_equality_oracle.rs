@@ -403,6 +403,7 @@ fn selected_numeric_equality_preserves_small_float_precision() {
 #[test]
 fn selected_nested_hybrid_comparison_accounts_semantic_slice_receipts() {
     let (mut scheduler, owner) = scenario();
+    scheduler.test_surrender_slot_per_yielded_slice(true);
     let function = scheduler
         .atom_table()
         .intern("nested_hybrid_eq")
@@ -460,6 +461,7 @@ fn selected_nested_hybrid_comparison_accounts_semantic_slice_receipts() {
 #[test]
 fn selected_nested_hybrid_comparison_survives_collection_while_pair_is_live() {
     let (mut scheduler, owner) = scenario();
+    scheduler.test_surrender_slot_per_yielded_slice(true);
     let requester_function = scheduler
         .atom_table()
         .intern("gc_requester")
