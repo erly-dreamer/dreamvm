@@ -101361,13 +101361,12 @@ impl ProcessKernel {
         &self,
         signal: dreamvm_resources::cross_sched::CrossSchedSignal,
     ) -> bool {
-        let target = signal.target().clone();
-        if self.contains_resident(&target) {
+        if self.contains_resident(signal.target()) {
             return false;
         };
 
         {
-            let Some(home) = self.state.coordination_owner_home(&target) else {
+            let Some(home) = self.state.coordination_owner_home(signal.target()) else {
                 return false;
             };
             if self.state.cross_sched_home() == Some(home) {

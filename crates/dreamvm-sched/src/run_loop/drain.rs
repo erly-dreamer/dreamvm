@@ -2722,8 +2722,7 @@ impl Scheduler {
 
     /// Route or apply a record whose observation was just classified.
     fn route_classified_pid_signal(&mut self, routed: RoutedPidSignal, force_repost: bool) {
-        let target = routed.target().clone();
-        if self.kernel.contains_resident(&target) {
+        if self.kernel.contains_resident(routed.target()) {
             if force_repost {
                 let Some(home) = Self::resolved_route_home(routed.route()) else {
                     #[cfg(feature = "test-observability")]
