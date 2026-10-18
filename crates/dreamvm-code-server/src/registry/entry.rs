@@ -2,6 +2,7 @@
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dreamvm_loader::LoadedModuleInfo;
 use erly_symbols::Atom;
@@ -207,7 +208,15 @@ pub struct ModuleEntry {
     /// moved, never re-minted, when the generation changes slot, and
     /// dropping it retires the generation, so an entry or code server that
     /// goes away cannot leave callable authority behind.
-    pub(super) callable: Option<Arc<CallableGenerationRecord>>,
+    ///
+    /// Private so that every write goes through [`Self::set_callable`] or
+    /// [`Self::take_callable`], which advance the code server's callable epoch.
+    /// A remote-call cache keyed on that epoch is only as sound as this
+    /// property, and the compiler enforces it.
+    callable: Option<Arc<CallableGenerationRecord>>,
+    /// The owning code server's callable epoch, advanced after every write to
+    /// `callable`.
+    callable_epoch: Arc<AtomicU64>,
     /// Old generation awaiting purge, with everything bound to it.
     pub(super) old: Option<OldGeneration>,
     /// Candidate generation awaiting an `on_load` decision.
@@ -270,8 +279,9 @@ impl ModuleEntry {
         })
     }
 
-    pub(super) fn new(name: Atom) -> Self {
+    pub(super) fn new(name: Atom, callable_epoch: Arc<AtomicU64>) -> Self {
         Self {
+            callable_epoch,
             name,
             curr: None,
             info: None,
@@ -285,6 +295,29 @@ impl ModuleEntry {
             saved_old_during_on_load_purge: None,
             activation_reservation: None,
         }
+    }
+
+    /// The record that admits calls into the current generation.
+    pub(super) fn callable(&self) -> Option<&Arc<CallableGenerationRecord>> {
+        self.callable.as_ref()
+    }
+
+    /// Replace the current callable record and advance the callable epoch.
+    ///
+    /// The epoch moves after the write, under the code server's lock, so a
+    /// reader that sees the new epoch also sees the new record. A reader that
+    /// still holds the old epoch is concurrent with the change and may use the
+    /// previous generation, which OTP also allows.
+    pub(super) fn set_callable(&mut self, record: Option<Arc<CallableGenerationRecord>>) {
+        self.callable = record;
+        self.callable_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// Remove the current callable record and advance the callable epoch.
+    pub(super) fn take_callable(&mut self) -> Option<Arc<CallableGenerationRecord>> {
+        let record = self.callable.take();
+        self.callable_epoch.fetch_add(1, Ordering::Release);
+        record
     }
 
     pub(super) fn has_generation(&self) -> bool {
@@ -333,8 +366,7 @@ impl ModuleEntry {
             .take()
             .expect("demotion requires a current generation");
         let callable = self
-            .callable
-            .take()
+            .take_callable()
             .expect("a current generation carries its callable record");
         let info = self
             .info

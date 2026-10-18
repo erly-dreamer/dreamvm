@@ -618,7 +618,7 @@ impl CodeServer {
             debug_assert_eq!(candidate.callable.identity.code_server, code_server);
             debug_assert_eq!(candidate.callable.identity.generation, generation);
             debug_assert!(Arc::ptr_eq(&candidate.callable.module, &candidate.module));
-            entry.callable = Some(candidate.callable);
+            entry.set_callable(Some(candidate.callable));
             entry.curr = Some(candidate.module);
             entry.info = Some(candidate.info);
             entry.source_path = candidate.source_path;
@@ -991,10 +991,7 @@ impl CodeServer {
     ) -> Option<CallableGenerationSnapshot> {
         let entry = self.modules.get(name)?;
         let (record, lifecycle) = match generation {
-            ModuleGeneration::Current => (
-                entry.callable.as_ref()?,
-                CallableGenerationLifecycle::Current,
-            ),
+            ModuleGeneration::Current => (entry.callable()?, CallableGenerationLifecycle::Current),
             ModuleGeneration::Old => {
                 let generation = entry.old_callable()?;
                 if !generation.is_logically_resident() {

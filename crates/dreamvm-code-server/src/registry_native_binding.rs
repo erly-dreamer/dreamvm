@@ -128,8 +128,7 @@ impl CodeServer {
             .get(callable.module.module().module_name())
             .ok_or(Error::ForeignGeneration)?;
         let (generation, seal) = if entry
-            .callable
-            .as_ref()
+            .callable()
             .is_some_and(|record| Arc::ptr_eq(record, callable))
         {
             if !entry

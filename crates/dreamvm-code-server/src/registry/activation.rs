@@ -840,7 +840,9 @@ impl CodeServer {
             let entry = self
                 .modules
                 .entry(claim.module_name.clone())
-                .or_insert_with(|| ModuleEntry::new(claim.module_name.clone()));
+                .or_insert_with(|| {
+                    ModuleEntry::new(claim.module_name.clone(), Arc::clone(&self.callable_epoch))
+                });
             debug_assert!(entry.activation_reservation.is_none());
             entry.activation_reservation = Some(ModuleActivationReservation {
                 generation: claim.generation,

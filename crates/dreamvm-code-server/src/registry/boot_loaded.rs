@@ -221,7 +221,7 @@ impl CodeServer {
             || self
                 .modules
                 .get(&notice.entries[0].entry.module)
-                .and_then(|entry| entry.callable.as_ref())
+                .and_then(|entry| entry.callable())
                 .is_none_or(|callable| callable.identity.generation != notice.generation)
             || self.boot_loaded.capacity() - self.boot_loaded.len() < notice.entries.len()
         {

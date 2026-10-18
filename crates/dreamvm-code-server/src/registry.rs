@@ -192,6 +192,11 @@ pub struct CodeServer {
     /// Map from module name atom to entry (current + old + pending).
     modules: HashMap<Atom, ModuleEntry>,
 
+    /// Advanced, with release ordering, after every write to a module entry's
+    /// callable record. A cache of resolved remote calls compares it to decide
+    /// whether a remembered target can still be current.
+    callable_epoch: Arc<AtomicU64>,
+
     /// Exact VM identity and atom-admission pair for every activated
     /// generation in this registry.
     domain: CodeServerVmDomain,
@@ -367,6 +372,7 @@ impl CodeServer {
         crate::nif_interception::validate().expect("invalid link-time NIF interception registry");
         Self {
             modules: HashMap::new(),
+            callable_epoch: Arc::new(AtomicU64::new(0)),
             domain: CodeServerVmDomain {
                 identity: vm,
                 atoms,
@@ -394,6 +400,34 @@ impl CodeServer {
             boot_loaded_claim: None,
             next_boot_loaded_claim: Some(1),
         }
+    }
+
+    /// Make this server advance `epoch` instead of its own.
+    ///
+    /// The scheduler hands the server the VM's code-load epoch so one counter
+    /// answers "did the code a call resolves to change". Only valid before the
+    /// first module enters the registry, because entries clone the handle when
+    /// they are created.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a module entry already exists.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_callable_epoch(mut self, epoch: Arc<AtomicU64>) -> Self {
+        assert!(
+            self.modules.is_empty(),
+            "the callable epoch is chosen before any module is registered"
+        );
+        self.callable_epoch = epoch;
+        self
+    }
+
+    /// The epoch advanced after every change to what a module name resolves to.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn callable_epoch(&self) -> &Arc<AtomicU64> {
+        &self.callable_epoch
     }
 
     /// VM-local Rustler resource domain driven by scheduler auxiliary work.
@@ -602,7 +636,7 @@ impl CodeServer {
         let Some(entry) = self.modules.get(module) else {
             return CallableGenerationAdmission::NoModule;
         };
-        if let Some(record) = entry.callable.as_ref()
+        if let Some(record) = entry.callable()
             && record.module.module().owns_local_fun(digest)
         {
             return CallableGenerationAdmission::Callable(CallableGenerationLease {
@@ -691,7 +725,7 @@ impl CodeServer {
     /// Admit a call that resolves by MFA into the exact current generation.
     #[doc(hidden)]
     pub fn admit_current_module(&self, name: &Atom) -> Option<CallableGenerationLease> {
-        let record = self.modules.get(name)?.callable.as_ref()?;
+        let record = self.modules.get(name)?.callable()?;
         Some(CallableGenerationLease {
             record: Arc::clone(record),
         })
@@ -1012,7 +1046,7 @@ impl CodeServer {
         // The rolled-back generation retires here for the same reason a
         // rejected `on_load` retires its candidate: it was published and is
         // now being withdrawn.
-        entry.callable = None;
+        entry.set_callable(None);
         let OldGeneration {
             callable,
             info,
@@ -1023,7 +1057,7 @@ impl CodeServer {
         } = old;
         let record = callable.restore_to_current();
         entry.curr = Some(Arc::clone(&record.module));
-        entry.callable = Some(record);
+        entry.set_callable(Some(record));
         entry.info = Some(info);
         entry.source_path = source_path;
         entry.nif = nif;

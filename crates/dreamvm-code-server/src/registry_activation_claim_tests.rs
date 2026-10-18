@@ -1918,3 +1918,82 @@ fn delete_rollback_and_purge_drive_distinct_native_lifecycles() {
         Some(CommittedGenerationLifecycle::Current)
     );
 }
+
+/// Every change to what a module name resolves to advances the callable epoch,
+/// and reads do not. A cache of resolved remote calls trusts nothing else.
+#[test]
+fn callable_epoch_advances_on_every_callable_write_and_only_then() {
+    let mut harness = ActivationHarness::new();
+    let epoch = |harness: &ActivationHarness| {
+        harness
+            .server
+            .callable_epoch()
+            .load(std::sync::atomic::Ordering::Acquire)
+    };
+    let permission = |server: &mut CodeServer| {
+        let crate::CodePermissionAdmission::Acquired(permission) =
+            server.try_code_permission(crate::CodePermissionPurpose::Mutation)
+        else {
+            panic!("isolated epoch mutation")
+        };
+        permission
+    };
+    let name = atom("epoch_probe");
+
+    let start = epoch(&harness);
+    assert_eq!(
+        activate_and_commit(&mut harness, "epoch_probe", "first"),
+        LoadResult::Loaded
+    );
+    let after_first_load = epoch(&harness);
+    assert!(after_first_load > start, "first load installs a callable");
+
+    // Reads leave the epoch alone, or the cache never hits.
+    let _ = harness.server.admit_current_module(&name);
+    let _ = harness.server.is_loaded(&name);
+    assert_eq!(epoch(&harness), after_first_load);
+
+    assert_eq!(
+        activate_and_commit(&mut harness, "epoch_probe", "second"),
+        LoadResult::Upgraded
+    );
+    let after_upgrade = epoch(&harness);
+    assert!(
+        after_upgrade > after_first_load,
+        "upgrade replaces the callable"
+    );
+
+    let server = &mut harness.server;
+    let held = permission(server);
+    assert_eq!(
+        server.rollback_to_old(&held, &name),
+        Ok(RollbackResult::RolledBack)
+    );
+    held.release().expect("release rollback permission");
+    let after_rollback = epoch(&harness);
+    assert!(
+        after_rollback > after_upgrade,
+        "rollback restores the old callable"
+    );
+
+    let server = &mut harness.server;
+    let held = permission(server);
+    assert_eq!(
+        server.delete_current(&held, &name),
+        Ok(DeleteResult::Deleted)
+    );
+    held.release().expect("release delete permission");
+    let after_delete = epoch(&harness);
+    assert!(after_delete > after_rollback, "delete removes the callable");
+    assert!(harness.server.admit_current_module(&name).is_none());
+
+    harness.server.complete_old_callable_purge_for_test(&name);
+    assert_eq!(
+        activate_and_commit(&mut harness, "epoch_probe", "third"),
+        LoadResult::Loaded
+    );
+    assert!(
+        epoch(&harness) > after_delete,
+        "a load after a delete installs a callable"
+    );
+}

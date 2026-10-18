@@ -225,6 +225,17 @@ borrowed module projection and no record or registry owner.
 | abandon pending token | aborts to `Old` |
 | abandon claimed token | becomes `PurgeRetiring`; entry stays closed until live leases drain |
 
+The code server also keeps a callable epoch, a counter advanced with release
+ordering after every write to a module entry's current callable record. The
+record is private to its entry type, and the only writers are `set_callable`
+and `take_callable`, so a write that does not advance the epoch does not
+compile. A cache of resolved fully qualified calls compares the epoch it saw
+with the current one and discards its entry on any difference. Reads never
+advance it. A cache entry holds only a weak observer of the record, so it never
+keeps an old generation resident and never blocks a purge. The scheduler hands
+the server the VM's code-load epoch so one counter serves the cache and the
+generated-code guards.
+
 The exact prepare token is the sole abort, hard-claim, validation, and complete
 authority. Rollback may abort and re-promote a `PurgePending` old generation,
 but refuses `PurgeKilling`.
