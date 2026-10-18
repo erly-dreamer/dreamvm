@@ -68,7 +68,7 @@ impl DistOutbox<'_> {
     /// A node stop fails these requests with `noconnection` instead of leaving
     /// their requesters waiting for a reply that will never come.
     pub fn take_spawn_requests(&mut self) -> Vec<PendingDistSpawnRequest> {
-        self.take_category(DistOutboxClaim::take_spawn_requests)
+        self.kernel.state_mut().take_pending_dist_spawn_requests()
     }
 
     /// Claim one category and park the rest again.

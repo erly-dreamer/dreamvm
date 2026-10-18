@@ -10845,10 +10845,22 @@ impl ProcessState {
         )
     }
 
+    /// Withdraw only the unclaimed distributed-spawn requests.
+    ///
+    /// Every other parked signal keeps its queue position and stamp.
+    #[doc(hidden)]
+    pub fn take_pending_dist_spawn_requests(&mut self) -> Vec<PendingDistSpawnRequest> {
+        std::mem::take(&mut self.pending_dist_spawn_requests)
+            .into_iter()
+            .map(Stamped::into_entry)
+            .collect()
+    }
+
     /// Park the unrouted remainder of a claim back on its queues, stamps intact.
     ///
-    /// Only the test-support category takers use this, in the same exclusive
-    /// turn as the claim, so no producer can have committed in between.
+    /// Only the test-support category takers call this. They claim and restore
+    /// inside one exclusive turn, so no producer commits in between and every
+    /// restored record still precedes anything stamped later.
     #[doc(hidden)]
     pub fn restore_dist_outbox(
         &mut self,

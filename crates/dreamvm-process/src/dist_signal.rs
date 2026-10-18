@@ -122,7 +122,14 @@ macro_rules! dist_outbox_categories {
 
             fn pop(&mut self, bit: u32) -> Option<DistSignal<S, L>> {
                 match bit {
-                    $( $bit => self.$field.next().map(|stamped| DistSignal::$variant(stamped.into_entry())), )+
+                    $( $bit => self.$field.next().map(|stamped| {
+                        debug_assert_ne!(
+                            stamped.seq(),
+                            DistSignalSeq::UNSTAMPED,
+                            "a committed signal always carries its commit stamp"
+                        );
+                        DistSignal::$variant(stamped.into_entry())
+                    }), )+
                     _ => None,
                 }
             }
