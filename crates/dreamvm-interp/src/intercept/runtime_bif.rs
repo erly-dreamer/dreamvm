@@ -273,7 +273,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let ok = ctx.atom_table.existing("ok")?;
             let result = ctx.term_context?.atom_word(&ok).ok()?;
             if ctx.persistent_term_table.as_ref()?.erase_all().is_err() {
-                return Some(Err(InterpError::SystemLimit));
+                return Some(Err(self
+                    .process
+                    .request_system_limit_materialization()
+                    .unwrap_or_else(
+                        InterpError::ResidentExceptionMaterializationFailed,
+                    )));
             }
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(self.finish_intercept_value(result, is_tail));
