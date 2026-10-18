@@ -4985,3 +4985,181 @@ fn incoming_owned_message_copies_each_child_and_role_occurrence() {
     }
     sender.close();
 }
+
+#[test]
+fn copied_store_map_reuses_its_original_binary_shell() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let binary = fragments.leased_binary_root(
+        BinaryStorage::ordinary(Arc::from(vec![7; 1024])),
+        ObjectKind::Binary,
+        8192,
+        0,
+    );
+    let mut pairs = vec![(persistent_small(0), binary)];
+    pairs.extend((1..40).map(|value| (persistent_small(value), persistent_small(value))));
+    let store =
+        Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), pairs).unwrap());
+    let edge = PersistentNestedStoreEdge::from_shared(store);
+    let (fragment, _) = seal_nested_store_owned_fragment(&domain.lease, &edge).unwrap();
+    let roles = fragment.into_owned_roots().unwrap().into_terms().collect();
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        roles,
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap()
+    .with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(10_000)));
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let commit = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let mut roots = vec![commit.exported_roots[0], ExecutionWord::small(0).unwrap()];
+    for kind in [
+        RegionSetCollectionKind::Full,
+        RegionSetCollectionKind::Minor,
+    ] {
+        owner
+            .compact_stopped_roots(&domain.lease, kind, &mut roots)
+            .unwrap();
+    }
+    let qualification = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&EtfTerm::Nil)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let capability = qualification.lexical_semantic_capability();
+    for generation in [71, 72] {
+        let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+        let mut found = false;
+        for _ in 0..4096 {
+            use PreparedMapUpdateCandidateSemanticProgress as Progress;
+            match owner
+                .start_or_resume_map_update_semantic_pair(
+                    &domain.lease,
+                    generation,
+                    &mut workspace,
+                    PreparedMapUpdateResidentRootSet::new(&roots, &[]),
+                    &capability,
+                    PreparedLexicalSemanticPurpose::GetMapElements,
+                    PreparedLexicalSemanticOperandRef::Resident(roots[0]),
+                    Some(0),
+                    None,
+                    PreparedLexicalSemanticOperandRef::Resident(roots[1]),
+                    Some(1),
+                    None,
+                    64,
+                )
+                .unwrap()
+            {
+                Progress::Pending { .. } => {}
+                Progress::NeedPairCapacity { .. } => {
+                    workspace.try_reserve_pending_pair_capacity().unwrap()
+                }
+                Progress::NeedHashCapacity { .. } => {
+                    workspace.try_reserve_pending_hash_capacity().unwrap()
+                }
+                Progress::NeedBindingCapacity { .. } => {
+                    workspace.try_reserve_pending_binding_capacity().unwrap()
+                }
+                Progress::NeedResidentIdentityCapacity { .. } => workspace
+                    .try_reserve_pending_resident_identity_capacity()
+                    .unwrap(),
+                Progress::NeedHybridScheduleCapacity { .. } => workspace
+                    .try_reserve_pending_hybrid_schedule_capacity()
+                    .unwrap(),
+                Progress::NeedResidentSemanticRoot { need, .. } => {
+                    let mut child = ExecutionWord::nil();
+                    owner
+                        .fulfill_lexical_map_update_resident_semantic_root(
+                            &domain.lease,
+                            &capability,
+                            roots[need.source_role()],
+                            generation,
+                            need.source_role(),
+                            &need,
+                            &mut child,
+                        )
+                        .unwrap();
+                    let role = roots.len();
+                    roots.push(child);
+                    workspace.bind_resident_semantic_root(&need, role).unwrap();
+                }
+                Progress::RetireDuplicateResidentRoot { duplicate_role, .. } => {
+                    assert_eq!(duplicate_role + 1, roots.len());
+                    roots.pop();
+                }
+                Progress::ReadyRoutedMembership { found: matched, .. } => {
+                    found = matched;
+                    break;
+                }
+                Progress::ReadyMembership { selected, .. } => {
+                    found = selected.is_some();
+                    break;
+                }
+                other => panic!("the original map lookup returned {other:?}"),
+            }
+        }
+        assert!(found, "the original binary entry remains present");
+        let selected = owner
+            .finish_map_update_get_map_elements_selection(
+                &domain.lease,
+                generation,
+                &mut workspace,
+                PreparedMapUpdateResidentRootSet::new(&roots, &[]),
+                &capability,
+                PreparedLexicalSemanticOperandRef::Resident(roots[0]),
+                Some(0),
+                None,
+            )
+            .unwrap();
+        let selected = match owner
+            .try_install_resident_get_map_elements_selection(&domain.lease, selected)
+            .unwrap_or_else(|_| panic!("the original selected map value remains qualified"))
+        {
+            Ok(words) => words[0],
+            Err(selected) => {
+                let totals = owner.scan_binary_vheap(&roots).unwrap();
+                let commit = owner
+                    .install_get_map_elements_selection(
+                        &domain.lease,
+                        roots.len(),
+                        roots.iter().copied(),
+                        selected,
+                        |atom| {
+                            Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+                        },
+                        RegionSetFragmentInstallVHeapBase {
+                            young_binary_words: totals.young_words,
+                            old_binary_words: totals.old_words,
+                        },
+                    )
+                    .unwrap();
+                if let Some(rewritten) = commit.rewritten_existing_roots {
+                    roots.copy_from_slice(&rewritten);
+                }
+                commit.exported_roots[0]
+            }
+        };
+        assert_eq!(built_binary_snapshot(&owner, selected).0, vec![7; 1024]);
+        roots.push(selected);
+    }
+    assert_eq!(roots[roots.len() - 2], roots[roots.len() - 1]);
+    assert_eq!(
+        owner.scan_binary_vheap(&roots).unwrap(),
+        B5BinaryVHeapScan {
+            young_words: 0,
+            old_words: 128,
+            young_leases: 0,
+            old_leases: 1,
+        }
+    );
+    owner.close();
+}
