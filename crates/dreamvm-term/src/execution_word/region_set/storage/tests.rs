@@ -290,8 +290,8 @@ fn lexical_class_preserves_tuple_validation_and_expired_domain_refusal() {
         owner.with_owner_term_ref(atom_word, old_exact_probe)
     );
 
-    let unknown_atom = ExecutionWord::atom(super::super::super::MAX_ATOM_INDEX).unwrap();
-    assert!(crate::atom_registry::resolve(super::super::super::MAX_ATOM_INDEX).is_none());
+    let unknown_atom = ExecutionWord::atom(crate::execution_word::MAX_ATOM_INDEX).unwrap();
+    assert!(crate::atom_registry::resolve(crate::execution_word::MAX_ATOM_INDEX).is_none());
     assert_eq!(
         owner.owner_lexical_class(unknown_atom),
         owner.with_owner_term_ref(unknown_atom, |term| term.class())
@@ -434,7 +434,7 @@ fn b5_trace_worklist_skips_only_canonical_noop_words() {
     let mut pending = BuildVec::new_in(capture_allocator());
     let noops = [
         ExecutionWord::small(-1).unwrap(),
-        ExecutionWord::atom(super::super::super::MAX_ATOM_INDEX).unwrap(),
+        ExecutionWord::atom(crate::execution_word::MAX_ATOM_INDEX).unwrap(),
         nil_word(),
         ExecutionWord::non_value(),
     ];
@@ -444,12 +444,12 @@ fn b5_trace_worklist_skips_only_canonical_noop_words() {
     assert!(pending.is_empty());
 
     let invalid_atom = ExecutionWord::from_bits(
-        ((u64::from(super::super::super::MAX_ATOM_INDEX) + 1) << super::super::super::TAG_BITS)
-            | super::super::super::ExecutionPrimaryTag::Atom.bits(),
+        ((u64::from(crate::execution_word::MAX_ATOM_INDEX) + 1) << crate::execution_word::TAG_BITS)
+            | crate::execution_word::ExecutionPrimaryTag::Atom.bits(),
     );
     let invalid_special = ExecutionWord::from_bits(
-        (2 << super::super::super::TAG_BITS)
-            | super::super::super::ExecutionPrimaryTag::Special.bits(),
+        (2 << crate::execution_word::TAG_BITS)
+            | crate::execution_word::ExecutionPrimaryTag::Special.bits(),
     );
     let direct = ExecutionWord::direct_address(8, DirectKind::Cons).unwrap();
     let external = external_word(1);
@@ -481,8 +481,8 @@ fn b5_trace_skipping_noops_preserves_fifo_failure_order() {
     let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let source = LiveB5Source::open(&owner).unwrap();
     let invalid_atom = ExecutionWord::from_bits(
-        ((u64::from(super::super::super::MAX_ATOM_INDEX) + 1) << super::super::super::TAG_BITS)
-            | super::super::super::ExecutionPrimaryTag::Atom.bits(),
+        ((u64::from(crate::execution_word::MAX_ATOM_INDEX) + 1) << crate::execution_word::TAG_BITS)
+            | crate::execution_word::ExecutionPrimaryTag::Atom.bits(),
     );
     let outside_direct =
         ExecutionWord::direct_address(8, DirectKind::Cons).expect("aligned address");
@@ -499,7 +499,7 @@ fn b5_trace_skipping_noops_preserves_fifo_failure_order() {
         Err(B5RelocationRejection::InvalidExecutionWord {
             location: RelocationWordLocation::Root(1),
             error: ExecutionWordError::AtomIndexOutOfRange(index),
-        }) if index == u64::from(super::super::super::MAX_ATOM_INDEX) + 1
+        }) if index == u64::from(crate::execution_word::MAX_ATOM_INDEX) + 1
     ));
 }
 
@@ -940,7 +940,7 @@ fn panicking_native_binary_lease(
 struct Domain {
     vm: VmIdentityDomain,
     runtime_owner: Option<VmIdentityRuntimeOwner>,
-    owner: super::super::super::term_domain::TermDomainOwner,
+    owner: crate::execution_word::term_domain::TermDomainOwner,
     lease: SchedulerTermLease,
 }
 
@@ -959,7 +959,7 @@ impl Domain {
 
     fn new_term_domain_in(vm: VmIdentityDomain) -> Self {
         let (owner, lease) =
-            super::super::super::term_domain::TermDomainOwner::from_runtime_claim(vm.clone());
+            crate::execution_word::term_domain::TermDomainOwner::from_runtime_claim(vm.clone());
         Self {
             vm,
             runtime_owner: None,
@@ -1907,7 +1907,7 @@ impl HamtFragmentDomain {
         for index in 0..count {
             let object_offset = tuple_words + index * 2;
             words.push(proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Boxed,
+                crate::execution_word::FragmentReferenceKind::Boxed,
                 segment,
                 WordOffset::new(object_offset as u64).unwrap(),
             ));
@@ -1973,7 +1973,7 @@ impl HamtFragmentDomain {
         for index in 0..count {
             let object_offset = tuple_words + index * 2;
             words.push(proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Boxed,
+                crate::execution_word::FragmentReferenceKind::Boxed,
                 segment,
                 WordOffset::new(object_offset as u64).unwrap(),
             ));
@@ -2245,7 +2245,7 @@ impl HamtFragmentDomain {
         for index in 0..count {
             let object_offset = tuple_words + index * 5;
             words.push(proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Boxed,
+                crate::execution_word::FragmentReferenceKind::Boxed,
                 segment,
                 WordOffset::new(object_offset as u64).unwrap(),
             ));
@@ -2302,17 +2302,17 @@ impl HamtFragmentDomain {
         let words = vec![
             proof.fragment_header(ObjectKind::Tuple, 3).unwrap(),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Cons,
+                crate::execution_word::FragmentReferenceKind::Cons,
                 segment,
                 WordOffset::new(4).unwrap(),
             ),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Cons,
+                crate::execution_word::FragmentReferenceKind::Cons,
                 segment,
                 WordOffset::new(4).unwrap(),
             ),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Boxed,
+                crate::execution_word::FragmentReferenceKind::Boxed,
                 segment,
                 WordOffset::new(6).unwrap(),
             ),
@@ -2321,7 +2321,7 @@ impl HamtFragmentDomain {
             proof.fragment_header(ObjectKind::Float, 1).unwrap(),
             proof.fragment_float_payload(-0.0).unwrap(),
             proof.fragment_header(ObjectKind::BigInt, 3).unwrap(),
-            proof.fragment_bigint_sign(super::super::super::FragmentBigIntSign::Negative),
+            proof.fragment_bigint_sign(crate::execution_word::FragmentBigIntSign::Negative),
             proof.fragment_bigint_limb(9),
             proof.fragment_bigint_limb(1),
         ];
@@ -2363,7 +2363,7 @@ impl HamtFragmentDomain {
         let words = vec![
             proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Cons,
+                crate::execution_word::FragmentReferenceKind::Cons,
                 segment,
                 WordOffset::new(2).unwrap(),
             ),
@@ -2477,27 +2477,27 @@ impl HamtFragmentDomain {
         let first_words = vec![
             proof.fragment_header(ObjectKind::Tuple, 5).unwrap(),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Boxed,
+                crate::execution_word::FragmentReferenceKind::Boxed,
                 first,
                 WordOffset::new(6).unwrap(),
             ),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Boxed,
+                crate::execution_word::FragmentReferenceKind::Boxed,
                 first,
                 WordOffset::new(6).unwrap(),
             ),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Boxed,
+                crate::execution_word::FragmentReferenceKind::Boxed,
                 second,
                 WordOffset::new(0).unwrap(),
             ),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Boxed,
+                crate::execution_word::FragmentReferenceKind::Boxed,
                 second,
                 WordOffset::new(2).unwrap(),
             ),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Cons,
+                crate::execution_word::FragmentReferenceKind::Cons,
                 first,
                 WordOffset::new(12).unwrap(),
             ),
@@ -2508,7 +2508,7 @@ impl HamtFragmentDomain {
             proof.fragment_bigint_limb(0x43),
             proof.fragment_bigint_limb(0),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Boxed,
+                crate::execution_word::FragmentReferenceKind::Boxed,
                 first,
                 WordOffset::new(6).unwrap(),
             ),
@@ -2614,7 +2614,7 @@ impl HamtFragmentDomain {
             .acquire_external_identity(&pid_source, segment, WordOffset::new(13).unwrap())
             .unwrap();
         drop((ref_source, port_source, pid_source));
-        let marker = super::super::super::structural_fragment::FRAGMENT_EXTERNAL_IDENTITY_MARKER;
+        let marker = crate::execution_word::structural_fragment::FRAGMENT_EXTERNAL_IDENTITY_MARKER;
         let words = vec![
             proof.fragment_header(ObjectKind::Tuple, 4).unwrap(),
             proof.fragment_local(
@@ -2691,37 +2691,37 @@ impl HamtFragmentDomain {
         let words = vec![
             proof.fragment_header(ObjectKind::Tuple, 7).unwrap(),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Boxed,
+                crate::execution_word::FragmentReferenceKind::Boxed,
                 segment,
                 WordOffset::new(8).unwrap(),
             ),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Boxed,
+                crate::execution_word::FragmentReferenceKind::Boxed,
                 segment,
                 WordOffset::new(10).unwrap(),
             ),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Boxed,
+                crate::execution_word::FragmentReferenceKind::Boxed,
                 segment,
                 WordOffset::new(16).unwrap(),
             ),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Boxed,
+                crate::execution_word::FragmentReferenceKind::Boxed,
                 segment,
                 WordOffset::new(22).unwrap(),
             ),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Boxed,
+                crate::execution_word::FragmentReferenceKind::Boxed,
                 segment,
                 WordOffset::new(28).unwrap(),
             ),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Boxed,
+                crate::execution_word::FragmentReferenceKind::Boxed,
                 segment,
                 WordOffset::new(32).unwrap(),
             ),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Boxed,
+                crate::execution_word::FragmentReferenceKind::Boxed,
                 segment,
                 WordOffset::new(36).unwrap(),
             ),
@@ -2863,13 +2863,13 @@ impl HamtFragmentDomain {
             proof.fragment_atom(field_low).unwrap(),
             proof.fragment_atom(field_high).unwrap(),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Boxed,
+                crate::execution_word::FragmentReferenceKind::Boxed,
                 second,
                 WordOffset::new(0).unwrap(),
             ),
             proof.fragment_small(42).unwrap(),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Boxed,
+                crate::execution_word::FragmentReferenceKind::Boxed,
                 second,
                 WordOffset::new(0).unwrap(),
             ),
@@ -2955,7 +2955,7 @@ impl HamtFragmentDomain {
                     proof.fragment_nil()
                 } else {
                     proof.fragment_local(
-                        super::super::super::FragmentReferenceKind::Boxed,
+                        crate::execution_word::FragmentReferenceKind::Boxed,
                         segment,
                         WordOffset::new((offset + 6) as u64).unwrap(),
                     )
@@ -2992,17 +2992,17 @@ impl HamtFragmentDomain {
         let first_words = vec![
             proof.fragment_header(ObjectKind::Tuple, 3).unwrap(),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Cons,
+                crate::execution_word::FragmentReferenceKind::Cons,
                 first,
                 WordOffset::new(4).unwrap(),
             ),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Cons,
+                crate::execution_word::FragmentReferenceKind::Cons,
                 first,
                 WordOffset::new(4).unwrap(),
             ),
             proof.fragment_local(
-                super::super::super::FragmentReferenceKind::Boxed,
+                crate::execution_word::FragmentReferenceKind::Boxed,
                 second,
                 WordOffset::new(0).unwrap(),
             ),
@@ -3021,7 +3021,7 @@ impl HamtFragmentDomain {
         );
         let second_words = vec![
             proof.fragment_header(ObjectKind::BigInt, 3).unwrap(),
-            proof.fragment_bigint_sign(super::super::super::FragmentBigIntSign::Positive),
+            proof.fragment_bigint_sign(crate::execution_word::FragmentBigIntSign::Positive),
             proof.fragment_bigint_limb(17),
             proof.fragment_bigint_limb(3),
         ];
@@ -3074,7 +3074,7 @@ impl HamtFragmentDomain {
                 words.push(proof.fragment_nil());
             } else {
                 words.push(proof.fragment_local(
-                    super::super::super::FragmentReferenceKind::Cons,
+                    crate::execution_word::FragmentReferenceKind::Cons,
                     segment,
                     WordOffset::new(((index + 1) * 2) as u64).unwrap(),
                 ));

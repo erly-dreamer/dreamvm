@@ -1853,7 +1853,7 @@ pub(in crate::execution_word) fn seal_nested_store_owned_fragment(
             .map_err(RegionSetFragmentDetachRejection::Word)?,
     );
     words.push(FragmentStorageWord::from_region_set_scalar(
-        super::super::structural_fragment::FRAGMENT_PERSISTENT_MAP_MARKER,
+        crate::execution_word::structural_fragment::FRAGMENT_PERSISTENT_MAP_MARKER,
     ));
     words.push(FragmentStorageWord::from_region_set_scalar(1));
     let mut starts = BuildVec::new_in(allocator.clone());
@@ -3727,7 +3727,7 @@ impl PreparedImportedTermBuildSource {
     fn reject_heap_copy_destination(
         self,
         rejection: TermDomainClockRejection,
-    ) -> super::super::fragment_lifecycle::FragmentHeapCopyClockFailure {
+    ) -> crate::execution_word::fragment_lifecycle::FragmentHeapCopyClockFailure {
         match self {
             Self::ModuleLiteral(source) => source.reject_heap_copy_destination(rejection),
             Self::OwnedTerm(source) => source.reject_heap_copy_destination(rejection),
@@ -3736,7 +3736,7 @@ impl PreparedImportedTermBuildSource {
 
     fn into_import_heap_copy_transit(
         self,
-        destination: super::super::term_domain::FragmentHeapCopyBinding,
+        destination: crate::execution_word::term_domain::FragmentHeapCopyBinding,
     ) -> FragmentHeapCopyTransit {
         match self {
             Self::ModuleLiteral(source) => source.into_import_heap_copy_transit(destination),
@@ -7205,7 +7205,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         owner: &RegionSetOwner,
         roots: PreparedMapUpdateResidentRootSet<'_>,
         update_generation: u64,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        capability: &crate::execution_word::ActivatedModuleLiteralSemanticCapability<'_>,
         target: PreparedMapUpdateSemanticTaskTarget,
         allow_root_pair: bool,
     ) -> Result<PreparedRootedSemanticChildPreflight, PreparedMapUpdateSemanticPlanRejection> {
@@ -8582,7 +8582,7 @@ impl PreparedGetMapElementsSelectionBatch {
     #[must_use]
     pub fn matches_activated_qualification(
         &self,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        capability: &crate::execution_word::ActivatedModuleLiteralSemanticCapability<'_>,
     ) -> bool {
         Arc::ptr_eq(&self.qualification, capability.qualification())
     }
@@ -10394,7 +10394,7 @@ impl RegionSetMapValueRef<'_> {
         if !binary.bit_len().is_multiple_of(8) {
             return Ok(None);
         }
-        let (bytes, _) = super::super::persistent_map_store::copy_semantic_binary(*binary)
+        let (bytes, _) = crate::execution_word::persistent_map_store::copy_semantic_binary(*binary)
             .map_err(map_live_semantic_rejection)?;
         Ok(Some(read(&bytes)))
     }
@@ -11095,7 +11095,7 @@ impl<'owner> RegionSetTermRef<'owner> {
         let source = self
             .semantic_source()
             .map_err(map_live_semantic_rejection)?;
-        super::super::persistent_map_store::lexical_term_class(&source)
+        crate::execution_word::persistent_map_store::lexical_term_class(&source)
             .map_err(map_live_semantic_rejection)
     }
 
@@ -11206,7 +11206,7 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// or semantic projection scratch cannot be allocated.
     pub fn otp_utf_sizing_role(
         &self,
-    ) -> Result<super::super::OtpUtfSizingRole, RegionSetTermProjectionRejection> {
+    ) -> Result<crate::execution_word::OtpUtfSizingRole, RegionSetTermProjectionRejection> {
         let source = LiveRegionSemanticSource::new(self.owner, self.word)
             .map_err(map_live_semantic_rejection)?;
         lexical_otp_utf_sizing_role(&source).map_err(map_live_semantic_rejection)
@@ -11229,13 +11229,13 @@ impl<'owner> RegionSetTermRef<'owner> {
         read_number: bool,
         mut charge: impl FnMut(usize),
     ) -> Result<
-        Option<super::super::persistent_map_store::RegionSetOwnerResourceMapFields>,
+        Option<crate::execution_word::persistent_map_store::RegionSetOwnerResourceMapFields>,
         RegionSetTermProjectionRejection,
     > {
         let source = self
             .semantic_source()
             .map_err(map_live_semantic_rejection)?;
-        super::super::persistent_map_store::lexical_owner_resource_map_fields(
+        crate::execution_word::persistent_map_store::lexical_owner_resource_map_fields(
             &source,
             expected,
             keys,
@@ -13861,7 +13861,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                     .map_err(map_live_semantic_rejection)?;
                 match (left, right) {
                     (SemanticValue::Scalar(left), SemanticValue::Scalar(right)) => {
-                        if !super::super::persistent_map_store::scalar_equal_with(
+                        if !crate::execution_word::persistent_map_store::scalar_equal_with(
                             &left, &right, relation,
                         ) {
                             return Ok(Some(false));
@@ -18129,7 +18129,7 @@ impl<'owner> LiveB5Source<'owner> {
         &self,
         qualification: &Arc<()>,
         vm: &crate::VmIdentityDomain,
-        fragment: super::super::UniqueFragmentIdentity,
+        fragment: crate::execution_word::UniqueFragmentIdentity,
         root: ResolvedFragmentRoot,
         mut charge: impl FnMut(usize),
     ) -> Result<Option<ExecutionWord>, FragmentHeapCopyRejection> {
@@ -19054,7 +19054,7 @@ impl<'owner> LiveB5Source<'owner> {
         &self,
         space: DirectSpace,
         index: usize,
-        header: super::super::ObjectHeader,
+        header: crate::execution_word::ObjectHeader,
     ) -> Result<ValidatedBinaryWindow, B5RelocationRejection> {
         self.validate_binary_window_with_lease(space, index, header)
             .map(|(window, _)| window)
@@ -19066,7 +19066,7 @@ impl<'owner> LiveB5Source<'owner> {
         &self,
         space: DirectSpace,
         index: usize,
-        header: super::super::ObjectHeader,
+        header: crate::execution_word::ObjectHeader,
     ) -> Result<
         (
             ValidatedBinaryWindow,
@@ -26283,7 +26283,7 @@ impl RegionSetOwner {
                         lookup_work = lookup_work.saturating_add(work);
                     }) {
                         Ok(word) => { reused_word = word; Ok(word.is_some()) },
-                        Err(failure) => { lookup_failure = Some(failure); Err(super::super::fragment_lifecycle::ModuleLiteralImportPreparationRejection::InvalidRoot) }
+                        Err(failure) => { lookup_failure = Some(failure); Err(crate::execution_word::fragment_lifecycle::ModuleLiteralImportPreparationRejection::InvalidRoot) }
                     }
                 }, |work| qualification_work = qualification_work.saturating_add(work));
                 // Retain attempted work even when the qualified lookup refuses.
@@ -29889,7 +29889,7 @@ impl RegionSetOwner {
     ) -> Result<
         (
             FragmentHeapCopyDestination,
-            super::super::term_domain::FragmentHeapCopyBinding,
+            crate::execution_word::term_domain::FragmentHeapCopyBinding,
         ),
         TermDomainClockRejection,
     > {
@@ -30790,7 +30790,7 @@ impl RegionSetOwner {
         pair: usize,
         incoming_role: usize,
         roots: PreparedMapUpdateResidentRootSet<'_>,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        capability: &crate::execution_word::ActivatedModuleLiteralSemanticCapability<'_>,
         workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
         work_budget: usize,
     ) -> Result<PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticFailure>
@@ -33421,7 +33421,7 @@ impl RegionSetOwner {
         candidate: usize,
         workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
         resident_roots: Option<PreparedMapUpdateResidentRootSet<'_>>,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        capability: &crate::execution_word::ActivatedModuleLiteralSemanticCapability<'_>,
         incoming: PreparedLexicalSemanticOperandRef<'_>,
         incoming_role: Option<usize>,
         resident_candidate: Option<ExecutionWord>,
@@ -34364,7 +34364,7 @@ impl RegionSetOwner {
         root_role: usize,
         roots: PreparedMapUpdateResidentRootSet<'_>,
         workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        capability: &crate::execution_word::ActivatedModuleLiteralSemanticCapability<'_>,
         work_budget: usize,
     ) -> Result<PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticFailure>
     {
@@ -34779,7 +34779,7 @@ impl RegionSetOwner {
         snapshot_generation: u64,
         workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
         roots: PreparedMapUpdateResidentRootSet<'_>,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        capability: &crate::execution_word::ActivatedModuleLiteralSemanticCapability<'_>,
         source_role: usize,
         position: usize,
         direction: RegionSetPersistentMapSnapshotDirection,
@@ -34851,7 +34851,7 @@ impl RegionSetOwner {
         snapshot_generation: u64,
         workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
         roots: PreparedMapUpdateResidentRootSet<'_>,
-        capability: Option<&super::super::ActivatedModuleLiteralSemanticCapability<'_>>,
+        capability: Option<&crate::execution_word::ActivatedModuleLiteralSemanticCapability<'_>>,
         source_role: usize,
         position: usize,
         direction: RegionSetPersistentMapSnapshotDirection,
@@ -35290,7 +35290,7 @@ impl RegionSetOwner {
         update_generation: u64,
         workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
         roots: PreparedMapUpdateResidentRootSet<'_>,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        capability: &crate::execution_word::ActivatedModuleLiteralSemanticCapability<'_>,
         purpose: PreparedLexicalSemanticPurpose,
         map_role: usize,
         incoming: PreparedLexicalSemanticOperandRef<'_>,
@@ -35563,7 +35563,7 @@ impl RegionSetOwner {
         update_generation: u64,
         workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
         roots: PreparedMapUpdateResidentRootSet<'_>,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        capability: &crate::execution_word::ActivatedModuleLiteralSemanticCapability<'_>,
         purpose: PreparedLexicalSemanticPurpose,
         left: PreparedLexicalSemanticOperandRef<'_>,
         left_resident_role: Option<usize>,
@@ -35608,7 +35608,7 @@ impl RegionSetOwner {
         update_generation: u64,
         workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
         roots: PreparedMapUpdateResidentRootSet<'_>,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        capability: &crate::execution_word::ActivatedModuleLiteralSemanticCapability<'_>,
         purpose: PreparedLexicalSemanticPurpose,
         left: PreparedLexicalSemanticOperandRef<'_>,
         left_resident_role: Option<usize>,
@@ -36980,7 +36980,7 @@ impl RegionSetOwner {
         update_generation: u64,
         workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
         roots: PreparedMapUpdateResidentRootSet<'_>,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        capability: &crate::execution_word::ActivatedModuleLiteralSemanticCapability<'_>,
         map_role: usize,
     ) -> Result<PreparedGetMapElementsSelectionBatch, PreparedMapUpdateCandidateSemanticFailure>
     {
@@ -37153,7 +37153,7 @@ impl RegionSetOwner {
         update_generation: u64,
         workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
         roots: PreparedMapUpdateResidentRootSet<'_>,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        capability: &crate::execution_word::ActivatedModuleLiteralSemanticCapability<'_>,
         map: PreparedLexicalSemanticOperandRef<'_>,
         map_resident_role: Option<usize>,
         map_activated_ordinal: Option<usize>,
@@ -37380,8 +37380,8 @@ impl RegionSetOwner {
         update_generation: u64,
         activated_ordinal: usize,
         workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
-        operand: &super::super::ActivatedModuleLiteralTermRef<'_>,
+        capability: &crate::execution_word::ActivatedModuleLiteralSemanticCapability<'_>,
+        operand: &crate::execution_word::ActivatedModuleLiteralTermRef<'_>,
         work_budget: usize,
     ) -> Result<PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticFailure>
     {
@@ -37507,7 +37507,7 @@ impl RegionSetOwner {
     pub fn refresh_lexical_map_update_candidate_semantics_after_collection(
         &self,
         lease: &SchedulerTermLease,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        capability: &crate::execution_word::ActivatedModuleLiteralSemanticCapability<'_>,
         update_generation: u64,
         workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
         roots: &[ExecutionWord],
@@ -37625,7 +37625,7 @@ impl RegionSetOwner {
     pub fn fulfill_lexical_map_update_resident_semantic_root(
         &self,
         lease: &SchedulerTermLease,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        capability: &crate::execution_word::ActivatedModuleLiteralSemanticCapability<'_>,
         source: ExecutionWord,
         update_generation: u64,
         source_role: usize,
@@ -44924,7 +44924,7 @@ impl<'source> LiveRegionSemanticSource<'source> {
         source: &LiveB5Source<'_>,
         space: DirectSpace,
         start: usize,
-    ) -> Result<super::super::ObjectHeader, PersistentMapRejection> {
+    ) -> Result<crate::execution_word::ObjectHeader, PersistentMapRejection> {
         match source
             .word(space, start)
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
@@ -44938,7 +44938,7 @@ impl<'source> LiveRegionSemanticSource<'source> {
 
     fn qualified_descriptor_view(
         &self,
-        reference: super::super::ExternalReference,
+        reference: crate::execution_word::ExternalReference,
     ) -> Result<
         (
             DescriptorReference,
@@ -44984,7 +44984,7 @@ impl<'source> LiveRegionSemanticSource<'source> {
     fn qualified_descriptor(
         owner: &RegionSetOwner,
         source: &LiveB5Source<'_>,
-        reference: super::super::ExternalReference,
+        reference: crate::execution_word::ExternalReference,
     ) -> Result<DescriptorReference, PersistentMapRejection> {
         source
             .validate_external(reference, RelocationWordLocation::Root(0))
@@ -45946,7 +45946,7 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
         pair: usize,
         side: PreparedMapUpdateHybridEntrySide,
     ) -> Result<
-        super::super::persistent_map_store::PreparedSemanticSource<'_>,
+        crate::execution_word::persistent_map_store::PreparedSemanticSource<'_>,
         PersistentMapRejection,
     > {
         let word = self
@@ -46342,7 +46342,9 @@ enum PreparedLexicalSemanticSource<'source> {
     Resident(LiveRegionSemanticSource<'source>),
     RootedResident(RootedLiveRegionSemanticSource<'source>),
     Activated(&'source ActivatedModuleLiteralTermRef<'source>),
-    Candidate(&'source super::super::persistent_map_store::PreparedSemanticSource<'source>),
+    Candidate(
+        &'source crate::execution_word::persistent_map_store::PreparedSemanticSource<'source>,
+    ),
 }
 
 impl PreparedLexicalSemanticSource<'_> {
@@ -47799,7 +47801,7 @@ impl RegionSetOwner {
     pub fn start_or_resume_lexical_semantic_pair(
         &self,
         workspace: &mut PreparedLexicalSemanticWorkspace,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        capability: &crate::execution_word::ActivatedModuleLiteralSemanticCapability<'_>,
         purpose: PreparedLexicalSemanticPurpose,
         left: PreparedLexicalSemanticOperandRef<'_>,
         right: PreparedLexicalSemanticOperandRef<'_>,
@@ -47833,7 +47835,7 @@ impl RegionSetOwner {
     pub fn start_or_resume_lexical_semantic_hash(
         &self,
         workspace: &mut PreparedLexicalSemanticWorkspace,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        capability: &crate::execution_word::ActivatedModuleLiteralSemanticCapability<'_>,
         operand: PreparedLexicalSemanticOperandRef<'_>,
         work_budget: usize,
     ) -> Result<PreparedLexicalSemanticWorkspaceProgress, PreparedLexicalSemanticWorkspaceFailure>
@@ -47856,7 +47858,7 @@ impl RegionSetOwner {
     fn start_or_resume_lexical_semantic_hash_source(
         &self,
         workspace: &mut PreparedLexicalSemanticWorkspace,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        capability: &crate::execution_word::ActivatedModuleLiteralSemanticCapability<'_>,
         source: PreparedLexicalSemanticSource<'_>,
         work_budget: usize,
     ) -> Result<PreparedLexicalSemanticWorkspaceProgress, PreparedLexicalSemanticWorkspaceFailure>
@@ -48229,7 +48231,7 @@ impl RegionSetOwner {
     pub fn finish_get_map_elements_selection(
         &self,
         workspace: &mut PreparedLexicalSemanticWorkspace,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        capability: &crate::execution_word::ActivatedModuleLiteralSemanticCapability<'_>,
         map: PreparedLexicalSemanticOperandRef<'_>,
     ) -> Result<PreparedGetMapElementsSelectionBatch, PreparedLexicalSemanticWorkspaceRejection>
     {
@@ -48279,7 +48281,7 @@ impl RegionSetOwner {
     fn start_or_resume_lexical_semantic_pair_inner(
         &self,
         workspace: &mut PreparedLexicalSemanticWorkspace,
-        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        capability: &crate::execution_word::ActivatedModuleLiteralSemanticCapability<'_>,
         purpose: PreparedLexicalSemanticPurpose,
         left: PreparedLexicalSemanticOperandRef<'_>,
         right: PreparedLexicalSemanticOperandRef<'_>,
@@ -52957,7 +52959,7 @@ fn initialize_multi_fragment_starts(
 fn fragment_term_word(
     fragment: &FragmentHeapCopySource,
     plan: &FragmentCopyPlan,
-    word: super::super::super::FragmentStorageWord,
+    word: crate::FragmentStorageWord,
     destination_base: NonNull<u8>,
     destination: &DirectLayout,
 ) -> Result<ExecutionWord, FragmentHeapCopyRejection> {
