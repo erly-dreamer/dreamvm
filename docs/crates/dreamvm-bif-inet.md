@@ -9,6 +9,17 @@ accept options own later active inheritance. Canonical listen and linked
 LISTEN publish this same SocketState with Listening role. Native Resource
 listen and accept providers retain their existing separate ListenerState.
 
+Setup FDOPEN can replace the original plain socket created by raw OPEN.
+The same accepted callback prepares the borrowed source and readiness before
+surrendering the overwritten socket through its safe consuming ownership API;
+refusal retains the original socket and generation. Repeated borrowed setup
+replacement uses the same ClassicSocket instead of constructing another
+selection authority. Registered backing remains fenced by its original
+CONNECT or datagram handoff, including retained failed/finished setup. The original Port roundtrip differential now
+qualifies both Open and listener attachment, restoration, and reuse without
+changing its transcript or limits. This does not qualify datagram replacement
+or the remaining pending-operation and timeout state combinations.
+
 The input lender retains the actual read half and selected event through a
 role change. Actual selected read events remain with that original descriptor
 selection. A current-data wake after EAGAIN can nominate work but cannot replace

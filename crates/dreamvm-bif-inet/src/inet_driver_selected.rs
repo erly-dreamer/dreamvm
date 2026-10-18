@@ -932,8 +932,8 @@ impl InetDriverPort {
     ) -> Result<InetDriverFdopenRequest, InetDriverOpenError> {
         use InetDriverOpenError as Error;
         let descriptor = FdopenDescriptor::parse(self.protocol, data)?;
-        // Registered datagrams belong to an admitted backing handoff. The
-        // original table's pending operation fences that borrowed allocation.
+        // Registered backing belongs to the original CONNECT or datagram
+        // handoff, including retained failed/finished setup operations.
         if matches!(self.socket, Some(InetDriverSocket::Registered(_))) {
             return Err(Error::BadSequence);
         }

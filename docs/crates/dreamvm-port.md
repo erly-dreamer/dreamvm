@@ -1,5 +1,14 @@
 # `dreamvm-port`
 
+The original linked FDOPEN producer now accepts replacement of a plain
+setup socket after raw OPEN. It retains its original reply, lifecycle and
+completed host outcome through existing backing admission. The old descriptor
+stays open after accepted ownership release; a failed preparation does not
+replace or close it. The existing complete Port roundtrip control qualifies
+Open and listener attachment, restoration and subsequent connect or listen.
+Datagram pending-token replacement and the remaining role combinations stay
+open under their original owners.
+
 Canonical live TCP CONNECT now prepares its operands, original single IO
 record, completion credit and inactive finite timer before its one syscall.
 Pending execution alone consumes the original reference and installs the

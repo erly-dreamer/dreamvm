@@ -179,6 +179,8 @@ and its timeout. Its original readiness event qualifies a read from the new
 descriptor; a later receive uses the replacement directly. Replacing an
 originally owned descriptor leaves the overwritten descriptor open, matching
 OTP. Its supplied FDOPEN family and type remain visible through GETTYPE.
+An opened or listening TCP Port can attach a connected donor, restore its
+original descriptor, then connect or listen again through that same Port.
 An already selected active reader stays quiet while the current replacement
 is unconnected. Restoring a connected descriptor resumes that reader through
 its existing readiness selection.
