@@ -10,7 +10,8 @@
 -export([live/0, churn/0, retain/1, churn_loop/1,
          sequence_boundaries/0, boundary_churn_loop/2,
          integer_identity/0, rebuild_integer/1, shared_map_binary_age/0,
-         copied_map_aliases/0, persistent_map_binary_origin/0, remote_kill_phase/0]).
+         copied_map_aliases/0, persistent_map_binary_origin/0, remote_kill_phase/0,
+         persistent_snapshot_binary_origin/0]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -316,3 +317,52 @@ kill_event_shape(Pid, [{trace, Pid, gc_major_start, Start},
     true = Prospective > Prior,
     [gc_major_start, gc_max_heap_size];
 kill_event_shape(_, Other) -> {unexpected_events, Other}.
+
+%% get/0 copies the association list, pair and key graph, but its values
+%% remain the same table-owned objects across independent snapshots.
+persistent_snapshot_binary_origin() ->
+    Key = {?MODULE, snapshot_key, binary:copy(<<9>>, 1024)},
+    Binary = binary:copy(<<7>>, 1024),
+    Map = maps:put(bin, Binary,
+                   maps:from_list([{I, I} || I <- lists:seq(1, 40)])),
+    ok = persistent_term:put(Key, Map),
+    Parent = self(),
+    {Pid, Ref} = spawn_opt(fun() ->
+        First = persistent_term:get(),
+        Second = persistent_term:get(),
+        PairA = persistent_snapshot_pair(First),
+        PairB = persistent_snapshot_pair(Second),
+        {KeyA = {_, _, KeyBinaryA}, ValueA} = PairA,
+        {KeyB = {_, _, KeyBinaryB}, ValueB} = PairB,
+        ValueBinaryA = maps:get(bin, ValueA),
+        ValueBinaryB = maps:get(bin, ValueB),
+        Identities = {erts_debug:same(First, Second),
+                      erts_debug:same(PairA, PairB),
+                      erts_debug:same(KeyA, KeyB),
+                      erts_debug:same(KeyBinaryA, KeyBinaryB),
+                      erts_debug:same(ValueA, ValueB),
+                      erts_debug:same(ValueBinaryA, ValueBinaryB)},
+        Complete = KeyBinaryA =:= binary:copy(<<9>>, 1024)
+            andalso KeyBinaryA =:= KeyBinaryB
+            andalso ValueBinaryA =:= binary:copy(<<7>>, 1024)
+            andalso ValueBinaryA =:= ValueBinaryB
+            andalso ValueA =:= ValueB,
+        Parent ! {snapshot_identity, self(),
+                  {Identities, Complete, byte_size(KeyBinaryA),
+                   byte_size(ValueBinaryA), map_size(ValueA), map_size(ValueB)}},
+        receive stop -> {First, Second} end
+    end, [monitor, {min_heap_size, 10000}]),
+    Report = receive
+        {snapshot_identity, Pid, Value} -> Value
+    after 5000 -> error(snapshot_identity_timeout)
+    end,
+    Pid ! stop,
+    receive
+        {'DOWN', Ref, process, Pid, normal} -> ok
+    after 5000 -> error(snapshot_down_timeout)
+    end,
+    true = persistent_term:erase(Key),
+    Report.
+
+persistent_snapshot_pair([{{?MODULE, snapshot_key, _}, _} = Pair | _]) -> Pair;
+persistent_snapshot_pair([_ | Rest]) -> persistent_snapshot_pair(Rest).

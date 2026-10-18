@@ -151,3 +151,12 @@ fn remote_max_heap_kill_refuses_before_collection_completion() {
         "{true,killed,true,[gc_major_start,gc_max_heap_size]}",
     );
 }
+
+#[test]
+#[ignore = "known parity gap in docs/reference/otp-parity-gaps.md: compound persistent_term lookups"]
+fn persistent_snapshot_copies_keys_and_borrows_values() {
+    compare_entry(
+        "persistent_snapshot_binary_origin",
+        "{{false,false,false,false,true,true},true,1024,1024,41,41}",
+    );
+}
