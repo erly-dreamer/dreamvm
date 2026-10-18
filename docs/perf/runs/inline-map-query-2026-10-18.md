@@ -109,3 +109,17 @@ loop. OTP reports 0 slot openings and 0 reductions for every row.
 - A Flat scan of compound keys costs about 3.5K instructions per stored key. A
   prefilter on key class and arity would remove most of it for maps that mix
   key shapes.
+
+## Erratum: the first "resident key" slot rows used a literal
+
+The slot-exit rows `is_key_resident`, `get_resident`, `match_resident` and both
+`sets:is_element` rows were meant to query with a run-time key. The corpus built
+that key as `{v, {list_to_integer("3"), a}}`, which the compiler folds into a
+module literal, so those calls named a literal operand. The operation-cost rows
+(`*_res` in `op_cost_probe.erl`) were already run-time terms, because they build
+the key through a call the compiler cannot fold. The corpus key is now a
+`binary_to_term(term_to_binary(...))` copy, and the semantics corpus passes every
+probe key through the same copy. Re-run on the same two release binaries, every
+resident row still shows 0 slot openings and 0 reductions after the change and
+the same counts as the table above before it; the per-operation instruction
+counts are unchanged to within 0.1%.

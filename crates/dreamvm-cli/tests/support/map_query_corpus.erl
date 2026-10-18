@@ -32,7 +32,13 @@ local_ref_key() ->
     end.
 
 %% A heap copy of a term, so a map key does not share words with a literal.
+%% The compiler cannot see through it, so the result is always a run-time term.
+%% (A term built from literals alone, such as {v, {list_to_integer("3"), a}},
+%% is folded into a module literal and a call using it names the literal.)
 fresh(T) -> binary_to_term(term_to_binary(T)).
+
+%% Every probe key as a run-time term.
+qs() -> [fresh(K) || K <- keys() ++ extra()].
 external_pid() ->
     binary_to_term(<<131, 88, 119, 6, "x@host", 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 1>>).
 atom_key() -> list_to_atom("corpus_atom_" ++ integer_to_list(7)).
@@ -50,6 +56,7 @@ lit_hamt() ->
 
 main() ->
     equality_matrix(),
+    literal_operand_equality(),
     sizes_and_builders(),
     literal_maps(),
     bound_keys(),
@@ -62,8 +69,8 @@ main() ->
 %% ---------------------------------------------------------------- equality
 
 equality_matrix() ->
-    Ks = keys(),
-    Fresh = keys() ++ extra(),
+    Ks = [fresh(K) || K <- keys()],
+    Fresh = qs(),
     lists:foreach(
       fun({I, K}) ->
               Row = [eqrow(K, Q) || Q <- Fresh],
@@ -81,6 +88,20 @@ eqrow(A, B) ->
      case A =/= B of true -> $1; false -> $0 end,
      case A == B of true -> $1; false -> $0 end,
      $\s].
+
+%% A run-time term against an operand written literally in the comparison, so
+%% the compiler keeps the literal as an operand and one side is a module literal.
+
+literal_operand_equality() ->
+    lists:foreach(
+      fun({I, Q}) ->
+              io:format("EL ~w ~w~n", [I,
+                  [Q =:= {1, 2.0}, Q =:= [a, b | c], Q =:= #{1 => x}, Q =:= {{1, a}, [b]},
+                   Q == {1, 2.0}, Q =/= <<"abc">>, Q =:= 1.0, Q =:= -0.0, Q =:= +0.0,
+                   Q =:= (1 bsl 70), Q =:= -(1 bsl 70), Q =:= "str", Q =:= [],
+                   Q =:= {x, {1, 2.0, "s"}}, Q =/= {1.0, 2}, {Q} =:= {{1, 2.0}},
+                   [Q] =:= [<<1:3>>], Q =:= {<<"abc">>, <<1:3>>}]])
+      end, lists:zip(lists:seq(1, length(qs())), qs())).
 
 %% -------------------------------------------------------- sizes x builders
 
@@ -123,7 +144,7 @@ build(pterm, Pairs) ->
 
 run_map(Builder, Size) ->
     M = build(Builder, pairs(Size)),
-    Qs = keys() ++ extra(),
+    Qs = qs(),
     io:format("MAP ~w ~w size=~w~n", [Builder, Size, map_size(M)]),
     lists:foreach(
       fun({I, Q}) ->
@@ -143,7 +164,7 @@ get_erl(Q, M) -> try erlang:map_get(Q, M) catch error:{badkey, _} -> badkey end.
 
 sets_queries(Builder, Size, M) ->
     Elements = maps:keys(M),
-    Qs = keys() ++ extra(),
+    Qs = qs(),
     FromList = sets:from_list(Elements, [{version, 2}]),
     Folded = lists:foldl(fun sets:add_element/2, sets:new([{version, 2}]), Elements),
     lists:foreach(
@@ -158,7 +179,7 @@ sets_queries(Builder, Size, M) ->
 literal_maps() ->
     lists:foreach(
       fun({Name, M}) ->
-              Qs = keys() ++ extra(),
+              Qs = qs(),
               lists:foreach(
                 fun({I, Q}) ->
                         io:format("L ~w ~w ~s~n", [Name, I, answers(Q, M)])
@@ -207,7 +228,7 @@ gc_interleaved() ->
               {Pid, Ref} =
                   spawn_opt(fun() ->
                                     M = build(Builder, pairs(Size)),
-                                    Qs = keys() ++ extra(),
+                                    Qs = qs(),
                                     Results =
                                         [begin
                                              _Junk = lists:seq(1, 300 + I),
@@ -366,9 +387,9 @@ query_loops(N) ->
     Hamt = maps:from_list(Ks),
     Puts = lists:foldl(fun({K, V}, M) -> M#{K => V} end, #{}, Ks),
     Key = {v, {3, a}},
-    %% The compiler folds Key into a module literal. RKey is built at run time,
-    %% so queries with it read a resident register rather than a literal.
-    RKey = {v, {list_to_integer("3"), a}},
+    %% The compiler folds Key into a module literal. RKey is a run-time copy, so
+    %% queries with it read a resident register rather than a literal.
+    RKey = fresh({v, {3, a}}),
     Flat2 = Flat#{Key => 1},
     Hamt2 = Hamt#{Key => 1},
     Puts2 = Puts#{Key => 1},
