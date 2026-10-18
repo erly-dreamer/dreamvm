@@ -9447,24 +9447,13 @@ fn selected_os_result_exception<'call>(
 // os:timestamp/0 -- wall-clock {MegaSecs, Secs, MicroSecs}
 // ---------------------------------------------------------------------------
 
-/// `os:timestamp/0` -- current wall-clock as `{MegaSecs, Secs, MicroSecs}`.
+/// `os:timestamp/0` returns wall-clock time as `{MegaSecs, Secs, MicroSecs}`.
 ///
-/// `os:timestamp/0` is defined in OTP as a NIF stub
-/// (`lib/kernel/src/os.erl:284`: `timestamp() -> erlang:nif_error(undef).`)
-/// backed by the same POSIX `clock_gettime` path as `erlang:timestamp/0`.
-/// OTP docs: "equivalent to `erlang:timestamp/0`; the return value is the
-/// same type and has the same resolution."
-///
-/// DREAM has no NIF runtime; calling `os.beam`'s stub would crash with
-/// `error:undef`. This native BIF intercepts the call and returns the same
-/// `{MegaSecs, Secs, MicroSecs}` triple `erlang:timestamp/0` produces.
-///
-/// OTP source: `lib/kernel/src/os.erl:281-284` (spec + NIF stub).
-/// Same shape: `erlang:timestamp/0` in `erts/preloaded/src/erlang.erl`.
-/// Selected `os:timestamp/0` reads the same VM clock and builds OTP's
-/// `{MegaSecs, Secs, MicroSecs}` value in the caller's destination.
-
-#[dreamvm_bif_macro::bif(module = "os", name = "timestamp", arity = 0, cost = 2)]
+/// OTP registers this emulator BIF in `bif.tab`. Its `erl_bif_os.c`
+/// `os_timestamp_0` body reads the clock and allocates the tuple without a
+/// fixed reduction bump. The original call entry and allocation or GC work
+/// retain their own accounting.
+#[dreamvm_bif_macro::bif(module = "os", name = "timestamp", arity = 0, cost = 0)]
 pub fn bif_os_timestamp_0_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,

@@ -1627,6 +1627,11 @@ selects canonical light-BIF ingress before that boundary: direct calls pay one
 entry, while external-fun, variable-apply and saved-call exports do not. The
 same registered descriptor, or exact native send intercept, selects this policy;
 custom providers retain their authored instruction and declaration costs.
+Original direct `erlang:apply/2,3` intercepts select the underlying exported
+BIF entry policy before the yield boundary. A bounded lexical peek reads only
+valid argument-list shape and callable identity; the retained same-IP holder
+wins on replay, and normal dispatch still owns validation and activation.
+Unclassified targets retain their authored debit.
 Canonical heavy BIFs use the same source-owned dispatch classification but
 have no light-BIF entry debit, including static imports. Their declared body
 and extra-work receipts remain independent. Process-dictionary declarations

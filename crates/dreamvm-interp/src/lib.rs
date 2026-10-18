@@ -15229,10 +15229,39 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ) {
             return ordinary;
         }
-        let direct = matches!(
-            instruction,
-            Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
-        );
+        // OTP lowers these original exports to apply instructions. Keep a
+        // custom provider's descriptor authoritative, and inspect the target
+        // only when the existing native-entry intercept owns this call.
+        let apply_export = match instruction {
+            Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. }
+                if self
+                    .bif_table
+                    .resolve_bif(
+                        owner.atom(dest.module).atom(),
+                        owner.atom(dest.function).atom(),
+                        dest.arity,
+                    )
+                    .is_none() =>
+            {
+                native_entry_intercept_kind(
+                    owner.atom(dest.module).atom().as_str(),
+                    owner.atom(dest.function).atom().as_str(),
+                    dest.arity,
+                )
+                .filter(|kind| {
+                    matches!(
+                        kind,
+                        NativeEntryInterceptKind::Apply2 | NativeEntryInterceptKind::Apply3
+                    )
+                })
+            }
+            _ => None,
+        };
+        let direct = apply_export.is_none()
+            && matches!(
+                instruction,
+                Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
+            );
         let target = self
             .process
             .resident_stateless_bif
@@ -15250,6 +15279,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             })
             .or_else(|| match instruction {
+                Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
+                    if apply_export.is_some() =>
+                {
+                    self.apply_export_entry_dispatch(apply_export?)
+                }
                 Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => dest
                     .bif_ref()
                     .and_then(|bif| self.bif_table.saved_call_dispatch(bif))
@@ -15294,6 +15328,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.save_calls_depth.is_some(),
             target,
         )
+    }
+
+    fn apply_export_entry_dispatch(
+        &self,
+        kind: NativeEntryInterceptKind,
+    ) -> Option<dreamvm_bif_erlang::SavedCallDispatch> {
+        let terms = self.proc_ctx.as_ref()?.term_context?;
+        let (argument_index, limit) = match kind {
+            NativeEntryInterceptKind::Apply2 => (1, X_REG_COUNT.saturating_sub(1)),
+            NativeEntryInterceptKind::Apply3 => (2, X_REG_COUNT),
+            NativeEntryInterceptKind::Send => return None,
+        };
+        let arguments = *self.process.x_regs.get(argument_index)?;
+        let SelectedApplyListShape::Proper(arity) =
+            classify_selected_apply_list(terms, arguments, limit).ok()?
+        else {
+            return None;
+        };
+        let arity = u32::try_from(arity).ok()?;
+        match kind {
+            NativeEntryInterceptKind::Apply2 => {
+                self.external_fun_entry_dispatch(*self.process.x_regs.first()?, arity)
+            }
+            NativeEntryInterceptKind::Apply3 => {
+                let (module, function) = self.project_selected_apply_target(0).ok()??;
+                original_mfa_entry_dispatch(self.bif_table, module.atom(), function.atom(), arity)
+            }
+            NativeEntryInterceptKind::Send => None,
+        }
     }
 
     fn external_fun_entry_dispatch(

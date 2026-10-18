@@ -1,6 +1,7 @@
 # dreamvm-bif-erlang
 
-Clock tuple construction and the timer arm/access providers declare no fixed
+Clock tuple construction, including `os:timestamp/0`, and the timer arm/access
+providers declare no fixed
 body debit, matching their pinned OTP bodies. Timer option parsing retains
 validation order without inventing a length-based reduction charge. MD5,
 CRC32 and Adler declarations also add no fixed surcharge: their existing
