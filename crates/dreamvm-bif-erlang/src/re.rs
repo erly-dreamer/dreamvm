@@ -1023,7 +1023,7 @@ fn translate_ascii_classes(pat: &str) -> String {
             let positive = matches!(n, b'w' | b'd' | b's');
             let negative = matches!(n, b'W' | b'D' | b'S');
             if (positive || negative) && !(in_class && negative) {
-                out.push_str(&ascii_class_for(n, in_class));
+                push_ascii_class(&mut out, n, in_class);
                 i += 2;
                 continue;
             }
@@ -1059,7 +1059,7 @@ fn translate_ascii_classes(pat: &str) -> String {
 /// selects the bare set body (for use inside `[...]`) vs the standalone
 /// bracketed form. A negated class with `in_class` is never requested (the
 /// caller leaves it engine-default).
-fn ascii_class_for(esc: u8, in_class: bool) -> String {
+fn push_ascii_class(out: &mut String, esc: u8, in_class: bool) {
     let (body, negated) = match esc {
         b'w' => ("0-9A-Za-z_", false),
         b'W' => ("0-9A-Za-z_", true),
@@ -1068,15 +1068,24 @@ fn ascii_class_for(esc: u8, in_class: bool) -> String {
         // OTP/PCRE `\s` = HT, LF, VT, FF, CR, space.
         b's' => (r" \t\n\x0b\x0c\r", false),
         b'S' => (r" \t\n\x0b\x0c\r", true),
-        _ => unreachable!("ascii_class_for called with non-class escape"),
+        _ => unreachable!("push_ascii_class called with non-class escape"),
     };
+    let expansion_len = if in_class {
+        body.len()
+    } else {
+        body.len() + 2 + usize::from(negated)
+    };
+    out.reserve(expansion_len);
     if in_class {
         debug_assert!(!negated, "negated class inside [...] not representable");
-        body.to_string()
-    } else if negated {
-        format!("[^{body}]")
+        out.push_str(body);
     } else {
-        format!("[{body}]")
+        out.push('[');
+        if negated {
+            out.push('^');
+        }
+        out.push_str(body);
+        out.push(']');
     }
 }
 
