@@ -143,3 +143,11 @@ fn persistent_map_lookup_retains_global_identity_without_binary_charge() {
         "{{true,true,true,1024,41},{0,0}}",
     );
 }
+
+#[test]
+fn remote_max_heap_kill_refuses_before_collection_completion() {
+    compare_entry(
+        "remote_kill_phase",
+        "{true,killed,true,[gc_major_start,gc_max_heap_size]}",
+    );
+}
