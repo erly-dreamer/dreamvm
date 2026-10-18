@@ -5,4 +5,6 @@ mod materialize;
 #[cfg(feature = "beam")]
 mod nif;
 #[cfg(feature = "beam")]
+mod port;
+#[cfg(feature = "beam")]
 mod system;
