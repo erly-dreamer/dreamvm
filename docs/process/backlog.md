@@ -280,7 +280,7 @@ bounded change that was not worth bundling with the dead-code deletions.
 `SchedulingPolicy` (`dreamvm-bif-traits`) has one implementor, `LatencyPolicy`
 in `dreamvm-interp`, yet `P: SchedulingPolicy` is threaded through
 `ProcessImpl<P>` and `Dispatcher<.., P>`: about 125 type-parameter sites in
-`dreamvm-interp/src/lib.rs` alone, roughly 100 more across 15 further files in
+`dreamvm-interp/src/lib.rs` (counted before it was split into modules), roughly 100 more across 15 further files in
 `dreamvm-interp`, `dreamvm-sched`, `dreamvm-jit-cranelift`, and `dreamvm-cli`.
 Monomorphisation makes the parameter zero-cost, so the case is readability
 only. Shape: delete the trait, move the two consts onto `LatencyPolicy` (or

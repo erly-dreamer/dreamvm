@@ -7,7 +7,7 @@ Ground-truth methodology:
 - **BIF presence**: `#[bif]`, static BIF registry entries, and crate-default
   BIF declarations identify native function implementations.
 - **Interpreter intercepts**: `try_intercept_*` functions in
-  `crates/dreamvm-interp/src/lib.rs` identify operations handled by the VM
+  `crates/dreamvm-interp/src/` (chiefly `intercept/`) identify operations handled by the VM
   instead of ordinary bytecode dispatch.
 - **Native hosted processes**: built-in child factories in
   `dreamvm-host-runtime` own processes such as `net_kernel`

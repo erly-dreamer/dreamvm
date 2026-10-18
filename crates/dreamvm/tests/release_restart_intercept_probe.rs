@@ -35,7 +35,8 @@
 //!    caller to expect a continuation that never comes.
 //!
 //! `dreamvm-interp`'s `try_intercept_release_handler_install` and
-//! `try_intercept_heart` (`crates/dreamvm-interp/src/lib.rs`) close both
+//! `try_intercept_heart`
+//! (`crates/dreamvm-interp/src/intercept/service_intercepts.rs`) close both
 //! gaps: the former fails loud with `{error, no_erts_upgrade_path}` up
 //! front whenever the target release's `erts_vsn` (read from `RELEASES`)
 //! differs from [`dreamvm_interp::pinned_erts_version`] -- the only ERTS

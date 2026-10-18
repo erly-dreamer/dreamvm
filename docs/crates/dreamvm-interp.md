@@ -1120,13 +1120,29 @@ query flags without depending on an unstarted init request loop.
 
 `Dispatcher<P>` drives the instruction loop. The hot path keeps the instruction
 offset and reduction counter local, while opcode helpers own the less common
-state transitions. Most opcode arms are `Dispatcher` methods in `src/lib.rs`;
-the extracted groups are:
+state transitions. The run loop and the call, receive, send, exception and
+tracing paths are `Dispatcher` methods in `src/lib.rs`, beside `ProcessImpl`,
+its field inventories and the execution-root tripwires. The extracted groups
+come in two shapes. Free functions taking `&mut ProcessImpl<P>`:
 
 - `dispatch/binary.rs` handles bit syntax, match contexts, and binary builders;
 - `dispatch/runtime_*.rs` contains the runtime calls that need interpreter
   context, such as code loading, module metadata, statistics, and native
   introspection.
+
+And `impl Dispatcher` blocks that carry opcode-method families:
+
+- `dispatch/guards.rs`, `data.rs`, `float.rs`, `records.rs`, `maps.rs` and
+  `bit_syntax.rs` hold the guard tests, data movement and frame opcodes, float
+  arithmetic, record and map opcodes, and the bit-syntax opcodes.
+
+Outside `dispatch/`, the resident subsystems live in `src/resident/` (one file
+per subsystem: its request and holder types, its `impl ProcessImpl` settlement
+methods and its owner-transfer types), the intercepted OTP modules in
+`src/intercept/`, owner-transfer `Custody` impls in
+`src/resident_owner_transfer/custody.rs`, `InterpError` in `src/error.rs`, and
+the unit tests in `src/tests.rs` and four sibling `*_tests.rs` files. A new
+module that needs the crate's shared names starts with `use crate::*;`.
 
 The private default-off `bif0-dispatch-hints` comparison consumes the original
 lowered static/process table slot for zero-argument BIF instructions. Unhinted

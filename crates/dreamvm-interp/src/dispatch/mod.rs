@@ -7,6 +7,11 @@
 //!
 //! ## Contract
 //!
+//! Two shapes live here. The `guards`, `data`, `float`, `records`, `maps` and
+//! `bit_syntax` modules are `impl Dispatcher` blocks: opcode-method families
+//! that moved out of `lib.rs` unchanged and still read the dispatcher's loop
+//! state. The other modules follow the contract below.
+//!
 //! Each handler is a free function taking `&mut ProcessImpl<P>` plus whatever
 //! operands the opcode carries. A handler is responsible for advancing
 //! `process.ip` exactly as the original arm did: the main loop simply calls the
