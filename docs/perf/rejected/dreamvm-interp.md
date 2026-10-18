@@ -377,3 +377,144 @@
   shows a repeatable CPU or cycle reduction without moving cost to the control
   or other populated rows. There is no fixed percentage threshold; include
   same-peer controls and the layout cost in any new comparison.
+
+## Short-circuit the second boolean-atom name check
+
+- **Idea:** In `dreamvm-interp`'s `Dispatcher::op_is_boolean`, replace the two
+  eager atom-name checks with a short-circuit `true || false` check. The
+  experiment used a default-off, direct-crate selector and changed no facade
+  feature.
+- **Verdict:** `slower`. This applies to the measured false-atom, nonatom, and
+  mixed rows; the true-heavy and tiny rows did not establish a task-clock
+  change. It rejects this short-circuit implementation, not the broader
+  possibility of avoiding repeated atom-name projection. It establishes no
+  whole-application speed result.
+- **Evidence:** Measured 2026-10-18 against the same interpreter source and
+  ordinary optimized owning-crate bench. The baseline had both maintained
+  consumer features enabled and the direct candidate feature disabled; the
+  candidate enabled only `boolean-guard-short-circuit`. Both builds used Cargo
+  default features. Their compiler-artifact graphs each contained 408 records
+  and matched after removing only that selector from the candidate graph. The
+  workload was the maintained `boolean_guard_short_circuit` Harness consumer,
+  which ran the committed `guards` BEAM fixture and checked the returned guard
+  pass count. The five rows were: 64 calls (`tiny`); and 262,144 calls each for
+  all-true booleans, all-false booleans, nonatoms, and the mixed
+  `true,false,int0` pattern. The exact fixed input accounting was:
+
+  | Row | Pattern | Guard calls | Expected guard passes |
+  | --- | --- | ---: | ---: |
+  | `tiny` | `true,false,int0` | 64 | 43 |
+  | `true-heavy` | `true` | 262,144 | 262,144 |
+  | `false-atom-heavy` | `false` | 262,144 | 262,144 |
+  | `nonatom-heavy` | `int0` | 262,144 | 0 |
+  | `mixed` | `true,false,int0` | 262,144 | 174,763 |
+
+  Expected pass counts were checked inside the consumer and the complete
+  two-line output, exit status, and perf stderr were
+  checked for every invocation. `guard_calls` is only a work counter, not a
+  semantic-result digest.
+
+  Each row was run in two seven-pair blocks. Every block had two warmups, seven
+  A/A baseline pairs, and seven interleaved A/B pairs; the two blocks were
+  pooled to N=14. Across the five rows this retained 300 raw records: 280
+  measured invocations (70 A/A pairs and 70 A/B pairs, two invocations per
+  pair) plus 20 warmups, with no exclusions. A/A is
+  reported separately and was not subtracted from A/B. Pair confidence
+  intervals use 10,000 paired-percentile bootstrap resamples (seed 20261018).
+  The runner pinned the measured child to CPU 2 and the monitor to CPU 3, used
+  a two-second quiet gate (at most 10% CPU-2 busy), sampled host state every
+  250 ms, and bounded each row phase at 120 seconds. The machine was Linux
+  7.2.2 Arch x86_64 with glibc 2.44 and an Intel Core Ultra 9 285HX; perf was
+  7.2.2-1 and CPU 2 used the powersave governor.
+
+  Baseline and candidate were built with the ordinary release profile using
+  these feature sets:
+
+  ```sh
+  cargo build --release --locked -p dreamvm-interp \
+    --bench selected_etf_fun_environment --bench boolean_guard_short_circuit \
+    --features selected-etf-fun-env-index-consumer,boolean-guard-short-circuit-consumer \
+    --message-format=json
+  cargo build --release --locked -p dreamvm-interp \
+    --bench selected_etf_fun_environment --bench boolean_guard_short_circuit \
+    --features selected-etf-fun-env-index-consumer,boolean-guard-short-circuit-consumer,boolean-guard-short-circuit \
+    --message-format=json
+  ```
+
+  Each of the five rows (`tiny`, `true-heavy`, `false-atom-heavy`,
+  `nonatom-heavy`, and `mixed`) was run in both the initial block and the
+  `extra7` block, using `python3 f44-run-phase.py ROW` and
+  `python3 f44-run-phase.py ROW extra7`, respectively. Each block contained
+  seven A/A pairs and seven interleaved A/B pairs, pooled to N=14 per row.
+  The bench ran with no positional arguments, `DREAM_F44_ROW=ROW`, and
+  `TMPDIR=/home/dhedlund/dream-slot-2-disk/tmp`, using `instructions:u`,
+  `cycles:u`, and `task-clock:u` on CPU 2. Each child used `HOME=/home/dhedlund`,
+  `PATH=/usr/bin:/bin`, `LANG=C`, and `LC_ALL=C`; the controller used a
+  scrubbed environment and recorded the row-specific environment. The runner
+  validated full stdout,
+  status, counter coverage, source/build bindings, and every raw record.
+
+  In the tables, `A → B` gives the two arm medians; each paired delta and 95%
+  interval is in percent. The A/A table compares the same baseline executable
+  against itself.
+
+**A/A control** — paired deltas are `(second / first - 1) × 100`; task-clock is milliseconds.
+
+| Workload | Instructions, first → second | Paired Δ [95% CI] | Cycles, first → second | Paired Δ [95% CI] | Task-clock ms, first → second | Paired Δ [95% CI] |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| tiny | 83,863,529.5 → 83,864,626.5 | -0.006754% [-0.018138%, +0.016278%] | 41,935,242.5 → 41,731,882.5 | -0.519997% [-0.937837%, -0.018358%] | 10.600 → 10.565 | -0.611616% [-1.984108%, +0.571429%] |
+| true-heavy | 5,433,077,755 → 5,433,076,495 | -0.000069% [-0.000306%, +0.000281%] | 1,109,701,430 → 1,109,656,734.5 | +0.094042% [-0.518594%, +0.749434%] | 210.900 → 211.125 | -0.078063% [-0.290589%, +0.447278%] |
+| false-atom-heavy | 5,433,341,446.5 → 5,433,343,522.5 | +0.000055% [-0.000139%, +0.000140%] | 1,116,823,820 → 1,114,762,809 | -0.501137% [-0.907627%, +0.516192%] | 212.700 → 212.180 | -0.348489% [-0.754134%, +0.356444%] |
+| nonatom-heavy | 5,303,067,680.5 → 5,303,059,680 | -0.000137% [-0.000280%, +0.000099%] | 1,094,502,928 → 1,092,782,656.5 | -0.241930% [-0.802995%, +0.295874%] | 209.300 → 208.390 | -0.155058% [-0.813715%, +0.627966%] |
+| mixed | 4,646,454,968.5 → 4,646,450,236.5 | -0.000107% [-0.000546%, +0.000168%] | 980,116,272 → 978,568,125 | +0.844454% [-1.599023%, +1.448739%] | 186.515 → 186.750 | +0.597547% [-1.643093%, +1.548950%] |
+
+**A/B candidate** — paired deltas are `(second / first - 1) × 100`; task-clock is milliseconds.
+
+| Workload | Instructions, first → second | Paired Δ [95% CI] | Cycles, first → second | Paired Δ [95% CI] | Task-clock ms, first → second | Paired Δ [95% CI] |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| tiny | 83,872,281.5 → 83,860,527.5 | -0.011904% [-0.025446%, +0.013263%] | 42,288,405 → 42,475,943.5 | +1.226740% [+0.117074%, +2.033360%] | 10.790 → 10.735 | +0.756252% [-0.278293%, +2.442957%] |
+| true-heavy | 5,433,082,067 → 5,412,095,959 | -0.386181% [-0.386440%, -0.385892%] | 1,121,628,982.5 → 1,119,104,562 | -0.055680% [-0.824212%, +0.905192%] | 212.365 → 212.415 | -0.129981% [-0.726151%, +0.490589%] |
+| false-atom-heavy | 5,433,348,258.5 → 5,433,075,953 | -0.004929% [-0.005162%, -0.004727%] | 1,119,347,781 → 1,128,406,336.5 | +1.266081% [+0.334351%, +1.649834%] | 212.240 → 214.750 | +1.233544% [+0.209800%, +1.630486%] |
+| nonatom-heavy | 5,303,055,799 → 5,302,784,918 | -0.005106% [-0.005324%, -0.004948%] | 1,101,076,826 → 1,108,347,250.5 | +0.925383% [+0.135353%, +1.594637%] | 209.235 → 211.480 | +1.128144% [+0.459198%, +1.649849%] |
+| mixed | 4,646,457,968 → 4,639,275,497 | -0.154620% [-0.154711%, -0.154436%] | 977,756,687.5 → 986,642,634.5 | +0.942384% [+0.273394%, +1.534474%] | 185.285 → 187.365 | +0.955192% [+0.385873%, +1.487470%] |
+
+  In A/B task-clock, the false-atom row increased 1.234%
+  (95% CI +0.210% to +1.630%), the nonatom row increased 1.128%
+  (+0.459% to +1.650%), and the mixed row increased 0.955%
+  (+0.386% to +1.487%). True-heavy was −0.130%
+  (−0.726% to +0.491%) and tiny was +0.756%
+  (−0.278% to +2.443%), both uncertain. Instructions decreased on all four
+  sustained rows, but paired cycles rose on false-atom, nonatom, and mixed;
+  no causal explanation is inferred from those metric differences.
+- **Source:** The measured baseline computed both predicates before combining
+  them:
+
+  ```rust
+  let is_true = term
+      .atom_name_is("true")
+      .map_err(|_| InterpError::MalformedLexicalOperand)?;
+  let is_false = term
+      .atom_name_is("false")
+      .map_err(|_| InterpError::MalformedLexicalOperand)?;
+  let passed = is_true || is_false;
+  ```
+
+  The candidate evaluated the second predicate only after the first returned
+  false:
+
+  ```rust
+  let passed = term
+      .atom_name_is("true")
+      .map_err(|_| InterpError::MalformedLexicalOperand)?
+      || term
+          .atom_name_is("false")
+          .map_err(|_| InterpError::MalformedLexicalOperand)?;
+  ```
+
+  The source selector and conditional production branch were removed; the
+  eager baseline remains. Both consumer benches and the committed `guards`
+  BEAM fixture remain available for the existing interpreter oracle.
+- **Reopen when:** A simpler one-projection implementation can resolve one
+  borrowed canonical atom name and compare both literals while preserving
+  malformed-index errors and activated-literal projection errors, then measure
+  that implementation against the current eager baseline on the same rows.
