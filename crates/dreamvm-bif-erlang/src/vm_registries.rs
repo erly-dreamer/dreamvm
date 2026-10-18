@@ -909,6 +909,14 @@ pub struct VmRegistries {
     /// Disabled homes still publish their actual phase so a sibling enable
     /// starts at its transition boundary. Gather remains available while off.
     pub msacc_enabled: AtomicBool,
+    /// Whether any phase accounting (microstate or wall time) is on. While it
+    /// is off a phase transition touches only its lock-free cell in
+    /// [`Self::msacc_phases`]; turning it on seeds the counters from the cells.
+    pub msacc_active: AtomicBool,
+    /// The actual phase of each normal home below
+    /// [`crate::msacc::MAX_PHASE_HOMES`]: `0` for none, else the state's
+    /// index plus one. The sole phase authority while accounting is off.
+    pub msacc_phases: Box<[std::sync::atomic::AtomicU8]>,
     /// Per-scheduler-id microstate counters, keyed by `SchedulerId` (`1..=N`).
     /// Phase boundaries settle current spans while `msacc_enabled` is set.
     /// Read by `statistics(microstate_accounting)` to
@@ -1613,6 +1621,10 @@ impl VmRegistries {
                     ),
                     system_profile_active: AtomicBool::new(false),
                     msacc_enabled: AtomicBool::new(false),
+                    msacc_active: AtomicBool::new(false),
+                    msacc_phases: (0..crate::msacc::MAX_PHASE_HOMES)
+                        .map(|_| std::sync::atomic::AtomicU8::new(0))
+                        .collect(),
                     msacc_counters: std::sync::Mutex::new(HashMap::new()),
 
                     console_input_eof: AtomicBool::new(false),

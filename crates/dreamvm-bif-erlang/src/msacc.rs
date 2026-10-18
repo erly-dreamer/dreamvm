@@ -298,11 +298,21 @@ pub fn transition_home_phase(
     sched_id: u32,
     state: Option<MsaccState>,
 ) {
+    use std::sync::atomic::Ordering;
+    // The cell is published first, then the active flag is read (both
+    // sequentially consistent). An enabler stores the flag and then reads the
+    // cells under the counter lock, so either it sees this phase or this
+    // transition sees the flag and takes the locked path below.
+    let cell = vm.msacc_phases.get(sched_id as usize);
+    if let Some(cell) = cell {
+        cell.store(encode_phase(state), Ordering::SeqCst);
+        if !vm.msacc_active.load(Ordering::SeqCst) {
+            return;
+        }
+    }
     let mut counters = vm.msacc_counters.lock().expect("msacc_counters poisoned");
-    let enabled = vm.msacc_enabled.load(std::sync::atomic::Ordering::Relaxed);
-    let wall_enabled = vm
-        .wall_time_enabled
-        .load(std::sync::atomic::Ordering::Relaxed);
+    let enabled = vm.msacc_enabled.load(Ordering::Relaxed);
+    let wall_enabled = vm.wall_time_enabled.load(Ordering::Relaxed);
     let home = counters.entry(sched_id).or_default();
     let start = if enabled || wall_enabled {
         let now = std::time::Instant::now();
@@ -314,6 +324,53 @@ pub fn transition_home_phase(
         None
     };
     home.live_span = state.map(|state| LiveSpan { state, start });
+}
+
+/// Normal homes whose phase has a lock-free cell. A higher identity is always
+/// published under the counter lock.
+pub const MAX_PHASE_HOMES: usize = 1024;
+
+fn encode_phase(state: Option<MsaccState>) -> u8 {
+    state.map_or(0, |state| {
+        1 + MsaccState::ALL
+            .iter()
+            .position(|candidate| *candidate == state)
+            .expect("every state is listed") as u8
+    })
+}
+
+fn decode_phase(code: u8) -> Option<MsaccState> {
+    usize::from(code)
+        .checked_sub(1)
+        .map(|index| MsaccState::ALL[index])
+}
+
+/// Start every cell-published phase as a live span at `now`.
+///
+/// Called under the counter lock by the writer that turns accounting from off
+/// to on, after it has stored the active flag. Spans left by an earlier
+/// accounting period are replaced: while it was off the cells were the only
+/// phase authority.
+fn seed_live_spans(
+    vm: &crate::vm_registries::VmRegistries,
+    counters: &mut std::collections::HashMap<u32, MsaccCounters>,
+    now: std::time::Instant,
+) {
+    use std::sync::atomic::Ordering;
+    for (id, cell) in vm.msacc_phases.iter().enumerate() {
+        let state = decode_phase(cell.load(Ordering::SeqCst));
+        let id = u32::try_from(id).expect("phase home identity fits u32");
+        match (state, counters.get_mut(&id)) {
+            (Some(state), _) => {
+                counters.entry(id).or_default().live_span = Some(LiveSpan {
+                    state,
+                    start: Some(now),
+                });
+            }
+            (None, Some(home)) => home.live_span = None,
+            (None, None) => {}
+        }
+    }
 }
 
 /// Settle all live normal-home prefixes before gathering under the same lock.
@@ -360,18 +417,26 @@ pub fn set_wall_time_enabled(vm: &crate::vm_registries::VmRegistries, enable: bo
     }
     vm.runtime_metrics.set_dirty_wall_time(enable, |now| {
         let msacc_enabled = vm.msacc_enabled.load(Ordering::Relaxed);
-        for home in homes.values_mut() {
-            home.settle_live_span(now, msacc_enabled, previous);
-            if enable {
-                home.wall_active_ns = 0;
+        let was_active = msacc_enabled || previous;
+        if was_active {
+            for home in homes.values_mut() {
+                home.settle_live_span(now, msacc_enabled, previous);
             }
         }
         if enable {
+            for home in homes.values_mut() {
+                home.wall_active_ns = 0;
+            }
             *vm.sched_wall_enabled_at
                 .lock()
                 .expect("wall epoch poisoned") = Some(now);
         }
         vm.wall_time_enabled.store(enable, Ordering::Relaxed);
+        let active = msacc_enabled || enable;
+        vm.msacc_active.store(active, Ordering::SeqCst);
+        if active && !was_active {
+            seed_live_spans(vm, &mut homes, now);
+        }
     });
     previous
 }
@@ -493,15 +558,22 @@ pub fn set_enabled_on(vm: &crate::vm_registries::VmRegistries, new_state: Option
     let mut counters = vm.msacc_counters.lock().expect("msacc_counters poisoned");
     let prev = vm.msacc_enabled.load(Ordering::Relaxed);
     let changes = new_state.is_none() || new_state.is_some_and(|enable| enable != prev);
-    if changes {
-        let now = std::time::Instant::now();
+    let wall = vm.wall_time_enabled.load(Ordering::Relaxed);
+    let was_active = prev || wall;
+    let now = std::time::Instant::now();
+    if changes && was_active {
         for home in counters.values_mut() {
-            home.settle_live_span(now, prev, vm.wall_time_enabled.load(Ordering::Relaxed));
+            home.settle_live_span(now, prev, wall);
         }
     }
     match new_state {
         Some(enable) if enable != prev => {
             vm.msacc_enabled.store(enable, Ordering::Relaxed);
+            let active = enable || wall;
+            vm.msacc_active.store(active, Ordering::SeqCst);
+            if active && !was_active {
+                seed_live_spans(vm, &mut counters, now);
+            }
         }
         None => {
             counters.retain(|_, home| {
@@ -541,14 +613,90 @@ pub fn is_enabled_on(vm: &crate::vm_registries::VmRegistries) -> bool {
 mod tests {
     use super::*;
 
+    /// The actual phase of a home, from whichever authority holds it.
+    fn phase_of(vm: &crate::vm_registries::VmRegistries, id: u32) -> Option<MsaccState> {
+        if vm.msacc_active.load(std::sync::atomic::Ordering::SeqCst) {
+            vm.msacc_counters
+                .lock()
+                .unwrap()
+                .get(&id)
+                .and_then(|home| home.live_span.map(|span| span.state))
+        } else {
+            decode_phase(vm.msacc_phases[id as usize].load(std::sync::atomic::Ordering::SeqCst))
+        }
+    }
+
+    #[test]
+    fn enabling_mid_run_starts_every_published_phase_at_the_enable() {
+        let vm = crate::vm_registries::VmRegistries::new().expect("qualified test VM clock");
+        transition_home_phase(&vm, 1, Some(MsaccState::Emulator));
+        transition_home_phase(&vm, 2, Some(MsaccState::Sleep));
+        transition_home_phase(&vm, 3, Some(MsaccState::Gc));
+        transition_home_phase(&vm, 3, None);
+        // Nothing accrued while off, and the cells know every home.
+        assert!(vm.msacc_counters.lock().unwrap().is_empty());
+        assert!(!set_enabled_on(&vm, Some(true)));
+        {
+            let counters = vm.msacc_counters.lock().unwrap();
+            assert_eq!(counters[&1].live_span.unwrap().state, MsaccState::Emulator);
+            assert_eq!(counters[&2].live_span.unwrap().state, MsaccState::Sleep);
+            assert!(counters.get(&3).is_none_or(|home| home.live_span.is_none()));
+            assert_eq!(counters[&1].emulator_ns, 0);
+            assert!(counters[&1].live_span.unwrap().start.is_some());
+        }
+        // A transition while on settles the span it closes into its state.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        transition_home_phase(&vm, 1, Some(MsaccState::Gc));
+        assert!(vm.msacc_counters.lock().unwrap()[&1].emulator_ns > 0);
+        // Disabling and transitioning again keeps the cell exact for the next
+        // enable, even though the counter map now holds a stale span.
+        assert!(set_enabled_on(&vm, Some(false)));
+        transition_home_phase(&vm, 1, Some(MsaccState::Aux));
+        assert_eq!(phase_of(&vm, 1), Some(MsaccState::Aux));
+        assert!(!set_enabled_on(&vm, Some(true)));
+        assert_eq!(
+            vm.msacc_counters.lock().unwrap()[&1]
+                .live_span
+                .unwrap()
+                .state,
+            MsaccState::Aux
+        );
+    }
+
+    #[test]
+    fn concurrent_transitions_and_enable_never_lose_the_final_phase() {
+        for _ in 0..200 {
+            let vm = std::sync::Arc::new(
+                crate::vm_registries::VmRegistries::new().expect("qualified test VM clock"),
+            );
+            let worker = {
+                let vm = std::sync::Arc::clone(&vm);
+                std::thread::spawn(move || {
+                    for index in 0..64 {
+                        let state = MsaccState::ALL[index % MsaccState::ALL.len()];
+                        transition_home_phase(&vm, 1, Some(state));
+                    }
+                    transition_home_phase(&vm, 1, Some(MsaccState::Gc));
+                })
+            };
+            set_enabled_on(&vm, Some(true));
+            worker.join().unwrap();
+            assert_eq!(phase_of(&vm, 1), Some(MsaccState::Gc));
+            set_enabled_on(&vm, Some(false));
+            assert_eq!(phase_of(&vm, 1), Some(MsaccState::Gc));
+        }
+    }
+
     #[test]
     fn disabled_phases_start_clocks_at_each_accounting_enable() {
         let vm = crate::vm_registries::VmRegistries::new().expect("qualified test VM clock");
         transition_home_phase(&vm, 1, Some(MsaccState::Emulator));
         transition_home_phase(&vm, 1, Some(MsaccState::Gc));
-        let disabled = vm.msacc_counters.lock().unwrap()[&1];
-        assert_eq!(disabled.live_span.unwrap().state, MsaccState::Gc);
-        assert!(disabled.live_span.unwrap().start.is_none());
+        assert_eq!(phase_of(&vm, 1), Some(MsaccState::Gc));
+        assert!(
+            vm.msacc_counters.lock().unwrap().is_empty(),
+            "a disabled transition publishes only its lock-free cell"
+        );
 
         assert!(!set_enabled_on(&vm, Some(true)));
         let mut enabled = vm.msacc_counters.lock().unwrap()[&1];
@@ -572,7 +720,7 @@ mod tests {
 
         assert!(set_wall_time_enabled(&vm, false));
         transition_home_phase(&vm, 1, None);
-        assert!(vm.msacc_counters.lock().unwrap()[&1].live_span.is_none());
+        assert_eq!(phase_of(&vm, 1), None);
     }
 
     #[test]
@@ -621,19 +769,9 @@ mod tests {
                 paused_wall
             );
             inner.set_phase(MsaccState::Gc);
-            assert_eq!(
-                inner_vm.msacc_counters.lock().unwrap()[&2]
-                    .live_span
-                    .unwrap()
-                    .state,
-                MsaccState::Gc
-            );
+            assert_eq!(phase_of(&inner_vm, 2), Some(MsaccState::Gc));
         }
-        assert!(
-            inner_vm.msacc_counters.lock().unwrap()[&2]
-                .live_span
-                .is_none()
-        );
+        assert_eq!(phase_of(&inner_vm, 2), None);
         assert_eq!(
             vm.msacc_counters.lock().unwrap()[&1]
                 .live_span
@@ -648,11 +786,7 @@ mod tests {
             panic!("exercise nested normal-home unwind");
         }));
         assert!(unwind.is_err());
-        assert!(
-            inner_vm.msacc_counters.lock().unwrap()[&2]
-                .live_span
-                .is_none()
-        );
+        assert_eq!(phase_of(&inner_vm, 2), None);
         assert_eq!(
             vm.msacc_counters.lock().unwrap()[&1]
                 .live_span
