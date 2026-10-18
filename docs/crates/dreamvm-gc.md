@@ -439,6 +439,23 @@ root, collection, and integration tests rather than a parallel shadow model.
 
 ## Collection and sizing
 
+The pinned Linux x86 runtime reports `jit:ns` without frame pointers. OTP's
+`erl_vm.h` selects one CP word and a three-CP redzone for that native-stack
+build, so bytecode checks and GC use `S_RESERVED = 4`. Runtime message fitting
+instead uses `HEAP_LIMIT`, subtracting `S_REDZONE = 3` before its strict fit
+comparison. DREAM's current shared one-word reserve does not distinguish those
+consumers. It is soft pressure accounting, not physical stack safety: the
+interpreter stack and RegionSet backing have separate owners.
+
+The external-MFA reservation fixture establishes an empty traced Full baseline
+and retains every adjacent Sequence boundary row. Its compiled target trims
+to one Y slot before the call; the pinned `seq_loop/3` has no frame and checks
+each original four-, two- or one-cell group. The explicit baseline Full reports
+stack size five in OTP and three in DREAM, a separate existing wrapper-frame
+observation. Neither that baseline nor these allocation boundaries establish
+the cause of the retained-list Minor fallback mismatch. Purpose-specific
+reserve correction and message-fit qualification remain pending.
+
 A minor collection promotes live survivors from the previous collection to
 old space. Newer live allocations remain young and become survivors for the
 next collection. Stopped growth preserves that boundary; full and hibernate
