@@ -12165,6 +12165,7 @@ impl Scheduler {
                 let inbox_notify = &self.io.sched_inbox_notify;
                 let socket_notify = &self.io.socket_delivery_notify;
                 let ingress_notify = self.kernel.external_ingress_notify();
+                let dist_notify = &self.io.dist_inbox_notify;
                 let lifecycle = &self.env.trace_lifecycle;
                 tokio::task::block_in_place(|| {
                     handle.block_on(async move {
@@ -12177,6 +12178,7 @@ impl Scheduler {
                             _ = inbox_notify.notified() => {}
                             _ = socket_notify.notified() => {}
                             _ = ingress_notify.notified() => {}
+                            _ = dist_notify.notified() => {}
                             _ = lifecycle.wake().notified() => {}
                             _ = &mut sleep => {}
                         }
@@ -12343,6 +12345,7 @@ impl Scheduler {
             let inbox_notify = &self.io.sched_inbox_notify;
             let socket_notify = &self.io.socket_delivery_notify;
             let ingress_notify = self.kernel.external_ingress_notify();
+            let dist_notify = &self.io.dist_inbox_notify;
             let lifecycle = &self.env.trace_lifecycle;
             tokio::task::block_in_place(|| {
                 handle.block_on(async move {
@@ -12353,6 +12356,7 @@ impl Scheduler {
                         _ = inbox_notify.notified() => {}
                         _ = socket_notify.notified() => {}
                         _ = ingress_notify.notified() => {}
+                        _ = dist_notify.notified() => {}
                         _ = lifecycle.wake().notified() => {}
                         _ = &mut sleep => {}
                     }

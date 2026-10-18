@@ -332,7 +332,8 @@ correction uses the same prepared source and publication protocol. Idle timer
 queries include the original correction deadline for live BEAM work or clock
 monitors. Empty VMs still drain, and frozen virtual time excludes host correction.
 Timer and no-timer parks both listen to the original external host ingress and
-trace-lifecycle notifications alongside port, socket and sibling-home wakes.
+trace-lifecycle notifications alongside port, socket, distribution-inbox and
+sibling-home wakes.
 A publication after park entry therefore resumes the owning service without
 waiting for an unrelated timer; its existing deadline remains in the select.
 
@@ -3406,9 +3407,11 @@ this recipe terminal. Other ready-interrupt variants, the remaining native
 producers, and every root-bearing publisher remain open; the legacy/default
 completion disposition is not a selected migration adapter.
 
-Trap futures are manually polled with a noop waker. Constructors must observe
-completion through repeated direct polls without relying on a runtime wake or
-Tokio cooperative-budget replenishment. Prefer a spawned producer plus a
+Trap futures are manually polled with a rootless waker for the original home's
+existing trap readiness notification. Async readiness wakes its parked owner;
+the canonical pending-trap set still owns polling, cancellation and settlement.
+Interrupted nonfiber polls retain that same wake contract. Manual polls do not
+replenish Tokio's cooperative budget. Prefer a spawned producer plus a
 scheduler-polled completion slot. If the leaf itself is a Tokio receiver or
 join handle, wrap that leaf in `tokio::task::unconstrained`; awaiting it
 directly can strand a ready trap after Tokio's per-task budget is exhausted.

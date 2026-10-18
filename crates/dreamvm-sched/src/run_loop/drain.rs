@@ -40,6 +40,19 @@ use erly_symbols::{Atom, NodeName};
 
 use crate::Scheduler;
 
+/// Rootless readiness for the original home's existing trap park source.
+struct TrapCompletionWake(Arc<tokio::sync::Notify>);
+
+impl std::task::Wake for TrapCompletionWake {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
 #[cfg(feature = "beam")]
 type SelectedPortHomeExitSettlement = (
     dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult,
@@ -11791,28 +11804,25 @@ impl Scheduler {
                 node,
                 connection_id,
                 is_hidden,
-            } => {
-                self.apply_selected_nodeup_event(node, *connection_id, *is_hidden, true)
-                    .map_err(|()| event)
-            }
+            } => self
+                .apply_selected_nodeup_event(node, *connection_id, *is_hidden, true)
+                .map_err(|()| event),
             DistEvent::NodeUpShard {
                 node,
                 connection_id,
                 is_hidden,
-            } => {
-                self.apply_selected_nodeup_event(node, *connection_id, *is_hidden, false)
-                    .map_err(|()| event)
-            }
+            } => self
+                .apply_selected_nodeup_event(node, *connection_id, *is_hidden, false)
+                .map_err(|()| event),
             DistEvent::NodeDown { .. } => self
                 .apply_selected_nodedown_event(&event, true)
                 .map_err(|()| event),
             DistEvent::NodeDownShard { .. } => self
                 .apply_selected_nodedown_event(&event, false)
                 .map_err(|()| event),
-            DistEvent::MonitorNodeConnectFailed { primary, .. } => {
-                self.apply_selected_nodedown_event(&event, *primary)
-                    .map_err(|()| event)
-            }
+            DistEvent::MonitorNodeConnectFailed { primary, .. } => self
+                .apply_selected_nodedown_event(&event, *primary)
+                .map_err(|()| event),
             DistEvent::Send { to, message } => {
                 if match self.forward_dist_event_to_owner(&event, to) {
                     Ok(forwarded) => forwarded,
@@ -12624,14 +12634,12 @@ impl Scheduler {
                     .settle_selected_dist_port_suspend(sus_pid, dist_port)
                     .map_err(|_| event)
             }
-            DistEvent::ResumeDistSenders { dist_port } => {
-                self.apply_selected_dist_port_resume(dist_port, true)
-                    .map_err(|()| event)
-            }
-            DistEvent::ResumeDistSendersShard { dist_port } => {
-                self.apply_selected_dist_port_resume(dist_port, false)
-                    .map_err(|()| event)
-            }
+            DistEvent::ResumeDistSenders { dist_port } => self
+                .apply_selected_dist_port_resume(dist_port, true)
+                .map_err(|()| event),
+            DistEvent::ResumeDistSendersShard { dist_port } => self
+                .apply_selected_dist_port_resume(dist_port, false)
+                .map_err(|()| event),
         }
     }
 
@@ -13068,10 +13076,7 @@ impl Scheduler {
     ) -> Result<(), ()> {
         let mut pending = match self.io.pending_selected_nodeup.take() {
             Some(pending) => {
-                assert_eq!(
-                    &pending.node, node,
-                    "node-up retry changed its exact node"
-                );
+                assert_eq!(&pending.node, node, "node-up retry changed its exact node");
                 assert_eq!(
                     pending.connection_id, connection_id,
                     "node-up retry changed its connection id"
@@ -14658,10 +14663,11 @@ impl Scheduler {
                     })
                     .transpose()
                     .expect("active http_bin passive plan is allocation-complete");
-                match self
-                    .kernel
-                    .publish_selected_message_build_plan(owner, data, passive.is_none())
-                {
+                match self.kernel.publish_selected_message_build_plan(
+                    owner,
+                    data,
+                    passive.is_none(),
+                ) {
                     Ok(_) => {}
                     Err(failure) if failure.is_transient() => {
                         socket_deliveries.restore_front(delivery);
@@ -14680,9 +14686,9 @@ impl Scheduler {
                 // The data is visible, so a refused notice cannot restore the
                 // delivery without replaying the data.
                 if let Some(passive) = passive
-                    && let Err(failure) =
-                        self.kernel
-                            .publish_selected_message_build_plan(owner, passive, true)
+                    && let Err(failure) = self
+                        .kernel
+                        .publish_selected_message_build_plan(owner, passive, true)
                 {
                     tracing::error!(
                         target: "dreamvm_sched::socket",
@@ -15296,10 +15302,9 @@ impl Scheduler {
     /// messages, as ordinary sends to dead pids do.
     fn publish_pending_native_messages(&mut self) {
         while let Some((owner, message)) = self.io.pending_native_messages.pop_front() {
-            let Some(trace_pending) = self
-                .kernel
-                .with_resident(&owner, |process| process.has_selected_receive_trace_holder())
-            else {
+            let Some(trace_pending) = self.kernel.with_resident(&owner, |process| {
+                process.has_selected_receive_trace_holder()
+            }) else {
                 continue;
             };
             if trace_pending {
@@ -15357,10 +15362,11 @@ impl Scheduler {
     /// `ssl:*`, `pg:*`), the BIF returns `NativeOutcome::Trap(future)` and the
     /// interpreter installs the future on `Process.pending_trap`, then parks
     /// the caller in `TrapWaiting`. This function polls every published future
-    /// once per scheduler slot with a noop waker. A trap constructor must
-    /// therefore expose completion through repeated direct polls; it cannot
-    /// depend on its waker being scheduled or on Tokio replenishing a
-    /// cooperative task budget. The usual shape is spawned work plus a direct
+    /// once per scheduler slot with its original home's readiness waker.
+    /// A completion wakes the existing trap park source; the canonical pending
+    /// set remains the only owner of future polling and settlement. Manual
+    /// polling still cannot rely on Tokio replenishing a cooperative task
+    /// budget. The usual shape is spawned work plus a direct
     /// completion-slot probe. A Tokio leaf future must be wrapped in
     /// `tokio::task::unconstrained` before it enters this manual poll path.
     ///
@@ -15382,8 +15388,10 @@ impl Scheduler {
             return;
         }
 
-        let noop_waker = futures_util::task::noop_waker_ref();
-        let mut noop_cx = std::task::Context::from_waker(noop_waker);
+        let wake = std::task::Waker::from(Arc::new(TrapCompletionWake(Arc::clone(
+            &self.io.socket_delivery_notify,
+        ))));
+        let mut context = std::task::Context::from_waker(&wake);
 
         for pid in self.kernel.pids_with_pending_traps() {
             // Terminal custody owns cancellation of this same pending future.
@@ -15459,7 +15467,7 @@ impl Scheduler {
                 let fut = proc.pending_trap.as_mut()?;
                 // `TrapFuture = Pin<Box<dyn Future>>`. `as_mut()` gives
                 // `Pin<&mut dyn Future>`, which implements `Future::poll`.
-                Some(fut.as_mut().poll(&mut noop_cx))
+                Some(fut.as_mut().poll(&mut context))
             });
 
             let Some(Some(poll_result)) = polled else {
@@ -17054,8 +17062,10 @@ impl Scheduler {
             return;
         }
 
-        let noop_waker = futures_util::task::noop_waker_ref();
-        let mut noop_cx = std::task::Context::from_waker(noop_waker);
+        let wake = std::task::Waker::from(Arc::new(TrapCompletionWake(Arc::clone(
+            &self.io.socket_delivery_notify,
+        ))));
+        let mut context = std::task::Context::from_waker(&wake);
 
         // A mailbox-awaiting process (`TrapWaiting` plus `mailbox_await`,
         // no `pending_trap`) interrupted by an exit signal. Poll-once analog of
@@ -17073,7 +17083,7 @@ impl Scheduler {
         // into the resuming process's young region, not off-slot.
         let Some(polled) = self.kernel.with_resident_mut(pid, |proc| {
             if let Some(fut) = proc.pending_trap.as_mut() {
-                fut.as_mut().poll(&mut noop_cx)
+                fut.as_mut().poll(&mut context)
             } else {
                 // No trap installed (a `TrapWaiting` park owned by the
                 // apply_fun seam): nothing to poll; take the abandon arm
@@ -19490,7 +19500,9 @@ mod resident_locality_tests {
 
         scheduler.drain_spawn_intents();
         for _ in 0..8 {
-            if !scheduler.test_contains_resident(&child) { break; }
+            if !scheduler.test_contains_resident(&child) {
+                break;
+            }
             let _ = scheduler.run_one();
         }
 
