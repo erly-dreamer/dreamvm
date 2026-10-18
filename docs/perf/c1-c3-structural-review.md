@@ -504,7 +504,7 @@ retained roles is the explicit post-collection identity refresh, which must
 rebuild raw object keys after movement. The scheduler's
 [`drive_running_yielding_semantic_pair`](../../crates/dreamvm-sched/src/process_kernel.rs)
 keeps one `RegionSetSemanticPairLoan` around its bounded slice through
-[`with_yielding_semantic_pair_loan`](../../crates/dreamvm-term/src/execution_word/region_set/storage.rs).
+[`with_yielding_semantic_pair_loan`](../../crates/dreamvm-term/src/execution_word/region_set/storage/semantic_pair.rs).
 Each advance and nonmoving descendant-root fulfillment requalifies fresh root
 views through the same immutable source and projection cache; those views end
 before the holder root vector grows. When budget remains, a fulfilled root
@@ -586,7 +586,7 @@ paired values and review limits are in the [run record](runs/c1-c3-broader-runti
 
 Sources: [`ProcessImpl` semantic consumers](../../crates/dreamvm-interp/src/lib.rs)
 (`shared_selected_semantic_pair`, `release_completed_lexical_semantic_read`,
-running map consumers), [`storage.rs` semantic sources](../../crates/dreamvm-term/src/execution_word/region_set/storage.rs),
+running map consumers), [`storage/semantic_source.rs` semantic sources](../../crates/dreamvm-term/src/execution_word/region_set/storage/semantic_source.rs),
 the [GC holder-root refresh](../../crates/dreamvm-gc/src/heap/collection.rs), and
 [scheduler settlement](../../crates/dreamvm-sched/src/run_loop/mod.rs). The
 codec boundary is implemented by
@@ -888,6 +888,7 @@ accounts for material current work. If preparation/replacement is small, move
 to semantic execution rather than extending the old replacement diagnosis.
 
 Sources: [`storage.rs`](../../crates/dreamvm-term/src/execution_word/region_set/storage.rs)
+and [`storage/owner_fragment.rs`](../../crates/dreamvm-term/src/execution_word/region_set/storage/owner_fragment.rs)
 (`LiveB5Source`, `prepare_term_build_candidate`, `prepare_fragment_heap_copy`,
 `prepare_multi_fragment_heap_copy`, `prepare_direct_fragment_tail`,
 `try_install_prepared_term_tail`, `trace_b5_reachability`) and
@@ -1029,6 +1030,7 @@ hypothesis. Do not rewrite HAMT point lookup or add a general cache on the
 strength of an unmeasured worst case.
 
 Sources: [`storage.rs`](../../crates/dreamvm-term/src/execution_word/region_set/storage.rs)
+and [`storage/map_update.rs`](../../crates/dreamvm-term/src/execution_word/region_set/storage/map_update.rs)
 (`step_hybrid_schedule_order`, `PreparedMapUpdateCandidateSemanticWorkspace`,
 ordered child-mode selection, `start_or_resume_routed_map_lookup`). Historical
 `HamtMapStorage::canonical_order` and `flat_map_position` are available in the

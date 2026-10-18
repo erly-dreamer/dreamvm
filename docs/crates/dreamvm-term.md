@@ -225,6 +225,38 @@ forbidden. The parent storage kernel retains raw descriptors, checked owner
 admission, match-context installation and the shared preparation values. Existing
 public reexports and evidence modules keep their paths.
 
+The rest of the storage kernel's safe behaviour lives in flat children of
+`execution_word/region_set/storage/`, each forbidding unsafe code, while
+`storage.rs` keeps every data definition, every item containing `unsafe`, the
+installation and relocation kernel, and the session custody ceremony:
+
+- `detach.rs`: direct detach plans, hybrid materialization and root batches.
+- `collection.rs`: stopped collection, growth and reachability planning.
+- `lexical_semantic.rs`: the resumable lexical semantic engine and its owner
+  entry points.
+- `owner_map_point.rs`: map update and remove point receipts, candidates and
+  installs.
+- `owner_map_semantic.rs`: map-update semantic pairs, rooted hashes, snapshots
+  and root fulfilment.
+- `owner_fragment.rs`: fragment root batches, heap-copy transit and fragment
+  copy preparation.
+- `owner_import.rs`: module-literal, owned-term and record imports.
+- `term_build_plan.rs`: term build plans, roles and canonical map sources.
+- `map_update.rs`: the map-update candidate workspace, hybrid schedules and
+  receipts.
+- `semantic_source.rs`: live, socket-message and rooted semantic sources.
+- `owner_term_build.rs`: term builds, tails, writable appends and cons and
+  tuple loans.
+- `term_ref.rs`: checked term references, walks and map value projection.
+- `owner_read.rs`: owner root admission, term-ref entry points and pins.
+- `semantic_pair.rs`: the yielding semantic pair loan.
+- `custody.rs`: pin custody for resumable sessions.
+
+Storage tests follow the same split under `storage/tests/`, with fixtures and
+helpers kept in `storage/tests.rs`. The test modules of `otp_hamt.rs`,
+`fragment_lifecycle.rs` and `persistent_map_store.rs` live in their own
+`tests.rs` files, with test-only fault seams in a `test_support.rs` beside them.
+
 BEAM binary-match extraction preserves a qualified large carrier's original
 bit offset and backing, including byte-sized views beginning between bytes.
 The pinned sub-bitstring copy law applies at or below the ordinary inline limit.
