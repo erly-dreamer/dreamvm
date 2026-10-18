@@ -73,8 +73,12 @@ public surface and the OTP-source-cited subset each item maps to.
   alone advances these segments, and the frame owns them until retirement. `PreparedDistSend`
   restricts ordinary delivery to process, registered-name, and alias targets,
   while
-  `PreparedDistSpawnRequest` retains the variable options and arguments of
-  op 29 without placing either in the scalar control allocation.
+  `PreparedDistSpawnRequest` retains the variable options, optional sequence-trace
+  token, and arguments of ops 29 and 30 without placing them in the scalar
+  control allocation. `PreparedDistSpawnReply` retains the optional token of
+  op 32 after its scalar reply fields. Both keep token chunks in the original
+  frame cursor, and rejection returns the complete unchanged source. The
+  spawn-request term allowance covers options, token, and arguments together.
   `Connection::prepare_preencoded_send` and
   `Connection::prepare_preencoded_spawn_request` construct exact-connection,
   cache-neutral frames without rebuilding or flattening any term. When

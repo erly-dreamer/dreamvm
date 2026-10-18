@@ -451,7 +451,7 @@ impl Connection {
         )
     }
 
-    /// Compute the exact combined ETF options-plus-arguments allowance for one
+    /// Compute the exact combined ETF options, token, and arguments allowance for one
     /// prepared spawn request under this negotiated connection.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)] // The fields are the op-29 wire tuple.

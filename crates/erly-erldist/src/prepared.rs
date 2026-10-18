@@ -410,7 +410,7 @@ pub struct PreparedDistSend {
     message: PreencodedEtfTerm,
 }
 
-/// Compute the exact combined ETF options-plus-arguments budget for one
+/// Compute the exact combined ETF options, token, and arguments budget for one
 /// prepared spawn request under a negotiated connection and adapter limit.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)] // The fields are the op-29 wire tuple.
@@ -460,6 +460,7 @@ pub struct PreparedDistSpawnRequest {
     function: Atom,
     arity: u32,
     options: PreencodedEtfTerm,
+    trace_token: Option<PreencodedEtfTerm>,
     arguments: PreencodedEtfTerm,
 }
 
@@ -472,6 +473,7 @@ pub struct PreparedDistSpawnReply {
     to: Pid,
     flags: SpawnReplyFlags,
     result: SpawnResult,
+    trace_token: Option<PreencodedEtfTerm>,
 }
 
 impl PreparedDistSpawnReply {
@@ -482,7 +484,14 @@ impl PreparedDistSpawnReply {
             to,
             flags,
             result,
+            trace_token: None,
         }
+    }
+
+    /// Retain the original sequence-trace token as a separate control segment.
+    pub fn with_trace_token(mut self, trace_token: PreencodedEtfTerm) -> Self {
+        self.trace_token = Some(trace_token);
+        self
     }
 }
 
@@ -507,8 +516,15 @@ impl PreparedDistSpawnRequest {
             function,
             arity,
             options,
+            trace_token: None,
             arguments,
         }
+    }
+
+    /// Retain the original sequence-trace token after the options control term.
+    pub fn with_trace_token(mut self, trace_token: PreencodedEtfTerm) -> Self {
+        self.trace_token = Some(trace_token);
+        self
     }
 }
 
@@ -1109,6 +1125,14 @@ pub(crate) fn prepare_dist_spawn_request(
     let Some(body_len) = dist_prefix_len
         .checked_add(control_len)
         .and_then(|len| len.checked_add(request.options.len()))
+        .and_then(|len| {
+            len.checked_add(
+                request
+                    .trace_token
+                    .as_ref()
+                    .map_or(0, PreencodedEtfTerm::len),
+            )
+        })
         .and_then(|len| len.checked_add(payload_version_len))
         .and_then(|len| len.checked_add(request.arguments.len()))
         .and_then(|len| u32::try_from(len).ok())
@@ -1141,7 +1165,7 @@ pub(crate) fn prepare_dist_spawn_request(
         owner,
         prefix,
         control_tail: Some(request.options),
-        trace_token: None,
+        trace_token: request.trace_token,
         payload_version: !has_dist_header,
         message: Some(request.arguments),
         phase: PreparedFramePhase::Prefix,
@@ -1170,6 +1194,9 @@ pub(crate) fn prepare_dist_spawn_reply(
     let control_len = spawn_reply_control_len(&reply);
     let Some(body_len) = dist_prefix_len
         .checked_add(control_len)
+        .and_then(|len| {
+            len.checked_add(reply.trace_token.as_ref().map_or(0, PreencodedEtfTerm::len))
+        })
         .and_then(|len| u32::try_from(len).ok())
     else {
         return Err(PreparedDistSpawnReplyFailure {
@@ -1198,7 +1225,7 @@ pub(crate) fn prepare_dist_spawn_reply(
         owner,
         prefix,
         control_tail: None,
-        trace_token: None,
+        trace_token: reply.trace_token,
         payload_version: false,
         message: None,
         phase: PreparedFramePhase::Prefix,
@@ -1220,7 +1247,13 @@ fn spawn_reply_control_len(reply: &PreparedDistSpawnReply) -> usize {
 }
 
 fn write_spawn_reply_control(reply: &PreparedDistSpawnReply, out: &mut Vec<u8>) {
-    out.extend_from_slice(&[TAG_SMALL_TUPLE_EXT, 5, TAG_SMALL_INTEGER_EXT, 31]);
+    let traced = reply.trace_token.is_some();
+    out.extend_from_slice(&[
+        TAG_SMALL_TUPLE_EXT,
+        if traced { 6 } else { 5 },
+        TAG_SMALL_INTEGER_EXT,
+        if traced { 32 } else { 31 },
+    ]);
     write_ref(&reply.request_id, out);
     write_pid(&reply.to, out);
     write_u64(reply.flags.to_raw(), out);
@@ -1260,7 +1293,13 @@ fn spawn_control_prefix_len_parts(
 }
 
 fn write_spawn_control_prefix(request: &PreparedDistSpawnRequest, out: &mut Vec<u8>) {
-    out.extend_from_slice(&[TAG_SMALL_TUPLE_EXT, 6, TAG_SMALL_INTEGER_EXT, 29]);
+    let traced = request.trace_token.is_some();
+    out.extend_from_slice(&[
+        TAG_SMALL_TUPLE_EXT,
+        if traced { 7 } else { 6 },
+        TAG_SMALL_INTEGER_EXT,
+        if traced { 30 } else { 29 },
+    ]);
     write_ref(&request.request_id, out);
     write_pid(&request.from, out);
     write_pid(&request.group_leader, out);

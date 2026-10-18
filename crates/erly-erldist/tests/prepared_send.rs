@@ -645,3 +645,114 @@ fn prepared_spawn_reply_rejection_returns_the_exact_source() {
     let enabled = Connection::establish(disabled_flags.set(DFlag::Spawn), 1, 1);
     assert!(enabled.prepare_preencoded_spawn_reply(reply).is_ok());
 }
+
+#[test]
+fn prepared_traced_spawn_frames_preserve_segment_order_and_rejection() {
+    let node = Atom::known("sender@host");
+    let from = pid(&node, 7);
+    let child = pid(&node, 9);
+    let request_id = Ref::new(node, 1, &[41, 42]).expect("request ref");
+    let token = Term::Tuple(vec![
+        Term::SmallInteger(3),
+        Term::SmallInteger(37),
+        Term::SmallInteger(43),
+        Term::Pid(from.clone()),
+        Term::SmallInteger(7),
+    ]);
+    let options = Term::List {
+        elements: vec![Term::Atom(Atom::known("monitor"))],
+        tail: Box::new(Term::Nil),
+    };
+    let arguments = Term::List {
+        elements: vec![Term::Pid(from.clone())],
+        tail: Box::new(Term::Nil),
+    };
+    for flags in [
+        DFlags::default().set(DFlag::Spawn),
+        DFlags::default()
+            .set(DFlag::Spawn)
+            .clear(DFlag::DistHdrAtomCache)
+            .clear(DFlag::Fragments),
+    ] {
+        let disabled = Connection::establish(flags.clear(DFlag::Spawn), 1, 1);
+        let request = PreparedDistSpawnRequest::new(
+            request_id.clone(),
+            from.clone(),
+            from.clone(),
+            Atom::known("worker"),
+            Atom::known("start"),
+            1,
+            preencoded(&options, Some(3)),
+            preencoded(&arguments, Some(3)),
+        )
+        .with_trace_token(preencoded(&token, Some(4)));
+        let (kind, request) = disabled
+            .prepare_preencoded_spawn_request(request)
+            .expect_err("disabled spawn retains every segment")
+            .into_parts();
+        assert_eq!(
+            kind,
+            PreparedDistSpawnRequestFailureKind::FeatureNotNegotiated(DFlag::Spawn)
+        );
+        let sender = Connection::establish(flags, 1, 1);
+        let mut frame = sender
+            .prepare_preencoded_spawn_request(request)
+            .expect("recovered traced request frames");
+        let expected = frame_bytes(&frame);
+        let mut actual = Vec::new();
+        while !frame.is_empty() {
+            actual.push(frame.front_chunk()[0]);
+            frame.advance_front(1);
+        }
+        assert_eq!(actual, expected);
+        let mut receiver = Connection::establish(flags, 1, 1);
+        assert_eq!(
+            receiver.feed_bytes(&actual),
+            vec![DistEvent::Message(Box::new(DistMessage::SpawnRequest {
+                request_id: request_id.clone(),
+                from: from.clone(),
+                group_leader: from.clone(),
+                module: Atom::known("worker"),
+                function: Atom::known("start"),
+                arity: 1,
+                options: vec![SpawnOption::Monitor].into(),
+                arg_list: arguments.clone(),
+                trace_token: Some(token.clone()),
+            }))]
+        );
+        for result in [
+            SpawnResult::Spawned(child.clone()),
+            SpawnResult::Error(Atom::known("badopt")),
+        ] {
+            let reply = PreparedDistSpawnReply::new(
+                request_id.clone(),
+                from.clone(),
+                SpawnReplyFlags::from_raw(0),
+                result.clone(),
+            )
+            .with_trace_token(preencoded(&token, Some(4)));
+            let (kind, reply) = disabled
+                .prepare_preencoded_spawn_reply(reply)
+                .expect_err("disabled spawn retains reply token")
+                .into_parts();
+            assert_eq!(
+                kind,
+                PreparedDistSpawnReplyFailureKind::FeatureNotNegotiated(DFlag::Spawn)
+            );
+            let frame = sender
+                .prepare_preencoded_spawn_reply(reply)
+                .expect("recovered traced reply frames");
+            let mut receiver = Connection::establish(flags, 1, 1);
+            assert_eq!(
+                receiver.feed_bytes(&frame_bytes(&frame)),
+                vec![DistEvent::Message(Box::new(DistMessage::SpawnReply {
+                    request_id: request_id.clone(),
+                    to: from.clone(),
+                    flags: SpawnReplyFlags::from_raw(0),
+                    result,
+                    trace_token: Some(token.clone()),
+                }))]
+            );
+        }
+    }
+}
