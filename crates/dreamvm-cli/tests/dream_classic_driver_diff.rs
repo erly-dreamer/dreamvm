@@ -667,3 +667,36 @@ fn linked_prim_inet_ignorefd_retains_passive_receive_and_donor() {
     );
     assert_eq!(verdict(&run_descriptor_fixture("ignore", true)), stock);
 }
+
+#[test]
+fn linked_prim_inet_fdopen_preserves_replaced_owned_connection() {
+    let stock = verdict(&run_descriptor_fixture("owned", false));
+    assert_eq!(
+        stock,
+        concat!(
+            "OWNED_false={{ok,<<\"replacement\">>},{true,true},{ok,<<\"original\">>},true}\n",
+            "OWNED_true={{ok,<<\"replacement\">>},{true,true},{ok,<<\"original\">>},true}"
+        )
+    );
+    assert_eq!(verdict(&run_descriptor_fixture("owned", true)), stock);
+}
+
+#[test]
+fn linked_prim_inet_ignorefd_gates_active_delivery() {
+    let stock = verdict(&run_descriptor_fixture("active_ignore", false));
+    assert_eq!(stock, "IGNORE_ACTIVE={gated,<<\"active\">>,none}");
+    assert_eq!(
+        verdict(&run_descriptor_fixture("active_ignore", true)),
+        stock
+    );
+}
+
+#[test]
+fn linked_prim_inet_replacement_receive_survives_original_waiter_exit() {
+    let stock = verdict(&run_descriptor_fixture("caller_exit", false));
+    assert_eq!(
+        stock,
+        "CALLER_EXIT={{error,ealready},true,{ok,<<\"following\">>},true}"
+    );
+    assert_eq!(verdict(&run_descriptor_fixture("caller_exit", true)), stock);
+}

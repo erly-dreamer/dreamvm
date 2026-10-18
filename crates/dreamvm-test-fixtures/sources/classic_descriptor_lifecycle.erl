@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([replacement/0, ignore/0]).
+-export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -48,3 +48,74 @@ ignore() ->
     ok=prim_inet:close(W),
     ok=gen_tcp:send(C,<<"donor">>), {ok,<<"donor">>}=gen_tcp:recv(A,0,3000),
     clean(L,C,A).
+
+owned() -> owned(false),owned(true).
+owned(Pending) ->
+    {ok,L1}=gen_tcp:listen(0,[binary,{active,false}]), {ok,P1}=inet:port(L1),
+    {ok,W}=prim_inet:open(tcp,inet,stream,[{mode,binary},{active,false}]),
+    ok=prim_inet:connect(W,{127,0,0,1},P1,3000), {ok,A1}=gen_tcp:accept(L1,3000),
+    {ok,F1}=prim_inet:getfd(W), {L2,C2,A2,F2}=pair(),
+    Ref=case Pending of true -> {ok,R}=prim_inet:async_recv(W,0,1000),R; false -> none end,
+    [1]=port_control(W,16#03f1a30d,<<1,1,F2:32,1:32>>),
+    Names={prim_inet:sockname(W) =:= prim_inet:sockname(C2),
+           prim_inet:peername(W) =:= prim_inet:peername(C2)},
+    ok=gen_tcp:send(A2,<<"replacement">>),
+    ok=gen_tcp:send(A1,<<"original">>),
+    Read=case Pending of
+        true -> receive {inet_async,W,Ref,Value} -> Value after 3000 -> missing end;
+        false -> prim_inet:recv(W,0,3000)
+    end,
+    %% Restore the selected ordinal before close, so OTP can withdraw its
+    %% original subscription. FDOPEN still leaves it prebound, not owned.
+    [1]=port_control(W,16#03f1a30d,<<1,1,F1:32,1:32>>),
+    ok=prim_inet:close(W),
+    {ok,Old}=prim_inet:fdopen(tcp,inet,stream,F1),
+    ok=prim_inet:setopts(Old,[{mode,binary},{active,false}]),
+    OldRead=prim_inet:recv(Old,0,3000),
+    ok=gen_tcp:send(C2,<<"donor-stays">>), {ok,<<"donor-stays">>}=gen_tcp:recv(A2,0,3000),
+    io:format("OWNED_~p=~0p~n",[Pending,{Read,Names,OldRead,prim_inet:getfd(C2) =:= {ok,F2}}]),
+    prim_inet:close(Old),gen_tcp:close(A1),gen_tcp:close(L1),clean(L2,C2,A2).
+
+active_ignore() ->
+    {L,C,A,Fd}=pair(), {ok,W}=prim_inet:fdopen(tcp,inet,stream,Fd),
+    ok=prim_inet:setopts(W,[{mode,binary},{active,true}]),
+    ok=prim_inet:ignorefd(W,true), ok=gen_tcp:send(A,<<"active">>),
+    Before=receive {tcp,W,_} -> early after 100 -> gated end,
+    ok=prim_inet:ignorefd(W,false),
+    After=receive {tcp,W,Value} -> Value after 3000 -> missing end,
+    Duplicate=receive {tcp,W,_} -> duplicate after 0 -> none end,
+    io:format("IGNORE_ACTIVE=~0p~n",[{Before,After,Duplicate}]),
+    ok=prim_inet:close(W),
+    ok=gen_tcp:send(C,<<"still-open">>), {ok,<<"still-open">>}=gen_tcp:recv(A,0,3000),
+    clean(L,C,A).
+
+caller_exit() ->
+    {L1,C1,A1,F1}=pair(), {L2,C2,A2,F2}=pair(),
+    {ok,W}=prim_inet:fdopen(tcp,inet,stream,F1),
+    ok=prim_inet:setopts(W,[{mode,binary},{active,false}]),
+    Parent=self(),
+    {Reader,Monitor}=spawn_monitor(fun() ->
+        {ok,Ref}=prim_inet:async_recv(W,0,1000),
+        Parent ! {admitted,self(),Ref}, receive done -> ok end
+    end),
+    Ref=receive {admitted,Reader,R} -> R after 3000 -> error(not_admitted) end,
+    exit(Reader,kill), receive {'DOWN',Monitor,process,Reader,killed} -> ok after 3000 -> error(no_down) end,
+    [1]=port_control(W,16#03f1a30d,<<1,1,F2:32,1:32>>),
+    StillPending=prim_inet:async_recv(W,0,100),
+    ok=gen_tcp:send(A2,<<"accepted-before-exit">>),ok=gen_tcp:send(A1,<<"old-ready">>),
+    %% Sending a following marker and receiving exactly the marker witnesses
+    %% completion of the original caller-independent operation first.
+    Completed=wait_available(W,1000),
+    ok=gen_tcp:send(A2,<<"following">>),
+    Read=prim_inet:recv(W,0,3000),
+    NoReply=receive {inet_async,W,Ref,_} -> wrong_recipient after 0 -> true end,
+    [1]=port_control(W,16#03f1a30d,<<1,1,F1:32,1:32>>),ok=prim_inet:close(W),
+    io:format("CALLER_EXIT=~0p~n",[{StillPending,Completed,Read,NoReply}]),
+    clean(L1,C1,A1),clean(L2,C2,A2).
+
+wait_available(_W,0) -> error(receive_slot_not_released);
+wait_available(W,N) ->
+    case prim_inet:getstat(W,[recv_oct]) of
+        {ok,[{recv_oct,0}]} -> receive after 1 -> wait_available(W,N-1) end;
+        {ok,[{recv_oct,Count}]} when Count > 0 -> true
+    end.
