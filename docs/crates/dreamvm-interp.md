@@ -2598,7 +2598,12 @@ entry hooks and routes with no further hook. The observable extent comes from
 that admitted generation's actual function metadata; native hook argument
 arity remains its original separate input. Actual target transitions,
 completed process-call handoffs and validated exception terminals consume the
-source receipt. Body and GC work keep their existing owners. File intercepts
+source receipt. Selected map-update BIFs complete through their original
+scheduler-owned map holder. That terminal validates the paid source against
+the same request owner and IP before publishing its result, then consumes the
+receipt with the actual successor transition. Preparation, refusal and
+nonterminal configuration-map work retain it; neither opcode nor body work is
+refunded or repeated. Body and GC work keep their existing owners. File intercepts
 stop through their actual selected process/stateless call holders. Embedded
 file reads qualify original virtual-path ownership before preparing their
 host-owned answer recipe. The original compatibility-build cohort retains that

@@ -3075,9 +3075,9 @@ is:
   restoration. The ordinary running PostDispatch collector still needs this
   precollection admission and first-refused-phase ordering.
   The original running allocation-loop trace-info and collection-tag probes
-  currently abort at the retained paid-call source owner/IP invariant before
-  reporting their trace observations. Their unchanged oracles remain open
-  alongside the running call-admission boundary.
+  agree with pinned OTP after selected map-update completion consumes its
+  original paid-call receipt. Their complete trace-field and collection-tag
+  oracles do not establish running precollection max-heap refusal ordering.
   Under the selected heap, queued and pending request identifiers stay in the
   process root census until the exact running or parked inventory detaches
   them. The requester then receives a destination-built

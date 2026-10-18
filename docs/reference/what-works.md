@@ -265,6 +265,11 @@ result is installed, so a result allocation retry does not receive again.
 
 ## Allocation observations
 
+Running-process GC trace events report the same information keys and
+collection-kind tags as pinned OTP. Map updates such as `maps:remove/2`
+complete across scheduler yields without repeating the call or charging its
+entry again.
+
 `maps:put/3` on a received large map preserves the binary header for an
 unchanged value. Keeping both map versions alive does not charge that binary
 again when it survives collection. Compound `persistent_term` lookups retain
