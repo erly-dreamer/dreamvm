@@ -1355,6 +1355,8 @@ pub enum ExceptionSpec {
     Badarg,
     /// `badarg` with OTP's bad-option error-info cause.
     BadOption,
+    /// `badarg` with OTP's invalid-monitor-type error-info cause.
+    BadType,
     /// `badarg` with the timer arming BIFs' time error-info cause.
     TimerTime,
     /// `badarg` with the name registration BIF's exact error-info cause.

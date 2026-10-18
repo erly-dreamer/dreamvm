@@ -40811,6 +40811,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let reason = match spec {
                             dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
                             dreamvm_bif_traits::ExceptionSpec::BadOption => ("badarg", 3, true),
+                            dreamvm_bif_traits::ExceptionSpec::BadType => ("badarg", 3, true),
                             dreamvm_bif_traits::ExceptionSpec::TimerTime => ("badarg", 3, true),
                             dreamvm_bif_traits::ExceptionSpec::RegisterCause(_) => {
                                 ("badarg", 3, true)
@@ -40966,6 +40967,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                                 cause.atom_name()
                                             } else if matches!(spec, dreamvm_bif_traits::ExceptionSpec::Session) {
                                                 "session"
+                                            } else if matches!(spec, dreamvm_bif_traits::ExceptionSpec::BadType) {
+                                                "badtype"
                                             } else if matches!(spec, dreamvm_bif_traits::ExceptionSpec::TimerTime) {
                                                 "time"
                                             } else {
@@ -49851,6 +49854,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let reason = match spec {
             dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
             dreamvm_bif_traits::ExceptionSpec::BadOption => ("badarg", 3, true),
+            dreamvm_bif_traits::ExceptionSpec::BadType => ("badarg", 3, true),
             dreamvm_bif_traits::ExceptionSpec::TimerTime => ("badarg", 3, true),
             dreamvm_bif_traits::ExceptionSpec::RegisterCause(_) => ("badarg", 3, true),
             dreamvm_bif_traits::ExceptionSpec::Session => ("badarg", 3, true),
@@ -49961,6 +49965,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             cause.atom_name()
                         } else if matches!(spec, dreamvm_bif_traits::ExceptionSpec::Session) {
                             "session"
+                        } else if matches!(spec, dreamvm_bif_traits::ExceptionSpec::BadType) {
+                            "badtype"
                         } else if matches!(spec, dreamvm_bif_traits::ExceptionSpec::TimerTime) {
                             "time"
                         } else {

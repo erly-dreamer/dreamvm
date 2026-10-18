@@ -51,9 +51,10 @@ qualifies the exact source carrier and window under the current lease.
 - `NativeBuild`, `NativePinned`, and the typed build and exception outcomes
   prepare destination-owned results. Prepared roots remain tied to the call
   until installation or a contained failure terminal.
-- `BadOption` and `TimerTime` preserve OTP's EEP 54 `badopt` and `time`
-  causes with the original lexical call arguments. The scheduler builds the
-  error-info map in the caller's destination under its complete inventory.
+- `BadOption`, `BadType` and `TimerTime` preserve OTP's EEP 54 `badopt`,
+  `badtype` and `time` causes with the original lexical call arguments. The
+  scheduler builds the error-info map in the caller's destination under its
+  complete inventory.
 - The fixed `NoRuntime` exception preserves the catchable `error:no_runtime`
   result of a native I/O call made without an async runtime.
 - `ErrorName` retains a static named error reason, including POSIX atoms, and

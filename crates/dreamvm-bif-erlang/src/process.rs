@@ -2166,6 +2166,8 @@ fn selected_monitor_target(
 /// Clock changes deliver `{CHANGE, Ref, time_offset, clock_service, Offset}`
 /// until the monitor is withdrawn. The scheduler commits the relation only
 /// after the reference build and exact source roots have passed validation.
+/// Invalid monitor kinds raise `badarg` with OTP's `badtype` diagnostic cause;
+/// invalid targets retain the target-specific diagnostic.
 #[bif(
     module = "erlang",
     name = "monitor",
@@ -2190,8 +2192,9 @@ fn bif_monitor_2_selected<'call>(
 /// Alias modes are `demonitor`, `reply_demonitor`, and `explicit_unalias`.
 /// A reply alias withdraws the monitor after its first delivered reply;
 /// an explicit alias survives DOWN until `unalias/1`. Invalid options raise
-/// `badarg`. A time-offset monitor accepts `clock_service` and delivers each
-/// change with the same custom tag until demonitoring.
+/// `badarg` with OTP's `badopt` diagnostic cause, before validating the monitor
+/// kind or target. A time-offset monitor accepts `clock_service` and delivers
+/// each change with the same custom tag until demonitoring.
 #[bif(
     module = "erlang",
     name = "monitor",
@@ -2218,9 +2221,29 @@ fn selected_monitor<'call>(
     if process.current_pid() != Some(caller) {
         return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
     }
+    // OTP bif.c::monitor_3 parses options before entering monitor(), which
+    // distinguishes an invalid type from an invalid target.
+    let options = if with_options {
+        match args.with_term_ref(2, |value| selected_spawn_monitor_options(value, 0)) {
+            Ok(Ok(options)) => dreamvm_process::process_bif::SelectedProcessMonitorOptions {
+                priority: options.priority,
+                alias: options.alias,
+                tag_option_index: options.tag_path.map(|path| path.monitor_option_index),
+            },
+            Ok(Err(SelectedSpawnParseFailure::Badarg)) => {
+                return selected_process_observation_raise(call, ExceptionSpec::BadOption);
+            }
+            Ok(Err(SelectedSpawnParseFailure::SystemLimit)) => {
+                return selected_process_observation_raise(call, ExceptionSpec::SystemLimit);
+            }
+            _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+        }
+    } else {
+        dreamvm_process::process_bif::SelectedProcessMonitorOptions::default()
+    };
     let kind = match args.with_term_ref(0, |value| value.as_atom()) {
         Ok(Ok(Some(kind))) => kind,
-        Ok(Ok(None)) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+        Ok(Ok(None)) => return selected_process_observation_raise(call, ExceptionSpec::BadType),
         _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
     };
     let target = if kind.as_str() == "process" {
@@ -2239,8 +2262,12 @@ fn selected_monitor<'call>(
             Ok(Ok(_)) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
             _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
         }
-    } else {
+    } else if kind.as_str() == "port" {
+        // Admitted port targets use the canonical port provider. A rejected
+        // target does not turn the recognized port kind into a type error.
         return selected_process_observation_raise(call, ExceptionSpec::Badarg);
+    } else {
+        return selected_process_observation_raise(call, ExceptionSpec::BadType);
     };
     if let SelectedMonitorTarget::Name { node, .. } = &target
         && node.as_str() != "nonode@nohost"
@@ -2249,24 +2276,6 @@ fn selected_monitor<'call>(
         // OTP bif.c::monitor rejects the remote tuple on an unnamed node.
         return selected_process_observation_raise(call, ExceptionSpec::Badarg);
     }
-    let options = if with_options {
-        match args.with_term_ref(2, |value| selected_spawn_monitor_options(value, 0)) {
-            Ok(Ok(options)) => dreamvm_process::process_bif::SelectedProcessMonitorOptions {
-                priority: options.priority,
-                alias: options.alias,
-                tag_option_index: options.tag_path.map(|path| path.monitor_option_index),
-            },
-            Ok(Err(SelectedSpawnParseFailure::Badarg)) => {
-                return selected_process_observation_raise(call, ExceptionSpec::Badarg);
-            }
-            Ok(Err(SelectedSpawnParseFailure::SystemLimit)) => {
-                return selected_process_observation_raise(call, ExceptionSpec::SystemLimit);
-            }
-            _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
-        }
-    } else {
-        dreamvm_process::process_bif::SelectedProcessMonitorOptions::default()
-    };
     let reference = process.mint_reference();
     let result = call.return_built(args, &[], {
         let reference = reference.clone();
