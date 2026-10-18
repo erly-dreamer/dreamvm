@@ -89,7 +89,8 @@ mod classic_tcp_input;
 #[doc(hidden)]
 pub use classic_descriptor_control::PreparedClassicDescriptorControl;
 pub use classic_tcp_input::{
-    ClassicTcpConnectRequest, ClassicTcpInput, ClassicTcpInputEvent, ClassicTcpOutputEvent,
+    ClassicTcpConnectRequest, ClassicTcpInput, ClassicTcpInputEvent, ClassicTcpOutputCompletion,
+    ClassicTcpOutputEvent,
 };
 #[doc(hidden)]
 pub use resource::TcpRole;

@@ -64,6 +64,7 @@ pub struct PendingClassicAsyncIo {
     monitors: Arc<dreamvm_bif_inet::InetMonitorRegistry>,
     deliveries: Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
     prepared: Option<dreamvm_bif_inet::PreparedClassicBirth>,
+    output_completion: Option<dreamvm_bif_inet::ClassicTcpOutputCompletion>,
 }
 
 impl PendingClassicAsyncIo {
@@ -104,6 +105,7 @@ impl PendingClassicAsyncIo {
             monitors,
             deliveries,
             prepared: None,
+            output_completion: None,
         }
     }
 
@@ -148,7 +150,16 @@ impl PendingClassicAsyncIo {
         }
     }
 
-    pub(super) fn complete_banked_tcp_connect(&mut self, result: std::io::Result<()>) {
+    pub(super) fn complete_banked_tcp_connect(
+        &mut self,
+        result: std::io::Result<()>,
+        completion: dreamvm_bif_inet::ClassicTcpOutputCompletion,
+    ) {
+        assert!(
+            self.output_completion.is_none(),
+            "one original output return"
+        );
+        self.output_completion = Some(completion);
         assert!(self.is_banked_tcp(), "same original single TCP token");
         drop(self.future.take());
         self.status = Some(result.as_ref().map(|_| ()).map_err(|error| {
@@ -259,6 +270,9 @@ impl PendingClassicAsyncIo {
 
     /// Activate only a still-live original Port after destination publication.
     pub fn activate_ready(&mut self, live: bool) {
+        if let Some(completion) = self.output_completion.take() {
+            completion.activate(live);
+        }
         if let Some(prepared) = self.prepared.take()
             && live
         {
@@ -333,6 +347,7 @@ impl PendingClassicAsyncIo {
             monitors,
             deliveries,
             prepared,
+            output_completion,
         } = self;
         let mut incident = None;
         macro_rules! retire {
@@ -343,6 +358,7 @@ impl PendingClassicAsyncIo {
                 );
             };
         }
+        retire!(output_completion);
         retire!(prepared);
         retire!(registry);
         retire!(monitors);
@@ -864,6 +880,7 @@ impl PortTable {
             status: None,
             delivery: None,
             prepared: None,
+            output_completion: None,
             completion_credit: Some(PendingPortDeliveryCredit {
                 reserved: Arc::clone(&self.pending_port_delivery_credits),
                 armed: true,
@@ -1106,6 +1123,7 @@ impl PortTable {
             monitors,
             deliveries,
             prepared: None,
+            output_completion: None,
             future: None,
             outcome: None,
             status: None,
@@ -1337,6 +1355,7 @@ impl PortTable {
             status: None,
             delivery: None,
             prepared: None,
+            output_completion: None,
             completion_credit: Some(PendingPortDeliveryCredit {
                 reserved: Arc::clone(&self.pending_port_delivery_credits),
                 armed: true,
@@ -1447,6 +1466,7 @@ impl PortTable {
             status: None,
             delivery: None,
             prepared: None,
+            output_completion: None,
             completion_credit: Some(PendingPortDeliveryCredit {
                 reserved: Arc::clone(&self.pending_port_delivery_credits),
                 armed: true,
@@ -1553,6 +1573,7 @@ impl PortTable {
             status: None,
             delivery: None,
             prepared: None,
+            output_completion: None,
             completion_credit: Some(PendingPortDeliveryCredit {
                 reserved: Arc::clone(&self.pending_port_delivery_credits),
                 armed: true,
@@ -1667,6 +1688,7 @@ impl PortTable {
             status: None,
             delivery: None,
             prepared: None,
+            output_completion: None,
             completion_credit: Some(PendingPortDeliveryCredit {
                 reserved: Arc::clone(&self.pending_port_delivery_credits),
                 armed: true,

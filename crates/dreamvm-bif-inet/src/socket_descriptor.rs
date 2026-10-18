@@ -328,12 +328,12 @@ enum RetiredQueuedWrite {
 }
 
 /// The original CONNECT record lends the same output selection, not its half.
-pub(crate) struct ClassicConnectSelection(Option<std::sync::Arc<ClassicSocket>>);
+pub(crate) struct ClassicConnectSelection(Option<std::sync::Arc<ClassicSocket>>, bool);
 
 impl Drop for ClassicConnectSelection {
     fn drop(&mut self) {
         if let Some(socket) = self.0.take() {
-            socket.finish_connect_selection(true);
+            socket.finish_connect_selection(self.1);
         }
     }
 }
@@ -343,8 +343,17 @@ impl ClassicConnectSelection {
     // withdraw output; a current Connected callback resumes its queued writer.
     pub(crate) fn release(mut self, withdraw_current: bool) {
         if let Some(socket) = self.0.take() {
-            socket.finish_connect_selection(withdraw_current);
+            socket.finish_connect_selection(withdraw_current && self.1);
         }
+    }
+
+    // Withdraw the callback's current descriptor now. The return receipt may
+    // wait for publication while FDOPEN installs a different current source.
+    pub(crate) fn withdraw_current(&mut self) {
+        let socket = self.0.as_ref().expect("original output selection");
+        let mut state = socket.selection.lock().expect("classic selection poisoned");
+        ClassicSocket::withdraw_current_write(&mut state);
+        self.1 = false;
     }
 
     pub(crate) fn poll_output(
@@ -1188,7 +1197,7 @@ impl ClassicSocket {
                 };
                 wait.purpose = WriteWaitPurpose::Connecting { parked };
                 state.write_wait = Some(wait);
-                Ok(Some(ClassicConnectSelection(Some(self.clone()))))
+                Ok(Some(ClassicConnectSelection(Some(self.clone()), true)))
             }
             Err(error) => Err(error),
         }

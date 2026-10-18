@@ -1,7 +1,7 @@
 //! Current-role input lent to the original classic Port operation bank.
 
 use crate::classic_port::{ClassicPortResource, ClassicResource};
-use crate::resource::{OwnedReadHalf, SocketInner};
+use crate::resource::{OwnedReadHalf, PreparedSocketOutputClear, SocketInner};
 use crate::socket_descriptor::{ClassicConnectSelection, ClassicReadSelection};
 use std::future::Future;
 use std::pin::Pin;
@@ -70,9 +70,58 @@ impl ClassicTcpConnectRequest {
 #[doc(hidden)]
 pub enum ClassicTcpOutputEvent {
     /// Current Connecting callback reads SO_ERROR on the current descriptor.
-    Connect(std::io::Result<()>),
+    Connect {
+        result: std::io::Result<()>,
+        completion: ClassicTcpOutputCompletion,
+    },
     /// Another current role releases the original output writer.
     Writer,
+}
+
+/// Original selected-output return held through recipient publication.
+#[doc(hidden)]
+pub struct ClassicTcpOutputCompletion {
+    selection: Option<ClassicConnectSelection>,
+    clear: Option<PreparedSocketOutputClear>,
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    input_wake: Option<std::task::Waker>,
+    read_wake: Option<std::task::Waker>,
+}
+
+impl ClassicTcpOutputCompletion {
+    /// Return the original writer only after the original result is settled.
+    pub fn activate(mut self, live: bool) {
+        let live = live && !self.closed.load(Ordering::Acquire);
+        if live {
+            drop(self.clear.take());
+        } else if let Some(clear) = self.clear.take() {
+            clear.clear();
+        }
+        if let Some(selection) = self.selection.take() {
+            selection.release(false);
+        }
+        if live {
+            if let Some(wake) = self.read_wake.take() {
+                wake.wake();
+            }
+            if let Some(wake) = self.input_wake.take() {
+                wake.wake();
+            }
+        }
+    }
+}
+
+impl Drop for ClassicTcpOutputCompletion {
+    fn drop(&mut self) {
+        // An abandoned publication cannot resume its ordinary queued cohort.
+        // Captured callback withdrawal never applies to a later FDOPEN source.
+        if let Some(clear) = self.clear.take() {
+            clear.clear();
+        }
+        if let Some(selection) = self.selection.take() {
+            selection.release(false);
+        }
+    }
 }
 
 enum InputHalf {
@@ -115,7 +164,7 @@ pub struct ClassicTcpInput {
     inner: SocketInner,
     // Withdraw the selection before lending the actual half to another owner.
     selection: Option<ClassicReadSelection>,
-    output_selection: Option<ClassicConnectSelection>,
+    output_selection: Option<(ClassicConnectSelection, PreparedSocketOutputClear)>,
     half: Option<InputHalf>,
     stopped: Notification,
     rearmed: Notification,
@@ -190,6 +239,7 @@ impl ClassicTcpInput {
             crate::TcpRole::Connecting => return Err(erly_symbols::Atom::known("einval")),
             _ => {}
         }
+        let clear = PreparedSocketOutputClear::prepare(&self.inner);
         let output = self
             .inner
             .socket_fd
@@ -198,7 +248,7 @@ impl ClassicTcpInput {
                 erly_symbols::Atom::known(crate::classic_error::classic_error_name(&error))
             })?;
         let immediate = output.is_none();
-        self.output_selection = output;
+        self.output_selection = output.map(|output| (output, clear));
         *role = if immediate {
             crate::TcpRole::Connected
         } else {
@@ -219,7 +269,7 @@ impl ClassicTcpInput {
     /// Poll current-role output without borrowing the parked writer's half.
     /// The bank still owns the original single token and its deadline.
     pub fn poll_output(&mut self, cx: &mut Context<'_>) -> Poll<ClassicTcpOutputEvent> {
-        let Some(output) = self.output_selection.as_ref() else {
+        let Some((output, _)) = self.output_selection.as_ref() else {
             return Poll::Pending;
         };
         let mut role = self.inner.role.lock().expect("TCP role mutex poisoned");
@@ -239,20 +289,27 @@ impl ClassicTcpInput {
                 wake = self.inner.socket_fd.set_read_interest(true, false);
             }
         }
-        let withdraw_current = connecting || *role != crate::TcpRole::Connected;
-        drop(role);
-        self.output_selection
-            .take()
-            .expect("same selected output")
-            .release(withdraw_current);
-        if let Some(wake) = wake {
-            wake.wake();
+        let (mut output, clear) = self.output_selection.take().expect("same selected output");
+        if connecting || *role != crate::TcpRole::Connected {
+            output.withdraw_current();
         }
-        Poll::Ready(if connecting {
-            ClassicTcpOutputEvent::Connect(result)
+        drop(role);
+        if connecting {
+            // The same output borrow stays parked through the existing FIFO
+            // refusal path. Only its current-FD withdrawal happens here.
+            let completion = ClassicTcpOutputCompletion {
+                selection: Some(output),
+                clear: Some(clear),
+                closed: self.inner.closed.clone(),
+                input_wake: Some(cx.waker().clone()),
+                read_wake: wake,
+            };
+            Poll::Ready(ClassicTcpOutputEvent::Connect { result, completion })
         } else {
-            ClassicTcpOutputEvent::Writer
-        })
+            drop(clear);
+            output.release(false);
+            Poll::Ready(ClassicTcpOutputEvent::Writer)
+        }
     }
 
     /// Observe the current framing budget under the original socket owner.
@@ -623,6 +680,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_uses_original_selection_while_writer_half_remains_borrowed() {
+        use tokio::io::AsyncWrite;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let opened = socket2::Socket::new(
             socket2::Domain::IPV4,
@@ -645,7 +703,7 @@ mod tests {
         let resource = dreamvm_resources::Resource::new_unregistered(state);
         let mut source =
             ClassicTcpInput::prepare(resource.clone(), tokio::runtime::Handle::current()).unwrap();
-        let _original_writer = inner.write_half.lock().await;
+        let mut original_writer = inner.write_half.lock().await;
         let mut data = 1000u32.to_be_bytes().to_vec();
         data.push(1);
         data.extend_from_slice(&listener.local_addr().unwrap().port().to_be_bytes());
@@ -653,7 +711,7 @@ mod tests {
         let request = ClassicTcpConnectRequest::prepare(&resource, &data).unwrap();
         assert_eq!(request.timeout(), Some(1000));
         let immediate = source.admit_connect(&request).unwrap();
-        let (_peer, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        let (mut peer, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
             .await
             .unwrap()
             .unwrap();
@@ -664,10 +722,36 @@ mod tests {
             )
             .await
             .unwrap();
-            let ClassicTcpOutputEvent::Connect(result) = event else {
+            let ClassicTcpOutputEvent::Connect { result, completion } = event else {
                 panic!("original CONNECT callback")
             };
             result.unwrap();
+            let half = original_writer.as_mut().unwrap();
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(
+                    Pin::new(&mut *half).poll_write(cx, b"x").is_pending(),
+                ))
+                .await,
+                "logical success must retain the original parked writer until publication"
+            );
+            completion.activate(true);
+            assert_eq!(
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    std::future::poll_fn(|cx| Pin::new(&mut *half).poll_write(cx, b"x"))
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+                1
+            );
+            use tokio::io::AsyncReadExt;
+            let mut byte = [0];
+            tokio::time::timeout(Duration::from_secs(3), peer.read_exact(&mut byte))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&byte, b"x");
         }
         assert_eq!(source.current_role(), TcpRole::Connected);
         assert_eq!(inner.socket_fd.as_raw_fd(), descriptor);
