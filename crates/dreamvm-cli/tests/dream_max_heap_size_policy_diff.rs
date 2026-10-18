@@ -120,7 +120,6 @@ fn rebuilt_integer_boxing_identity_matches_otp() {
 }
 
 #[test]
-#[ignore = "known parity gap in docs/reference/otp-parity-gaps.md: max_heap_size retained map binary identity"]
 fn shared_map_binary_shell_retains_original_age_and_identity() {
     compare_entry(
         "shared_map_binary_age",

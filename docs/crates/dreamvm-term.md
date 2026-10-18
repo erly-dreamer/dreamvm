@@ -1795,6 +1795,20 @@ retains the original source Vec for guarded installation. Literal, zero-word
 tuple, identity and other cold graphs still use their original delivery
 fallback; their complete message-purpose fit and copying remain unfinished.
 
+Message copies of opaque Store maps select the original ordered key/value
+roots and cached routes, then append their compound fields to that same
+retained-source transaction. Auxiliary plans contribute actual copied objects
+without exporting caller outputs. Their exact forward child coordinates bind
+before the sole unpublished writer initializes the map and its children.
+Small maps use resident flat children; large maps use the existing empty-Store
+HAMT and resident-origin overlay, preserving hashed lookup and subsequent
+point updates. Original generic imports keep their alias-preserving policy.
+The received-map binary control qualifies one admitted shell across repeated
+selection, immediate-key update, Full and Minor collection, with no duplicate
+binary-heap charge. Map/cold copied-word fit, nested immutable literal lineage
+and persistent global borrowing remain unqualified; temporary sealing of a
+nested Store is not evidence of literal origin.
+
 [Term preparation and ownership follow-ups](../plans/term-preparation-and-ownership.md)
 own the remaining private scaling changes and unused proof machinery; the
 repeated-field hash gap lives in the parity register.
