@@ -2799,14 +2799,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_process::process_bif::SelectedSystemFlag as Flag;
         use std::sync::atomic::Ordering;
 
-        if let Flag::SchedulerBindType(name) = &flag {
+        if let Flag::SchedulerBindType(name) = flag {
             return self.settle_running_selected_scheduler_binding(
                 task,
                 heap_scope,
                 process_table,
                 port_table,
                 call,
-                name.clone(),
+                name,
             );
         }
         if matches!(flag, Flag::ResetSeqTrace) {
