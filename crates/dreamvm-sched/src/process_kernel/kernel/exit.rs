@@ -2204,7 +2204,6 @@ impl ProcessKernel {
             }
         }
         let now_ms = dreamvm_timer::now_ms();
-        let pid = selected.pid().clone();
         let generation = selected.prepared.directory;
         // Startup-close requests and untrappable kill already require immediate
         // settlement. That policy does not mean the startup fanout role was
