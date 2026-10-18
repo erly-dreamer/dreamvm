@@ -115,7 +115,7 @@ fn update_preserves_unchanged_fields() {
 fn repeated_native_record_updates_match_pinned_otp() {
     const ROWS: [(&str, i64, &str); 6] = [
         ("update_register_fixed", 1, "{0, 1, 1, 99}"),
-        ("update_register_fixed", 512, "{0, 131328, 1, 99}"),
+        ("update_register_fixed", 4096, "{0, 8390656, 1, 99}"),
         (
             "update_literal_fixed",
             1,
@@ -123,11 +123,11 @@ fn repeated_native_record_updates_match_pinned_otp() {
         ),
         (
             "update_literal_fixed",
-            512,
-            "{0, 512, {f17_literal, [17, {nested, 29}]}, 99}",
+            4096,
+            "{0, 4096, {f17_literal, [17, {nested, 29}]}, 99}",
         ),
         ("create_fixed", 1, "{0, 1}"),
-        ("create_fixed", 512, "{0, 131328}"),
+        ("create_fixed", 4096, "{0, 8390656}"),
     ];
 
     let otp = OtpInstallation::discover().expect("pinned OTP must be installed");
@@ -145,11 +145,11 @@ fn repeated_native_record_updates_match_pinned_otp() {
         "{ok,Bytes}=file:read_file(Beam),",
         "{module,native_records}=code:load_binary(native_records,Beam,Bytes),",
         "Rows=[native_records:update_register_fixed(1),",
-        "native_records:update_register_fixed(512),",
+        "native_records:update_register_fixed(4096),",
         "native_records:update_literal_fixed(1),",
-        "native_records:update_literal_fixed(512),",
+        "native_records:update_literal_fixed(4096),",
         "native_records:create_fixed(1),",
-        "native_records:create_fixed(512)],",
+        "native_records:create_fixed(4096)],",
         "ok=file:write_file(Output,term_to_binary(Rows)),halt(0)."
     );
     let erl = otp.executable("erl").expect("pinned erl executable");

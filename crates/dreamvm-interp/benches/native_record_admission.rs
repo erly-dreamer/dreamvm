@@ -6,7 +6,7 @@ use dreamvm_test_harness::{Harness, Term, parse_term_notation};
 
 const FIXTURE: &str = "native_records";
 const TINY: i64 = 1;
-const STEADY: i64 = 512;
+const STEADY: i64 = 4_096;
 const _: () = assert!(cfg!(feature = "native-record-admission-buffer-reuse-bench"));
 const _: () = assert!(!cfg!(feature = "test-observability"));
 
