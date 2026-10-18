@@ -17,7 +17,7 @@
          osclock/2, osclockfun/2, osclkapply/2,
          apply_fun_loop/3, apply_mfa_loop/4]).
 
--export([nested_apply_main/0, nested_apply_saved_main/0,
+-export([nested_apply_main/0, nested_apply_saved_main/0, nested_apply_errors_main/0,
          nestaf/2, nestam/2, nestafput/2, nestamput/2,
          expaf/2, expam/2, expafput/2, expamput/2,
          wrapper_fun2_loop/4, wrapper_fun3_loop/5]).
@@ -339,3 +339,36 @@ wrapper_fun2_loop(N, Fun, A, B) ->
 wrapper_fun3_loop(0, _Fun, _A, _B, _C) -> ok;
 wrapper_fun3_loop(N, Fun, A, B, C) ->
     Fun(A, B, C), wrapper_fun3_loop(N - 1, Fun, A, B, C).
+
+%% Retain the caught class, reason and original top caller frames. The same
+%% committed bytes define source locations on both engines.
+apply_error(Fun) ->
+    try Fun() of
+        Value -> {ok, Value}
+    catch
+        Class:Reason:Stack ->
+            {Class, Reason, [{M, F, A} || {M, F, A, _} <- lists:sublist(Stack, 2)]}
+    end.
+
+nested_apply_errors_main() ->
+    Cases = [
+        {export_badfun, fun() ->
+            wrapper_fun2_loop(1, fun erlang:apply/2, not_a_fun, [])
+        end},
+        {export_badarity, fun() ->
+            wrapper_fun2_loop(1, fun erlang:apply/2, fun erlang:self/0, [extra])
+        end},
+        {export_badlist, fun() ->
+            wrapper_fun2_loop(1, fun erlang:apply/2, fun erlang:self/0, [extra | bad_tail])
+        end},
+        {export_badmodule, fun() ->
+            wrapper_fun3_loop(1, fun erlang:apply/3, 42, self, [])
+        end},
+        {nested_badlist, fun() ->
+            apply_fun_loop(1, fun erlang:apply/2, [fun erlang:self/0, bad_list])
+        end},
+        {nested_badfunction, fun() ->
+            apply_mfa_loop(1, erlang, apply, [erlang, 42, []])
+        end}],
+    [io:format("~s -> ~0p~n", [Label, apply_error(Fun)]) || {Label, Fun} <- Cases],
+    halt(0).

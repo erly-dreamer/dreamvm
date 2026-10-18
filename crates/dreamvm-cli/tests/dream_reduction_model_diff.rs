@@ -516,3 +516,40 @@ fn nested_apply_wrappers_match_otp() {
 fn nested_apply_saved_wrappers_match_otp() {
     check_nested_apply_costs(true);
 }
+
+#[test]
+fn nested_apply_error_frames_match_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = tempdir("nested-apply-error-frames");
+    std::fs::write(
+        dir.join("dream_reduction_model_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("dream_reduction_model_probe"),
+    )
+    .expect("write committed nested apply error fixture");
+    let oracle = run_entry(
+        otp_root.join("bin/erl"),
+        false,
+        &otp_root,
+        &dir,
+        "nested_apply_errors_main",
+    );
+    let dream = run_entry(
+        support::dream_bin(),
+        true,
+        &otp_root,
+        &dir,
+        "nested_apply_errors_main",
+    );
+    let oracle_rows = support::verdicts(&oracle, "->");
+    let dream_rows = support::verdicts(&dream, "->");
+    assert_eq!(rows(&oracle_rows).len(), 6, "{oracle}");
+    assert!(
+        oracle_rows.contains("{error,{badfun,not_a_fun},"),
+        "{oracle}"
+    );
+    assert!(oracle_rows.contains("{error,{badarity,"), "{oracle}");
+    assert_eq!(oracle_rows.matches("{error,badarg,").count(), 4, "{oracle}");
+    assert_eq!(dream_rows, oracle_rows, "DREAM:\n{dream}\nOTP:\n{oracle}");
+}
