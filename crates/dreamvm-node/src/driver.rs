@@ -3028,6 +3028,16 @@ impl DreamNode {
             self.drive_selected_dist_head_once(scheduler).await;
             if self.selected_dist_head.is_none() {
                 self.advance_outbound_controls(scheduler).await;
+                // The head that just completed was the last of its claim, so
+                // the claim is fully drained and the next one may be taken now.
+                // Work the scheduler queued while that head was in flight (a
+                // reply to the message that arrived meanwhile) would otherwise
+                // wait for the next call, and the read window below would see
+                // an idle node and block a full quiet-peer window on it.
+                if !self.selected_dist_outbound_pending() {
+                    self.install_outbound_claim(claim_detached_outbox(scheduler));
+                    self.advance_outbound_controls(scheduler).await;
+                }
             }
         }
 
