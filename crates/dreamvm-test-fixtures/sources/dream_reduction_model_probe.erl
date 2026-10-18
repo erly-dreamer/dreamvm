@@ -2,7 +2,7 @@
 -export([main/0, nop/2, arith/2, guards/2, tuples/2, lists_/2, maps_/2,
          trycatch/2, guardbifs/2, tailext/2, localcall/2, extcall/2,
          funcall/2, applycall/2, bifcall/2, callee/1]).
--export([accounting_main/0, fixedcall/2, fixedfun/2, fixedapply/2,
+-export([send_saved_main/0, accounting_main/0, fixedcall/2, fixedfun/2, fixedapply/2,
          fixedfun_loop/3, fixedapply_loop/4,
          sendop/2, sendtwo/2, sendthree/2, sendthree_loop/3]).
 
@@ -152,3 +152,24 @@ sendthree(N, _Acc) -> sendthree_loop(N, self(), []).
 sendthree_loop(0, _Pid, _Options) -> ok;
 sendthree_loop(N, Pid, Options) ->
     erlang:send(Pid, tick, Options), sendthree_loop(N - 1, Pid, Options).
+
+
+%% The same sender owns its recording mode, counters and send effects.
+send_saved_main() ->
+    [report_saved(P, 1000) || P <- [sendop, sendtwo, sendthree]],
+    halt(0).
+
+report_saved(Probe, N) ->
+    Slope = measure_saved(Probe, 2 * N) - measure_saved(Probe, N),
+    io:format("~-10s-> ~p~n", [atom_to_list(Probe), Slope]).
+
+measure_saved(Probe, N) ->
+    Parent = self(),
+    Pid = spawn(fun() ->
+        process_flag(save_calls, 8),
+        {reductions, Before} = process_info(self(), reductions),
+        _ = ?MODULE:Probe(N, 0),
+        {reductions, After} = process_info(self(), reductions),
+        Parent ! {self(), After - Before}
+    end),
+    receive {Pid, D} -> D end.

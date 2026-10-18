@@ -225,15 +225,75 @@ fn fixed_bif_calls_and_send_readouts_match_otp() {
         .into_iter()
         .map(|(label, value)| (label.to_owned(), value))
         .collect::<Vec<_>>();
+    let mut wrong = Vec::new();
     for (label, expected) in expected_rows {
         let value = dream_rows
             .iter()
             .find(|(name, _)| name == label)
             .map(|(_, value)| *value)
             .unwrap_or_else(|| panic!("missing DREAM accounting row {label}:\n{dream}"));
+        if (value - i64::from(expected)).abs() > i64::from(N / 50) {
+            wrong.push(format!(
+                "{label}: expected OTP slope {expected}, DREAM {value}"
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "accounting differences: {wrong:#?}\nDREAM:\n{dream}\nOTP:\n{oracle}"
+    );
+}
+
+#[test]
+fn send_readouts_with_saved_calls_match_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = tempdir("reduction-saved-calls");
+    std::fs::write(
+        dir.join("dream_reduction_model_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("dream_reduction_model_probe"),
+    )
+    .expect("write the pinned recording probe");
+    let oracle = run_entry(
+        otp_root.join("bin/erl"),
+        false,
+        &otp_root,
+        &dir,
+        "send_saved_main",
+    );
+    let oracle_verdicts = verdicts(&oracle);
+    let expected = ["sendop", "sendtwo", "sendthree"];
+    for label in expected {
         assert!(
-            (value - i64::from(expected)).abs() <= i64::from(N / 50),
-            "{label}: expected OTP slope {expected}, DREAM {value}\nDREAM:\n{dream}\nOTP:\n{oracle}"
+            oracle_verdicts.contains(&format!("{label:<10}-> {N}")),
+            "pinned OTP saved-call ingress drift for {label}:\n{oracle}"
         );
     }
+    let dream = run_entry(
+        support::dream_bin(),
+        true,
+        &otp_root,
+        &dir,
+        "send_saved_main",
+    );
+    let dream_rows = rows(&verdicts(&dream))
+        .into_iter()
+        .map(|(label, value)| (label.to_owned(), value))
+        .collect::<Vec<_>>();
+    let mut wrong = Vec::new();
+    for label in expected {
+        let value = dream_rows
+            .iter()
+            .find(|(name, _)| name == label)
+            .map(|(_, value)| *value)
+            .unwrap_or_else(|| panic!("missing DREAM saved-call row {label}:\n{dream}"));
+        if (value - i64::from(N)).abs() > i64::from(N / 50) {
+            wrong.push(format!("{label}: expected OTP slope {N}, DREAM {value}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "saved-call accounting differences: {wrong:#?}\nDREAM:\n{dream}\nOTP:\n{oracle}"
+    );
 }
