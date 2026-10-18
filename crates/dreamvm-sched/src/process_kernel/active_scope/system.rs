@@ -107,76 +107,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    fn build_running_selected_introspect_result(
-        &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        plan: PreparedTermBuildPlan,
-        pins: Vec<RegionSetPinnedTerm>,
-    ) -> Result<dreamvm_term::DetachedTerm, SelectedIntrospectTargetBuildFailure> {
-        use dreamvm_gc::{
-            ProcessDetachedTermBuildFailure,
-            ProcessRegionTermBuildPreparationFailure as PreparationFailure,
-        };
-
-        let atom_table = self.context.state.arc_atom_table();
-        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-        let root_plan = RootCountPlan::running(
-            self.process(),
-            &task.interp,
-            x_extent,
-            y_extent,
-            task.parked_apply_task(),
-        );
-        self.with_running_root_inventory(
-            task,
-            x_extent,
-            y_extent,
-            root_plan,
-            |term_lease, inventory| {
-                let mut retained_zero_roots = None;
-                let prepared = heap_scope.prepare_term_build_with_pins(
-                    term_lease,
-                    plan,
-                    pins,
-                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-                    |admission| {
-                        let inventory = inventory.admit(admission)?;
-                        let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                        retained_zero_roots = Some(zero_roots);
-                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-                    },
-                );
-                let prepared = match prepared {
-                    Ok(prepared) => prepared,
-                    Err(PreparationFailure::Inventory(_)) => {
-                        return Err(SelectedIntrospectTargetBuildFailure::Retry);
-                    }
-                    Err(
-                        PreparationFailure::TermDomain(_)
-                        | PreparationFailure::Pins(_)
-                        | PreparationFailure::Plan(_)
-                        | PreparationFailure::RootScratchAllocationFailure,
-                    ) => return Err(SelectedIntrospectTargetBuildFailure::Retry),
-                };
-                let retained_zero_roots = retained_zero_roots
-                    .expect("an introspection build admitted its complete inventory");
-                let detached = match prepared.build_detached() {
-                    Ok((detached, _objects, _words, _retirement_incident)) => detached,
-                    Err(ProcessDetachedTermBuildFailure::Build(_)) => {
-                        return Err(SelectedIntrospectTargetBuildFailure::Retry);
-                    }
-                    Err(ProcessDetachedTermBuildFailure::Detach(_)) => {
-                        return Err(SelectedIntrospectTargetBuildFailure::Fatal);
-                    }
-                };
-                drop(retained_zero_roots);
-                Ok(detached)
-            },
-        )
-        .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?
-    }
-
     /// Serve the oldest selected process-info request against this exact live
     /// target state.
     ///
@@ -299,13 +229,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             )
         }
         .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
-        let detached =
-            self.build_running_selected_introspect_result(task, heap_scope, plan, pins)?;
+        let (detached, retirement_incident) = build_selected_introspect_result(
+            heap_scope,
+            self.context.state.term_domain_lease(),
+            &self.context.state.arc_atom_table(),
+            plan,
+            pins,
+        )?;
         let request = self.process_mut().rare_mut().pending_introspect.remove(0);
         let (reply, source) = request.select_result(detached);
         task.interp.clear_resident_introspect_source();
         Ok(Some(
-            SelectedIntrospectCompletion::new(reply, source).with_display_output(display_output),
+            SelectedIntrospectCompletion::new(reply, source)
+                .with_display_output(display_output)
+                .with_retirement_incident(retirement_incident),
         ))
     }
 

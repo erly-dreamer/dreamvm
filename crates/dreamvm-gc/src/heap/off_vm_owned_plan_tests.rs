@@ -97,3 +97,161 @@ fn local_root_plan_rejects_before_owner_commit() {
     ));
     assert!(!failure.is_postcommit());
 }
+
+#[test]
+fn detached_reply_keeps_source_publication_counters_and_pinned_aliases() {
+    let (_runtime, _owner, lease) = lease();
+    let mut source = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let mut original = source.with_term_scope(|scope| scope.nil());
+    let seed = PreparedTermBuildPlan::build(0, |builder, _| {
+        let number = builder.small(42)?;
+        let bytes = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(vec![7; 1024]))?;
+        let value = builder.tuple(&[number, bytes])?;
+        builder.select_result(value)
+    })
+    .unwrap();
+    source.with_term_scope(|mut scope| {
+        scope
+            .prepare_term_build(
+                &lease,
+                seed,
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+                |_| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .into_parts()
+            .0
+            .publish_into(&mut original);
+    });
+    let before = source.observation();
+    let before_words = source.region_set.heap_word_observation();
+    let before_identity = source.region_set.root_scan_identity(&lease).unwrap();
+    let before_allocated = source.committed_allocation_words();
+    let reply_plan = || {
+        PreparedTermBuildPlan::build(2, |builder, roots| {
+            let first = builder.existing(roots.get(0).unwrap())?;
+            let second = builder.existing(roots.get(1).unwrap())?;
+            let reply = builder.tuple(&[first, second])?;
+            builder.select_result(reply)
+        })
+        .unwrap()
+    };
+    let capture = |heap: &mut ProcessHeap| {
+        heap.with_term_scope(|mut scope| {
+            scope
+                .with_term_ref(original, |value| value.pin())
+                .unwrap()
+                .unwrap()
+        })
+    };
+    let pins = vec![capture(&mut source), capture(&mut source)];
+    let (reply, incident) = source
+        .with_term_scope(|mut scope| {
+            scope.build_detached_reply_with_pins(
+                &lease,
+                reply_plan(),
+                pins,
+                |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+            )
+        })
+        .unwrap();
+    assert!(!incident);
+    assert_eq!(source.committed_allocation_words(), before_allocated);
+    assert_eq!(source.region_set.heap_word_observation(), before_words);
+    assert!(
+        source
+            .region_set
+            .root_scan_identity(&lease)
+            .unwrap()
+            .same_publication(&before_identity)
+    );
+    let after = source.observation();
+    assert_eq!(
+        (
+            after.allocated_backing_bytes,
+            after.young_limit,
+            after.old_limit,
+            after.bin_vheap
+        ),
+        (
+            before.allocated_backing_bytes,
+            before.young_limit,
+            before.old_limit,
+            before.bin_vheap
+        ),
+    );
+
+    let mut verifier = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let mut decoded = verifier.with_term_scope(|scope| scope.nil());
+    let identity = PreparedTermBuildPlan::build(1, |builder, roots| {
+        let value = builder.existing(roots.get(0).unwrap())?;
+        builder.select_result(value)
+    })
+    .unwrap();
+    verifier.with_term_scope(|mut scope| {
+        scope
+            .prepare_same_vm_owned_term_term_build(
+                &lease,
+                vec![reply.into_owned().unwrap()],
+                identity,
+                |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+                |_| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .install()
+            .unwrap()
+            .into_parts()
+            .0
+            .publish_into(&mut decoded);
+        let mut first = scope.nil();
+        let mut second = scope.nil();
+        assert!(
+            scope
+                .project_tuple_element_into(decoded, 0, &mut first)
+                .unwrap()
+        );
+        assert!(
+            scope
+                .project_tuple_element_into(decoded, 1, &mut second)
+                .unwrap()
+        );
+        assert_eq!(
+            first, second,
+            "repeated source pins retain their original alias"
+        );
+        scope
+            .with_term_ref(first, |value| {
+                assert_eq!(value.tuple_arity().unwrap(), Some(2));
+                assert_eq!(
+                    value
+                        .with_tuple_element(0, |child| child.as_small())
+                        .unwrap(),
+                    Some(Some(42))
+                );
+                assert_eq!(
+                    value
+                        .with_tuple_element(1, |child| child.as_binary_bytes().unwrap())
+                        .unwrap(),
+                    Some(Some(vec![7; 1024]))
+                );
+            })
+            .unwrap();
+    });
+
+    let pins = vec![capture(&mut source), capture(&mut source)];
+    let failure = verifier
+        .with_term_scope(|mut scope| {
+            scope.build_detached_reply_with_pins(
+                &lease,
+                reply_plan(),
+                pins,
+                |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+            )
+        })
+        .expect_err("foreign pins cannot authorize a reply from another owner");
+    assert!(matches!(failure, ProcessDetachedReplyBuildFailure::Pins(_)));
+    assert_eq!(source.region_set.heap_word_observation(), before_words);
+}

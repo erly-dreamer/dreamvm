@@ -950,3 +950,65 @@ pub(crate) fn prepare_selected_introspect_plan(
     .map_err(|_| ())?;
     Ok(plan)
 }
+
+/// Build the same selected reply outside the observed process's heap.
+#[cfg(feature = "beam")]
+pub(crate) fn build_selected_introspect_result(
+    scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    lease: &dreamvm_term::SchedulerTermLease,
+    atoms: &AtomTable,
+    plan: PreparedTermBuildPlan,
+    pins: Vec<dreamvm_term::RegionSetPinnedTerm>,
+) -> Result<(dreamvm_term::DetachedTerm, bool), SelectedIntrospectTargetBuildFailure> {
+    use dreamvm_gc::{
+        ProcessDetachedReplyBuildFailure as Failure, ProcessDetachedTermDetachFailure,
+        ProcessOwnedTermCohortDetachFailure,
+    };
+    use dreamvm_term::{RegionSetDetachedTermDetachRejection, RegionSetFragmentDetachRejection};
+    scope
+        .build_detached_reply_with_pins(lease, plan, pins, |atom: erly_symbols::Atom| {
+            atoms.intern(atom.as_str())
+        })
+        .map_err(|failure| {
+            // Original target roots retain every imported user owner here.
+            // The private plan creates only closed introspection metadata.
+            // A contained lower retirement is reported through the existing
+            // mechanism; it does not authorize repeating a published reply.
+            let incident = match &failure {
+                Failure::Build(failure) => failure.retirement_incident,
+                Failure::Detach {
+                    retirement_incident,
+                    ..
+                } => *retirement_incident,
+                _ => false,
+            };
+            report_running_resident_stateless_build_retirement(incident, "introspect-reply");
+            match failure {
+                Failure::TermDomain(_)
+                | Failure::Pins(_)
+                | Failure::Owner(_)
+                | Failure::Preparation(_)
+                | Failure::Build(_)
+                | Failure::Sources(ProcessOwnedTermCohortDetachFailure::Scratch)
+                | Failure::Sources(ProcessOwnedTermCohortDetachFailure::Fragment(
+                    RegionSetFragmentDetachRejection::AllocationFailure,
+                ))
+                | Failure::Detach {
+                    failure:
+                        ProcessDetachedTermDetachFailure::Detach(
+                            RegionSetDetachedTermDetachRejection::Fragment(
+                                RegionSetFragmentDetachRejection::AllocationFailure,
+                            ),
+                        ),
+                    ..
+                } => {
+                    // No reply build has touched the target. Private destination
+                    // allocation refusal can retry from the same request source.
+                    SelectedIntrospectTargetBuildFailure::Retry
+                }
+                Failure::Sources(_) | Failure::Detach { .. } => {
+                    SelectedIntrospectTargetBuildFailure::Fatal
+                }
+            }
+        })
+}

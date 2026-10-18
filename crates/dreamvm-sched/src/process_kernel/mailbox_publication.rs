@@ -479,6 +479,7 @@ pub(crate) enum SelectedIntrospectTargetBuildFailure {
 /// authority has returned to the store.
 #[cfg(feature = "beam")]
 pub(crate) struct SelectedIntrospectCompletion {
+    pub(crate) retirement_incident: bool,
     pub(crate) display_output: Option<Vec<u8>>,
     pub(crate) reply: dreamvm_process::PreparedResidentSignalDelivery,
     pub(crate) source: dreamvm_process::SelectedIntrospectSourceRetirement,
@@ -494,7 +495,13 @@ impl SelectedIntrospectCompletion {
             reply,
             source,
             display_output: None,
+            retirement_incident: false,
         }
+    }
+
+    pub(crate) fn with_retirement_incident(mut self, incident: bool) -> Self {
+        self.retirement_incident |= incident;
+        self
     }
 
     pub(crate) fn with_display_output(mut self, output: Option<Vec<u8>>) -> Self {
@@ -866,8 +873,18 @@ pub(crate) fn commit_selected_introspect_completion(
         reply,
         source,
         display_output,
+        retirement_incident,
     } = completion;
     let mut first = None;
+    retain_first_panic(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            report_running_resident_stateless_build_retirement(
+                retirement_incident,
+                "introspect-reply",
+            );
+        })),
+        &mut first,
+    );
     retain_first_panic(source.retire(), &mut first);
     if let Some(output) = display_output {
         use std::io::Write;

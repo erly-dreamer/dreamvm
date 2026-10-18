@@ -60,6 +60,37 @@ pub enum OffVmOwnedTermBuildFailure<ResolveError> {
     Publication(OwnedTermPublicationRejection),
 }
 
+/// Failure while constructing a detached reply outside its source process.
+///
+/// The source heap and its original execution roots never become the build
+/// destination. Even a destination commit or detach failure leaves those
+/// original roots available to the request owner.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ProcessDetachedReplyBuildFailure<ResolveError> {
+    /// The lease does not qualify the original source owner.
+    TermDomain(TermDomainClockRejection),
+    /// Original transient pins are stale, foreign, or need scratch storage.
+    Pins(RegionSetPinnedTermBatchRejection),
+    /// The exact ordered source cohort could not detach.
+    Sources(ProcessOwnedTermCohortDetachFailure),
+    /// The private reply owner could not be allocated.
+    Owner(RegionSetOwnerBuildRejection),
+    /// Original owned roles or the same enclosing plan could not prepare.
+    Preparation(
+        ProcessRegionOwnedTermTermBuildPreparationFailure<core::convert::Infallible, ResolveError>,
+    ),
+    /// The private destination rejected the prepared build.
+    Build(RegionSetFragmentInstallFailure),
+    /// The private result could not detach.
+    Detach {
+        /// Exact private-result rejection.
+        failure: ProcessDetachedTermDetachFailure,
+        /// Contained retirement observed by the completed private install.
+        retirement_incident: bool,
+    },
+}
+
 /// Source-conserving failure from one off-VM owned-role semantic build.
 ///
 /// A retry carries the exact role vector and unconsumed plan. A fatal result
@@ -183,6 +214,73 @@ impl core::fmt::Debug for ProcessRecoverableOwnedTermBuildFailure {
 }
 
 impl ProcessTermScope<'_> {
+    /// Construct a reply without installing its result in the source heap.
+    ///
+    /// Original pins qualify against this exact publication, then detach as
+    /// one ordered cohort. The existing owned-role build installs the same
+    /// semantic plan in a private owner with an empty execution inventory.
+    /// Only its detached result escapes; the source's roots, capacities and
+    /// allocation counters are unchanged. The request owner remains responsible
+    /// for the original one-shot reply publication and source retirement.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source qualification, cohort detach, private owner,
+    /// preparation, installation or result-detach rejection. No failure commits
+    /// a build to the source process or consumes its original execution roots.
+    #[doc(hidden)]
+    pub fn build_detached_reply_with_pins<ResolveError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        plan: PreparedTermBuildPlan,
+        pins: Vec<RegionSetPinnedTerm>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
+    ) -> Result<(DetachedTerm, bool), ProcessDetachedReplyBuildFailure<ResolveError>> {
+        use ProcessDetachedReplyBuildFailure as Failure;
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(Failure::TermDomain)?;
+        let roots = self
+            .heap
+            .region_set
+            .combine_complete_roots_and_pins(&identity, 0, core::iter::empty(), pins)
+            .map_err(Failure::Pins)?;
+        let sources = if roots.is_empty() {
+            Vec::new()
+        } else {
+            self.detach_owned_term_cohort(lease, &roots)
+                .map_err(Failure::Sources)?
+                .into_exact_terms()
+        };
+        let mut reply_heap = ProcessHeap::new_in_term_domain(lease).map_err(Failure::Owner)?;
+        reply_heap.with_term_scope(|mut destination| {
+            let mut result = destination.nil();
+            let commit = destination
+                .prepare_same_vm_owned_term_term_build(
+                    lease,
+                    sources,
+                    plan,
+                    resolve_atom,
+                    |_admission| Ok::<_, core::convert::Infallible>(Rootset::with_capacity(0)),
+                )
+                .map_err(Failure::Preparation)?
+                .install()
+                .map_err(Failure::Build)?;
+            let (built, _objects, _words, incident) = commit.into_parts();
+            built.publish_into(&mut result);
+            let detached =
+                destination
+                    .detach_term(lease, result)
+                    .map_err(|failure| Failure::Detach {
+                        failure,
+                        retirement_incident: incident,
+                    })?;
+            Ok((detached, incident))
+        })
+    }
+
     /// Prepare one complete-root active-writable append transaction.
     ///
     /// Root admission and exact scratch allocation finish before this method

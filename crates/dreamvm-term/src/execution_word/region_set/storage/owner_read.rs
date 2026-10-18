@@ -422,7 +422,7 @@ impl RegionSetOwner {
     ///
     /// The returned scratch is ordered as the complete inventory prefix
     /// followed by pins in caller order. It may only enter one qualified term
-    /// build or nonmoving append transaction. No pin exposes its captured
+    /// build, source detach, or nonmoving append transaction. No pin exposes its captured
     /// execution word independently.
     ///
     /// # Errors

@@ -2382,11 +2382,7 @@ impl ProcessKernel {
         pid: &DreamPid,
         port_table: Option<&dreamvm_port::PortTable>,
     ) -> Result<bool, SelectedIntrospectTargetBuildFailure> {
-        use dreamvm_gc::{
-            ProcessDetachedTermBuildFailure,
-            ProcessRegionOwnedTermTermBuildPreparationFailure as ImportPreparationFailure,
-            ProcessRegionTermBuildPreparationFailure as BuildPreparationFailure,
-        };
+        use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as ImportPreparationFailure;
 
         let trace_vm = self.vm_registries.clone();
         let Some((directory, key)) = self.host_attachments.active_identity(pid) else {
@@ -2524,6 +2520,7 @@ impl ProcessKernel {
                     Option<(
                         dreamvm_process::PreparedResidentSignalDelivery,
                         dreamvm_process::SelectedIntrospectSourceRetirement,
+                        bool,
                     )>,
                     SelectedIntrospectTargetBuildFailure,
                 > {
@@ -2547,7 +2544,8 @@ impl ProcessKernel {
                             |vm| dreamvm_bif_erlang::trace::selected_process_trace_info_snapshot(vm, &process.pid, session),
                         );
                         let request = process.rare_mut().pending_introspect.remove(0);
-                        return Ok(Some(request.select_trace_info(snapshot)));
+                        let (reply, source) = request.select_trace_info(snapshot);
+                        return Ok(Some((reply, source, false)));
                     }
                     let mut parsed =
                         parse_taskless_selected_introspect_request(process, &mut heap_scope, &items)
@@ -2608,55 +2606,13 @@ impl ProcessKernel {
                     )
                     }
                     .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
-                    let plan = RootCountPlan::rust_host(process);
-                    let authorities = RustHostResidentRootAuthorities {
-                        state: state.gc_root_authorities(),
-                        store: store_roots.reborrow(),
-                    };
-                    let scope = RootScope::split_rust_host(
-                        process,
-                        authorities,
-                        native_owner.reborrow(),
-                    );
-                    let inventory = RustHostRootInventory::new(scope, plan);
-                    let mut retained_zero_roots = None;
-                    let prepared = match heap_scope.prepare_term_build_with_pins(
-                        term_lease,
-                        build_plan,
-                        pins,
-                        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-                        |admission| {
-                            let inventory = inventory.admit(admission).map_err(|_| ())?;
-                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                            retained_zero_roots = Some(zero_roots);
-                            Ok::<_, ()>(roots)
-                        },
-                    ) {
-                        Ok(prepared) => prepared,
-                        Err(BuildPreparationFailure::Inventory(_))
-                        | Err(BuildPreparationFailure::TermDomain(_))
-                        | Err(BuildPreparationFailure::Pins(_))
-                        | Err(BuildPreparationFailure::Plan(_))
-                        | Err(BuildPreparationFailure::RootScratchAllocationFailure) => {
-                            return Err(SelectedIntrospectTargetBuildFailure::Retry);
-                        }
-                    };
-                    let retained_zero_roots = retained_zero_roots
-                        .expect("a taskless introspection build admitted its inventory");
-                    let detached = match prepared.build_detached() {
-                        Ok((detached, _objects, _words, _retirement_incident)) => detached,
-                        Err(ProcessDetachedTermBuildFailure::Build(_)) => {
-                            return Err(SelectedIntrospectTargetBuildFailure::Retry);
-                        }
-                        Err(ProcessDetachedTermBuildFailure::Detach(_)) => {
-                            return Err(SelectedIntrospectTargetBuildFailure::Fatal);
-                        }
-                    };
-                    drop(retained_zero_roots);
+                    let (detached, retirement_incident) = build_selected_introspect_result(
+                        &mut heap_scope, term_lease, &atom_table, build_plan, pins,
+                    )?;
                     let request = process.rare_mut().pending_introspect.remove(0);
                     let completion = request.select_result(detached);
                     process.clear_selected_taskless_introspect_source();
-                    Ok(Some(completion))
+                    Ok(Some((completion.0, completion.1, retirement_incident)))
                 },
             );
         let restored = lease.restore_origin();
@@ -2671,7 +2627,9 @@ impl ProcessKernel {
             }
         };
         let completion = match transaction {
-            Ok(Some((reply, source))) => Some(SelectedIntrospectCompletion::new(reply, source)),
+            Ok(Some((reply, source, incident))) => Some(
+                SelectedIntrospectCompletion::new(reply, source).with_retirement_incident(incident),
+            ),
             Ok(None) => None,
             Err(failure) => {
                 return if restored.is_err() {
