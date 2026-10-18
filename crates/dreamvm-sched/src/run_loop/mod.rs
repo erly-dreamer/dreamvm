@@ -1006,9 +1006,8 @@ pub(crate) struct RunningGcSnapshot {
     /// boundary decision without re-borrowing the process.
     binary_vheap_full: bool,
     cold_allocation_pressure: bool,
-    /// Whether a minor pass would escalate to a full sweep. Read here so the
-    /// sweep KIND is known before the `gc_*_start` trace event is emitted,
-    /// mirroring OTP's decide-then-trace order (`erl_gc.c:800`).
+    /// Whether the existing heap policy selects a Full replacement. A
+    /// preliminary Minor admission and its trace edges remain separate.
     minor_escalates: bool,
     gc_request: Option<dreamvm_process::GcRequest>,
     trace_flags: u32,
@@ -6396,18 +6395,33 @@ impl Scheduler {
                         let process = active_kernel.process();
                         process.has_high_priority_signal() || process.has_pending_fatal_exit()
                     };
-                    if terminal_signal_pending && let Some(pending) = task.pending_post_dispatch_gc.as_mut().and_then(|seat| seat[0].as_mut()) {
+                    if terminal_signal_pending
+                        && let Some(pending) = task
+                            .pending_post_dispatch_gc
+                            .as_mut()
+                            .and_then(|seat| seat[0].as_mut())
+                    {
                         pending.cancel_source_for_terminal();
                     }
-                    running_slot.drain_high_priority_signals_before_dispatch =
-                        terminal_signal_pending;
-                    let gc_source_frozen = task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()).is_some_and(PendingGc::freezes_source);
-                    if gc_source_frozen && !terminal_signal_pending
-                        && task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()).is_some_and(|pending| matches!(pending, PendingGc::SystemTask(_))) {
+                    running_slot.drain_high_priority_signals_before_dispatch = terminal_signal_pending;
+                    let gc_source_frozen = task
+                        .pending_post_dispatch_gc
+                        .as_ref()
+                        .and_then(|seat| seat[0].as_ref())
+                        .is_some_and(PendingGc::freezes_source);
+                    if gc_source_frozen
+                        && !terminal_signal_pending
+                        && task
+                            .pending_post_dispatch_gc
+                            .as_ref()
+                            .and_then(|seat| seat[0].as_ref())
+                            .is_some_and(|pending| matches!(pending, PendingGc::SystemTask(_)))
+                    {
                         active_kernel.process_mut().status = ProcessStatus::Waiting;
                         selected_system_task_retry.replace(Some(erl_pid.clone()));
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
+
                     let service_retry_pending = active_kernel.has_pending_resident_service();
                     let retained_load_binary_barrier =
                         task.interp.has_retained_load_binary_signal_barrier()
@@ -10463,20 +10477,14 @@ impl Scheduler {
                     let reservation_without_mature_data = heap_capacity_request.is_some()
                         && stopped_heap_words.is_some_and(|words| words.young_survivor_words == 0)
                         && selected_heap_observation.max_heap_old_limit == 0;
-                    // OTP tests which kind of collection to run BEFORE it emits the
-                    // start event -- `GEN_GCS(p) < MAX_GEN_GCS(p) && !(FLAGS(p) &
-                    // F_NEED_FULLSWEEP)` selects the branch, and `am_gc_minor_start`
-                    // / `am_gc_major_start` are emitted inside it (`erl_gc.c:800`,
-                    // `:827`). DREAM mirrors that: every input to the branch is
-                    // heap state the sweep has not touched yet, so the kind is
-                    // known here. `minor_escalates` is `ProcessHeap`'s own
-                    // escalation predicate, published on its observation, which
-                    // is what keeps the tag and the sweep from disagreeing.
+                    // Select the replacement from the original heap policy.
+                    // A failed old-space Minor still has its own admission and
+                    // start/end edges before this Full replacement can run.
                     let explicit_major = matches!(
                         gc_snapshot.gc_request,
                         Some(dreamvm_process::GcRequest::Major)
                     );
-                    let _major_sweep = explicit_major
+                    let major_sweep = explicit_major
                         || reservation_without_mature_data
                         || gc_snapshot.minor_escalates
                         || minor_old_space_exhausted;
@@ -10557,7 +10565,7 @@ impl Scheduler {
                     if will_gc {
                         use PendingSelectedGcPhase as Phase;
                         if gc_phase.is_none() {
-                            let kind = if _major_sweep {
+                            let kind = if major_sweep {
                                 dreamvm_term::RegionSetCollectionKind::Full
                             } else {
                                 dreamvm_term::RegionSetCollectionKind::Minor
@@ -10793,13 +10801,6 @@ impl Scheduler {
                                 .runtime_metrics
                                 .add_reductions(scaled);
                         }
-
-                        // The boundary collection just reset the young region
-                        // (and may have grown `young_limit`). Re-arm the soft cap against
-                        // the fresh region so the next slot's in-slot cons allocations
-                        // count from zero against the current limit. The arena guard
-                        // remains installed across collection; only the independent
-                        // cap needs re-arming. Inert under the snapshot build.
 
                         // Capture heap sizes for the system_monitor GC hooks below.
                         // Must happen inside this `proc` borrow before the borrow ends.

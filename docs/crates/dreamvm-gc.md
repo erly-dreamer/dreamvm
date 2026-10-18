@@ -910,7 +910,8 @@ does not establish fragment lifetime across receive, collection or a queue-mode
 change. Generic imports preserve aliases. Complete BuildOwned message purpose,
 cold and literal fit, trace-label literal copying, off-heap lifetime and the
 physical cold-pressure gate remain unfinished.
-Parked BEAM system-task collection admits the original pre-copy max-heap
+Running PostDispatch and parked BEAM system-task collection admit the original
+pre-copy max-heap
 quantity using the same mark state and before-exclusion attribution. A refused
 phase retains that move-only plan without allocating a destination or rewriting
 roots. Accepted trace publication resumes the original plan; only its actual
@@ -918,9 +919,15 @@ commit supplies completed statistics. Preliminary Minor admission keeps its
 own prospective blocks before Full fallback, rather than combining a Minor
 total with Full event fields. Source mutation must remain frozen across a
 retained plan; descriptor and root equality alone do not prove that contract.
-The running PostDispatch collector still checks after collection and needs the
-same first-refused-phase cutover. Geometry, off-heap lifetime and complete
-allocation quantities remain separately unqualified.
+The running continuation preserves its original slot outcome and post-effect,
+while the same source-freeze predicate excludes ordinary mutation. Its own
+driver still advances retained work; direct kill discards marks before the
+original terminal mutates the source. Captured trace routes and accepted
+headers retire through the existing postlease owner. Geometry, off-heap
+lifetime and complete allocation quantities remain separately unqualified.
+The explicit Minor control under an 8192-word limit still completes Minor in
+DREAM where OTP falls back to refused Full; its original oracle remains an
+executable known gap.
 
 Process heap observation carries the exact requested layout extent of the
 sole published B5 allocation. It includes the coallocated header and reserved

@@ -926,33 +926,52 @@ impl ProcessKernel {
         pid: &DreamPid,
         port_table: &mut dreamvm_port::PortTable,
     ) -> Option<Result<(usize, std::thread::Result<()>), ()>> {
-        let capture = self.with_beam_task(pid, |task| {
-            let pending = task.pending_post_dispatch_gc.as_ref()?[0].as_ref()?;
-            pending.trace_capture().map(|(request, info)| (pending.generation(), request, info))
-        }).flatten();
+        let capture = self
+            .with_beam_task(pid, |task| {
+                let pending = task.pending_post_dispatch_gc.as_ref()?[0].as_ref()?;
+                pending
+                    .trace_capture()
+                    .map(|(request, info)| (pending.generation(), request, info))
+            })
+            .flatten();
         if let Some((generation, request, info)) = capture {
             // Capture may retain final user State, so it shares the existing
             // postlease publication owner instead of the collecting heap loan.
             let major = request.kind != dreamvm_term::RegionSetCollectionKind::Minor
                 && !request.max_heap.check_minor_before_full;
             let trace = match PendingSelectedGcTrace::capture(
-                self.vm_registries.as_ref().expect("a traced collection retains its runtime"),
-                pid.clone(), major, info,
+                self.vm_registries
+                    .as_ref()
+                    .expect("a traced collection retains its runtime"),
+                pid.clone(),
+                major,
+                info,
             ) {
                 Ok(trace) => trace,
                 Err(()) => return Some(Err(())),
             };
             self.with_beam_task_mut(pid, |task| {
-                let pending = task.pending_post_dispatch_gc.as_mut().and_then(|seat| seat[0].as_mut())
+                let pending = task
+                    .pending_post_dispatch_gc
+                    .as_mut()
+                    .and_then(|seat| seat[0].as_mut())
                     .expect("original trace capture retains its GC purpose");
                 assert_eq!(pending.generation(), generation);
-                let phase = pending.collection_phase_mut().expect("a capturing collection retains its phase");
-                assert!(matches!(phase, Some(crate::run_loop::PendingSelectedGcPhase::CaptureStart(_))));
+                let phase = pending
+                    .collection_phase_mut()
+                    .expect("a capturing collection retains its phase");
+                assert!(matches!(
+                    phase,
+                    Some(crate::run_loop::PendingSelectedGcPhase::CaptureStart(_))
+                ));
                 *phase = Some(crate::run_loop::PendingSelectedGcPhase::Start(request));
-                let original = pending.trace_mut().expect("original collection retains its trace field");
+                let original = pending
+                    .trace_mut()
+                    .expect("original collection retains its trace field");
                 assert!(original.is_none());
                 *original = Some(trace);
-            }).expect("original trace capture returns to its exact task");
+            })
+            .expect("original trace capture returns to its exact task");
         }
         let (generation, mut event) = self.with_beam_task_mut(pid, |task| {
             let pending = task.pending_post_dispatch_gc.as_mut()?[0].as_mut()?;

@@ -3072,8 +3072,13 @@ is:
   roots. Ordinary arrivals, stopped-peer heap loans and target introspection
   cannot mutate that source. A proven fatal control discards the marks before
   the original terminal work; frozen route sources retire after heap-lease
-  restoration. The ordinary running PostDispatch collector still needs this
-  precollection admission and first-refused-phase ordering.
+  restoration. The ordinary running PostDispatch collector uses the same
+  precollection admission and first-refused-phase ordering. It retains the
+  exact slot result and post-effect across trace/preparation refusal. Ordinary
+  services cannot mutate the marked source, while that original PostDispatch
+  owner itself advances the collection instead of routing into system-task
+  service. Its actual commit alone supplies accounting; a direct kill discards
+  marks before terminal mutation and retires trace sources off-loan.
   The original running allocation-loop trace-info and collection-tag probes
   agree with pinned OTP after selected map-update completion consumes its
   original paid-call receipt. Their complete trace-field and collection-tag

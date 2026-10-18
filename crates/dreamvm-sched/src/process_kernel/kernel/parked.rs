@@ -2596,7 +2596,7 @@ impl ProcessKernel {
         mode: dreamvm_process::GcRequest,
         port_table: &mut dreamvm_port::PortTable,
     ) -> Result<Option<ParkedBeamGcOutcome>, TasklessGcBlock> {
-        use crate::run_loop::{PendingGc, PendingSystemTaskGc, PendingSelectedGcPhase as Phase};
+        use crate::run_loop::{PendingGc, PendingSelectedGcPhase as Phase, PendingSystemTaskGc};
         if self
             .with_beam_task(pid, |task| {
                 matches!(

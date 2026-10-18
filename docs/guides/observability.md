@@ -46,13 +46,15 @@ erlang:trace(Pid, true, [garbage_collection]),
 erlang:garbage_collect(Pid, [{type, major}]).
 ```
 
-If a parked BEAM process exceeds `max_heap_size` before copying, tracing
+If an ordinary running or parked BEAM GC exceeds `max_heap_size` before
+copying, tracing
 reports collection start and `gc_max_heap_size`, without a collection-end
 event. The refused attempt adds no completed collection or reclaimed words to
 `erlang:statistics(garbage_collection)`. Its request can still return `true`
 while the target is killed; that reply alone does not prove collection
-completion. Running-process admission and broader heap-sizing limitations
-remain in the [compatibility gaps](../reference/otp-parity-gaps.md).
+completion. A Minor attempt checks its own limit before falling back to a
+Full collection. Remaining collection-kind and heap-sizing differences are
+tracked in the [compatibility gaps](../reference/otp-parity-gaps.md).
 
 ## Logging and tracing
 
