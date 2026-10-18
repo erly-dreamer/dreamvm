@@ -12,6 +12,11 @@
          fixedfun_loop/3, fixedapply_loop/4,
          sendop/2, sendtwo/2, sendthree/2, sendthree_loop/3]).
 
+-export([apply_body_main/0, apply_body_saved_main/0,
+         afzero/2, amzero/2, afput/2, amput/2,
+         osclock/2, osclockfun/2, osclkapply/2,
+         apply_fun_loop/3, apply_mfa_loop/4]).
+
 %% Marginal reductions for N further loop bodies. The scaffolding cost is
 %% identical in both arms and cancels.
 slope(Probe, N) ->
@@ -260,3 +265,34 @@ pdict_saved_main() ->
                                    pdputfun, pdputapply, pderase0, pderase1,
                                    pdkeys0, pdkeys1, pdcycle]],
     halt(0).
+
+
+%% Runtime argument lists retain the actual apply/2 and apply/3 wrappers.
+apply_body_main() ->
+    [report(P, 1000) || P <- [afzero, amzero, afput, amput,
+                            osclock, osclockfun, osclkapply]],
+    halt(0).
+
+apply_body_saved_main() ->
+    [report_saved(P, 1000) || P <- [afzero, amzero, afput, amput,
+                                  osclock, osclockfun, osclkapply]],
+    halt(0).
+
+afzero(N, _Acc) -> apply_fun_loop(N, fun erlang:monotonic_time/0, []).
+amzero(N, _Acc) -> apply_mfa_loop(N, erlang, monotonic_time, []).
+afput(N, _Acc) -> apply_fun_loop(N, fun erlang:put/2, [apply_key, 42]).
+amput(N, _Acc) -> apply_mfa_loop(N, erlang, put, [apply_key, 42]).
+
+apply_fun_loop(0, _Fun, _Args) -> ok;
+apply_fun_loop(N, Fun, Args) ->
+    apply(Fun, Args), apply_fun_loop(N - 1, Fun, Args).
+
+apply_mfa_loop(0, _Module, _Function, _Args) -> ok;
+apply_mfa_loop(N, Module, Function, Args) ->
+    apply(Module, Function, Args),
+    apply_mfa_loop(N - 1, Module, Function, Args).
+
+osclock(0, Acc) -> Acc;
+osclock(N, _Acc) -> osclock(N - 1, os:timestamp()).
+osclockfun(N, _Acc) -> fixedfun_loop(N, fun os:timestamp/0, 0).
+osclkapply(N, _Acc) -> apply_mfa_loop(N, os, timestamp, []).

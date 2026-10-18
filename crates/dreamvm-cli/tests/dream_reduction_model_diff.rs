@@ -397,3 +397,62 @@ fn process_dictionary_body_costs_match_otp() {
 fn process_dictionary_saved_call_costs_match_otp() {
     check_dictionary_reductions(true);
 }
+
+fn check_explicit_apply_and_os_clock_costs(recording: bool) {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = tempdir("explicit-apply-body-reductions");
+    std::fs::write(
+        dir.join("dream_reduction_model_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("dream_reduction_model_probe"),
+    )
+    .expect("write committed apply and OS clock accounting fixture");
+    let entry = if recording {
+        "apply_body_saved_main"
+    } else {
+        "apply_body_main"
+    };
+    let oracle = run_entry(otp_root.join("bin/erl"), false, &otp_root, &dir, entry);
+    let dream = run_entry(support::dream_bin(), true, &otp_root, &dir, entry);
+    let oracle_rows = verdicts(&oracle);
+    let dream_rows = verdicts(&dream);
+    let expected = [
+        ("afzero", N),
+        ("amzero", N),
+        ("afput", N),
+        ("amput", N),
+        ("osclock", if recording { N } else { 2 * N }),
+        ("osclockfun", N),
+        ("osclkapply", N),
+    ];
+    assert_eq!(rows(&oracle_rows).len(), expected.len(), "{oracle}");
+    assert_eq!(rows(&dream_rows).len(), expected.len(), "{dream}");
+    let tolerance = i64::from(N / 50);
+    let mut wrong = Vec::new();
+    for (label, expected) in expected {
+        let stock = read_slope(&oracle_rows, label);
+        assert!(
+            (stock - i64::from(expected)).abs() <= tolerance,
+            "pinned apply/body oracle moved for {label}: expected {expected}, got {stock}\n{oracle}"
+        );
+        let actual = read_slope(&dream_rows, label);
+        if (actual - stock).abs() > tolerance {
+            wrong.push(format!("{label}: OTP {stock}, DREAM {actual}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "explicit apply/body differences: {wrong:#?}\nDREAM:\n{dream}\nOTP:\n{oracle}"
+    );
+}
+
+#[test]
+fn explicit_apply_wrappers_and_os_clock_costs_match_otp() {
+    check_explicit_apply_and_os_clock_costs(false);
+}
+
+#[test]
+fn explicit_apply_wrappers_and_os_clock_saved_costs_match_otp() {
+    check_explicit_apply_and_os_clock_costs(true);
+}
