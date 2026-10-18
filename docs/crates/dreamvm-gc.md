@@ -524,11 +524,6 @@ reservation on a fresh empty heap uses the full-sweep resize path, so it does
 not invent an old generation or increment `minor_gcs`. The prospective young
 heap block also participates in `max_heap_size` enforcement before construction;
 a large reservation cannot defer the limit check until after it has allocated.
-Actual on-heap Full checks additionally retain unused space in the original
-young and old blocks until replacement. They use the process's semantic
-capacity history, with the existing stopped stack and guard charged once.
-The physical B5 reserve does not supply this quantity. Deferred full-sweep
-growth and complete Minor geometry remain unfinished.
 
 Parked BEAM system collections use the same max-heap accounting as running
 collections. The scheduler admits the original executed-GC replies before
@@ -830,14 +825,15 @@ allocator-wide floor. The fixed phase observer records the last complete full
 collection before each real receive boundary, including allocation-pressure
 collections during construction.
 
-Actual on-heap full collections check max-heap limits using the precollection
-direct occupancy and the prospective young block rounded through OTP's heap
-size table with the process minimum heap floor. The request includes stopped
-stack words, young and old usage, and the reserved stack/heap words. It does not reuse the destination's growth
-headroom or add a second mailbox-root surcharge. Off-heap exclusion remains
-unchanged. Full geometry still differs for F_HEAP_GROW and unused block space.
-Minor collection retains its current policy; exact unused-space
-and potential old-block geometry remains a separate compatibility question.
+Running and parked BEAM on-heap Full checks retain precollection direct
+occupancy, unused space in both original blocks, and the prospective young
+block rounded through OTP's heap table with the process minimum heap floor.
+The original process's semantic capacity history supplies unused space. The
+base already charges stopped stack and guard words once; the shared GC helper
+subtracts them from unused young space. Physical B5 growth headroom remains
+separate. Existing reservations and off-heap exclusions retain their original
+owners. Full geometry still differs for F_HEAP_GROW. Minor unused-space and
+potential old-block geometry, cold occupancy and maturity remain unfinished.
 
 Process heap observation carries the exact requested layout extent of the
 sole published B5 allocation. It includes the coallocated header and reserved
