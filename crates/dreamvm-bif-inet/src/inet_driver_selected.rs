@@ -1034,12 +1034,18 @@ impl InetDriverPort {
         // treats those closed readiness bits as permanent, even after the same
         // socket connects. The accepted CONNECT future has retired its borrow;
         // refresh only the registration while keeping the original socket.
-        self.socket = Some(InetDriverSocket::Plain(socket));
-        let io = self.register_original_descriptor().map_err(|_| {
-            crate::ClassicBirthFailure::Error(erly_symbols::Atom::known("system_limit"))
-        })?;
+        let io = match crate::socket_descriptor::ClassicSocket::try_owned(socket) {
+            Ok(io) => io,
+            Err((socket, _)) => {
+                self.socket = Some(InetDriverSocket::Plain(socket));
+                return Err(crate::ClassicBirthFailure::Error(
+                    erly_symbols::Atom::known("system_limit"),
+                ));
+            }
+        };
+        self.socket = Some(InetDriverSocket::External(Arc::clone(&io)));
         crate::PreparedClassicBirth::linked_connected(
-            crate::resource::AcceptedStream::Registered(io),
+            crate::resource::AcceptedStream::External(io),
             context,
             registry,
             self.backing_soft_options(),

@@ -1396,8 +1396,13 @@ claims that the behavior is permanently out of scope.
   shut it down; explicit shutdown still affects the shared descriptor.
   Unconnected attachments retain OPEN until actual bind/connect/listen.
   Connected stream halves lend one descriptor/selection source. Its current
-  owned or prebound disposition controls close and terminal I/O policy;
-  endpoint queries inspect that current source. Each passive permit retains
+  owned or prebound disposition controls close and terminal I/O policy.
+  Owned sources lend one direct reactor registration; prebound donors use
+  independent event queues because their original owner may already have a
+  reactor registration. Replacement prepares the donor selection before
+  releasing the overwritten owned descriptor without closing it, as the
+  pinned driver does. Endpoint queries inspect that current source.
+  Each passive permit retains
   its admitted read selection and clears it before releasing the original
   receive slot, including refusal, cancellation and timeout.
   Repeated FDOPEN replacement, IGNOREFD, UNRECV, address aliases,
