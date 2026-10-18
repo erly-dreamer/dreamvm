@@ -4386,22 +4386,34 @@ struct PreparedGetMapElementsMatchedValue {
 /// activated roles retain only private import owners. Neither role exposes a
 /// word, Store, Fragment, semantic object, or activated coordinate.
 #[doc(hidden)]
-#[must_use = "a GetMapElements selection must install or retire"]
-pub struct PreparedGetMapElementsSelectionBatch {
+#[must_use = "a selected value cohort must install, transfer, or retire"]
+pub struct PreparedGetMapElementsSelectionBatchIn<C: PinCustody> {
     identity: RegionRootScanIdentity,
     qualification: Arc<()>,
-    values: Vec<PreparedGetMapElementsValueSelection>,
+    values: Vec<PreparedGetMapElementsValue<C>>,
 }
+
+#[doc(hidden)]
+pub type PreparedGetMapElementsSelectionBatch = PreparedGetMapElementsSelectionBatchIn<Seated>;
 
 /// Inert custody of a completed selected-value cohort and its exact receipts.
 /// It grants no root projection or installation authority.
 #[doc(hidden)]
-#[must_use = "selected value custody must restore or retire"]
-pub struct PreparedGetMapElementsSelectionBatchTransfer {
-    identity: RegionRootScanIdentity,
-    qualification: Arc<()>,
-    values: Vec<PreparedGetMapElementsValueTransfer>,
-}
+pub type PreparedGetMapElementsSelectionBatchTransfer =
+    PreparedGetMapElementsSelectionBatchIn<Detached>;
+
+/// Empty selection conversion buffers. This grants no pin or root authority.
+#[doc(hidden)]
+pub struct PreparedGetMapElementsSelectionBatchStorage<D: PinCustody>(
+    Vec<PreparedGetMapElementsValue<D>>,
+);
+
+#[doc(hidden)]
+pub type PreparedGetMapElementsSelectionBatchOwnerTransferStorage =
+    PreparedGetMapElementsSelectionBatchStorage<Detached>;
+#[doc(hidden)]
+pub type PreparedGetMapElementsSelectionBatchOwnerRestoreStorage =
+    PreparedGetMapElementsSelectionBatchStorage<Seated>;
 
 const _: () = {
     const fn assert_send<T: Send>() {}
@@ -58873,226 +58885,6 @@ impl RegionSetFragmentDetachSessionTransfer {
             current.workspace.validate_custody(owner, lease)?;
         }
         Ok(())
-    }
-}
-
-/// Empty selection conversion buffers. This grants no pin or root authority.
-#[doc(hidden)]
-pub struct PreparedGetMapElementsSelectionBatchOwnerTransferStorage(
-    Vec<PreparedGetMapElementsValueTransfer>,
-);
-/// Empty source-local selection inverse buffers. This grants no root authority.
-#[doc(hidden)]
-pub struct PreparedGetMapElementsSelectionBatchOwnerRestoreStorage(
-    Vec<PreparedGetMapElementsValueSelection>,
-);
-
-impl PreparedGetMapElementsSelectionBatch {
-    fn validate_custody(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
-        validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
-        for value in &self.values {
-            if let PreparedGetMapElementsValueSelection::Resident(pin) = value {
-                owner
-                    .validate_pin_transfer(lease, pin)
-                    .map_err(RegionSetSemanticWorkspaceTransferRejection::Pin)?;
-            }
-        }
-        Ok(())
-    }
-    fn selection_storage<V>(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<Vec<V>, RegionSetSemanticWorkspaceTransferRejection> {
-        self.validate_custody(owner, lease)?;
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(self.values.capacity())
-            .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
-        Ok(values)
-    }
-    /// Admit all buffers before consuming the unchanged selected cohort.
-    ///
-    /// # Errors
-    /// Returns allocation, lease, publication or pin refusal without consumption.
-    #[doc(hidden)]
-    pub fn prepare_owner_transfer_storage(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        PreparedGetMapElementsSelectionBatchOwnerTransferStorage,
-        RegionSetSemanticWorkspaceTransferRejection,
-    > {
-        self.selection_storage(owner, lease)
-            .map(PreparedGetMapElementsSelectionBatchOwnerTransferStorage)
-    }
-    /// Convert the unchanged cohort using its preadmitted buffers.
-    ///
-    /// # Panics
-    /// Panics if storage is populated or cannot contain the selected values.
-    #[doc(hidden)]
-    pub fn into_prepared_owner_transfer(
-        self,
-        storage: PreparedGetMapElementsSelectionBatchOwnerTransferStorage,
-    ) -> PreparedGetMapElementsSelectionBatchTransfer {
-        let mut values = storage.0;
-        assert!(values.is_empty());
-        assert!(values.capacity() >= self.values.len());
-        let Self {
-            identity,
-            qualification,
-            values: original_values,
-        } = self;
-        for value in original_values {
-            values.push(match value {
-                PreparedGetMapElementsValueSelection::Resident(pin) => {
-                    let RegionSetPinnedTerm {
-                        stamp,
-                        word,
-                        _thread_bound: _,
-                    } = pin;
-                    PreparedGetMapElementsValueTransfer::Resident(RegionSetPinnedTermTransfer {
-                        stamp,
-                        word,
-                    })
-                }
-                PreparedGetMapElementsValueSelection::Imported(root) => {
-                    PreparedGetMapElementsValueTransfer::Imported(root)
-                }
-            });
-        }
-        PreparedGetMapElementsSelectionBatchTransfer {
-            identity,
-            qualification,
-            values,
-        }
-    }
-}
-
-impl PreparedGetMapElementsSelectionBatchTransfer {
-    fn validate_custody(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
-        validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
-        for value in &self.values {
-            if let PreparedGetMapElementsValueTransfer::Resident(pin) = value {
-                let pin = RegionSetPinnedTerm {
-                    stamp: pin.stamp.clone(),
-                    word: pin.word,
-                    _thread_bound: PhantomData,
-                };
-                owner
-                    .validate_pin_transfer(lease, &pin)
-                    .map_err(RegionSetSemanticWorkspaceTransferRejection::Pin)?;
-            }
-        }
-        Ok(())
-    }
-    fn selection_storage<V>(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<Vec<V>, RegionSetSemanticWorkspaceTransferRejection> {
-        self.validate_custody(owner, lease)?;
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(self.values.capacity())
-            .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
-        Ok(values)
-    }
-    /// Admit all buffers before consuming the unchanged selected cohort.
-    ///
-    /// # Errors
-    /// Returns allocation, lease, publication or pin refusal without consumption.
-    #[doc(hidden)]
-    pub fn prepare_owner_restore_storage(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
-        RegionSetSemanticWorkspaceTransferRejection,
-    > {
-        self.selection_storage(owner, lease)
-            .map(PreparedGetMapElementsSelectionBatchOwnerRestoreStorage)
-    }
-    /// Convert the unchanged cohort using its preadmitted buffers.
-    ///
-    /// # Panics
-    /// Panics if storage is populated or cannot contain the selected values.
-    #[doc(hidden)]
-    pub fn into_prepared_owner_restore(
-        self,
-        storage: PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
-    ) -> PreparedGetMapElementsSelectionBatch {
-        let mut values = storage.0;
-        assert!(values.is_empty());
-        assert!(values.capacity() >= self.values.len());
-        let Self {
-            identity,
-            qualification,
-            values: original_values,
-        } = self;
-        for value in original_values {
-            values.push(match value {
-                PreparedGetMapElementsValueTransfer::Resident(pin) => {
-                    let RegionSetPinnedTermTransfer { stamp, word } = pin;
-                    PreparedGetMapElementsValueSelection::Resident(RegionSetPinnedTerm {
-                        stamp,
-                        word,
-                        _thread_bound: PhantomData,
-                    })
-                }
-                PreparedGetMapElementsValueTransfer::Imported(root) => {
-                    PreparedGetMapElementsValueSelection::Imported(root)
-                }
-            });
-        }
-        PreparedGetMapElementsSelectionBatch {
-            identity,
-            qualification,
-            values,
-        }
-    }
-}
-
-impl PreparedGetMapElementsSelectionBatch {
-    /// Admit empty inverse buffers while the complete source remains intact.
-    ///
-    /// # Errors
-    /// Returns allocation, lease, publication or pin refusal without consumption.
-    #[doc(hidden)]
-    pub fn prepare_owner_rollback_storage(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
-        RegionSetSemanticWorkspaceTransferRejection,
-    > {
-        self.selection_storage(owner, lease)
-            .map(PreparedGetMapElementsSelectionBatchOwnerRestoreStorage)
-    }
-}
-impl PreparedGetMapElementsSelectionBatchTransfer {
-    /// Revalidate exact custody without allocating inverse buffers.
-    ///
-    /// # Errors
-    /// Returns lease, publication or pin refusal without consumption.
-    #[doc(hidden)]
-    pub fn validate_owner_restore(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
-        self.validate_custody(owner, lease)
     }
 }
 

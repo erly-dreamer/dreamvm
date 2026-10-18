@@ -324,3 +324,145 @@ impl PreparedLexicalSemanticWorkspaceTransfer {
         self.into_custody(storage)
     }
 }
+
+impl<C: PinCustody> PreparedGetMapElementsSelectionBatchIn<C> {
+    pub(super) fn validate_custody(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
+        for value in &self.values {
+            value.validate_custody(owner, lease)?;
+        }
+        Ok(())
+    }
+
+    /// Validate, then admit empty storage for the destination side `D`.
+    pub(super) fn custody_storage<D: PinCustody>(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        PreparedGetMapElementsSelectionBatchStorage<D>,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.validate_custody(owner, lease)?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(self.values.capacity())
+            .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
+        Ok(PreparedGetMapElementsSelectionBatchStorage(values))
+    }
+
+    pub(super) fn into_custody(
+        self,
+        storage: PreparedGetMapElementsSelectionBatchStorage<C::Other>,
+    ) -> PreparedGetMapElementsSelectionBatchIn<C::Other> {
+        let PreparedGetMapElementsSelectionBatchStorage(mut values) = storage;
+        assert!(values.is_empty());
+        assert!(values.capacity() >= self.values.len());
+        let Self {
+            identity,
+            qualification,
+            values: original_values,
+        } = self;
+        for value in original_values {
+            values.push(value.into_custody());
+        }
+        PreparedGetMapElementsSelectionBatchIn {
+            identity,
+            qualification,
+            values,
+        }
+    }
+}
+
+impl PreparedGetMapElementsSelectionBatch {
+    /// Admit all buffers before consuming the unchanged selected cohort.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_transfer_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        PreparedGetMapElementsSelectionBatchOwnerTransferStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.custody_storage(owner, lease)
+    }
+
+    /// Admit empty inverse buffers while the complete source remains intact.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_rollback_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.custody_storage(owner, lease)
+    }
+
+    /// Convert the unchanged cohort using its preadmitted buffers.
+    ///
+    /// # Panics
+    /// Panics if storage is populated or cannot contain the selected values.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_transfer(
+        self,
+        storage: PreparedGetMapElementsSelectionBatchOwnerTransferStorage,
+    ) -> PreparedGetMapElementsSelectionBatchTransfer {
+        self.into_custody(storage)
+    }
+}
+
+impl PreparedGetMapElementsSelectionBatchTransfer {
+    /// Admit all buffers before consuming the unchanged selected cohort.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_restore_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.custody_storage(owner, lease)
+    }
+
+    /// Revalidate exact custody without allocating inverse buffers.
+    ///
+    /// # Errors
+    /// Returns lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn validate_owner_restore(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        self.validate_custody(owner, lease)
+    }
+
+    /// Convert the unchanged cohort using its preadmitted buffers.
+    ///
+    /// # Panics
+    /// Panics if storage is populated or cannot contain the selected values.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_restore(
+        self,
+        storage: PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
+    ) -> PreparedGetMapElementsSelectionBatch {
+        self.into_custody(storage)
+    }
+}
