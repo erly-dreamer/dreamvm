@@ -7732,9 +7732,8 @@ fn real_recursive_external_entry_charges_each_invocation_once() {
         }
     }
     let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
-    let vm = Arc::new(
-        dreamvm_bif_erlang::VmRegistries::new().expect("the real call's VM registry"),
-    );
+    let vm =
+        Arc::new(dreamvm_bif_erlang::VmRegistries::new().expect("the real call's VM registry"));
     dreamvm_bif_erlang::set_current_vm(Arc::clone(&vm));
     let atoms = Arc::new(make_atom_table());
     let bifs = BifTable::new();
@@ -7754,7 +7753,10 @@ fn real_recursive_external_entry_charges_each_invocation_once() {
     process.seed_activated_dispatch_module(&module);
     process.module_table = Some(Arc::new(
         ModuleDispatchTable::default()
-            .try_insert_modules(&[(atoms.intern("debugger_inspection_probe").unwrap(), Arc::clone(&module))])
+            .try_insert_modules(&[(
+                atoms.intern("debugger_inspection_probe").unwrap(),
+                Arc::clone(&module),
+            )])
             .expect("the original remote export is admitted in the dispatch table"),
     ));
     let mut table = ProcessTable::new(Arc::clone(&atoms));
@@ -7765,7 +7767,8 @@ fn real_recursive_external_entry_charges_each_invocation_once() {
     for _ in 0..3 {
         process.fcalls = 1;
         let result =
-            test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context)).run_slot();
+            test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context))
+                .run_slot();
         assert!(
             matches!(result, Err(InterpError::Yielded { resume_ip }) if resume_ip == entry),
             "each invocation admits the same actual target: {result:?}"
