@@ -2727,6 +2727,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // handler register/IP publication. Unfinished entry hooks must not run.
         self.admitted_local_call_entry = None;
         if self
+            .resident_stateless_bif
+            .as_ref()
+            .is_some_and(|holder| holder.prebody_request.is_some())
+        {
+            self.clear_resident_stateless_bif();
+        }
+        if self
             .parked_direct_process_bif_trap
             .as_ref()
             .is_some_and(|holder| {

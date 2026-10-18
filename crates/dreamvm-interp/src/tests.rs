@@ -3822,6 +3822,130 @@ fn selected_bif0_process_hint_validates_slot_before_destination_or_effects() {
     }
 }
 
+/// Constructed callback custody and debit law: prebody retains its exact
+/// packet, and a paid entry remains paid through the ready terminal replay.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn stateless_prebody_keeps_the_original_packet_and_paid_entry() {
+    let bifs = BifTable::new();
+    let module = activated_portable_test_module(
+        [
+            Atom::known("stateless_prebody"),
+            Atom::known("erlang"),
+            Atom::known("abs"),
+        ],
+        0,
+        &[],
+        |loci| {
+            vec![
+                Instruction::CallExt {
+                    arity: 1,
+                    dest: ExtFunc::new(loci[1], loci[2], 1),
+                },
+                Instruction::Return,
+            ]
+        },
+        dreamvm_ir::LabelOffsets::new(),
+    );
+    let bif = bifs.lookup("erlang", "abs", 1).unwrap();
+    let value = dreamvm_term::execution_word_proof().small(43).unwrap();
+    for paid in [false, true] {
+        let mut process = make_process();
+        process.seed_activated_dispatch_module(&module);
+        process.x_regs[0] = value;
+        let bank = process.x_regs.clone();
+        let owner = process.dispatch_module.as_ref().unwrap().dispatch_borrow();
+        let request = match process.prepare_resident_stateless_bif_x_prefix(
+            bif,
+            ResidentStatelessBifSite::CallExt,
+            Register::X(0),
+            Label::NO_FAIL,
+            false,
+            owner,
+            1,
+        ) {
+            Err(InterpError::StatelessBifDispatchRequested { request }) => request,
+            other => panic!("original packet: {other:?}"),
+        };
+        let generation = request.generation;
+        let activated = request.activated.as_ptr();
+        let request = if paid {
+            process.fcalls = 0;
+            process.park_stateless_bif_prebody(request).unwrap();
+            assert_eq!(process.x_regs, bank);
+            let original_owner = process.dispatch_module.as_ref().unwrap().shared();
+            let foreign = minimal_module(vec![Instruction::Return]);
+            let foreign_owner = ExecutionModuleOwner::activated(foreign);
+            assert!(process.take_stateless_bif_prebody(&foreign_owner).is_err());
+            assert!(
+                process
+                    .resident_stateless_bif
+                    .as_ref()
+                    .unwrap()
+                    .prebody_request
+                    .is_some()
+            );
+            process.ip = 1;
+            assert!(process.take_stateless_bif_prebody(&original_owner).is_err());
+            assert!(
+                process
+                    .resident_stateless_bif
+                    .as_ref()
+                    .unwrap()
+                    .prebody_request
+                    .is_some()
+            );
+            process.ip = 0;
+            let request = process
+                .take_stateless_bif_prebody(&original_owner)
+                .unwrap()
+                .unwrap();
+            assert!(
+                process
+                    .take_stateless_bif_prebody(&original_owner)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(request.generation, generation);
+            assert_eq!(
+                request.activated.as_ptr(),
+                activated,
+                "same original packet storage"
+            );
+            assert_eq!(
+                process.fcalls, 0,
+                "retention neither refunds entry nor invokes body"
+            );
+            request
+        } else {
+            let mut request = request;
+            process
+                .publish_resident_stateless_bif_inline_admission(&mut request)
+                .unwrap();
+            request
+        };
+        let target = process.prepare_resident_stateless_bif(&request).unwrap();
+        process
+            .finish_resident_stateless_bif_return_argument(target, 0)
+            .unwrap();
+        process.fcalls = 100;
+        let answer = test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None)
+            .with_preemptible(false)
+            .run_slot()
+            .unwrap();
+        assert_eq!(answer, value);
+        assert_eq!(
+            100 - process.fcalls,
+            if paid { 1 } else { 2 },
+            "only an unpaid source charges CallExt before Return"
+        );
+        assert!(
+            process.resident_stateless_bif.is_none(),
+            "terminal consumes the same receipt"
+        );
+    }
+}
+
 /// Constructed prebody handoff: exhausted admission retains the original
 /// expanded prefix and outer inputs without publishing a trap future or body.
 #[cfg(target_pointer_width = "64")]

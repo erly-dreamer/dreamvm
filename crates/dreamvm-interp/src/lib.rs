@@ -9673,6 +9673,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
+        if self.prebody_budget_due()
+            && self
+                .process
+                .resident_stateless_bif
+                .as_ref()
+                .is_some_and(|holder| holder.prebody_request.is_some())
+        {
+            self.save_dispatch_module();
+            return self.finalize_step(DispatchStep::Yield {
+                resume_ip: self.process.ip,
+            });
+        }
+        if let Some(request) = self
+            .process
+            .take_stateless_bif_prebody(self.cur_module.owner())
+            .map_err(InterpError::StatelessBifDispatchFailed)?
+        {
+            self.save_dispatch_module();
+            return Err(InterpError::StatelessBifDispatchRequested { request });
+        }
+
         if self.process.pending_dynamic_apply_replay {
             self.process.pending_dynamic_apply_ready_result = None;
             let retry = self.process.pending_dynamic_apply_outer.first();
@@ -9866,7 +9887,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     } if instruction_ip == ip => opcode_debit,
                     _ => None,
                 });
-            let cost = if semantic_continuation || resumed_local_entry {
+            let paid_stateless_source =
+                self.process
+                    .resident_stateless_bif
+                    .as_ref()
+                    .is_some_and(|holder| {
+                        holder.opcode_paid
+                            && holder.resume_ip == ip
+                            && holder.owner.same_owner(self.cur_module.owner())
+                    });
+            let cost = if semantic_continuation || resumed_local_entry || paid_stateless_source {
                 0
             } else {
                 retained_binary_match_debit
@@ -10117,6 +10147,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
                     mut request,
                 })) => {
+                    if !semantic_continuation && self.prebody_budget_due() {
+                        self.process
+                            .park_stateless_bif_prebody(request)
+                            .map_err(InterpError::StatelessBifDispatchFailed)?;
+                        self.save_dispatch_module();
+                        return self.finalize_step(DispatchStep::Yield { resume_ip: ip });
+                    }
                     self.process.fcalls = fcalls_before_instruction;
                     let inline = self.try_inline_stateless_bif_request(
                         &mut request,

@@ -2556,6 +2556,16 @@ stay in the original bank and outer roots until that phase settles. This
 private phase does not yet define a BIF debugger frame or enable generic
 external-call budget deferral; intercepted and trap contexts remain open.
 
+A stateless callback's prebody budget stop publishes its existing argument
+admission into the same resident holder, then retains the original packet's
+code and operand coordinates there. The published-packet type excludes an
+inline admission structurally, avoiding recursive ownership of its own holder.
+The holder retains the original paid opcode receipt through callback and
+terminal retry; ready replay does not debit that source again. Slot entry
+processes original signals before consuming the packet, and rejects a stale
+owner or IP without consuming it. This phase does not enable generic dynamic
+call deferral or establish their debugger frame semantics.
+
 Validated integer-native before-instruction publication still records its
 bounded source policy after restoring the original bank, source, debit and
 parents. The scalar-loop control proves actual native invocation, but cannot

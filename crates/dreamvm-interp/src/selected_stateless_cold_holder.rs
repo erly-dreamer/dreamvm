@@ -114,6 +114,8 @@ impl ResidentStatelessBifOwner {
             owner,
             arguments: _,
             literals_ready: _,
+            opcode_paid: _,
+            prebody_request,
             init_get_argument,
             config_fd,
             code_atomic_load,
@@ -133,6 +135,9 @@ impl ResidentStatelessBifOwner {
             terminal,
             once_terminal,
         } = holder;
+        if let Some(request) = prebody_request {
+            request.assert_detached_root_contract();
+        }
         if !trace_session_retirement.is_empty()
             || retirement_incident.is_some()
             || !same_lender(owner)

@@ -124,6 +124,110 @@ pub struct ResidentStatelessBifRequest {
     pub(crate) _thread_bound: core::marker::PhantomData<std::cell::Cell<()>>,
 }
 
+/// Original request after its argument admission has moved into the holder.
+/// This packet contains only code ownership and scalar operand coordinates.
+pub(crate) struct PublishedStatelessBifRequest {
+    pub(crate) generation: core::num::NonZeroU64,
+    pub(crate) resume_ip: usize,
+    pub(crate) target: ResidentBifTarget,
+    pub(crate) site: ResidentStatelessBifSite,
+    pub(crate) destination: Register,
+    pub(crate) fail: Label,
+    pub(crate) tail: bool,
+    pub(crate) owner: ExecutionModuleDispatchBorrow,
+    pub(crate) activated: Box<[ResidentActivatedOperandCoordinate]>,
+    pub(crate) literal_slots: Box<[usize]>,
+}
+
+impl PublishedStatelessBifRequest {
+    fn retain(request: ResidentStatelessBifRequest) -> Self {
+        let ResidentStatelessBifRequest {
+            generation,
+            resume_ip,
+            target,
+            site,
+            destination,
+            fail,
+            tail,
+            owner,
+            activated,
+            literal_slots,
+            inline_admission,
+            _thread_bound: _,
+        } = request;
+        assert!(
+            inline_admission.is_none(),
+            "published request has no private argument admission"
+        );
+        Self {
+            generation,
+            resume_ip,
+            target,
+            site,
+            destination,
+            fail,
+            tail,
+            owner,
+            activated,
+            literal_slots,
+        }
+    }
+
+    fn restore(self) -> ResidentStatelessBifRequest {
+        let Self {
+            generation,
+            resume_ip,
+            target,
+            site,
+            destination,
+            fail,
+            tail,
+            owner,
+            activated,
+            literal_slots,
+        } = self;
+        ResidentStatelessBifRequest {
+            generation,
+            resume_ip,
+            target,
+            site,
+            destination,
+            fail,
+            tail,
+            owner,
+            activated,
+            literal_slots,
+            inline_admission: None,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn assert_detached_root_contract(&self) {
+        let Self {
+            generation,
+            resume_ip,
+            target,
+            site,
+            destination,
+            fail,
+            tail,
+            owner,
+            activated,
+            literal_slots,
+        } = self;
+        let _: &core::num::NonZeroU64 = generation;
+        let _: &usize = resume_ip;
+        let _: &ResidentBifTarget = target;
+        let _: &ResidentStatelessBifSite = site;
+        let _: &Register = destination;
+        let _: &Label = fail;
+        let _: &bool = tail;
+        let _: &ExecutionModuleDispatchBorrow = owner;
+        let _: &Box<[ResidentActivatedOperandCoordinate]> = activated;
+        let _: &Box<[usize]> = literal_slots;
+    }
+}
+
 /// Pre-effect resources for an ordinary non-tail CallExt callback.
 ///
 /// Its argument words remain nil placeholders while the request is local to
@@ -285,6 +389,10 @@ pub(crate) struct ResidentStatelessBifCohort {
     pub(crate) owner: ExecutionModuleDispatchBorrow,
     pub(crate) arguments: Box<[ProcessWord]>,
     pub(crate) literals_ready: bool,
+    /// The original opcode debit remains paid while this same source settles.
+    pub(crate) opcode_paid: bool,
+    /// Original unpublished callback packet, retained only across a budget stop.
+    pub(crate) prebody_request: Option<PublishedStatelessBifRequest>,
     pub(crate) init_get_argument: Option<InitGetArgumentAnswer>,
     pub(crate) config_fd: Option<selected_config_fd::ConfigFdCallOwner>,
     pub(crate) code_atomic_load: Option<selected_atomic_load::AtomicLoadCallOwner>,
@@ -815,6 +923,59 @@ impl core::fmt::Debug for ResidentStatelessBifInvocation {
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
 impl<P: SchedulingPolicy> ProcessImpl<P> {
+    pub(crate) fn park_stateless_bif_prebody(
+        &mut self,
+        mut request: ResidentStatelessBifRequest,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.publish_resident_stateless_bif_inline_admission(&mut request)?;
+        self.validate_resident_stateless_bif_request(&request)?;
+        let holder = self
+            .resident_stateless_bif
+            .as_mut()
+            .expect("validated original callback holder");
+        assert!(holder.prebody_request.is_none());
+        assert!(request.inline_admission.is_none());
+        // Publication retained the original complete argument cohort. Retain
+        // this exact packet too, without reconstructing its target or source.
+        holder.opcode_paid = true;
+        holder.prebody_request = Some(PublishedStatelessBifRequest::retain(request));
+        Ok(())
+    }
+
+    pub(crate) fn take_stateless_bif_prebody(
+        &mut self,
+        owner: &ExecutionModuleOwner,
+    ) -> Result<Option<ResidentStatelessBifRequest>, ResidentStatelessBifFailure> {
+        let Some(holder) = self.resident_stateless_bif.as_ref() else {
+            return Ok(None);
+        };
+        let Some(request) = holder.prebody_request.as_ref() else {
+            return Ok(None);
+        };
+        if self.ip != request.resume_ip
+            || !request.owner.same_owner(owner)
+            || holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.target != request.target
+            || holder.site != request.site
+            || holder.destination != request.destination
+            || holder.fail != request.fail
+            || holder.tail != request.tail
+            || !holder.owner.same_dispatch_owner(&request.owner)
+            || holder.terminal.is_some()
+            || holder.exception.is_some()
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        Ok(self
+            .resident_stateless_bif
+            .as_mut()
+            .expect("validated original callback holder")
+            .prebody_request
+            .take()
+            .map(PublishedStatelessBifRequest::restore))
+    }
+
     pub(crate) fn validate_resident_stateless_bif_request(
         &self,
         request: &ResidentStatelessBifRequest,

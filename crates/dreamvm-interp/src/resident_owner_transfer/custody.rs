@@ -2919,6 +2919,8 @@ pub(crate) struct ResidentStatelessBifCohortOwnerFlight {
     owner: ExecutionModuleDispatchBorrow,
     arguments: Box<[ProcessWord]>,
     literals_ready: bool,
+    opcode_paid: bool,
+    prebody_request: Option<resident::stateless_bif::PublishedStatelessBifRequest>,
     init_get_argument: Option<InitGetArgumentAnswer>,
     config_fd:
         crate::resident_owner_transfer::Flight<Option<selected_config_fd::ConfigFdCallOwner>>,
@@ -3101,6 +3103,8 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
             owner,
             arguments,
             literals_ready,
+            opcode_paid,
+            prebody_request,
             init_get_argument,
             config_fd,
             code_atomic_load,
@@ -3120,7 +3124,7 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
             terminal,
             once_terminal,
         } = self;
-        ResidentStatelessBifCohortOwnerFlight { trace_session_retirement, retirement_incident, retirement: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::withdraw(retirement, retirement_storage), generation, resume_ip, target, site, destination, fail, tail, owner, arguments, literals_ready, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCallOwner> as crate::resident_owner_transfer::Custody>::withdraw(config_fd, config_fd_storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCallOwner> as crate::resident_owner_transfer::Custody>::withdraw(code_atomic_load, code_atomic_load_storage), remote_flag: <Option<selected_process_flag::RemoteFlagInputsOwner> as crate::resident_owner_transfer::Custody>::withdraw(remote_flag, remote_flag_storage), system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification: <Option<ResidentInitNotification> as crate::resident_owner_transfer::Custody>::withdraw(init_notification, init_notification_storage), runtime_debugger_notify, make_fun3, data_construction, binary_match, erl_debugger_breakpoint, result, exception, terminal: <Option<ResidentStatelessBifTerminal> as crate::resident_owner_transfer::Custody>::withdraw(terminal, terminal_storage), once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::withdraw(once_terminal, once_terminal_storage) }
+        ResidentStatelessBifCohortOwnerFlight { trace_session_retirement, retirement_incident, retirement: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::withdraw(retirement, retirement_storage), generation, resume_ip, target, site, destination, fail, tail, owner, arguments, literals_ready, opcode_paid, prebody_request, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCallOwner> as crate::resident_owner_transfer::Custody>::withdraw(config_fd, config_fd_storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCallOwner> as crate::resident_owner_transfer::Custody>::withdraw(code_atomic_load, code_atomic_load_storage), remote_flag: <Option<selected_process_flag::RemoteFlagInputsOwner> as crate::resident_owner_transfer::Custody>::withdraw(remote_flag, remote_flag_storage), system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification: <Option<ResidentInitNotification> as crate::resident_owner_transfer::Custody>::withdraw(init_notification, init_notification_storage), runtime_debugger_notify, make_fun3, data_construction, binary_match, erl_debugger_breakpoint, result, exception, terminal: <Option<ResidentStatelessBifTerminal> as crate::resident_owner_transfer::Custody>::withdraw(terminal, terminal_storage), once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::withdraw(once_terminal, once_terminal_storage) }
     }
 
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
@@ -3147,6 +3151,8 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
             owner,
             arguments,
             literals_ready,
+            opcode_paid,
+            prebody_request,
             init_get_argument,
             config_fd,
             code_atomic_load,
@@ -3166,7 +3172,7 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
             terminal,
             once_terminal,
         } = source;
-        ResidentStatelessBifCohort { trace_session_retirement, retirement_incident, retirement: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::restore(retirement, retirement_storage), generation, resume_ip, target, site, destination, fail, tail, owner, arguments, literals_ready, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCallOwner> as crate::resident_owner_transfer::Custody>::restore(config_fd, config_fd_storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCallOwner> as crate::resident_owner_transfer::Custody>::restore(code_atomic_load, code_atomic_load_storage), remote_flag: <Option<selected_process_flag::RemoteFlagInputsOwner> as crate::resident_owner_transfer::Custody>::restore(remote_flag, remote_flag_storage), system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification: <Option<ResidentInitNotification> as crate::resident_owner_transfer::Custody>::restore(init_notification, init_notification_storage), runtime_debugger_notify, make_fun3, data_construction, binary_match, erl_debugger_breakpoint, result, exception, terminal: <Option<ResidentStatelessBifTerminal> as crate::resident_owner_transfer::Custody>::restore(terminal, terminal_storage), once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::restore(once_terminal, once_terminal_storage) }
+        ResidentStatelessBifCohort { trace_session_retirement, retirement_incident, retirement: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::restore(retirement, retirement_storage), generation, resume_ip, target, site, destination, fail, tail, owner, arguments, literals_ready, opcode_paid, prebody_request, init_get_argument, config_fd: <Option<selected_config_fd::ConfigFdCallOwner> as crate::resident_owner_transfer::Custody>::restore(config_fd, config_fd_storage), code_atomic_load: <Option<selected_atomic_load::AtomicLoadCallOwner> as crate::resident_owner_transfer::Custody>::restore(code_atomic_load, code_atomic_load_storage), remote_flag: <Option<selected_process_flag::RemoteFlagInputsOwner> as crate::resident_owner_transfer::Custody>::restore(remote_flag, remote_flag_storage), system_info_sequential_tracer, system_logger_next, net_kernel_result, compatibility_build, init_notification: <Option<ResidentInitNotification> as crate::resident_owner_transfer::Custody>::restore(init_notification, init_notification_storage), runtime_debugger_notify, make_fun3, data_construction, binary_match, erl_debugger_breakpoint, result, exception, terminal: <Option<ResidentStatelessBifTerminal> as crate::resident_owner_transfer::Custody>::restore(terminal, terminal_storage), once_terminal: <Option<ResidentStatelessBifOnceTerminal> as crate::resident_owner_transfer::Custody>::restore(once_terminal, once_terminal_storage) }
     }
 }
 
