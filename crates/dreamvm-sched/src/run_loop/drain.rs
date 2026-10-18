@@ -4719,7 +4719,14 @@ impl Scheduler {
             port: port.clone(),
             reason: OwnedTerm::portable_atom(close_reason),
         };
-        match self.settle_original_home_port_exit(operation, None) {
+        // io.c driver_exit unlinks the connected process before delivering
+        // the exit. Keep that unlink inside the original accepted close so
+        // cohort refusal leaves the live graph and all other links unchanged.
+        let owner = match self.io.port_table.owner_snapshot(&port) {
+            Ok(Some(owner)) => owner,
+            _ => return,
+        };
+        match self.settle_original_home_port_exit(operation, Some(&owner)) {
             Err(operation) => {
                 if let Err(incident) =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(operation)))

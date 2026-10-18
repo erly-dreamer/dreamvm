@@ -111,7 +111,7 @@ impl PreparedDeferredShutdown {
                     } else {
                         None
                     },
-                    active,
+                    active && inner.tcp_callback.claim_closed_notice(),
                     close_port,
                 );
             }

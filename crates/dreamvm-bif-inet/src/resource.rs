@@ -1765,8 +1765,8 @@ impl ClassicTcpSendTimeoutCompletion {
             }
         }));
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Some((notice, active, exit)) = failure {
-                notice.commit_driver_failure(None, active, exit);
+            if let Some((notice, emit_closed, exit)) = failure {
+                notice.commit_driver_failure(None, emit_closed, exit);
             }
         }));
         let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1844,7 +1844,12 @@ pub(crate) fn prepare_send_timeout(
             != 0;
         let terminal = (!inner.socket_fd.prebound()).then(|| inner.clone());
         drop(role);
-        (drain, terminal, Some((failure, active, active && exit)))
+        let emit_closed = active && inner.tcp_callback.claim_closed_notice();
+        (
+            drain,
+            terminal,
+            Some((failure, emit_closed, active && exit)),
+        )
     } else {
         (PendingOutputDrain::default(), None, None)
     };

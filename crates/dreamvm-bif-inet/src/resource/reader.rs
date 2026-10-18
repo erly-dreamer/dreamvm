@@ -30,17 +30,22 @@ pub(super) fn publish_active_terminal(
     let Some(reason) = inner.claim_active_terminal_notice() else {
         return false;
     };
+    let emit_closed = inner.tcp_callback.claim_closed_notice();
     let message = match reason {
+        TerminalReason::Closed if !emit_closed => return false,
         TerminalReason::Closed => dreamvm_resources::socket_delivery::SocketMessage::Closed,
-        TerminalReason::ConnectionReset => {
-            dreamvm_resources::socket_delivery::SocketMessage::ErrorThenClosed(
-                "econnreset".to_string(),
-            )
-        }
-        TerminalReason::PacketTooLarge => {
-            dreamvm_resources::socket_delivery::SocketMessage::ErrorThenClosed(
-                "emsgsize".to_string(),
-            )
+        TerminalReason::ConnectionReset | TerminalReason::PacketTooLarge => {
+            let reason = if reason == TerminalReason::ConnectionReset {
+                "econnreset"
+            } else {
+                "emsgsize"
+            }
+            .to_string();
+            if emit_closed {
+                dreamvm_resources::socket_delivery::SocketMessage::ErrorThenClosed(reason)
+            } else {
+                dreamvm_resources::socket_delivery::SocketMessage::Error(reason)
+            }
         }
     };
     let _ = tx.send(message);

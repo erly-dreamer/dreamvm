@@ -21,6 +21,7 @@ struct CallbackState {
     wake: Option<Waker>,
     runtime: Option<tokio::runtime::Handle>,
     caller: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+    closed_sent: bool,
 }
 
 struct MultiTimer {
@@ -195,6 +196,13 @@ impl ClassicTcpCallback {
     #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    // inet_drv tcp_closed_message keeps CLOSE_SENT for this driver lifetime,
+    // including descriptor replacement. Fresh accepted Ports get a new owner.
+    pub(crate) fn claim_closed_notice(&self) -> bool {
+        let mut state = self.state.lock().expect("TCP callback mutex poisoned");
+        !std::mem::replace(&mut state.closed_sent, true)
     }
 
     pub(crate) fn bind_runtime(&self, runtime: &tokio::runtime::Handle) {

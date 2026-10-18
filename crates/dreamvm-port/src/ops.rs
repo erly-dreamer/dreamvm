@@ -208,8 +208,9 @@ impl PreparedOwnedPortExit<'_> {
         (self.close.table_for_traces(), &self.reason)
     }
 
-    /// Prepare owner-exit recipients without mutating the actual link graph.
-    /// The dying subject is excluded, as in OTP io.c's broken-link signal.
+    /// Prepare a pre-close unlink without mutating the actual link graph.
+    /// Owner exit excludes its dying subject; OTP `driver_exit` excludes the
+    /// connected owner. Acceptance commits the unlink with the original close.
     #[doc(hidden)]
     pub fn prepare_broken_link(&mut self, subject: &DreamPid) {
         self.close.exclude_broken_link(subject);
