@@ -1,5 +1,6 @@
 //! The ProcessKernel boundary, split by concern.
 
+mod drive;
 mod exit;
 mod ingress;
 #[cfg(feature = "beam")]
