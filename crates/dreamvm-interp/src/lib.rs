@@ -17658,7 +17658,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let current_owner = self.cur_module.owner().dispatch_borrow();
         if let Some(selected) = self
             .process
-            .replay_resident_rustler_call(&call, &current_owner)?
+            .replay_resident_rustler_call(call, &current_owner)?
         {
             return Err(InterpError::ProcessBifSettlementReady {
                 completion: ResidentProcessBifCompletion {
@@ -17679,7 +17679,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         if let Some((invocation, effect)) = self
             .process
-            .take_remote_flag_completion(&call, &current_owner)?
+            .take_remote_flag_completion(call, &current_owner)?
         {
             return Err(InterpError::ProcessBifSettlementReady {
                 completion: ResidentProcessBifCompletion {
@@ -17802,7 +17802,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 process = process.with_loader_file_source(source);
             }
             self.process.invoke_direct_process_bif(
-                &call,
+                call,
                 &self.cur_module.owner().dispatch_borrow(),
                 term_context,
                 table,
@@ -17824,7 +17824,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }) = effect
                 {
                     let request = self.process.retain_remote_flag_inputs(
-                        &call,
+                        call,
                         invocation,
                         selected_process_flag::RemoteFlagRequest {
                             target,
@@ -17876,7 +17876,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                     .ok_or(ResidentStatelessBifFailure::Dispatch)?;
                     self.process.prepare_resident_rustler_call(
-                        &call,
+                        call,
                         &current_owner,
                         *selected,
                         route.into_capability(),
