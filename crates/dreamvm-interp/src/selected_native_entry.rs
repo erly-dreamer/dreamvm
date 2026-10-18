@@ -3181,6 +3181,11 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             frame.source.offset.index(),
             &module.instructions[frame.source.offset.index()],
         );
+        if std::env::var_os("DREAM_DEBUGGER_DIAGNOSTIC").is_some()
+            && module.module_name().as_str() == "file"
+        {
+            eprintln!("DEBUGGER native file publication ip={} fcalls={} paid={:?} instruction={:?}", frame.source.offset.index(), frame.reductions, debit.paid_reductions(), &module.instructions[frame.source.offset.index()]);
+        }
         self.published = true;
         Ok(())
     }
