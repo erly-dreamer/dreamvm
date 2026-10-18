@@ -272,18 +272,23 @@ impl Scenario {
             1,
             "gc_requester/0 must use the selected process-BIF system-task route",
         );
-        // Nested dynamic apply reaches the actual OTP export, whose code
-        // must be admitted explicitly in this minimal embedded scheduler.
-        let erlang = dreamvm_loader::parse_beam(
-            dreamvm_test_fixtures::otp_fixture_bytes("erlang").expect("pinned erlang wrapper"),
-        )
-        .expect("parse pinned erlang wrapper");
-        let erlang = lower(&erlang, &table).expect("lower pinned erlang wrapper");
         let mut primary =
             Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
+        // A dynamic `apply(erlang, apply, [Fun, Args])` enters the real
+        // `erlang` wrapper, whose ingress and error frames are authoritative,
+        // so a VM that runs it must have that module loaded as every booted
+        // VM does.
+        let erlang_repr =
+            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
+                .expect("parse pinned erlang wrapper");
+        let erlang_module: DreamModule = lower(
+            &erlang_repr,
+            primary.arc_environment().bifs.bif_table.as_ref(),
+        )
+        .expect("lower pinned erlang wrapper");
         primary
-            .activate_portable_module(Arc::new(erlang))
-            .expect("admit pinned erlang wrapper");
+            .activate_portable_module(Arc::new(erlang_module))
+            .expect("activate pinned erlang wrapper");
         let owner = primary
             .activate_portable_module(Arc::new(module))
             .expect("activate selected persistent-term fixture");
