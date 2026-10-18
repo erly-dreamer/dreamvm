@@ -7,9 +7,9 @@ license.workspace = true
 description = "Cranelift-backed baseline JIT compiler for DREAM"
 
 [[bin]]
-name = "callback-ancestry"
-path = "src/bin/callback_ancestry.rs"
-required-features = ["callback-ancestry-consumer"]
+name = "nested-native-callers"
+path = "src/bin/nested_native_callers.rs"
+required-features = ["nested-native-callers-consumer"]
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
@@ -81,7 +81,7 @@ default = ["execution-word-jit"]
 # Default-candidate qualification remains pending under the owning ADR.
 execution-word-jit = []
 # Private complete-consumer workload for nested external native callers.
-callback-ancestry-consumer = ["execution-word-jit"]
+nested-native-callers-consumer = ["execution-word-jit"]
 # ADR 0057: a source-derived scalar loop around one BIF-owned prepared effect.
 # This direct owning-crate experiment does not alter the default composition.
 prepared-effect-loop-jit = [

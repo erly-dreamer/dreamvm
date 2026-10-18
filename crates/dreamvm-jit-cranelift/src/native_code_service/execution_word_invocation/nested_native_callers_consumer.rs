@@ -26,7 +26,7 @@ const RUN_TURN_LIMIT: usize = 10_000;
 /// repeats the real driver entry, checks every returned depth, and verifies
 /// artifact retirement before printing one stable digest and elapsed-time
 /// field.
-pub fn run_callback_ancestry_benchmark(
+pub fn run_nested_native_callers_benchmark(
     first_bytes: &[u8],
     second_bytes: &[u8],
     driver_bytes: &[u8],

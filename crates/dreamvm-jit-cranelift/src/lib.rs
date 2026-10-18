@@ -54,9 +54,9 @@ mod static_catalog;
 #[allow(dead_code)]
 mod text_artifact_observation;
 
-#[cfg(feature = "callback-ancestry-consumer")]
+#[cfg(feature = "nested-native-callers-consumer")]
 #[doc(hidden)]
-pub use native_code_service::callback_ancestry_benchmark;
+pub use native_code_service::nested_native_callers_benchmark;
 #[cfg(feature = "execution-word-jit")]
 #[doc(hidden)]
 pub use native_code_service::selected_native_code_service_factory;

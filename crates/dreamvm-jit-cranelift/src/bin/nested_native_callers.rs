@@ -8,7 +8,7 @@ const DRIVER: &[u8] =
     include_bytes!("../../../dreamvm-test-fixtures/fixtures/jit_nested_external_drv.beam");
 
 fn main() {
-    assert!(cfg!(feature = "callback-ancestry-consumer"));
+    assert!(cfg!(feature = "nested-native-callers-consumer"));
     assert!(cfg!(feature = "execution-word-jit"));
     assert!(!cfg!(feature = "test-observability"));
 
@@ -22,7 +22,7 @@ fn main() {
         "depth-1" => 1,
         "depth-16" => 16,
         "depth-64" => 64,
-        _ => panic!("unknown fixed callback-ancestry row `{row}`"),
+        _ => panic!("unknown fixed nested-native-caller row `{row}`"),
     };
-    dreamvm_jit_cranelift::callback_ancestry_benchmark(FIRST, SECOND, DRIVER, depth);
+    dreamvm_jit_cranelift::nested_native_callers_benchmark(FIRST, SECOND, DRIVER, depth);
 }

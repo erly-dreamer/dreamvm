@@ -18,8 +18,8 @@ use dreamvm_term::{DecodedExecutionWord, execution_word_proof};
 #[cfg(feature = "prepared-effect-loop-jit")]
 mod prepared_effect_loop;
 
-#[cfg(feature = "callback-ancestry-consumer")]
-mod callback_ancestry_consumer;
+#[cfg(feature = "nested-native-callers-consumer")]
+mod nested_native_callers_consumer;
 #[cfg(test)]
 pub(super) mod deep_external_observation;
 
