@@ -1085,10 +1085,14 @@ fn release_install_check_value(mismatch: bool, vsn: &str) -> CodeServiceValue {
     }
 }
 
-fn build_code_charlist<'build>(
+fn build_code_charlist<'build, I>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
-    codepoints: Vec<u32>,
-) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    codepoints: I,
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
+where
+    I: IntoIterator<Item = u32>,
+    I::IntoIter: DoubleEndedIterator,
+{
     let mut tail = builder.nil()?;
     for codepoint in codepoints.into_iter().rev() {
         let head = builder.small(i64::from(codepoint))?;
@@ -1182,8 +1186,7 @@ impl CodeServiceValue {
             Self::AllAvailable(entries) => {
                 let mut tail = builder.nil()?;
                 for entry in entries.into_iter().rev() {
-                    let name =
-                        build_code_charlist(builder, entry.name.bytes().map(u32::from).collect())?;
+                    let name = build_code_charlist(builder, entry.name.bytes().map(u32::from))?;
                     let filename = entry.filename.build_with_roots(builder, roots)?;
                     let loaded =
                         builder.atom(code_atom(if entry.loaded { "true" } else { "false" }))?;
