@@ -258,6 +258,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 _ => break,
             }
         }
+        if std::env::var_os("DREAM_DEBUGGER_STOP_DIAGNOSTIC").is_some() {
+            eprintln!("unreified debugger X context at {}:{} {:?}", owner.module().module_name(), self.ip, owner.module().instructions.get(self.ip));
+        }
         // Other execution stops still require their original context-save
         // contract. Allocated bank length and consumed GC hints are not one.
         Err(ResidentStatelessBifFailure::Dispatch)
