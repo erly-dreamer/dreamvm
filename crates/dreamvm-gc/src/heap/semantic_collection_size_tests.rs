@@ -121,3 +121,88 @@ fn semantic_full_sizes_boxed_integers_once_per_original_descriptor() {
     collect(&mut heap, &lease, RegionSetCollectionKind::Full, None);
     assert_eq!(heap.observation().max_heap_young_limit, INITIAL_HEAP_SIZE);
 }
+
+#[test]
+fn full_collection_sizes_running_capacity_from_the_original_generations() {
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let list = |cells| {
+        PreparedTermBuildPlan::build(0, |builder, _| {
+            let head = builder.small(7)?;
+            let mut tail = builder.nil()?;
+            for _ in 0..cells {
+                tail = builder.cons(head, tail)?;
+            }
+            builder.select_result(tail)
+        })
+        .unwrap()
+    };
+    let mut root = build(&mut heap, &lease, list(252));
+    for _ in 0..2 {
+        collect(
+            &mut heap,
+            &lease,
+            RegionSetCollectionKind::Minor,
+            Some(&mut root),
+        );
+    }
+    assert_eq!((heap.young_len(), heap.old_len()), (0, 504));
+    // These valid original block capacities reproduce the matched real churn
+    // frontier. Actual B5 backing remains independently reserved and owned.
+    heap.young_limit = 376;
+    heap.old_limit = 610;
+    heap.max_heap_limits = MaxHeapSizeLimits {
+        young: 376,
+        old: 610,
+    };
+    heap.with_term_scope(|mut scope| {
+        let _dead = scope
+            .prepare_term_build(
+                &lease,
+                list(184),
+                TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([])).unwrap(),
+                |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+                |admission| {
+                    admission.admit(root).unwrap();
+                    let mut roots = Rootset::with_capacity(1);
+                    roots.push(&mut root);
+                    Ok::<_, Infallible>(roots)
+                },
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+    });
+    assert_eq!((heap.young_len(), heap.old_len()), (368, 504));
+    heap.with_term_scope(|mut scope| {
+        let commit = scope
+            .collect_with_region_root_inventory_and_max_heap_semantics(
+                &lease,
+                RegionSetCollectionKind::Full,
+                INITIAL_HEAP_SIZE,
+                ProcessRegionCollectionCapacity::new(3, 11, 8),
+                |admission| {
+                    admission.admit(root).unwrap();
+                    let mut roots = Rootset::with_capacity(1);
+                    roots.push(&mut root);
+                    Ok::<_, Infallible>((roots, ProcessRegionPostCollection::none(), None))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            (commit.heap_before.young_words, commit.heap_before.old_words),
+            (368, 504)
+        );
+        assert_eq!(
+            (commit.heap_after.young_words, commit.heap_after.old_words),
+            (504, 0)
+        );
+    });
+    let after = heap.observation();
+    assert_eq!(after.max_heap_young_limit, 987);
+    assert_eq!(
+        after.young_limit, 987,
+        "Full first rounds the original 368+504+stack+guard, then fits the surviving need"
+    );
+}
