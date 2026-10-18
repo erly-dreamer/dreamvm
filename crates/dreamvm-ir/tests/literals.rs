@@ -214,11 +214,9 @@ fn bignum_inline_fixture_lowers_inline_operands_to_bigint() {
         "sanity: 2^100 does not fit i64, must be a BigInt term"
     );
 
-    // at_max/0 = i64::MAX. After the narrow-Term flip (ADR 0013) the immediate
-    // small range is `i61` (`[-2^60, 2^60-1]`), so i64::MAX is outside it and
-    // lowers to a value-identical boxed `BigInt` -- exactly as OTP (i60 small)
-    // bignums it. The lowered VALUE is i64::MAX either way; the small/big tag is
-    // not BEAM-observable.
+    // at_max/0 is i64::MAX, outside OTP's canonical signed i60 Small range
+    // [-2^59, 2^59-1]. Lower it to the same boxed BigInt value. Word identity
+    // remains observable through erts_debug:same/2.
     let at_max = etf_bigint(NumBigInt::from(i64::MAX));
     assert!(
         moved_ints.iter().any(|t| **t == at_max),
