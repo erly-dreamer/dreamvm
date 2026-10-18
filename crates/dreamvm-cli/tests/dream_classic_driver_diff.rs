@@ -710,3 +710,45 @@ fn linked_prim_inet_fdopen_retains_its_admitted_header() {
     );
     assert_eq!(verdict(&run_descriptor_fixture("header", true)), stock);
 }
+
+#[test]
+fn linked_prim_inet_descriptor_roles_roundtrip_original_port() {
+    let stock = verdict(&run_descriptor_fixture("roles", false));
+    assert_eq!(
+        stock,
+        concat!(
+            "ROLE_open={{true,true},{ok,<<\"replacement\">>},{ok,<<\"original\">>},true}\n",
+            "ROLE_listener={{true,true},{ok,<<\"replacement\">>},{ok,<<\"original\">>},true}"
+        )
+    );
+    assert_eq!(verdict(&run_descriptor_fixture("roles", true)), stock);
+}
+
+#[test]
+fn linked_prim_inet_descriptor_roles_keep_original_accept_token() {
+    let stock = verdict(&run_descriptor_fixture("pending_accept", false));
+    assert_eq!(
+        stock,
+        concat!(
+            "ACCEPT_ROLE_false={waiting,{ok,<<\"replacement\">>}}\n",
+            "ACCEPT_ROLE_true={unchecked,{ok,<<\"replacement\">>}}"
+        )
+    );
+    assert_eq!(
+        verdict(&run_descriptor_fixture("pending_accept", true)),
+        stock
+    );
+}
+
+#[test]
+fn linked_prim_inet_descriptor_roles_preserve_datagram_token() {
+    let stock = verdict(&run_descriptor_fixture("datagram", false));
+    assert_eq!(
+        stock,
+        concat!(
+            "DATAGRAM_ROLE_false={{error,timeout},{ok,<<\"replacement\">>},true,true}\n",
+            "DATAGRAM_ROLE_true={{ok,<<\"replacement\">>,true},consumed,true,true}"
+        )
+    );
+    assert_eq!(verdict(&run_descriptor_fixture("datagram", true)), stock);
+}

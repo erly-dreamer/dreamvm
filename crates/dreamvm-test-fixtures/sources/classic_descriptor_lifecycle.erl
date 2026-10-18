@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0]).
+-export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -137,3 +137,83 @@ header() ->
         prim_inet:sockname(W) =:= prim_inet:sockname(C2)}]),
     [1]=port_control(W,16#03f1a30d,<<1,1,F1:32,1:32>>),ok=prim_inet:close(W),
     clean(L1,C1,A1),clean(L2,C2,A2).
+
+roles() -> role(open),role(listener).
+role(Kind) ->
+    {W,OriginalPort}=case Kind of
+        open -> {ok,S}=prim_inet:open(tcp,inet,stream,[binary,{active,false}]),{S,none};
+        listener -> {ok,S}=gen_tcp:listen(0,[binary,{active,false}]),{ok,P}=inet:port(S),{S,P}
+    end,
+    {ok,F0}=prim_inet:getfd(W), {L,C,A,F}=pair(),
+    [1]=port_control(W,16#03f1a30d,<<1,1,F:32,1:32>>),
+    Names={prim_inet:sockname(W) =:= prim_inet:sockname(C),
+           prim_inet:peername(W) =:= prim_inet:peername(C)},
+    ok=gen_tcp:send(A,<<"replacement">>),Read=prim_inet:recv(W,0,3000),
+    [1]=port_control(W,16#03f1a30d,<<1,1,F0:32,1:32>>),
+    Restored=case Kind of
+        open ->
+            {ok,OldL}=gen_tcp:listen(0,[binary,{active,false}]),{ok,OldP}=inet:port(OldL),
+            ok=prim_inet:connect(W,{127,0,0,1},OldP,3000),
+            {ok,OldA}=gen_tcp:accept(OldL,3000),
+            ok=gen_tcp:send(OldA,<<"original">>),OriginalRead=prim_inet:recv(W,0,3000),
+            gen_tcp:close(OldA),gen_tcp:close(OldL),OriginalRead;
+        listener ->
+            ok=prim_inet:listen(W,5),
+            {ok,OldC}=gen_tcp:connect({127,0,0,1},OriginalPort,[binary,{active,false}],3000),
+            {ok,OldA}=prim_inet:accept(W,3000),
+            ok=gen_tcp:send(OldC,<<"original">>),OriginalRead=prim_inet:recv(OldA,0,3000),
+            prim_inet:close(OldA),gen_tcp:close(OldC),OriginalRead
+    end,
+    io:format("ROLE_~p=~0p~n",[Kind,{Names,Read,Restored,prim_inet:getfd(W) =:= {ok,F0}}]),
+    prim_inet:close(W),clean(L,C,A).
+
+pending_accept() -> pending_accept(false),pending_accept(true).
+pending_accept(Immediate) ->
+    {ok,W}=gen_tcp:listen(0,[binary,{active,false}]),
+    {ok,P0}=inet:port(W),{ok,F0}=prim_inet:getfd(W),{L,C,A,F}=pair(),
+    {ok,Ref}=prim_inet:async_accept(W,1000),
+    [1]=port_control(W,16#03f1a30d,<<1,1,F:32,1:32>>),
+    ok=gen_tcp:send(A,<<"replacement">>),
+    %% tcp_inet_timeout dispatches on the current descriptor state. After
+    %% FDOPEN selects CONNECTED, the old single-accept timer does not consume
+    %% its token. The old readiness event later selects tcp_recv instead.
+    Before=case Immediate of
+        true -> unchecked;
+        false -> receive {inet_async,W,Ref,V0} -> {early,V0} after 3000 -> waiting end
+    end,
+    {ok,OldC}=gen_tcp:connect({127,0,0,1},P0,[binary,{active,false}],3000),
+    Original=receive {inet_async,W,Ref,V} -> V after 3000 -> missing end,
+    io:format("ACCEPT_ROLE_~p=~0p~n",[Immediate,{Before,Original}]),
+    [1]=port_control(W,16#03f1a30d,<<1,1,F0:32,1:32>>),
+    prim_inet:close(W),gen_tcp:close(OldC),clean(L,C,A).
+
+datagram() -> datagram(false),datagram(true).
+datagram(OldReady) ->
+    {ok,W}=gen_udp:open(0,[binary,{active,false}]),
+    {ok,P0}=inet:port(W),{ok,F0}=prim_inet:getfd(W),OriginalName=prim_inet:sockname(W),
+    {ok,Donor}=gen_udp:open(0,[binary,{active,false}]),
+    {ok,P}=inet:port(Donor),{ok,F}=prim_inet:getfd(Donor),
+    {ok,Sender}=gen_udp:open(0,[binary,{active,false}]),{ok,SenderPort}=inet:port(Sender),
+    [1,R1,R0]=port_control(W,16#03f1a33c,<<1000:32,0:32>>),Ref=(R1 bsl 8) bor R0,
+    [1]=port_control(W,16#03f1a30d,<<1,2,F:32,1:32>>),
+    ok=gen_udp:send(Sender,{127,0,0,1},P,<<"replacement">>),
+    case OldReady of true -> ok=gen_udp:send(Sender,{127,0,0,1},P0,<<"original">>); false -> ok end,
+    Original=receive
+        {inet_async,W,Ref,{ok,[1,H,L,127,0,0,1|Data]}} ->
+            {ok,iolist_to_binary(Data),((H bsl 8) bor L) =:= SenderPort};
+        {inet_async,W,Ref,Error} -> Error
+    after 3000 -> missing end,
+    Later=case Original of
+        {ok,<<"replacement">>,true} -> consumed;
+        _ -> {ok,{{127,0,0,1},SenderPort,Data2}}=prim_inet:recvfrom(W,0,3000),{ok,Data2}
+    end,
+    Names=prim_inet:sockname(W) =:= prim_inet:sockname(Donor),
+    [1]=port_control(W,16#03f1a30d,<<1,2,F0:32,1:32>>),
+    %% Restore the selected ordinal before close. No assertion is made here
+    %% about unsolicited callbacks after the original receive has retired.
+    Restored=prim_inet:sockname(W) =:= OriginalName,
+    prim_inet:close(W),
+    ok=gen_udp:send(Sender,{127,0,0,1},P,<<"donor-stays">>),
+    {ok,{{127,0,0,1},SenderPort,<<"donor-stays">>}}=gen_udp:recv(Donor,0,3000),
+    io:format("DATAGRAM_ROLE_~p=~0p~n",[OldReady,{Original,Later,Names,Restored}]),
+    gen_udp:close(Sender),gen_udp:close(Donor).
