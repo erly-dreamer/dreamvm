@@ -4301,7 +4301,7 @@ mod selected_tests {
             let (source, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
                 state.term_domain_lease(),
                 plan,
-                |atom| state.arc_atom_table().intern(atom.as_str()),
+                |atom: erly_symbols::Atom| state.arc_atom_table().intern(atom.as_str()),
             )
             .expect("original magic graph");
             assert!(!incident);
@@ -4358,7 +4358,8 @@ mod selected_tests {
                 state
                     .identity_domain()
                     .mint_ref([6, 0, 0])
-                    .expect("original request"),
+                    .expect("original request")
+                    .to_erly(),
                 sender.to_erly(),
                 sender.to_erly(),
                 erly_symbols::Atom::known("worker"),
