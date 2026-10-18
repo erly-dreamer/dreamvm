@@ -3086,11 +3086,11 @@ impl Node {
             )),
             #[cfg(feature = "beam")]
             NodeDestRepr::Global(name) => {
-                self.resolve_whereis(Atom::known("global"), &name, timeout)
+                self.resolve_whereis(Atom::known("global"), name, timeout)
                     .await
             }
             #[cfg(feature = "beam")]
-            NodeDestRepr::Via(module, name) => self.resolve_whereis(module, &name, timeout).await,
+            NodeDestRepr::Via(module, name) => self.resolve_whereis(module, name, timeout).await,
         }
     }
 
@@ -3123,11 +3123,11 @@ impl Node {
             )),
             #[cfg(feature = "beam")]
             NodeDestRepr::Global(name) => {
-                self.resolve_whereis_blocking(Atom::known("global"), &name, _deadline)
+                self.resolve_whereis_blocking(Atom::known("global"), name, _deadline)
             }
             #[cfg(feature = "beam")]
             NodeDestRepr::Via(module, name) => {
-                self.resolve_whereis_blocking(module, &name, _deadline)
+                self.resolve_whereis_blocking(module, name, _deadline)
             }
         }
     }
@@ -3138,7 +3138,7 @@ impl Node {
     async fn resolve_whereis(
         &self,
         module: Atom,
-        name: &SelectedSemanticTermDocument,
+        name: SelectedSemanticTermDocument,
         timeout: Duration,
     ) -> Result<SendDest, ResolveDestError> {
         let registry = module.clone();
@@ -3146,7 +3146,7 @@ impl Node {
             .eval_outcome_atoms(
                 module,
                 Atom::known("whereis_name"),
-                vec![SelectedEncodeSource::from_owned(name.clone())],
+                vec![SelectedEncodeSource::from_owned(name)],
                 timeout,
             )
             .await
@@ -3169,7 +3169,7 @@ impl Node {
     fn resolve_whereis_blocking(
         &self,
         module: Atom,
-        name: &SelectedSemanticTermDocument,
+        name: SelectedSemanticTermDocument,
         deadline: BlockingDeadline,
     ) -> Result<SendDest, ResolveDestError> {
         let registry = module.clone();
@@ -3177,7 +3177,7 @@ impl Node {
             .eval_blocking_owned_atoms(
                 module,
                 Atom::known("whereis_name"),
-                vec![SelectedEncodeSource::from_owned(name.clone())],
+                vec![SelectedEncodeSource::from_owned(name)],
                 deadline,
             )
             .map_err(|source| {
