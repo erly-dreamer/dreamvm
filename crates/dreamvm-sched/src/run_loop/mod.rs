@@ -612,10 +612,10 @@ pub(crate) struct PendingSystemTaskGc {
     pub(crate) x_extent: usize,
     pub(crate) y_extent: usize,
     pub(crate) trace: Option<crate::process_kernel::PendingSelectedGcTrace>,
-    pub(crate) phase: Option<PendingSystemTaskGcPhase>,
+    pub(crate) phase: Option<PendingSelectedGcPhase>,
 }
 
-pub(crate) enum PendingSystemTaskGcPhase {
+pub(crate) enum PendingSelectedGcPhase {
     CaptureStart(dreamvm_gc::ProcessRegionCollectionRequest),
     Start(dreamvm_gc::ProcessRegionCollectionRequest),
     Admission(dreamvm_gc::ProcessRegionCollectionAdmission),
@@ -632,14 +632,41 @@ pub(crate) enum PendingSystemTaskGcPhase {
 
 impl PendingGc {
     pub(crate) fn freezes_source(&self) -> bool {
-        matches!(self, Self::SystemTask(pending) if !matches!(pending.phase, Some(PendingSystemTaskGcPhase::Cancelled)))
+        match self {
+            Self::SystemTask(pending) => !matches!(pending.phase, Some(PendingSelectedGcPhase::Cancelled)),
+            Self::PostDispatch(pending) => matches!(pending.state.as_ref(),
+                Some(PendingPostDispatchGcState::BeforeCollection { phase: Some(phase), .. })
+                    if !matches!(phase, PendingSelectedGcPhase::Cancelled)),
+        }
+    }
+
+    pub(crate) fn collection_phase_mut(&mut self) -> Option<&mut Option<PendingSelectedGcPhase>> {
+        match self {
+            Self::SystemTask(pending) => Some(&mut pending.phase),
+            Self::PostDispatch(pending) => match pending.state.as_mut()? {
+                PendingPostDispatchGcState::BeforeCollection { phase, .. } => Some(phase),
+            },
+        }
+    }
+
+    pub(crate) fn trace_capture(&self) -> Option<(dreamvm_gc::ProcessRegionCollectionRequest, dreamvm_process::inbox::ResidentGcTraceInfo)> {
+        let (phase, info) = match self {
+            Self::SystemTask(pending) => (&pending.phase, pending.start_info),
+            Self::PostDispatch(pending) => match pending.state.as_ref()? {
+                PendingPostDispatchGcState::BeforeCollection { phase, start_info, .. } => (phase, *start_info),
+            },
+        };
+        match phase {
+            Some(PendingSelectedGcPhase::CaptureStart(request)) => Some((*request, info)),
+            _ => None,
+        }
     }
 
     pub(crate) fn cancel_source_for_terminal(&mut self) {
-        if let Self::SystemTask(pending) = self {
-            // A proven terminal owns retirement of the frozen trace. Its mark
-            // plan must end before terminal service can mutate the old heap.
-            pending.phase = Some(PendingSystemTaskGcPhase::Cancelled);
+        // A proven terminal owns retirement of the frozen trace. Its mark
+        // plan must end before terminal service can mutate the old heap.
+        if self.freezes_source() && let Some(phase) = self.collection_phase_mut() {
+            *phase = Some(PendingSelectedGcPhase::Cancelled);
         }
     }
     pub(crate) fn post_dispatch(&self) -> Option<&PendingPostDispatchGc> {
@@ -675,10 +702,11 @@ impl PendingGc {
             Self::PostDispatch(pending) => matches!(
                 pending.state.as_ref(),
                 Some(PendingPostDispatchGcState::BeforeCollection { trace: Some(_), .. })
+                    | Some(PendingPostDispatchGcState::BeforeCollection { phase: Some(PendingSelectedGcPhase::CaptureStart(_)), .. })
             ),
             Self::SystemTask(pending) => {
                 pending.trace.is_some()
-                    && !matches!(pending.phase, Some(PendingSystemTaskGcPhase::Cancelled))
+                    && !matches!(pending.phase, Some(PendingSelectedGcPhase::Cancelled))
             }
         }
     }
@@ -733,6 +761,7 @@ fn retain_post_dispatch_gc(
             heap_capacity_request,
             trace,
             start_info,
+            phase: None,
         }),
     }));
 }
@@ -946,6 +975,7 @@ pub(crate) enum PendingPostDispatchGcState {
         heap_capacity_request: Option<dreamvm_term::YoungCapacityRequest>,
         trace: Option<crate::process_kernel::PendingSelectedGcTrace>,
         start_info: dreamvm_process::inbox::ResidentGcTraceInfo,
+        phase: Option<PendingSelectedGcPhase>,
     },
 }
 
@@ -6356,7 +6386,9 @@ impl Scheduler {
                     }
                     running_slot.drain_high_priority_signals_before_dispatch =
                         terminal_signal_pending;
-                    if task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()).is_some_and(PendingGc::freezes_source) && !terminal_signal_pending {
+                    let gc_source_frozen = task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()).is_some_and(PendingGc::freezes_source);
+                    if gc_source_frozen && !terminal_signal_pending
+                        && task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()).is_some_and(|pending| matches!(pending, PendingGc::SystemTask(_))) {
                         active_kernel.process_mut().status = ProcessStatus::Waiting;
                         selected_system_task_retry.replace(Some(erl_pid.clone()));
                         finish_slot!(RunResult::Waiting(erl_pid));
@@ -6385,6 +6417,7 @@ impl Scheduler {
                     // state. Retained source/provider phases end the deferral;
                     // terminal controls keep their original precedence.
                     if !retained_load_binary_barrier
+                        && (!gc_source_frozen || terminal_signal_pending)
                         && (terminal_signal_pending
                             || !task.interp.has_active_resident_receive_candidate())
                         && (terminal_signal_pending
@@ -13731,7 +13764,7 @@ mod suspended_signal_service_tests {
                     .map(|(reds, kill, incident)| (*reds, *kill, incident.is_some()))
             );
             held = sched.kernel.with_beam_task(&target, |task| {
-                        matches!(task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()), Some(PendingGc::SystemTask(pending)) if matches!(pending.phase, Some(PendingSystemTaskGcPhase::Max(_))) && pending.trace.as_ref().and_then(|trace| trace.prepared.as_ref()).is_some_and(|trace| trace.cursor < trace.events.len()))
+                        matches!(task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()), Some(PendingGc::SystemTask(pending)) if matches!(pending.phase, Some(PendingSelectedGcPhase::Max(_))) && pending.trace.as_ref().and_then(|trace| trace.prepared.as_ref()).is_some_and(|trace| trace.cursor < trace.events.len()))
                     }).unwrap();
             if held {
                 break;
@@ -13745,15 +13778,15 @@ mod suspended_signal_service_tests {
             {
                 Some(PendingGc::SystemTask(pending)) => (
                     match pending.phase.as_ref() {
-                        Some(PendingSystemTaskGcPhase::CaptureStart(_)) => "capture",
-                        Some(PendingSystemTaskGcPhase::Start(_)) => "start",
-                        Some(PendingSystemTaskGcPhase::Admission(_)) => "admission",
-                        Some(PendingSystemTaskGcPhase::Max(_)) => "max",
-                        Some(PendingSystemTaskGcPhase::MinorEnd(_)) => "minor_end",
-                        Some(PendingSystemTaskGcPhase::MajorStart(_)) => "major_start",
-                        Some(PendingSystemTaskGcPhase::Completed { .. }) => "completed",
-                        Some(PendingSystemTaskGcPhase::Refused) => "refused",
-                        Some(PendingSystemTaskGcPhase::Cancelled) => "cancelled",
+                        Some(PendingSelectedGcPhase::CaptureStart(_)) => "capture",
+                        Some(PendingSelectedGcPhase::Start(_)) => "start",
+                        Some(PendingSelectedGcPhase::Admission(_)) => "admission",
+                        Some(PendingSelectedGcPhase::Max(_)) => "max",
+                        Some(PendingSelectedGcPhase::MinorEnd(_)) => "minor_end",
+                        Some(PendingSelectedGcPhase::MajorStart(_)) => "major_start",
+                        Some(PendingSelectedGcPhase::Completed { .. }) => "completed",
+                        Some(PendingSelectedGcPhase::Refused) => "refused",
+                        Some(PendingSelectedGcPhase::Cancelled) => "cancelled",
                         None => "withdrawn",
                     },
                     pending

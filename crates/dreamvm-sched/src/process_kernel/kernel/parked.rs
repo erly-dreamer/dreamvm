@@ -2596,7 +2596,7 @@ impl ProcessKernel {
         mode: dreamvm_process::GcRequest,
         port_table: &mut dreamvm_port::PortTable,
     ) -> Result<Option<ParkedBeamGcOutcome>, TasklessGcBlock> {
-        use crate::run_loop::{PendingGc, PendingSystemTaskGc, PendingSystemTaskGcPhase as Phase};
+        use crate::run_loop::{PendingGc, PendingSystemTaskGc, PendingSelectedGcPhase as Phase};
         if self
             .with_beam_task(pid, |task| {
                 matches!(
@@ -2714,46 +2714,6 @@ impl ProcessKernel {
         // Each successful iteration consumes an original phase; publication
         // refusal keeps that exact phase and its accepted route cursor.
         loop {
-            let capture = self
-                .with_beam_task(pid, |task| {
-                    let Some(PendingGc::SystemTask(pending)) =
-                        task.pending_post_dispatch_gc.as_ref()?[0].as_ref()
-                    else {
-                        return None;
-                    };
-                    let Some(Phase::CaptureStart(request)) = pending.phase.as_ref() else {
-                        return None;
-                    };
-                    Some((pending.generation, *request, pending.start_info))
-                })
-                .flatten();
-            if let Some((generation, request, info)) = capture {
-                // Route snapshots may retain the final user tracer State.
-                // Capture and any refused snapshot retirement stay off-loan.
-                let major = request.kind != dreamvm_term::RegionSetCollectionKind::Minor
-                    && !request.max_heap.check_minor_before_full;
-                let Ok(trace) = PendingSelectedGcTrace::capture(
-                    vm.as_ref().expect("a captured GC owns its runtime"),
-                    pid.clone(),
-                    major,
-                    info,
-                ) else {
-                    return Ok(None);
-                };
-                self.with_beam_task_mut(pid, |task| {
-                    let Some(PendingGc::SystemTask(pending)) = task
-                        .pending_post_dispatch_gc
-                        .as_mut()
-                        .and_then(|seat| seat[0].as_mut())
-                    else {
-                        panic!("original GC capture retains its task");
-                    };
-                    assert_eq!(pending.generation, generation);
-                    assert!(matches!(pending.phase, Some(Phase::CaptureStart(_))));
-                    pending.trace = Some(trace);
-                    pending.phase = Some(Phase::Start(request));
-                });
-            }
             if let Some(result) = self.advance_pending_gc_start_trace(pid, port_table) {
                 match result {
                     Err(()) => return Ok(None),
