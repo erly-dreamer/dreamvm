@@ -791,3 +791,19 @@ fn linked_prim_inet_descriptor_roles_park_existing_active_read_in_open_role() {
         stock
     );
 }
+
+#[test]
+fn linked_prim_inet_descriptor_roles_keep_accept_token_during_active_delivery() {
+    let stock = verdict(&run_descriptor_fixture("active_pending_accept", false));
+    assert_eq!(
+        stock,
+        concat!(
+            "ACTIVE_ACCEPT_passive={quiet,{tcp,<<\"replacement\">>},{ok,<<\"second\">>},{ok,<<\"donor\">>}}\n",
+            "ACTIVE_ACCEPT_close={quiet,{tcp,<<\"replacement\">>},missing,{ok,<<\"donor\">>}}"
+        )
+    );
+    assert_eq!(
+        verdict(&run_descriptor_fixture("active_pending_accept", true)),
+        stock
+    );
+}

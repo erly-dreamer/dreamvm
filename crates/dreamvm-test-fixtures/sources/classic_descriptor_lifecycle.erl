@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0]).
+-export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -259,3 +259,36 @@ active_open_role() ->
     Read=receive {tcp,W,V1} -> V1 after 3000 -> missing end,
     io:format("ACTIVE_OPEN_ROLE=~0p~n",[{Before,Live,Read}]),
     prim_inet:close(Open),clean(L,W,A).
+
+active_pending_accept() -> active_pending_accept(passive),active_pending_accept(close).
+active_pending_accept(NextMode) ->
+    {ok,W}=gen_tcp:listen(0,[binary,{active,true}]),
+    {ok,P0}=inet:port(W),{ok,F0}=prim_inet:getfd(W),{L,C,A,F}=pair(),
+    {ok,Ref}=prim_inet:async_accept(W,1000),
+    [1]=port_control(W,16#03f1a30d,<<1,1,F:32,1:32>>),
+    ok=gen_tcp:send(A,<<"replacement">>),
+    Before=receive X0 -> {early,X0} after 100 -> quiet end,
+    {ok,OldC}=gen_tcp:connect({127,0,0,1},P0,[binary,{active,false}],3000),
+    Input=receive
+        {tcp,W,Bytes} -> {tcp,Bytes}; {inet_async,W,Ref,V0} -> {async,V0};
+        Other0 -> {other,Other0}
+    after 3000 -> missing end,
+    ok=prim_inet:setopts(W,[{active,false}]),
+    %% Active input leaves the original accept token in the driver's opt seat.
+    [0|"ealready"]=port_control(W,16#03f1a32a,<<0:32,0:32>>),
+    Next=case NextMode of
+        passive ->
+            ok=gen_tcp:send(A,<<"second">>),
+            Reply=receive {inet_async,W,Ref,V1} -> V1; Other1 -> {other,Other1}
+                after 3000 -> missing end,
+            [1]=port_control(W,16#03f1a30d,<<1,1,F0:32,1:32>>),
+            prim_inet:close(W),Reply;
+        close ->
+            [1]=port_control(W,16#03f1a30d,<<1,1,F0:32,1:32>>),
+            prim_inet:close(W),
+            receive {inet_async,W,Ref,V2} -> V2; Other2 -> {other,Other2}
+                after 3000 -> missing end
+    end,
+    ok=gen_tcp:send(A,<<"donor">>),Donor=gen_tcp:recv(C,0,3000),
+    io:format("ACTIVE_ACCEPT_~p=~0p~n",[NextMode,{Before,Input,Next,Donor}]),
+    gen_tcp:close(OldC),clean(L,C,A).
