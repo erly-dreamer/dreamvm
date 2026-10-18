@@ -17,6 +17,8 @@ selected-call-trace-and-or-bench = []
 resident-stacktrace-capture-bench = []
 # Private direct-Interp candidate for selected ETF fun environment projection.
 selected-etf-fun-env-index = []
+# Shared owning-Harness consumer for real closure term_to_binary work.
+selected-etf-fun-env-index-consumer = []
 # Private consumer wiring for the owning backend's scoped term component.
 # This admits no invocation without its exact ready sealed artifact.
 scoped-term-control-jit = []
@@ -204,6 +206,11 @@ required-features = ["selected-call-trace-and-or-bench"]
 name = "resident_stacktrace_capture"
 harness = false
 required-features = ["resident-stacktrace-capture-bench"]
+
+[[bench]]
+name = "selected_etf_fun_environment"
+harness = false
+required-features = ["selected-etf-fun-env-index-consumer"]
 
 [lints.rust]
 # dreamvm-interp is safe Rust. The ADR 0009 unsafe deviation (the
