@@ -13,6 +13,8 @@ binary-match-admission-consumer = []
 map-update-effective-operands-consumer = []
 # Private fixed-work real-BEAM workload for ordinary is_boolean dispatch.
 boolean-guard-short-circuit-consumer = []
+# Private single-projection candidate for the owning boolean-guard opcode.
+boolean-guard-single-lookup = []
 # Private fixed-work real-ETS consumer for selected match-spec And/Or evaluation.
 selected-call-trace-and-or-bench = []
 # Private owning-Harness consumer for the stacktrace-cap comparison.
