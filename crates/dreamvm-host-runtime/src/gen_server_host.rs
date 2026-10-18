@@ -51,9 +51,8 @@ pub(crate) fn callback_can_route_pid(
     _service_pid: &dreamvm_term::Pid,
     target: &dreamvm_term::Pid,
 ) -> bool {
-    let live_node = host_op_tx.live_node();
     target.local_parts(host_op_tx.identity_domain()).is_some()
-        || live_node.as_str() != "nonode@nohost"
+        || host_op_tx.live_node().as_str() != "nonode@nohost"
 }
 
 /// The resident mailbox and lifecycle owner of a hosted service.
