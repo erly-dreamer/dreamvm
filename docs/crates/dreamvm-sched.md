@@ -3036,6 +3036,12 @@ is:
   Refusal records nothing; a later completed collection records again. It emits
   no `gc_minor_start`/`gc_major_start`
   trace pair; only the in-slot boundary collection emits those events.
+  This is an observable parity gap. A remotely requested major collection
+  that kills its parked target at the max-heap limit emits `gc_major_start`
+  and `gc_max_heap_size` on pinned OTP, without `gc_major_end`. Matching the
+  collection reply and killed result does not qualify those events or completed-collection
+  accounting. OTP's `erl_gc.c` exits its max-heap kill path before collection
+  completion and its end trace.
   Under the selected heap, queued and pending request identifiers stay in the
   process root census until the exact running or parked inventory detaches
   them. The requester then receives a destination-built
