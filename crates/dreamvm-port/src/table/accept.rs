@@ -646,7 +646,8 @@ impl PreparedClassicOperationWork {
                     wake.nominated.store(true, Ordering::Release);
                     wake.notify.notify_one();
                 }
-                return false;
+                // Active delivery does not consume a token. Its ready input
+                // must not postpone the same descriptor's already-due alarm.
             }
             Some(event @ ClassicTcpInputEvent::Bytes(_)) => {
                 // The same completed input is retained until the bank's byte
