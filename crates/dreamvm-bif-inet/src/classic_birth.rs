@@ -474,3 +474,55 @@ impl ClassicBirthPlan {
         })
     }
 }
+
+#[cfg(test)]
+mod input_refusal_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn closed_accept_source_is_not_an_allocation_refusal() {
+        let listener =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        listener
+            .bind(
+                &"127.0.0.1:0"
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap()
+                    .into(),
+            )
+            .unwrap();
+        listener.listen(1).unwrap();
+        let descriptor = crate::socket_descriptor::ClassicSocket::owned(listener).unwrap();
+        let accounting = Arc::new(IoAccounting::new());
+        let state = crate::resource::SocketState::new_with_role(
+            crate::resource::AcceptedStream::External(descriptor),
+            None,
+            accounting.clone(),
+            crate::TcpRole::Listening,
+        )
+        .unwrap();
+        let source = Resource::new_unregistered(state);
+        let context = ClassicBirthContext {
+            owner: None,
+            activity: None,
+            identity: None,
+            accounting,
+            deliveries: Arc::new(SocketDeliveryRegistry::new(
+                dreamvm_term::VmIdentityDomain::new(),
+            )),
+            handle: tokio::runtime::Handle::current(),
+        };
+        let request = ClassicTcpAcceptRequest::prepare(
+            source.clone(),
+            None,
+            context,
+            Arc::new(crate::TcpRegistry::new()),
+            ClassicTcpFamily::Inet,
+        );
+        source.close();
+        assert!(
+            matches!(request.prepare_input(), Err(ClassicBirthFailure::Error(reason))
+            if reason.as_str() == "closed")
+        );
+    }
+}
