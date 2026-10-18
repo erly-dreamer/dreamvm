@@ -271,18 +271,6 @@ cross_a_slot_boundary() ->
     receive crossed -> ok end.
 "#;
 
-fn compile(erlc: &Path, out_dir: &Path, name: &str, source: &str) {
-    let path = out_dir.join(format!("{name}.erl"));
-    std::fs::write(&path, source).expect("write probe source");
-    let status = Command::new(erlc)
-        .arg("-o")
-        .arg(out_dir)
-        .arg(&path)
-        .status()
-        .expect("run erlc");
-    assert!(status.success(), "the pinned erlc must compile {name}.erl");
-}
-
 fn erl_command(
     binary: PathBuf,
     dream: bool,
@@ -335,8 +323,8 @@ fn trace_pattern_covers_only_code_loaded_when_it_ran() {
     std::fs::create_dir_all(&late_dir).expect("create the off-path late directory");
 
     let erlc = otp_root.join("bin").join("erlc");
-    compile(&erlc, &late_dir, "dream_late_mod", LATE_SRC);
-    compile(&erlc, &dir, "dream_codeload_probe", PROBE_SRC);
+    support::erlc(&erlc, &late_dir, &[("dream_late_mod", LATE_SRC)]);
+    support::erlc(&erlc, &dir, &[("dream_codeload_probe", PROBE_SRC)]);
 
     // The late module's directory is passed as an argument rather than added to
     // the code path, so nothing can load it before the pattern is set.
@@ -405,8 +393,12 @@ fn a_pattern_armed_after_a_load_survives_the_slot_boundary() {
     let dir = tempdir("trace-pattern-code-load-order");
 
     let erlc = otp_root.join("bin").join("erlc");
-    compile(&erlc, &dir, "dream_late_mod", LATE_SRC);
-    compile(&erlc, &dir, "dream_codeload_order_probe", ORDER_PROBE_SRC);
+    support::erlc(&erlc, &dir, &[("dream_late_mod", LATE_SRC)]);
+    support::erlc(
+        &erlc,
+        &dir,
+        &[("dream_codeload_order_probe", ORDER_PROBE_SRC)],
+    );
 
     let oracle_text = run(erl_command(
         otp_root.join("bin").join("erl"),
@@ -513,13 +505,12 @@ fn on_load_admission_clears_old_breakpoints_before_the_hook() {
     std::fs::create_dir_all(&old).expect("create old code directory");
     std::fs::create_dir_all(&refused).expect("create refused code directory");
     let erlc = otp_root.join("bin/erlc");
-    compile(&erlc, &old, "dream_late_mod", LATE_SRC);
-    compile(&erlc, &refused, "dream_late_mod", REFUSED_ON_LOAD_SRC);
-    compile(
+    support::erlc(&erlc, &old, &[("dream_late_mod", LATE_SRC)]);
+    support::erlc(&erlc, &refused, &[("dream_late_mod", REFUSED_ON_LOAD_SRC)]);
+    support::erlc(
         &erlc,
         &dir,
-        "dream_onload_trace_probe",
-        REFUSED_ON_LOAD_PROBE_SRC,
+        &[("dream_onload_trace_probe", REFUSED_ON_LOAD_PROBE_SRC)],
     );
     let otp = verdicts(&run(erl_command(
         otp_root.join("bin/erl"),

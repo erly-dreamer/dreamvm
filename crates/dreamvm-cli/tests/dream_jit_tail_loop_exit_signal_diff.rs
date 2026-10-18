@@ -196,18 +196,6 @@ fn value(text: &str, prefix: &str) -> u64 {
         .unwrap_or_else(|| panic!("the probe must print a `{prefix}` line:\n{text}"))
 }
 
-fn compile(erlc: &Path, dir: &Path, name: &str, source: &str) {
-    let path = dir.join(format!("{name}.erl"));
-    std::fs::write(&path, source).expect("write probe source");
-    let status = Command::new(erlc)
-        .arg("-o")
-        .arg(dir)
-        .arg(&path)
-        .status()
-        .expect("run erlc");
-    assert!(status.success(), "the pinned erlc must compile {name}.erl");
-}
-
 fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Command {
     let mut command = Command::new(binary);
     if dream {
@@ -256,7 +244,7 @@ fn dream_delivers_signals_to_a_process_spinning_in_a_self_tail_loop() {
     };
     let dir = tempdir("jit-tail-loop-exit-signal");
     let erlc = otp_root.join("bin").join("erlc");
-    compile(&erlc, &dir, "dream_jit_tailloop_probe", PROBE_SRC);
+    support::erlc(&erlc, &dir, &[("dream_jit_tailloop_probe", PROBE_SRC)]);
 
     // The oracle establishes that the probe asks for something the reference
     // implementation delivers, so a failure below is DREAM's.

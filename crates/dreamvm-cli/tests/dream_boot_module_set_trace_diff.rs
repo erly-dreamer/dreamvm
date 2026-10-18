@@ -81,18 +81,6 @@ main() ->
     halt(0).
 "#;
 
-fn compile(erlc: &Path, out_dir: &Path, name: &str, source: &str) {
-    let path = out_dir.join(format!("{name}.erl"));
-    std::fs::write(&path, source).expect("write probe source");
-    let status = Command::new(erlc)
-        .arg("-o")
-        .arg(out_dir)
-        .arg(&path)
-        .status()
-        .expect("run erlc");
-    assert!(status.success(), "the pinned erlc must compile {name}.erl");
-}
-
 fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path, entry: &str) -> Command {
     let mut command = Command::new(binary);
     if dream {
@@ -141,11 +129,10 @@ fn initial_common_modules_and_loaded_trace_patterns_match_otp() {
         return;
     };
     let dir = tempdir("boot-module-set-trace");
-    compile(
+    support::erlc(
         &otp_root.join("bin").join("erlc"),
         &dir,
-        "dream_boot_module_probe",
-        PROBE_SRC,
+        &[("dream_boot_module_probe", PROBE_SRC)],
     );
 
     let oracle_text = run(erl_command(
@@ -233,11 +220,10 @@ fn initial_common_modules_and_loaded_trace_patterns_match_otp() {
 fn a_new_tty_rejects_a_named_but_uninstalled_utf8_locale() {
     let otp_root = otp_root().expect("pinned OTP locale oracle");
     let dir = tempdir("boot-tty-locale");
-    compile(
+    support::erlc(
         &otp_root.join("bin/erlc"),
         &dir,
-        "dream_boot_module_probe",
-        PROBE_SRC,
+        &[("dream_boot_module_probe", PROBE_SRC)],
     );
     let mut transcripts = Vec::new();
     for dream in [false, true] {

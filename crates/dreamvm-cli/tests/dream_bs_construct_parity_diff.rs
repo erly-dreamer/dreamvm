@@ -104,18 +104,6 @@ main() ->
     halt(0).
 "#;
 
-fn compile(erlc: &Path, dir: &Path, name: &str, source: &str) {
-    let path = dir.join(format!("{name}.erl"));
-    std::fs::write(&path, source).expect("write probe source");
-    let status = Command::new(erlc)
-        .arg("-o")
-        .arg(dir)
-        .arg(&path)
-        .status()
-        .expect("run erlc");
-    assert!(status.success(), "the pinned erlc must compile {name}.erl");
-}
-
 fn run(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> String {
     let mut command = Command::new(binary);
     if dream {
@@ -154,7 +142,7 @@ fn dream_bs_construct_accounting_and_causes_match_otp() {
     };
     let dir = tempdir("bs-construct-parity");
     let erlc = otp_root.join("bin").join("erlc");
-    compile(&erlc, &dir, "dream_bs_construct_probe", PROBE_SRC);
+    support::erlc(&erlc, &dir, &[("dream_bs_construct_probe", PROBE_SRC)]);
 
     let oracle = run(otp_root.join("bin").join("erl"), false, &otp_root, &dir);
     let oracle_verdicts = verdicts(&oracle);

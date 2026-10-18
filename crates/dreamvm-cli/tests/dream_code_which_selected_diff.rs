@@ -53,22 +53,6 @@ const LOADED_SRC: &str = r#"-module(dream_code_which_loaded).
 value() -> loaded.
 "#;
 
-fn compile(erlc: &Path, out_dir: &Path, name: &str, source: &str) {
-    let path = out_dir.join(format!("{name}.erl"));
-    std::fs::write(&path, source).expect("write code which probe source");
-    let output = Command::new(erlc)
-        .arg("-o")
-        .arg(out_dir)
-        .arg(&path)
-        .output()
-        .expect("run pinned erlc");
-    assert!(
-        output.status.success(),
-        "pinned erlc failed for {name}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 fn command(
     binary: PathBuf,
     dream: bool,
@@ -123,9 +107,17 @@ fn selected_code_which_matches_pinned_otp() {
     let code_dir = tempdir("code-which-selected-code");
     let bytes_dir = tempdir("code-which-selected-bytes");
     let erlc = otp_root.join("bin").join("erlc");
-    compile(&erlc, &code_dir, "dream_code_which_probe", PROBE_SRC);
-    compile(&erlc, &code_dir, "dream_code_which_unloaded", UNLOADED_SRC);
-    compile(&erlc, &bytes_dir, "dream_code_which_loaded", LOADED_SRC);
+    support::erlc(&erlc, &code_dir, &[("dream_code_which_probe", PROBE_SRC)]);
+    support::erlc(
+        &erlc,
+        &code_dir,
+        &[("dream_code_which_unloaded", UNLOADED_SRC)],
+    );
+    support::erlc(
+        &erlc,
+        &bytes_dir,
+        &[("dream_code_which_loaded", LOADED_SRC)],
+    );
 
     let oracle = run(command(
         otp_root.join("bin").join("erl"),

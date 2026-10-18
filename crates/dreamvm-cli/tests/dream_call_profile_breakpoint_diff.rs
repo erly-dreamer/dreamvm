@@ -234,18 +234,6 @@ apply2_calls() ->
     end.
 "#;
 
-fn compile(erlc: &Path, dir: &Path, name: &str, source: &str) {
-    let path = dir.join(format!("{name}.erl"));
-    std::fs::write(&path, source).expect("write probe source");
-    let status = Command::new(erlc)
-        .arg("-o")
-        .arg(dir)
-        .arg(&path)
-        .status()
-        .expect("run erlc");
-    assert!(status.success(), "the pinned erlc must compile {name}.erl");
-}
-
 fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Command {
     let mut command = Command::new(binary);
     if dream {
@@ -286,11 +274,10 @@ fn dream_call_count_breakpoints_match_otp() {
         return;
     };
     let dir = tempdir("call-profile-breakpoint");
-    compile(
+    support::erlc(
         &otp_root.join("bin").join("erlc"),
         &dir,
-        "dream_callprof_probe",
-        PROBE_SRC,
+        &[("dream_callprof_probe", PROBE_SRC)],
     );
 
     let oracle_text = run(erl_command(

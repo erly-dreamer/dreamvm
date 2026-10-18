@@ -103,18 +103,6 @@ fn micros(text: &str, prefix: &str) -> u64 {
         .unwrap_or_else(|| panic!("the probe must print a `{prefix}` line:\n{text}"))
 }
 
-fn compile(erlc: &Path, dir: &Path, name: &str, source: &str) {
-    let path = dir.join(format!("{name}.erl"));
-    std::fs::write(&path, source).expect("write probe source");
-    let status = Command::new(erlc)
-        .arg("-o")
-        .arg(dir)
-        .arg(&path)
-        .status()
-        .expect("run erlc");
-    assert!(status.success(), "the pinned erlc must compile {name}.erl");
-}
-
 fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Command {
     let mut command = Command::new(binary);
     if dream {
@@ -145,7 +133,7 @@ fn dream_code_queries_answer_at_event_latency() {
     };
     let dir = tempdir("code-query-latency");
     let erlc = otp_root.join("bin").join("erlc");
-    compile(&erlc, &dir, "dream_codeq_probe", PROBE_SRC);
+    support::erlc(&erlc, &dir, &[("dream_codeq_probe", PROBE_SRC)]);
 
     // The oracle establishes that the probe measures something both engines
     // can do quickly, so a failure below is DREAM's rather than the probe

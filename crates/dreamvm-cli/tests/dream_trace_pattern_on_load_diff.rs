@@ -281,18 +281,6 @@ main([Dir]) ->
     halt(0).
 "#;
 
-fn compile(erlc: &Path, out_dir: &Path, name: &str, source: &str) {
-    let path = out_dir.join(format!("{name}.erl"));
-    std::fs::write(&path, source).expect("write probe source");
-    let status = Command::new(erlc)
-        .arg("-o")
-        .arg(out_dir)
-        .arg(&path)
-        .status()
-        .expect("run erlc");
-    assert!(status.success(), "the pinned erlc must compile {name}.erl");
-}
-
 fn erl_command(
     binary: PathBuf,
     dream: bool,
@@ -345,8 +333,8 @@ fn an_on_load_pattern_covers_the_modules_loaded_after_it() {
     std::fs::create_dir_all(&late_dir).expect("create the off-path late directory");
 
     let erlc = otp_root.join("bin").join("erlc");
-    compile(&erlc, &late_dir, "dream_late_mod", LATE_SRC);
-    compile(&erlc, &dir, "dream_onload_probe", COVERAGE_PROBE_SRC);
+    support::erlc(&erlc, &late_dir, &[("dream_late_mod", LATE_SRC)]);
+    support::erlc(&erlc, &dir, &[("dream_onload_probe", COVERAGE_PROBE_SRC)]);
 
     let probe_arg = dir.join("late");
     let oracle_text = run(erl_command(
@@ -411,7 +399,7 @@ fn trace_info_on_load_reads_back_the_merged_request() {
     let dir = tempdir("trace-info-on-load");
 
     let erlc = otp_root.join("bin").join("erlc");
-    compile(&erlc, &dir, "dream_onload_info_probe", INFO_PROBE_SRC);
+    support::erlc(&erlc, &dir, &[("dream_onload_info_probe", INFO_PROBE_SRC)]);
 
     let oracle_text = run(erl_command(
         otp_root.join("bin").join("erl"),
@@ -499,8 +487,8 @@ fn an_on_load_pattern_reaches_a_module_with_an_on_load_hook() {
     std::fs::create_dir_all(&late_dir).expect("create the off-path late directory");
 
     let erlc = otp_root.join("bin").join("erlc");
-    compile(&erlc, &late_dir, "dream_late_hook_mod", HOOK_SRC);
-    compile(&erlc, &dir, "dream_onload_hook_probe", HOOK_PROBE_SRC);
+    support::erlc(&erlc, &late_dir, &[("dream_late_hook_mod", HOOK_SRC)]);
+    support::erlc(&erlc, &dir, &[("dream_onload_hook_probe", HOOK_PROBE_SRC)]);
 
     let probe_arg = dir.join("late");
     let oracle_text = run(erl_command(

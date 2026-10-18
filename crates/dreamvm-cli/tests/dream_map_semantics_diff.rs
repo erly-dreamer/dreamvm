@@ -276,18 +276,6 @@ fn verdicts(text: &str) -> String {
         .join("\n")
 }
 
-fn compile(erlc: &Path, dir: &Path, name: &str, source: &str) {
-    let path = dir.join(format!("{name}.erl"));
-    std::fs::write(&path, source).expect("write probe source");
-    let status = Command::new(erlc)
-        .arg("-o")
-        .arg(dir)
-        .arg(&path)
-        .status()
-        .expect("run erlc");
-    assert!(status.success(), "the pinned erlc must compile {name}.erl");
-}
-
 fn disassemble_probe(erl: &Path, beam: &Path) -> String {
     let eval = format!(
         concat!(
@@ -355,7 +343,7 @@ fn dream_map_semantics_match_otp() {
     };
     let dir = tempdir("map-semantics");
     let erlc = otp_root.join("bin").join("erlc");
-    compile(&erlc, &dir, "dream_map_semantics_probe", PROBE_SRC);
+    support::erlc(&erlc, &dir, &[("dream_map_semantics_probe", PROBE_SRC)]);
 
     let disassembly = disassemble_probe(
         &otp_root.join("bin").join("erl"),

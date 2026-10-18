@@ -136,18 +136,6 @@ main() ->
     halt(0).
 "#;
 
-fn compile(erlc: &Path, out_dir: &Path, name: &str, source: &str) {
-    let path = out_dir.join(format!("{name}.erl"));
-    std::fs::write(&path, source).expect("write probe source");
-    let status = Command::new(erlc)
-        .arg("-o")
-        .arg(out_dir)
-        .arg(&path)
-        .status()
-        .expect("run erlc");
-    assert!(status.success(), "the pinned erlc must compile {name}.erl");
-}
-
 fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Command {
     let mut command = Command::new(binary);
     if dream {
@@ -197,11 +185,10 @@ fn an_intercepted_mfa_is_charged_by_both_profile_classes() {
         return;
     };
     let dir = tempdir("intercept-profile-charge");
-    compile(
+    support::erlc(
         &otp_root.join("bin").join("erlc"),
         &dir,
-        "dream_intercept_profile_probe",
-        PROBE_SRC,
+        &[("dream_intercept_profile_probe", PROBE_SRC)],
     );
 
     let oracle_text = run(erl_command(

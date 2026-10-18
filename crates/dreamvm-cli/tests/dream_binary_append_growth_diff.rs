@@ -343,18 +343,6 @@ const INIT_ASM_SRC: &str = r#"{module, dream_bs_init_probe}.
     return.
 "#;
 
-fn compile(erlc: &Path, dir: &Path, name: &str, source: &str) {
-    let path = dir.join(format!("{name}.erl"));
-    std::fs::write(&path, source).expect("write probe source");
-    let status = Command::new(erlc)
-        .arg("-o")
-        .arg(dir)
-        .arg(&path)
-        .status()
-        .expect("run erlc");
-    assert!(status.success(), "the pinned erlc must compile {name}.erl");
-}
-
 fn compile_asm(erlc: &Path, dir: &Path, name: &str, source: &str) {
     let path = dir.join(format!("{name}.S"));
     std::fs::write(&path, source).expect("write probe assembly");
@@ -406,7 +394,7 @@ fn dream_binary_append_growth_matches_otp() {
     };
     let dir = tempdir("binary-append-growth");
     let erlc = otp_root.join("bin").join("erlc");
-    compile(&erlc, &dir, "dream_binary_append_probe", PROBE_SRC);
+    support::erlc(&erlc, &dir, &[("dream_binary_append_probe", PROBE_SRC)]);
     compile_asm(&erlc, &dir, "dream_bs_init_probe", INIT_ASM_SRC);
 
     let mut disasm_eval = format!(
