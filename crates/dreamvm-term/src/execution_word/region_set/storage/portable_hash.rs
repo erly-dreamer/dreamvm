@@ -117,7 +117,6 @@ pub(super) struct RegionSetPortableHashMapFrameIn<C: PinCustody> {
 }
 
 pub(super) type RegionSetPortableHashMapFrame = RegionSetPortableHashMapFrameIn<Seated>;
-type RegionSetPortableHashMapFrameTransfer = RegionSetPortableHashMapFrameIn<Detached>;
 
 impl<C: PinCustody> RegionSetPortableHashMapFrameIn<C> {
     fn into_custody(

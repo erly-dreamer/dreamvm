@@ -1452,6 +1452,12 @@ the existing preparation path; arbitrary root maps retain their explicit
 ordinals. The fitting and moving writers consume the same prepared values.
 
 
+Each resumable session (lexical workspace, candidate map-update workspace,
+GetMapElements batch, Fragment detach, portable hash) is one generic type over
+seated or detached pin custody, defined in `execution_word/region_set/storage/custody.rs`.
+The seated and `*Transfer` names are aliases of the two instantiations, and
+conversion storage is keyed by the destination custody.
+
 Lexical semantic, candidate map-update and Fragment-detach transfer carriers
 retain exact charged progress, local root roles, weak publication receipts and
 immutable backing owners. They grant no projection, remapping or complete

@@ -92,6 +92,22 @@ impl PinCustody for Detached {
     }
 }
 
+pub(super) fn validate_semantic_transfer_identity(
+    owner: &RegionSetOwner,
+    lease: &SchedulerTermLease,
+    identity: Option<&RegionRootScanIdentity>,
+) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+    owner
+        .root_scan_identity(lease)
+        .map_err(RegionSetSemanticWorkspaceTransferRejection::TermDomain)?;
+    if let Some(identity) = identity {
+        owner
+            .validate_root_scan_identity(identity)
+            .map_err(RegionSetSemanticWorkspaceTransferRejection::Root)?;
+    }
+    Ok(())
+}
+
 impl<C: PinCustody> PreparedGetMapElementsValue<C> {
     pub(super) fn validate_custody(
         &self,

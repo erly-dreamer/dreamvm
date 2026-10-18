@@ -32,7 +32,7 @@ mod binary_match_range_evidence;
 use binary_match::{BinaryMatchLease, PreparedResidentBinaryMatchBacking};
 pub use binary_match::{RegionSetScalarBinaryMatch, ResidentBinaryMatchSource};
 mod custody;
-use custody::{Detached, PinCustody, Seated};
+use custody::{Detached, PinCustody, Seated, validate_semantic_transfer_identity};
 mod direct_copy;
 pub use direct_copy::RegionSetGraphCopyCommitLoan;
 mod fragment_copy;
@@ -4265,29 +4265,12 @@ const _: () = {
     assert_send::<PreparedLexicalSemanticWorkspaceTransfer>();
 };
 
-fn validate_semantic_transfer_identity(
-    owner: &RegionSetOwner,
-    lease: &SchedulerTermLease,
-    identity: Option<&RegionRootScanIdentity>,
-) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
-    owner
-        .root_scan_identity(lease)
-        .map_err(RegionSetSemanticWorkspaceTransferRejection::TermDomain)?;
-    if let Some(identity) = identity {
-        owner
-            .validate_root_scan_identity(identity)
-            .map_err(RegionSetSemanticWorkspaceTransferRejection::Root)?;
-    }
-    Ok(())
-}
-
 enum PreparedGetMapElementsValue<C: PinCustody> {
     Resident(C::Pin),
     Imported(PersistentMapPairRoot),
 }
 
 type PreparedGetMapElementsValueSelection = PreparedGetMapElementsValue<Seated>;
-type PreparedGetMapElementsValueTransfer = PreparedGetMapElementsValue<Detached>;
 
 struct PreparedGetMapElementsSelection<C: PinCustody> {
     expected: usize,
@@ -4298,7 +4281,6 @@ struct PreparedGetMapElementsSelection<C: PinCustody> {
 }
 
 type PreparedGetMapElementsSelectionState = PreparedGetMapElementsSelection<Seated>;
-type PreparedGetMapElementsSelectionTransfer = PreparedGetMapElementsSelection<Detached>;
 
 #[derive(Clone, Copy)]
 struct PreparedGetMapElementsMatchedValue {
@@ -5440,7 +5422,6 @@ struct PreparedMapUpdateHybridScheduleIn<C: PinCustody> {
 }
 
 type PreparedMapUpdateHybridSchedule = PreparedMapUpdateHybridScheduleIn<Seated>;
-type PreparedMapUpdateHybridScheduleTransfer = PreparedMapUpdateHybridScheduleIn<Detached>;
 
 #[derive(Clone)]
 struct PreparedMapUpdatePendingHybridSchedule {
@@ -53340,7 +53321,6 @@ struct RegionSetDetachHybridCurrentIn<C: PinCustody> {
 }
 
 type RegionSetDetachHybridCurrent = RegionSetDetachHybridCurrentIn<Seated>;
-type RegionSetDetachHybridCurrentTransfer = RegionSetDetachHybridCurrentIn<Detached>;
 
 struct RegionSetDetachHybridMaterializerIn<C: PinCustody> {
     order: BuildVec<usize>,
@@ -53353,7 +53333,6 @@ struct RegionSetDetachHybridMaterializerIn<C: PinCustody> {
 }
 
 type RegionSetDetachHybridMaterializer = RegionSetDetachHybridMaterializerIn<Seated>;
-type RegionSetDetachHybridMaterializerTransfer = RegionSetDetachHybridMaterializerIn<Detached>;
 
 /// Move-only detach transaction retained between bounded Hybrid merge steps.
 ///
