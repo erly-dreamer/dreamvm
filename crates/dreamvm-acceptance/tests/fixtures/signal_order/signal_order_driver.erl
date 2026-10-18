@@ -16,7 +16,7 @@
 -module(signal_order_driver).
 
 -export([arm/1, exit_then_send/2, send_then_exit/2, unlink_then_link/2,
-         unlink_then_exit/2, group_leader_then_send/2, exit_then_large_send/2,
+         unlink_then_exit/2, link_then_exit/2, group_leader_then_send/2, exit_then_large_send/2,
          large_send_then_exit/2]).
 
 -define(WAIT_MS, 10000).
@@ -153,6 +153,17 @@ unlink_then_exit(Node, Tag) ->
     after ?WAIT_MS -> error(no_sync)
     end,
     S ! go,
+    timer:sleep(1000),
+    observed(Node, Tag).
+
+%% LINK and death in one slice. OTP sends DOP_LINK inside link/1, so the
+%% receiver sees the link-death EXIT of the process that already died.
+link_then_exit(Node, Tag) ->
+    spawn(fun() ->
+        R = receiver(Node, Tag),
+        link(R),
+        exit(boom)
+    end),
     timer:sleep(1000),
     observed(Node, Tag).
 

@@ -175,6 +175,14 @@ fn unlink_then_exit_sends_no_link_exit() {
     scenario("unlink_then_exit", "[{down,boom}]");
 }
 
+/// A process that links a peer and dies in the same slice still sends the LINK
+/// before its link-death EXIT.
+#[test]
+#[ignore = "3-node DREAM + real C BEAM daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
+fn link_then_exit_delivers_the_exit() {
+    scenario("link_then_exit", "[{exit,boom}]");
+}
+
 #[test]
 #[ignore = "3-node DREAM + real C BEAM daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn group_leader_then_send_delivers_the_new_leader_first() {

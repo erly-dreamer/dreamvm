@@ -16,6 +16,7 @@
     send_then_link/1,
     relink/1,
     unlink_then_exit/1,
+    link_then_exit/1,
     group_leader_then_send/1,
     exit_then_large_send/1,
     large_send_then_exit/1
@@ -58,6 +59,12 @@ unlink_then_exit(R) ->
     link(R),
     go(),
     unlink(R),
+    exit(boom).
+
+%% LINK then death in one slice. The LINK is already on the wire in OTP, so
+%% the peer sees LINK and then the link-death EXIT.
+link_then_exit(R) ->
+    link(R),
     exit(boom).
 
 group_leader_then_send(R) ->

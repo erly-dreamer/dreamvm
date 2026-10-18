@@ -350,3 +350,10 @@ fn a_retained_front_signal_resumes_before_the_rest_of_the_claim() {
     assert_eq!(remotes, [1, 2]);
     assert!(ingress.is_empty());
 }
+
+/// A process that links a peer and dies in the same slice: the LINK is on the
+/// wire before its death, so the peer sees LINK then the link-death EXIT.
+#[tokio::test]
+async fn link_then_exit_sends_the_link_and_its_exit() {
+    assert_wire_order("link_then_exit", false, &["link", "link_exit"]).await;
+}
