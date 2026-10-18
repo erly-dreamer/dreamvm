@@ -429,7 +429,7 @@ struct ScalarCalls {
     calls: Vec<ScalarCall>,
 }
 struct ScalarCall {
-    source: usize,
+    source: dreamvm_ir::InstructionSource,
     successor: usize,
     operation: ProjectedCallOperation,
     cost: i32,
@@ -534,7 +534,7 @@ fn prepare_scalar_calls(
                 // marker has no cold exit and therefore no packet.sites row.
                 calls.try_reserve(1).ok()?;
                 calls.push(ScalarCall {
-                    source: ip,
+                    source: site.source(),
                     successor,
                     operation: ProjectedCallOperation::Binary {
                         source: site.source(),
@@ -565,7 +565,7 @@ fn prepare_scalar_calls(
                 let result = execution_word_proof().atom(index.index()).ok()?;
                 calls.try_reserve(1).ok()?;
                 calls.push(ScalarCall {
-                    source: site.source().offset.index(),
+                    source: site.source(),
                     successor: action.target?.offset().index(),
                     operation: ProjectedCallOperation::FixedCounter { bif, result },
                     cost: 0,
@@ -580,7 +580,7 @@ fn prepare_scalar_calls(
             {
                 calls.try_reserve(1).ok()?;
                 calls.push(ScalarCall {
-                    source: site.source().offset.index(),
+                    source: site.source(),
                     successor: action.target?.offset().index(),
                     operation: ProjectedCallOperation::Forward { bif },
                     cost: 0,
@@ -600,7 +600,7 @@ fn prepare_scalar_calls(
             };
             calls.try_reserve(1).ok()?;
             calls.push(ScalarCall {
-                source: site.source().offset.index(),
+                source: site.source(),
                 successor: action.target?.offset().index(),
                 operation: ProjectedCallOperation::Arithmetic { op, a, b },
                 cost,
@@ -962,7 +962,7 @@ fn execute(
                 && let Some(call) = calls
                     .calls
                     .iter()
-                    .find(|call| call.source as u64 + 1 == source_selector)
+                    .find(|call| call.source.offset.index() as u64 + 1 == source_selector)
             {
                 if let ProjectedCallOperation::Binary { source } = &call.operation {
                     let mut bank = [NativeIntegerSlot::Nil; INTEGER_RUNNING_X_WORDS];
@@ -983,8 +983,15 @@ fn execute(
                         continue;
                     }
                 }
+                let entry_cost = match call.operation {
+                    ProjectedCallOperation::Binary { .. } => 0,
+                    _ => reader
+                        .external_call_entry_cost(call.source)
+                        .map_err(|_| ())?,
+                };
+                let body_budget = reductions.checked_sub(entry_cost).unwrap_or(i32::MIN);
                 let result = match &call.operation {
-                    ProjectedCallOperation::Arithmetic { op, a, b } if reductions > call.cost => {
+                    ProjectedCallOperation::Arithmetic { op, a, b } if body_budget > call.cost => {
                         if let (NativeIntegerSlot::Small(a), NativeIntegerSlot::Small(b)) =
                             (decode(x[*a])?, decode(x[*b])?)
                         {
@@ -1001,7 +1008,12 @@ fn execute(
                                         ..=dreamvm_term::fixnum::FIXNUM_MAX)
                                         .contains(value)
                                 })
-                                .map(|value| (encode(NativeIntegerSlot::Small(value)), call.cost))
+                                .map(|value| {
+                                    (
+                                        encode(NativeIntegerSlot::Small(value)),
+                                        call.cost.saturating_add(entry_cost),
+                                    )
+                                })
                         } else {
                             None
                         }
@@ -1009,14 +1021,14 @@ fn execute(
                     ProjectedCallOperation::Forward { bif } => reader
                         .probe_argument_forwarding(*bif, [decode(x[0])?, decode(x[1])?])
                         .map_err(|_| ())?
-                        .filter(|(_, cost)| reductions > *cost)
-                        .map(|(ordinal, cost)| (Ok(x[ordinal]), cost)),
+                        .filter(|(_, cost)| body_budget > *cost)
+                        .map(|(ordinal, cost)| (Ok(x[ordinal]), cost.saturating_add(entry_cost))),
                     ProjectedCallOperation::FixedCounter { bif, result } => reader
                         .try_fixed_counter_add(
                             *bif,
                             [decode(x[0])?, decode(x[1])?, decode(x[2])?],
                             *result,
-                            reductions,
+                            body_budget,
                         )
                         .map_err(|_| ())?
                         .map(|remaining| {

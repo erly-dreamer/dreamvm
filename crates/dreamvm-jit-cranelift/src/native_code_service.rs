@@ -4413,6 +4413,105 @@ mod tests {
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn real_native_dictionary_deopt_matches_interpreted_slot_boundaries() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        let run = |native: bool, recording: bool, iterations: i32| {
+            let mut bifs = BifTable::new();
+            bifs.extend_process_bif_resolver();
+            let module = lowered_fixture_module("dream_reduction_model_probe", &bifs);
+            let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+                panic!("real dictionary source");
+            };
+            let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+                std::iter::empty::<(String, String)>(),
+            ));
+            let mut scheduler = if native {
+                let plan = production_plan(&bifs);
+                let (construction, provider) =
+                    execution_word_invocation::build_selected((*plan).clone());
+                let service = provider.upgrade().unwrap();
+                match service.request_module(&module, &bifs, declaration(plan.limits())) {
+                    NativeTextRequest::Pending(waiter) => {
+                        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned)
+                    }
+                    NativeTextRequest::Owned => {}
+                    NativeTextRequest::Bypass(reason) => {
+                        panic!("original dictionary native admission: {reason:?}")
+                    }
+                }
+                Scheduler::with_environment_and_native_code_service(
+                    dreamvm_atom_table::AtomTable::default(),
+                    bifs,
+                    environment,
+                    construction,
+                )
+                .unwrap()
+            } else {
+                Scheduler::with_environment(
+                    dreamvm_atom_table::AtomTable::default(),
+                    bifs,
+                    environment,
+                )
+                .unwrap()
+            };
+            let activated = scheduler.activate_portable_module(module).unwrap();
+            let function = scheduler.atom_table().intern("pdkeys1").unwrap();
+            let entry = scheduler
+                .prepare_selected_direct_entry(
+                    function,
+                    &[
+                        erly_etf::Term::Integer(iterations),
+                        erly_etf::Term::SmallInteger(0),
+                    ],
+                )
+                .unwrap();
+            let pid = scheduler
+                .try_spawn_activated_boot_driver(activated, entry)
+                .unwrap();
+            assert!(scheduler.test_set_save_calls_depth(&pid, recording.then_some(8)));
+            execution_word_invocation::observation::begin(source, 256);
+            for _ in 0..10000 {
+                match scheduler.run_one() {
+                    RunResult::Exited(owner, reason, value) if owner == pid => {
+                        assert!(matches!(reason, SchedulerExitReason::Normal));
+                        let result = dreamvm_etf::owned_to_etf(value).unwrap();
+                        assert_eq!(
+                            result,
+                            if iterations == 0 {
+                                erly_etf::Term::SmallInteger(0)
+                            } else {
+                                erly_etf::Term::Nil
+                            }
+                        );
+                        let calls = execution_word_invocation::observation::snapshot().calls;
+                        if native && iterations >= 1999 {
+                            assert!(calls > 0, "actual default native entry");
+                        }
+                        return scheduler.vm_registries().runtime_metrics.reductions_total();
+                    }
+                    RunResult::Exception(owner, error) if owner == pid => {
+                        panic!("dictionary source failed: {error:?}")
+                    }
+                    _ => {}
+                }
+            }
+            panic!("original scheduler bound must settle the unpaid source")
+        };
+        for recording in [false, true] {
+            for iterations in [0, 1, 1999, 2000, 2001] {
+                let interpreted = run(false, recording, iterations);
+                let native = run(true, recording, iterations);
+                assert_eq!(
+                    native, interpreted,
+                    "entry/body receipt at N={iterations}, recording={recording}"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "scoped-term-control-jit")]
     #[test]
     fn term_heads_share_source_without_sharing_artifact_identity() {

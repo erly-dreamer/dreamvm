@@ -1456,6 +1456,38 @@ impl CostModel for StandardCost {
     }
 }
 
+// Original provider identity selects entry policy independently of body work.
+fn select_original_entry_debit(
+    authored: u32,
+    direct: bool,
+    recording: bool,
+    target: Option<dreamvm_bif_erlang::SavedCallDispatch>,
+) -> u32 {
+    match target {
+        Some(dreamvm_bif_erlang::SavedCallDispatch::Heavy) => 0,
+        Some(dreamvm_bif_erlang::SavedCallDispatch::Ordinary) if !direct || recording => 0,
+        _ => authored,
+    }
+}
+
+fn original_mfa_entry_dispatch(
+    bif_table: &dreamvm_bif_erlang::BifTable,
+    module: &Atom,
+    function: &Atom,
+    arity: u32,
+) -> Option<dreamvm_bif_erlang::SavedCallDispatch> {
+    if let Some(bif) = bif_table.resolve_bif(module, function, arity) {
+        return bif_table.saved_call_dispatch(bif);
+    }
+    // Send is an original native-entry intercept, not an inventory row.
+    // Reuse its actual descriptor rather than a second MFA naming list.
+    matches!(
+        native_entry_intercept_kind(module.as_str(), function.as_str(), arity),
+        Some(NativeEntryInterceptKind::Send)
+    )
+    .then_some(dreamvm_bif_erlang::SavedCallDispatch::Ordinary)
+}
+
 // ---------------------------------------------------------------------------
 // Yield strategies
 // ---------------------------------------------------------------------------
@@ -15222,7 +15254,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .bif_ref()
                     .and_then(|bif| self.bif_table.saved_call_dispatch(bif))
                     .or_else(|| {
-                        self.selected_mfa_entry_dispatch(
+                        original_mfa_entry_dispatch(
+                            self.bif_table,
                             owner.atom(dest.module).atom(),
                             owner.atom(dest.function).atom(),
                             dest.arity,
@@ -15231,7 +15264,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Instruction::Apply { arity } | Instruction::ApplyLast { arity, .. } => {
                     let (module, function) =
                         self.project_selected_apply_target(*arity as usize).ok()??;
-                    self.selected_mfa_entry_dispatch(module.atom(), function.atom(), *arity)
+                    original_mfa_entry_dispatch(
+                        self.bif_table,
+                        module.atom(),
+                        function.atom(),
+                        *arity,
+                    )
                 }
                 Instruction::CallFun { arity } | Instruction::CallFunLast { arity, .. } => {
                     let word = *self.process.x_regs.get(*arity as usize)?;
@@ -15250,17 +15288,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 _ => None,
             });
-        match target {
-            // OTP's hbif export entry has no light-BIF checkpoint, including
-            // a static import. The registered body still owns all its work.
-            Some(dreamvm_bif_erlang::SavedCallDispatch::Heavy) => 0,
-            Some(dreamvm_bif_erlang::SavedCallDispatch::Ordinary)
-                if !direct || self.process.save_calls_depth.is_some() =>
-            {
-                0
-            }
-            _ => ordinary,
-        }
+        select_original_entry_debit(
+            ordinary,
+            direct,
+            self.process.save_calls_depth.is_some(),
+            target,
+        )
     }
 
     fn external_fun_entry_dispatch(
@@ -15275,7 +15308,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if metadata.kind() != dreamvm_term::FunKind::External || metadata.arity() != arity {
                     return None;
                 }
-                self.selected_mfa_entry_dispatch(
+                original_mfa_entry_dispatch(
+                    self.bif_table,
                     metadata.module().atom(),
                     metadata.function().atom(),
                     arity,
@@ -15284,24 +15318,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         })
         .ok()
         .flatten()
-    }
-
-    fn selected_mfa_entry_dispatch(
-        &self,
-        module: &Atom,
-        function: &Atom,
-        arity: u32,
-    ) -> Option<dreamvm_bif_erlang::SavedCallDispatch> {
-        if let Some(bif) = self.bif_table.resolve_bif(module, function, arity) {
-            return self.bif_table.saved_call_dispatch(bif);
-        }
-        // Send is an original native-entry intercept, not an inventory row.
-        // Reuse its actual descriptor rather than a second MFA naming list.
-        matches!(
-            native_entry_intercept_kind(module.as_str(), function.as_str(), arity),
-            Some(NativeEntryInterceptKind::Send)
-        )
-        .then_some(dreamvm_bif_erlang::SavedCallDispatch::Ordinary)
     }
 
     fn project_selected_apply_target(

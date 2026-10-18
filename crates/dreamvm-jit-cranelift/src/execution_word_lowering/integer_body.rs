@@ -848,7 +848,7 @@ pub(crate) fn lower_integer_body(
         .collect();
     let after_debit: BTreeMap<usize, Block> = publication_sources
         .iter()
-        .filter(|ip| StandardCost::cost(&instructions[local_by_ip[ip]]) != 0)
+        .filter(|ip| source_debit(&instructions[local_by_ip[ip]]) != 0)
         .map(|&ip| (ip, builder.create_block()))
         .collect();
     let variables = Variables {
@@ -1007,7 +1007,7 @@ pub(crate) fn lower_integer_body(
             reload_loads,
             reload_branch,
             resume_target,
-            reduction: match StandardCost::cost(&instructions[local_by_ip[&ip]]) {
+            reduction: match source_debit(&instructions[local_by_ip[&ip]]) {
                 0 => StatepointReductionRule::NoAdditionalCharge,
                 cost => StatepointReductionRule::ExactBefore(cost),
             },
@@ -1250,24 +1250,8 @@ pub(crate) fn lower_integer_body(
                 builder.ins().jump(handoff, &[]);
             }
             Instruction::CallExt { .. } | Instruction::CallExtOnly { .. } => {
-                let cost = StandardCost::cost(instruction);
-                let debit = charge(&mut builder, &variables, instruction)
-                    .ok_or(RecursiveCallPublicationError::Semantic)?;
-                let after = *after_debit
-                    .get(&ip)
-                    .ok_or(RecursiveCallPublicationError::Semantic)?;
-                debits
-                    .try_reserve(1)
-                    .map_err(|_| RecursiveCallPublicationError::Storage)?;
-                debits.push(IntegerBodyDebit {
-                    source: site.source,
-                    amount: cost,
-                    instruction: debit,
-                    after_debit: after,
-                });
-                builder.ins().jump(after, &[]);
-                builder.switch_to_block(after);
-                poll(&mut builder, site, &variables, inputs, &mut pending_exits)?;
+                // The original call has not executed. Its dispatcher selects
+                // descriptor/saved-call entry cost before its own yield poll.
                 let handoff = exit_block(
                     &mut builder,
                     site,
@@ -2088,6 +2072,19 @@ fn reject_unpolled_cycles(
     }
 }
 
+// External calls leave native execution before admission. Their actual entry
+// policy belongs to the original dispatcher, not the scalar body's cost map.
+fn source_debit(instruction: &Instruction) -> u32 {
+    if matches!(
+        instruction,
+        Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
+    ) {
+        0
+    } else {
+        StandardCost::cost(instruction)
+    }
+}
+
 fn charge(
     builder: &mut FunctionBuilder<'_>,
     variables: &Variables,
@@ -2265,6 +2262,59 @@ mod tests {
             CallConv::SystemV,
         )
         .expect("actual selected integer SCC body lowers")
+    }
+
+    #[test]
+    fn real_external_call_deopts_keep_the_original_entry_unpaid() {
+        for (fixture, head) in [
+            ("jit_callext_a", "run"),
+            ("jit_callext_native_a", "hot"),
+            ("dream_reduction_model_probe", "pdkeys1"),
+        ] {
+            let body = draft(fixture, head);
+            let bifs = BifTable::new();
+            let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture)).unwrap();
+            let module = lower(&repr, &bifs).unwrap();
+            let schema = body.before_instruction_schema().unwrap();
+            let mut external = 0;
+            for publication in &body.publications {
+                if !matches!(
+                    module.instructions.get(publication.source.offset.index()),
+                    Some(Instruction::CallExt { .. } | Instruction::CallExtOnly { .. })
+                ) {
+                    continue;
+                }
+                external += 1;
+                assert_eq!(
+                    publication.reduction,
+                    StatepointReductionRule::NoAdditionalCharge
+                );
+                assert!(
+                    !body
+                        .debits
+                        .iter()
+                        .any(|debit| debit.source == publication.source)
+                );
+                let site = schema
+                    .verify_current_frame(
+                        publication.source,
+                        INTEGER_RUNNING_X_WORDS,
+                        INTEGER_CURRENT_Y_WORDS,
+                    )
+                    .unwrap();
+                assert_eq!(site.debit().paid_reductions(), None);
+                assert!(
+                    body.exits
+                        .iter()
+                        .any(|exit| exit.source == publication.source
+                            && exit.exit == IntegerBodyExit::Deopt)
+                );
+            }
+            assert!(
+                external > 0,
+                "real external source retained for {fixture}:{head}"
+            );
+        }
     }
 
     #[test]

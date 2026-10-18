@@ -2144,10 +2144,20 @@ Performance of per-call leaf handoff remains unqualified.
 
 An admitted acyclic scalar caller can publish Deopt before an ordinary external
 call and retain inert control across its actual normal return. The compiler
-emits the existing call debit and epoch/fuel poll, complete bank publication
-and a real successor interrupt publication/reload. External operations remain
+publishes the complete bank with the external source unpaid and retains a
+real successor interrupt publication/reload. The original dispatcher selects
+that source's canonical entry debit and yield boundary, including saved-call
+mode. Earlier native work remains in the published budget. External operations remain
 bytecode dispatch; no imported machine call, fused callee or new exit code is
 introduced. The first real consumer is `jit_callext_native_a:hot/1`.
+
+The synchronous scalar projection bridge uses that same original entry policy
+before accepting a leaf, argument-forwarding BIF or counter effect. Its body
+uses the existing provider receipt independently. Insufficient budget,
+projection refusal and arithmetic overflow leave the original unpaid source
+for ordinary dispatch; they do not refund earlier native work. The existing
+before-instruction receipt seals `None` for this debit, so replay cannot
+consume a fabricated paid marker.
 
 Before invocation the original lease preadmits Task custody and frame retirement
 storage. After publication the backend drops its scratch banks. One shared

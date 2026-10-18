@@ -1632,6 +1632,11 @@ have no light-BIF entry debit, including static imports. Their declared body
 and extra-work receipts remain independent. Process-dictionary declarations
 add no fixed body debit; the original holder still owns preparation, exact
 commit, refusal, replay and allocation or GC accounting.
+Default native integer execution hands external calls back before paying
+entry. The original instruction receipt selects their actual cost and yield
+boundary. Successful synchronous native projections consult the same pure
+entry policy and existing external-body receipt before committing; declined
+projections retain the unpaid source and all prior native work.
 Stateless canonical fixed-one declarations exclude their entry baseline at the
 original once-only invocation. Higher and dynamic declarations retain their
 current work receipts and require separate pinned body accounting; light-BIF

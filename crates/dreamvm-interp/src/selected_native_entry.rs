@@ -3385,6 +3385,57 @@ impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
         }
     }
 
+    /// Select the original external-call entry debit without applying its body.
+    ///
+    /// # Errors
+    /// Refuses a foreign source or a source that is not this bound CallExt.
+    #[doc(hidden)]
+    pub fn external_call_entry_cost(
+        &self,
+        source: InstructionSource,
+    ) -> Result<i32, NativeLocalCallEntryRefusal> {
+        let owner = &self.request.owner;
+        let module = owner.module();
+        let function = owner
+            .function_at_ip(source.offset.index())
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        if source.function.module != module.semantic_identity()
+            || source.function.entry != function.entry
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let Some(
+            instruction @ (Instruction::CallExt { dest, .. }
+            | Instruction::CallExtOnly { dest, .. }),
+        ) = module.instructions.get(source.offset.index())
+        else {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
+        let table = self
+            .process
+            .bif_table
+            .as_deref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        let target = dest
+            .bif_ref()
+            .and_then(|bif| table.saved_call_dispatch(bif))
+            .or_else(|| {
+                original_mfa_entry_dispatch(
+                    table,
+                    owner.atom(dest.module).atom(),
+                    owner.atom(dest.function).atom(),
+                    dest.arity,
+                )
+            });
+        Ok(select_original_entry_debit(
+            P::CostModel::cost(instruction),
+            true,
+            self.process.save_calls_depth.is_some(),
+            target,
+        )
+        .min(i32::MAX as u32) as i32)
+    }
+
     /// Borrow the original VM epoch while this reader is live.
     pub fn code_epoch(&self) -> &AtomicU64 {
         self.process.code_load_epoch().as_atomic()
@@ -3452,7 +3503,8 @@ impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
                 projected
             };
             Ok(projected.map(|(ordinal, cost)| {
-                let cost = cost
+                let cost = table
+                    .external_call_body_cost(bif, cost)
                     .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
                     .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
                     .unwrap_or(0)
@@ -3509,7 +3561,8 @@ impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
         }) else {
             return Ok(None);
         };
-        let cost = cost
+        let cost = table
+            .external_call_body_cost(bif, cost)
             .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
             .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
             .unwrap_or(0)
