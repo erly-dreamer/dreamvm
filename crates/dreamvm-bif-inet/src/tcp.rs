@@ -5862,7 +5862,7 @@ mod banked_receive_tests {
         peer.write_all(&[0, 3, b'a']).unwrap();
         let ClassicTcpInputEvent::Bytes(count) = tokio::time::timeout(
             Duration::from_secs(3),
-            std::future::poll_fn(|cx| input.poll_input(cx)),
+            std::future::poll_fn(|cx| input.poll_input(cx, None)),
         )
         .await
         .unwrap() else {
@@ -5881,7 +5881,7 @@ mod banked_receive_tests {
         peer.write_all(b"bc").unwrap();
         let ClassicTcpInputEvent::Bytes(count) = tokio::time::timeout(
             Duration::from_secs(3),
-            std::future::poll_fn(|cx| input.poll_input(cx)),
+            std::future::poll_fn(|cx| input.poll_input(cx, None)),
         )
         .await
         .unwrap() else {
@@ -5899,7 +5899,7 @@ mod banked_receive_tests {
         drop(peer);
         let ClassicTcpInputEvent::Error(error) = tokio::time::timeout(
             Duration::from_secs(3),
-            std::future::poll_fn(|cx| input.poll_input(cx)),
+            std::future::poll_fn(|cx| input.poll_input(cx, None)),
         )
         .await
         .unwrap() else {
@@ -5935,8 +5935,10 @@ mod banked_receive_tests {
             ClassicTcpInput::prepare(resource.clone(), tokio::runtime::Handle::current()).unwrap();
         input.admit_accept().unwrap();
         assert!(
-            std::future::poll_fn(|cx| std::task::Poll::Ready(input.poll_input(cx).is_pending()))
-                .await
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                input.poll_input(cx, None).is_pending()
+            ))
+            .await
         );
         {
             let mut role = inner.role.lock().unwrap();
@@ -5957,7 +5959,7 @@ mod banked_receive_tests {
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(100),
-                std::future::poll_fn(|cx| input.poll_input(cx))
+                std::future::poll_fn(|cx| input.poll_input(cx, None))
             )
             .await
             .is_err()
@@ -5965,7 +5967,7 @@ mod banked_receive_tests {
         let _ready = std::net::TcpStream::connect(old.local_addr().unwrap()).unwrap();
         let ClassicTcpInputEvent::Bytes(count) = tokio::time::timeout(
             Duration::from_secs(3),
-            std::future::poll_fn(|cx| input.poll_input(cx)),
+            std::future::poll_fn(|cx| input.poll_input(cx, None)),
         )
         .await
         .unwrap() else {
@@ -6004,7 +6006,7 @@ mod banked_receive_tests {
         peer.write_all(b"held active bytes").unwrap();
         let ClassicTcpInputEvent::Bytes(count) = tokio::time::timeout(
             Duration::from_secs(3),
-            std::future::poll_fn(|cx| input.poll_input(cx)),
+            std::future::poll_fn(|cx| input.poll_input(cx, None)),
         )
         .await
         .unwrap() else {
@@ -6059,7 +6061,7 @@ mod banked_receive_tests {
             peer.write_all(b"retained").unwrap();
             let ClassicTcpInputEvent::Bytes(count) = tokio::time::timeout(
                 Duration::from_secs(3),
-                std::future::poll_fn(|cx| input.poll_input(cx)),
+                std::future::poll_fn(|cx| input.poll_input(cx, None)),
             )
             .await
             .unwrap() else {

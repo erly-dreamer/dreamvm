@@ -713,7 +713,7 @@ impl PreparedClassicOperationWork {
             let polled = if buffered_callback {
                 input.poll_buffered_input(&mut context)
             } else {
-                input.poll_input(&mut context)
+                input.poll_input(&mut context, passive_length)
             };
             if let Poll::Ready(event) = polled {
                 self.operations.tcp_input_event = Some(event);

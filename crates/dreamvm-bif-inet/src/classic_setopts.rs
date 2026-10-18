@@ -712,7 +712,8 @@ mod active_callback_tests {
                     .unwrap();
             input.admit_accept().unwrap();
             assert!(
-                std::future::poll_fn(|cx| Poll::Ready(input.poll_input(cx).is_pending())).await
+                std::future::poll_fn(|cx| Poll::Ready(input.poll_input(cx, None).is_pending()))
+                    .await
             );
             {
                 let mut role = inner.role.lock().unwrap();
@@ -750,7 +751,7 @@ mod active_callback_tests {
             assert!(
                 tokio::time::timeout(
                     Duration::from_millis(100),
-                    std::future::poll_fn(|cx| input.poll_input(cx))
+                    std::future::poll_fn(|cx| input.poll_input(cx, None))
                 )
                 .await
                 .is_err(),
@@ -759,7 +760,7 @@ mod active_callback_tests {
             let _ready = std::net::TcpStream::connect(old.local_addr().unwrap()).unwrap();
             let event = tokio::time::timeout(
                 Duration::from_secs(2),
-                std::future::poll_fn(|cx| input.poll_input(cx)),
+                std::future::poll_fn(|cx| input.poll_input(cx, None)),
             )
             .await
             .unwrap();

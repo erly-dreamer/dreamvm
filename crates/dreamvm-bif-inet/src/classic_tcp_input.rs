@@ -203,7 +203,6 @@ impl ClassicTcpInput {
         buffer.try_reserve_exact(4096).map_err(|_| {
             crate::ClassicBirthFailure::Raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
         })?;
-        buffer.resize(4096, 0);
         let half = Some(InputHalf::acquire(&inner));
         let stopped = Box::pin(inner.shutdown.clone().notified_owned());
         let rearmed = Box::pin(inner.rearm.clone().notified_owned());
@@ -457,8 +456,12 @@ impl ClassicTcpInput {
     ///
     /// # Panics
     /// Panics if the original read-half loan is internally incomplete.
-    pub fn poll_input(&mut self, cx: &mut Context<'_>) -> Poll<ClassicTcpInputEvent> {
-        self.poll_input_event(cx, None)
+    pub fn poll_input(
+        &mut self,
+        cx: &mut Context<'_>,
+        request_length: Option<usize>,
+    ) -> Poll<ClassicTcpInputEvent> {
+        self.poll_input_event(cx, None, request_length)
     }
 
     /// Whether the original active publication still owns the input buffer.
@@ -474,18 +477,19 @@ impl ClassicTcpInput {
         bytes: usize,
     ) -> Poll<ClassicTcpInputEvent> {
         drop(self.passive_framing.take());
-        self.poll_input_event(cx, Some(ClassicTcpInputEvent::Bytes(bytes)))
+        self.poll_input_event(cx, Some(ClassicTcpInputEvent::Bytes(bytes)), None)
     }
 
     fn poll_input_event(
         &mut self,
         cx: &mut Context<'_>,
         completed: Option<ClassicTcpInputEvent>,
+        request_length: Option<usize>,
     ) -> Poll<ClassicTcpInputEvent> {
         if self.active_publication.is_none() {
             let event = match completed {
                 Some(event) => event,
-                None => std::task::ready!(self.poll_descriptor_input(cx)),
+                None => std::task::ready!(self.poll_descriptor_input(cx, request_length)),
             };
             if self.current_role() != crate::TcpRole::Connected
                 || self.inner.active_budget.load(Ordering::SeqCst) == 0
@@ -505,12 +509,16 @@ impl ClassicTcpInput {
                     )));
                 }
             };
-            let buffer = std::mem::take(&mut self.buffer);
+            let mut buffer = std::mem::take(&mut self.buffer);
             let inner = self.inner.clone();
+            let had_bytes = result.as_ref().is_ok_and(|bytes| *bytes != 0);
             self.active_publication = Some(Box::pin(async move {
                 let alive =
                     crate::resource::publish_classic_active_input(&inner, &buffer, result, &route)
                         .await;
+                if had_bytes && inner.recv_buf.lock().await.is_empty() {
+                    buffer.clear();
+                }
                 (buffer, alive)
             }));
         }
@@ -530,9 +538,13 @@ impl ClassicTcpInput {
                 }
             };
             let inner = self.inner.clone();
-            let buffer = std::mem::take(&mut self.buffer);
+            let mut buffer = std::mem::take(&mut self.buffer);
             self.active_publication = Some(Box::pin(async move {
+                let had_bytes = !inner.recv_buf.lock().await.is_empty();
                 let alive = crate::resource::publish_classic_buffered_input(&inner, &route).await;
+                if had_bytes && inner.recv_buf.lock().await.is_empty() {
+                    buffer.clear();
+                }
                 (buffer, alive)
             }));
         }
@@ -557,7 +569,11 @@ impl ClassicTcpInput {
         Poll::Ready(ClassicTcpInputEvent::Active { alive })
     }
 
-    fn poll_descriptor_input(&mut self, cx: &mut Context<'_>) -> Poll<ClassicTcpInputEvent> {
+    fn poll_descriptor_input(
+        &mut self,
+        cx: &mut Context<'_>,
+        request_length: Option<usize>,
+    ) -> Poll<ClassicTcpInputEvent> {
         loop {
             // Register before checking durable terminal state. A close between
             // polls cannot strand a read-half handoff or a selected input wait.
@@ -612,13 +628,21 @@ impl ClassicTcpInput {
                     }
                     Poll::Ready(()) => self.half = Some(InputHalf::acquire(&self.inner)),
                 },
-                InputHalf::Borrowed(mut guard) => {
+                InputHalf::Borrowed(guard) => {
+                    self.half = Some(InputHalf::Borrowed(guard));
                     if self.selection.is_none() {
                         self.selection = Some(self.inner.socket_fd.retain_current_input());
                     }
+                    let extent = match std::task::ready!(self.poll_read_extent(cx, request_length))
+                    {
+                        Ok(extent) => extent,
+                        Err(error) => return Poll::Ready(ClassicTcpInputEvent::Error(error)),
+                    };
+                    let Some(InputHalf::Borrowed(guard)) = self.half.as_mut() else {
+                        unreachable!("same original read-half loan");
+                    };
                     let half = guard.as_mut().expect("qualified original read half");
-                    let result = half.poll_current_input(cx, &mut self.buffer);
-                    self.half = Some(InputHalf::Borrowed(guard));
+                    let result = half.poll_current_input(cx, &mut self.buffer[..extent]);
                     return result.map(|result| match result {
                         Ok(ClassicTcpInputEvent::Bytes(0)) if self.is_passive() => {
                             ClassicTcpInputEvent::Error(crate::resource::finish_classic_input_eof(
@@ -638,6 +662,78 @@ impl ClassicTcpInput {
                 }
             }
         }
+    }
+
+    // Called only after acquiring the original half. The existing framing
+    // loan supplies remaining request bytes without reversing half->buffer.
+    fn poll_read_extent(
+        &mut self,
+        cx: &mut Context<'_>,
+        request_length: Option<usize>,
+    ) -> Poll<std::io::Result<usize>> {
+        if self.current_role() != crate::TcpRole::Connected {
+            return Poll::Ready(Ok(self.buffer.len()));
+        }
+        let request = request_length.filter(|length| self.is_passive() && *length != 0);
+        if request.is_none() {
+            // A mode change must release an unconsumed passive lock waiter
+            // before the same active publication borrows the buffer.
+            drop(self.passive_framing.take());
+        }
+        let remaining = if let Some(length) = request {
+            if self.passive_framing.is_none() {
+                self.passive_framing = Some(Box::pin(self.inner.recv_buf.clone().lock_owned()));
+            }
+            let buffered = std::task::ready!(
+                self.passive_framing
+                    .as_mut()
+                    .expect("original buffer loan")
+                    .as_mut()
+                    .poll(cx)
+            );
+            self.passive_framing = None;
+            let remaining = length.saturating_sub(buffered.len());
+            drop(buffered);
+            if remaining == 0 {
+                // Existing buffered data became complete before this syscall.
+                // Revisit the same bank framing pass without inventing EOF.
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Some(remaining)
+        } else {
+            None
+        };
+        let size = if self.buffer.is_empty() {
+            match request {
+                Some(length) => length,
+                None => match self.resource.with_value(|state| {
+                    state
+                        .soft_opts
+                        .lock()
+                        .expect("soft_opts mutex poisoned")
+                        .buffer as usize
+                }) {
+                    Ok(size) => size.max(1),
+                    Err(_) => return Poll::Ready(Err(crate::resource::socket_closed_error())),
+                },
+            }
+        } else {
+            // tcp_recv retains its original allocation through EAGAIN and
+            // incomplete frames. Only a positive RECV may expand that extent.
+            self.buffer.len().max(request.unwrap_or(0))
+        };
+        if size > self.buffer.len() {
+            if self
+                .buffer
+                .try_reserve_exact(size - self.buffer.len())
+                .is_err()
+            {
+                return Poll::Ready(Err(std::io::Error::from_raw_os_error(libc::ENOMEM)));
+            }
+            self.buffer.resize(size, 0);
+        }
+        Poll::Ready(Ok(remaining.unwrap_or(self.buffer.len())))
     }
 
     /// Whether the original operation still awaits its first descriptor attempt.
@@ -674,12 +770,16 @@ impl ClassicTcpInput {
                 .poll(cx)
         );
         self.passive_framing = None;
-        Poll::Ready(crate::tcp::classic_tcp_passive_input(
+        let result = crate::tcp::classic_tcp_passive_input(
             &self.inner,
             &mut buffered,
             &self.buffer[..bytes.unwrap_or(0)],
             length,
-        ))
+        );
+        if result.is_some() && buffered.is_empty() {
+            self.buffer.clear();
+        }
+        Poll::Ready(result)
     }
 
     /// Finish the original passive input without changing exception identity.
@@ -749,10 +849,111 @@ mod tests {
     async fn input(source: &mut ClassicTcpInput) -> ClassicTcpInputEvent {
         tokio::time::timeout(
             Duration::from_secs(3),
-            std::future::poll_fn(|cx| source.poll_input(cx)),
+            std::future::poll_fn(|cx| source.poll_input(cx, None)),
         )
         .await
         .unwrap()
+    }
+
+    fn receive_source(
+        buffer: u32,
+    ) -> (
+        dreamvm_resources::Resource<SocketState>,
+        ClassicTcpInput,
+        tokio::net::UnixStream,
+    ) {
+        let (socket, peer) = tokio::net::UnixStream::pair().unwrap();
+        let state = SocketState::new(
+            AcceptedStream::Unix(socket),
+            None,
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        )
+        .unwrap();
+        state.update_soft_opts(|options| options.buffer = buffer);
+        let resource = dreamvm_resources::Resource::new_unregistered(state);
+        let source =
+            ClassicTcpInput::prepare(resource.clone(), tokio::runtime::Handle::current()).unwrap();
+        (resource, source, peer)
+    }
+
+    async fn consume(source: &mut ClassicTcpInput, count: usize, length: usize) {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            std::future::poll_fn(|cx| source.poll_passive_result(cx, Some(count), Some(length))),
+        )
+        .await
+        .unwrap()
+        .expect("original frame completes");
+        assert!(
+            source.buffer.is_empty(),
+            "completed frame retires effective allocation"
+        );
+        source.finish_receive();
+    }
+
+    #[tokio::test]
+    async fn configured_buffer_is_captured_per_input_allocation() {
+        use tokio::io::AsyncWriteExt;
+        let (resource, mut source, mut peer) = receive_source(16384);
+        source.admit_receive();
+        assert!(
+            std::future::poll_fn(|cx| Poll::Ready(source.poll_input(cx, None).is_pending())).await
+        );
+        assert_eq!(source.buffer.len(), 16384);
+        resource
+            .with_value(|state| state.update_soft_opts(|options| options.buffer = 1024))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), peer.write_all(&[7; 8192]))
+            .await
+            .unwrap()
+            .unwrap();
+        let ClassicTcpInputEvent::Bytes(count) = input(&mut source).await else {
+            panic!("original physical input");
+        };
+        assert_eq!(count, 8192, "EAGAIN retains the original buffer extent");
+        assert!(source.bytes(count).iter().all(|byte| *byte == 7));
+        consume(&mut source, count, 0).await;
+        source.admit_receive();
+        tokio::time::timeout(Duration::from_secs(3), peer.write_all(&[8; 2048]))
+            .await
+            .unwrap()
+            .unwrap();
+        let ClassicTcpInputEvent::Bytes(count) = input(&mut source).await else {
+            panic!("next physical input");
+        };
+        assert_eq!(count, 1024, "next allocation uses the current option");
+        consume(&mut source, count, 0).await;
+    }
+
+    #[tokio::test]
+    async fn positive_request_extent_overrides_buffer_without_reading_ahead() {
+        use tokio::io::AsyncWriteExt;
+        let (_, mut source, mut peer) = receive_source(1024);
+        source.admit_receive();
+        tokio::time::timeout(Duration::from_secs(3), peer.write_all(&[9; 8704]))
+            .await
+            .unwrap()
+            .unwrap();
+        let ClassicTcpInputEvent::Bytes(count) = tokio::time::timeout(
+            Duration::from_secs(3),
+            std::future::poll_fn(|cx| source.poll_input(cx, Some(8192))),
+        )
+        .await
+        .unwrap() else {
+            panic!("requested physical input");
+        };
+        assert_eq!(count, 8192, "request length takes precedence over buffer");
+        consume(&mut source, count, 8192).await;
+        source.admit_receive();
+        let ClassicTcpInputEvent::Bytes(count) = input(&mut source).await else {
+            panic!("remaining physical input");
+        };
+        assert_eq!(
+            count, 512,
+            "the original request leaves later bytes in the kernel"
+        );
+        assert!(source.bytes(count).iter().all(|byte| *byte == 9));
+        consume(&mut source, count, 0).await;
     }
 
     #[tokio::test]
@@ -857,7 +1058,9 @@ mod tests {
         assert_eq!(source.admit_accept().unwrap(), TcpRole::Listening);
         assert_eq!(source.current_role(), TcpRole::Accepting);
         assert!(source.admission_pending());
-        assert!(std::future::poll_fn(|cx| Poll::Ready(source.poll_input(cx).is_pending())).await);
+        assert!(
+            std::future::poll_fn(|cx| Poll::Ready(source.poll_input(cx, None).is_pending())).await
+        );
         assert!(!source.admission_pending());
         {
             let mut role = inner.role.lock().unwrap();
@@ -877,7 +1080,7 @@ mod tests {
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(100),
-                std::future::poll_fn(|cx| source.poll_input(cx))
+                std::future::poll_fn(|cx| source.poll_input(cx, None))
             )
             .await
             .is_err()
@@ -899,7 +1102,7 @@ mod tests {
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(100),
-                std::future::poll_fn(|cx| source.poll_input(cx))
+                std::future::poll_fn(|cx| source.poll_input(cx, None))
             )
             .await
             .is_err()
@@ -939,8 +1142,10 @@ mod tests {
             assert_eq!(source.admit_accept().unwrap(), TcpRole::Listening);
             if phase != 0 {
                 assert!(
-                    std::future::poll_fn(|cx| { Poll::Ready(source.poll_input(cx).is_pending()) })
-                        .await
+                    std::future::poll_fn(|cx| {
+                        Poll::Ready(source.poll_input(cx, None).is_pending())
+                    })
+                    .await
                 );
                 assert_eq!(source.admission_pending(), phase == 1);
             }
