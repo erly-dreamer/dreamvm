@@ -94,7 +94,10 @@ fn exit_retains_rootless_sentinel_and_typed_token_at_fifo_head() {
     assert_eq!((prev, curr), (11, 12));
     assert_eq!((send, recv, print), (true, true, true));
     assert_eq!((timestamp, monotonic, strict), (false, true, false));
-    assert_eq!(sender.map(|pid| pid.to_erly()), Some(remote_pid(9)));
+    let Some(dreamvm_resources::SeqTraceSender::Pid(sender)) = sender else {
+        panic!("original typed token retains its process sender")
+    };
+    assert_eq!(sender.to_erly(), remote_pid(9));
     drop(
         label
             .prepare_plan()
