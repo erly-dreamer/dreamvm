@@ -17078,9 +17078,11 @@ mod selected_tests {
                 owner.clone(),
             )
             .expect("one unpublished process alias reserves");
-            assert!(table
-                .state
-                .insert_alias(unrelated_alias.clone(), unrelated_owner.clone()));
+            assert!(
+                table
+                    .state
+                    .insert_alias(unrelated_alias.clone(), unrelated_owner.clone())
+            );
             assert!(table.state.insert_channel_alias(
                 channel_alias.clone(),
                 crate::alias_registry::CompletionSender::new_owned(drop),
@@ -17103,35 +17105,40 @@ mod selected_tests {
             let mut exit_traces = Vec::new();
             let mut replacement = None;
             let mut prepared = None;
-            assert!(prepare_selected_owner_exit(
-                &mut table,
-                &owner,
-                &reason,
-                generation,
-                SelectedOwnerExitSupplementalRoles::default(),
-                &mut trace_lifecycle,
-                &mut exit_traces,
-                &mut replacement,
-                None,
-                |_, request| {
-                    let (_, destination_arities, system_task_roots) = request.into_parts();
-                    assert!(system_task_roots.is_empty());
-                    let fanout = if destination_arities.is_empty() {
-                        None
-                    } else {
-                        Some(dreamvm_gc::fanout_replacement_owner_exit_reason(
-                            OwnedTerm::portable_small(73).expect("portable abnormal reason"),
-                            &destination_arities,
-                        )
-                        .expect("one portable owner-exit reason fans out"))
-                    };
-                    Ok::<_, std::convert::Infallible>(
-                        SelectedOwnerExitDetachedTerms::new(fanout, None),
-                    )
-                },
-                |owner_exit| prepared = Some(owner_exit),
-            )
-            .expect("the selected owner exit prepares"));
+            assert!(
+                prepare_selected_owner_exit(
+                    &mut table,
+                    &owner,
+                    &reason,
+                    generation,
+                    SelectedOwnerExitSupplementalRoles::default(),
+                    &mut trace_lifecycle,
+                    &mut exit_traces,
+                    &mut replacement,
+                    None,
+                    |_, request| {
+                        let (_, destination_arities, system_task_roots) = request.into_parts();
+                        assert!(system_task_roots.is_empty());
+                        let fanout = if destination_arities.is_empty() {
+                            None
+                        } else {
+                            Some(
+                                dreamvm_gc::fanout_replacement_owner_exit_reason(
+                                    OwnedTerm::portable_small(73)
+                                        .expect("portable abnormal reason"),
+                                    &destination_arities,
+                                )
+                                .expect("one portable owner-exit reason fans out"),
+                            )
+                        };
+                        Ok::<_, std::convert::Infallible>(SelectedOwnerExitDetachedTerms::new(
+                            fanout, None,
+                        ))
+                    },
+                    |owner_exit| prepared = Some(owner_exit),
+                )
+                .expect("the selected owner exit prepares")
+            );
             let mut prepared = prepared.expect("preparation retains the selected close");
             commit_prepared_selected_owner_exit_lifecycle(&mut table, &mut prepared)
                 .expect("the selected lifecycle commits");
