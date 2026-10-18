@@ -211,8 +211,8 @@ pub use execution_word::{
     ResidentPersistentTermInfoCursor, ResidentPersistentTermInfoProgress,
     ResidentPersistentTermLookupFailure, ResidentPersistentTermMutationFailure,
     ResidentPersistentTermPutNewOutcome, ResidentPersistentTermRejection,
-    ResidentPersistentTermSnapshot, ResidentPersistentTermSnapshotStep,
-    ResidentPersistentTermStoreVersion,
+    ResidentPersistentTermRelease, ResidentPersistentTermSnapshot,
+    ResidentPersistentTermSnapshotStep, ResidentPersistentTermStoreVersion,
 };
 
 pub use float_fmt::{format_float, format_float_scientific};

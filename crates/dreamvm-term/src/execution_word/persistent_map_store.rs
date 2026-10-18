@@ -17076,13 +17076,21 @@ impl PersistentMapStore {
         &self,
         key: PersistentRoot,
         value: PersistentRoot,
-    ) -> Result<(Self, bool), PersistentMapMutationError> {
+    ) -> Result<
+        (
+            Self,
+            Option<super::persistent_term_store::ResidentPersistentTermRelease>,
+        ),
+        PersistentMapMutationError,
+    > {
         self.scope(&self.vm)
             .expect("a Store accepts its own VM domain")
             .put(key, value)
             .map(|mutation| {
-                let changed = mutation.report.inserted || mutation.report.replaced;
-                (mutation.store, changed)
+                let release = mutation.previous.and_then(
+                    super::persistent_term_store::ResidentPersistentTermRelease::from_entry,
+                );
+                (mutation.store, release)
             })
     }
 
@@ -17094,7 +17102,13 @@ impl PersistentMapStore {
         &self,
         key: PersistentRoot,
         value: PersistentRoot,
-    ) -> Result<(Self, bool), PersistentMapMutationError> {
+    ) -> Result<
+        (
+            Self,
+            Option<super::persistent_term_store::ResidentPersistentTermRelease>,
+        ),
+        PersistentMapMutationError,
+    > {
         let ownership = match persistent_term_cohort_policy(&key, &value) {
             Ok(ownership) => ownership,
             Err(cause) => return Err(PersistentMapMutationError { cause, key, value }),
@@ -17103,19 +17117,56 @@ impl PersistentMapStore {
             .expect("a Store accepts its own VM domain")
             .put_with_policy(key, value, PutPolicy::LastWins, ownership)
             .map(|mutation| {
-                let changed = mutation.report.inserted || mutation.report.replaced;
-                (mutation.store, changed)
+                let release = mutation.previous.and_then(
+                    super::persistent_term_store::ResidentPersistentTermRelease::from_entry,
+                );
+                (mutation.store, release)
             })
     }
 
     pub(super) fn persistent_term_remove(
         &self,
         key: &PersistentRoot,
-    ) -> Result<(Self, bool), PersistentMapRejection> {
+    ) -> Result<
+        (
+            Self,
+            bool,
+            Option<super::persistent_term_store::ResidentPersistentTermRelease>,
+        ),
+        PersistentMapRejection,
+    > {
         self.scope(&self.vm)?.remove(key).map(|mutation| {
             let removed = mutation.report.removed;
-            (mutation.store, removed)
+            let release = mutation
+                .removed
+                .and_then(super::persistent_term_store::ResidentPersistentTermRelease::from_entry);
+            (mutation.store, removed, release)
         })
+    }
+
+    pub(super) fn persistent_term_all_releases(
+        &self,
+    ) -> Result<
+        Vec<super::persistent_term_store::ResidentPersistentTermRelease>,
+        PersistentMapRejection,
+    > {
+        let mut releases = Vec::new();
+        releases
+            .try_reserve_exact(self.len())
+            .map_err(|_| PersistentMapRejection::Storage {
+                stage: "persistent-term bulk release sources",
+            })?;
+        for entry in self.map.iter() {
+            if let Some(release) =
+                super::persistent_term_store::ResidentPersistentTermRelease::from_roots(
+                    entry.key(),
+                    entry.value(),
+                )
+            {
+                releases.push(release);
+            }
+        }
+        Ok(releases)
     }
 
     #[cfg(test)]

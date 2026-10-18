@@ -1,5 +1,6 @@
 //! Per-VM table authority over immutable resident-term Store versions.
 
+use std::collections::VecDeque;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use dreamvm_term::{
@@ -7,11 +8,19 @@ use dreamvm_term::{
     ResidentPersistentTermEraseFailure, ResidentPersistentTermInfoCursor,
     ResidentPersistentTermLookupFailure, ResidentPersistentTermMutationFailure,
     ResidentPersistentTermPutNewOutcome, ResidentPersistentTermRejection,
-    ResidentPersistentTermSnapshot, ResidentPersistentTermStoreVersion, VmIdentityDomain,
+    ResidentPersistentTermRelease, ResidentPersistentTermSnapshot,
+    ResidentPersistentTermStoreVersion, VmIdentityDomain,
 };
 
 /// Outcome of one `persistent_term:put_new/2` transaction.
 pub use dreamvm_term::ResidentPersistentTermPutNewOutcome as ResidentPutNewOutcome;
+
+#[cfg(test)]
+std::thread_local! {
+    static REFUSE_RELEASE_RESERVATION: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
+}
 
 /// Per-VM persistent-term owner.
 ///
@@ -22,7 +31,34 @@ pub use dreamvm_term::ResidentPersistentTermPutNewOutcome as ResidentPutNewOutco
 /// lock before snapshot traversal or process import.
 pub struct PersistentTermTable {
     vm: VmIdentityDomain,
-    current: RwLock<ResidentPersistentTermStoreVersion>,
+    current: RwLock<PersistentTermState>,
+}
+
+struct PersistentTermState {
+    version: ResidentPersistentTermStoreVersion,
+    releases: VecDeque<ResidentPersistentTermRelease>,
+}
+
+impl PersistentTermState {
+    fn reserve_release(&mut self) -> bool {
+        #[cfg(test)]
+        if REFUSE_RELEASE_RESERVATION.with(|refuse| refuse.replace(false)) {
+            return false;
+        }
+        self.releases.try_reserve(1).is_ok()
+    }
+
+    fn publish(
+        &mut self,
+        replacement: ResidentPersistentTermStoreVersion,
+        release: Option<ResidentPersistentTermRelease>,
+    ) {
+        if let Some(release) = release {
+            release.retire();
+            self.releases.push_back(release);
+        }
+        self.version = replacement;
+    }
 }
 
 impl PersistentTermTable {
@@ -30,18 +66,21 @@ impl PersistentTermTable {
     #[must_use]
     pub fn new_in_domain(vm: VmIdentityDomain) -> Self {
         Self {
-            current: RwLock::new(ResidentPersistentTermStoreVersion::new(vm.clone())),
+            current: RwLock::new(PersistentTermState {
+                version: ResidentPersistentTermStoreVersion::new(vm.clone()),
+                releases: VecDeque::new(),
+            }),
             vm,
         }
     }
 
-    fn read(&self) -> RwLockReadGuard<'_, ResidentPersistentTermStoreVersion> {
+    fn read(&self) -> RwLockReadGuard<'_, PersistentTermState> {
         self.current
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn write(&self) -> RwLockWriteGuard<'_, ResidentPersistentTermStoreVersion> {
+    fn write(&self) -> RwLockWriteGuard<'_, PersistentTermState> {
         self.current
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -55,7 +94,7 @@ impl PersistentTermTable {
 
     /// Clone the immutable current version under the publication lock.
     pub fn snapshot_version(&self) -> ResidentPersistentTermStoreVersion {
-        self.read().clone()
+        self.read().version.clone()
     }
 
     /// Retain one coherent current version for bounded physical traversal.
@@ -77,7 +116,7 @@ impl PersistentTermTable {
         &self,
         key: OwnedTerm,
     ) -> Result<Option<OwnedTerm>, ResidentPersistentTermLookupFailure> {
-        self.read().lookup(key)
+        self.read().version.lookup(key)
     }
 
     /// Atomically install one key-value pair unless the value is exactly equal.
@@ -94,8 +133,14 @@ impl PersistentTermTable {
         value: OwnedTerm,
     ) -> Result<(), ResidentPersistentTermMutationFailure> {
         let mut current = self.write();
-        if let Some(replacement) = current.put(key, value)?.into_version() {
-            *current = replacement;
+        if !current.reserve_release() {
+            return Err(ResidentPersistentTermMutationFailure::allocation_refused(
+                key, value,
+            ));
+        }
+        let (replacement, release) = current.version.put(key, value)?.into_parts();
+        if let Some(replacement) = replacement {
+            current.publish(replacement, release);
         }
         Ok(())
     }
@@ -118,8 +163,12 @@ impl PersistentTermTable {
         cohort: OwnedTermCohort,
     ) -> Result<(), ResidentPersistentTermCohortMutationFailure> {
         let mut current = self.write();
-        if let Some(replacement) = current.put_cohort(cohort)?.into_version() {
-            *current = replacement;
+        if !current.reserve_release() {
+            return Err(ResidentPersistentTermCohortMutationFailure::allocation_refused(cohort));
+        }
+        let (replacement, release) = current.version.put_cohort(cohort)?.into_parts();
+        if let Some(replacement) = replacement {
+            current.publish(replacement, release);
         }
         Ok(())
     }
@@ -150,12 +199,19 @@ impl PersistentTermTable {
         value: OwnedTerm,
     ) -> Result<bool, ResidentPersistentTermMutationFailure> {
         let mut current = self.write();
-        let mutation = current.put_if_changed(key, value)?;
+        if !current.reserve_release() {
+            return Err(ResidentPersistentTermMutationFailure::allocation_refused(
+                key, value,
+            ));
+        }
+        let mutation = current.version.put_if_changed(key, value)?;
         match mutation.outcome() {
             ResidentPersistentTermPutNewOutcome::Inserted => {
-                *current = mutation
-                    .into_version()
-                    .expect("a changed persistent term prepares one Store version");
+                let (replacement, release) = mutation.into_parts();
+                current.publish(
+                    replacement.expect("a changed persistent term prepares one Store version"),
+                    release,
+                );
                 Ok(true)
             }
             ResidentPersistentTermPutNewOutcome::AlreadyPresentSame => {
@@ -185,10 +241,10 @@ impl PersistentTermTable {
         value: OwnedTerm,
     ) -> Result<ResidentPutNewOutcome, ResidentPersistentTermMutationFailure> {
         let mut current = self.write();
-        let mutation = current.put_new(key, value)?;
+        let mutation = current.version.put_new(key, value)?;
         let outcome = mutation.outcome();
         if outcome == ResidentPutNewOutcome::Inserted {
-            *current = mutation
+            current.version = mutation
                 .into_version()
                 .expect("an inserted persistent term prepares one Store version");
         } else {
@@ -221,10 +277,10 @@ impl PersistentTermTable {
         cohort: OwnedTermCohort,
     ) -> Result<ResidentPutNewOutcome, ResidentPersistentTermCohortMutationFailure> {
         let mut current = self.write();
-        let mutation = current.put_new_cohort(cohort)?;
+        let mutation = current.version.put_new_cohort(cohort)?;
         let outcome = mutation.outcome();
         if outcome == ResidentPutNewOutcome::Inserted {
-            *current = mutation
+            current.version = mutation
                 .into_version()
                 .expect("an inserted persistent-term cohort prepares one Store version");
         } else {
@@ -241,16 +297,44 @@ impl PersistentTermTable {
     /// The current version remains unchanged.
     pub fn erase(&self, key: OwnedTerm) -> Result<bool, ResidentPersistentTermEraseFailure> {
         let mut current = self.write();
-        let erased = current.erase(key)?;
+        if !current.reserve_release() {
+            return Err(ResidentPersistentTermEraseFailure::allocation_refused(key));
+        }
+        let erased = current.version.erase(key)?;
         let removed = erased.removed();
-        *current = erased.into_version();
+        let (replacement, release) = erased.into_parts();
+        current.publish(replacement, release);
         Ok(removed)
     }
 
+    /// Take the oldest actually retired source for its finite release pass.
+    ///
+    /// The caller owns the original entry after this move. It must retain it
+    /// until every selected target has completed or terminated.
+    #[doc(hidden)]
+    pub fn take_retired_value(&self) -> Option<ResidentPersistentTermRelease> {
+        self.write().releases.pop_front()
+    }
+
     /// Atomically replace the current table with one empty same-VM version.
-    pub fn erase_all(&self) {
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage rejection before publication or binding retirement.
+    pub fn erase_all(&self) -> Result<(), ResidentPersistentTermRejection> {
         let mut current = self.write();
-        *current = ResidentPersistentTermStoreVersion::new(self.vm.clone());
+        let releases = current.version.prepare_all_releases()?;
+        current.releases.try_reserve(releases.len()).map_err(|_| {
+            ResidentPersistentTermRejection::Allocation {
+                stage: "persistent-term retired source queue",
+            }
+        })?;
+        for release in releases {
+            release.retire();
+            current.releases.push_back(release);
+        }
+        current.version = ResidentPersistentTermStoreVersion::new(self.vm.clone());
+        Ok(())
     }
 
     /// Clone one coherent current snapshot without retaining the table lock.
@@ -281,6 +365,96 @@ mod tests {
 
     fn small(value: i64) -> OwnedTerm {
         OwnedTerm::portable_small(value).unwrap()
+    }
+
+    #[test]
+    fn successful_publication_retires_original_sources_after_capacity_admission() {
+        use dreamvm_term::external_manifest::ExternalManifestVmOwner;
+        use dreamvm_term::{
+            FragmentObjectShape, FragmentRootShape, FragmentVmOwner, ObjectKind, SegmentId,
+            WordCount, WordOffset, execution_word_proof,
+        };
+
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
+        let (_fragment_owner, fragments) = FragmentVmOwner::new(vm.clone(), manifest).unwrap();
+        let tuple = |value| {
+            let proof = execution_word_proof();
+            let id = SegmentId::new(1).unwrap();
+            let offset = WordOffset::new(0).unwrap();
+            let segment = proof.structural_fragment_segment(
+                id,
+                WordCount::new(2).unwrap(),
+                vec![
+                    proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+                    proof.fragment_small(value).unwrap(),
+                ],
+                vec![proof.fragment_object_start(offset, FragmentObjectShape::Tuple)],
+            );
+            let candidate = proof.fragment_storage_seal_candidate(
+                vec![segment],
+                vec![proof.fragment_root_location(FragmentRootShape::Boxed, id, offset)],
+            );
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            fragments
+                .begin_local(storage, fragments.empty_local_manifest().unwrap())
+                .unwrap()
+                .seal()
+                .unwrap()
+                .into_owned_roots()
+                .unwrap()
+                .into_terms()
+                .next()
+                .unwrap()
+        };
+
+        let table = PersistentTermTable::new_in_domain(vm);
+        table.put(small(1), tuple(7)).unwrap();
+        let old = table.lookup(small(1)).unwrap().unwrap();
+        let snapshot = table.snapshot_version();
+        assert_eq!(old.persistent_value_is_published(), Some(true));
+        table.put(small(1), tuple(7)).unwrap();
+        table.put(small(2), tuple(9)).unwrap();
+        assert!(table.take_retired_value().is_none());
+        assert_eq!(old.persistent_value_is_published(), Some(true));
+
+        REFUSE_RELEASE_RESERVATION.with(|refuse| refuse.set(true));
+        let refused = table.put(small(1), tuple(11)).unwrap_err();
+        let (key, value, rejection) = refused.into_parts();
+        assert!(rejection.is_allocation());
+        assert_eq!(key.as_portable_small(), Some(1));
+        assert_eq!(value.persistent_value_is_published(), None);
+        assert!(table.take_retired_value().is_none());
+        assert_eq!(old.persistent_value_is_published(), Some(true));
+        assert!(old.has_same_retained_root(&table.lookup(small(1)).unwrap().unwrap()));
+
+        table.put(key, value).unwrap();
+        let retired = table.take_retired_value().unwrap();
+        assert!(!retired.is_published());
+        assert_eq!(old.persistent_value_is_published(), Some(false));
+        assert!(old.has_same_retained_root(&retired.original_roots().1));
+        assert!(old.has_same_retained_root(&snapshot.lookup(small(1)).unwrap().unwrap()));
+        let new = table.lookup(small(1)).unwrap().unwrap();
+        assert_eq!(new.persistent_value_is_published(), Some(true));
+        assert!(!old.has_same_retained_root(&new));
+        assert!(table.take_retired_value().is_none());
+
+        let erased = table.lookup(small(2)).unwrap().unwrap();
+        assert!(table.erase(small(2)).unwrap());
+        assert_eq!(erased.persistent_value_is_published(), Some(false));
+        assert!(
+            erased.has_same_retained_root(&table.take_retired_value().unwrap().original_roots().1)
+        );
+        assert!(!table.erase(small(2)).unwrap());
+        assert!(table.take_retired_value().is_none());
+
+        table.erase_all().unwrap();
+        assert_eq!(new.persistent_value_is_published(), Some(false));
+        assert!(
+            new.has_same_retained_root(&table.take_retired_value().unwrap().original_roots().1)
+        );
+        assert!(table.take_retired_value().is_none());
+        assert_eq!(table.info().unwrap().0, 0);
     }
 
     #[test]

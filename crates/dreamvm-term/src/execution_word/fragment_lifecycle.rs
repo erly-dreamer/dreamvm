@@ -3843,6 +3843,19 @@ impl OwnedTerm {
         }
     }
 
+    /// Publication eligibility of this exact table-value source role.
+    ///
+    /// Returns `None` for ordinary detached inputs and portable immediates.
+    /// This observes eligibility only; it never changes resident attribution
+    /// or examines nested immutable origins in an ordinary detached Fragment.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn persistent_value_is_published(&self) -> Option<bool> {
+        self.storage
+            .persistent_value_source()
+            .map(|source| source.is_published())
+    }
+
     /// Retain one private semantic source without moving the detached owner.
     /// A comparison retry therefore keeps the same exact Fragment or portable
     /// immediate even when its scratch allocation is refused.

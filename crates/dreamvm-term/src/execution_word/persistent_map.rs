@@ -255,6 +255,18 @@ enum PersistentRootRepr {
 // This is the per-value binding owner, not a Store or table-version identity.
 pub(super) struct PersistentTermValueSource {
     pub(super) root: SharedFragmentRoot,
+    retired: std::sync::atomic::AtomicBool,
+}
+
+impl PersistentTermValueSource {
+    pub(super) fn is_published(&self) -> bool {
+        !self.retired.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn retire(&self) {
+        let was_retired = self.retired.swap(true, std::sync::atomic::Ordering::AcqRel);
+        assert!(!was_retired, "a persistent value binding retires once");
+    }
 }
 
 /// One purpose-qualified root clone for a resident map-pair build.
@@ -445,7 +457,15 @@ impl PersistentRoot {
         Self {
             repr: PersistentRootRepr::PersistentTermValue(Arc::new(PersistentTermValueSource {
                 root,
+                retired: std::sync::atomic::AtomicBool::new(false),
             })),
+        }
+    }
+
+    pub(super) fn persistent_term_source(&self) -> Option<&Arc<PersistentTermValueSource>> {
+        match &self.repr {
+            PersistentRootRepr::PersistentTermValue(source) => Some(source),
+            _ => None,
         }
     }
 

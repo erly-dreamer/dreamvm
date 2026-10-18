@@ -1,6 +1,7 @@
 //! Table-owned immutable term storage for selected `persistent_term` calls.
 
 use core::mem::size_of;
+use std::sync::Arc;
 
 use super::fragment_lifecycle::{OwnedTerm, OwnedTermCohort, OwnedTermStorage};
 use super::owned_term_visit::{
@@ -8,7 +9,7 @@ use super::owned_term_visit::{
     OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
     OwnedTermVisitCursorRejection,
 };
-use super::persistent_map::PersistentRoot;
+use super::persistent_map::{PersistentRoot, PersistentTermValueSource};
 use super::persistent_map_store::{
     PersistentMapMutationError, PersistentMapRejection, PersistentMapSnapshotBorrowedSelection,
     PersistentMapSnapshotCheckpoint, PersistentMapSnapshotDirection, PersistentMapStore,
@@ -116,6 +117,15 @@ impl ResidentPersistentTermCohortMutationFailure {
 }
 
 impl ResidentPersistentTermMutationFailure {
+    /// Preserve both original inputs after publication storage is refused.
+    pub fn allocation_refused(key: OwnedTerm, value: OwnedTerm) -> Self {
+        Self {
+            key,
+            value,
+            rejection: retirement_storage_rejection(),
+        }
+    }
+
     /// Consume the failure into the exact key, value, and rejection.
     pub fn into_parts(self) -> (OwnedTerm, OwnedTerm, ResidentPersistentTermRejection) {
         (self.key, self.value, self.rejection)
@@ -132,9 +142,85 @@ pub struct ResidentPersistentTermEraseFailure {
 }
 
 impl ResidentPersistentTermEraseFailure {
+    /// Preserve the original key after publication storage is refused.
+    pub fn allocation_refused(key: OwnedTerm) -> Self {
+        Self {
+            key,
+            rejection: retirement_storage_rejection(),
+        }
+    }
+
     /// Consume the failure into the exact key and rejection.
     pub fn into_parts(self) -> (OwnedTerm, ResidentPersistentTermRejection) {
         (self.key, self.rejection)
+    }
+}
+
+impl ResidentPersistentTermCohortMutationFailure {
+    /// Preserve the original input cohort after publication storage is refused.
+    pub fn allocation_refused(cohort: OwnedTermCohort) -> Self {
+        Self {
+            cohort,
+            rejection: retirement_storage_rejection(),
+        }
+    }
+}
+
+fn retirement_storage_rejection() -> ResidentPersistentTermRejection {
+    ResidentPersistentTermRejection::Allocation {
+        stage: "persistent-term retired source queue",
+    }
+}
+
+/// The original removed entry retained for its actual literal-release pass.
+///
+/// Physical custody may outlive publication. Only the table's successful final
+/// replacement retires the binding; retaining or dropping this entry does not.
+#[doc(hidden)]
+#[must_use = "a retired persistent value retains its original source until release"]
+pub struct ResidentPersistentTermRelease {
+    key: PersistentRoot,
+    source: Arc<PersistentTermValueSource>,
+}
+
+impl ResidentPersistentTermRelease {
+    pub(super) fn from_entry(
+        entry: Arc<crate::otp_hamt::Entry<PersistentRoot, PersistentRoot>>,
+    ) -> Option<Self> {
+        Self::from_roots(entry.key(), entry.value())
+    }
+
+    pub(super) fn from_roots(key: &PersistentRoot, value: &PersistentRoot) -> Option<Self> {
+        Some(Self {
+            key: key.clone(),
+            source: Arc::clone(value.persistent_term_source()?),
+        })
+    }
+
+    /// Whether the binding remains eligible for new borrowed publications.
+    #[must_use]
+    pub fn is_published(&self) -> bool {
+        self.source.is_published()
+    }
+
+    /// Retire this binding at the table's allocation-complete publication.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the same binding is retired more than once.
+    pub fn retire(&self) {
+        self.source.retire();
+    }
+
+    /// Retain the original key and value roots for release-size preparation.
+    #[must_use]
+    pub fn original_roots(&self) -> (OwnedTerm, OwnedTerm) {
+        (
+            root_into_owned(self.key.clone()),
+            OwnedTerm {
+                storage: OwnedTermStorage::PersistentTermValue(Arc::clone(&self.source)),
+            },
+        )
     }
 }
 
@@ -156,6 +242,7 @@ pub enum ResidentPersistentTermPutNewOutcome {
 pub struct ResidentPersistentTermMutation {
     version: Option<ResidentPersistentTermStoreVersion>,
     outcome: ResidentPersistentTermPutNewOutcome,
+    release: Option<ResidentPersistentTermRelease>,
 }
 
 impl ResidentPersistentTermMutation {
@@ -170,6 +257,16 @@ impl ResidentPersistentTermMutation {
     pub fn into_version(self) -> Option<ResidentPersistentTermStoreVersion> {
         self.version
     }
+
+    /// Consume the unpublished replacement and its original removed entry.
+    pub fn into_parts(
+        self,
+    ) -> (
+        Option<ResidentPersistentTermStoreVersion>,
+        Option<ResidentPersistentTermRelease>,
+    ) {
+        (self.version, self.release)
+    }
 }
 
 /// One unpublished erase result.
@@ -178,6 +275,7 @@ impl ResidentPersistentTermMutation {
 pub struct ResidentPersistentTermErase {
     version: ResidentPersistentTermStoreVersion,
     removed: bool,
+    release: Option<ResidentPersistentTermRelease>,
 }
 
 impl ResidentPersistentTermErase {
@@ -190,6 +288,16 @@ impl ResidentPersistentTermErase {
     /// Consume the result into its unpublished Store version.
     pub fn into_version(self) -> ResidentPersistentTermStoreVersion {
         self.version
+    }
+
+    /// Consume the unpublished replacement and its original removed entry.
+    pub fn into_parts(
+        self,
+    ) -> (
+        ResidentPersistentTermStoreVersion,
+        Option<ResidentPersistentTermRelease>,
+    ) {
+        (self.version, self.release)
     }
 }
 
@@ -641,6 +749,7 @@ impl ResidentPersistentTermStoreVersion {
                 Ok(ResidentPersistentTermMutation {
                     version: None,
                     outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
+                    release: None,
                 })
             }
             Ok(Some(false) | None) => {
@@ -652,9 +761,10 @@ impl ResidentPersistentTermStoreVersion {
                     }
                 };
                 match self.store.persistent_term_put_cohort(key, value) {
-                    Ok((store, _changed)) => Ok(ResidentPersistentTermMutation {
+                    Ok((store, release)) => Ok(ResidentPersistentTermMutation {
                         version: Some(Self { store }),
                         outcome: ResidentPersistentTermPutNewOutcome::Inserted,
+                        release,
                     }),
                     Err(failure) => Err(cohort_mutation_failure(failure, storage)),
                 }
@@ -691,14 +801,16 @@ impl ResidentPersistentTermStoreVersion {
                 Ok(ResidentPersistentTermMutation {
                     version: None,
                     outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
+                    release: None,
                 })
             }
             Ok(Some(false) | None) => {
                 let (key, value) = detached_mutation_inputs(key, value)?;
                 match self.store.persistent_term_put(key, value) {
-                    Ok((store, _changed)) => Ok(ResidentPersistentTermMutation {
+                    Ok((store, release)) => Ok(ResidentPersistentTermMutation {
                         version: Some(Self { store }),
                         outcome: ResidentPersistentTermPutNewOutcome::Inserted,
+                        release,
                     }),
                     Err(failure) => Err(mutation_failure(failure)),
                 }
@@ -733,6 +845,7 @@ impl ResidentPersistentTermStoreVersion {
                 Ok(ResidentPersistentTermMutation {
                     version: None,
                     outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
+                    release: None,
                 })
             }
             Ok(Some(false)) => {
@@ -740,14 +853,16 @@ impl ResidentPersistentTermStoreVersion {
                 Ok(ResidentPersistentTermMutation {
                     version: None,
                     outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentDifferent,
+                    release: None,
                 })
             }
             Ok(None) => {
                 let (key, value) = detached_mutation_inputs(key, value)?;
                 match self.store.persistent_term_put(key, value) {
-                    Ok((store, _changed)) => Ok(ResidentPersistentTermMutation {
+                    Ok((store, release)) => Ok(ResidentPersistentTermMutation {
                         version: Some(Self { store }),
                         outcome: ResidentPersistentTermPutNewOutcome::Inserted,
+                        release,
                     }),
                     Err(failure) => Err(mutation_failure(failure)),
                 }
@@ -788,6 +903,7 @@ impl ResidentPersistentTermStoreVersion {
                 Ok(ResidentPersistentTermMutation {
                     version: None,
                     outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
+                    release: None,
                 })
             }
             Ok(Some(false)) => {
@@ -795,6 +911,7 @@ impl ResidentPersistentTermStoreVersion {
                 Ok(ResidentPersistentTermMutation {
                     version: None,
                     outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentDifferent,
+                    release: None,
                 })
             }
             Ok(None) => {
@@ -806,9 +923,10 @@ impl ResidentPersistentTermStoreVersion {
                     }
                 };
                 match self.store.persistent_term_put_cohort(key, value) {
-                    Ok((store, _changed)) => Ok(ResidentPersistentTermMutation {
+                    Ok((store, release)) => Ok(ResidentPersistentTermMutation {
                         version: Some(Self { store }),
                         outcome: ResidentPersistentTermPutNewOutcome::Inserted,
+                        release,
                     }),
                     Err(failure) => Err(cohort_mutation_failure(failure, storage)),
                 }
@@ -828,11 +946,12 @@ impl ResidentPersistentTermStoreVersion {
     ) -> Result<ResidentPersistentTermErase, ResidentPersistentTermEraseFailure> {
         let key = owned_into_root(key);
         match self.store.persistent_term_remove(&key) {
-            Ok((store, removed)) => {
+            Ok((store, removed, release)) => {
                 drop(key);
                 Ok(ResidentPersistentTermErase {
                     version: Self { store },
                     removed,
+                    release,
                 })
             }
             Err(rejection) => Err(ResidentPersistentTermEraseFailure {
@@ -840,6 +959,19 @@ impl ResidentPersistentTermStoreVersion {
                 rejection: rejection.into(),
             }),
         }
+    }
+
+    /// Retain the original compound entries before a bulk table publication.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original allocation rejection without retiring any binding.
+    pub fn prepare_all_releases(
+        &self,
+    ) -> Result<Vec<ResidentPersistentTermRelease>, ResidentPersistentTermRejection> {
+        self.store
+            .persistent_term_all_releases()
+            .map_err(ResidentPersistentTermRejection::from)
     }
 
     /// Clone one coherent owner snapshot from this immutable version.

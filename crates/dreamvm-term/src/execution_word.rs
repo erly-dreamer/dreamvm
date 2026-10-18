@@ -160,8 +160,8 @@ pub use persistent_term_store::{
     ResidentPersistentTermInfoCursor, ResidentPersistentTermInfoProgress,
     ResidentPersistentTermLookupFailure, ResidentPersistentTermMutationFailure,
     ResidentPersistentTermPutNewOutcome, ResidentPersistentTermRejection,
-    ResidentPersistentTermSnapshot, ResidentPersistentTermSnapshotStep,
-    ResidentPersistentTermStoreVersion,
+    ResidentPersistentTermRelease, ResidentPersistentTermSnapshot,
+    ResidentPersistentTermSnapshotStep, ResidentPersistentTermStoreVersion,
 };
 pub use region_set::{
     BuiltTerm, CanonicalMapBuildBudget, ModuleLiteralTermBuildPreparationRejection,

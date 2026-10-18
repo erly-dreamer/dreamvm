@@ -82,6 +82,15 @@ that source until its actual target operations finish. Queue ownership cannot
 also serve as evidence that the binding remains published, and weak-owner
 expiry cannot silently change resident heap charges or object age.
 
+The current publication transaction reserves retirement storage before changing
+the table. A successful replacement retains the original removed key and value
+source, marks that binding retired, and queues it under the same table lock.
+Equal puts and rejected mutations leave the binding and queue unchanged. Old
+snapshots and lookup results keep their exact physical source even after that
+one-way eligibility change. The finite per-target release consumer and late
+admission cutoff are still unfinished; queue custody alone does not migrate
+resident objects or change their charges.
+
 The target operations have distinct copy purposes. `handle_cla` in
 `erl_proc_sig_queue.c` processes unread messages before the literal-copy signal
 and copies their retained literal objects into each message's own heap
@@ -90,6 +99,12 @@ ordinary major collection, then copies retained resident literal objects into
 the old heap. An ordinary remote full collection is not this release operation.
 The same complete roots, source identity and binary leases must survive the
 transition, including refusal and process termination.
+
+Physical OLD placement does not immediately credit OTP's binary-vheap counters.
+The retained tuple/binary release control observes OLD occupancy while both
+counters remain zero; an explicit Minor preserves those counters, then Full
+reports the retained payload in young usage. The release owner must preserve
+that policy timing separately from the actual local BinRef custody.
 
 Publication ordering must prevent a borrowed reference from arriving after its
 target has completed release. The selected message commit already lends its
