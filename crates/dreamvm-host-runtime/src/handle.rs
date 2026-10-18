@@ -159,7 +159,7 @@ impl PgHostHandle {
         // task through the scheduler-owned child admission lane, so there is no
         // single pid to hand the watcher at task start. The task retires its
         // scope processes itself when it ends, panic included.
-        let default_scope = scope.clone();
+        let default_scope = scope;
         crate::supervise::spawn_supervised(
             &runtime,
             "pg",
