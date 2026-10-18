@@ -45,6 +45,7 @@ mod inline_exact;
 pub use inline_exact::{RegionSetInlineMapKey, RegionSetInlineMapQuery};
 mod lexical_semantic;
 mod map_update;
+mod message_map_copy;
 mod owner_fragment;
 mod owner_import;
 mod owner_map_point;
@@ -151,7 +152,8 @@ use super::{
 use self::fragment_copy::{
     FragmentCopyPlacement, FragmentCopyPlan, FragmentHeapCopyFaultPoint,
     FragmentHeapCopyFaultSelector, FragmentHeapCopyRejection, LiteralResidentCoordinate,
-    PlannedFragmentObject, PreparedFragmentDescriptor, PreparedFragmentFlatMap,
+    PlannedFragmentObject, PreparedCopiedFlatMap, PreparedCopiedMapField,
+    PreparedFragmentDescriptor, PreparedFragmentFlatMap,
 };
 #[cfg(test)]
 use self::fragment_copy::{FragmentCopyPlanningReport, ModuleLiteralHamtPlanningReport};
@@ -18333,10 +18335,82 @@ fn initialize_fragment_copy_objects(
                         )?;
                         continue;
                     }
+                    PreparedFragmentDescriptor::CopiedHamt {
+                        descriptor,
+                        origins,
+                    } => {
+                        initialize_fragment_hamt_descriptor(
+                            draft,
+                            zero_based_slot,
+                            imported_ordinal,
+                            descriptor,
+                            copy_faults,
+                        )?;
+                        for pair in 0..origins {
+                            let offset = pair
+                                .checked_add(1)
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                            let slot = zero_based_slot
+                                .checked_add(offset)
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                            let PreparedFragmentDescriptor::CopiedMapOrigin(fields) =
+                                plan.take_descriptor_input(slot, descriptor_plan_base)?
+                            else {
+                                return Err(FragmentHeapCopyRejection::InvalidReference);
+                            };
+                            let children = [
+                                copied_map_field_word(fields[0], draft.base(), destination)?,
+                                copied_map_field_word(fields[1], draft.base(), destination)?,
+                            ];
+                            initialize_fragment_descriptor(
+                                draft,
+                                slot,
+                                imported_ordinal
+                                    .checked_add(offset)
+                                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                                ResidentDescriptorInput::MapOrigin(
+                                    ResidentMapOriginDescriptor::new(children),
+                                ),
+                                copy_faults,
+                            )?;
+                        }
+                        continue;
+                    }
                     prepared => prepared,
                 };
                 let record = match prepared {
                     PreparedFragmentDescriptor::Resident(record) => record,
+                    PreparedFragmentDescriptor::CopiedFlatMap(mut map) => {
+                        let child_count = map.fields.len();
+                        if child_count % 2 != 0 {
+                            return Err(FragmentHeapCopyRejection::InvalidReference);
+                        }
+                        for (index, field) in map.fields.iter().copied().enumerate() {
+                            map.destination_children.push(copied_map_field_word(
+                                field,
+                                draft.base(),
+                                destination,
+                            )?);
+                            copy_faults.check(
+                                FragmentHeapCopyFaultPoint::AfterImportedFlatMapChild {
+                                    map: imported_ordinal,
+                                    child: index
+                                        .checked_add(1)
+                                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                                },
+                            )?;
+                        }
+                        let children = finish_exact_box(map.destination_children, child_count)
+                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                        ResidentDescriptorInput::FlatMap(
+                            ResidentFlatMapDescriptor::new(
+                                child_count / 2,
+                                FlatMapPhysicalOrder::CanonicalAtBuild,
+                                children,
+                            )
+                            .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+                        )
+                    }
                     PreparedFragmentDescriptor::FlatMap(mut map) => {
                         let child_count = map.source_children.len();
                         for (index, field) in map.source_children.iter().copied().enumerate() {
@@ -18464,7 +18538,11 @@ fn initialize_fragment_copy_objects(
                         })?;
                         ResidentDescriptorInput::Fun(descriptor)
                     }
-                    PreparedFragmentDescriptor::Hamt(_) => unreachable!(),
+                    PreparedFragmentDescriptor::Hamt(_)
+                    | PreparedFragmentDescriptor::CopiedHamt { .. }
+                    | PreparedFragmentDescriptor::CopiedMapOrigin(_) => {
+                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                    }
                 };
                 initialize_fragment_descriptor(
                     draft,
@@ -18477,6 +18555,20 @@ fn initialize_fragment_copy_objects(
         }
     }
     Ok(())
+}
+
+fn copied_map_field_word(
+    field: PreparedCopiedMapField,
+    destination_base: NonNull<u8>,
+    destination: &DirectLayout,
+) -> Result<ExecutionWord, FragmentHeapCopyRejection> {
+    match field {
+        PreparedCopiedMapField::Inline(word) => Ok(word),
+        PreparedCopiedMapField::Placed { placement, reused } => {
+            fragment_placed_word(reused, placement, destination_base, destination)
+        }
+        PreparedCopiedMapField::Source { .. } => Err(FragmentHeapCopyRejection::InvalidReference),
+    }
 }
 
 fn initialize_fragment_starts(

@@ -1166,7 +1166,7 @@ impl RegionSetOwner {
                 lease,
                 &destination,
                 &existing_roots,
-                &sources,
+                &mut sources,
                 binary_vheap_base,
                 &mut output_plan,
                 &copy_faults,
@@ -2046,7 +2046,7 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         destination_stamp: &FragmentHeapCopyDestination,
         existing_roots: &[ExecutionWord],
-        fragments: &[FragmentHeapCopySource],
+        fragments: &mut Vec<FragmentHeapCopySource>,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         output_plan: &mut MultiFragmentOutputPlan,
         copy_faults: &FragmentHeapCopyFaultSelector,
@@ -2091,7 +2091,8 @@ impl RegionSetOwner {
                 | DecodedExecutionWord::NonValue => {}
             }
         }
-        let source_count = fragments.len();
+        let original_source_count = fragments.len();
+        let source_count = original_source_count;
         let mut imported_allocation_words = 0usize;
         let mut plans = Vec::new();
         plans
@@ -2118,7 +2119,15 @@ impl RegionSetOwner {
             _ => None,
         };
         let mut message_copy_complete = true;
-        for (source_index, fragment) in fragments.iter().enumerate() {
+        let mut source_index = 0;
+        while source_index < fragments.len() {
+            plans
+                .try_reserve(1)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            root_counts
+                .try_reserve(1)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            let fragment = &fragments[source_index];
             let mut plan = FragmentCopyPlan::prepare_qualified(
                 fragment,
                 next_direct,
@@ -2133,13 +2142,33 @@ impl RegionSetOwner {
                 let payload_root = message
                     .payload
                     .and_then(|(source, root)| (source == source_index).then_some(root));
-                message_copy_complete &=
-                    plan.expand_direct_message_occurrences(fragment, next_direct, payload_root)?;
+                let expanded = plan.expand_direct_message_occurrences(
+                    fragment,
+                    next_direct,
+                    next_descriptor,
+                    payload_root,
+                )?;
+                message_copy_complete &= expanded;
+                if expanded {
+                    plan.prepare_copied_map_records(next_descriptor, |store, slot| {
+                        self.prepare_message_map_records(
+                            lease,
+                            destination_stamp,
+                            store,
+                            slot,
+                            fragments,
+                        )
+                    })?;
+                }
             }
             imported_allocation_words = imported_allocation_words
                 .checked_add(plan.imported_allocation_words)
                 .ok_or(FragmentHeapCopyRejection::Capacity)?;
-            let root_count = plan.exported().len();
+            let root_count = if source_index < original_source_count {
+                plan.exported().len()
+            } else {
+                0
+            };
             exported_root_count = exported_root_count
                 .checked_add(root_count)
                 .ok_or(FragmentHeapCopyRejection::Capacity)?;
@@ -2156,6 +2185,38 @@ impl RegionSetOwner {
                     .checked_add(1)
                     .ok_or(FragmentHeapCopyRejection::Capacity)?,
             ))?;
+            source_index += 1;
+        }
+        // Map children use later sources of this same transaction. Resolve
+        // their exact object placements while every original export is still
+        // present, then remove only auxiliary caller outputs. Both writers
+        // retain the same child bindings and actual copied objects.
+        for index in 0..plans.len() {
+            let (before, after) = plans.split_at_mut(index + 1);
+            before[index].bind_copied_map_fields(|source, root| {
+                let plan = source
+                    .checked_sub(index + 1)
+                    .and_then(|source| after.get(source))
+                    .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+                let object = plan
+                    .exported()
+                    .get(root)
+                    .and_then(|index| plan.objects().get(*index))
+                    .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
+                Ok((object.placement, object.reused))
+            })?;
+        }
+        for plan in &mut plans[original_source_count..] {
+            plan.retain_only_auxiliary_objects();
+        }
+        let source_count = fragments.len();
+        if root_counts.capacity() != source_count {
+            let mut exact = Vec::new();
+            exact
+                .try_reserve_exact(source_count)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            exact.extend(root_counts);
+            root_counts = exact;
         }
         if let MultiFragmentOutputPlan::ExportSelectedRoots { expected, .. } = output_plan
             && exported_root_count != *expected

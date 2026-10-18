@@ -17765,6 +17765,50 @@ impl PersistentMapStore {
         Ok(pairs)
     }
 
+    /// Select existing routes and ordered children for one resident copy.
+    /// The Store remains borrowed until all ordering and output storage succeeds.
+    pub(super) fn materialize_resident_copy_rows(
+        &self,
+    ) -> Result<Vec<(u64, PersistentMapPairRoot, PersistentMapPairRoot)>, PersistentMapRejection>
+    {
+        let mut borrowed = PersistentMapBorrowedOrder::new(
+            self,
+            PersistentBorrowedOrderReserve::Materialization {
+                entry_ordinal: 0,
+                order_ordinal: 1,
+            },
+            "resident map copy entry references",
+            "resident map copy order",
+        )?;
+        let mut scratch = Vec::new();
+        if borrowed.dynamic {
+            scratch
+                .try_reserve_exact(self.len())
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "resident map copy sort scratch",
+                })?;
+            scratch.resize(self.len(), 0);
+        }
+        borrowed.sort(&mut scratch, &mut PersistentSemanticWorkspace::default())?;
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(self.len())
+            .map_err(|_| PersistentMapRejection::Storage {
+                stage: "resident map copy rows",
+            })?;
+        for ordinal in borrowed.order.iter().copied() {
+            let entry = borrowed
+                .entries
+                .get(ordinal)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            rows.push((
+                entry.hash(),
+                entry.key().clone().into_map_pair_root(),
+                entry.value().clone().into_map_pair_root(),
+            ));
+        }
+        Ok(rows)
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.map.is_empty()
     }

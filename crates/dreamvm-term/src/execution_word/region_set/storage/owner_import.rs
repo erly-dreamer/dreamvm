@@ -1561,6 +1561,7 @@ impl RegionSetOwner {
                     if !plan.expand_direct_message_occurrences(
                         fragment,
                         next_direct,
+                        next_descriptor,
                         payload_root,
                     )? {
                         return Ok(None);
