@@ -65,9 +65,8 @@ impl PendingResidentNativeSpawn {
         let type_name = self.request.type_name.clone();
         let name = self.request.name.clone();
         let resume_ip = self.resume_ip;
-        let runtime = source.runtime.clone();
         let (sender, result) = tokio::sync::oneshot::channel();
-        let worker = runtime.spawn(async move {
+        let worker = source.runtime.spawn(async move {
             let prepared = {
                 let _caught = dreamvm_resources::CaughtDispatch::new();
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
