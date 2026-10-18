@@ -865,7 +865,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
             }
             let mut backtrace = Vec::new();
-            for (module, function, arity) in frames.iter().take(dreamvm_error::DEFAULT_BACKTRACE_SIZE) {
+            for (module, function, arity) in
+                frames.iter().take(dreamvm_error::DEFAULT_BACKTRACE_SIZE)
+            {
                 use std::io::Write;
                 writeln!(
                     &mut backtrace,
@@ -1004,7 +1006,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     normalize_captured_boot_tail(
                         &mut captured_frames,
                         cap,
-                        |(module, function, arity), expected_module, expected_function, expected_arity| {
+                        |(module, function, arity),
+                         expected_module,
+                         expected_function,
+                         expected_arity| {
                             module.as_str() == expected_module
                                 && function.as_str() == expected_function
                                 && i64::from(*arity) == expected_arity
