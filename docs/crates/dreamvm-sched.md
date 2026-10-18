@@ -1,5 +1,11 @@
 # dreamvm-sched
 
+Portable-hash capacity preparation reports no hash work when its exact
+reservation succeeds before the first event. It still restores the same
+continuation and returns a yielded slice to the scheduler. Allocation refusal,
+nonzero traversal, terminal construction and GC keep their existing receipts;
+capacity service does not introduce a second session or a same-slot poll loop.
+
 Busy-port sends seat the original drain-only trap before committing their
 preadmitted monitor observation to the existing caller-home FIFO. Refusal
 publishes no busy event. Frozen foreign recipients use the existing system

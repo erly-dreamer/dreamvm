@@ -60522,6 +60522,12 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                     .interp
                     .reserve_resident_yielding_portable_hash(need)
                 {
+                    Ok(()) if work_charged == 0 => {
+                        // Successful capacity preparation has not hashed an
+                        // event. Retain the ordinary yielded continuation,
+                        // without inventing a visible hash-work reduction.
+                        Ok(dreamvm_error::YieldingPortableHashStep::Pending { reductions: 0 })
+                    }
                     Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
                         pending(work_charged)
                     }
