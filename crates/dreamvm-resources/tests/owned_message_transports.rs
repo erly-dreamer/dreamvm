@@ -41,7 +41,7 @@ fn cross_scheduler_message_retains_typed_token_metadata_and_fifo() {
         false,
         true,
         false,
-        Some(source.clone()),
+        Some(source.clone().into()),
     );
     let original = message("first", StagedToken::Install(token), true);
     let retained = original.clone();
@@ -90,7 +90,7 @@ fn cross_scheduler_message_retains_typed_token_metadata_and_fifo() {
     assert_eq!((prev, curr), (11, 12));
     assert_eq!((send, recv, print), (true, false, true));
     assert_eq!((timestamp, monotonic, strict), (false, true, false));
-    assert_eq!(sender, Some(source));
+    assert_eq!(sender, Some(source.into()));
 }
 
 #[test]
