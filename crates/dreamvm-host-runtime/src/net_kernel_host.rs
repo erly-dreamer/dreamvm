@@ -1092,10 +1092,9 @@ fn handle_node_event(state: &mut NetKernelState, tx: &mut DreamSubstrateTx, even
         _ => return,
     };
 
-    // Snapshot the subscribers so a closed-channel mid-fan does not leave the
-    // set half-walked (the Tx send only fails on scheduler shutdown anyway).
-    let subscribers: Vec<ErlPid> = state.subscribers.iter().cloned().collect();
-    for pid in subscribers {
+    // The substrate send only queues a host operation and cannot mutate this
+    // subscriber set, so iterate it directly and clone each pid as it is sent.
+    for pid in state.subscribers.iter().cloned() {
         // The typed substrate send crosses the ETF boundary and queues an
         // ordinary local-pid host operation. Stop when scheduler shutdown closes
         // that channel.
