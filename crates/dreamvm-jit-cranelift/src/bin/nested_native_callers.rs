@@ -7,11 +7,13 @@ const SECOND: &[u8] =
 const DRIVER: &[u8] =
     include_bytes!("../../../dreamvm-test-fixtures/fixtures/jit_nested_external_drv.beam");
 
-fn main() {
+const _: () = {
     assert!(cfg!(feature = "nested-native-callers-consumer"));
     assert!(cfg!(feature = "execution-word-jit"));
     assert!(!cfg!(feature = "test-observability"));
+};
 
+fn main() {
     let mut args = std::env::args().skip(1);
     let row = args
         .next()
