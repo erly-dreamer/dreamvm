@@ -13359,7 +13359,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     &route.pattern
                 {
                     let program = program
-                        .clone()
                         .downcast_arc::<SelectedTraceMatchProgram>()
                         .ok_or(SelectedCallTraceEmissionFailure::ProgramGeneration)?;
                     stack_depth = stack_depth.max(program.backtrace_depth());
