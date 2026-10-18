@@ -351,7 +351,7 @@ pub struct StatepointActionRequirement {
 }
 
 impl StatepointActionRequirement {
-    /// Return the ordinal of the exact action in [`CompilerExecutionIr`].
+    /// Return the ordinal of the exact action in [`dreamvm_ir::CompilerExecutionIr`].
     pub const fn action(&self) -> StaticActionId {
         self.action
     }
@@ -461,7 +461,7 @@ pub enum StatepointExceptionRequirement {
 /// One complete, immutable static statepoint descriptor.
 ///
 /// Fields are private so a caller cannot construct a descriptor that merely
-/// resembles a semantic function. Only [`verify_statepoint_schema`] may
+/// resembles a semantic function. Only [`crate::verify_statepoint_schema`] may
 /// produce this value. This precursor is not a runtime-bound descriptor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaticStatepointDescriptor {

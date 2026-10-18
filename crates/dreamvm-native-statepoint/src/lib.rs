@@ -1,7 +1,7 @@
 //! Backend-neutral native-statepoint schema and fail-closed verification.
 //!
 //! This crate is deliberately disconnected from generated execution. It
-//! consumes [`CompilerExecutionIr`] as the semantic authority, joins only
+//! consumes [`dreamvm_ir::CompilerExecutionIr`] as the semantic authority, joins only
 //! sealed compiler evidence for facts that the IR does not carry, and produces
 //! an opaque [`StatepointSchemaCertificate`] only for a complete static schema.
 //! The certificate is not native admission: it proves no runtime allocation,
