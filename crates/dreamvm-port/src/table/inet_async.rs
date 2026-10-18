@@ -8,6 +8,10 @@ use std::pin::Pin;
 use std::task::Poll;
 
 pub(super) enum ClassicIoWait {
+    BankedTcpReceive {
+        request: dreamvm_bif_inet::ClassicTcpReceiveRequest,
+        deadline: accept::ClassicAcceptDeadline,
+    },
     Connect(Pin<Box<dyn Future<Output = InetDriverConnectOutcome> + Send>>),
     Receive(Pin<Box<dyn Future<Output = ClassicIoOutcome> + Send>>),
 }
@@ -17,6 +21,9 @@ impl Future for ClassicIoWait {
 
     fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
         match self.get_mut() {
+            Self::BankedTcpReceive { .. } => {
+                unreachable!("canonical TCP input is polled by its original bank")
+            }
             Self::Connect(future) => future.as_mut().poll(cx).map(ClassicIoOutcome::Connect),
             Self::Receive(future) => future.as_mut().poll(cx),
         }
@@ -96,12 +103,60 @@ impl PendingClassicAsyncIo {
         }
     }
 
+    pub(super) fn banked_tcp_receive(
+        &self,
+    ) -> Option<(
+        &dreamvm_bif_inet::ClassicTcpReceiveRequest,
+        &accept::ClassicAcceptDeadline,
+    )> {
+        match self.future.as_ref()? {
+            ClassicIoWait::BankedTcpReceive { request, deadline } => Some((request, deadline)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn arm_banked_tcp_receive(&mut self, now: tokio::time::Instant) -> bool {
+        match self.future.as_mut() {
+            Some(ClassicIoWait::BankedTcpReceive { deadline, .. })
+                if matches!(deadline, accept::ClassicAcceptDeadline::Unarmed(_)) =>
+            {
+                deadline.arm(now);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn complete_banked_tcp_receive(
+        &mut self,
+        result: dreamvm_bif_inet::ClassicTcpRecvResult,
+    ) {
+        assert!(self.is_banked_tcp_receive(), "same original banked receive");
+        drop(self.future.take());
+        self.outcome = Some(ClassicIoOutcome::TcpReceive(result));
+        self.status = Some(Ok(()));
+    }
+
+    pub(super) fn banked_tcp_receive_complete(&self) -> bool {
+        self.future.is_none()
+            && self.status.is_some()
+            && matches!(self.outcome, Some(ClassicIoOutcome::TcpReceive(_)))
+    }
+
+    pub(super) fn is_banked_tcp_receive(&self) -> bool {
+        matches!(self.future, Some(ClassicIoWait::BankedTcpReceive { .. }))
+    }
+
     pub(super) fn is_nominated(&self) -> bool {
-        self.future.is_none() || self.wake.nominated.load(Ordering::Acquire)
+        !self.is_banked_tcp_receive()
+            && (self.future.is_none() || self.wake.nominated.load(Ordering::Acquire))
     }
 
     /// Poll only the accepted host operation, never a caller continuation.
     pub fn poll_host(&mut self) -> Poll<()> {
+        if self.is_banked_tcp_receive() {
+            return Poll::Pending;
+        }
         let Some(future) = self.future.as_mut() else {
             return Poll::Ready(());
         };
@@ -417,9 +472,18 @@ impl PreparedLinkedInetControl {
                     "original receive storage is admitted"
                 );
                 let mut operation = self.operation.take().expect("original prepared receive");
-                // OTP TCP_REQ_RECV attempts tcp_recv before returning its token.
-                // Poll this same host operation once, never a second receive.
-                let _ = operation.poll_host();
+                if operation.is_banked_tcp_receive() {
+                    accepts
+                        .tcp_input
+                        .as_mut()
+                        .expect("canonical TCP input lender")
+                        .admit_receive();
+                    let wake = accepts.tcp_wake.as_ref().expect("original TCP bank wake");
+                    wake.nominated.store(true, Ordering::Release);
+                } else {
+                    // UDP retains its original host operation and first attempt.
+                    let _ = operation.poll_host();
+                }
                 accepts.io.push(operation);
                 table.installed_classic_io += 1;
                 self.reply.push(1);
@@ -817,11 +881,27 @@ impl PortTable {
             .reserve()
             .map_err(|()| Error::SystemLimit)?;
         let original_resource = resource.as_resource_ref();
-        if data.len() != 8 {
+        if data.len() != 8 && protocol != dreamvm_bif_inet::InetDriverProtocol::Tcp {
             return selected_inet_control_reply(Some(InetDriverOpenError::Invalid))
                 .map(|reply| Some(PreparedLinkedInetControl::reply(reply, activity)));
         }
-        if !accepts.io.is_empty() {
+        let banked_request = if protocol == dreamvm_bif_inet::InetDriverProtocol::Tcp {
+            match resource.prepare_banked_tcp_receive(data) {
+                Ok(request) => Some(request),
+                Err(reason) => {
+                    let mut reply = Vec::new();
+                    reply
+                        .try_reserve_exact(1 + reason.as_str().len())
+                        .map_err(|_| Error::SystemLimit)?;
+                    reply.push(0);
+                    reply.extend_from_slice(reason.as_str().as_bytes());
+                    return Ok(Some(PreparedLinkedInetControl::reply(reply, activity)));
+                }
+            }
+        } else {
+            None
+        };
+        if !accepts.io.is_empty() || (banked_request.is_some() && accepts.single_accept_pending()) {
             let mut reply = Vec::new();
             reply.try_reserve_exact(9).map_err(|_| Error::SystemLimit)?;
             reply.push(0);
@@ -835,7 +915,6 @@ impl PortTable {
         let reference = accepts.next_reference;
         let timeout = u32::from_be_bytes(data[..4].try_into().expect("timeout width"));
         let timeout = (timeout != u32::MAX).then_some(u64::from(timeout));
-        let length = u32::from_be_bytes(data[4..].try_into().expect("length width")) as usize;
         let registry = match protocol {
             dreamvm_bif_inet::InetDriverProtocol::Tcp => {
                 dreamvm_bif_inet::ClassicBirthRegistry::Tcp(
@@ -906,13 +985,14 @@ impl PortTable {
             unreachable!("same admitted descriptor");
         };
         let future: Result<ClassicIoWait, erly_symbols::Atom> = match protocol {
-            dreamvm_bif_inet::InetDriverProtocol::Tcp => resource
-                .prepare_tcp_receive(length, timeout)
-                .map(|prepared| {
-                    ClassicIoWait::Receive(Box::pin(async move {
-                        ClassicIoOutcome::TcpReceive(prepared.start().await)
-                    }))
-                }),
+            dreamvm_bif_inet::InetDriverProtocol::Tcp => {
+                let request = banked_request.expect("same validated canonical receive");
+                let deadline = match request.timeout() {
+                    Some(ms) => accept::ClassicAcceptDeadline::Unarmed(ms),
+                    None => accept::ClassicAcceptDeadline::Infinite,
+                };
+                Ok(ClassicIoWait::BankedTcpReceive { request, deadline })
+            }
             dreamvm_bif_inet::InetDriverProtocol::Udp => {
                 resource.prepare_datagram_receive(timeout).map(|prepared| {
                     ClassicIoWait::Receive(Box::pin(async move {
@@ -1405,7 +1485,9 @@ impl PortTable {
             return matches!(self.classic_ports.get(&key), Some(ClassicPortSeat::Live { port: actual, resource, accepts: Some(accepts) })
                 if actual == port && accepts.io.first().is_some_and(|pending|
                     &pending.port == port && pending.reference == Some(reference) && pending.future.is_some())
-                && resource.tcp_receive_admission_pending());
+                && if accepts.io.first().is_some_and(PendingClassicAsyncIo::is_banked_tcp_receive) {
+                    accepts.tcp_input.as_ref().is_some_and(|input| input.admission_pending())
+                } else { resource.tcp_receive_admission_pending() });
         }
         matches!(self.inet_drivers.get(&key), Some((_, actual, _, Some(pending)))
             if actual == port && &pending.port == port && pending.reference.is_none()

@@ -42,9 +42,10 @@ mod state;
 mod stats;
 mod terminal;
 pub(crate) use datagram::DatagramSocket;
+use framing::FrameError;
 #[cfg(test)]
 use framing::try_extract_frame;
-use framing::{FrameError, try_extract_frame_limited};
+pub(crate) use framing::try_extract_frame_limited;
 pub(crate) use framing::{FrameMode, try_buffered_frame};
 #[cfg(test)]
 use halves::poll_retrying_transient;
@@ -643,7 +644,7 @@ async fn write_committed(
 
 // tcp_reply_data tests deliver=port before its passive async-term branch.
 // Count only the completed body, never incomplete reads or length prefixes.
-fn record_passive_port_body(inner: &SocketInner, bytes: usize) {
+pub(crate) fn record_passive_port_body(inner: &SocketInner, bytes: usize) {
     if inner
         .deliver_term
         .load(std::sync::atomic::Ordering::Relaxed)
@@ -653,6 +654,23 @@ fn record_passive_port_body(inner: &SocketInner, bytes: usize) {
     {
         source.record_driver_input(bytes);
     }
+}
+
+pub(crate) fn finish_classic_packet_too_large(inner: &SocketInner) -> std::io::Error {
+    inner.finish_packet_too_large(IoErrorDelivery::PassiveCurrent)
+}
+
+pub(crate) fn finish_classic_input_error(
+    inner: &SocketInner,
+    error: std::io::Error,
+) -> std::io::Error {
+    inner
+        .finish_io_error(IoDirection::Read, error, IoErrorDelivery::PassiveCurrent)
+        .0
+}
+
+pub(crate) fn finish_classic_input_eof(inner: &SocketInner) -> std::io::Error {
+    inner.finish_peer_eof(PeerEofDelivery::PassiveCurrent)
 }
 
 /// Receive bytes via a cloned `SocketInner` arc.

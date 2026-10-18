@@ -11,6 +11,7 @@ use tokio::sync::{OwnedMutexGuard, futures::OwnedNotified};
 
 type HalfLoan = Pin<Box<dyn Future<Output = OwnedMutexGuard<Option<OwnedReadHalf>>> + Send>>;
 type Notification = Pin<Box<OwnedNotified>>;
+type PassiveFraming = Pin<Box<dyn Future<Output = OwnedMutexGuard<Vec<u8>>> + Send>>;
 type ActivePublication = Pin<Box<dyn Future<Output = (Vec<u8>, bool)> + Send>>;
 
 enum InputHalf {
@@ -58,6 +59,7 @@ pub struct ClassicTcpInput {
     rearmed: Notification,
     buffer: Vec<u8>,
     active_publication: Option<ActivePublication>,
+    passive_framing: Option<PassiveFraming>,
 }
 
 impl ClassicTcpInput {
@@ -86,6 +88,7 @@ impl ClassicTcpInput {
             rearmed,
             buffer,
             active_publication: None,
+            passive_framing: None,
         })
     }
 
@@ -101,6 +104,12 @@ impl ClassicTcpInput {
     #[must_use]
     pub fn current_role(&self) -> crate::TcpRole {
         *self.inner.role.lock().expect("TCP role mutex poisoned")
+    }
+
+    /// Observe the current framing budget under the original socket owner.
+    #[must_use]
+    pub fn is_passive(&self) -> bool {
+        self.inner.active_budget.load(Ordering::SeqCst) == 0
     }
 
     /// Commit ACCEPT selection after its original request admission succeeds.
@@ -146,6 +155,12 @@ impl ClassicTcpInput {
             *role = crate::TcpRole::Listening;
             self.selection = None;
         }
+    }
+
+    /// Admit the original RECV first attempt under this sole input owner.
+    pub fn admit_receive(&mut self) {
+        drop(self.selection.take());
+        self.selection = Some(self.inner.socket_fd.begin_receive());
     }
 
     /// The last original multi timer restores LISTENING even after FDOPEN.
@@ -272,8 +287,20 @@ impl ClassicTcpInput {
                     let result = half.poll_current_input(cx, &mut self.buffer);
                     self.half = Some(InputHalf::Borrowed(guard));
                     return result.map(|result| match result {
+                        Ok(ClassicTcpInputEvent::Bytes(0)) if self.is_passive() => {
+                            ClassicTcpInputEvent::Error(crate::resource::finish_classic_input_eof(
+                                &self.inner,
+                            ))
+                        }
                         Ok(event) => event,
-                        Err(error) => ClassicTcpInputEvent::Error(error),
+                        Err(error) => {
+                            let error = if self.current_role() == crate::TcpRole::Connected {
+                                crate::resource::finish_classic_input_error(&self.inner, error)
+                            } else {
+                                error
+                            };
+                            ClassicTcpInputEvent::Error(error)
+                        }
                     });
                 }
             }
@@ -284,6 +311,49 @@ impl ClassicTcpInput {
     #[must_use]
     pub fn admission_pending(&self) -> bool {
         self.selection.is_none() || self.inner.socket_fd.read_admission_pending()
+    }
+
+    /// Frame the same completed bytes, or inspect its original buffered tail.
+    /// Pending framing retains the exact input buffer and never rereads it.
+    pub fn poll_passive_result(
+        &mut self,
+        cx: &mut Context<'_>,
+        bytes: Option<usize>,
+        length: usize,
+    ) -> Poll<Option<crate::ClassicTcpRecvResult>> {
+        if (self.inner.closed.load(Ordering::Acquire) || self.inner.read_is_terminal())
+            && let Err(error) = self.inner.preflight_current_input()
+        {
+            return Poll::Ready(Some(self.passive_error(error)));
+        }
+        if self.passive_framing.is_none() {
+            self.passive_framing = Some(Box::pin(self.inner.recv_buf.clone().lock_owned()));
+        }
+        let mut buffered = std::task::ready!(
+            self.passive_framing
+                .as_mut()
+                .expect("same passive framing")
+                .as_mut()
+                .poll(cx)
+        );
+        self.passive_framing = None;
+        Poll::Ready(crate::tcp::classic_tcp_passive_input(
+            &self.inner,
+            &mut buffered,
+            &self.buffer[..bytes.unwrap_or(0)],
+            length,
+        ))
+    }
+
+    /// Finish the original passive input without changing exception identity.
+    pub fn passive_error(&mut self, error: std::io::Error) -> crate::ClassicTcpRecvResult {
+        crate::ClassicTcpRecvResult::input_error(&self.inner, error)
+    }
+
+    /// Withdraw this original receive selection after its terminal is chosen.
+    pub fn finish_receive(&mut self) {
+        drop(self.passive_framing.take());
+        drop(self.selection.take());
     }
 
     /// Borrow only initialized bytes reported by this owner's last input.

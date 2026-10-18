@@ -296,6 +296,20 @@ impl ClassicPortResource {
         }
     }
 
+    /// Validate canonical RECV without admitting another input or passive slot.
+    #[doc(hidden)]
+    pub fn prepare_banked_tcp_receive(
+        &self,
+        data: &[u8],
+    ) -> Result<crate::tcp::ClassicTcpReceiveRequest, erly_symbols::Atom> {
+        match &self.resource {
+            ClassicResource::Connected(socket) => {
+                crate::tcp::prepare_banked_classic_tcp_receive(socket, data)
+            }
+            _ => Err(erly_symbols::Atom::known("enotconn")),
+        }
+    }
+
     /// Clone only the original canonical driver's existing notice route.
     #[doc(hidden)]
     #[must_use]

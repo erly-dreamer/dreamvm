@@ -14879,7 +14879,12 @@ impl Scheduler {
                 let progress =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.poll_host()));
                 if matches!(progress, Ok(true)) {
-                    self.io.port_table.stage_classic_operation_accept(&mut work);
+                    if let Some(operation) =
+                        self.io.port_table.stage_classic_operation_accept(&mut work)
+                        && let Err(incident) = operation.retire()
+                    {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
                 }
                 progress.map(|_| ())
             };

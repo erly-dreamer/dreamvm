@@ -128,7 +128,7 @@ impl SocketInner {
             && !self.socket_fd.prebound()
     }
 
-    pub(super) fn read_is_terminal(&self) -> bool {
+    pub(crate) fn read_is_terminal(&self) -> bool {
         let terminal = self
             .io_terminal
             .lock()

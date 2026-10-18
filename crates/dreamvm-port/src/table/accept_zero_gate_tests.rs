@@ -412,7 +412,9 @@ fn accepted_deadline_completes_the_original_operation_and_credit() {
                 tokio::pin!(nominated);
                 nominated.as_mut().enable();
                 if work.poll_host() {
-                    f.table.stage_classic_operation_accept(&mut work);
+                    if let Some(operation) = f.table.stage_classic_operation_accept(&mut work) {
+                        operation.retire().unwrap();
+                    }
                 }
                 if f.table.classic_async_accept_front().is_some() {
                     break;
@@ -534,7 +536,9 @@ fn multi_deadlines_keep_progress_after_original_completion_retires() {
                 nominated.as_mut().enable();
                 if let Some(mut work) = f.table.take_nominated_classic_operation_cohort() {
                     if work.poll_host() {
-                        f.table.stage_classic_operation_accept(&mut work);
+                        if let Some(operation) = f.table.stage_classic_operation_accept(&mut work) {
+                            operation.retire().unwrap();
+                        }
                     }
                     assert!(f.table.restore_classic_operation_cohort(work).is_ok());
                 }

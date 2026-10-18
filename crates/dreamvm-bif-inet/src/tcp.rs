@@ -3606,6 +3606,105 @@ impl ClassicTcpRecvResult {
     }
 }
 
+/// Frame bytes already read by the canonical input owner. This never borrows
+/// or polls a second descriptor operation.
+pub(crate) fn classic_tcp_passive_input(
+    inner: &crate::resource::SocketInner,
+    buffered: &mut Vec<u8>,
+    bytes: &[u8],
+    length: usize,
+) -> Option<ClassicTcpRecvResult> {
+    use std::sync::atomic::Ordering;
+    if !bytes.is_empty() {
+        inner.stats.record_recv(bytes.len());
+        buffered.extend_from_slice(bytes);
+    }
+    let _callback = inner
+        .option_callback
+        .lock()
+        .expect("socket option callback mutex poisoned");
+    let packet = inner
+        .packet_mode
+        .lock()
+        .expect("packet_mode mutex poisoned")
+        .clone();
+    let mode = FrameMode::from_packet_mode(&packet);
+    let binary_mode = inner.binary_mode.load(Ordering::Relaxed) != 0;
+    let header = inner.header.load(Ordering::Relaxed);
+    let frame: std::io::Result<Vec<u8>> = match &mode {
+        None if buffered.is_empty() || (length != 0 && buffered.len() < length) => return None,
+        None => {
+            let take = if length == 0 { buffered.len() } else { length };
+            Ok(buffered.drain(..take).collect())
+        }
+        Some(mode) => {
+            let delimiter = if matches!(mode, FrameMode::Http { .. }) {
+                b'\n'
+            } else {
+                inner.line_delimiter.load(Ordering::Relaxed)
+            };
+            match crate::resource::try_extract_frame_limited(
+                buffered,
+                mode,
+                delimiter,
+                inner.packet_size.load(Ordering::Relaxed),
+            ) {
+                Ok(Some(frame)) => Ok(frame),
+                Ok(None) => return None,
+                Err(_) => {
+                    buffered.clear();
+                    Err(crate::resource::finish_classic_packet_too_large(inner))
+                }
+            }
+        }
+    };
+    let io = match (mode, frame) {
+        (Some(FrameMode::Http { binary }), Ok(line)) => {
+            use crate::http_parser::{HttpState, parse_line};
+            let state = if inner.http_state.load(Ordering::Relaxed) == 0 {
+                HttpState::StartLine
+            } else {
+                HttpState::Header
+            };
+            let (parsed, next) = parse_line(&line, state);
+            inner.http_state.store(
+                match next {
+                    HttpState::StartLine => 0,
+                    HttpState::Header => 1,
+                },
+                Ordering::Relaxed,
+            );
+            crate::resource::record_passive_port_body(inner, line.len());
+            RecvIo::Http {
+                binary,
+                parsed: Ok(parsed),
+            }
+        }
+        (_, data) => {
+            if let Ok(data) = &data {
+                crate::resource::record_passive_port_body(inner, data.len());
+            }
+            RecvIo::Data(data)
+        }
+    };
+    Some(ClassicTcpRecvResult {
+        io,
+        binary_mode,
+        header,
+    })
+}
+
+impl ClassicTcpRecvResult {
+    pub(crate) fn input_error(inner: &crate::resource::SocketInner, error: std::io::Error) -> Self {
+        use std::sync::atomic::Ordering;
+        Self {
+            io: RecvIo::Data(Err(error)),
+            binary_mode: inner.binary_mode.load(Ordering::Relaxed) != 0,
+            header: inner.header.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Original passive slot and current framing captured before host effects.
 #[doc(hidden)]
 pub struct PreparedClassicTcpReceive {
@@ -3692,11 +3791,10 @@ async fn classic_tcp_receive_io(
 /// Largest `Length` a passive receive accepts; OTP's `TCP_MAX_PACKET_SIZE`.
 const TCP_MAX_PACKET_SIZE: usize = 0x400_0000;
 
-pub(crate) fn prepare_classic_tcp_receive(
+fn validate_classic_tcp_receive(
     socket: &Resource<SocketState>,
-    length: usize,
-    timeout: Option<u64>,
-) -> Result<PreparedClassicTcpReceive, erly_symbols::Atom> {
+    length: Option<usize>,
+) -> Result<(crate::resource::SocketInner, Option<FrameMode>, bool, u32), erly_symbols::Atom> {
     let (inner, packet, binary_mode, header) = socket
         .with_value(|state| {
             let soft = state.soft_opts();
@@ -3716,13 +3814,60 @@ pub(crate) fn prepare_classic_tcp_receive(
         .active_budget
         .load(std::sync::atomic::Ordering::SeqCst)
         != 0
-        || (length > 0 && frame_mode.is_some())
     {
+        return Err(atom_einval());
+    }
+    let length = length.ok_or_else(atom_einval)?;
+    if length > 0 && frame_mode.is_some() {
         return Err(atom_einval());
     }
     if length > TCP_MAX_PACKET_SIZE {
         return Err(erly_symbols::Atom::known("enomem"));
     }
+    Ok((inner, frame_mode, binary_mode, header))
+}
+
+/// Validated canonical RECV data, without a native receive or selection owner.
+#[doc(hidden)]
+pub struct ClassicTcpReceiveRequest {
+    length: usize,
+    timeout: Option<u64>,
+}
+
+impl ClassicTcpReceiveRequest {
+    /// Original requested byte count; zero requests one available packet.
+    #[must_use]
+    pub fn length(&self) -> usize {
+        self.length
+    }
+
+    /// Original timeout, armed by the bank at its actual first attempt.
+    #[must_use]
+    pub fn timeout(&self) -> Option<u64> {
+        self.timeout
+    }
+}
+
+pub(crate) fn prepare_banked_classic_tcp_receive(
+    socket: &Resource<SocketState>,
+    data: &[u8],
+) -> Result<ClassicTcpReceiveRequest, erly_symbols::Atom> {
+    let length = (data.len() == 8)
+        .then(|| u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize);
+    let _ = validate_classic_tcp_receive(socket, length)?;
+    let length = length.expect("validated original RECV width");
+    let timeout = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    let timeout = (timeout != u32::MAX).then_some(u64::from(timeout));
+    Ok(ClassicTcpReceiveRequest { length, timeout })
+}
+
+pub(crate) fn prepare_classic_tcp_receive(
+    socket: &Resource<SocketState>,
+    length: usize,
+    timeout: Option<u64>,
+) -> Result<PreparedClassicTcpReceive, erly_symbols::Atom> {
+    let (inner, frame_mode, binary_mode, header) =
+        validate_classic_tcp_receive(socket, Some(length))?;
     let permit = inner
         .passive_receive
         .acquire()
@@ -5631,5 +5776,152 @@ mod receive_length_tests {
             over.err().map(|atom| atom.as_str().to_owned()),
             Some("enomem".to_owned())
         );
+    }
+}
+
+#[cfg(test)]
+mod banked_receive_tests {
+    use super::*;
+    use crate::classic_tcp_input::{ClassicTcpInput, ClassicTcpInputEvent};
+    use crate::resource::{AcceptedStream, PacketMode, TcpRole};
+    use crate::socket_descriptor::ClassicSocket;
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn banked_receive_frames_original_partial_bytes_and_eof() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let donor = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let socket = ClassicSocket::new(donor.as_raw_fd(), (1, 1)).unwrap();
+        let state = SocketState::new_with_role(
+            AcceptedStream::External(socket),
+            None,
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+            TcpRole::Connected,
+        )
+        .unwrap();
+        let inner = state.clone_inner();
+        *inner.packet_mode.lock().unwrap() = PacketMode::Size(2);
+        inner
+            .binary_mode
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        let resource = Resource::new_unregistered(state);
+        let mut input =
+            ClassicTcpInput::prepare(resource.clone(), tokio::runtime::Handle::current()).unwrap();
+        let request =
+            prepare_banked_classic_tcp_receive(&resource, &[255, 255, 255, 255, 0, 0, 0, 0])
+                .unwrap();
+        assert_eq!(request.length(), 0);
+        input.admit_receive();
+        peer.write_all(&[0, 3, b'a']).unwrap();
+        let ClassicTcpInputEvent::Bytes(count) = tokio::time::timeout(
+            Duration::from_secs(3),
+            std::future::poll_fn(|cx| input.poll_input(cx)),
+        )
+        .await
+        .unwrap() else {
+            panic!("first physical input");
+        };
+        assert!(
+            std::future::poll_fn(|cx| input.poll_passive_result(cx, Some(count), request.length()))
+                .await
+                .is_none()
+        );
+        assert_eq!(&*inner.recv_buf.lock().await, &[0, 3, b'a']);
+        peer.write_all(b"bc").unwrap();
+        let ClassicTcpInputEvent::Bytes(count) = tokio::time::timeout(
+            Duration::from_secs(3),
+            std::future::poll_fn(|cx| input.poll_input(cx)),
+        )
+        .await
+        .unwrap() else {
+            panic!("second physical input");
+        };
+        let result =
+            std::future::poll_fn(|cx| input.poll_passive_result(cx, Some(count), request.length()))
+                .await
+                .unwrap();
+        assert!(matches!(result.io, RecvIo::Data(Ok(ref data)) if data == b"abc"));
+        assert!(inner.recv_buf.lock().await.is_empty());
+        input.finish_receive();
+        input.admit_receive();
+        drop(peer);
+        let ClassicTcpInputEvent::Error(error) = tokio::time::timeout(
+            Duration::from_secs(3),
+            std::future::poll_fn(|cx| input.poll_input(cx)),
+        )
+        .await
+        .unwrap() else {
+            panic!("EOF must complete original input");
+        };
+        assert_eq!(classic_error_atom(&error).as_str(), "closed");
+    }
+
+    #[tokio::test]
+    async fn banked_validation_preserves_role_and_original_selection() {
+        let old = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let donor = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let socket = ClassicSocket::new(old.as_raw_fd(), (1, 1)).unwrap();
+        let state = SocketState::new_with_role(
+            AcceptedStream::External(socket.clone()),
+            None,
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+            TcpRole::Listening,
+        )
+        .unwrap();
+        let inner = state.clone_inner();
+        let resource = Resource::new_unregistered(state);
+        assert_eq!(
+            prepare_banked_classic_tcp_receive(&resource, &[])
+                .err()
+                .unwrap()
+                .as_str(),
+            "enotconn"
+        );
+        let mut input =
+            ClassicTcpInput::prepare(resource.clone(), tokio::runtime::Handle::current()).unwrap();
+        input.admit_accept().unwrap();
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(input.poll_input(cx).is_pending()))
+                .await
+        );
+        {
+            let mut role = inner.role.lock().unwrap();
+            socket.replace(donor.as_raw_fd(), (1, 1)).unwrap();
+            *role = TcpRole::Connected;
+        }
+        assert_eq!(
+            prepare_banked_classic_tcp_receive(&resource, &[])
+                .err()
+                .unwrap()
+                .as_str(),
+            "einval"
+        );
+        let _request =
+            prepare_banked_classic_tcp_receive(&resource, &[255, 255, 255, 255, 0, 0, 0, 0])
+                .unwrap();
+        peer.write_all(b"current").unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                std::future::poll_fn(|cx| input.poll_input(cx))
+            )
+            .await
+            .is_err()
+        );
+        let _ready = std::net::TcpStream::connect(old.local_addr().unwrap()).unwrap();
+        let ClassicTcpInputEvent::Bytes(count) = tokio::time::timeout(
+            Duration::from_secs(3),
+            std::future::poll_fn(|cx| input.poll_input(cx)),
+        )
+        .await
+        .unwrap() else {
+            panic!("original selected event reads current descriptor");
+        };
+        assert_eq!(input.bytes(count), b"current");
     }
 }

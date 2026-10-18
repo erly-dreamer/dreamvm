@@ -157,7 +157,7 @@ pub(crate) fn try_buffered_frame(inner: &SocketInner, mode: &FrameMode) -> Optio
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum FrameError {
+pub(crate) enum FrameError {
     PacketTooLarge,
 }
 
@@ -166,7 +166,7 @@ pub(super) enum FrameError {
 /// The limit is checked from the framing header before the body is buffered.
 /// That is both the inet-driver behavior and an important allocation bound:
 /// a peer cannot make DREAM retain gigabytes merely by declaring a huge frame.
-pub(super) fn try_extract_frame_limited(
+pub(crate) fn try_extract_frame_limited(
     buf: &mut Vec<u8>,
     mode: &FrameMode,
     delim: u8,

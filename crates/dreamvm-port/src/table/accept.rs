@@ -28,11 +28,12 @@ pub struct PendingClassicAsyncAccept {
 pub(super) enum ClassicAsyncAcceptState {
     Pending(dreamvm_bif_inet::ClassicTcpAcceptRequest),
     Ready(Result<dreamvm_bif_inet::PreparedClassicBirth, dreamvm_bif_inet::ClassicBirthFailure>),
+    TcpReceive(dreamvm_bif_inet::ClassicTcpRecvResult),
 }
 
 // Deadline data stays with the original request. The bank owns the descriptor's
 // single driver alarm; a role change does not create another timer.
-enum ClassicAcceptDeadline {
+pub(super) enum ClassicAcceptDeadline {
     Infinite,
     Unarmed(u64),
     Armed(tokio::time::Instant),
@@ -46,13 +47,13 @@ enum ClassicAcceptQueue {
 }
 
 impl ClassicAcceptDeadline {
-    fn arm(&mut self, now: tokio::time::Instant) {
+    pub(super) fn arm(&mut self, now: tokio::time::Instant) {
         if let Self::Unarmed(milliseconds) = self {
             *self = Self::Armed(now + std::time::Duration::from_millis(*milliseconds));
         }
     }
 
-    fn instant(&self) -> Option<tokio::time::Instant> {
+    pub(super) fn instant(&self) -> Option<tokio::time::Instant> {
         match self {
             Self::Armed(instant) => Some(*instant),
             Self::Infinite | Self::Unarmed(_) => None,
@@ -140,8 +141,11 @@ impl PendingClassicAsyncAccept {
     #[doc(hidden)]
     #[must_use]
     pub fn is_nominated(&self) -> bool {
-        matches!(self.state, ClassicAsyncAcceptState::Ready(_))
-            || self.wake.nominated.load(Ordering::Acquire)
+        self.is_complete() || self.wake.nominated.load(Ordering::Acquire)
+    }
+
+    fn is_complete(&self) -> bool {
+        !matches!(self.state, ClassicAsyncAcceptState::Pending(_))
     }
 
     /// Borrow the original reference and listener for inet_async publication.
@@ -160,7 +164,7 @@ impl PendingClassicAsyncAccept {
         &Result<dreamvm_bif_inet::PreparedClassicBirth, dreamvm_bif_inet::ClassicBirthFailure>,
     > {
         match &self.state {
-            ClassicAsyncAcceptState::Pending(_) => None,
+            ClassicAsyncAcceptState::Pending(_) | ClassicAsyncAcceptState::TcpReceive(_) => None,
             ClassicAsyncAcceptState::Ready(result) => Some(result),
         }
     }
@@ -464,9 +468,15 @@ pub(super) struct ClassicPortOperations {
 }
 
 impl ClassicPortOperations {
+    pub(super) fn single_accept_pending(&self) -> bool {
+        self.operations.iter().any(|operation| {
+            operation.queue == ClassicAcceptQueue::Single && !operation.is_complete()
+        })
+    }
+
     fn accept_caller_cancelled(&self, operation: &PendingClassicAsyncAccept) -> bool {
         !operation.caller_is_live()
-            && (operation.ready().is_some()
+            && (operation.is_complete()
                 || self.tcp_input.as_ref().is_some_and(|input| {
                     matches!(
                         input.current_role(),
@@ -478,12 +488,18 @@ impl ClassicPortOperations {
 
     fn rearm_tcp_alarm(
         operations: &[PendingClassicAsyncAccept],
+        io: &[PendingClassicAsyncIo],
         alarm: &mut Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
     ) {
         let next = operations
             .iter()
-            .filter(|operation| operation.ready().is_none())
+            .filter(|operation| !operation.is_complete())
             .filter_map(|operation| operation.deadline.instant())
+            .chain(io.iter().filter_map(|operation| {
+                operation
+                    .banked_tcp_receive()
+                    .and_then(|(_, deadline)| deadline.instant())
+            }))
             .min();
         match (alarm.as_mut(), next) {
             (Some(alarm), Some(next)) => alarm.as_mut().reset(next),
@@ -539,6 +555,7 @@ impl PreparedClassicOperationWork {
         }
         ClassicPortOperations::rearm_tcp_alarm(
             &self.operations.operations,
+            &self.operations.io,
             &mut self.operations.tcp_alarm,
         );
         Some(cancelled)
@@ -558,7 +575,13 @@ impl PreparedClassicOperationWork {
             .operations
             .iter()
             .position(|op| op.is_nominated());
-        if selected.is_some_and(|index| self.operations.operations[index].ready().is_some()) {
+        if self
+            .operations
+            .io
+            .first()
+            .is_some_and(PendingClassicAsyncIo::banked_tcp_receive_complete)
+            || selected.is_some_and(|index| self.operations.operations[index].is_complete())
+        {
             return true;
         }
         let wake = Arc::clone(
@@ -585,7 +608,57 @@ impl PreparedClassicOperationWork {
             .tcp_input
             .as_mut()
             .expect("original input lender");
-        if self.operations.tcp_input_event.is_none() {
+        let receive_length = self.operations.io.first().and_then(|operation| {
+            operation
+                .banked_tcp_receive()
+                .map(|(request, _)| request.length())
+        });
+        let single_accept = self.operations.operations.iter().position(|operation| {
+            operation.queue == ClassicAcceptQueue::Single && !operation.is_complete()
+        });
+        let passive_length = receive_length.or(single_accept.map(|_| 0));
+        let mut framing_pending = false;
+        if let Some(length) = passive_length
+            && input.current_role() == TcpRole::Connected
+            && input.is_passive()
+        {
+            let bytes = match self.operations.tcp_input_event.as_ref() {
+                Some(ClassicTcpInputEvent::Bytes(bytes)) => Some(*bytes),
+                None => None,
+                _ => None,
+            };
+            if bytes.is_some() || self.operations.tcp_input_event.is_none() {
+                match input.poll_passive_result(&mut context, bytes, length) {
+                    Poll::Pending => framing_pending = true,
+                    Poll::Ready(result) => {
+                        if bytes.is_some() {
+                            self.operations.tcp_input_event = None;
+                        }
+                        if let Some(result) = result {
+                            if receive_length.is_some() {
+                                self.operations
+                                    .io
+                                    .first_mut()
+                                    .expect("original receive")
+                                    .complete_banked_tcp_receive(result);
+                            } else {
+                                self.operations.operations
+                                    [single_accept.expect("original single accept")]
+                                .state = ClassicAsyncAcceptState::TcpReceive(result);
+                            }
+                            input.finish_receive();
+                            ClassicPortOperations::rearm_tcp_alarm(
+                                &self.operations.operations,
+                                &self.operations.io,
+                                &mut self.operations.tcp_alarm,
+                            );
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if !framing_pending && self.operations.tcp_input_event.is_none() {
             if let Poll::Ready(event) = input.poll_input(&mut context) {
                 self.operations.tcp_input_event = Some(event);
             }
@@ -615,11 +688,27 @@ impl PreparedClassicOperationWork {
                 input.finish_accept(remaining_multi);
                 ClassicPortOperations::rearm_tcp_alarm(
                     &self.operations.operations,
+                    &self.operations.io,
                     &mut self.operations.tcp_alarm,
                 );
                 return true;
             }
             Some(ClassicTcpInputEvent::Error(error)) => {
+                if receive_length.is_some() {
+                    let result = input.passive_error(error);
+                    self.operations
+                        .io
+                        .first_mut()
+                        .expect("original receive")
+                        .complete_banked_tcp_receive(result);
+                    input.finish_receive();
+                    ClassicPortOperations::rearm_tcp_alarm(
+                        &self.operations.operations,
+                        &self.operations.io,
+                        &mut self.operations.tcp_alarm,
+                    );
+                    return true;
+                }
                 let Some(index) = selected else {
                     return false;
                 };
@@ -632,6 +721,7 @@ impl PreparedClassicOperationWork {
                 input.finish_accept(remaining_multi);
                 ClassicPortOperations::rearm_tcp_alarm(
                     &self.operations.operations,
+                    &self.operations.io,
                     &mut self.operations.tcp_alarm,
                 );
                 return true;
@@ -649,10 +739,49 @@ impl PreparedClassicOperationWork {
                 // Active delivery does not consume a token. Its ready input
                 // must not postpone the same descriptor's already-due alarm.
             }
-            Some(event @ ClassicTcpInputEvent::Bytes(_)) => {
-                // The same completed input is retained until the bank's byte
-                // consumer selects active publication or its original token.
-                self.operations.tcp_input_event = Some(event);
+            Some(ClassicTcpInputEvent::Bytes(bytes)) => {
+                // A complete frame wins over a due timeout in this same input
+                // attempt. Pending buffer admission retains these exact bytes.
+                if let Some(length) = passive_length {
+                    match input.poll_passive_result(&mut context, Some(bytes), length) {
+                        Poll::Ready(Some(result)) => {
+                            if receive_length.is_some() {
+                                self.operations
+                                    .io
+                                    .first_mut()
+                                    .expect("original receive")
+                                    .complete_banked_tcp_receive(result);
+                            } else {
+                                self.operations.operations
+                                    [single_accept.expect("original single accept")]
+                                .state = ClassicAsyncAcceptState::TcpReceive(result);
+                            }
+                            input.finish_receive();
+                            ClassicPortOperations::rearm_tcp_alarm(
+                                &self.operations.operations,
+                                &self.operations.io,
+                                &mut self.operations.tcp_alarm,
+                            );
+                            return true;
+                        }
+                        Poll::Ready(None) => {}
+                        Poll::Pending => {
+                            self.operations.tcp_input_event =
+                                Some(ClassicTcpInputEvent::Bytes(bytes))
+                        }
+                    }
+                } else {
+                    self.operations.tcp_input_event = Some(ClassicTcpInputEvent::Bytes(bytes));
+                }
+                if passive_length.is_some() {
+                    let wake = self
+                        .operations
+                        .tcp_wake
+                        .as_ref()
+                        .expect("original input wake");
+                    wake.nominated.store(true, Ordering::Release);
+                    wake.notify.notify_one();
+                }
             }
             None => {}
         }
@@ -665,9 +794,21 @@ impl PreparedClassicOperationWork {
                 operation.deadline.arm(now);
                 ClassicPortOperations::rearm_tcp_alarm(
                     &self.operations.operations,
+                    &self.operations.io,
                     &mut self.operations.tcp_alarm,
                 );
             }
+        }
+        if !input.admission_pending()
+            && self.operations.io.first_mut().is_some_and(|operation| {
+                operation.arm_banked_tcp_receive(tokio::time::Instant::now())
+            })
+        {
+            ClassicPortOperations::rearm_tcp_alarm(
+                &self.operations.operations,
+                &self.operations.io,
+                &mut self.operations.tcp_alarm,
+            );
         }
         let expired = self
             .operations
@@ -703,6 +844,38 @@ impl PreparedClassicOperationWork {
                 (operation.deadline.instant(), std::cmp::Reverse(*index))
             })
             .map(|(index, _)| index);
+        if role == TcpRole::Connected
+            && self
+                .operations
+                .io
+                .first()
+                .and_then(|operation| operation.banked_tcp_receive())
+                .and_then(|(_, deadline)| deadline.instant())
+                .is_some_and(|deadline| {
+                    deadline <= now
+                        && expired_request.is_none_or(|index| {
+                            self.operations.operations[index]
+                                .deadline
+                                .instant()
+                                .is_some_and(|accept_deadline| deadline <= accept_deadline)
+                        })
+                })
+        {
+            let result =
+                input.passive_error(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"));
+            self.operations
+                .io
+                .first_mut()
+                .expect("original receive")
+                .complete_banked_tcp_receive(result);
+            input.finish_receive();
+            ClassicPortOperations::rearm_tcp_alarm(
+                &self.operations.operations,
+                &self.operations.io,
+                &mut self.operations.tcp_alarm,
+            );
+            return true;
+        }
         let Some(index) = expired_request else {
             // tcp_inet_timeout consumes an alarm in Open/Listening without
             // fabricating a timeout for its retained original async token.
@@ -720,6 +893,7 @@ impl PreparedClassicOperationWork {
         }
         ClassicPortOperations::rearm_tcp_alarm(
             &self.operations.operations,
+            &self.operations.io,
             &mut self.operations.tcp_alarm,
         );
         true
@@ -1802,7 +1976,11 @@ impl PortTable {
         accepts.operations.push(operation);
         {
             let _runtime = runtime.enter();
-            ClassicPortOperations::rearm_tcp_alarm(&accepts.operations, &mut accepts.tcp_alarm);
+            ClassicPortOperations::rearm_tcp_alarm(
+                &accepts.operations,
+                &accepts.io,
+                &mut accepts.tcp_alarm,
+            );
         }
         {
             self.installed_classic_accepts += 1;
@@ -1877,18 +2055,50 @@ impl PortTable {
     /// # Panics
     /// Panics if the cohort belongs to another Home.
     #[doc(hidden)]
-    pub fn stage_classic_operation_accept(&mut self, work: &mut PreparedClassicOperationWork) {
+    pub fn stage_classic_operation_accept(
+        &mut self,
+        work: &mut PreparedClassicOperationWork,
+    ) -> Option<PendingClassicAsyncAccept> {
         assert!(
             Arc::ptr_eq(&self.data_notify, &work.table),
             "the original cohort stages in its admitted Home"
         );
+        if work
+            .operations
+            .io
+            .first()
+            .is_some_and(PendingClassicAsyncIo::banked_tcp_receive_complete)
+        {
+            let operation = work.operations.io.pop().expect("same original receive");
+            self.stage_classic_async_io_ready(operation);
+            return None;
+        }
         if let Some(index) = work
             .operations
             .operations
             .iter()
-            .position(|operation| operation.ready().is_some())
+            .position(PendingClassicAsyncAccept::is_complete)
         {
-            let operation = work.operations.operations.remove(index);
+            let mut operation = work.operations.operations.remove(index);
+            if matches!(operation.state, ClassicAsyncAcceptState::TcpReceive(_)) {
+                let state = std::mem::replace(
+                    &mut operation.state,
+                    ClassicAsyncAcceptState::Ready(Err(
+                        dreamvm_bif_inet::ClassicBirthFailure::Error(erly_symbols::Atom::known(
+                            "closed",
+                        )),
+                    )),
+                );
+                let ClassicAsyncAcceptState::TcpReceive(result) = state else {
+                    unreachable!("same passive terminal")
+                };
+                operation
+                    .rollback(self)
+                    .expect("passive completion rolls back original unused child");
+                let terminal = operation.take_tcp_receive_completion(result);
+                self.stage_classic_async_io_ready(terminal);
+                return Some(operation);
+            }
             work.operations.reserved.fetch_add(1, Ordering::AcqRel);
             self.stage_classic_async_accept_ready(PreparedClassicAsyncAcceptWork {
                 slot: PreparedClassicAsyncAcceptSlot {
@@ -1900,6 +2110,7 @@ impl PortTable {
                 operation,
             });
         }
+        None
     }
 
     /// Restore the same cohort, including its reserved capacities and timers.

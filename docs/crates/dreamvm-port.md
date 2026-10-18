@@ -18,11 +18,20 @@ One first-eligible request is cancelled or completed per Home turn. Multi
 admission retains the original armed deadline when promoting a single accept;
 current role governs timer dispatch rather than the request's birth role.
 
-The current-role byte event is retained in the same bank pending its active
-publication or original passive-token consumer. That consumer, full single and
-multi timeout/caller-exit/close dispatch, active first-selection admission and
-output role gating remain unfinished. This checkpoint does not qualify the
-complete FDOPEN role boundary or replace its real differential obligations.
+Canonical TCP RECV validates the current role, active mode, request width,
+packet length and size before testing its original single async slot. Its
+accepted IO record retains request data and deadline in the same bank, without
+a native passive permit or independent read future. The bank's original lender
+frames completed bytes in the existing receive buffer. Passive completion of a
+retained single ACCEPT rolls back its unused child admission and moves the
+original reference, lifecycle and completion credit into the existing TCP
+receive terminal carrier. Active input leaves that token intact. Native
+Resource and datagram receive providers retain their separate actual owners.
+
+Full role-dependent timeout/caller-exit/close dispatch, active first-selection
+admission and output role gating remain unfinished. The new passive bank
+consumer still requires the original full lifecycle differential. This
+checkpoint does not qualify the complete FDOPEN role boundary.
 Native Resource listen and accept bodies remain separate current consumers.
 Linked setup promotion prepares that same bank input before replacing its
 original row. If input preparation refuses, the existing setup receipt retains
