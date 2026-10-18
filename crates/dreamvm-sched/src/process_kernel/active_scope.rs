@@ -1,0 +1,4 @@
+//! The active BEAM slot facade (ActiveBeamKernelResidentScope), split by concern.
+
+#[cfg(feature = "beam")]
+mod nif;
