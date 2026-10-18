@@ -9694,11 +9694,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
 
             let deferred_saved_call_refresh = self.process.saved_call_refresh_pending;
-            let consumed_native_debit = self.process.consume_native_instruction_debit(
-                ip,
-                self.cur_module.owner(),
-                deferred_saved_call_refresh,
-            );
+            // The retirement record is a large by-value struct. With no native
+            // call state published there is nothing to retire, so skip building
+            // and moving it on every instruction.
+            let consumed_native_debit = self.process.has_native_call_state().then(|| {
+                self.process.consume_native_instruction_debit(
+                    ip,
+                    self.cur_module.owner(),
+                    deferred_saved_call_refresh,
+                )
+            });
             match self.dispatch_instr(
                 instr,
                 &module_arc,
@@ -9728,8 +9733,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // This original call/receive checkpoint has not executed
                     // its body or admitted history/trace work. Its replay pays
                     // the sole opcode charge, as with other pre-body service.
-                    let restored =
-                        consumed_native_debit.restore(self.process, ip, self.cur_module.owner());
+                    let restored = consumed_native_debit.is_none_or(|consumed| {
+                        consumed.restore(self.process, ip, self.cur_module.owner())
+                    });
                     assert!(
                         restored,
                         "a pre-body checkpoint retains its original native debit"

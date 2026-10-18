@@ -2222,6 +2222,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             self.native_local_call.active = None;
         }
     }
+    /// Whether any native local-call state is published, so a per-instruction
+    /// debit retirement could have something to consume.
+    pub(super) fn has_native_call_state(&self) -> bool {
+        self.native_local_call.active.is_some() || self.native_local_call.pending_external.is_some()
+    }
     pub(super) fn consume_native_instruction_debit(
         &mut self,
         ip: usize,
