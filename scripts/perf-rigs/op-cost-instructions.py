@@ -29,6 +29,10 @@ KINDS = [
     ("member8", 50_000), ("binpart", 50_000), ("atom_to_list", 50_000),
     ("ets_lookup", 20_000), ("phash2", 20_000), ("spawn_proc", 500),
     ("send_self", 5_000),
+    ("is_key_hamt_lit", 50_000), ("is_key_hamt_res", 50_000),
+    ("is_key_flat_res", 50_000), ("get_hamt_res", 50_000),
+    ("match_hamt_res", 50_000), ("absent_hamt_res", 50_000),
+    ("eq_compound", 50_000), ("eq_deep", 50_000), ("sets_is_element", 50_000),
 ]
 
 

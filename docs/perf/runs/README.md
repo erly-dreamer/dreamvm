@@ -17,6 +17,7 @@ in [`../experiments/`](../experiments/README.md).
 ### 2026-10
 
 - [Remote call cache and plain-site shortcuts, 2026-10-18](remote-call-cache-2026-10-18.md)
+- [Inline map queries and compound exact equality, 2026-10-18](inline-map-query-2026-10-18.md)
 
 - [Per-instruction large copies and X-register clearing, 2026-10-18](dispatch-copies-and-x-register-clearing-2026-10-18.md)
 

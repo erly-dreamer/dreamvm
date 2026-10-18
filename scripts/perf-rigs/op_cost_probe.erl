@@ -30,7 +30,16 @@ go(atom_to_list,N) -> al(N,[]);
 go(ets_lookup,N) -> T=ets:new(t,[set]), ets:insert(T,{k,1}), et(N,T,[]);
 go(phash2,N) -> ph(N,0);
 go(spawn_proc,N) -> sp(N);
-go(send_self,N) -> ss(N).
+go(send_self,N) -> ss(N);
+go(is_key_hamt_lit,N) -> {_,H}=mq(), ikl(N,H,0);
+go(is_key_hamt_res,N) -> {K,H}=mq(), ikr(N,K,H,0);
+go(is_key_flat_res,N) -> {K,_}=mq(), ikr(N,K,#{a=>1,K=>2,b=>3},0);
+go(get_hamt_res,N) -> {K,H}=mq(), gr(N,K,H,0);
+go(match_hamt_res,N) -> {K,H}=mq(), mr(N,K,H,0);
+go(absent_hamt_res,N) -> {_,H}=mq(), ikr(N,{v,{id(4),a}},H,0);
+go(eq_compound,N) -> eqc(N,mk(3,a),mk(3,a),0);
+go(eq_deep,N) -> eqc(N,{mk(1,2),{mk(2,3),mk(4,5)}},{mk(1,2),{mk(2,3),mk(4,5)}},0);
+go(sets_is_element,N) -> {K,_}=mq(), S=sets:from_list([{k,I}||I<-lists:seq(1,64)]++[K],[{version,2}]), se2(N,K,S,0).
 add(0,A)->A; add(N,A)->add(N-1,A+1).
 el(0,_,A)->A; el(N,T,_)->el(N-1,T,element(2,T)).
 se(0,_,A)->A; se(N,T,_)->se(N-1,T,setelement(2,T,x)).
@@ -78,3 +87,11 @@ par(N,W,K) ->
     Pids = [spawn(fun() -> trav(N div W,K), Me ! {Ref,self()} end) || _ <- lists:seq(1,W)],
     [receive {Ref,P} -> ok end || P <- Pids],
     ok.
+mq() -> K={v,{id(3),a}}, {K,maps:from_list([{{k,I},I}||I<-lists:seq(1,64)]++[{K,1}])}.
+mk(X,Y) -> {v,{id(X),Y,[X,Y]}}.
+ikl(0,_,A)->A; ikl(N,H,_)->ikl(N-1,H,maps:is_key({v,{3,a}},H)).
+ikr(0,_,_,A)->A; ikr(N,K,H,_)->ikr(N-1,K,H,maps:is_key(K,H)).
+gr(0,_,_,A)->A; gr(N,K,H,_)->gr(N-1,K,H,maps:get(K,H)).
+mr(0,_,_,A)->A; mr(N,K,H,_)->mr(N-1,K,H,case H of #{K:=V}->V end).
+eqc(0,_,_,A)->A; eqc(N,X,Y,_)->eqc(N-1,X,Y,X=:=Y).
+se2(0,_,_,A)->A; se2(N,K,S,_)->se2(N-1,K,S,sets:is_element(K,S)).
