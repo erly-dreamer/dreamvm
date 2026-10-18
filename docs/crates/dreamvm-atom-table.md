@@ -43,6 +43,8 @@ The useful entry points are:
 - `existing` and `existing_latin1` are read-only predicates for
   `list_to_existing_atom/1` and `binary_to_existing_atom/{1,2}`. They never
   create an atom.
+- `contains_existing(name)` performs the same read-only VM-local lookup when a
+  caller needs only presence and not the owned `AtomIndex`.
 - `by_name` and `by_index` convert between an admitted name and its packed
   identity. `by_index` rejects identities that were not admitted by this VM or
   whose packed fields do not match the process registry.

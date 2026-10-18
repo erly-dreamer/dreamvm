@@ -61240,7 +61240,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         Ok(match admission {
             dreamvm_error::YieldingEtfAdmission::ExistingOnly
             | dreamvm_error::YieldingEtfAdmission::ActiveOnly => {
-                table.existing(atom.as_str()).is_some()
+                table.contains_existing(atom.as_str())
             }
             dreamvm_error::YieldingEtfAdmission::Admit => table.intern(atom.as_str()).is_ok(),
         })

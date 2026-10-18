@@ -540,6 +540,20 @@ impl AtomTable {
         self.by_name(name)
     }
 
+    /// Check whether `name` is already present without cloning its identity.
+    ///
+    /// This is the boolean counterpart to [`existing`](Self::existing) for
+    /// callers that do not need the admitted [`AtomIndex`]. It preserves the
+    /// same 255-codepoint early return and VM-local shard lookup, and never
+    /// inserts a missing name.
+    pub fn contains_existing(&self, name: &str) -> bool {
+        if name.chars().count() > 255 {
+            return false;
+        }
+        let shard_id = shard_id_for(name);
+        self.shards[shard_id].read().by_name.contains_key(name)
+    }
+
     /// Latin-1 existence predicate -- the [`existing`](Self::existing)
     /// counterpart to [`intern_latin1`](Self::intern_latin1).
     ///
