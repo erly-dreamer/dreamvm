@@ -36,6 +36,7 @@ fn compare(entry: &str, enabled: bool) {
                 | "file_fallback_shape"
                 | "bif_prebody_shape"
                 | "process_prebody_shape"
+                | "unauthored_shape"
         ) {
             "2"
         } else {
@@ -58,6 +59,7 @@ fn compare(entry: &str, enabled: bool) {
     );
     assert_eq!(stock.code(), 0, "pinned inspection: {}", stock.combined());
     let pinned_producer = match entry {
+        "unauthored_shape" => Some("unauthored=context_preserved\nunauthored_exit=killed\n"),
         "process_prebody_shape" => {
             Some("process_prebody=consistent_context\nprocess_prebody_exit=killed\n")
         }
@@ -135,12 +137,24 @@ producer_exit=killed
         actual.combined()
     );
     assert_eq!(actual.code(), 0, "DREAM inspection: {}", actual.combined());
-    assert_eq!(
-        actual.stdout,
-        stock.stdout,
-        "DREAM inspection: {}",
-        actual.combined()
-    );
+    if entry == "unauthored_shape" {
+        // This is regression containment, not a parity exception: the exact
+        // missing context remains an open gap. Refusal must leave this same
+        // suspended target and its original register/stack roots intact.
+        assert_eq!(
+            actual.stdout,
+            "unauthored=context_unavailable_target_preserved\nunauthored_exit=killed\n",
+            "DREAM context refusal: {}",
+            actual.combined()
+        );
+    } else {
+        assert_eq!(
+            actual.stdout,
+            stock.stdout,
+            "DREAM inspection: {}",
+            actual.combined()
+        );
+    }
 }
 
 #[test]
@@ -196,4 +210,9 @@ fn canonical_bif_prebody_keeps_the_caller_frame_and_actual_arguments() {
 #[test]
 fn process_bif_prebody_keeps_the_caller_frame_and_original_bank() {
     compare("process_prebody_shape", true);
+}
+
+#[test]
+fn unauthored_query_refusal_keeps_the_same_target_suspended_and_alive() {
+    compare("unauthored_shape", true);
 }

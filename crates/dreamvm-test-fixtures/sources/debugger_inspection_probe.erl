@@ -1,5 +1,5 @@
 -module(debugger_inspection_probe).
--export([main/0, disabled/0, outer/1, inner/1, hibernate/0, finish/2, flat_sizes/0, flat_thresholds/0, hibernate_value/1, spinning_context/0, spinning_shape/0, spinning/1, spin/2, inspect_spinning/1, native_spin/2, inspect_native_spinning/1, producer_context/1, producer_start/1, external_spin/2, fun_spin/3, apply_spin/4, external_shape/0, fun_shape/0, apply_shape/0, mixed_context/0, mixed_shape/0, mixed_start/0, mixed_left/2, mixed_right/3, recursive_external/0, inspect_external_spinning/1, file_fallback_context/0, file_fallback_shape/0, bif_prebody_context/0, bif_prebody_shape/0, process_prebody_context/0, process_prebody_shape/0, unauthored_context/0, unauthored_start/0, unauthored_spin/3, process_prebody_start/0, process_prebody_spin/2, bif_prebody_start/0, bif_prebody_spin/2, file_fallback_start/0, file_fallback_spin/2]).
+-export([main/0, disabled/0, outer/1, inner/1, hibernate/0, finish/2, flat_sizes/0, flat_thresholds/0, hibernate_value/1, spinning_context/0, spinning_shape/0, spinning/1, spin/2, inspect_spinning/1, native_spin/2, inspect_native_spinning/1, producer_context/1, producer_start/1, external_spin/2, fun_spin/3, apply_spin/4, external_shape/0, fun_shape/0, apply_shape/0, mixed_context/0, mixed_shape/0, mixed_start/0, mixed_left/2, mixed_right/3, recursive_external/0, inspect_external_spinning/1, file_fallback_context/0, file_fallback_shape/0, bif_prebody_context/0, bif_prebody_shape/0, process_prebody_context/0, process_prebody_shape/0, unauthored_context/0, unauthored_shape/0, unauthored_start/0, unauthored_spin/3, process_prebody_start/0, process_prebody_spin/2, bif_prebody_start/0, bif_prebody_spin/2, file_fallback_start/0, file_fallback_spin/2]).
 -compile(nowarn_deprecated_catch).
 
 %% Ordinary suspension, not debugger registration or a breakpoint, grants
@@ -702,7 +702,7 @@ print_process_prebody(shape, {current_function, Current}, Count, Registers, Fram
 
 
 %% An unauthored stop must refuse the query without retiring its target.
-unauthored_context() ->
+unauthored_context(Mode) ->
     register(?MODULE, self()),
     0 = process_flag(scheduler, 1),
     Pid = spawn_opt(?MODULE, unauthored_start, [], [{scheduler, 2}]),
@@ -727,7 +727,7 @@ unauthored_context() ->
     end,
     Frames = result(fun() -> erl_debugger:stack_frames(Pid, 100) end),
     Frames = result(fun() -> erl_debugger:stack_frames(Pid, 100) end),
-    io:format("unauthored_raw=~0tp~n", [{Current, Count, Again, Registers, Frames, Alive, Status}]),
+    print_unauthored(Mode, Current, Count, Again, Registers, Frames, Alive, Status),
     exit(Pid, kill),
     receive
         {'DOWN', Ref, process, Pid, Reason} ->
@@ -756,3 +756,31 @@ unauthored_start() ->
 unauthored_spin(Name, Marker, Count) ->
     erlang = erlang:list_to_existing_atom(Name),
     unauthored_spin(Name, Marker, Count + 1).
+
+unauthored_context() -> unauthored_context(raw).
+unauthored_shape() -> unauthored_context(shape).
+
+print_unauthored(raw, Current, Count, Again, Registers, Frames, Alive, Status) ->
+    io:format("unauthored_raw=~0tp~n", [{Current, Count, Again, Registers, Frames, Alive, Status}]);
+print_unauthored(shape, {current_function, Current}, Count, Again, Registers, Frames,
+                 true, {status, suspended}) ->
+    true = lists:all(fun({_, _, Info}) -> map_size(Info) =:= 2 end, Frames),
+    Caller = {?MODULE, unauthored_spin, 3},
+    {State, Counter} = case {Current, Count, Again, Registers, frame_shape(Frames)} of
+        {Caller, 3, 3, [{value, "erlang"}, {value, -7}, {value, C}],
+         [{1, [{function, Caller}, {line, 756}], #{code := {opaque, 1}, slots := []}},
+          {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}]} ->
+            {context_preserved, C};
+        {{erlang, list_to_existing_atom, 1}, 1, 1, [{value, "erlang"}],
+         [{1, [{function, Caller}, {line, 757}],
+           #{code := {opaque, 1}, slots := [{value, C}, {value, -7}, {value, "erlang"}]}},
+          {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}]} ->
+            {context_preserved, C};
+        {Caller, {error, system_limit}, {error, system_limit}, {error, system_limit},
+         [{1, [{function, Caller}, {line, 757}],
+           #{code := {opaque, 1}, slots := [{value, C}, {value, -7}, {value, "erlang"}]}},
+          {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}]} ->
+            {context_unavailable_target_preserved, C}
+    end,
+    true = is_integer(Counter) andalso Counter >= 0,
+    io:format("unauthored=~p~n", [State]).
