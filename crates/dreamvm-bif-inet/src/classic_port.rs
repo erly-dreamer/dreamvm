@@ -333,6 +333,27 @@ impl ClassicPortResource {
         std::sync::Arc::clone(&self.deliveries)
     }
 
+    /// Retain the original canonical allocation's reply and publication routes.
+    #[doc(hidden)]
+    #[must_use]
+    #[allow(
+        clippy::type_complexity,
+        reason = "these are the original independent registry, monitor and delivery capabilities"
+    )]
+    pub fn io_reply_routes(
+        &self,
+    ) -> (
+        crate::ClassicBirthRegistry,
+        std::sync::Arc<crate::monitor::InetMonitorRegistry>,
+        std::sync::Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+    ) {
+        (
+            self.route.clone(),
+            self.monitors.clone(),
+            self.deliveries.clone(),
+        )
+    }
+
     /// Prepare accept using this original typed listener and its captured VM routes.
     /// No derived registry or executing-provider TLS is used for the Home callback.
     #[doc(hidden)]

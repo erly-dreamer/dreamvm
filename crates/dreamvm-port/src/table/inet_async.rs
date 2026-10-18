@@ -12,6 +12,10 @@ pub(super) enum ClassicIoWait {
         request: dreamvm_bif_inet::ClassicTcpReceiveRequest,
         deadline: accept::ClassicAcceptDeadline,
     },
+    BankedTcpConnect {
+        request: dreamvm_bif_inet::ClassicTcpConnectRequest,
+        deadline: accept::ClassicAcceptDeadline,
+    },
     Connect(Pin<Box<dyn Future<Output = InetDriverConnectOutcome> + Send>>),
     Receive(Pin<Box<dyn Future<Output = ClassicIoOutcome> + Send>>),
 }
@@ -21,7 +25,7 @@ impl Future for ClassicIoWait {
 
     fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
         match self.get_mut() {
-            Self::BankedTcpReceive { .. } => {
+            Self::BankedTcpReceive { .. } | Self::BankedTcpConnect { .. } => {
                 unreachable!("canonical TCP input is polled by its original bank")
             }
             Self::Connect(future) => future.as_mut().poll(cx).map(ClassicIoOutcome::Connect),
@@ -115,6 +119,52 @@ impl PendingClassicAsyncIo {
         }
     }
 
+    pub(super) fn banked_tcp_connect(&self) -> Option<&dreamvm_bif_inet::ClassicTcpConnectRequest> {
+        match self.future.as_ref()? {
+            ClassicIoWait::BankedTcpConnect { request, .. } => Some(request),
+            _ => None,
+        }
+    }
+
+    pub(super) fn banked_tcp_deadline(&self) -> Option<&accept::ClassicAcceptDeadline> {
+        match self.future.as_ref()? {
+            ClassicIoWait::BankedTcpReceive { deadline, .. }
+            | ClassicIoWait::BankedTcpConnect { deadline, .. } => Some(deadline),
+            _ => None,
+        }
+    }
+
+    pub(super) fn banked_tcp_length(&self) -> Option<usize> {
+        match self.future.as_ref()? {
+            ClassicIoWait::BankedTcpReceive { request, .. } => Some(request.length()),
+            ClassicIoWait::BankedTcpConnect { .. } => Some(0),
+            _ => None,
+        }
+    }
+
+    pub(super) fn arm_banked_tcp_connect(&mut self, now: tokio::time::Instant) {
+        if let Some(ClassicIoWait::BankedTcpConnect { deadline, .. }) = self.future.as_mut() {
+            deadline.arm(now);
+        }
+    }
+
+    pub(super) fn complete_banked_tcp_connect(&mut self, result: std::io::Result<()>) {
+        assert!(self.is_banked_tcp(), "same original single TCP token");
+        drop(self.future.take());
+        self.status = Some(result.as_ref().map(|_| ()).map_err(|error| {
+            erly_symbols::Atom::known(
+                error
+                    .raw_os_error()
+                    .and_then(crate::errno::errno_name)
+                    .unwrap_or("eio"),
+            )
+        }));
+        self.outcome = Some(ClassicIoOutcome::Connect(match result {
+            Ok(()) => InetDriverConnectOutcome::Connected,
+            Err(error) => InetDriverConnectOutcome::Failed(error),
+        }));
+    }
+
     pub(super) fn arm_banked_tcp_receive(&mut self, now: tokio::time::Instant) -> bool {
         match self.future.as_mut() {
             Some(ClassicIoWait::BankedTcpReceive { deadline, .. })
@@ -131,30 +181,40 @@ impl PendingClassicAsyncIo {
         &mut self,
         result: dreamvm_bif_inet::ClassicTcpRecvResult,
     ) {
-        assert!(self.is_banked_tcp_receive(), "same original banked receive");
+        assert!(self.is_banked_tcp(), "same original single TCP token");
         drop(self.future.take());
         self.outcome = Some(ClassicIoOutcome::TcpReceive(result));
         self.status = Some(Ok(()));
     }
 
-    pub(super) fn banked_tcp_receive_complete(&self) -> bool {
+    pub(super) fn banked_tcp_complete(&self) -> bool {
         self.future.is_none()
             && self.status.is_some()
-            && matches!(self.outcome, Some(ClassicIoOutcome::TcpReceive(_)))
+            && matches!(
+                self.outcome,
+                Some(ClassicIoOutcome::TcpReceive(_) | ClassicIoOutcome::Connect(_))
+            )
     }
 
     pub(super) fn is_banked_tcp_receive(&self) -> bool {
         matches!(self.future, Some(ClassicIoWait::BankedTcpReceive { .. }))
     }
 
+    pub(super) fn is_banked_tcp(&self) -> bool {
+        matches!(
+            self.future,
+            Some(ClassicIoWait::BankedTcpReceive { .. } | ClassicIoWait::BankedTcpConnect { .. })
+        )
+    }
+
     pub(super) fn is_nominated(&self) -> bool {
-        !self.is_banked_tcp_receive()
+        !self.is_banked_tcp()
             && (self.future.is_none() || self.wake.nominated.load(Ordering::Acquire))
     }
 
     /// Poll only the accepted host operation, never a caller continuation.
     pub fn poll_host(&mut self) -> Poll<()> {
-        if self.is_banked_tcp_receive() {
+        if self.is_banked_tcp() {
             return Poll::Pending;
         }
         let Some(future) = self.future.as_mut() else {
@@ -318,6 +378,9 @@ enum LinkedInetControlAction {
     Reply,
     Open([u8; 3]),
     Connect(dreamvm_bif_inet::InetDriverConnectRequest),
+    BankedConnect {
+        alarm: Option<Pin<Box<tokio::time::Sleep>>>,
+    },
     Receive,
     Setopts(
         DreamPort,
@@ -440,6 +503,79 @@ impl PreparedLinkedInetControl {
                     Err(error) => self.reply.extend_from_slice(
                         SelectedInetBindReply::from_result(Err(error)).as_bytes(),
                     ),
+                }
+                Ok(())
+            }
+            LinkedInetControlAction::BankedConnect { mut alarm } => {
+                let operation = self.operation.as_mut().ok_or(Error::Badarg)?;
+                let Some(ClassicPortSeat::Live {
+                    port,
+                    resource,
+                    accepts: Some(bank),
+                }) = table.classic_ports.get_mut(&self.key)
+                else {
+                    return Err(Error::Badarg);
+                };
+                let reference = operation
+                    .reference
+                    .expect("original prepared CONNECT token");
+                if port != &operation.port
+                    || bank.next_reference != reference
+                    || self.resource.as_ref().is_none_or(|original| {
+                        original.as_ptr() != resource.as_resource_ref().as_ptr()
+                    })
+                    || resource.owner().is_none()
+                {
+                    return Err(Error::Badarg);
+                }
+                if !bank.io.is_empty() || bank.single_accept_pending() {
+                    return Err(Error::SystemLimit);
+                }
+                let _runtime = operation.runtime.enter();
+                let request = operation
+                    .banked_tcp_connect()
+                    .expect("original CONNECT operands");
+                match bank
+                    .tcp_input
+                    .as_mut()
+                    .expect("same TCP lender")
+                    .admit_connect(request)
+                {
+                    Ok(true) => self.reply.push(1),
+                    Ok(false) => {
+                        drop(_runtime);
+                        let now = tokio::time::Instant::now();
+                        operation.arm_banked_tcp_connect(now);
+                        if let Some(alarm) = alarm.as_mut() {
+                            alarm.as_mut().reset(
+                                operation
+                                    .banked_tcp_deadline()
+                                    .and_then(accept::ClassicAcceptDeadline::instant)
+                                    .expect("finite original CONNECT timer"),
+                            );
+                        }
+                        // A finite CONNECT replaces the one driver alarm.
+                        // Infinity leaves any already-armed multi alarm alone.
+                        if alarm.is_some() {
+                            bank.tcp_alarm = alarm;
+                        }
+                        bank.next_reference = bank.next_reference.wrapping_add(1);
+                        bank.io
+                            .push(self.operation.take().expect("same admitted CONNECT"));
+                        bank.tcp_wake
+                            .as_ref()
+                            .expect("original TCP wake")
+                            .nominated
+                            .store(true, Ordering::Release);
+                        table.installed_classic_io += 1;
+                        self.reply.push(1);
+                        self.reply.extend_from_slice(&reference.to_be_bytes());
+                        table.data_notify.notify_one();
+                    }
+                    Err(reason) => {
+                        self.reply.push(0);
+                        self.reply.extend_from_slice(reason.as_str().as_bytes());
+                    }
                 }
                 Ok(())
             }
@@ -677,6 +813,69 @@ impl PreparedLinkedInetControl {
 }
 
 impl PortTable {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "retain each original caller and publication capability at the accepted IO boundary"
+    )]
+    fn prepare_classic_io_operation(
+        &mut self,
+        port: &DreamPort,
+        caller: &DreamPid,
+        reference: u16,
+        directory: Arc<dreamvm_process::PidDirectory>,
+        runtime: tokio::runtime::Handle,
+        registry: dreamvm_bif_inet::ClassicBirthRegistry,
+        monitors: Arc<dreamvm_bif_inet::InetMonitorRegistry>,
+        deliveries: Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+    ) -> Result<PendingClassicAsyncIo, crate::ResidentPortControlError> {
+        use crate::ResidentPortControlError as Error;
+        if !directory.belongs_to_vm(deliveries.identity_domain())
+            || !directory.belongs_to_vm(monitors.identity_domain())
+        {
+            return Err(Error::Badarg);
+        }
+        let generation = directory
+            .directory_generation(caller)
+            .ok_or(Error::Badarg)?;
+        let lifecycle = directory
+            .try_admit_lifecycle()
+            .map_err(|error| match error {
+                dreamvm_process::PidReserveError::Lifecycle(
+                    dreamvm_resources::trace_lifecycle::TraceLifecycleRefusal::Busy,
+                ) => Error::SystemLimit,
+                _ => Error::Badarg,
+            })?;
+        self.reserve_pending_port_delivery_capacity(1)
+            .map_err(|_| Error::SystemLimit)?;
+        self.pending_port_delivery_credits
+            .fetch_add(1, Ordering::AcqRel);
+        Ok(PendingClassicAsyncIo {
+            port: port.clone(),
+            caller: caller.clone(),
+            reference: Some(reference),
+            directory,
+            generation,
+            lifecycle,
+            registry,
+            monitors,
+            deliveries,
+            future: None,
+            outcome: None,
+            status: None,
+            delivery: None,
+            prepared: None,
+            completion_credit: Some(PendingPortDeliveryCredit {
+                reserved: Arc::clone(&self.pending_port_delivery_credits),
+                armed: true,
+            }),
+            runtime,
+            wake: Arc::new(ClassicAsyncAcceptWake {
+                nominated: std::sync::atomic::AtomicBool::new(true),
+                notify: Arc::clone(&self.data_notify),
+            }),
+        })
+    }
+
     /// Admit the original raw SETOPTS prefix before any callback effect.
     #[doc(hidden)]
     pub fn prepare_linked_setopts(
@@ -736,6 +935,83 @@ impl PortTable {
         }))
     }
 
+    fn prepare_banked_tcp_connect_control(
+        &mut self,
+        port: &DreamPort,
+        caller: &DreamPid,
+        data: &[u8],
+        directory: Arc<dreamvm_process::PidDirectory>,
+        runtime: tokio::runtime::Handle,
+    ) -> Result<Option<PreparedLinkedInetControl>, crate::ResidentPortControlError> {
+        use crate::ResidentPortControlError as Error;
+        let key = self.require_local_port(port).map_err(|_| Error::Badarg)?;
+        let Some(ClassicPortSeat::Live {
+            port: actual,
+            resource,
+            accepts: Some(bank),
+        }) = self.classic_ports.get_mut(&key)
+        else {
+            return Ok(None);
+        };
+        if actual != port {
+            return Err(Error::Badarg);
+        }
+        if bank.tcp_input.is_none() {
+            return Ok(None);
+        }
+        let activity = resource
+            .activity_source()
+            .ok_or(Error::Badarg)?
+            .reserve()
+            .map_err(|()| Error::SystemLimit)?;
+        let original_resource = resource.as_resource_ref();
+        let mut reply = Vec::new();
+        reply
+            .try_reserve_exact(32)
+            .map_err(|_| Error::SystemLimit)?;
+        let request = match resource.prepare_banked_tcp_connect(data) {
+            Ok(request) => request,
+            Err(reason) => {
+                reply.push(0);
+                reply.extend_from_slice(reason.as_str().as_bytes());
+                return Ok(Some(PreparedLinkedInetControl::reply(reply, activity)));
+            }
+        };
+        if !bank.io.is_empty() || bank.single_accept_pending() {
+            // This is original bank storage refusal, not an invented driver
+            // ealready reply. OTP ignores enq_async failure on CONNECT and
+            // emits uninitialized token bytes when its single slot is full.
+            return Err(Error::SystemLimit);
+        }
+        bank.io
+            .try_reserve_exact(1)
+            .map_err(|_| Error::SystemLimit)?;
+        let reference = bank.next_reference;
+        let deadline = request.timeout().map_or(
+            accept::ClassicAcceptDeadline::Infinite,
+            accept::ClassicAcceptDeadline::Unarmed,
+        );
+        let alarm = {
+            let _runtime = runtime.enter();
+            request
+                .timeout()
+                .map(|ms| Box::pin(tokio::time::sleep(std::time::Duration::from_millis(ms))))
+        };
+        let (registry, monitors, deliveries) = resource.io_reply_routes();
+        let mut operation = self.prepare_classic_io_operation(
+            port, caller, reference, directory, runtime, registry, monitors, deliveries,
+        )?;
+        operation.future = Some(ClassicIoWait::BankedTcpConnect { request, deadline });
+        Ok(Some(PreparedLinkedInetControl {
+            key,
+            reply,
+            operation: Some(operation),
+            action: LinkedInetControlAction::BankedConnect { alarm },
+            activity,
+            resource: Some(original_resource),
+        }))
+    }
+
     /// Admit a raw linked TCP CONNECT at the descriptor's original Home.
     /// Reply and completion capacity precede the one host effect.
     #[doc(hidden)]
@@ -753,6 +1029,15 @@ impl PortTable {
             || caller.local_parts(&self.identity_domain).is_none()
         {
             return Err(Error::Badarg);
+        }
+        if let Some(prepared) = self.prepare_banked_tcp_connect_control(
+            port,
+            caller,
+            data,
+            Arc::clone(&directory),
+            runtime.clone(),
+        )? {
+            return Ok(Some(prepared));
         }
         let Some((driver, actual, _, pending)) = self.inet_drivers.get(&key) else {
             return Ok(None);
@@ -915,72 +1200,14 @@ impl PortTable {
         let reference = accepts.next_reference;
         let timeout = u32::from_be_bytes(data[..4].try_into().expect("timeout width"));
         let timeout = (timeout != u32::MAX).then_some(u64::from(timeout));
-        let registry = match protocol {
-            dreamvm_bif_inet::InetDriverProtocol::Tcp => {
-                dreamvm_bif_inet::ClassicBirthRegistry::Tcp(
-                    dreamvm_bif_inet::snapshot_current_tcp_registry().ok_or(Error::Badarg)?,
-                )
-            }
-            dreamvm_bif_inet::InetDriverProtocol::Udp => {
-                dreamvm_bif_inet::ClassicBirthRegistry::Udp(
-                    dreamvm_bif_inet::snapshot_current_udp_registry().ok_or(Error::Badarg)?,
-                )
-            }
-        };
-        let monitors =
-            dreamvm_bif_inet::snapshot_current_monitor_registry().ok_or(Error::Badarg)?;
-        let context =
-            dreamvm_bif_inet::ClassicBirthContext::capture().map_err(|_| Error::Badarg)?;
-        if !directory.belongs_to_vm(context.deliveries().identity_domain())
-            || !directory.belongs_to_vm(monitors.identity_domain())
-        {
-            return Err(Error::Badarg);
-        }
-        let deliveries = Arc::clone(context.deliveries());
-        let generation = directory
-            .directory_generation(caller)
-            .ok_or(Error::Badarg)?;
-        let lifecycle = directory
-            .try_admit_lifecycle()
-            .map_err(|error| match error {
-                dreamvm_process::PidReserveError::Lifecycle(
-                    dreamvm_resources::trace_lifecycle::TraceLifecycleRefusal::Busy,
-                ) => Error::SystemLimit,
-                _ => Error::Badarg,
-            })?;
+        let (registry, monitors, deliveries) = resource.io_reply_routes();
         let mut reply = Vec::new();
         reply
             .try_reserve_exact(32)
             .map_err(|_| Error::SystemLimit)?;
-        self.reserve_pending_port_delivery_capacity(1)
-            .map_err(|_| Error::SystemLimit)?;
-        self.pending_port_delivery_credits
-            .fetch_add(1, Ordering::AcqRel);
-        let mut operation = PendingClassicAsyncIo {
-            port: port.clone(),
-            caller: caller.clone(),
-            reference: Some(reference),
-            directory,
-            generation,
-            lifecycle,
-            registry,
-            monitors,
-            deliveries,
-            future: None,
-            outcome: None,
-            status: None,
-            delivery: None,
-            prepared: None,
-            completion_credit: Some(PendingPortDeliveryCredit {
-                reserved: Arc::clone(&self.pending_port_delivery_credits),
-                armed: true,
-            }),
-            runtime,
-            wake: Arc::new(ClassicAsyncAcceptWake {
-                nominated: std::sync::atomic::AtomicBool::new(true),
-                notify: Arc::clone(&self.data_notify),
-            }),
-        };
+        let mut operation = self.prepare_classic_io_operation(
+            port, caller, reference, directory, runtime, registry, monitors, deliveries,
+        )?;
         let Some(ClassicPortSeat::Live { resource, .. }) = self.classic_ports.get_mut(&key) else {
             unreachable!("same admitted descriptor");
         };

@@ -1,5 +1,16 @@
 # `dreamvm-port`
 
+Canonical live TCP CONNECT now prepares its operands, original single IO
+record, completion credit and inactive finite timer before its one syscall.
+Pending execution alone consumes the original reference and installs the
+record. Its finite timer replaces the same driver alarm after that syscall;
+infinity and immediate success leave an existing alarm unchanged. Immediate
+success publishes no asynchronous record or reference. CONNECT and RECV
+retain the canonical allocation's own registry, monitor and delivery routes,
+instead of reconstructing those routes from provider TLS. Current-role
+output, timeout and terminal consumers remain unfinished, so this checkpoint
+does not qualify canonical CONNECT runtime behavior or nominate OPEN.
+
 Canonical INET_REQ_ACCEPT operations retain the original TCP Resource,
 descriptor-local reference, caller generation, child admission and completion
 credit in the same Port operation bank. Requests retain deadline data; that

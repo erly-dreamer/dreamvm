@@ -603,7 +603,7 @@ impl PreparedClassicOperationWork {
             .operations
             .io
             .first()
-            .is_some_and(PendingClassicAsyncIo::banked_tcp_receive_complete)
+            .is_some_and(PendingClassicAsyncIo::banked_tcp_complete)
             || selected.is_some_and(|index| self.operations.operations[index].is_complete())
         {
             return true;
@@ -2217,7 +2217,7 @@ impl PortTable {
             .operations
             .io
             .first()
-            .is_some_and(PendingClassicAsyncIo::banked_tcp_receive_complete)
+            .is_some_and(PendingClassicAsyncIo::banked_tcp_complete)
         {
             let operation = work.operations.io.pop().expect("same original receive");
             self.stage_classic_async_io_ready(operation);
