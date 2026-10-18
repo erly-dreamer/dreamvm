@@ -415,7 +415,7 @@ impl<'a> Context<'a> {
             self.host_op_tx.identity_domain(),
             &self.host_op_tx.live_node(),
         )
-        .ok_or_else(|| EffectError::InvalidDestination(destination.clone()))?;
+        .ok_or_else(|| EffectError::InvalidDestination(destination))?;
 
         self.queue_selected_send(dest, &message)
     }
@@ -607,7 +607,7 @@ impl<'a> Context<'a> {
         wrapped: bool,
     ) -> Result<DreamRef, EffectError> {
         let destination = timer_destination(&destination, self.host_op_tx.identity_domain())
-            .ok_or_else(|| EffectError::InvalidTimerDestination(destination.clone()))?;
+            .ok_or_else(|| EffectError::InvalidTimerDestination(destination))?;
         let source = SelectedHostSendSource::from_etf(&message, self.host_op_tx.identity_domain())
             .map_err(|error| EffectError::TermConversion(error.into()))?;
         let reference = self
