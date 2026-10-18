@@ -1776,3 +1776,14 @@ Changing these boundaries requires a fresh ADR and a real trigger.
   the accessors whose facts the test can read through `decode()`; reword the
   scope doc to drop the consumer claim. Needs the test rewritten rather than
   weakened, so it is not a drive-by.
+
+- **A call into a module whose first load is inside its `on_load` hook.** OTP
+  suspends the caller until the hook decides: it then runs the new code when the
+  hook returns `ok`, and gets `undef` when it fails. DREAM answers `undef`
+  at once, so the call is lost even when the hook succeeds. Reproduce with
+  `code:load_binary/3` of a module whose hook blocks, and a second process
+  calling `Mod:f()` meanwhile; the upgrade form (an older generation already
+  current) already matches. Fix in the call path's `Absent` handling for a
+  module with a pending candidate and no current generation: park the caller on
+  the candidate's decision, then resolve again. A differential for the first-load
+  form belongs next to `dream_remote_call_code_change_diff.rs`.
