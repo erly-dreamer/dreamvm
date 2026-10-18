@@ -1484,6 +1484,10 @@ OTP's file layout exactly:
   Registration during initialization retains the normal mailbox barrier.
   Absent managed auth reads `nocookie`; genuinely unmanaged native hosts keep
   the original per-VM cookie capability and argument/error behavior.
+  Before distribution starts, valid setters select the existing
+  `CookieDistributionNotStarted` terminal. Both stateless and process-aware
+  exception installers retain its prebuilt auth source frame and bare reason,
+  without a synthetic BIF argument frame or cookie-store mutation.
   DREAM's selected `erlang:get_node_flag/1` reads the per-VM hidden/listen
   mirror. Its `set_node_flag/2` extension returns the previous boolean only
   after the destination accepts it, then publishes the mirror and reserved

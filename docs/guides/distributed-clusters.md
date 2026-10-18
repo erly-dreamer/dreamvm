@@ -58,6 +58,10 @@ the empty cookie atom. Each handshake selects its cookie after identifying
 the peer and keeps it through authentication; established connections do not
 reauthenticate when the cookie changes.
 
+On a non-distributed node with no auth process, cookie reads return `nocookie`
+and `erlang:set_cookie/1,2` raises `error:distribution_not_started`. The setter
+stores no cookie and keeps the original `auth:set_cookie/1,2` stack frame.
+
 On a booted node, `auth:get_cookie/{0,1}` and `auth:set_cookie/{1,2}` use the
 same default and peer overrides as the `erlang` cookie BIFs. Public setters
 accept cookie atoms, including `''`. Restarting the supervised auth child
