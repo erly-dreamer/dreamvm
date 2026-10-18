@@ -854,10 +854,11 @@ impl Vm {
                         // scheduler state on its canonical stack. Only the completed
                         // public handle crosses back to the caller.
                         let _entered = caller_runtime.as_ref().map(|handle| handle.enter());
-                        let (runtime, child_commands, test_clock) = Self::boot(&config)?;
+                        let shutdown_timeout = config.shutdown_timeout;
+                        let (runtime, child_commands, test_clock) = Self::boot(config)?;
                         Ok(Self {
                             runtime,
-                            shutdown_timeout: config.shutdown_timeout,
+                            shutdown_timeout,
                             _child_commands: child_commands,
                             test_clock,
                         })
@@ -875,7 +876,7 @@ impl Vm {
     /// Build the [`SchedulerRuntime`] for the requested runtime-ownership mode.
     #[allow(clippy::type_complexity)]
     fn boot(
-        config: &VmConfig,
+        config: VmConfig,
     ) -> Result<
         (
             SchedulerRuntime,
@@ -888,11 +889,11 @@ impl Vm {
             (factory.preflight)(config.scheduler_topology)
                 .map_err(|source| BootError::from(BeamBootError::from_runtime_service(source)))?;
         }
-        let library_dirs = config.library_dirs.clone();
-        let runtime_bundle = config.runtime_bundle.clone();
+        let library_dirs = config.library_dirs;
+        let runtime_bundle = config.runtime_bundle;
         let runtime_profile = runtime_bundle.profile();
-        let start_applications = config.start_applications.clone();
-        let runtime_service_factories = config.runtime_service_factories.clone();
+        let start_applications = config.start_applications;
+        let runtime_service_factories = config.runtime_service_factories;
         let atom_limit = config.atom_limit;
         let environment = config.beam_environment.store();
         let child_commands = config
