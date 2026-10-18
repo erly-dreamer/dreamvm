@@ -832,6 +832,13 @@ impl ClassicSocket {
 
     pub(crate) fn begin_receive(self: &std::sync::Arc<Self>) -> ClassicReadSelection {
         let mut state = self.selection.lock().expect("classic selection poisoned");
+        if state.source.descriptor().is_err() {
+            return ClassicReadSelection {
+                socket: Some(self.clone()),
+                source: state.read.clone(),
+            };
+        }
+
         Self::select_current_read(&mut state);
         state.read_wait = Some(ReadWait {
             phase: SelectionPhase::Initial(state.source.ordinal()),
@@ -847,6 +854,13 @@ impl ClassicSocket {
     /// Fresh ACCEPT still uses begin_receive after its previous seat retires.
     pub(crate) fn retain_current_input(self: &std::sync::Arc<Self>) -> ClassicReadSelection {
         let mut state = self.selection.lock().expect("classic selection poisoned");
+        if state.source.descriptor().is_err() {
+            return ClassicReadSelection {
+                socket: Some(self.clone()),
+                source: state.read.clone(),
+            };
+        }
+
         if state.read_wait.is_none() {
             Self::select_current_read(&mut state);
             state.read_wait = Some(ReadWait {
@@ -879,6 +893,10 @@ impl ClassicSocket {
         attempt_current: bool,
     ) -> Option<std::task::Waker> {
         let mut state = self.selection.lock().expect("classic selection poisoned");
+        if state.source.descriptor().is_err() {
+            return None;
+        }
+
         let mut wait = state.read_wait.take().unwrap_or(ReadWait {
             phase: SelectionPhase::Selected,
             waker: None,
@@ -1111,6 +1129,9 @@ impl ClassicSocket {
     }
 
     fn select_current_read(state: &mut SocketSelection) {
+        if state.source.descriptor().is_err() {
+            return;
+        }
         if state
             .selected_read
             .iter()
@@ -1129,6 +1150,9 @@ impl ClassicSocket {
     }
 
     fn select_current_write(state: &mut SocketSelection) {
+        if state.source.descriptor().is_err() {
+            return;
+        }
         state.write_interest = true;
         if state
             .selected_write
@@ -1917,6 +1941,11 @@ mod tests {
         assert!(wakes.0.load(std::sync::atomic::Ordering::SeqCst) > 0);
         assert!(!socket.has_descriptor());
         assert!(original.is_retired());
+        drop(socket.begin_receive());
+        drop(socket.retain_current_input());
+        assert!(socket.set_read_interest(true, true).is_none());
+        assert!(!socket.has_selected_read());
+        assert!(socket.selection.lock().unwrap().read_wait.is_none());
         let mut eof = [0; 1];
         assert_eq!(
             tokio::time::timeout(std::time::Duration::from_secs(3), peer.read(&mut eof))
@@ -1935,10 +1964,13 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBADF));
-        let error =
-            std::future::poll_fn(|cx| socket.poll_native_write(cx, b"stale", true, &native))
-                .await
-                .unwrap_err();
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            std::future::poll_fn(|cx| socket.poll_native_write(cx, b"stale", true, &native)),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBADF));
         // Old Drop receipts must not withdraw a new logical connection's wait.
         socket.begin_receive().preserve_current();
