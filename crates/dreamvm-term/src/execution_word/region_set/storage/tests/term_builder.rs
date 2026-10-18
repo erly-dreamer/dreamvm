@@ -927,6 +927,41 @@ fn lexical_peer_message_copy_refuses_flattened_overflow_without_mutation() {
     assert_eq!(owner_projection_state(&receiver), target_before);
     assert_eq!(owner_projection_state(&sender), source_before);
     assert!(sender.with_term_ref(&domain.lease, root, |_| ()).is_ok());
+    // The original detached arrival must refuse the same compact DAG before
+    // allocating or publishing its exponentially expanded destination graph.
+    let detached = sender
+        .detach_fragment_root_batch(&domain.lease, &[root])
+        .unwrap();
+    let owned = detached
+        .fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![owned],
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap()
+    .with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(usize::MAX)));
+    let failure = receiver
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            base,
+        )
+        .err()
+        .expect("the actual incoming copy refuses overflow before publication");
+    assert_eq!(
+        failure.rejection,
+        RegionSetFragmentInstallRejection::Capacity
+    );
+    assert!(!failure.retirement_incident);
+    assert_eq!(owner_projection_state(&receiver), target_before);
+    assert_eq!(owner_projection_state(&sender), source_before);
+    assert!(sender.with_term_ref(&domain.lease, root, |_| ()).is_ok());
     sender.close();
     receiver.close();
 }

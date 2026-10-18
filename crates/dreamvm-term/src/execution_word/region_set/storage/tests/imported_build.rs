@@ -4854,16 +4854,42 @@ fn incoming_owned_message_copies_each_child_and_role_occurrence() {
         (true, None, 2, 86, 0),
     ] {
         let mut receiver = build();
-        let mut prepared = OwnedTerm::prepare_same_vm_process_import_batch(
-            vec![owned.clone(); role_count],
-            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-        )
-        .unwrap();
-        if message {
-            prepared = prepared.with_incoming_message_allocation(
-                free.map(RegionSetIncomingMessageAllocation::new),
-            );
+        let prepare = || {
+            let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+                vec![owned.clone(); role_count],
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            )
+            .unwrap();
+            if message {
+                prepared.with_incoming_message_allocation(
+                    free.map(RegionSetIncomingMessageAllocation::new),
+                )
+            } else {
+                prepared
+            }
+        };
+        if message && role_count == 2 {
+            let before = owner_projection_state(&receiver);
+            for fault in [
+                FragmentHeapCopyFaultPoint::AfterImportedWord(4),
+                FragmentHeapCopyFaultPoint::BeforeSwap,
+            ] {
+                assert!(
+                    receiver
+                        .install_prepared_same_vm_owned_term_import_batch_with_fault(
+                            &domain.lease,
+                            Box::new([]),
+                            prepare(),
+                            base,
+                            OwnedTermImportBatchFaultPoint::Copy(fault),
+                        )
+                        .is_err()
+                );
+                assert_eq!(owner_projection_state(&receiver), before);
+                assert_eq!(owner_projection_state(&sender), source_before);
+            }
         }
+        let prepared = prepare();
         let commit = receiver
             .install_prepared_same_vm_owned_term_import_batch(
                 &domain.lease,
