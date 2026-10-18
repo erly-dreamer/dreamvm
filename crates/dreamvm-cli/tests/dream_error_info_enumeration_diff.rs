@@ -44,7 +44,7 @@
 
 mod support;
 
-use support::otp_root;
+use support::{otp_root, tempdir};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -75,10 +75,14 @@ fn dream_bif_error_info_maps_match_otp() {
     let Some(otp_root) = otp_root() else {
         return;
     };
-    let fixture = dreamvm_test_fixtures::fixture_path("dream_error_info_probe");
-    let dir = fixture.parent().expect("committed fixture has a directory");
+    let dir = tempdir("error-info-enumeration");
+    std::fs::write(
+        dir.join("dream_error_info_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("dream_error_info_probe"),
+    )
+    .expect("write committed probe without exposing unrelated fixture modules");
 
-    let oracle = run(otp_root.join("bin").join("erl"), false, &otp_root, dir);
+    let oracle = run(otp_root.join("bin").join("erl"), false, &otp_root, &dir);
     let oracle_verdicts = support::verdicts(&oracle, "=>");
 
     // State the oracle's own claim explicitly, so a future OTP that stopped
@@ -111,7 +115,7 @@ fn dream_bif_error_info_maps_match_otp() {
         );
     }
 
-    let dream = run(support::dream_bin(), true, &otp_root, dir);
+    let dream = run(support::dream_bin(), true, &otp_root, &dir);
     assert_eq!(
         support::verdicts(&dream, "=>"),
         oracle_verdicts,
