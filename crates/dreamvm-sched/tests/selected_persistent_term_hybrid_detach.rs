@@ -274,6 +274,18 @@ impl Scenario {
         );
         let mut primary =
             Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
+        // A dynamic `apply(erlang, apply, [Fun, Args])` enters the real
+        // `erlang` wrapper, whose ingress and error frames are authoritative,
+        // so a VM that runs it must have that module loaded as every booted
+        // VM does.
+        let wrapper_repr = dreamvm_loader::parse_beam(
+            dreamvm_test_fixtures::otp_fixture_bytes("erlang").expect("pinned erlang wrapper"),
+        )
+        .expect("parse the pinned erlang wrapper");
+        let wrapper = lower(&wrapper_repr, &BifTable::new()).expect("lower the erlang wrapper");
+        primary
+            .activate_portable_module(Arc::new(wrapper))
+            .expect("activate the pinned erlang wrapper");
         let owner = primary
             .activate_portable_module(Arc::new(module))
             .expect("activate selected persistent-term fixture");
