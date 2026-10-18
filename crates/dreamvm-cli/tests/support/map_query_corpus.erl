@@ -387,9 +387,11 @@ query_loops(N) ->
     Hamt = maps:from_list(Ks),
     Puts = lists:foldl(fun({K, V}, M) -> M#{K => V} end, #{}, Ks),
     Key = {v, {3, a}},
-    %% The compiler folds Key into a module literal. RKey is a run-time copy, so
-    %% queries with it read a resident register rather than a literal.
-    RKey = fresh({v, {3, a}}),
+    %% The compiler folds both Key and the list_to_integer/1 form of it into a
+    %% module literal, so RKey is a literal too. FKey is a heap copy made at
+    %% run time, so queries with it read a resident register.
+    RKey = {v, {list_to_integer("3"), a}},
+    FKey = binary_to_term(term_to_binary(Key)),
     Flat2 = Flat#{Key => 1},
     Hamt2 = Hamt#{Key => 1},
     Puts2 = Puts#{Key => 1},
@@ -411,9 +413,12 @@ query_loops(N) ->
          {get_puts, fun() -> maps:get(Key, Puts2) end},
          {match_puts, fun() -> case Puts2 of #{Key := _} -> ok end end},
          {absent_puts, fun() -> maps:is_key({v, {4, a}}, Puts2) end},
-         {is_key_resident, fun() -> maps:is_key(RKey, Hamt2) end},
-         {get_resident, fun() -> maps:get(RKey, Puts2) end},
-         {match_resident, fun() -> case Puts2 of #{RKey := _} -> ok end end},
+         {is_key_folded, fun() -> maps:is_key(RKey, Hamt2) end},
+         {get_folded, fun() -> maps:get(RKey, Puts2) end},
+         {match_folded, fun() -> case Puts2 of #{RKey := _} -> ok end end},
+         {is_key_resident, fun() -> maps:is_key(FKey, Hamt2) end},
+         {get_resident, fun() -> maps:get(FKey, Puts2) end},
+         {match_resident, fun() -> case Puts2 of #{FKey := _} -> ok end end},
          %% These call a function with the compound key as an argument. The
          %% control makes the same call to a function that does nothing, so
          %% the argument-passing cost is not charged to the query.
