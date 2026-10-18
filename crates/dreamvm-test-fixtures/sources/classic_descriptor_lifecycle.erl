@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, multi_pending_accept/0, wrapper_backend/0, accept/2, recv/3]).
+-export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, multi_pending_accept/0, wrapper_backend/0, accept/2, recv/3, invoke_accept/3, invoke_recv/4]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -320,7 +320,7 @@ wrapper_backend() ->
     Direct={gen_tcp:accept(L,0),gen_tcp:recv(L,2,0)},
     AcceptFun=fun gen_tcp:accept/2,
     RecvFun=fun gen_tcp:recv/3,
-    Fun={AcceptFun(L,0),RecvFun(L,2,0)},
+    Fun={invoke_accept(AcceptFun,L,0),invoke_recv(RecvFun,L,2,0)},
     Dynamic={wrapper_apply(gen_tcp,accept,[L,0]),
              wrapper_apply(gen_tcp,recv,[L,2,0])},
     true=erlang:port_set_data(L,classic_descriptor_missing_backend),
@@ -339,6 +339,10 @@ wrapper_backend() ->
     end,
     ok=gen_tcp:close(L),
     io:format("WRAPPER_BACKEND=~0p~n",[{Direct,Fun,Dynamic,Missing,Absent}]).
+
+%% Unknown exported parameters retain real call_fun instructions.
+invoke_accept(Fun,Socket,Timeout) -> Fun(Socket,Timeout).
+invoke_recv(Fun,Socket,Length,Timeout) -> Fun(Socket,Length,Timeout).
 
 wrapper_apply(Module,Function,Arguments) ->
     erlang:apply(Module,Function,Arguments).
