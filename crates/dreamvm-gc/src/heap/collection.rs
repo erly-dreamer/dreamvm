@@ -43,6 +43,14 @@ struct ProcessRegionCollectionBefore {
     started: Instant,
 }
 
+/// Original admission ordering when an unsuccessful Minor precedes Full.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessRegionCollectionAdmissionStage {
+    MinorBeforeFull,
+    Collection,
+}
+
 /// One original collection awaiting max-event publication. The original heap
 /// and complete roots remain with their process owner throughout this phase.
 #[doc(hidden)]
@@ -50,6 +58,8 @@ pub struct ProcessRegionDeferredCollection {
     term: dreamvm_term::RegionSetDeferredCollection,
     before: ProcessRegionCollectionBefore,
     pub admission: ProcessRegionMaxHeapAdmission,
+    pub stage: ProcessRegionCollectionAdmissionStage,
+    excluded: RegionSetCollectionExcludedReachability,
 }
 
 impl core::fmt::Debug for ProcessRegionDeferredCollection {
@@ -165,17 +175,6 @@ fn collection_max_heap_admission(
             )
         }
     };
-    if policy.check_minor_before_full {
-        total = total.max(sizing::minor_collection_max_heap_words(
-            young,
-            fragments,
-            mature,
-            young_capacity,
-            old_capacity,
-            request.min_heap_size,
-            capacity,
-        ));
-    }
     if policy.include_shared_binaries {
         let binary = before
             .observation
@@ -1219,6 +1218,13 @@ impl ProcessHeap {
             RegionSetCollectionRejection,
         ),
     > {
+        #[cfg(feature = "test-observability")]
+        if let ProcessRegionCollectionAdmission::Prepare(request) = &phase {
+            self.region_set.record_collection_allocation_phase(
+                request.kind,
+                dreamvm_term::collection_allocation_observation::CollectionAllocationPhase::Begin,
+            );
+        }
         let before = match &phase {
             ProcessRegionCollectionAdmission::Prepare(request) => ProcessRegionCollectionBefore {
                 request: *request,
@@ -1245,6 +1251,8 @@ impl ProcessHeap {
         let (commit, admission) = match phase {
             ProcessRegionCollectionAdmission::Prepare(request) => {
                 let mut admission = None;
+                let mut original_excluded = None;
+                let preliminary = request.max_heap.check_minor_before_full;
                 match self
                     .region_set
                     .compact_stopped_roots_with_retained_admission(
@@ -1253,12 +1261,18 @@ impl ProcessHeap {
                         &mut words,
                         excluded_roots,
                         |excluded| {
-                            let selected = collection_max_heap_admission(before, excluded);
-                            let allow = request
-                                .max_heap
-                                .limit
-                                .is_none_or(|limit| selected.total_words <= limit);
+                            let mut phase_before = before;
+                            if preliminary {
+                                phase_before.request.kind = RegionSetCollectionKind::Minor;
+                            }
+                            let selected = collection_max_heap_admission(phase_before, excluded);
+                            let allow = !preliminary
+                                && request
+                                    .max_heap
+                                    .limit
+                                    .is_none_or(|limit| selected.total_words <= limit);
                             admission = Some(selected);
+                            original_excluded = Some(excluded);
                             allow
                         },
                     ) {
@@ -1273,6 +1287,13 @@ impl ProcessHeap {
                                 before,
                                 admission: admission
                                     .expect("the deferred trace selects admission once"),
+                                stage: if preliminary {
+                                    ProcessRegionCollectionAdmissionStage::MinorBeforeFull
+                                } else {
+                                    ProcessRegionCollectionAdmissionStage::Collection
+                                },
+                                excluded: original_excluded
+                                    .expect("the original marked exclusion is retained"),
                             },
                         ));
                     }
@@ -1286,7 +1307,23 @@ impl ProcessHeap {
                     term,
                     before,
                     admission,
+                    stage,
+                    excluded,
                 } = deferred;
+                if stage == ProcessRegionCollectionAdmissionStage::MinorBeforeFull {
+                    // The same marks belong to the eventual Full collection.
+                    // Its original caller publishes Minor-end and Major-start
+                    // before requesting this next admission phase.
+                    return Ok(ProcessRegionCollectionOutcome::Deferred(
+                        ProcessRegionDeferredCollection {
+                            term,
+                            before,
+                            admission: collection_max_heap_admission(before, excluded),
+                            stage: ProcessRegionCollectionAdmissionStage::Collection,
+                            excluded,
+                        },
+                    ));
+                }
                 match self
                     .region_set
                     .resume_deferred_collection(lease, &mut words, term)
@@ -1299,6 +1336,8 @@ impl ProcessHeap {
                                     term,
                                     before,
                                     admission,
+                                    stage,
+                                    excluded,
                                 },
                             ),
                             error,

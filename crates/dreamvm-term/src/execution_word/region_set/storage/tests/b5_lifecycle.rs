@@ -6097,6 +6097,50 @@ fn collection_admission_refusal_preserves_original_roots_and_allocates_no_destin
     assert_eq!(lifecycle.relocation_commits, 0);
     assert_eq!(lifecycle.initialized_records_dropped, 0);
 
+    // Before attribution precedes Minor's implicit old-root retention. Full
+    // and Minor therefore agree on this source delta despite different final
+    // generation projection and final reachability marks.
+    owner
+        .compact_stopped_roots_with_collection_admission(
+            &domain.lease,
+            RegionSetCollectionKind::Full,
+            &mut roots,
+            selected,
+            |full| {
+                let minor = admitted.unwrap();
+                assert_eq!(
+                    (
+                        full.young_heap_words_before,
+                        full.young_fragment_words_before,
+                        full.old_heap_words_before,
+                        full.young_survivor_words_before,
+                        full.young_direct_words_before,
+                        full.old_direct_words_before,
+                        full.young_binary_words_before,
+                        full.old_binary_words_before
+                    ),
+                    (
+                        minor.young_heap_words_before,
+                        minor.young_fragment_words_before,
+                        minor.old_heap_words_before,
+                        minor.young_survivor_words_before,
+                        minor.young_direct_words_before,
+                        minor.old_direct_words_before,
+                        minor.young_binary_words_before,
+                        minor.old_binary_words_before
+                    )
+                );
+                assert_ne!(
+                    (full.young_direct_words_after, full.old_direct_words_after),
+                    (minor.young_direct_words_after, minor.old_direct_words_after)
+                );
+                false
+            },
+        )
+        .unwrap();
+    assert_eq!(roots, original_roots);
+    assert_eq!(owner_projection_state(&owner), before);
+
     let commit = owner
         .compact_stopped_roots_with_collection_admission(
             &domain.lease,

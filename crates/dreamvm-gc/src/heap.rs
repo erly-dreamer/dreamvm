@@ -48,8 +48,8 @@ use crate::stats::GcStats;
 
 mod collection;
 pub use collection::{
-    ProcessRegionCollectionAdmission, ProcessRegionCollectionFailure,
-    ProcessRegionCollectionOutcome, ProcessRegionCollectionRequest,
+    ProcessRegionCollectionAdmission, ProcessRegionCollectionAdmissionStage,
+    ProcessRegionCollectionFailure, ProcessRegionCollectionOutcome, ProcessRegionCollectionRequest,
     ProcessRegionDeferredCollection, ProcessRegionMaxHeapAdmission, ProcessRegionMaxHeapPolicy,
     ProcessRegionPostCollection, ProcessRegionRootAdmission,
     ProcessRegionYieldingMapSnapshotPostCollection,

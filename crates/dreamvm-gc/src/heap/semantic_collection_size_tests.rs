@@ -427,3 +427,92 @@ fn admitted_collection_resumes_once_after_original_policy_and_source_validation(
     assert_eq!(commit.heap_after.young_words, 2);
     assert!(heap.observation().has_collected);
 }
+
+#[test]
+fn preliminary_minor_admission_keeps_its_own_blocks_before_full() {
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let item = builder.small(7)?;
+        let mut list = builder.nil()?;
+        for _ in 0..64 {
+            list = builder.cons(item, list)?;
+        }
+        builder.select_result(list)
+    })
+    .unwrap();
+    let mut root = build(&mut heap, &lease, plan);
+    collect(
+        &mut heap,
+        &lease,
+        RegionSetCollectionKind::Full,
+        Some(&mut root),
+    );
+    let original = root;
+    let before = heap.observation();
+    let request = ProcessRegionCollectionRequest {
+        kind: RegionSetCollectionKind::Full,
+        min_heap_size: INITIAL_HEAP_SIZE,
+        capacity: ProcessRegionCollectionCapacity::default(),
+        max_heap: ProcessRegionMaxHeapPolicy {
+            limit: Some(1),
+            kill: true,
+            include_shared_binaries: false,
+            off_heap_mailbox: false,
+            check_minor_before_full: true,
+        },
+    };
+    let mut roots = Rootset::with_capacity(1);
+    roots.push(&mut root);
+    let first = heap
+        .collect_region_set_roots_admitted(
+            &lease,
+            ProcessRegionCollectionAdmission::Prepare(request),
+            &mut roots,
+            ProcessRegionPostCollection::none(),
+            None,
+            None,
+        )
+        .unwrap();
+    drop(roots);
+    let ProcessRegionCollectionOutcome::Deferred(minor) = first else {
+        panic!("the first Minor phase precedes allocation");
+    };
+    assert_eq!(
+        minor.stage,
+        ProcessRegionCollectionAdmissionStage::MinorBeforeFull
+    );
+    assert!(minor.admission.total_words > minor.admission.limit);
+    assert!(
+        minor.admission.extra_old_words > 0,
+        "original mature prefix requires a prospective old block"
+    );
+    assert_eq!(root, original);
+    assert_eq!(heap.observation(), before);
+    let mut roots = Rootset::with_capacity(1);
+    roots.push(&mut root);
+    let next = heap
+        .collect_region_set_roots_admitted(
+            &lease,
+            ProcessRegionCollectionAdmission::Resume(minor),
+            &mut roots,
+            ProcessRegionPostCollection::none(),
+            None,
+            None,
+        )
+        .unwrap();
+    drop(roots);
+    let ProcessRegionCollectionOutcome::Deferred(full) = next else {
+        panic!("Full has its own original admission after the Minor edge");
+    };
+    assert_eq!(
+        full.stage,
+        ProcessRegionCollectionAdmissionStage::Collection
+    );
+    assert_eq!(full.admission.extra_old_words, 0);
+    assert_eq!(root, original);
+    assert_eq!(heap.observation(), before);
+    drop(full);
+    assert_eq!(heap.observation(), before);
+}

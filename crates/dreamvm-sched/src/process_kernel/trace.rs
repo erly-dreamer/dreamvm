@@ -653,6 +653,18 @@ impl PendingSelectedGcTrace {
         self.advance_edge(SelectedGcTraceEdge::MaxHeap, info);
     }
 
+    pub(crate) fn start_major_collection(
+        &mut self,
+        info: dreamvm_process::inbox::ResidentGcTraceInfo,
+    ) {
+        assert!(
+            !self.major && self.edge == SelectedGcTraceEdge::End,
+            "an unsuccessful Minor precedes its original Full"
+        );
+        self.major = true;
+        self.advance_edge(SelectedGcTraceEdge::Start, info);
+    }
+
     fn advance_edge(
         &mut self,
         edge: SelectedGcTraceEdge,

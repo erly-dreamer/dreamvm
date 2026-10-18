@@ -2655,18 +2655,6 @@ impl ProcessKernel {
                     let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                     let start_info =
                         crate::run_loop::selected_gc_trace_info(before, task.interp.stack_words, 0);
-                    let trace = match vm.as_ref() {
-                        Some(vm) => Some(
-                            PendingSelectedGcTrace::capture(
-                                vm,
-                                pid.clone(),
-                                kind != dreamvm_term::RegionSetCollectionKind::Minor,
-                                start_info,
-                            )
-                            .ok()?,
-                        ),
-                        None => None,
-                    };
                     let stack_guard = task
                         .interp
                         .stack_words
@@ -2698,8 +2686,18 @@ impl ProcessKernel {
                         generation: resident.directory_generation(),
                         x_extent,
                         y_extent,
-                        trace,
-                        phase: Some(Phase::Start(request)),
+                        trace: None,
+                        phase: Some(
+                            if vm.is_some()
+                                && process.flags.effective_trace_flags()
+                                    & dreamvm_trace::flags::TRACE_GC
+                                    != 0
+                            {
+                                Phase::CaptureStart(request)
+                            } else {
+                                Phase::Start(request)
+                            },
+                        ),
                     }));
                     task.pending_post_dispatch_gc = Some(seat);
                     Some(())
@@ -2716,6 +2714,46 @@ impl ProcessKernel {
         // Each successful iteration consumes an original phase; publication
         // refusal keeps that exact phase and its accepted route cursor.
         loop {
+            let capture = self
+                .with_beam_task(pid, |task| {
+                    let Some(PendingGc::SystemTask(pending)) =
+                        task.pending_post_dispatch_gc.as_ref()?[0].as_ref()
+                    else {
+                        return None;
+                    };
+                    let Some(Phase::CaptureStart(request)) = pending.phase.as_ref() else {
+                        return None;
+                    };
+                    Some((pending.generation, *request, pending.start_info))
+                })
+                .flatten();
+            if let Some((generation, request, info)) = capture {
+                // Route snapshots may retain the final user tracer State.
+                // Capture and any refused snapshot retirement stay off-loan.
+                let major = request.kind != dreamvm_term::RegionSetCollectionKind::Minor
+                    && !request.max_heap.check_minor_before_full;
+                let Ok(trace) = PendingSelectedGcTrace::capture(
+                    vm.as_ref().expect("a captured GC owns its runtime"),
+                    pid.clone(),
+                    major,
+                    info,
+                ) else {
+                    return Ok(None);
+                };
+                self.with_beam_task_mut(pid, |task| {
+                    let Some(PendingGc::SystemTask(pending)) = task
+                        .pending_post_dispatch_gc
+                        .as_mut()
+                        .and_then(|seat| seat[0].as_mut())
+                    else {
+                        panic!("original GC capture retains its task");
+                    };
+                    assert_eq!(pending.generation, generation);
+                    assert!(matches!(pending.phase, Some(Phase::CaptureStart(_))));
+                    pending.trace = Some(trace);
+                    pending.phase = Some(Phase::Start(request));
+                });
+            }
             if let Some(result) = self.advance_pending_gc_start_trace(pid, port_table) {
                 match result {
                     Err(()) => return Ok(None),
@@ -2801,7 +2839,7 @@ impl ProcessKernel {
                             dreamvm_gc::ProcessRegionCollectionAdmission::Prepare(request)
                         }
                         Phase::Admission(admission) => admission,
-                        Phase::Max(deferred) if deferred.admission.kill => {
+                        Phase::Max(deferred) if deferred.admission.kill && deferred.admission.total_words > deferred.admission.limit => {
                             drop(deferred);
                             resident.process_mut().take_gc_request();
                             resident.process_mut().transition_to_exiting(
@@ -2811,9 +2849,21 @@ impl ProcessKernel {
                             task.pending_post_dispatch_gc = Some(seat);
                             return Some(None);
                         }
-                        Phase::Max(deferred) => {
-                            dreamvm_gc::ProcessRegionCollectionAdmission::Resume(deferred)
+                        Phase::Max(deferred) if deferred.stage == dreamvm_gc::ProcessRegionCollectionAdmissionStage::MinorBeforeFull => {
+                            let mut info = pending.start_info;
+                            info.values[0] = 0;
+                            if let Some(trace) = &mut pending.trace { trace.finish_collection(info); }
+                            pending.phase = Some(Phase::MinorEnd(deferred));
+                            task.pending_post_dispatch_gc = Some(seat);
+                            return Some(None);
                         }
+                        Phase::MinorEnd(deferred) => {
+                            if let Some(trace) = &mut pending.trace { trace.start_major_collection(pending.start_info); }
+                            pending.phase = Some(Phase::MajorStart(deferred));
+                            task.pending_post_dispatch_gc = Some(seat);
+                            return Some(None);
+                        }
+                        Phase::MajorStart(deferred) | Phase::Max(deferred) => dreamvm_gc::ProcessRegionCollectionAdmission::Resume(deferred),
                         _ => unreachable!("completed GC settles outside its lease"),
                     };
                     let root_plan = RootCountPlan::running(
@@ -2870,21 +2920,15 @@ impl ProcessKernel {
                             return None;
                         }
                         Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Deferred(deferred)) => {
-                            let mut info = pending.start_info;
-                            info.values[1] =
-                                info.values[1].saturating_add(deferred.admission.extra_old_words);
-                            info.values[2] =
-                                info.values[2].saturating_add(deferred.admission.extra_young_words);
-                            if let Some(trace) = &mut pending.trace {
-                                trace.max_heap_size(info);
-                            }
-                            if resident.process().flags.max_heap_size_error_logger {
-                                tracing::error!(
-                                    total_heap_words = deferred.admission.total_words,
-                                    limit_words = deferred.admission.limit,
-                                    kill = deferred.admission.kill,
-                                    "max_heap_size limit reached"
-                                );
+                            let exceeded = deferred.admission.total_words > deferred.admission.limit;
+                            if exceeded {
+                                let mut info = pending.start_info;
+                                info.values[1] = info.values[1].saturating_add(deferred.admission.extra_old_words);
+                                info.values[2] = info.values[2].saturating_add(deferred.admission.extra_young_words);
+                                if let Some(trace) = &mut pending.trace { trace.max_heap_size(info); }
+                                if resident.process().flags.max_heap_size_error_logger {
+                                    tracing::error!(total_heap_words = deferred.admission.total_words, limit_words = deferred.admission.limit, kill = deferred.admission.kill, "max_heap_size limit reached");
+                                }
                             }
                             pending.phase = Some(Phase::Max(deferred));
                             None
