@@ -27,6 +27,7 @@
          btea1call/2, btea1fun/2, btea1apply/2,
          bta2call/2, bta2apply/2,
          bta1_loop/2, btea1_loop/2, bta2_loop/2, body_fun1_loop/3]).
+-export([literal_move_main/0, literal_move_saved_main/0, fileliteral/2]).
 
 %% Marginal reductions for N further loop bodies. The scaffolding cost is
 %% identical in both arms and cancels.
@@ -416,3 +417,18 @@ bta2_loop(N, Bin) ->
 body_fun1_loop(0, _Fun, _Arg) -> ok;
 body_fun1_loop(N, Fun, Arg) ->
     Fun(Arg), body_fun1_loop(N - 1, Fun, Arg).
+
+%% The loaded file body returns its literal with a Move followed by Return.
+%% Keep its real call, literal admission and return in each measured body.
+literal_move_main() ->
+    report(fileliteral, 1000),
+    halt(0).
+
+literal_move_saved_main() ->
+    report_saved(fileliteral, 1000),
+    halt(0).
+
+fileliteral(0, Acc) -> Acc;
+fileliteral(N, _Acc) ->
+    "bad argument" = file:format_error(badarg),
+    fileliteral(N - 1, 0).

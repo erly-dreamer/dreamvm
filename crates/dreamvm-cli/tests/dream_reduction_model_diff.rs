@@ -614,3 +614,48 @@ fn conversion_wrapper_and_leaf_costs_match_otp() {
 fn conversion_wrapper_and_leaf_saved_costs_match_otp() {
     check_conversion_body_costs(true);
 }
+
+fn check_literal_move_costs(recording: bool) {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = tempdir("literal-move-reductions");
+    std::fs::write(
+        dir.join("dream_reduction_model_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("dream_reduction_model_probe"),
+    )
+    .expect("write committed literal Move accounting fixture");
+    let entry = if recording {
+        "literal_move_saved_main"
+    } else {
+        "literal_move_main"
+    };
+    let oracle = run_entry(otp_root.join("bin/erl"), false, &otp_root, &dir, entry);
+    let dream = run_entry(support::dream_bin(), true, &otp_root, &dir, entry);
+    let oracle_rows = support::verdicts(&oracle, "->");
+    let dream_rows = support::verdicts(&dream, "->");
+    assert_eq!(rows(&oracle_rows).len(), 1, "{oracle}");
+    assert_eq!(rows(&dream_rows).len(), 1, "{dream}");
+    // report/2 retains its original ten-character label width.
+    let stock = read_slope(&oracle_rows, "filelitera");
+    assert_eq!(
+        stock,
+        i64::from(3 * N),
+        "pinned literal Move oracle moved\n{oracle}"
+    );
+    let actual = read_slope(&dream_rows, "filelitera");
+    assert!(
+        (actual - stock).abs() <= i64::from(N / 50),
+        "literal Move work differs: OTP {stock}, DREAM {actual}\nDREAM:\n{dream}\nOTP:\n{oracle}"
+    );
+}
+
+#[test]
+fn loaded_literal_move_costs_match_otp() {
+    check_literal_move_costs(false);
+}
+
+#[test]
+fn loaded_literal_move_saved_costs_match_otp() {
+    check_literal_move_costs(true);
+}
