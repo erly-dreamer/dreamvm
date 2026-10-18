@@ -1028,14 +1028,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 priority,
                 route,
             } => {
-                let parent_target = target.clone();
                 let parent_priority = *priority;
                 let mut parent_commit = |owner: &mut ResidentCallbackContext<'_, '_>| {
                     use dreamvm_process::ResidentOwner;
                     owner
                         .with_resident_mut(observer, |process| {
                             process.commit_selected_process_link_options(
-                                parent_target.clone(),
+                                target.clone(),
                                 parent_priority,
                             );
                         })
