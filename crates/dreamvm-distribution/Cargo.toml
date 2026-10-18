@@ -8,6 +8,8 @@ description = "Plaintext and TLS Erlang distribution transport for DREAM nodes"
 
 [features]
 default = []
+# Private direct-crate candidate for the per-peer distribution link table.
+indexed-dist-links = []
 
 [dependencies]
 dreamvm-term        = { path = "../dreamvm-term" }
@@ -70,4 +72,8 @@ harness = false
 
 [[bench]]
 name = "exit_fanout"
+harness = false
+
+[[bench]]
+name = "dist_link_table"
 harness = false

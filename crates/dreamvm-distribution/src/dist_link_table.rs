@@ -31,6 +31,15 @@ use erly_erldist_tokio::{DistMessage, MonitorTarget};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 use indexmap::IndexMap;
+#[cfg(feature = "indexed-dist-links")]
+use indexmap::{Equivalent, IndexSet};
+#[cfg(feature = "indexed-dist-links")]
+use std::hash::{Hash, Hasher};
+
+#[cfg(feature = "indexed-dist-links")]
+type DistLinkReserveError = indexmap::TryReserveError;
+#[cfg(not(feature = "indexed-dist-links"))]
+type DistLinkReserveError = std::collections::TryReserveError;
 
 /// Build a link-death / spawn-link-reject exit control message, selecting the
 /// `DFLAG_EXIT_PAYLOAD` wire variant.
@@ -106,7 +115,34 @@ pub(crate) fn monitor_exit_signal(
 #[derive(Debug, Default)]
 pub struct DistLinkTable {
     /// Each entry is `(local_pid, remote_pid)`.
+    #[cfg(not(feature = "indexed-dist-links"))]
     links: Vec<(DreamPid, ErlPid)>,
+    #[cfg(feature = "indexed-dist-links")]
+    links: IndexSet<(DreamPid, ErlPid)>,
+}
+
+/// Borrowed exact-pair lookup for the indexed link-table candidate.
+///
+/// Its hash stream matches the stored `(DreamPid, ErlPid)` tuple while equality
+/// still checks both canonical identities.
+#[cfg(feature = "indexed-dist-links")]
+struct LinkPairRef<'a> {
+    local_pid: &'a DreamPid,
+    remote_pid: &'a ErlPid,
+}
+
+#[cfg(feature = "indexed-dist-links")]
+impl Hash for LinkPairRef<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self.local_pid, self.remote_pid).hash(state);
+    }
+}
+
+#[cfg(feature = "indexed-dist-links")]
+impl Equivalent<(DreamPid, ErlPid)> for LinkPairRef<'_> {
+    fn equivalent(&self, key: &(DreamPid, ErlPid)) -> bool {
+        self.local_pid == &key.0 && self.remote_pid == &key.1
+    }
 }
 
 impl DistLinkTable {
@@ -120,6 +156,11 @@ impl DistLinkTable {
     /// Idempotent: a duplicate `(local, remote)` pair is not stored twice
     /// (OTP keeps a single link per process pair).
     pub fn insert(&mut self, local_pid: DreamPid, remote_pid: ErlPid) {
+        #[cfg(feature = "indexed-dist-links")]
+        {
+            self.links.insert((local_pid, remote_pid));
+        }
+        #[cfg(not(feature = "indexed-dist-links"))]
         if !self
             .links
             .iter()
@@ -138,7 +179,7 @@ impl DistLinkTable {
         &mut self,
         local_pid: &DreamPid,
         remote_pid: &ErlPid,
-    ) -> Result<(), std::collections::TryReserveError> {
+    ) -> Result<(), DistLinkReserveError> {
         if !self.contains(local_pid, remote_pid) {
             self.links.try_reserve(1)?;
         }
@@ -151,11 +192,20 @@ impl DistLinkTable {
             return;
         }
         debug_assert!(self.links.len() < self.links.capacity());
+        #[cfg(feature = "indexed-dist-links")]
+        self.links.insert((local_pid, remote_pid));
+        #[cfg(not(feature = "indexed-dist-links"))]
         self.links.push((local_pid, remote_pid));
     }
 
     /// Remove a link between a local and a remote process (e.g. on unlink).
     pub fn remove(&mut self, local_pid: &DreamPid, remote_pid: &ErlPid) {
+        #[cfg(feature = "indexed-dist-links")]
+        self.links.shift_remove(&LinkPairRef {
+            local_pid,
+            remote_pid,
+        });
+        #[cfg(not(feature = "indexed-dist-links"))]
         self.links
             .retain(|(local, remote)| !(local == local_pid && remote == remote_pid));
     }
@@ -163,11 +213,22 @@ impl DistLinkTable {
     /// Remove every link entry for `local_pid` (used after the reverse
     /// `DOP_EXIT` flush when the local process has exited).
     pub fn remove_local(&mut self, local_pid: &DreamPid) {
+        #[cfg(feature = "indexed-dist-links")]
+        self.links.retain(|(local, _)| local != local_pid);
+        #[cfg(not(feature = "indexed-dist-links"))]
         self.links.retain(|(local, _)| local != local_pid);
     }
 
     /// Whether the table holds the given `(local, remote)` link.
     pub fn contains(&self, local_pid: &DreamPid, remote_pid: &ErlPid) -> bool {
+        #[cfg(feature = "indexed-dist-links")]
+        {
+            self.links.contains(&LinkPairRef {
+                local_pid,
+                remote_pid,
+            })
+        }
+        #[cfg(not(feature = "indexed-dist-links"))]
         self.links
             .iter()
             .any(|(local, remote)| local == local_pid && remote == remote_pid)
@@ -260,10 +321,17 @@ impl DistLinkTable {
         reason: EtfTerm,
         exit_payload: bool,
     ) -> Option<DistMessage> {
+        #[cfg(feature = "indexed-dist-links")]
+        let (local, remote) = self.links.swap_take(&LinkPairRef {
+            local_pid,
+            remote_pid,
+        })?;
+        #[cfg(not(feature = "indexed-dist-links"))]
         let index = self
             .links
             .iter()
             .position(|(local, remote)| local == local_pid && remote == remote_pid)?;
+        #[cfg(not(feature = "indexed-dist-links"))]
         let (local, remote) = self.links.swap_remove(index);
         Some(exit_signal(
             exit_payload,
@@ -1078,6 +1146,13 @@ mod tests {
         assert!(table.is_empty());
     }
 
+    fn link_pairs(table: &DistLinkTable) -> Vec<(DreamPid, ErlPid)> {
+        table
+            .links_on_nodedown_borrowed()
+            .map(|(local, remote)| (local.clone(), remote.clone()))
+            .collect()
+    }
+
     #[test]
     fn link_table_remove() {
         let mut t = DistLinkTable::new();
@@ -1106,6 +1181,73 @@ mod tests {
         assert_eq!(t.len(), 1, "only the unrelated local pid's link remains");
         assert!(t.contains(&other, &r1));
         assert!(!t.contains(&local, &r1));
+    }
+
+    #[test]
+    fn link_table_preserves_stable_and_swap_removal_order() {
+        let domain = VmIdentityDomain::new();
+        let local_a = local_pid(&domain, 1);
+        let local_b = local_pid(&domain, 2);
+        let r1 = pid("peer@host", 1);
+        let r2 = pid("peer@host", 2);
+        let r3 = pid("peer@host", 3);
+        let r4 = pid("peer@host", 4);
+        let r5 = pid("peer@host", 5);
+
+        let mut stable = DistLinkTable::new();
+        for (local, remote) in [
+            (&local_a, &r1),
+            (&local_b, &r2),
+            (&local_a, &r3),
+            (&local_a, &r4),
+            (&local_b, &r5),
+        ] {
+            stable.insert(local.clone(), remote.clone());
+        }
+        stable.remove(&local_a, &r3);
+        assert_eq!(
+            link_pairs(&stable),
+            vec![
+                (local_a.clone(), r1.clone()),
+                (local_b.clone(), r2.clone()),
+                (local_a.clone(), r4.clone()),
+                (local_b.clone(), r5.clone()),
+            ],
+            "unlink preserves the relative order of remaining pairs"
+        );
+        stable.remove_local(&local_a);
+        assert_eq!(
+            link_pairs(&stable),
+            vec![(local_b.clone(), r2.clone()), (local_b.clone(), r5.clone())],
+            "local process retirement also preserves peer order"
+        );
+
+        let mut swap = DistLinkTable::new();
+        for (local, remote) in [
+            (&local_a, &r1),
+            (&local_b, &r2),
+            (&local_a, &r3),
+            (&local_a, &r4),
+            (&local_b, &r5),
+        ] {
+            swap.insert(local.clone(), remote.clone());
+        }
+        let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"noproc").unwrap());
+        assert!(matches!(
+            swap.take_exit(&local_a, &r3, reason, false),
+            Some(DistMessage::Exit { from, to, .. })
+                if from == local_a.to_erly() && to == r3
+        ));
+        assert_eq!(
+            link_pairs(&swap),
+            vec![
+                (local_a.clone(), r1.clone()),
+                (local_b.clone(), r2),
+                (local_b, r5),
+                (local_a, r4),
+            ],
+            "take_exit swaps the last pair into the removed position"
+        );
     }
 
     #[test]
