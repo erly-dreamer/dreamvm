@@ -902,6 +902,12 @@ impl ProcessHeap {
                 old_before.saturating_sub(report.reachable_old_words),
             )
         };
+        if std::env::var_os("DREAM_HEAP_PLACEMENT_DIAGNOSTIC").is_some() {
+            eprintln!(
+                "HEAP_GC kind={kind:?} before={heap_before:?} blocks=({original_young_capacity},{original_old_capacity}) capacity={capacity:?} excluded={:?} after={heap_after:?} limits={:?} max={max_heap_words}",
+                report.excluded, self.max_heap_limits,
+            );
+        }
         let result = RegionSetGcCommit {
             stats: GcStats {
                 young_kept: report.reachable_young_words,

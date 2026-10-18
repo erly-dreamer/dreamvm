@@ -2790,6 +2790,13 @@ impl ProcessKernel {
                             !resident.process().flags.message_queue_data_off_heap,
                             task.interp.stack_words,
                         );
+                        if std::env::var_os("DREAM_HEAP_PLACEMENT_DIAGNOSTIC").is_some() {
+                            eprintln!(
+                                "HEAP_BIRTH target={:?} incoming={incoming_message_allocation:?} words={:?}",
+                                resident.process().pid,
+                                heap_scope.collection_heap_words(),
+                            );
+                        }
                         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                         let plan = RootCountPlan::running(
                             resident.process(),
