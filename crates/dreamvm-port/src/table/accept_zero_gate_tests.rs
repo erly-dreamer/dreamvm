@@ -573,3 +573,59 @@ fn multi_deadlines_keep_progress_after_original_completion_retires() {
     );
     f.close();
 }
+
+#[test]
+fn completed_reply_reservation_preserves_next_original_input_attempt() {
+    let mut f = Fixture::new();
+    let caller = f.caller();
+    let (reply, retirement) = f.table.prepare_classic_async_accept(
+        &f.listener,
+        &caller,
+        &0u32.to_be_bytes(),
+        f.processes.pid_directory_handle(),
+        f.runtime.handle().clone(),
+    );
+    retirement.retire().unwrap();
+    assert_eq!(reply.unwrap().unwrap()[0], 1);
+    let mut work = f.table.take_nominated_classic_operation_cohort().unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !work.poll_host() {
+        f.runtime.block_on(async {
+            tokio::time::timeout_at(deadline, f.table.data_notify.notified())
+                .await
+                .unwrap();
+        });
+    }
+    assert!(f.table.stage_classic_operation_accept(&mut work).is_none());
+    assert!(f.table.restore_classic_operation_cohort(work).is_ok());
+    assert!(f.table.classic_async_accept_front().is_some());
+    f.install(&caller);
+    let mut work = f
+        .table
+        .take_classic_operation_cohort(&f.listener)
+        .expect("older completed FIFO must not fence the new request's first attempt");
+    assert!(!work.poll_host());
+    assert!(f.table.restore_classic_operation_cohort(work).is_ok());
+    let key = f.listener.local_parts(f.table.identity_domain()).unwrap();
+    let ClassicPortSeat::Live {
+        accepts: Some(bank),
+        ..
+    } = f.table.classic_ports.get(&key).unwrap()
+    else {
+        panic!("original bank restored after first attempt");
+    };
+    assert!(!bank.tcp_input.as_ref().unwrap().admission_pending());
+    let mut completed = f.table.take_classic_async_accept_front().unwrap();
+    assert!(matches!(completed.operation_mut().ready(), Some(Err(_))));
+    completed.operation_mut().rollback(&mut f.table).unwrap();
+    completed.retire().unwrap();
+    count(&f.table, 1);
+    f.processes.remove_process_halted(&caller);
+    let mut work = f.table.take_nominated_classic_operation_cohort().unwrap();
+    let mut cancelled = work.take_cancelled_accept().unwrap();
+    cancelled.rollback(&mut f.table).unwrap();
+    cancelled.retire().unwrap();
+    assert!(f.table.restore_classic_operation_cohort(work).is_ok());
+    count(&f.table, 0);
+    f.close();
+}
