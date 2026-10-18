@@ -1622,9 +1622,15 @@ and generated callable-generation binding remain outside this C1 boundary.
 
 `SchedulingPolicy` supplies compile-time cost and yield behavior. The normal
 `LatencyPolicy` starts a slot with 4,000 reductions and yields at a call
-boundary once the budget is exhausted. BIFs add their declared cost to the
-instruction cost; scans and other proportional operations must charge for the
-work they perform. Arithmetic reached through `Bif` or `GcBif` suppresses its
+boundary once the budget is exhausted. The original instruction-cost receipt
+selects canonical light-BIF ingress before that boundary: direct calls pay one
+entry, while external-fun, variable-apply and saved-call exports do not. The
+same registered descriptor, or exact native send intercept, selects this policy;
+custom providers retain their authored instruction and declaration costs.
+Stateless canonical fixed-one declarations exclude their entry baseline at the
+original once-only invocation. Higher and dynamic declarations retain their
+current work receipts and require separate pinned body accounting; light-BIF
+classification alone cannot normalize them. Arithmetic reached through `Bif` or `GcBif` suppresses its
 registered fixed function-call baseline, matching OTP's inline arithmetic
 and integer bitwise instructions. The original stateless operand admission
 resolves qualified Small, atom and nil literals directly in its existing
@@ -1649,7 +1655,8 @@ field, and its unconditional cross-crate layout remains unchanged across
 interpreter and scheduler feature combinations.
 
 The send family has an explicit split cost matching OTP: the Send instruction
-or external call costs one ordinary reduction. A successful `do_send` also
+or direct external call costs one ordinary reduction; recording mode and
+indirect export entry omit that debit. A successful `do_send` also
 consumes four virtual reductions from the remaining scheduling budget. Those
 virtual reductions do not enter public process or statistics readouts. One
 signed slot adjustment excludes the exact virtual balance change, retaining

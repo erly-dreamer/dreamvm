@@ -35,7 +35,7 @@ main() ->
                            trycatch, guardbifs, tailext]],
     %% Bodies that add one call and one return.
     [report(P, N) || P <- [localcall, extcall, funcall, applycall]],
-    %% The documented residual: a BIF reached through call_ext.
+    %% One Small hash adds no work beyond direct call_ext ingress.
     report(bifcall, N),
     halt(0).
 

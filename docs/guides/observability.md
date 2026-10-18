@@ -12,6 +12,15 @@ no BEAM interpreter frames.
 This guide covers logging, inspecting processes from both sides, exposing
 service state, reading crashdumps, and health probes.
 
+## Read reductions
+
+Use `process_info(Pid, reductions)` to observe a process's accounted BEAM
+work. Successful sends also consume a virtual scheduling debit that is
+excluded from public process and statistics counters. Enabling `save_calls`
+changes the entry path, so reduction totals need not remain identical when
+recording is enabled. Garbage collection and ordinary body work retain their
+own charges.
+
 ## Logging and tracing
 
 DREAM bridges Erlang's `logger` and Rust's `tracing`. A `tracing::info!` in a

@@ -31,15 +31,10 @@
 //! exactly one loop body. At N = 1000 a body costing one reduction reports
 //! 1000.
 //!
-//! ## The one row that still differs
-//!
-//! `bifcall` is the documented residual, not a passing row: a BIF reached
-//! through `call_ext` costs DREAM the call instruction *plus* the BIF's own
-//! `#[bif(cost = N)]` charge, where OTP's `call_light_bif` charges one and
-//! `erlang:phash2/2` bumps nothing on top. Guard-position BIFs are free on both
-//! (`arith` and `guardbifs` pin that). Pinning the residual here rather than
-//! omitting the row means a change on either side has to come past this test.
-//! See the reduction row in `docs/reference/otp-parity-gaps.md`.
+//! The fixed-entry and send controls below also distinguish direct light-BIF
+//! ingress from external-fun, variable-apply and saved-call export ingress.
+//! `bifcall` retains its original one-Small `phash2` witness: successful
+//! capacity preparation must not invent work before the hash's first event.
 
 mod support;
 
@@ -142,15 +137,7 @@ fn dream_charges_reductions_per_call_like_otp() {
             wrong.push(format!("{label}: DREAM reported no row"));
             continue;
         };
-        // `bifcall` is the documented residual: DREAM's `call_ext` into a BIF
-        // charges the call instruction and then the BIF's own
-        // `#[bif(cost = N)]` on top, where OTP's `call_light_bif` charges one
-        // and `phash2` adds nothing. One extra reduction per call, no more.
-        let expected = if label == "bifcall" {
-            otp_value + i64::from(N)
-        } else {
-            otp_value
-        };
+        let expected = otp_value;
         if (dream_value - expected).abs() > tolerance {
             wrong.push(format!(
                 "{label}: DREAM {dream_value}, expected {expected} (OTP {otp_value})"
@@ -159,9 +146,8 @@ fn dream_charges_reductions_per_call_like_otp() {
     }
     assert!(
         wrong.is_empty(),
-        "DREAM must charge one reduction per call and none per ordinary \
-         instruction, and its externally-called-BIF residual must stay at one \
-         extra reduction per call. Rows outside the band: {wrong:#?}\n\
+        "DREAM must match the pinned per-call and BIF work counts. \
+         Rows outside the band: {wrong:#?}\n\
          === DREAM ===\n{dream_output}\n=== ORACLE ===\n{oracle}"
     );
 }
