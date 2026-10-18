@@ -3039,9 +3039,12 @@ is:
   This is an observable parity gap. A remotely requested major collection
   that kills its parked target at the max-heap limit emits `gc_major_start`
   and `gc_max_heap_size` on pinned OTP, without `gc_major_end`. Matching the
-  collection reply and killed result does not qualify those events or completed-collection
-  accounting. OTP's `erl_gc.c` exits its max-heap kill path before collection
-  completion and its end trace.
+  collection reply and killed result does not qualify those events. With the
+  fixture loaded before sampling VM totals, this killed request leaves OTP
+  collection and reclaimed-word counters unchanged, while DREAM increments
+  the collection count. OTP's `erl_gc.c` exits its max-heap kill path before
+  collection completion and its end trace. This pre-collection kill must not
+  be recorded as a completed collection.
   Under the selected heap, queued and pending request identifiers stay in the
   process root census until the exact running or parked inventory detaches
   them. The requester then receives a destination-built
