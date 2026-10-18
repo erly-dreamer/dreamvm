@@ -1573,14 +1573,12 @@ impl ProcessKernel {
             | PortMessage::ReadEpisode(_)
             | PortMessage::ReadProgress => return Ok(None),
         };
-        let port = port.clone();
-        let receiver = receiver.clone();
         let Some(vm) = self.vm_registries.as_ref().map(Arc::clone) else {
             return Ok(None);
         };
         let domain = table.identity_domain().clone();
         let Some(identity) =
-            dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&port, &domain)
+            dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain)
         else {
             return Ok(None);
         };
@@ -1603,6 +1601,8 @@ impl ProcessKernel {
             }
             return Ok(None);
         }
+        let port = port.clone();
+        let receiver = receiver.clone();
         let mut storage = Vec::new();
         if storage.try_reserve_exact(1).is_err() {
             if let Err(incident) = routes.retire() {
