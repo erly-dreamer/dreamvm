@@ -1263,6 +1263,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "otp/error_logger",
     "otp/erlang",
     "otp/erts_internal",
+    "otp/init",
     "otp/ets",
     "otp/logger",
     "otp/lists",

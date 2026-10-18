@@ -1607,11 +1607,23 @@ mod tests {
     /// `-s`. After this, `whereis(user)` resolves to a live pid.
     fn bring_up_user_io(sched: &mut Scheduler) -> dreamvm_term::Pid {
         load_io_dependencies(sched);
+        // Atom formatting reaches erl_features through erl_scan. Once the
+        // relay exists, init queries use the real wrapper and that owner.
+        let init = dreamvm_loader::parse_beam(
+            dreamvm_test_fixtures::otp_fixture_bytes("init")
+                .expect("pinned init wrapper fixture present"),
+        )
+        .expect("parse pinned init wrapper");
+        let init = lower(&init, &BifTable::new()).expect("lower pinned init wrapper");
+        sched
+            .activate_portable_module(Arc::new(init))
+            .expect("activate pinned init wrapper");
         BootExecutor::new(sched)
             .run(&apply_script("dreamvm_user_io", "ensure_kernel_io"))
             .unwrap_or_else(|error| {
                 panic!("dreamvm_user_io:ensure_kernel_io must register user: {error}")
             });
+        admit_boot_init_identity(sched).expect("original I/O boot admits its init relay");
         let user_idx = sched.atom_table().intern("user").expect("intern user");
         match sched.test_with_resident_ops(|residents| residents.whereis_name(&user_idx)) {
             Some(dreamvm_process::RegName::Pid(pid)) => pid,
@@ -1891,13 +1903,23 @@ mod tests {
         }
         let original_fun = original_fun.expect("real pre-init closure completes");
         let init_name = sched.atom_table().intern("init").unwrap();
-        assert!(sched.test_with_resident_ops(|ops| ops.whereis_name(&init_name)).is_none());
+        assert!(
+            sched
+                .test_with_resident_ops(|ops| ops.whereis_name(&init_name))
+                .is_none()
+        );
         assert_eq!(
-            sched.vm_identity_domain().init_process_pid().local_parts(sched.vm_identity_domain()),
+            sched
+                .vm_identity_domain()
+                .init_process_pid()
+                .local_parts(sched.vm_identity_domain()),
             Some((0, 0)),
         );
         BootExecutor::new(&mut sched)
-            .run(&apply_script("convergence_fun_identity", "store_preinit_fun"))
+            .run(&apply_script(
+                "convergence_fun_identity",
+                "store_preinit_fun",
+            ))
             .expect("minimal application execution does not create init");
         BootExecutor::new(&mut sched)
             .run(&apply_script("dreamvm_user_io", "ensure_init_relay"))
@@ -1911,7 +1933,10 @@ mod tests {
         };
         assert_eq!(encoded.pid, init.to_erly());
         BootExecutor::new(&mut sched)
-            .run(&apply_script("convergence_fun_identity", "stored_init_identity"))
+            .run(&apply_script(
+                "convergence_fun_identity",
+                "stored_init_identity",
+            ))
             .expect("pre-init closure metadata and selected ETF retain stable boot identity");
     }
 
