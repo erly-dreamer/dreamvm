@@ -388,6 +388,7 @@ impl SocketState {
         };
         let write_half = OwnedWriteHalf {
             socket: stream.clone(),
+            role: role.clone(),
             closed: closed.clone(),
         };
         let socket_fd = stream;

@@ -141,10 +141,15 @@ impl AsyncRead for OwnedReadHalf {
 /// Independent write serialization over that same selected descriptor.
 pub(crate) struct OwnedWriteHalf {
     pub(super) socket: Arc<SocketDescriptor>,
+    pub(super) role: Arc<std::sync::Mutex<TcpRole>>,
     pub(super) closed: Arc<std::sync::atomic::AtomicBool>,
 }
 impl OwnedWriteHalf {
     pub(super) fn try_write(&self, buf: &[u8]) -> std::io::Result<usize> {
+        let role = self.role.lock().expect("TCP role mutex poisoned");
+        if *role != TcpRole::Connected {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
         self.socket.try_write(buf)
     }
 }
@@ -164,7 +169,8 @@ impl AsyncWrite for OwnedWriteHalf {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        self.socket.poll_write(cx, buf)
+        let role = self.role.lock().expect("TCP role mutex poisoned");
+        self.socket.poll_write(cx, buf, *role == TcpRole::Connected)
     }
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Poll::Ready(Ok(()))

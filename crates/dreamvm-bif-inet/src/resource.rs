@@ -538,10 +538,15 @@ fn socket_send_command(
         // Host trap admission completes before this future can be polled.
         // Admit output once, before waiting for the existing writer lock.
         inner.preflight_io(IoDirection::Write)?;
-        let mut pending = PendingSocketSend::admit(Arc::clone(&inner.stats), data.len())?;
         if let (Some(source), Some(bytes)) = (inner.port_activity.as_ref(), command_bytes) {
             source.record_driver_output(bytes);
         }
+        // tcp_inet_commandv accepts its driver callback but rejects a fresh
+        // non-Connected send before tcp_sendv admits output accounting.
+        if *inner.role.lock().expect("TCP role mutex poisoned") != TcpRole::Connected {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOTCONN));
+        }
+        let mut pending = PendingSocketSend::admit(Arc::clone(&inner.stats), data.len())?;
         // A close ends the wait for the writer lock. It also ends the caller's
         // wait for the write itself, but not the write: see `write_committed`.
         let wh = tokio::select! {

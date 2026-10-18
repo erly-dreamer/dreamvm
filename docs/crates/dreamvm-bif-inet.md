@@ -50,6 +50,11 @@ role before selection and no guard across suspension. A new Listening ACCEPT res
 retired selection for its own first attempt. Full current-role byte, token,
 timer and active-admission consumers remain unfinished in the original Port
 bank; this source checkpoint does not qualify those runtime behaviors.
+The original write half shares that same role. A fresh non-Connected send
+returns enotconn before stream output accounting, while an admitted blocked
+writer keeps its selected wait parked in other roles. Its first physical
+EAGAIN captures the original descriptor queue before detached polling or
+FDOPEN. Full cross-role queued-output and control integration remain open.
 
 
 Canonical classic weak publication borrows the already reserved empty slot.

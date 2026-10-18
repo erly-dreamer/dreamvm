@@ -797,6 +797,7 @@ impl ClassicSocket {
     fn poll_write_input<T>(
         &self,
         cx: &mut std::task::Context<'_>,
+        enabled: bool,
         mut operation: impl FnMut(Nonowning) -> io::Result<T>,
     ) -> std::task::Poll<io::Result<T>> {
         use std::task::Poll;
@@ -808,7 +809,7 @@ impl ClassicSocket {
         });
         wait.waker = Some(cx.waker().clone());
         loop {
-            if state.ignored && wait.first_attempt.is_none() {
+            if !enabled || (state.ignored && wait.first_attempt.is_none()) {
                 state.write_wait = Some(wait);
                 return Poll::Pending;
             }
@@ -883,6 +884,7 @@ impl ClassicSocket {
         &self,
         cx: &mut std::task::Context<'_>,
         bytes: &[u8],
+        enabled: bool,
     ) -> std::task::Poll<io::Result<usize>> {
         #[cfg(any(
             target_os = "linux",
@@ -910,7 +912,9 @@ impl ClassicSocket {
             target_os = "fuchsia"
         )))]
         let flags = nix::sys::socket::MsgFlags::empty();
-        self.poll_write_input(cx, |descriptor| Self::send(descriptor, bytes, flags))
+        self.poll_write_input(cx, enabled, |descriptor| {
+            Self::send(descriptor, bytes, flags)
+        })
     }
     fn send(
         descriptor: Nonowning,
@@ -947,7 +951,22 @@ impl ClassicSocket {
             target_os = "fuchsia"
         )))]
         let flags = nix::sys::socket::MsgFlags::empty();
-        Self::send(self.descriptor(), bytes, flags)
+        let mut state = self.selection.lock().expect("classic selection poisoned");
+        let result = Self::send(state.descriptor, bytes, flags);
+        if result
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+            && state.write_wait.is_none()
+        {
+            // Capture the actual EAGAIN source before a detached writer can
+            // be polled or FDOPEN can replace the current descriptor.
+            state.write_wait = Some(SocketWait {
+                queue: state.write.clone(),
+                first_attempt: None,
+                waker: None,
+            });
+        }
+        result
     }
 }
 
