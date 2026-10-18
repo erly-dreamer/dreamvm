@@ -479,14 +479,6 @@ impl ClassicSocket {
         ))
     }
 
-    pub(crate) fn registered(
-        socket: std::sync::Arc<tokio::io::unix::AsyncFd<socket2::Socket>>,
-    ) -> io::Result<std::sync::Arc<Self>> {
-        let socket = std::sync::Arc::try_unwrap(socket)
-            .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
-        Self::owned(socket.into_inner())
-    }
-
     fn prebound_queue(
         descriptor: Nonowning,
         write: bool,
@@ -1075,9 +1067,7 @@ impl ClassicSocket {
 
     pub(crate) fn clear_queued_write(&self) -> Option<QueuedWriteRetirement> {
         let mut state = self.selection.lock().expect("classic selection poisoned");
-        let Some(wait) = state.write_wait.as_mut() else {
-            return None;
-        };
+        let wait = state.write_wait.as_mut()?;
         match &mut wait.purpose {
             WriteWaitPurpose::Connecting { parked } => {
                 if parked

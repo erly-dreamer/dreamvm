@@ -361,7 +361,6 @@ impl SocketState {
     ) -> std::io::Result<Self> {
         let stream = match stream {
             AcceptedStream::External(socket) => socket,
-            AcceptedStream::Registered(socket) => SocketDescriptor::registered(socket)?,
             AcceptedStream::Tcp(socket) => SocketDescriptor::owned(socket.into_std()?.into())?,
             AcceptedStream::Unix(socket) => SocketDescriptor::owned(socket.into_std()?.into())?,
         };

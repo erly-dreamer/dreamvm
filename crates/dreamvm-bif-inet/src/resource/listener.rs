@@ -400,25 +400,7 @@ pub async fn listener_accept(cell: &ListenerCell) -> Result<AcceptedStream, std:
     }
     let operation = async {
         match &kind {
-            ListenerKind::External(listener) => {
-                let socket = listener
-                    .async_io(tokio::io::Interest::READABLE, || {
-                        listener.descriptor().accept()
-                    })
-                    .await?;
-                let socket = socket2::Socket::from(socket);
-                tokio::io::unix::AsyncFd::new(socket)
-                    .map(|socket| AcceptedStream::Registered(Arc::new(socket)))
-            }
             ListenerKind::Tcp(l) => l.accept().await.map(|(s, _)| AcceptedStream::Tcp(s)),
-            ListenerKind::Registered(listener) => {
-                let (socket, _) = listener
-                    .async_io(tokio::io::Interest::READABLE, |listener| listener.accept())
-                    .await?;
-                socket.set_nonblocking(true)?;
-                tokio::io::unix::AsyncFd::new(socket)
-                    .map(|socket| AcceptedStream::Registered(Arc::new(socket)))
-            }
             ListenerKind::Unix(l) => l.accept().await.map(|(s, _)| AcceptedStream::Unix(s)),
         }
     };

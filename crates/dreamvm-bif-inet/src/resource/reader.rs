@@ -272,7 +272,7 @@ pub(super) async fn publish_active_input(
     match read_result {
         Ok(0) => {
             inner.finish_peer_eof(PeerEofDelivery::ActiveReader);
-            if publish_active_terminal(&inner, &tx) {
+            if publish_active_terminal(inner, tx) {
                 waker.wake();
             }
 
@@ -305,10 +305,10 @@ pub(super) async fn publish_active_input(
             // live (a mid-stream `setopts({packet, _})` takes effect on
             // the next frame), and framing stops at the active-mode
             // budget so any remainder is held raw for a later re-frame.
-            let outcome = drain_active_frames_locked(&inner, &buf[..n], &tx).await;
+            let outcome = drain_active_frames_locked(inner, &buf[..n], tx).await;
             if outcome.packet_error {
                 inner.finish_packet_too_large(IoErrorDelivery::ActiveReader);
-                let _ = publish_active_terminal(&inner, &tx);
+                let _ = publish_active_terminal(inner, tx);
                 waker.wake();
                 if inner
                     .exit_on_close
@@ -340,7 +340,7 @@ pub(super) async fn publish_active_input(
             let (e, terminal) =
                 inner.finish_io_error(IoDirection::Read, e, IoErrorDelivery::ActiveReader);
             if terminal {
-                let _ = publish_active_terminal(&inner, &tx);
+                let _ = publish_active_terminal(inner, tx);
             } else {
                 let _ = tx.send(SocketMessage::ErrorThenClosed(
                     crate::classic_error::classic_error_name(&e).to_string(),

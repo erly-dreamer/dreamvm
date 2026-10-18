@@ -485,12 +485,7 @@ fn apply_stream_multicast(
         .with_value(|state| state.clone_inner())
         .map_err(|_| einval.clone())?;
     let fd = inner.kind().ok_or(einval)?;
-    match fd {
-        crate::resource::ListenerKind::External(io) => {
-            apply_multicast_external(io.descriptor(), option)
-        }
-        fd => apply_multicast_fd(fd.owned_fd().expect("owned listener variant"), option),
-    }
+    apply_multicast_fd(fd.owned_fd(), option)
 }
 pub(crate) fn apply_multicast_external(
     fd: crate::socket_descriptor::Nonowning,

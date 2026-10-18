@@ -9,6 +9,10 @@ use dreamvm_term::ResourceRef;
 
 /// One accepted driver callback result and optional canonical close reason.
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the same worker moves its admitted write continuation without another allocation"
+)]
 pub enum ClassicDriverCommandDisposition {
     /// Publish the original inet reply, then optionally fail the same Port.
     Reply {
@@ -42,6 +46,10 @@ impl ClassicTcpCommandContinuation {
 
 /// The same original raw driver source for UDP and TCP.
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Home retains the original prepared command across refusal without allocating a new owner"
+)]
 pub enum PreparedClassicDriverCommand {
     /// Existing UDP driver payload and callback.
     Udp(crate::PreparedClassicUdpCommand),

@@ -196,43 +196,39 @@ impl ClassicPortResource {
                 .map_err(|_| ())?,
             _ => (None, None, None),
         };
-        let action = if socket.is_none() {
-            if operation == 0x03f1_a31c {
+        let action = if let Some(socket) = socket.as_ref() {
+            if operation == 0x03f1_a306 {
+                let family = socket.address_family();
+                match crate::inet_driver_selected::linked_address(data, family) {
+                    Ok((address, requested_port)) => DescriptorAction::Bind {
+                        address,
+                        requested_port,
+                    },
+                    Err(error) => DescriptorAction::Error(bind_error_name(error)),
+                }
+            } else if operation == 0x03f1_a31b {
+                match data {
+                    [high, low] => DescriptorAction::Listen(u16::from_be_bytes([*high, *low])),
+                    _ => DescriptorAction::Error("einval"),
+                }
+            } else if operation == 0x03f1_a30d {
+                match FdopenDescriptor::parse(InetDriverProtocol::Tcp, data) {
+                    Ok(descriptor) => DescriptorAction::Replace(descriptor),
+                    Err(error) => DescriptorAction::Error(error_name(error)),
+                }
+            } else if socket.descriptor().address(true).is_err() {
                 DescriptorAction::Error("enotconn")
             } else {
-                return Ok(None);
+                match data.first() {
+                    Some(0) => DescriptorAction::Ignore(false),
+                    Some(1) => DescriptorAction::Ignore(true),
+                    _ => DescriptorAction::Error("einval"),
+                }
             }
-        } else if operation == 0x03f1_a306 {
-            let socket = socket.as_ref().expect("admitted original descriptor");
-            let family = socket.address_family();
-            match crate::inet_driver_selected::linked_address(data, family) {
-                Ok((address, requested_port)) => DescriptorAction::Bind {
-                    address,
-                    requested_port,
-                },
-                Err(error) => DescriptorAction::Error(bind_error_name(error)),
-            }
-        } else if operation == 0x03f1_a31b {
-            match data {
-                [high, low] => DescriptorAction::Listen(u16::from_be_bytes([*high, *low])),
-                _ => DescriptorAction::Error("einval"),
-            }
-        } else if operation == 0x03f1_a30d {
-            match FdopenDescriptor::parse(InetDriverProtocol::Tcp, data) {
-                Ok(descriptor) => DescriptorAction::Replace(descriptor),
-                Err(error) => DescriptorAction::Error(error_name(error)),
-            }
-        } else if socket
-            .as_ref()
-            .is_some_and(|socket| socket.descriptor().address(true).is_err())
-        {
+        } else if operation == 0x03f1_a31c {
             DescriptorAction::Error("enotconn")
         } else {
-            match data.first() {
-                Some(0) => DescriptorAction::Ignore(false),
-                Some(1) => DescriptorAction::Ignore(true),
-                _ => DescriptorAction::Error("einval"),
-            }
+            return Ok(None);
         };
         Ok(Some(PreparedClassicDescriptorControl {
             socket,

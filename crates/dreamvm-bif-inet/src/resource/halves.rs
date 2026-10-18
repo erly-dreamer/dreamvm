@@ -196,7 +196,6 @@ pub(crate) enum AcceptedStream {
     External(Arc<crate::socket_descriptor::ClassicSocket>),
     Tcp(TcpStream),
     Unix(UnixStream),
-    Registered(Arc<tokio::io::unix::AsyncFd<socket2::Socket>>),
 }
 
 impl AcceptedStream {
@@ -213,7 +212,6 @@ impl AcceptedStream {
         match self {
             Self::Tcp(s) => Some(s.as_fd()),
             Self::Unix(s) => Some(s.as_fd()),
-            Self::Registered(s) => Some(s.get_ref().as_fd()),
             Self::External(_) => None,
         }
     }
@@ -355,27 +353,15 @@ pub(crate) fn bound_unix_socket(
 /// A live listen socket, keyed by address family.
 #[derive(Clone)]
 pub(crate) enum ListenerKind {
-    External(Arc<crate::socket_descriptor::ClassicSocket>),
     Tcp(Arc<TcpListener>),
-    Registered(Arc<tokio::io::unix::AsyncFd<socket2::Socket>>),
     Unix(Arc<UnixListener>),
 }
 
 impl ListenerKind {
-    pub(crate) fn owned_fd(&self) -> Option<BorrowedFd<'_>> {
+    pub(crate) fn owned_fd(&self) -> BorrowedFd<'_> {
         match self {
-            Self::External(_) => None,
-            Self::Tcp(l) => Some(l.as_fd()),
-            Self::Registered(l) => Some(l.get_ref().as_fd()),
-            Self::Unix(l) => Some(l.as_fd()),
-        }
-    }
-
-    pub(crate) fn local_addr(&self) -> std::io::Result<socket2::SockAddr> {
-        match self {
-            Self::External(io) => io.descriptor().address(false),
-            _ => socket2::SockRef::from(&self.owned_fd().expect("owned listener variant"))
-                .local_addr(),
+            Self::Tcp(listener) => listener.as_fd(),
+            Self::Unix(listener) => listener.as_fd(),
         }
     }
 
@@ -383,38 +369,22 @@ impl ListenerKind {
         &self,
         option: &crate::tcp::ConnectKernelOpt,
     ) -> std::io::Result<()> {
-        match self {
-            Self::External(io) => option.apply_external(io.descriptor()),
-            _ => option.apply(self.owned_fd().expect("owned listener variant")),
-        }
+        option.apply(self.owned_fd())
     }
 
     #[cfg(not(feature = "getopts-requested-kernel"))]
     pub(super) fn kernel_opts(&self) -> KernelOptSnapshot {
-        match self {
-            Self::External(io) => read_external_kernel_opts(
-                io.descriptor(),
-                #[cfg(feature = "getopts-requested-kernel")]
-                KernelOptMask(u32::MAX),
-            ),
-            _ => read_kernel_opts(self.owned_fd().expect("owned listener variant")),
-        }
+        read_kernel_opts(self.owned_fd())
     }
 
     #[cfg(feature = "getopts-requested-kernel")]
     pub(super) fn requested_kernel_opts(&self, mask: KernelOptMask) -> KernelOptSnapshot {
-        match self {
-            Self::External(io) => read_external_kernel_opts(io.descriptor(), mask),
-            _ => read_requested_kernel_opts(self.owned_fd().expect("owned listener variant"), mask),
-        }
+        read_requested_kernel_opts(self.owned_fd(), mask)
     }
 }
 
 impl AsRawFd for ListenerKind {
     fn as_raw_fd(&self) -> std::os::fd::RawFd {
-        match self {
-            Self::External(io) => io.as_raw_fd(),
-            _ => self.owned_fd().expect("owned listener variant").as_raw_fd(),
-        }
+        self.owned_fd().as_raw_fd()
     }
 }

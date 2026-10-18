@@ -241,6 +241,9 @@ impl ClassicTcpInput {
     ///
     /// # Errors
     /// Retains the current-role refusal or the original connect syscall errno.
+    ///
+    /// # Panics
+    /// Panics if the framework role or selection mutex is poisoned.
     pub fn admit_connect(
         &mut self,
         request: &ClassicTcpConnectRequest,
@@ -286,6 +289,9 @@ impl ClassicTcpInput {
 
     /// Poll current-role output without borrowing the parked writer's half.
     /// The bank still owns the original single token and its deadline.
+    ///
+    /// # Panics
+    /// Panics if the framework role mutex or original output receipt is invalid.
     pub fn poll_output(&mut self, cx: &mut Context<'_>) -> Poll<ClassicTcpOutputEvent> {
         let Some((output, _)) = self.output_selection.as_ref() else {
             return Poll::Pending;
@@ -334,6 +340,9 @@ impl ClassicTcpInput {
     /// Clear a prebound Connecting driver without closing its donor or role.
     /// The same alarm remains pending while the original buffer loan settles.
     /// Owned descriptor retirement remains a distinct current-owner transition.
+    ///
+    /// # Panics
+    /// Panics if the original retained framing receipt is internally incomplete.
     pub fn poll_prebound_connect_timeout(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
         if !self.inner.socket_fd.prebound() {
             return Poll::Ready(false);
@@ -540,10 +549,10 @@ impl ClassicTcpInput {
         );
         self.buffer = buffer;
         self.active_publication = None;
-        if self.inner.active_budget.load(Ordering::SeqCst) == 0 {
-            if let Some(wake) = self.inner.socket_fd.set_read_interest(false, false) {
-                wake.wake();
-            }
+        if self.inner.active_budget.load(Ordering::SeqCst) == 0
+            && let Some(wake) = self.inner.socket_fd.set_read_interest(false, false)
+        {
+            wake.wake();
         }
         Poll::Ready(ClassicTcpInputEvent::Active { alive })
     }
@@ -639,6 +648,9 @@ impl ClassicTcpInput {
 
     /// Frame the same completed bytes, or inspect its original buffered tail.
     /// Pending framing retains the exact input buffer and never rereads it.
+    ///
+    /// # Panics
+    /// Panics if the original retained framing receipt is internally incomplete.
     pub fn poll_passive_result(
         &mut self,
         cx: &mut Context<'_>,

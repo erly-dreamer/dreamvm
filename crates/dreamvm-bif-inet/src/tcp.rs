@@ -600,9 +600,8 @@ impl ClassicTcpBirthReady {
         }
     }
     pub(crate) fn activate(self) {
-        match self.0 {
-            ClassicTcpBirthResult::Connected(value) => value.activate(),
-            _ => {}
+        if let ClassicTcpBirthResult::Connected(value) = self.0 {
+            value.activate();
         }
     }
     pub(crate) fn into_result(self) -> Result<Self, crate::classic_birth::ClassicBirthFailure> {
@@ -2040,13 +2039,12 @@ impl PreparedSelectedTcpAccept {
                         )
                     })
                     .expect("fresh canonical TCP resource is open");
-                if self.active.is_active()
+                // End the role loan before selection and waker effects.
+                let connected = self.active.is_active()
                     && *inner.role.lock().expect("TCP role mutex poisoned")
-                        == crate::resource::TcpRole::Connected
-                {
-                    if let Some(wake) = inner.socket_fd.set_read_interest(true, true) {
-                        wake.wake();
-                    }
+                        == crate::resource::TcpRole::Connected;
+                if connected && let Some(wake) = inner.socket_fd.set_read_interest(true, true) {
+                    wake.wake();
                 }
             } else {
                 spawn_socket_reader(inner, tx, self.deliveries.waker(), &self.handle);
@@ -4880,10 +4878,10 @@ pub(crate) fn original_tcp_setopt_active_with_passive(
             let (mode, notify) =
                 transition_active_mode(current, update).map_err(|_| atom_einval())?;
             if let Some(id) = state.delivery_id() {
-                if let Some(owner) = state.owner() {
-                    if !deliveries.arm(id, mode, owner, None) {
-                        return Err(atom_einval());
-                    }
+                if let Some(owner) = state.owner()
+                    && !deliveries.arm(id, mode, owner, None)
+                {
+                    return Err(atom_einval());
                 }
             } else {
                 state.set_unregistered_active(mode);

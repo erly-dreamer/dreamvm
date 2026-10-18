@@ -231,13 +231,7 @@ fn descriptor_type(resource: &ClassicPortResource) -> Result<Vec<u8>, ClassicCon
             })
             .ok()
             .flatten(),
-        ClassicResource::Listener(listener) => listener
-            .with_value(|state| match state.clone_inner().kind() {
-                Some(crate::resource::ListenerKind::External(socket)) => socket.supplied_type(),
-                _ => None,
-            })
-            .ok()
-            .flatten(),
+        ClassicResource::Listener(_) => None,
     };
     let (family, kind) = if let Some((family, kind)) = supplied {
         (u32::from(family), u32::from(kind))
