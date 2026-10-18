@@ -10219,6 +10219,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.fcalls = fcalls;
                     match self.try_settle_lexical_map_update(request) {
                         Ok(Ok(())) => {
+                            if let Some(source) = &self.process.paid_call_source {
+                                eprintln!(
+                                    "paid map update settlement: source_ip={} old_local_ip={} committed_ip={} same_owner={}",
+                                    source.ip,
+                                    ip,
+                                    self.process.ip,
+                                    Arc::ptr_eq(&source.owner, &self.cur_module.owner().record)
+                                );
+                            }
                             ip = self.process.ip;
                             fcalls = self.process.fcalls;
                             continue;
