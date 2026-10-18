@@ -62964,7 +62964,7 @@ impl PreparedSelectedPortCloseTrace {
         table: &dreamvm_port::PortTable,
         sessions: &dreamvm_trace::registry::SessionMap,
         port: &dreamvm_term::Port,
-        class: dreamvm_trace::registry::SelectedPortTraceClass,
+        class: Option<dreamvm_trace::registry::SelectedPortTraceClass>,
     ) -> Result<Self, Option<Self>> {
         let domain = table.identity_domain().clone();
         let identity = dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain)
@@ -62996,9 +62996,11 @@ impl PreparedSelectedPortCloseTrace {
             control_schedule: None,
         });
         let mut prepared = Self { storage };
-        match sessions.selected_port_trace_routes(&identity, &domain, class) {
-            Ok(routes) => prepared.storage[0].routes = Some(routes),
-            Err(_) => return Err(Some(prepared)),
+        if let Some(class) = class {
+            match sessions.selected_port_trace_routes(&identity, &domain, class) {
+                Ok(routes) => prepared.storage[0].routes = Some(routes),
+                Err(_) => return Err(Some(prepared)),
+            }
         }
         Ok(prepared)
     }
@@ -63017,7 +63019,7 @@ impl PreparedSelectedPortCloseTrace {
             table,
             sessions,
             port,
-            match &event {
+            Some(match &event {
                 SelectedPortLifecycleTrace::Receive { .. } => {
                     dreamvm_trace::registry::SelectedPortTraceClass::Receive
                 }
@@ -63027,7 +63029,7 @@ impl PreparedSelectedPortCloseTrace {
                     dreamvm_trace::registry::SelectedPortTraceClass::Send
                 }
                 _ => dreamvm_trace::registry::SelectedPortTraceClass::Ports,
-            },
+            }),
         )?;
         let routes = prepared.storage[0]
             .routes
@@ -87702,11 +87704,17 @@ impl ProcessKernel {
             .trace
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(feature = "port-read-no-message-receive-snapshot")]
+        let receive_class = message
+            .is_some()
+            .then_some(dreamvm_trace::registry::SelectedPortTraceClass::Receive);
+        #[cfg(not(feature = "port-read-no-message-receive-snapshot"))]
+        let receive_class = Some(dreamvm_trace::registry::SelectedPortTraceClass::Receive);
         let mut prepared = PreparedSelectedPortCloseTrace::prepare_event_routes(
             table,
             &sessions,
             port,
-            dreamvm_trace::registry::SelectedPortTraceClass::Receive,
+            receive_class,
         )?;
         let domain = table.identity_domain();
         let identity = dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, domain)

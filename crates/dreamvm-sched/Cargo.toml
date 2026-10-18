@@ -66,6 +66,9 @@ ets-slot-rank-bench = ["beam"]
 
 # Owning-crate sender capture qualification; no facade forwarding.
 host-op-capture-bench = ["beam"]
+# Private direct-crate F298 candidate: omit unused RECEIVE snapshots for
+# message-free Port scheduling input. Not forwarded by the facade.
+port-read-no-message-receive-snapshot = ["beam"]
 # Private real-owner consumer for inet exit component controls.
 socket-exit-consumer-bench = ["beam", "dreamvm-bif-inet/socket-exit-bench"]
 # Private real scheduler consumer; decision stays direct in dreamvm-port.
