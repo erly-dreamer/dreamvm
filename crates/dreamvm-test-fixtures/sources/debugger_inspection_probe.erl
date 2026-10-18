@@ -530,6 +530,7 @@ file_fallback_shape() -> file_fallback_context(shape).
 print_file_fallback(raw, Current, Count, Registers, Frames) ->
     io:format("file_fallback_raw=~0tp~n", [{Current, Count, Registers, Frames}]);
 print_file_fallback(shape, {current_function, Current}, Count, Registers, Frames) ->
+    true = lists:all(fun({_, _, Info}) -> map_size(Info) =:= 2 end, Frames),
     Caller = {?MODULE, file_fallback_spin, 2},
     Counter = case {Current, Count, Registers, frame_shape(Frames)} of
         {Caller, 2, [{value, -7}, {value, C}],
