@@ -812,7 +812,33 @@ impl ProcessKernel {
     pub(crate) fn drive_selected_port_close_trace(
         &mut self,
         table: &mut dreamvm_port::PortTable,
+        deliveries: &dreamvm_resources::socket_delivery::SocketDeliveryRegistry,
     ) -> bool {
+        let receipt = self
+            .pending_selected_host_relationship
+            .as_ref()
+            .and_then(|head| head.1.as_ref())
+            .and_then(|trace| match trace.storage[0].completion.as_ref() {
+                Some(SelectedPortCloseTraceCompletion::Driver { receipt, .. }) => receipt.clone(),
+                _ => None,
+            });
+        if let Some(receipt) = receipt
+            && !receipt.is_published()
+        {
+            if matches!(
+                self.state.prepare_resident_delivery_route(receipt.owner()),
+                Ok(None)
+            ) && let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    deliveries.complete_missing_tcp_closed_notice(&receipt)
+                }))
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            if !receipt.is_published() {
+                return true;
+            }
+        }
         if self.drive_selected_port_start_prefix(table) {
             return true;
         }

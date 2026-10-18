@@ -118,6 +118,7 @@ pub(crate) fn prepare_classic_datagram_callback(
                                 reason: close,
                                 emit_closed,
                                 closed_receipt: None,
+                                closed_notice: None,
                             }
                         ));
                     }
@@ -149,6 +150,7 @@ pub(crate) fn prepare_classic_datagram_callback(
                             reason: Some(erly_symbols::Atom::known("einval")),
                             emit_closed: false,
                             closed_receipt: None,
+                            closed_notice: None,
                         })
                     );
                 }

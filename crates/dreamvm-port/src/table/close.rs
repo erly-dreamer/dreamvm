@@ -648,10 +648,53 @@ impl PreparedPortClose<'_> {
         (closed, captured)
     }
 
+    /// Atomically fence selected owner grants before accepting driver exit.
+    /// A stale owner or link cohort leaves this preparation unchanged.
+    pub(crate) fn commit_driver(
+        self,
+        reason: &OwnedTerm,
+        connected: &DreamPid,
+    ) -> Result<SelectedClosedPort, Self> {
+        let id = self
+            .port
+            .local_parts(&self.table.identity_domain)
+            .expect("prepared driver close has a local Port");
+        if &self.owner != connected
+            || !matches!(
+                self.table.classic_ports.get(&id),
+                Some(ClassicPortSeat::Live { .. })
+            )
+        {
+            return Err(self);
+        }
+        let generator = self.table.id_gen.clone();
+        let Some(retirement) =
+            generator.withdraw_driver_port(id, &self.port, &self.links, connected, || {
+                self.table
+                    .owner_snapshot(&self.port)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    == Some(connected)
+            })
+        else {
+            return Err(self);
+        };
+        Ok(self.commit_with_retirement(reason, Some(retirement)))
+    }
+
     /// Withdraw canonical membership and queue the admitted DOWN cohort only.
     /// The returned source must finish callbacks after registry guards end.
     #[doc(hidden)]
     pub fn commit_canonical(self, reason: &OwnedTerm) -> SelectedClosedPort {
+        self.commit_with_retirement(reason, None)
+    }
+
+    fn commit_with_retirement(
+        self,
+        reason: &OwnedTerm,
+        retirement: Option<crate::port_id::SelectedPortLiveRetirement>,
+    ) -> SelectedClosedPort {
         let Self {
             table,
             port,
@@ -661,7 +704,8 @@ impl PreparedPortClose<'_> {
             profile_activity,
             accept_sources,
         } = self;
-        let mut closed = table.commit_prepared_port_close(port, owner, reason, accept_sources);
+        let mut closed =
+            table.commit_prepared_port_close(port, owner, reason, accept_sources, retirement);
         closed.observer_activity = Some(profile_activity);
         closed.callbacks_pending = true;
         if deliver_closed {
@@ -818,6 +862,7 @@ impl PortTable {
         prepared_owner: DreamPid,
         reason: &OwnedTerm,
         mut accept_sources: Vec<ClassicAsyncAcceptState>,
+        retirement: Option<crate::port_id::SelectedPortLiveRetirement>,
     ) -> SelectedClosedPort {
         let port_id = self
             .require_local_port(&port_identity)
@@ -840,8 +885,11 @@ impl PortTable {
                 self.close_classic_accept_operations(&port, &mut accepts, &mut accept_sources);
                 SelectedPortDriverRetirement::ClassicAccepts(accepts, accept_sources)
             });
-            let live_close_observer =
-                self.drain_monitors_to_downs_canonical(port_id, &port, reason);
+            let live_close_observer = if let Some(retirement) = retirement {
+                self.drain_monitors_with_retirement(port_id, &port, reason, Some(retirement))
+            } else {
+                self.drain_monitors_to_downs_canonical(port_id, &port, reason)
+            };
             let close_incident = None;
             return SelectedClosedPort {
                 driver_retirement,

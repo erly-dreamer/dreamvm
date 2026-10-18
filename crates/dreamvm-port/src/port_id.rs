@@ -406,6 +406,43 @@ impl PortIdGenerator {
         }
     }
 
+    /// Validate the prepared driver graph and withdraw under the same lock
+    /// used by an independently delivered controlling-process grant.
+    pub(crate) fn withdraw_driver_port(
+        &self,
+        id: u64,
+        port: &dreamvm_term::Port,
+        links: &[dreamvm_term::Pid],
+        connected: &dreamvm_term::Pid,
+        owner_is_current: impl FnOnce() -> bool,
+    ) -> Option<SelectedPortLiveRetirement> {
+        let mut state = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let observer = state.close_observer.clone();
+        let row = state.ids.get_mut(&id)?;
+        if row.phase != SelectedPortPhase::Live
+            || &row.port != port
+            || !row
+                .links
+                .iter()
+                .filter(|pid| *pid != connected)
+                .eq(links.iter())
+            || !owner_is_current()
+        {
+            return None;
+        }
+        row.links.retain(|pid| pid != connected);
+        row.phase = SelectedPortPhase::Closing;
+        Some(SelectedPortLiveRetirement {
+            id,
+            port: row.port.clone(),
+            live: Arc::clone(&self.live),
+            observer,
+        })
+    }
+
     pub(crate) fn withdraw_selected_port(&self, id: u64) -> Option<SelectedPortLiveRetirement> {
         let mut state = self
             .live

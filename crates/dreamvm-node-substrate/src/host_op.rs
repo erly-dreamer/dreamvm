@@ -2081,7 +2081,8 @@ pub enum HostOp {
     SelectedPortName(crate::selected_port_home::SelectedPortNameRequest),
 
     /// Original classic driver terminal on its captured Port-table home.
-    /// This source-free completion has no caller PID or result-slot authority.
+    /// The original head can retain an unpublished Closed notice and its
+    /// receipt across preparation refusal. It has no caller result authority.
     /// The scheduler qualifies the exact full Port before canonical close.
     #[doc(hidden)]
     #[cfg(feature = "beam")]
@@ -2090,6 +2091,7 @@ pub enum HostOp {
         reason: Option<erly_symbols::Atom>,
         emit_closed: bool,
         closed_receipt: Option<dreamvm_resources::socket_delivery::ClosedSocketNoticeReceipt>,
+        closed_notice: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
     },
 
     /// One generation-bound resident effect awaiting owner-side validation.

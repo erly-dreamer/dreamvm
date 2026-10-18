@@ -261,6 +261,34 @@ impl PreparedOwnedPortExit<'_> {
         })
     }
 
+    /// Accept driver exit only while its prepared connected owner and links
+    /// remain current under the original selected-grant lock.
+    #[doc(hidden)]
+    pub fn commit_driver(self, connected: &DreamPid) -> Result<SelectedCommittedPortExit, Self> {
+        let Self {
+            close,
+            reason,
+            replaced_reason,
+            normal,
+            broken_link,
+        } = self;
+        match close.commit_driver(&reason, connected) {
+            Ok(closed) => Ok(SelectedCommittedPortExit {
+                closed,
+                reason,
+                replaced_reason,
+                profile_captured: false,
+            }),
+            Err(close) => Err(Self {
+                close,
+                reason,
+                replaced_reason,
+                normal,
+                broken_link,
+            }),
+        }
+    }
+
     /// Withdraw the original canonical seat before postguard callbacks.
     #[doc(hidden)]
     pub fn commit_canonical(self) -> SelectedCommittedPortExit {

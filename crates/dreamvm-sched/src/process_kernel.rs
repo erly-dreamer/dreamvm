@@ -3405,6 +3405,7 @@ impl ProcessKernel {
         reason: Option<erly_symbols::Atom>,
         emit_closed: bool,
         closed_receipt: Option<dreamvm_resources::socket_delivery::ClosedSocketNoticeReceipt>,
+        closed_notice: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
     ) {
         assert!(self.pending_selected_host_relationship.is_none());
         self.pending_selected_host_relationship = Some(
@@ -3413,6 +3414,7 @@ impl ProcessKernel {
                 reason,
                 emit_closed,
                 closed_receipt,
+                closed_notice,
             })),
         );
     }

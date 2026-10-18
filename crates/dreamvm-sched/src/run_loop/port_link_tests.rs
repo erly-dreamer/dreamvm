@@ -147,6 +147,7 @@ fn run_link_close(trapping: bool, priority: bool) {
                 reason: OwnedTerm::portable_atom(Atom::known("original_close")),
             },
             None,
+            false,
         )
         .unwrap_or_else(|_| panic!("original close reserves its original link cohort"));
     assert!(incident.is_none());

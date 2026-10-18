@@ -3568,10 +3568,10 @@ impl Scheduler {
             let mut external_taken = 0usize;
             'host_ops: loop {
                 let mut progressed = false;
-                if self
-                    .kernel
-                    .drive_selected_port_close_trace(&mut self.io.port_table)
-                {
+                if self.kernel.drive_selected_port_close_trace(
+                    &mut self.io.port_table,
+                    &self.env.socket_delivery_registry,
+                ) {
                     if self.kernel.selected_host_op_cutoff_active() {
                         self.arm_selected_native_continuation_retry();
                         break;
@@ -4461,6 +4461,7 @@ impl Scheduler {
         &mut self,
         call: dreamvm_port::ResidentPortCall,
         broken_link: Option<&DreamPid>,
+        driver: bool,
     ) -> Result<SelectedPortHomeExitSettlement, dreamvm_port::ResidentPortCall> {
         use dreamvm_node_substrate::selected_port_home::{
             SelectedPortHomeResult, SelectedPortHomeTerminal,
@@ -4543,7 +4544,7 @@ impl Scheduler {
             let identity =
                 dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&port, &domain)
                     .expect("the original Home close has qualified its Port");
-            if sessions.has_selected_port_trace(&identity, &domain) {
+            if driver || sessions.has_selected_port_trace(&identity, &domain) {
                 match self.kernel.prepare_port_close_trace(
                     table,
                     &mut sessions,
@@ -4572,7 +4573,23 @@ impl Scheduler {
         };
         let domain = prepared.trace_source().0.identity_domain().clone();
         let down_checkpoint = prepared.trace_source().0.monitor_down_checkpoint();
-        let mut committed = prepared.commit_canonical();
+        let mut committed = if driver {
+            match prepared.commit_driver(broken_link.expect("driver connected owner")) {
+                Ok(committed) => committed,
+                Err(prepared) => {
+                    let call = restore(prepared.withdraw_original_reason());
+                    drop(sessions);
+                    if let Some(trace) = trace
+                        && let Err(incident) = trace.retire()
+                    {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return Err(call);
+                }
+            }
+        } else {
+            prepared.commit_canonical()
+        };
         if let Some(trace) = &mut trace {
             trace.commit_retirement(&mut sessions, &domain);
         }
@@ -4634,58 +4651,66 @@ impl Scheduler {
         port: DreamPort,
         reason: Option<Atom>,
         emit_closed: bool,
-        closed_receipt: Option<socket_delivery::ClosedSocketNoticeReceipt>,
+        mut closed_receipt: Option<socket_delivery::ClosedSocketNoticeReceipt>,
+        mut closed_notice: Option<socket_delivery::PreparedSocketNotice>,
     ) {
-        if !matches!(
-            self.io.port_table.classic_driver_delivery_route(&port),
-            Ok(Some(_))
-        ) {
-            return;
-        }
-        if emit_closed {
-            if closed_receipt.is_none() {
-                let owner = match self.io.port_table.owner_snapshot(&port) {
-                    Ok(Some(owner)) => owner,
-                    _ => return,
-                };
-                let deliveries = self
-                    .io
-                    .port_table
-                    .classic_driver_delivery_route(&port)
-                    .ok()
-                    .flatten()
-                    .expect("the same qualified driver route");
-                let (notice, receipt) =
-                    match deliveries.prepare_tcp_closed_notice(owner, port.clone()) {
-                        Ok(admitted) => admitted,
-                        Err(_) => {
-                            self.kernel.retain_pending_classic_driver_failure(
-                                port,
-                                reason,
-                                emit_closed,
-                                None,
-                            );
-                            self.arm_selected_native_continuation_retry();
-                            return;
-                        }
-                    };
-                // Stage exact progress before the original queue commit can wake.
-                self.kernel.retain_pending_classic_driver_failure(
-                    port,
-                    reason,
-                    emit_closed,
-                    Some(receipt),
-                );
-                if let Err(incident) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notice.commit()))
-                {
+        let deliveries = match self.io.port_table.classic_driver_delivery_route(&port) {
+            Ok(Some(route)) => route,
+            _ => return,
+        };
+        let owner = match self.io.port_table.owner_snapshot(&port) {
+            Ok(Some(owner)) => owner,
+            _ => return,
+        };
+        // A target grant can win before terminal acceptance. Retire only the
+        // unpublished stale recipient and prepare again for this same event.
+        if closed_notice.is_some()
+            && closed_receipt
+                .as_ref()
+                .is_some_and(|receipt| receipt.owner() != &owner)
+        {
+            let notice = closed_notice.take();
+            let receipt = closed_receipt.take();
+            for result in [
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(notice))),
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(receipt))),
+            ] {
+                if let Err(incident) = result {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
-                self.arm_selected_native_continuation_retry();
-                return;
             }
-            let receipt = closed_receipt.as_ref().expect("same queued closed notice");
-            if !receipt.is_published() {
+        }
+        if emit_closed && closed_receipt.is_none() {
+            match deliveries.prepare_tcp_closed_notice(owner.clone(), port.clone()) {
+                Ok((notice, receipt)) => {
+                    closed_notice = Some(notice);
+                    closed_receipt = Some(receipt);
+                }
+                Err(_) => {
+                    self.kernel.retain_pending_classic_driver_failure(
+                        port,
+                        reason,
+                        emit_closed,
+                        None,
+                        None,
+                    );
+                    self.arm_selected_native_continuation_retry();
+                    return;
+                }
+            }
+        }
+        let Some(close_reason) = reason.clone() else {
+            // Descriptor-only closure leaves the original Port and its owner
+            // transfer semantics live. It authors no terminal graph frontier.
+            if let Some(notice) = closed_notice
+                && let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notice.commit()))
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            if let Some(receipt) = closed_receipt.as_ref()
+                && !receipt.is_published()
+            {
                 if matches!(
                     self.kernel
                         .state()
@@ -4706,27 +4731,18 @@ impl Scheduler {
                         reason,
                         emit_closed,
                         closed_receipt,
+                        None,
                     );
                     self.arm_selected_native_continuation_retry();
-                    return;
                 }
             }
-        }
-        let Some(close_reason) = reason.clone() else {
             return;
         };
         let operation = dreamvm_port::ResidentPortCall::Exit {
             port: port.clone(),
             reason: OwnedTerm::portable_atom(close_reason),
         };
-        // io.c driver_exit unlinks the connected process before delivering
-        // the exit. Keep that unlink inside the original accepted close so
-        // cohort refusal leaves the live graph and all other links unchanged.
-        let owner = match self.io.port_table.owner_snapshot(&port) {
-            Ok(Some(owner)) => owner,
-            _ => return,
-        };
-        match self.settle_original_home_port_exit(operation, Some(&owner)) {
+        match self.settle_original_home_port_exit(operation, Some(&owner), true) {
             Err(operation) => {
                 if let Err(incident) =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(operation)))
@@ -4738,10 +4754,19 @@ impl Scheduler {
                     reason,
                     emit_closed,
                     closed_receipt,
+                    closed_notice,
                 );
                 self.arm_selected_native_continuation_retry();
             }
             Ok((result, incident, trace)) => {
+                // The graph is now Closing. No selected target grant can
+                // change the captured recipient before this notice commits.
+                if let Some(notice) = closed_notice.take()
+                    && let Err(incident) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notice.commit()))
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
                 // This driver source owns no caller result or acknowledgement.
                 let mut first = incident;
                 if let Err(incident) =
@@ -6320,7 +6345,7 @@ impl Scheduler {
                     port: port.clone(),
                     reason: OwnedTerm::portable_atom(Atom::known("einval")),
                 };
-                return match self.settle_original_home_port_exit(exit, None) {
+                return match self.settle_original_home_port_exit(exit, None, false) {
                     Err(_) => Err(retry(Driver::PacketOverflow, bytes, source)),
                     Ok((result, incident, trace)) => {
                         let result = match result {
@@ -8199,7 +8224,7 @@ impl Scheduler {
                 SelectedPortHomeDestination::OwnerExit { subject, .. } => Some(subject),
                 SelectedPortHomeDestination::Caller(_) => None,
             };
-            self.settle_original_home_port_exit(call, broken_link)
+            self.settle_original_home_port_exit(call, broken_link, false)
         };
         let (result, incident, mut close_trace) = match executed {
             Ok(executed) => executed,
@@ -8438,7 +8463,14 @@ impl Scheduler {
                 reason,
                 emit_closed,
                 closed_receipt,
-            } => self.apply_classic_driver_failure(port, reason, emit_closed, closed_receipt),
+                closed_notice,
+            } => self.apply_classic_driver_failure(
+                port,
+                reason,
+                emit_closed,
+                closed_receipt,
+                closed_notice,
+            ),
             // Fire-and-forget send (OTP `!`). Local targets land in a mailbox +
             // wakeup; remote targets route onto the existing `pending_dist_sends`
             // queue the daemon already flushes.
@@ -14437,6 +14469,7 @@ impl Scheduler {
                     close_port.then(|| Atom::known("normal")),
                     emit_closed,
                     None,
+                    None,
                 );
                 continue;
             }
@@ -19818,8 +19851,8 @@ mod resident_locality_tests {
         };
         use dreamvm_gc::{ProcessHeap, ProcessTermScope};
         use dreamvm_resources::inet_control::{
-            SelectedInetControlAck, SelectedInetControlGrant, SelectedInetControlProtocol,
-            SelectedInetControlResult, SelectedInetControlError,
+            SelectedInetControlAck, SelectedInetControlError, SelectedInetControlGrant,
+            SelectedInetControlProtocol, SelectedInetControlResult,
         };
         use dreamvm_term::ExecutionWord;
         struct ListenArguments<'scope, 'heap> {
@@ -19887,131 +19920,220 @@ mod resident_locality_tests {
             }
         }
 
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _entered = runtime.enter();
-        let mut original = Scheduler::new(
-            dreamvm_atom_table::AtomTable::default(),
-            dreamvm_bif_erlang::BifTable::new(),
-        ).unwrap();
-        original.kernel.claim_resident_home().unwrap();
-        let mut drive = original.drive_context();
-        let scheduler = drive.scheduler_mut();
-        let owner = scheduler.test_admit_resident(SpawnOpts::default());
-        let target = scheduler.test_admit_resident(SpawnOpts::default());
-        dreamvm_resources::async_bif::set_current_pid(owner.clone());
-        let mut heap = ProcessHeap::new_in_term_domain(
-            scheduler.kernel.state().term_domain_lease(),
-        ).unwrap();
-        let plan = heap.with_term_scope(|mut scope| {
-            let words = [scope.small(0).unwrap(), scope.nil()];
-            let brand = NativeCallBrand::new();
-            let arguments = ListenArguments {
-                words,
-                scope: std::cell::RefCell::new(&mut scope),
-            };
-            ClassicBirthPlan::tcp_listen(
-                BifArgs::from_scope(TermScope::from_backend(&brand, &arguments)),
-                ClassicTcpFamily::Inet,
-            ).unwrap()
-        });
-        dreamvm_resources::async_bif::clear_current_pid();
-        let route = plan.registry().clone();
-        let mut admission = scheduler
-            .io
-            .port_table
-            .prepare_classic_port_admission(
-                owner.clone(),
-                Arc::clone(&scheduler.env.inet_monitor_registry),
-                scheduler.socket_delivery_registry(),
-            )
-            .unwrap();
-        let port = admission.port().clone();
-        let domain = scheduler.vm_identity_domain().clone();
-        match &route {
-            ClassicBirthRegistry::Tcp(registry) => registry
-                .prepare_classic_locator(port.clone(), &domain)
-                .unwrap(),
-            ClassicBirthRegistry::Udp(registry) => registry
-                .prepare_classic_locator(port.clone(), &domain)
-                .unwrap(),
+        enum CloseCase {
+            Terminal,
+            DescriptorOnly,
+            StalePreparation,
         }
-        // Only the host future runs here, outside table/resident/heap loans. This
-        // is the actual already-admitted plan, not a BIF body blocking its home.
-        let ready = tokio::runtime::Handle::current()
-            .block_on(plan.start(port.clone(), admission.activity_source().clone()))
-            .unwrap();
-        scheduler
-            .io
-            .port_table
-            .prepare_classic_port_resource(
-                &mut admission,
-                ready.resource(),
-                &route,
-                ready.backend_override(),
-                ready.tcp_runtime(),
+        for case in [
+            CloseCase::Terminal,
+            CloseCase::DescriptorOnly,
+            CloseCase::StalePreparation,
+        ] {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            let mut original = Scheduler::new(
+                dreamvm_atom_table::AtomTable::default(),
+                dreamvm_bif_erlang::BifTable::new(),
             )
             .unwrap();
-        let locator = scheduler
-            .io
-            .port_table
-            .prepared_classic_port_locator(&admission)
-            .unwrap();
-        route
-            .with_prepared_classic_locator_publication(&port, &domain, |credit| {
-                scheduler
-                    .io
-                    .port_table
-                    .commit_prepared_classic_port_admission(&mut admission)
+            original.kernel.claim_resident_home().unwrap();
+            let mut drive = original.drive_context();
+            let scheduler = drive.scheduler_mut();
+            let owner = scheduler.test_admit_resident(SpawnOpts::default());
+            let target = scheduler.test_admit_resident(SpawnOpts::default());
+            dreamvm_resources::async_bif::set_current_pid(owner.clone());
+            let mut heap =
+                ProcessHeap::new_in_term_domain(scheduler.kernel.state().term_domain_lease())
                     .unwrap();
-                credit.commit(locator);
-            })
-            .unwrap();
-        admission.retire().unwrap();
-        let resource = ready.resource().clone();
-        ready.activate();
+            let plan = heap.with_term_scope(|mut scope| {
+                let words = [scope.small(0).unwrap(), scope.nil()];
+                let brand = NativeCallBrand::new();
+                let arguments = ListenArguments {
+                    words,
+                    scope: std::cell::RefCell::new(&mut scope),
+                };
+                ClassicBirthPlan::tcp_listen(
+                    BifArgs::from_scope(TermScope::from_backend(&brand, &arguments)),
+                    ClassicTcpFamily::Inet,
+                )
+                .unwrap()
+            });
+            dreamvm_resources::async_bif::clear_current_pid();
+            let route = plan.registry().clone();
+            let mut admission = scheduler
+                .io
+                .port_table
+                .prepare_classic_port_admission(
+                    owner.clone(),
+                    Arc::clone(&scheduler.env.inet_monitor_registry),
+                    scheduler.socket_delivery_registry(),
+                )
+                .unwrap();
+            let port = admission.port().clone();
+            let domain = scheduler.vm_identity_domain().clone();
+            match &route {
+                ClassicBirthRegistry::Tcp(registry) => registry
+                    .prepare_classic_locator(port.clone(), &domain)
+                    .unwrap(),
+                ClassicBirthRegistry::Udp(registry) => registry
+                    .prepare_classic_locator(port.clone(), &domain)
+                    .unwrap(),
+            }
+            // Only the host future runs here, outside table/resident/heap loans. This
+            // is the actual already-admitted plan, not a BIF body blocking its home.
+            let ready = tokio::runtime::Handle::current()
+                .block_on(plan.start(port.clone(), admission.activity_source().clone()))
+                .unwrap();
+            scheduler
+                .io
+                .port_table
+                .prepare_classic_port_resource(
+                    &mut admission,
+                    ready.resource(),
+                    &route,
+                    ready.backend_override(),
+                    ready.tcp_runtime(),
+                )
+                .unwrap();
+            let locator = scheduler
+                .io
+                .port_table
+                .prepared_classic_port_locator(&admission)
+                .unwrap();
+            route
+                .with_prepared_classic_locator_publication(&port, &domain, |credit| {
+                    scheduler
+                        .io
+                        .port_table
+                        .commit_prepared_classic_port_admission(&mut admission)
+                        .unwrap();
+                    credit.commit(locator);
+                })
+                .unwrap();
+            admission.retire().unwrap();
+            let resource = ready.resource().clone();
+            ready.activate();
 
-        let dreamvm_bif_inet::SelectedInetControlAdmission::Transfer(source) =
-            dreamvm_bif_inet::admit_selected_inet_control(
-                resource.clone(), SelectedInetControlProtocol::Tcp, &owner, &target,
-            )
-        else {
-            panic!("the actual canonical socket admits its owner transfer");
-        };
-        let source = runtime.block_on(source.begin_quiesce()).unwrap();
-        let source = source.pause_registry().unwrap();
-        let link = scheduler.io.port_table
-            .prepare_classic_owner_link_transfer(&port, &owner, &target).unwrap();
-        let (ack, wait) = SelectedInetControlAck::channel();
-        let grant = SelectedInetControlGrant::new(source, ack).with_owner_link(Some(link));
+            let dreamvm_bif_inet::SelectedInetControlAdmission::Transfer(source) =
+                dreamvm_bif_inet::admit_selected_inet_control(
+                    resource.clone(),
+                    SelectedInetControlProtocol::Tcp,
+                    &owner,
+                    &target,
+                )
+            else {
+                panic!("the actual canonical socket admits its owner transfer");
+            };
+            let source = runtime.block_on(source.begin_quiesce()).unwrap();
+            let source = source.pause_registry().unwrap();
+            let link = scheduler
+                .io
+                .port_table
+                .prepare_classic_owner_link_transfer(&port, &owner, &target)
+                .unwrap();
+            let (ack, wait) = SelectedInetControlAck::channel();
+            let grant = SelectedInetControlGrant::new(source, ack).with_owner_link(Some(link));
 
-        // The same original closed notice is queued, but no mailbox admission
-        // has acknowledged it. The target already owns a genuine grant.
-        scheduler.apply_classic_driver_failure(
-            port.clone(), Some(Atom::known("normal")), true, None,
-        );
-        assert!(scheduler.kernel.selected_host_op_cutoff_active());
-        grant.commit(target);
-        assert_eq!(runtime.block_on(wait),
-            SelectedInetControlResult::Error(SelectedInetControlError::Closed),
-            "an accepted terminal fences even an independently admitted target grant");
-        assert!(!resource.is_closed(), "physical retirement waits for the notice");
-        assert_eq!(scheduler.io.port_table.is_port_open(&port), Ok(false));
-        let registry = scheduler.socket_delivery_registry();
-        let notices = registry.drain_where(|pid| pid == &owner);
-        assert_eq!(notices.len(), 1);
-        let socket_delivery::SocketMessage::ClosedNotice(receipt) = &notices[0].message else {
-            panic!("the original pending closed source remains intact");
-        };
-        assert_eq!(receipt.owner(), &owner);
-        assert!(!receipt.is_published());
-        receipt.complete();
-        drop(notices);
-        scheduler.drain_host_ops();
-        assert!(!scheduler.kernel.selected_host_op_cutoff_active());
-        assert!(resource.is_closed());
+            if matches!(case, CloseCase::StalePreparation) {
+                let dreamvm_port::SelectedPortExitPreparation::Live(mut prepared) =
+                    dreamvm_port::prepare_port_exit_owned(
+                        port.clone(),
+                        OwnedTerm::portable_atom(Atom::known("normal")),
+                        &mut scheduler.io.port_table,
+                    )
+                    .unwrap_or_else(|_| panic!("admit original close preparation"))
+                else {
+                    panic!("same live driver");
+                };
+                prepared.prepare_broken_link(&owner);
+                grant.commit(target.clone());
+                assert_eq!(runtime.block_on(wait), SelectedInetControlResult::Ok);
+                let prepared = match prepared.commit_driver(&owner) {
+                    Err(prepared) => prepared,
+                    Ok(_) => panic!("a stale prepared owner cannot commit terminal effects"),
+                };
+                drop(prepared.withdraw_original_reason());
+                assert_eq!(scheduler.io.port_table.is_port_open(&port), Ok(true));
+                assert_eq!(
+                    scheduler.io.port_table.owner_snapshot(&port),
+                    Ok(Some(target))
+                );
+                assert!(!resource.is_closed());
+                assert!(
+                    scheduler
+                        .socket_delivery_registry()
+                        .drain_where(|_| true)
+                        .is_empty()
+                );
+                scheduler.apply_classic_driver_failure(
+                    port,
+                    Some(Atom::known("normal")),
+                    false,
+                    None,
+                    None,
+                );
+                scheduler.drain_host_ops();
+                assert!(resource.is_closed());
+                continue;
+            }
+            let terminal = matches!(case, CloseCase::Terminal);
+            // The same original closed notice is queued, but no mailbox admission
+            // has acknowledged it. The target already owns a genuine grant.
+            scheduler.apply_classic_driver_failure(
+                port.clone(),
+                terminal.then(|| Atom::known("normal")),
+                true,
+                None,
+                None,
+            );
+            assert!(scheduler.kernel.selected_host_op_cutoff_active());
+            grant.commit(target);
+            assert_eq!(
+                runtime.block_on(wait),
+                if terminal {
+                    SelectedInetControlResult::Error(SelectedInetControlError::Closed)
+                } else {
+                    SelectedInetControlResult::Ok
+                },
+                "only accepted Port termination fences the independently admitted target grant"
+            );
+            assert!(
+                !resource.is_closed(),
+                "physical retirement waits for the notice"
+            );
+            assert_eq!(scheduler.io.port_table.is_port_open(&port), Ok(!terminal));
+            let registry = scheduler.socket_delivery_registry();
+            let notices = registry.drain_where(|pid| pid == &owner);
+            assert_eq!(notices.len(), 1);
+            let socket_delivery::SocketMessage::ClosedNotice(receipt) = &notices[0].message else {
+                panic!("the original pending closed source remains intact");
+            };
+            assert_eq!(receipt.owner(), &owner);
+            assert!(!receipt.is_published());
+            receipt.complete();
+            drop(notices);
+            scheduler.drain_host_ops();
+            assert!(!scheduler.kernel.selected_host_op_cutoff_active());
+            if !terminal {
+                assert!(
+                    !resource.is_closed(),
+                    "descriptor-only notice does not retire the Port resource"
+                );
+                scheduler.apply_classic_driver_failure(
+                    port,
+                    Some(Atom::known("normal")),
+                    false,
+                    None,
+                    None,
+                );
+                scheduler.drain_host_ops();
+            }
+            assert!(resource.is_closed());
+        }
     }
 
     #[test]

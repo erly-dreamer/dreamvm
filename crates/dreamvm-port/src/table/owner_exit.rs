@@ -296,6 +296,16 @@ impl PortTable {
         reason: &RetainedPortMonitorReason,
     ) -> Option<crate::port_id::SelectedPortLiveRetirement> {
         let observer = self.id_gen.withdraw_selected_port(port_id);
+        self.drain_monitors_with_retirement(port_id, port, reason, observer)
+    }
+
+    pub(super) fn drain_monitors_with_retirement(
+        &mut self,
+        port_id: u64,
+        port: &DreamPort,
+        reason: &RetainedPortMonitorReason,
+        observer: Option<crate::port_id::SelectedPortLiveRetirement>,
+    ) -> Option<crate::port_id::SelectedPortLiveRetirement> {
         let Some(monitors) = self.monitored_by.remove(&port_id) else {
             return observer;
         };
