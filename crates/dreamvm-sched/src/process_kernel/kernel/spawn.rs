@@ -1059,7 +1059,7 @@ impl ProcessKernel {
         };
         let term_lease = state.term_domain_lease();
         let state_roots = state.gc_root_authorities();
-        let atom_table = state.arc_atom_table();
+        let atom_table = state.atom_table();
         let Some(mut lease) = residents
             .lease_pending_activation(pid, &activation)
             .ok()

@@ -2383,7 +2383,7 @@ impl<'a> ChildAdmission<'a> {
             reserved
                 .prepare_native_startup_dictionary(
                     kernel.state().term_domain_lease(),
-                    &kernel.state().arc_atom_table(),
+                    kernel.state().atom_table(),
                     parent_ancestry,
                     config.native_type,
                 )
