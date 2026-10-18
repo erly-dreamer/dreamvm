@@ -929,9 +929,8 @@ fn getservbyname_lookup(name: *const libc::c_char, proto: *const libc::c_char) -
 /// Resolve a detached service name with the same serialized host lookup as
 /// `prim_net:getservbyname/2`. SCTP connect supplies `"sctp"` here rather
 /// than accepting a TCP service with the same name.
-pub(crate) fn selected_named_service_port(name: &str, protocol: &str) -> Option<u16> {
+pub(crate) fn selected_named_service_port(name: &str, protocol: &std::ffi::CStr) -> Option<u16> {
     let name = std::ffi::CString::new(name).ok()?;
-    let protocol = std::ffi::CString::new(protocol).ok()?;
     getservbyname_lookup(name.as_ptr(), protocol.as_ptr())
 }
 

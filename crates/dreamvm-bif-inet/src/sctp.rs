@@ -2049,7 +2049,8 @@ fn selected_sctp_service(term: TermRef<'_>) -> Result<u16, ExceptionSpec> {
         return u16::try_from(number).map_err(|_| ExceptionSpec::Badarg);
     }
     let name = selected_atom(term)?;
-    crate::net_nif::selected_named_service_port(name.as_str(), "sctp").ok_or(ExceptionSpec::Badarg)
+    crate::net_nif::selected_named_service_port(name.as_str(), c"sctp")
+        .ok_or(ExceptionSpec::Badarg)
 }
 
 fn selected_sctp_addr_target(
