@@ -9,6 +9,8 @@ mod nif;
 #[cfg(feature = "beam")]
 mod port;
 #[cfg(feature = "beam")]
+mod resident_bif;
+#[cfg(feature = "beam")]
 mod system;
 #[cfg(feature = "beam")]
 mod trace;
