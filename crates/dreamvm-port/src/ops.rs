@@ -264,6 +264,10 @@ impl PreparedOwnedPortExit<'_> {
     /// Accept driver exit only while its prepared connected owner and links
     /// remain current under the original selected-grant lock.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "stale owner refusal returns the same inline preparation without allocation"
+    )]
     pub fn commit_driver(self, connected: &DreamPid) -> Result<SelectedCommittedPortExit, Self> {
         let Self {
             close,
