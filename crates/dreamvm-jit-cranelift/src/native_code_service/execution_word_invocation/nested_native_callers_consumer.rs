@@ -74,7 +74,7 @@ pub fn run_nested_native_callers_benchmark(
     let mut digest = 0xcbf2_9ce4_8422_2325_u64;
     for _ in 0..RUN_REPETITIONS {
         let entry = scheduler
-            .prepare_selected_direct_entry(function, &[Term::Integer(i32::from(depth))])
+            .prepare_selected_direct_entry(function.clone(), &[Term::Integer(i32::from(depth))])
             .expect("real driver entry");
         let pid = scheduler
             .try_spawn_activated_boot_driver(Arc::clone(&driver), entry)
