@@ -7725,6 +7725,16 @@ fn committed_beam_entry_consumes_same_coordinate_paid_source() {
 
 #[test]
 fn real_recursive_external_entry_charges_each_invocation_once() {
+    struct RegistryRestore(Option<Arc<dreamvm_bif_erlang::VmRegistries>>);
+    impl Drop for RegistryRestore {
+        fn drop(&mut self) {
+            dreamvm_bif_erlang::restore_current_vm(self.0.take());
+        }
+    }
+    let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
+    dreamvm_bif_erlang::set_current_vm(Arc::new(
+        dreamvm_bif_erlang::VmRegistries::new().expect("the real call's VM registry"),
+    ));
     let atoms = Arc::new(make_atom_table());
     let bifs = BifTable::new();
     let module = activate_test_module(
