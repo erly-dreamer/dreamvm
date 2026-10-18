@@ -34,12 +34,13 @@ Each invocation performs 4096 rounds over a preseeded population of 0, 1, 8,
 `middle-churn` removes and reinserts the expected-order midpoint when the
 table is nonempty; at population 0 it uses the insert/remove operation
 instead. Population 1 mutates its sole entry but has no interior removal,
-while larger populations exercise interior shifts. The measured command builds
-with `cargo build --release --locked -p dreamvm-distribution --bench
-local_monitor_table --message-format=json` (candidate adds
-`--features keyed-local-monitors`) and runs the frozen `perf-fixed-compare.py`
-protocol with `--baseline <A ELF> --candidate <B ELF> --cpu 2 --reps 7 -- <population> <mode>`.
-It performs two warm runs and seven A/A and seven interleaved A/B pairs per
+while larger populations exercise interior shifts. The peers were built with
+`cargo build --release --locked -p dreamvm-distribution --bench
+local_monitor_table --message-format=json`; the candidate added
+`--features keyed-local-monitors`. Measurements used the frozen
+`perf-fixed-compare.py` protocol with
+`--baseline <A ELF> --candidate <B ELF> --cpu 2 --reps 7 -- <population> <mode>`.
+Each row had two warm runs and seven A/A and seven interleaved A/B pairs per
 block. Setup, seeding, operations, oracle updates and assertions, complete
 drain/snapshot validation, and formatting are inside each measured invocation.
 Every arm's full output was checked against its own expected output; logical
@@ -98,10 +99,12 @@ not allocation totals or RSS.
 with `retain` followed by `push`, finds with a linear scan, and removes with
 `Vec::remove`. The candidate used `IndexMap<Ref, LocalMonitorEntry>`:
 replacement called `shift_remove(&entry.ref_)` then `insert(entry.ref_.clone(),
-entry)`, keyed reads used `get`/`contains_key`, and ordered drains iterated
-`values()`. Removal used `shift_remove_entry`, which preserves insertion order
-by shifting subsequent entries. This temporary uniform variant is not in the
-current implementation; no small-table hybrid was measured or accepted.
+entry)`, keyed reads used `get`/`contains_key`, and the ordered nodedown
+snapshot used `values().cloned()`. `drain_by_watcher` retained entries in order
+while collecting removals. Removal used `shift_remove_entry`, which preserves
+insertion order by shifting subsequent entries. This temporary uniform
+variant is not in the current implementation; no small-table hybrid was
+measured or accepted.
 
 **Reopen when:** A bounded small/large-table policy is proposed with a
 measured empty/singleton control and a real grow-to-populated, drain-to-small
