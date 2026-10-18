@@ -1933,18 +1933,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     sources
                         .try_reserve_exact(if success { 2 } else { 1 })
                         .map_err(|_| service(true))?;
-                    let value = if let Some(outcome) = outcome.as_ref() {
-                        if outcome.emit {
+                    if let Some(outcome) = outcome.as_ref() {
+                        let value = if outcome.emit {
                             result.clone().unwrap_or_else(|| {
                                 OwnedTerm::portable_atom(erly_symbols::Atom::known("true"))
                             })
                         } else {
                             OwnedTerm::portable_atom(erly_symbols::Atom::known("false"))
-                        }
-                    } else {
-                        OwnedTerm::portable_atom(erly_symbols::Atom::known("false"))
-                    };
-                    if success {
+                        };
                         sources.push(value);
                     }
                     sources.push(render.list_tail.clone());
