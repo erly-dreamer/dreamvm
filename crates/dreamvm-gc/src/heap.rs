@@ -11,15 +11,50 @@
 //! Resource retirement is part of the RegionSet owner transaction.
 
 use std::time::Instant;
-mod scope_read;
-pub use scope_read::{
-    PreparedProvidedStacktraceNormalization, ProcessProvidedStacktraceNormalizationFailure,
+
+use dreamvm_term::{
+    AtomIndex, AtomResolver, DetachedTerm, ExecutionWord, ExecutionWordError, LexicalTermClass,
+    ModuleLiteralTermBuildPreparationRejection, ModuleLiteralValueBatchPreparationRejection,
+    OwnedBitstringBytes, OwnedTerm, OwnedTermCohort, OwnedTermCohortPreparationRejection,
+    OwnedTermCohortRejection, OwnedTermImportBatchPreparationRejection,
+    OwnedTermInstallPreparationRejection, OwnedTermPublicationRejection,
+    OwnedTermTermBuildPreparationRejection, PortableImmediateRejection,
+    PreparedGetMapElementsSelectionBatch, PreparedMapUpdateCandidateSemanticWorkspace,
+    PreparedMapUpdateResidentSemanticRootNeed, PreparedModuleLiteralTermBuild,
+    PreparedModuleLiteralValueBatch, PreparedOwnedTerm, PreparedOwnedTermCohort,
+    PreparedOwnedTermImportBatch, PreparedOwnedTermTermBuild, PreparedTermBuild,
+    PreparedTermBuildPlan, RegionRootLocus, RegionRootScanIdentity, RegionRootValidationRejection,
+    RegionSetCollectionExcludedReachability, RegionSetCollectionKind, RegionSetCollectionRejection,
+    RegionSetCollectionRootRange, RegionSetDetachedMailboxCohort, RegionSetDetachedMessageCommit,
+    RegionSetDetachedTermDetachRejection, RegionSetFragmentDetachCapacityNeed,
+    RegionSetFragmentDetachProgress, RegionSetFragmentDetachRejection,
+    RegionSetFragmentDetachReport, RegionSetFragmentDetachSession, RegionSetFragmentInstallFailure,
+    RegionSetFragmentInstallReport, RegionSetFragmentInstallVHeapBase,
+    RegionSetImportedTermBuildCommit, RegionSetListItem, RegionSetListVisit, RegionSetOwner,
+    RegionSetOwnerBuildRejection, RegionSetPersistentMapPairFailure,
+    RegionSetPersistentMapSnapshotCheckpoint, RegionSetPersistentMapSnapshotDirection,
+    RegionSetPersistentMapSnapshotRole, RegionSetPersistentMapSnapshotStep,
+    RegionSetPinnedRootScratch, RegionSetPinnedTerm, RegionSetPinnedTermBatchRejection,
+    RegionSetResidentListCell, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
+    RegionSetTermRef, RegionSetTermRefRejection, RegionSetWritableAppendMode,
+    RegionSetWritableAppendRejection, RegionSetWritableTailFinishRejection, SchedulerTermLease,
+    SealedUniqueFragment, TermBuildPlanPreparationRejection, TermBuildRootMap,
+    TermBuildRootMapRejection, TermDomainClockRejection,
 };
-mod scope_map;
-pub use scope_map::{
-    PreparedProcessRegionMapUpdatePoint, ProcessRegionMapUpdatePointFailure,
-    ProcessRegionMapUpdateSemanticRootFailure, ProcessRegionPersistentMapPairFailure,
-    ProcessRegionPersistentMapSnapshotStep, ProcessRegionResidentMapSnapshotFailure,
+
+use crate::rootset::Rootset;
+use crate::stats::GcStats;
+
+mod collection;
+pub use collection::{
+    ProcessRegionCollectionFailure, ProcessRegionPostCollection, ProcessRegionRootAdmission,
+    ProcessRegionYieldingMapSnapshotPostCollection,
+    ProcessRegionYieldingSemanticPairPostCollection,
+};
+mod owner_transfer;
+pub use owner_transfer::{
+    ProcessOwnedTermCohortDetachSessionOwnerRestoreStorage,
+    ProcessOwnedTermCohortDetachSessionOwnerTransferStorage,
 };
 mod scope_build;
 use scope_build::CohortRootProjection;
@@ -47,22 +82,6 @@ pub use scope_build::{
     ProcessRegionWritableAppendFailure, ProcessRegionWritableAppendInstaller,
     ProcessRegionWritableAppendPreparationFailure,
 };
-mod collection;
-pub use collection::{
-    ProcessRegionCollectionFailure, ProcessRegionPostCollection, ProcessRegionRootAdmission,
-    ProcessRegionYieldingMapSnapshotPostCollection,
-    ProcessRegionYieldingSemanticPairPostCollection,
-};
-mod scope_install;
-pub use scope_install::{
-    ProcessRegionFragmentInstallCommit, ProcessRegionFragmentInstaller,
-    ProcessRegionModuleLiteralBatchInstallCommit,
-    ProcessRegionModuleLiteralBatchInstallPreparationFailure,
-    ProcessRegionOwnedTermCohortInstallCommit,
-    ProcessRegionOwnedTermCohortInstallPreparationFailure,
-    ProcessRegionOwnedTermImportBatchInstallPreparationFailure,
-    ProcessRegionOwnedTermInstallPreparationFailure,
-};
 mod scope_detach;
 use scope_detach::ProcessOwnedTermCohortProjection;
 pub use scope_detach::{
@@ -75,6 +94,26 @@ pub use scope_detach::{
     ReplacementOwnerExitFanoutFailure, ReplacementOwnerExitFanoutRejection,
     fanout_replacement_owner_exit_reason,
 };
+mod scope_install;
+pub use scope_install::{
+    ProcessRegionFragmentInstallCommit, ProcessRegionFragmentInstaller,
+    ProcessRegionModuleLiteralBatchInstallCommit,
+    ProcessRegionModuleLiteralBatchInstallPreparationFailure,
+    ProcessRegionOwnedTermCohortInstallCommit,
+    ProcessRegionOwnedTermCohortInstallPreparationFailure,
+    ProcessRegionOwnedTermImportBatchInstallPreparationFailure,
+    ProcessRegionOwnedTermInstallPreparationFailure,
+};
+mod scope_map;
+pub use scope_map::{
+    PreparedProcessRegionMapUpdatePoint, ProcessRegionMapUpdatePointFailure,
+    ProcessRegionMapUpdateSemanticRootFailure, ProcessRegionPersistentMapPairFailure,
+    ProcessRegionPersistentMapSnapshotStep, ProcessRegionResidentMapSnapshotFailure,
+};
+mod scope_read;
+pub use scope_read::{
+    PreparedProvidedStacktraceNormalization, ProcessProvidedStacktraceNormalizationFailure,
+};
 mod sizing;
 pub use sizing::{
     BIN_VH_MIN_SIZE, DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, full_collection_max_heap_block,
@@ -86,11 +125,23 @@ use sizing::{
     hibernate_region_set_young_limit, old_binary_vheap_is_full, size_limits_after_minor,
     size_max_heap_limits_after_region_collection,
 };
-mod owner_transfer;
-pub use owner_transfer::{
-    ProcessOwnedTermCohortDetachSessionOwnerRestoreStorage,
-    ProcessOwnedTermCohortDetachSessionOwnerTransferStorage,
-};
+
+#[cfg(test)]
+mod active_writable_process_facade_tests;
+#[cfg(test)]
+mod bounded_cons_process_facade_tests;
+#[cfg(test)]
+mod get_map_elements_selection_tests;
+#[cfg(test)]
+mod guarded_owned_cohort_tests;
+#[cfg(test)]
+mod off_vm_owned_plan_tests;
+#[cfg(test)]
+mod process_heap_owner_transfer_tests;
+#[cfg(test)]
+mod provided_stacktrace_normalization_tests;
+#[cfg(test)]
+mod replacement_owner_exit_fanout_tests;
 
 #[cfg(test)]
 std::thread_local! {
@@ -153,60 +204,6 @@ fn take_replacement_owner_exit_fanout_storage_fault(
         false
     }
 }
-
-#[cfg(test)]
-mod process_heap_owner_transfer_tests;
-
-#[cfg(test)]
-mod guarded_owned_cohort_tests;
-
-#[cfg(test)]
-mod bounded_cons_process_facade_tests;
-
-#[cfg(test)]
-mod active_writable_process_facade_tests;
-
-#[cfg(test)]
-mod get_map_elements_selection_tests;
-
-#[cfg(test)]
-mod off_vm_owned_plan_tests;
-
-#[cfg(test)]
-mod provided_stacktrace_normalization_tests;
-
-#[cfg(test)]
-mod replacement_owner_exit_fanout_tests;
-
-use dreamvm_term::{
-    AtomIndex, AtomResolver, DetachedTerm, ExecutionWord, ExecutionWordError, LexicalTermClass,
-    ModuleLiteralTermBuildPreparationRejection, ModuleLiteralValueBatchPreparationRejection,
-    OwnedBitstringBytes, OwnedTerm, OwnedTermCohort, OwnedTermCohortPreparationRejection,
-    OwnedTermCohortRejection, OwnedTermImportBatchPreparationRejection,
-    OwnedTermInstallPreparationRejection, OwnedTermPublicationRejection,
-    OwnedTermTermBuildPreparationRejection, PortableImmediateRejection,
-    PreparedGetMapElementsSelectionBatch, PreparedMapUpdateCandidateSemanticWorkspace,
-    PreparedMapUpdateResidentSemanticRootNeed, PreparedModuleLiteralTermBuild,
-    PreparedModuleLiteralValueBatch, PreparedOwnedTerm, PreparedOwnedTermCohort,
-    PreparedOwnedTermImportBatch, PreparedOwnedTermTermBuild, PreparedTermBuild,
-    PreparedTermBuildPlan, RegionRootLocus, RegionRootScanIdentity, RegionRootValidationRejection,
-    RegionSetCollectionExcludedReachability, RegionSetCollectionKind, RegionSetCollectionRejection,
-    RegionSetCollectionRootRange, RegionSetDetachedMailboxCohort, RegionSetDetachedMessageCommit,
-    RegionSetDetachedTermDetachRejection, RegionSetFragmentDetachCapacityNeed,
-    RegionSetFragmentDetachProgress, RegionSetFragmentDetachRejection,
-    RegionSetFragmentDetachReport, RegionSetFragmentDetachSession, RegionSetFragmentInstallFailure,
-    RegionSetFragmentInstallReport, RegionSetFragmentInstallVHeapBase,
-    RegionSetImportedTermBuildCommit, RegionSetListItem, RegionSetListVisit, RegionSetOwner,
-    RegionSetOwnerBuildRejection, RegionSetPersistentMapPairFailure,
-    RegionSetPersistentMapSnapshotCheckpoint, RegionSetPersistentMapSnapshotDirection,
-    RegionSetPersistentMapSnapshotRole, RegionSetPersistentMapSnapshotStep,
-    RegionSetPinnedRootScratch, RegionSetPinnedTerm, RegionSetPinnedTermBatchRejection,
-    RegionSetResidentListCell, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
-    RegionSetTermRef, RegionSetTermRefRejection, RegionSetWritableAppendMode,
-    RegionSetWritableAppendRejection, RegionSetWritableTailFinishRejection, SchedulerTermLease,
-    SealedUniqueFragment, TermBuildPlanPreparationRejection, TermBuildRootMap,
-    TermBuildRootMapRejection, TermDomainClockRejection,
-};
 
 /// Irreversible production RegionSet collection outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,9 +304,6 @@ fn exact_root_scratch<'a>(
 }
 
 impl ExactSizeIterator for ProcessBuiltTermCohortIter {}
-
-use crate::rootset::Rootset;
-use crate::stats::GcStats;
 
 /// Per-process heap with a young and an old generation.
 ///
