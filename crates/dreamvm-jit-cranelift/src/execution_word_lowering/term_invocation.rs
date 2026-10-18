@@ -99,14 +99,13 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'pla
         test_observation::record_mailbox_operation(operation);
     }
     match invoked {
-        Ok(Ok(NativeTermControlStep::Success { ordinal: target }))
-            if code.packet.selection_outcome(ordinal, target).is_some() =>
-        {
-            code.packet
-                .selection_outcome(ordinal, target)
-                .expect("checked selection")
+        Ok(Ok(NativeTermControlStep::Success { ordinal: target })) => {
+            match code.packet.selection_outcome(ordinal, target) {
+                Some(outcome) => outcome,
+                None if Some(target) == success => 0,
+                None => 3,
+            }
         }
-        Ok(Ok(NativeTermControlStep::Success { ordinal })) if Some(ordinal) == success => 0,
         Ok(Ok(NativeTermControlStep::BranchFailure { ordinal })) if Some(ordinal) == failure => 1,
         Ok(Ok(NativeTermControlStep::Return))
             if is_operation
