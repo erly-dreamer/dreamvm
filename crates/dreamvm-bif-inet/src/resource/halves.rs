@@ -83,17 +83,24 @@ pub(super) fn poll_retrying_transient<T>(
     }
 }
 
-/// A read half lending the original driver's selection.
-pub(crate) struct OwnedReadHalf(pub(super) Arc<SocketDescriptor>);
+/// A read half lending the original driver's selection and current TCP role.
+pub(crate) struct OwnedReadHalf {
+    pub(super) socket: Arc<SocketDescriptor>,
+    pub(super) role: Arc<std::sync::Mutex<TcpRole>>,
+}
 impl AsyncRead for OwnedReadHalf {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        // This is a synchronous poll, not a guard held across suspension.
+        // SETOPTS may hold option_callback before role; neither input nor
+        // descriptor replacement takes that callback lock while holding role.
+        let role = self.role.lock().expect("TCP role mutex poisoned");
         let length = std::task::ready!(poll_retrying_transient(cx, |cx| self
-            .0
-            .poll_read(cx, buf.initialize_unfilled())))?;
+            .socket
+            .poll_read_when(cx, buf.initialize_unfilled(), *role == TcpRole::Connected)))?;
         buf.advance(length);
         Poll::Ready(Ok(()))
     }

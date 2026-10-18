@@ -16,6 +16,7 @@ enum DescriptorAction {
 pub struct PreparedClassicDescriptorControl {
     socket: Option<Arc<ClassicSocket>>,
     closed: Option<Arc<AtomicBool>>,
+    role: Option<Arc<std::sync::Mutex<crate::resource::TcpRole>>>,
     action: DescriptorAction,
     reply: Vec<u8>,
     activity: Arc<dreamvm_resources::port_profile::PortActivityToken>,
@@ -32,6 +33,7 @@ impl PreparedClassicDescriptorControl {
     /// # Panics
     /// Panics if an internal descriptor action has no admitted socket source.
     pub fn execute(mut self) -> Vec<u8> {
+        let mut read_waker = None;
         let result = if self
             .closed
             .as_ref()
@@ -41,15 +43,30 @@ impl PreparedClassicDescriptorControl {
         } else {
             match self.action {
                 DescriptorAction::Error(error) => Err(error),
-                DescriptorAction::Replace(descriptor) => {
-                    descriptor.inspect().map_err(error_name).and_then(|_| {
-                        self.socket
+                DescriptorAction::Replace(descriptor) => descriptor
+                    .inspect()
+                    .map_err(error_name)
+                    .and_then(|(connected, _)| {
+                        let mut role = self
+                            .role
                             .as_ref()
-                            .expect("admitted original descriptor")
+                            .expect("admitted original TCP role")
+                            .lock()
+                            .expect("TCP role mutex poisoned");
+                        let socket = self.socket.as_ref().expect("admitted original descriptor");
+                        socket
                             .replace(descriptor.fd, (descriptor.family, descriptor.kind))
-                            .map_err(|error| crate::classic_error::classic_error_name(&error))
-                    })
-                }
+                            .map_err(|error| crate::classic_error::classic_error_name(&error))?;
+                        *role = if connected {
+                            crate::resource::TcpRole::Connected
+                        } else {
+                            crate::resource::TcpRole::Open
+                        };
+                        if connected {
+                            read_waker = socket.read_waker();
+                        }
+                        Ok(())
+                    }),
                 DescriptorAction::Ignore(ignored) => self
                     .socket
                     .as_ref()
@@ -64,6 +81,9 @@ impl PreparedClassicDescriptorControl {
                 self.reply.push(0);
                 self.reply.extend_from_slice(error.as_bytes());
             }
+        }
+        if let Some(waker) = read_waker {
+            waker.wake();
         }
         self.reply
     }
@@ -100,16 +120,17 @@ impl ClassicPortResource {
         let mut reply = Vec::new();
         reply.try_reserve_exact(64).map_err(|_| ())?;
         let activity = self.activity_source().ok_or(())?.reserve()?;
-        let (socket, closed) = match self.original_resource() {
+        let (socket, closed, role) = match self.original_resource() {
             ClassicResource::Connected(socket) => socket
                 .with_value(|state| {
                     (
                         Some(state.inner().socket_fd.clone()),
                         Some(state.inner().closed.clone()),
+                        Some(state.inner().role.clone()),
                     )
                 })
                 .map_err(|_| ())?,
-            _ => (None, None),
+            _ => (None, None, None),
         };
         let action = if socket.is_none() {
             if operation == 0x03f1_a31c {
@@ -137,6 +158,7 @@ impl ClassicPortResource {
         Ok(Some(PreparedClassicDescriptorControl {
             socket,
             closed,
+            role,
             action,
             reply,
             activity,

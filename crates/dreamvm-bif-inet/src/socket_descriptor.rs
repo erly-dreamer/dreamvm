@@ -422,6 +422,17 @@ impl ClassicSocket {
         Ok(())
     }
 
+    // The caller wakes this only after releasing the role and selection guards.
+    // No waiter means no selected reader is created by a role change.
+    pub(crate) fn read_waker(&self) -> Option<std::task::Waker> {
+        self.selection
+            .lock()
+            .expect("classic selection poisoned")
+            .read_wait
+            .as_ref()
+            .and_then(|wait| wait.waker.clone())
+    }
+
     pub(crate) fn set_ignored(&self, ignored: bool) -> io::Result<()> {
         let (read, write) = {
             let mut state = self.selection.lock().expect("classic selection poisoned");
@@ -467,6 +478,7 @@ impl ClassicSocket {
         &self,
         cx: &mut std::task::Context<'_>,
         write: bool,
+        read_enabled: bool,
         mut operation: impl FnMut(Nonowning) -> io::Result<T>,
     ) -> std::task::Poll<io::Result<T>> {
         use std::task::Poll;
@@ -487,7 +499,9 @@ impl ClassicSocket {
         });
         wait.waker = Some(cx.waker().clone());
         loop {
-            if state.ignored && (!write || wait.first_attempt.is_none()) {
+            if (!write && !read_enabled)
+                || state.ignored && (!write || wait.first_attempt.is_none())
+            {
                 if write {
                     state.write_wait = Some(wait);
                 } else {
@@ -541,15 +555,18 @@ impl ClassicSocket {
         }
     }
 
-    pub(crate) fn poll_read(
+    // An already admitted stream reader can remain selected while FDOPEN
+    // leaves the current driver Open. Preserve its same wait without a syscall.
+    pub(crate) fn poll_read_when(
         &self,
         cx: &mut std::task::Context<'_>,
         bytes: &mut [u8],
+        read_enabled: bool,
     ) -> std::task::Poll<io::Result<usize>> {
         if bytes.is_empty() {
             return std::task::Poll::Ready(Ok(0));
         }
-        self.poll_io(cx, false, |descriptor| {
+        self.poll_io(cx, false, read_enabled, |descriptor| {
             nix::sys::socket::recv(descriptor.0, bytes, nix::sys::socket::MsgFlags::empty())
                 .map_err(|error| io::Error::from_raw_os_error(error as i32))
         })
@@ -586,7 +603,9 @@ impl ClassicSocket {
             target_os = "fuchsia"
         )))]
         let flags = nix::sys::socket::MsgFlags::empty();
-        self.poll_io(cx, true, |descriptor| Self::send(descriptor, bytes, flags))
+        self.poll_io(cx, true, true, |descriptor| {
+            Self::send(descriptor, bytes, flags)
+        })
     }
     fn send(
         descriptor: Nonowning,
@@ -830,7 +849,7 @@ mod tests {
             let mut started = Some(started);
             let mut bytes = [0; 32];
             let length = std::future::poll_fn(|cx| {
-                let result = socket.poll_read(cx, &mut bytes);
+                let result = socket.poll_read_when(cx, &mut bytes, true);
                 if result.is_pending()
                     && let Some(started) = started.take()
                 {

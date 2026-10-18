@@ -771,7 +771,10 @@ impl ClassicPortResource {
                     {
                         0
                     } else {
-                        1 | 4
+                        match *state.inner().role.lock().expect("TCP role mutex poisoned") {
+                            crate::resource::TcpRole::Open => 1,
+                            crate::resource::TcpRole::Connected => 1 | 4,
+                        }
                     }
                 })
                 .ok(),

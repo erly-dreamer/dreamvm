@@ -125,6 +125,13 @@ use terminal::NormalizedTerminal;
 use terminal::normalized_terminal;
 use terminal::{IoDirection, IoErrorDelivery, IoTerminal, PeerEofDelivery, TerminalReason};
 
+/// Current input role of the original stream, independent of active intent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TcpRole {
+    Open,
+    Connected,
+}
+
 /// Internal mutable state for a connected TCP socket.
 ///
 /// The stream is split into an independent read half and write half so that a
@@ -141,6 +148,9 @@ use terminal::{IoDirection, IoErrorDelivery, IoTerminal, PeerEofDelivery, Termin
 /// they are immutable for a connected socket's lifetime.
 #[derive(Clone)]
 pub(crate) struct SocketInner {
+    // Lock order: option_callback (when used), role, descriptor selection.
+    // The same role guards FDOPEN and synchronous input polls; no guard awaits.
+    pub(crate) role: Arc<std::sync::Mutex<TcpRole>>,
     pub(crate) passive_receive: crate::passive_receive::PassiveReceiveSlot,
     /// Serialize a complete synchronous SETOPTS callback with active framing.
     /// The callback may arm the reader before later encoded options apply.

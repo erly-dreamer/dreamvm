@@ -140,6 +140,9 @@ pub(crate) fn socket_shutdown_driver_invalid(inner: &SocketInner) -> std::io::Re
 /// Existing terminal state carries descriptor disconnect independently of
 /// explicit Resource close, whose notify may bypass delayed receive errors.
 pub(crate) fn socket_driver_is_connected(inner: &SocketInner) -> bool {
+    if *inner.role.lock().expect("TCP role mutex poisoned") != TcpRole::Connected {
+        return false;
+    }
     let terminal = inner
         .io_terminal
         .lock()

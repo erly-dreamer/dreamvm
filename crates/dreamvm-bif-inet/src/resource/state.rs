@@ -361,7 +361,11 @@ impl SocketState {
             .address(false)
             .ok()
             .and_then(socket2_endpoint);
-        let read_half = OwnedReadHalf(stream.clone());
+        let role = Arc::new(std::sync::Mutex::new(TcpRole::Connected));
+        let read_half = OwnedReadHalf {
+            socket: stream.clone(),
+            role: role.clone(),
+        };
         let write_half = OwnedWriteHalf {
             socket: stream.clone(),
             closed: closed.clone(),
@@ -369,6 +373,7 @@ impl SocketState {
         let socket_fd = stream;
         Self {
             inner: SocketInner {
+                role,
                 passive_receive: Default::default(),
                 option_callback: Arc::new(std::sync::Mutex::new(())),
                 allocation_context: dreamvm_alloc::capture_context()
