@@ -2063,6 +2063,7 @@ pub fn bif_erts_internal_set_code_and_literal_cleaner_prio_selected<'call>(
 /// OTP source: `erts/preloaded/src/erts_internal.erl:179` (spec + NIF stub);
 /// `erts/preloaded/src/erlang.erl:7986` (calling wrapper).
 
+// #[interp_override_ok]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "open_port", arity = 2, cost = 5)]
 pub fn bif_erts_internal_open_port_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2087,6 +2088,7 @@ pub fn bif_erts_internal_open_port_selected<'call>(
 /// OTP source: `erts/preloaded/src/erts_internal.erl:195` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12065` (calling wrapper).
 
+// #[interp_override_ok]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_connect", arity = 2, cost = 2)]
 pub fn bif_erts_internal_port_connect_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2110,6 +2112,7 @@ pub fn bif_erts_internal_port_connect_selected<'call>(
 /// OTP source: `erts/emulator/beam/erl_bif_port.c::erts_internal_port_close_1`;
 /// `erts/preloaded/src/erlang.erl:12109` (calling wrapper).
 
+// #[interp_override_ok]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_close", arity = 1, cost = 2)]
 pub fn bif_erts_internal_port_close_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2147,6 +2150,7 @@ pub fn bif_erts_internal_port_close_selected<'call>(
 /// OTP source: `erts/preloaded/src/erts_internal.erl:234` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12261` (calling wrapper).
 
+// #[interp_override_ok]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_info", arity = 1, cost = 2)]
 pub fn bif_erts_internal_port_info_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2168,6 +2172,7 @@ pub fn bif_erts_internal_port_info_1_selected<'call>(
 /// OTP source: `erts/preloaded/src/erts_internal.erl:271` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12315` (calling wrapper).
 
+// #[interp_override_ok]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_info", arity = 2, cost = 2)]
 pub fn bif_erts_internal_port_info_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2270,6 +2275,7 @@ fn selected_port_info_off_slot<'call>(
 /// OTP source: `erts/preloaded/src/erts_internal.erl:208` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12150` (calling wrapper).
 
+// #[interp_override_ok]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_control", arity = 3, cost = 1)]
 pub fn bif_erts_internal_port_control_selected<'call>(
     call: &mut NativeCall<'call>,

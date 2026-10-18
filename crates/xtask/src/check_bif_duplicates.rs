@@ -649,7 +649,16 @@ fn check_interp_bif_overlap(errors: &mut Vec<String>) -> Result<(), String> {
     let interp_source = read_interp_sources(&workspace_root)?;
 
     // Step 1: extract interp-intercepted MFAs.
-    let interp_mfas = extract_interp_intercept_mfas(&interp_source);
+    let interp_mfas = interp_intercept_mfas(&interp_source)?;
+    eprintln!(
+        "check-bif-duplicates: interp port intercepts: {} MFA(s): {}",
+        interp_mfas.len(),
+        interp_mfas
+            .iter()
+            .map(|(m, f, a)| format!("{m}:{f}/{a}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
 
     // Step 2: build the BIF_REGISTRY lookup set.
     let bif_registry_set: MfaSet = BIF_REGISTRY
@@ -760,93 +769,123 @@ pub(crate) fn extract_interp_intercept_mfas(source: &str) -> Vec<(String, String
     result
 }
 
-/// Parse a single match arm line and extract all `(function, arity)` pairs.
+/// Extract MFAs from `try_intercept_port`.
 ///
-/// Handles both single-alternative (`("f", N) =>`) and multi-alternative
-/// (`("f", N) | ("g", M) =>`) forms.  Returns an empty vec for lines that
-/// don't match the pattern.
-///
-/// Only matches string-literal function names (the invariant in all three
-/// dispatch functions).  Does not attempt to parse complex patterns.
-pub(crate) fn parse_match_arm_mfas(line: &str, module: &str) -> Vec<(String, String, u32)> {
-    let mut result = Vec::new();
-    // Quick pre-filter: must contain `("` to have a string literal.
-    if !line.contains("(\"") {
-        return result;
-    }
-    // Walk through all occurrences of `("name", N)` on this line.
-    let mut rest = line;
-    while let Some(open) = rest.find("(\"") {
-        let after_quote = &rest[open + 2..];
-        let Some(close_quote) = after_quote.find('"') else {
-            break;
-        };
-        let func_name = &after_quote[..close_quote];
-        let after_name = &after_quote[close_quote + 1..];
-        // Expect `, N)` after the closing quote.
-        let comma_rest = after_name.trim_start_matches([',', ' ']);
-        let digits: String = comma_rest
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        if !digits.is_empty()
-            && let Ok(arity) = digits.parse::<u32>()
-        {
-            // Sanity-check: the next non-digit character should be `)`.
-            let after_digits = &comma_rest[digits.len()..];
-            if after_digits.trim_start_matches(' ').starts_with(')') {
-                result.push((module.to_string(), func_name.to_string(), arity));
-            }
-        }
-        // Advance past the opening `("` we just processed.
-        rest = &rest[open + 2..];
-    }
-    result
-}
-
-/// Extract MFAs from `try_intercept_port`, which uses a `matches!` macro form.
-///
-/// The port intercept is `module_name == "erlang"` with a fixed list of
-/// `(func_name, arity)` pairs in a `matches!` call:
+/// The function admits a call when `module_name` is `erlang` or
+/// `erts_internal` and `(func_name, arity)` is in a fixed list, except that
+/// the loaded `erlang.erl` owns a second list of names for `erlang` itself:
 /// ```text
-///     let is_port_bif = matches!(
-///         (func_name, arity),
-///         ("ports", 0) | ("open_port", 2) | ...
-///     );
+///     if !matches!(module_name, "erlang" | "erts_internal")
+///         || !matches!(
+///             (func_name, arity),
+///             ("ports", 0) | ("open_port", 2) | ("port_info", 1 | 2) | ...
+///         )
+///         || (matches!(func_name, "open_port" | "port_close" | ...)
+///             && module_name != "erts_internal")
+///     { return None; }
 /// ```
-/// This function finds that block and extracts the pairs.
+/// Every listed pair is intercepted for `erts_internal`; for `erlang` only the
+/// pairs whose name is not in the second list. Arity alternatives
+/// (`("port_info", 1 | 2)`) expand to one MFA each.
 fn extract_port_intercept_mfas(source: &str) -> Vec<(String, String, u32)> {
     let mut result = Vec::new();
     let lines: Vec<&str> = source.lines().collect();
 
-    // Find `fn try_intercept_port(`.
     let Some(start_idx) = lines
         .iter()
         .position(|l| l.contains("fn try_intercept_port("))
     else {
         return result;
     };
-
-    // Find the `matches!` block within the function.
-    let Some(matches_start) = lines[start_idx..]
+    // The guard ends at the `return None;` that follows it.
+    let end_idx = lines[start_idx..]
         .iter()
-        .position(|l| l.contains("let is_port_bif = matches!"))
-        .map(|i| i + start_idx)
+        .position(|l| l.trim() == "return None;")
+        .map_or(lines.len(), |i| i + start_idx);
+    let window = &lines[start_idx..end_idx];
+
+    // The (func_name, arity) list.
+    let Some(list_start) = window
+        .iter()
+        .position(|l| l.trim() == "(func_name, arity),")
     else {
         return result;
     };
-
-    // Collect lines until the closing `);` of the matches! call.
-    for line in &lines[matches_start..] {
+    let mut pairs: Vec<(String, u32)> = Vec::new();
+    for line in &window[list_start + 1..] {
         let trimmed = line.trim();
-        result.extend(parse_match_arm_mfas(trimmed, "erlang"));
-        // The matches! block ends with `);`.
-        if trimmed.ends_with(");") || trimmed.ends_with(')') && line.contains(");") {
+        if trimmed == ")" {
             break;
+        }
+        pairs.extend(parse_port_pairs(trimmed));
+    }
+
+    // Names the loaded erlang.erl owns for module `erlang`.
+    let mut erlang_owned: Vec<String> = Vec::new();
+    if let Some(owned_start) = window
+        .iter()
+        .position(|l| l.contains("matches!(func_name,"))
+    {
+        let mut text = String::new();
+        for line in &window[owned_start..] {
+            text.push_str(line.trim());
+            text.push(' ');
+            if line.contains("module_name != \"erts_internal\"") {
+                break;
+            }
+        }
+        let mut rest = text.as_str();
+        while let Some(open) = rest.find('"') {
+            let after = &rest[open + 1..];
+            let Some(close) = after.find('"') else { break };
+            let name = &after[..close];
+            if name == "erts_internal" {
+                break;
+            }
+            erlang_owned.push(name.to_string());
+            rest = &after[close + 1..];
         }
     }
 
+    for (name, arity) in pairs {
+        result.push(("erts_internal".to_string(), name.clone(), arity));
+        if !erlang_owned.contains(&name) {
+            result.push(("erlang".to_string(), name, arity));
+        }
+    }
     result
+}
+
+/// Parse `("name", A)` or `("name", A | B)` pairs on one line.
+fn parse_port_pairs(line: &str) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some(open) = rest.find("(\"") {
+        let after = &rest[open + 2..];
+        let Some(close) = after.find('"') else { break };
+        let name = &after[..close];
+        let tail = &after[close + 1..];
+        let Some(end) = tail.find(')') else { break };
+        for alt in tail[..end].trim_start_matches([',', ' ']).split('|') {
+            if let Ok(arity) = alt.trim().parse::<u32>() {
+                out.push((name.to_string(), arity));
+            }
+        }
+        rest = &tail[end + 1..];
+    }
+    out
+}
+
+/// The interp intercept MFAs, or an error when the scan finds none: a check
+/// that scans nothing passes vacuously, which is the failure this guards.
+pub(crate) fn interp_intercept_mfas(source: &str) -> Result<Vec<(String, String, u32)>, String> {
+    let mfas = extract_interp_intercept_mfas(source);
+    if mfas.is_empty() {
+        return Err("the dreamvm-interp port intercept scan found no MFAs: \
+             `try_intercept_port` changed shape and the intercept checks would pass vacuously"
+            .to_string());
+    }
+    Ok(mfas)
 }
 
 /// Scan BIF source files in `crates_dir` and return all `(module, function,
@@ -966,24 +1005,6 @@ mod tests {
     // -----------------------------------------------------------------------
     // extract_interp_intercept_mfas
     // -----------------------------------------------------------------------
-
-    /// Multi-alternative match arm: `("f", 1) | ("g", 2) =>` produces two MFAs.
-    #[test]
-    fn parse_match_arm_mfas_multi_alternative() {
-        let line = r#"        ("check_process_code", 2) | ("check_process_code", 3) => {"#;
-        let mfas = parse_match_arm_mfas(line, "erlang");
-        assert_eq!(mfas.len(), 2, "expected two alternatives, got: {mfas:?}");
-        assert!(mfas.contains(&("erlang".to_string(), "check_process_code".to_string(), 2)));
-        assert!(mfas.contains(&("erlang".to_string(), "check_process_code".to_string(), 3)));
-    }
-
-    /// Lines without `("` should produce no results (fast path).
-    #[test]
-    fn parse_match_arm_mfas_no_match() {
-        let line = "        _ => None,";
-        let mfas = parse_match_arm_mfas(line, "erlang");
-        assert!(mfas.is_empty(), "expected empty, got: {mfas:?}");
-    }
 
     // -----------------------------------------------------------------------
     // extract_wants_process_bifs -- both attribute spellings
@@ -1226,42 +1247,47 @@ pub fn bif_load_nif_2() {}
     // Port intercept extraction
     // -----------------------------------------------------------------------
 
-    /// Port intercept MFAs are extracted from the `matches!` block.
+    /// Port intercept MFAs are extracted from the current guard shape.
     #[test]
     fn extract_port_intercept_mfas_smoke() {
         let source = r#"
-    fn try_intercept_port(
+    pub(crate) fn try_intercept_port(
         &mut self,
         module_name: &str,
     ) -> Option<()> {
-        if module_name != "erlang" {
+        if !matches!(module_name, "erlang" | "erts_internal")
+            || !matches!(
+                (func_name, arity),
+                ("ports", 0)
+                    | ("open_port", 2)
+                    | ("port_info", 1 | 2)
+            )
+            // comment
+            || (matches!(func_name, "open_port" | "port_info")
+                && module_name != "erts_internal")
+        {
             return None;
         }
-        let is_port_bif = matches!(
-            (func_name, arity),
-            ("ports", 0)
-                | ("open_port", 2)
-                | ("port_command", 2)
-                | ("port_close", 1)
-                | ("port_connect", 2)
-                | ("port_info", 1)
-                | ("port_info", 2)
-        );
         None
     }
 "#;
         let mfas = extract_port_intercept_mfas(source);
+        let has = |m: &str, f: &str, a: u32| mfas.contains(&(m.to_string(), f.to_string(), a));
+        assert!(has("erlang", "ports", 0), "{mfas:?}");
+        assert!(has("erts_internal", "ports", 0), "{mfas:?}");
+        assert!(has("erts_internal", "open_port", 2), "{mfas:?}");
         assert!(
-            mfas.contains(&("erlang".to_string(), "open_port".to_string(), 2)),
-            "expected erlang:open_port/2, got: {mfas:?}"
+            !has("erlang", "open_port", 2),
+            "erlang.erl owns it: {mfas:?}"
         );
-        assert!(
-            mfas.contains(&("erlang".to_string(), "port_info".to_string(), 1)),
-            "expected erlang:port_info/1, got: {mfas:?}"
-        );
-        assert!(
-            mfas.contains(&("erlang".to_string(), "port_info".to_string(), 2)),
-            "expected erlang:port_info/2, got: {mfas:?}"
-        );
+        assert!(has("erts_internal", "port_info", 1), "{mfas:?}");
+        assert!(has("erts_internal", "port_info", 2), "{mfas:?}");
+        assert_eq!(mfas.len(), 5, "{mfas:?}");
+    }
+
+    /// A source with no recognisable port guard is an error, not an empty set.
+    #[test]
+    fn interp_intercept_mfas_fails_on_zero() {
+        assert!(interp_intercept_mfas("fn try_intercept_port(&mut self) {}").is_err());
     }
 }

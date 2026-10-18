@@ -65,7 +65,7 @@ use crate::workspace::{rust_files_where, workspace_root};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use crate::check_bif_duplicates::{extract_interp_intercept_mfas, read_interp_sources};
+use crate::check_bif_duplicates::{interp_intercept_mfas, read_interp_sources};
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -350,8 +350,9 @@ pub(crate) fn collect_bif_modules(workspace_root: &Path) -> Result<HashSet<Strin
 ///
 /// Two strategies are combined:
 ///
-/// 1. `extract_interp_intercept_mfas` (from `check_bif_duplicates`) -- parses
-///    the port intercept's MFA list.  Yields module name `erlang`.
+/// 1. `interp_intercept_mfas` (from `check_bif_duplicates`) -- parses
+///    the port intercept's MFA list.  Yields module names `erlang` and
+///    `erts_internal`.
 ///
 /// 2. Module-name guard scan -- scans for `module_name != "X"` or
 ///    `module_name == "X"` guard patterns that appear at the top of
@@ -366,7 +367,7 @@ fn collect_interp_modules(workspace_root: &Path) -> Result<HashSet<String>, Stri
     let source = read_interp_sources(workspace_root)?;
 
     // Strategy 1: MFA match-arm parser (covers erlang + erts_internal).
-    let mfas = extract_interp_intercept_mfas(&source);
+    let mfas = interp_intercept_mfas(&source)?;
     let mut modules: HashSet<String> = mfas.into_iter().map(|(m, _, _)| m).collect();
 
     // Strategy 2: module-name guard scan.
