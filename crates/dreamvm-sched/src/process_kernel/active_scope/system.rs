@@ -687,10 +687,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall)?;
         task.interp
             .prepare_direct_process_bif_return_atom(heap_scope, &call, &result)?;
-        let (name, registered) = match &operation {
-            Operation::Register { name, .. } => (name.atom().clone(), true),
-            Operation::Unregister { name } => (name.atom().clone(), false),
-        };
         let containment = self.prepare_running_process_bif_postpublication_containment()?;
         let trace_sessions = self.vm_registries.map(|vm| {
             vm.trace
@@ -748,6 +744,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 },
             ));
         }
+        let (name, registered) = match &operation {
+            Operation::Register { name, .. } => (name.atom(), true),
+            Operation::Unregister { name } => (name.atom(), false),
+        };
         let registry = self.context.state.name_registry_handle();
         let mut registry = registry
             .write()
@@ -776,17 +776,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return false;
                 }
             };
-            expected_target = Some(target.clone());
             match self.prepare_running_selected_name_registry_trace(
                 port_table,
                 trace_sessions.as_deref(),
-                target,
-                &name,
+                &target,
+                name,
                 registered,
                 &mut events,
                 &mut retired_routes,
             ) {
                 Ok(admission) => {
+                    expected_target = Some(target);
                     let deferred = events.iter().flatten().any(|event| {
                         matches!(
                             event,
@@ -908,7 +908,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         port_table: &mut dreamvm_port::PortTable,
         sessions: Option<&dreamvm_trace::registry::SessionMap>,
-        target: RegName,
+        target: &RegName,
         name: &erly_symbols::Atom,
         registered: bool,
         events: &mut Vec<Option<crate::task::PendingResidentNameRegistryTrace>>,
@@ -922,7 +922,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let Some(sessions) = sessions else {
             return Ok((None, 0));
         };
-        *retired_routes = sessions.selected_proc_routes(&tracee).map_err(|_| ())?;
+        *retired_routes = sessions.selected_proc_routes(tracee).map_err(|_| ())?;
         events
             .try_reserve_exact(retired_routes.len())
             .map_err(|_| ())?;
@@ -954,7 +954,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             let destination = selected_builtin_tracer_destination(
                 &route.destination,
-                Some(&tracee),
+                Some(tracee),
                 Some(port_table),
             )?;
             let Some(destination) = destination else {
