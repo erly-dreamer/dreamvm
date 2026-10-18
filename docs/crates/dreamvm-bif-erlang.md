@@ -1522,7 +1522,12 @@ OTP's file layout exactly:
   preloaded `erlang.beam` wrappers map these sentinels to public results. The
   remaining off-slot raw port stubs are inverse-only. The selected lexical
   `erts_internal:port_control/3` fallback returns the raw `badarg` atom for
-  ports without a control callback; `erts_internal:port_call/3` has no
+  ports without a control callback. Its interpreter and scheduler owners also
+  return that sentinel for invalid targets, noninteger or out-of-range
+  operation codes and invalid iodata; the loaded public wrapper retains the
+  original arguments and
+  OTP formatter metadata. Capacity and root-inventory failures retain their
+  existing preparation failure classification. `erts_internal:port_call/3` has no
   supported driver callback in DREAM and returns the same sentinel. The pinned
   `erlang` wrappers interpret it as an exception.
   `erts_internal:crasher/6` is owned by the pinned preloaded BEAM body: both

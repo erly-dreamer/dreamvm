@@ -53237,7 +53237,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     dreamvm_interp::ResidentPortTarget::Registered(name) => {
                         let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
                         let Some(RegName::Port(port)) = self.services.whereis_name(&name) else {
-                            return Err(ResidentStatelessBifFailure::Dispatch);
+                            return self.finish_running_selected_port_error(
+                                task,
+                                heap_scope,
+                                &mut pending_request,
+                                "badarg",
+                            );
                         };
                         port
                     }
@@ -53263,13 +53268,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             ),
                         });
                     }
-                    let (data, _) = self.decode_running_selected_port_command(
+                    let (data, _) = match self.decode_running_selected_port_command(
                         task,
                         heap_scope,
                         pending_request.as_ref(),
                         data_argument,
                         None,
-                    )?;
+                    ) {
+                        Ok(decoded) => decoded,
+                        Err(ResidentStatelessBifFailure::Dispatch) => {
+                            return self.finish_running_selected_port_error(
+                                task,
+                                heap_scope,
+                                &mut pending_request,
+                                "badarg",
+                            );
+                        }
+                        Err(failure) => return Err(failure),
+                    };
                     let completion = dreamvm_node_substrate::ResidentHostEffects::bind(
                         self.classic_datagram_home()
                             .expect("production Port calls retain original caller ingress")
@@ -53321,13 +53337,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 const INET_REQ_SUBSCRIBE_CONTROL: u32 = 0x03f1_a318;
                 if operation == INET_REQ_SUBSCRIBE_CONTROL {
-                    let (data, _) = self.decode_running_selected_port_command(
+                    let (data, _) = match self.decode_running_selected_port_command(
                         task,
                         heap_scope,
                         pending_request.as_ref(),
                         data_argument,
                         None,
-                    )?;
+                    ) {
+                        Ok(decoded) => decoded,
+                        Err(ResidentStatelessBifFailure::Dispatch) => {
+                            return self.finish_running_selected_port_error(
+                                task,
+                                heap_scope,
+                                &mut pending_request,
+                                "badarg",
+                            );
+                        }
+                        Err(failure) => return Err(failure),
+                    };
                     let caller = self.process().pid.clone();
                     let subscription = port_table
                         .prepare_classic_output_subscriptions(&port, &caller, &data)
@@ -53369,13 +53396,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
                 if operation == INET_REQ_BIND_CONTROL {
-                    let (data, _) = self.decode_running_selected_port_command(
+                    let (data, _) = match self.decode_running_selected_port_command(
                         task,
                         heap_scope,
                         pending_request.as_ref(),
                         data_argument,
                         None,
-                    )?;
+                    ) {
+                        Ok(decoded) => decoded,
+                        Err(ResidentStatelessBifFailure::Dispatch) => {
+                            return self.finish_running_selected_port_error(
+                                task,
+                                heap_scope,
+                                &mut pending_request,
+                                "badarg",
+                            );
+                        }
+                        Err(failure) => return Err(failure),
+                    };
                     let bind =
                         port_table
                             .prepare_inet_bind_request(&port, &data)
@@ -53555,13 +53593,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
                 if operation == INET_REQ_LISTEN_CONTROL {
-                    let (data, _) = self.decode_running_selected_port_command(
+                    let (data, _) = match self.decode_running_selected_port_command(
                         task,
                         heap_scope,
                         pending_request.as_ref(),
                         data_argument,
                         None,
-                    )?;
+                    ) {
+                        Ok(decoded) => decoded,
+                        Err(ResidentStatelessBifFailure::Dispatch) => {
+                            return self.finish_running_selected_port_error(
+                                task,
+                                heap_scope,
+                                &mut pending_request,
+                                "badarg",
+                            );
+                        }
+                        Err(failure) => return Err(failure),
+                    };
                     let listen = port_table
                         .prepare_inet_listen_request(&port, &data)
                         .map_err(|failure| match failure {
@@ -53734,7 +53783,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             retirement_incident,
                         },
                     control_effect,
-                } = self.build_running_selected_port_control(
+                } = match self.build_running_selected_port_control(
                     task,
                     heap_scope,
                     pending_request.as_ref(),
@@ -53742,7 +53791,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     port,
                     operation,
                     data_argument,
-                )?;
+                ) {
+                    Ok(control) => control,
+                    Err(ResidentStatelessBifFailure::Dispatch) => {
+                        return self.finish_running_selected_port_error(
+                            task,
+                            heap_scope,
+                            &mut pending_request,
+                            "badarg",
+                        );
+                    }
+                    Err(failure) => return Err(failure),
+                };
                 let request = pending_request.take();
                 let armed = match task.interp.arm_direct_port_call(request) {
                     Ok(armed) => armed,

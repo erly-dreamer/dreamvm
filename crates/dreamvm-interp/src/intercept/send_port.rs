@@ -616,11 +616,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     options_argument: 2,
                 },
                 ("port_control", 3) => {
-                    let operation = selected_port_arg_small(args, 1).and_then(|value| {
-                        u32::try_from(value).map_err(|_| ResidentStatelessBifFailure::Dispatch)
-                    })?;
+                    // erl_bif_port.c returns a raw badarg sentinel. The loaded
+                    // public wrapper owns the exception and its argument frame.
+                    let badarg = || {
+                        ResidentPortCallRecipe::Immediate(
+                            dreamvm_port::ResidentPortSettlementPlan::Atom(Atom::known("badarg")),
+                        )
+                    };
+                    let target = match resolve_target(0) {
+                        Ok(target) => target,
+                        Err(ResidentStatelessBifFailure::Dispatch) => return Ok(badarg()),
+                        Err(error) => return Err(error),
+                    };
+                    let operation = match selected_port_arg_small(args, 1) {
+                        Ok(value) => match u32::try_from(value) {
+                            Ok(operation) => operation,
+                            Err(_) => return Ok(badarg()),
+                        },
+                        Err(ResidentStatelessBifFailure::Dispatch) => return Ok(badarg()),
+                        Err(error) => return Err(error),
+                    };
                     ResidentPortCallRecipe::ControlOwned {
-                        target: resolve_target(0)?,
+                        target,
                         operation,
                         data_argument: 2,
                     }

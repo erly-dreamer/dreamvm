@@ -16,6 +16,14 @@ teardown precedence. Packet overflow executes the canonical Port exit
 transaction after input admission, retaining its original close trace and
 link cohort through refusal and completion.
 
+Selected private port control returns the raw `badarg` sentinel for absent
+registered targets, invalid iodata and semantic callback refusals. The same
+original request installs that terminal before the loaded public wrapper
+translates it to an exception. Root inventory, storage and terminal build
+failures retain their existing preparation classification; no driver effect
+is admitted for rejected data. OTP `erl_bif_port.c::erts_internal_port_control_3`
+maps lookup, code and `erts_port_control` refusal to the same raw atom.
+
 The private direct `process-info-selected-fields` comparator derives five
 collection fields from already parsed introspection keys only in its candidate
 callers. Running and parked BEAM, taskless and RustHost target observations use

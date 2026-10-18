@@ -3253,6 +3253,13 @@ inet:setopts, inet/prim_inet:getopts and inet:getstat use the loaded codecs and
 that same Home control callback. Raw driver words reach the pinned enum
 decoder unchanged. Native Resource inputs retain their selected providers.
 
+Private `erts_internal:port_control/3` rejects malformed targets and operation
+codes with the original raw `badarg` terminal. Valid codes fit an unsigned
+32-bit integer, matching OTP's `term_to_Uint` followed by `UINT_MAX` bound.
+The loaded `erlang:port_control/3` wrapper owns the public exception frame,
+arguments and formatter metadata. It receives the same sentinel from semantic
+scheduler control refusals; preparation failures remain distinct.
+
 Canonical Port inet:gethostname/1 follows the same loaded-wrapper readiness and
 trace gates as socket queries. Native Resource hostname inputs retain their
 selected provider; the original Port Home owns the raw hostname callback.

@@ -50,7 +50,9 @@
 //!   `erts_internal:port_control/3` and `port_call/3` entries return the atom
 //!   `badarg` for an OS-process port. Their public `erlang` wrappers raise
 //!   `badarg` instead. The in-VM IP trace driver keeps its supported `$p`
-//!   get-listen-port control.
+//!   get-listen-port control. Invalid control targets, operation codes and
+//!   iodata retain that raw sentinel and the loaded public wrapper's actual
+//!   argument frame, formatter metadata and rendered error.
 //!
 //! - **Busy-port watermarks span a whole machine word.** OTP reads
 //!   `busy_limits_port` / `busy_limits_msgq` with `term_to_Uint`, so a
