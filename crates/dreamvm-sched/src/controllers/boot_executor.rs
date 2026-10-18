@@ -1606,6 +1606,14 @@ mod tests {
     /// Register the embedded `user` I/O server before dispatching `-run` or
     /// `-s`. After this, `whereis(user)` resolves to a live pid.
     fn bring_up_user_io(sched: &mut Scheduler) -> dreamvm_term::Pid {
+        let user = bring_up_user_io_unadmitted(sched);
+        admit_boot_init_identity(sched).expect("original I/O boot admits its init relay");
+        user
+    }
+
+    /// Everything `bring_up_user_io` does except admitting the init relay as
+    /// the boot init identity.
+    fn bring_up_user_io_unadmitted(sched: &mut Scheduler) -> dreamvm_term::Pid {
         load_io_dependencies(sched);
         // Atom formatting reaches erl_features through erl_scan. Once the
         // relay exists, init queries use the real wrapper and that owner.
@@ -1623,7 +1631,6 @@ mod tests {
             .unwrap_or_else(|error| {
                 panic!("dreamvm_user_io:ensure_kernel_io must register user: {error}")
             });
-        admit_boot_init_identity(sched).expect("original I/O boot admits its init relay");
         let user_idx = sched.atom_table().intern("user").expect("intern user");
         match sched.test_with_resident_ops(|residents| residents.whereis_name(&user_idx)) {
             Some(dreamvm_process::RegName::Pid(pid)) => pid,
@@ -1822,7 +1829,7 @@ mod tests {
         bifs.extend_process_bif_resolver();
         let mut sched =
             Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
-        let _user_pid = bring_up_user_io(&mut sched);
+        let _user_pid = bring_up_user_io_unadmitted(&mut sched);
         seed_otp_stdlib_code_path(&sched);
 
         load_beam(&mut sched, &dir, "init_unadmitted");
