@@ -19,10 +19,14 @@ installation root. Tests can list the installation's application `ebin`
 directories without starting the Elixir runtime or assuming a mise layout or
 contributor home directory.
 
-The crate does not select an OTP version. `mise.toml` remains the reference
-version, fixture and oracle provenance record that version, and release
-preflight verifies it before required toolchain-backed coverage runs. An
-explicit `DREAM_OTP_ROOT` is still useful for targeted compatibility work.
+Discovery accepts only the `mise.toml`-pinned OTP release. `OtpInstallation::discover`
+resolves `erl` on `PATH` to an absolute path, boots it once with the emulator
+flags (`ERL_FLAGS`, `ERL_AFLAGS`, `ERL_ZFLAGS`) removed to learn both the root
+and the engine flavor, and rejects a present-but-wrong release as an error
+rather than a reason to skip. `require_canonical_beam` reuses that flavor when
+`root/bin/erl` is the same binary and boots `erl` itself otherwise. An explicit
+`DREAM_OTP_ROOT` is still useful for targeted compatibility work and is held
+to the same pin.
 
 This is test infrastructure and is excluded from the production layer graph.
 It does not compile source, generate fixtures, launch DREAM, or silently skip

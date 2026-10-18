@@ -82,6 +82,17 @@ pub const PINNED_OTP_VERSION: &str = env!("DREAM_PINNED_OTP_VERSION");
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OtpInstallation {
     root: PathBuf,
+    /// The engine flavor `discover` already read from `erl` on `PATH`, keyed by
+    /// that `erl`'s canonical path, so the identity check does not boot a
+    /// second emulator for the same binary.
+    identity: Option<ObservedEngine>,
+}
+
+/// One observation of an `erl` binary's engine flavor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ObservedEngine {
+    erl: PathBuf,
+    flavor: String,
 }
 
 /// A discovered or explicitly selected Elixir installation.
@@ -197,14 +208,21 @@ impl OtpInstallation {
         {
             let installation = Self {
                 root: root.to_path_buf(),
+                identity: None,
             };
             installation.require_pinned_version()?;
             return Ok(installation);
         }
 
-        let erl_result = query_erl_root();
-        if let Ok(root) = erl_result {
-            let installation = Self { root };
+        let erl_result = query_erl();
+        if let Ok(query) = erl_result {
+            let installation = Self {
+                root: query.root,
+                identity: Some(ObservedEngine {
+                    erl: query.erl,
+                    flavor: query.flavor,
+                }),
+            };
             installation.require_pinned_version()?;
             return Ok(installation);
         }
@@ -226,7 +244,10 @@ impl OtpInstallation {
         if !root.is_dir() {
             return Err(OtpToolchainError::InvalidRoot(root));
         }
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            identity: None,
+        })
     }
 
     /// Return the selected OTP root.
@@ -322,20 +343,30 @@ impl OtpInstallation {
     /// installation has no `erl`.
     pub fn require_canonical_beam(&self) -> Result<(), OtpToolchainError> {
         let erl = self.executable("erl")?;
-        let output = Command::new(&erl)
-            .args([
-                "-noshell",
-                "-boot",
-                "no_dot_erlang",
-                "-eval",
-                "io:format(\"~s\", [erlang:system_info(emu_flavor)]), halt(0).",
-            ])
-            .output()
-            .map_err(|_| OtpToolchainError::NotCanonicalBeam {
-                root: self.root.clone(),
-                flavor: "<erl did not run>".to_owned(),
-            })?;
-        let flavor = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let observed = self
+            .identity
+            .as_ref()
+            .filter(|engine| erl.canonicalize().is_ok_and(|erl| erl == engine.erl))
+            .map(|engine| engine.flavor.clone());
+        let flavor = match observed {
+            Some(flavor) => flavor,
+            None => {
+                let output = scrubbed_erl(&erl)
+                    .args([
+                        "-noshell",
+                        "-boot",
+                        "no_dot_erlang",
+                        "-eval",
+                        "io:format(\"~s\", [erlang:system_info(emu_flavor)]), halt(0).",
+                    ])
+                    .output()
+                    .map_err(|_| OtpToolchainError::NotCanonicalBeam {
+                        root: self.root.clone(),
+                        flavor: "<erl did not run>".to_owned(),
+                    })?;
+                String::from_utf8_lossy(&output.stdout).trim().to_owned()
+            }
+        };
         if flavor == "jit" {
             return Ok(());
         }
@@ -577,14 +608,46 @@ impl From<CodePathError> for OtpToolchainError {
     }
 }
 
-fn query_erl_root() -> Result<PathBuf, String> {
-    let output = Command::new("erl")
+/// What one boot of `erl` on `PATH` reported.
+#[derive(Debug)]
+struct ErlQuery {
+    root: PathBuf,
+    erl: PathBuf,
+    flavor: String,
+}
+
+/// An `erl` command that ignores the caller's emulator flags, so a stray
+/// `ERL_FLAGS` cannot change what discovery observes.
+fn scrubbed_erl(erl: &Path) -> Command {
+    let mut command = Command::new(erl);
+    command
+        .env_remove("ERL_FLAGS")
+        .env_remove("ERL_AFLAGS")
+        .env_remove("ERL_ZFLAGS");
+    command
+}
+
+/// Resolve `erl` on `PATH` to an absolute, canonical path.
+fn resolve_erl_on_path() -> Result<PathBuf, String> {
+    let path = std::env::var_os("PATH").ok_or_else(|| "PATH is unset".to_owned())?;
+    std::env::split_paths(&path)
+        .map(|directory| directory.join(format!("erl{}", std::env::consts::EXE_SUFFIX)))
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| "no `erl` executable on PATH".to_owned())?
+        .canonicalize()
+        .map_err(|error| error.to_string())
+}
+
+/// Boot `erl` once for both its root directory and its engine flavor.
+fn query_erl() -> Result<ErlQuery, String> {
+    let erl = resolve_erl_on_path()?;
+    let output = scrubbed_erl(&erl)
         .args([
             "-noshell",
             "-boot",
             "no_dot_erlang",
             "-eval",
-            r#"io:format("~s", [code:root_dir()]), halt(0)."#,
+            r#"io:format("~s~n~s", [code:root_dir(), erlang:system_info(emu_flavor)]), halt(0)."#,
         ])
         .output()
         .map_err(|error| error.to_string())?;
@@ -593,14 +656,21 @@ fn query_erl_root() -> Result<PathBuf, String> {
         return Err(format!("exit status {}: {}", output.status, stderr.trim()));
     }
     let stdout = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
-    let root = PathBuf::from(stdout.trim());
+    let (root, flavor) = stdout
+        .split_once('\n')
+        .ok_or_else(|| format!("unexpected `erl` answer: {}", stdout.trim()))?;
+    let root = PathBuf::from(root.trim());
     if !root.is_dir() {
         return Err(format!(
             "reported root {} is not a directory",
             root.display()
         ));
     }
-    Ok(root)
+    Ok(ErlQuery {
+        root,
+        erl,
+        flavor: flavor.trim().to_owned(),
+    })
 }
 
 fn query_elixir_root() -> Result<PathBuf, String> {
@@ -894,6 +964,57 @@ mod tests {
         std::fs::write(releases.join("OTP_VERSION"), format!("{version}\n"))
             .expect("OTP_VERSION marker");
         temp
+    }
+
+    /// An OTP-shaped root whose `bin/erl` prints `flavor` when asked, so the
+    /// identity check exercises a real executable rather than a stub type.
+    fn root_with_erl_printing(flavor: &str) -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = root_recording_version(PINNED_OTP_VERSION);
+        let bin = temp.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("bin directory");
+        let erl = bin.join("erl");
+        std::fs::write(&erl, format!("#!/bin/sh\nprintf {flavor}\n")).expect("erl script");
+        std::fs::set_permissions(&erl, std::fs::Permissions::from_mode(0o755))
+            .expect("erl is executable");
+        temp
+    }
+
+    #[test]
+    fn a_cached_flavor_for_the_same_erl_is_judged_without_booting_it() {
+        // The script would answer `jit`; only the cached `emu` can explain a
+        // rejection, so the cache was used.
+        let temp = root_with_erl_printing("jit");
+        let mut install = OtpInstallation::from_root(temp.path()).expect("valid root");
+        install.identity = Some(ObservedEngine {
+            erl: temp
+                .path()
+                .join("bin/erl")
+                .canonicalize()
+                .expect("erl path"),
+            flavor: "emu".to_owned(),
+        });
+        let error = install
+            .require_canonical_beam()
+            .expect_err("a cached emu flavor must be rejected");
+        assert!(matches!(
+            error,
+            OtpToolchainError::NotCanonicalBeam { ref flavor, .. } if flavor == "emu"
+        ));
+    }
+
+    #[test]
+    fn a_cached_flavor_for_a_different_erl_is_ignored() {
+        let temp = root_with_erl_printing("jit");
+        let mut install = OtpInstallation::from_root(temp.path()).expect("valid root");
+        install.identity = Some(ObservedEngine {
+            erl: PathBuf::from("/some/other/erl"),
+            flavor: "emu".to_owned(),
+        });
+        install
+            .require_canonical_beam()
+            .expect("the check judges root/bin/erl, not the other erl's cache");
     }
 
     #[test]
