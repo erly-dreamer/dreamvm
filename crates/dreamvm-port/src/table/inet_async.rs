@@ -279,8 +279,8 @@ impl PendingClassicAsyncIo {
 
     /// Activate only a still-live original Port after destination publication.
     pub fn activate_ready(&mut self, live: bool) {
-        if let Some(completion) = self.output_completion.take() {
-            completion.activate(live);
+        if let Some(completion) = self.output_completion.as_mut() {
+            completion.mark_published(live);
         }
         if let Some(prepared) = self.prepared.take()
             && live

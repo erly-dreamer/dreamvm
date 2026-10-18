@@ -15,7 +15,9 @@ A selected CONNECT callback withdraws the descriptor that is current at the
 callback, then transfers the original parked-writer return into its existing
 completed IO record. Destination refusal retains that return in the same FIFO;
 activation follows accepted publication or original dead-recipient settlement,
-not mailbox consumption. Activation checks the original full Port identity and
+not mailbox consumption. That frontier marks only the original disposition;
+selected return or revocation executes in the carrier's independently contained
+field retirement. Activation checks the original full Port identity and
 socket closed source. Abandonment revokes ordinary output through the same
 history cohort. Neither delayed activation nor Drop withdraws a later FDOPEN
 source. The current-role output and timer bank consumers remain unfinished;

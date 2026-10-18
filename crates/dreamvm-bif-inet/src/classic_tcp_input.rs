@@ -86,18 +86,49 @@ pub struct ClassicTcpOutputCompletion {
     closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     input_wake: Option<std::task::Waker>,
     read_wake: Option<std::task::Waker>,
+    disposition: ClassicTcpOutputDisposition,
+}
+
+enum ClassicTcpOutputDisposition {
+    Unpublished,
+    Published { live: bool },
 }
 
 impl ClassicTcpOutputCompletion {
-    /// Return the original writer only after the original result is settled.
+    /// Mark the original publication frontier without invoking return effects.
+    /// The original IO carrier retires this receipt under its existing catch.
+    ///
+    /// # Panics
+    /// Panics if the same publication is marked more than once.
+    pub fn mark_published(&mut self, live: bool) {
+        assert!(
+            matches!(self.disposition, ClassicTcpOutputDisposition::Unpublished),
+            "original output publication settles once"
+        );
+        self.disposition = ClassicTcpOutputDisposition::Published { live };
+    }
+
+    /// Settle an absent token in its original contained callback.
     pub fn activate(mut self, live: bool) {
-        let live = live && !self.closed.load(Ordering::Acquire);
+        self.mark_published(live);
+        drop(self);
+    }
+}
+
+impl Drop for ClassicTcpOutputCompletion {
+    fn drop(&mut self) {
+        let live = matches!(
+            self.disposition,
+            ClassicTcpOutputDisposition::Published { live: true }
+        ) && !self.closed.load(Ordering::Acquire);
         if live {
             drop(self.clear.take());
         } else if let Some(clear) = self.clear.take() {
+            // An abandoned publication cannot resume its ordinary queue.
             clear.clear();
         }
         if let Some(selection) = self.selection.take() {
+            // Callback withdrawal never applies to a later FDOPEN source.
             selection.release(false);
         }
         if live {
@@ -107,19 +138,6 @@ impl ClassicTcpOutputCompletion {
             if let Some(wake) = self.input_wake.take() {
                 wake.wake();
             }
-        }
-    }
-}
-
-impl Drop for ClassicTcpOutputCompletion {
-    fn drop(&mut self) {
-        // An abandoned publication cannot resume its ordinary queued cohort.
-        // Captured callback withdrawal never applies to a later FDOPEN source.
-        if let Some(clear) = self.clear.take() {
-            clear.clear();
-        }
-        if let Some(selection) = self.selection.take() {
-            selection.release(false);
         }
     }
 }
@@ -303,6 +321,7 @@ impl ClassicTcpInput {
                 closed: self.inner.closed.clone(),
                 input_wake: Some(cx.waker().clone()),
                 read_wake: wake,
+                disposition: ClassicTcpOutputDisposition::Unpublished,
             };
             Poll::Ready(ClassicTcpOutputEvent::Connect { result, completion })
         } else {
