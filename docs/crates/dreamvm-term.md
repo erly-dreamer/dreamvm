@@ -901,6 +901,20 @@ loses nested Fragment-map qualification.
   tests generate near-equal pairs (1 against 1.0, -0.0 against 0.0, bignum sign,
   last-bit binary and bitstring differences, flat-map keys) and the bound
   tests pin the declining cases.
+- `RegionSetTermRef::exact_map_query_bounded` decides one map query under the
+  same read loan: `Present` with the owner-qualified resident value word (or
+  no word when the value lives in an immutable Store base and would need
+  importing), `Absent`, or `Undecided`. A Flat map is scanned completely, as
+  OTP's `erts_maps_get` does, so absence is certified without relying on
+  physical order. A HAMT map hashes the key with the engine's own hash under
+  the same fixed work budget, then walks the overlay-first collision route and
+  then the Store base route. Immediate keys compare by word; any other key uses
+  the bounded comparator. Map-valued keys, an exhausted bound, an unreadable
+  representation or malformed storage are `Undecided`: the call changes
+  nothing, so the resumable query starts from the unmodified instruction. The
+  property tests check membership against an independent structural oracle and
+  require the inline hash to equal both the engine hash and the Store's hash
+  of the key's persistent twin.
 - A bounded map-pair projection visits Flat and Hybrid maps under one owner
   borrow. It returns only copied atom, integer, small-tuple, and short binary
   fields for lexical consumers; neither resident words nor Store roots escape.

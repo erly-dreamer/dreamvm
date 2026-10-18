@@ -463,11 +463,27 @@ const INLINE_EQUALITY_STACK: usize = 64;
 #[derive(Clone, Copy, Debug)]
 pub(in crate::execution_word) struct InlineWork {
     remaining: usize,
+    nested_maps: bool,
 }
 
 impl InlineWork {
     pub(in crate::execution_word) const fn new(limit: usize) -> Self {
-        Self { remaining: limit }
+        Self {
+            remaining: limit,
+            nested_maps: true,
+        }
+    }
+
+    /// A budget that declines any map met while comparing or hashing a key.
+    ///
+    /// Map-valued keys compare by physical field order, which differs between
+    /// resident and Store representations of one map. Only the resumable
+    /// engine reconciles them, so a key lookup leaves such keys to it.
+    pub(in crate::execution_word) const fn without_nested_maps(limit: usize) -> Self {
+        Self {
+            remaining: limit,
+            nested_maps: false,
+        }
     }
 
     /// Spend `units`; false means the bound is exhausted.
@@ -577,7 +593,9 @@ where
         if arity != right_header.value_count() {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         }
-        if !work.charge(arity) {
+        if !work.charge(arity)
+            || (!work.nested_maps && matches!(left_header, SemanticObjectHeader::Map { .. }))
+        {
             return Ok(None);
         }
         for index in 0..arity {
@@ -607,4 +625,176 @@ where
         }
     }
     Ok(Some(true))
+}
+
+/// Deepest chain of partially hashed objects one inline hash may hold.
+const INLINE_HASH_FRAMES: usize = 32;
+/// Most child digests one inline hash may hold unfinished across all frames.
+const INLINE_HASH_DIGESTS: usize = 128;
+
+#[derive(Clone, Copy)]
+struct InlineHashFrame<Object> {
+    object: Object,
+    header: SemanticHashHeader,
+    pair_count: Option<usize>,
+    arity: usize,
+    next: usize,
+    digest_start: usize,
+}
+
+enum InlineHashed<Object> {
+    Digest(u64),
+    Descend(Object),
+    Undecided,
+}
+
+fn inline_hash_step<Object>(
+    routing: &FixedMapKeyState,
+    value: SemanticValue<'_, Object>,
+    work: &mut InlineWork,
+    scalar_work: &mut SemanticWork,
+) -> Result<InlineHashed<Object>, PersistentMapRejection> {
+    if !work.charge(1) {
+        return Ok(InlineHashed::Undecided);
+    }
+    match value {
+        SemanticValue::Scalar(scalar) => {
+            if let SemanticScalar::Binary(binary) = &scalar {
+                let words = usize::try_from(binary.bit_len() / 512).unwrap_or(usize::MAX);
+                if !work.charge(words) {
+                    return Ok(InlineHashed::Undecided);
+                }
+            }
+            Ok(InlineHashed::Digest(hash_scalar(
+                routing,
+                &scalar,
+                scalar_work,
+            )?))
+        }
+        SemanticValue::Object(object) => Ok(InlineHashed::Descend(object)),
+    }
+}
+
+fn inline_hash_frame<Source>(
+    routing: &FixedMapKeyState,
+    source: &Source,
+    object: Source::Object,
+    digest_start: usize,
+    work: &mut InlineWork,
+    scalar_work: &mut SemanticWork,
+) -> Result<Option<InlineHashFrame<Source::Object>>, PersistentMapRejection>
+where
+    Source: ExactMapKeySemanticSource,
+{
+    let object_header = source.object_header(object)?;
+    let arity = object_header.value_count();
+    if !work.charge(arity)
+        || (!work.nested_maps && matches!(object_header, SemanticObjectHeader::Map { .. }))
+    {
+        return Ok(None);
+    }
+    Ok(Some(InlineHashFrame {
+        object,
+        header: hash_object_header(routing, source, object, object_header, scalar_work)?,
+        pair_count: match object_header {
+            SemanticObjectHeader::Map { pair_count, .. } => Some(pair_count),
+            _ => None,
+        },
+        arity,
+        next: 0,
+        digest_start,
+    }))
+}
+
+/// Hash one semantic value exactly as `exact_semantic_hash` does, without
+/// allocating or memoizing.
+///
+/// `Ok(None)` means the work bound or a fixed stack was exhausted. Shared
+/// substructure is hashed once per reference; the bound makes that finite.
+pub(in crate::execution_word) fn semantic_hash_bounded<Source>(
+    source: &Source,
+    root: SemanticValue<'_, Source::Object>,
+    work: &mut InlineWork,
+) -> Result<Option<u64>, PersistentMapRejection>
+where
+    Source: ExactMapKeySemanticSource,
+{
+    let routing = FixedMapKeyState;
+    let mut scalar_work = SemanticWork::default();
+    let root = match inline_hash_step(&routing, root, work, &mut scalar_work)? {
+        InlineHashed::Digest(digest) => return Ok(Some(digest)),
+        InlineHashed::Undecided => return Ok(None),
+        InlineHashed::Descend(object) => object,
+    };
+    let mut frames: [Option<InlineHashFrame<Source::Object>>; INLINE_HASH_FRAMES] =
+        [const { None }; INLINE_HASH_FRAMES];
+    let mut digests = [0_u64; INLINE_HASH_DIGESTS];
+    let mut digest_len = 0;
+    let Some(first) = inline_hash_frame(&routing, source, root, 0, work, &mut scalar_work)? else {
+        return Ok(None);
+    };
+    frames[0] = Some(first);
+    let mut frame_len = 1;
+    loop {
+        let top = frame_len - 1;
+        let frame = frames[top].expect("live frame slots are occupied");
+        if frame.next < frame.arity {
+            frames[top] = Some(InlineHashFrame {
+                next: frame.next + 1,
+                ..frame
+            });
+            let index = match frame.pair_count {
+                Some(pair_count) if frame.next % 2 == 1 => pair_count + frame.next / 2,
+                Some(_) => frame.next / 2,
+                None => frame.next,
+            };
+            let field = source.object_field_value(frame.object, index)?;
+            match inline_hash_step(&routing, field, work, &mut scalar_work)? {
+                InlineHashed::Undecided => return Ok(None),
+                InlineHashed::Digest(digest) => {
+                    if digest_len == INLINE_HASH_DIGESTS {
+                        return Ok(None);
+                    }
+                    digests[digest_len] = digest;
+                    digest_len += 1;
+                }
+                InlineHashed::Descend(object) => {
+                    if frame_len == INLINE_HASH_FRAMES {
+                        return Ok(None);
+                    }
+                    let Some(child) = inline_hash_frame(
+                        &routing,
+                        source,
+                        object,
+                        digest_len,
+                        work,
+                        &mut scalar_work,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    frames[frame_len] = Some(child);
+                    frame_len += 1;
+                }
+            }
+            continue;
+        }
+        let digest = finish_semantic_object_hash(
+            &routing,
+            frame.header,
+            &digests[frame.digest_start..digest_len],
+            &mut scalar_work,
+        )?;
+        digest_len = frame.digest_start;
+        frames[top] = None;
+        frame_len -= 1;
+        if frame_len == 0 {
+            return Ok(Some(digest));
+        }
+        if digest_len == INLINE_HASH_DIGESTS {
+            return Ok(None);
+        }
+        digests[digest_len] = digest;
+        digest_len += 1;
+    }
 }

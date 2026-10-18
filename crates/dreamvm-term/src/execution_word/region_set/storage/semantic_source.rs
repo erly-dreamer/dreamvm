@@ -917,7 +917,7 @@ impl SemanticBinarySource for LiveRegionSemanticSource<'_> {
 }
 
 impl<'source> SocketMessageSource<'source> {
-    fn word_value(
+    pub(super) fn word_value(
         &self,
         word: ExecutionWord,
     ) -> Result<SemanticValue<'_, SocketMessageObject<'source>>, PersistentMapRejection> {

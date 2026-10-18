@@ -7,6 +7,7 @@ mod detach;
 mod fragment_heap_copy;
 mod imported_build;
 mod inline_exact;
+mod inline_map_query;
 mod lexical_projection;
 mod map_semantic;
 mod map_update;

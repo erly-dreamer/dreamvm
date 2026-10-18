@@ -41,6 +41,7 @@ pub use term_build::{
 mod collection;
 mod detach;
 mod inline_exact;
+pub use inline_exact::{RegionSetInlineMapKey, RegionSetInlineMapQuery};
 mod lexical_semantic;
 mod map_update;
 mod owner_fragment;

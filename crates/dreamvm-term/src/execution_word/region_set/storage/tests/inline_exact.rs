@@ -7,7 +7,7 @@
 use super::*;
 
 #[derive(Clone, Debug)]
-enum Shape {
+pub(super) enum Shape {
     Small(i64),
     Float(u64),
     Big(bool, Vec<u64>),
@@ -22,11 +22,11 @@ enum Shape {
     Shared(usize, Box<Shape>),
 }
 
-fn float(value: f64) -> Shape {
+pub(super) fn float(value: f64) -> Shape {
     Shape::Float(value.to_bits())
 }
 
-fn stage<'build>(
+pub(super) fn stage<'build>(
     builder: &mut TermBuilder<'build>,
     shape: &Shape,
 ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
@@ -65,7 +65,7 @@ fn stage<'build>(
                 CanonicalMapBuildBudget::new(
                     pairs.len().max(1),
                     pairs.len() * pairs.len() + 8,
-                    1_000_000,
+                    100_000_000,
                     MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
                 ),
             )
@@ -284,11 +284,11 @@ fn deep_pending_objects_decline_instead_of_overflowing_the_stack() {
     assert!(matches!(inline, None | Some(true)));
 }
 
-mod properties {
+pub(super) mod properties {
     use super::*;
     use proptest::collection::vec;
 
-    fn leaf() -> impl Strategy<Value = Shape> {
+    pub(crate) fn leaf() -> impl Strategy<Value = Shape> {
         prop_oneof![
             (-3_i64..4).prop_map(Shape::Small),
             prop_oneof![
@@ -317,7 +317,7 @@ mod properties {
         ]
     }
 
-    fn shape() -> impl Strategy<Value = Shape> {
+    pub(crate) fn shape() -> impl Strategy<Value = Shape> {
         leaf().prop_recursive(4, 40, 4, |inner| {
             prop_oneof![
                 vec(inner.clone(), 0..4).prop_map(Shape::Tuple),
@@ -341,7 +341,7 @@ mod properties {
 
     /// Replace the `which`-th leaf by its near twin: the value that differs
     /// from it only in the way exact equality must notice.
-    fn twin(shape: &Shape, which: &mut usize) -> Shape {
+    pub(crate) fn twin(shape: &Shape, which: &mut usize) -> Shape {
         let visit = |leaf: &Shape, which: &mut usize| -> Shape {
             if *which > 0 {
                 *which -= 1;
@@ -389,7 +389,7 @@ mod properties {
         }
     }
 
-    fn has_map_or_big(shape: &Shape) -> bool {
+    pub(crate) fn has_map_or_big(shape: &Shape) -> bool {
         match shape {
             Shape::Map(_) | Shape::Big(..) => true,
             Shape::Tuple(items) | Shape::List(items) => items.iter().any(has_map_or_big),
@@ -398,12 +398,14 @@ mod properties {
         }
     }
 
-    fn structurally_equal(left: &Shape, right: &Shape) -> bool {
+    pub(crate) fn structurally_equal(left: &Shape, right: &Shape) -> bool {
         match (left, right) {
             (Shape::Small(a), Shape::Small(b)) => a == b,
             (Shape::Float(a), Shape::Float(b)) => a == b,
             (Shape::Atom(a), Shape::Atom(b)) => a == b,
+            (Shape::Big(an, a), Shape::Big(bn, b)) => an == bn && a == b,
             (Shape::Nil, Shape::Nil) => true,
+            (Shape::List(items), Shape::Nil) | (Shape::Nil, Shape::List(items)) => items.is_empty(),
             (Shape::Bin(a), Shape::Bin(b)) => a == b,
             (Shape::Bits(a, x), Shape::Bits(b, y)) => a == b && x == y,
             (Shape::Tuple(a), Shape::Tuple(b)) | (Shape::List(a), Shape::List(b)) => {
