@@ -396,7 +396,7 @@ impl ProcessKernel {
                     .push(SelectedNativeTimerOwner {
                         owner,
                         generation,
-                        timer_ref: timer_ref.clone(),
+                        timer_ref,
                     });
                 if let Some(ack) = ack {
                     ack.complete(Ok(ProcessEffectOutcome::Done));
