@@ -9853,8 +9853,8 @@ mod tests {
     /// ```text
     /// Label(1)  CallOnly Label(2)          -- 1 reduction  \  two-reduction
     /// Label(2)  CallOnly Label(3)          -- 1 reduction  /  prologue
-    /// Label(3)  CallExt  os:timestamp/0    -- 1 (call) + 2 (BIF body)  \ loop,
-    ///           CallOnly Label(3)          -- 1 reduction              / 4 each
+    /// Label(3)  CallExt  os:env/0          -- 1 (call) + 9 (BIF body)  \ loop,
+    ///           CallOnly Label(3)          -- 1 reduction              / 11 each
     /// ```
     ///
     /// Only calls and returns charge a reduction, and an *instruction* charge
@@ -9865,23 +9865,24 @@ mod tests {
     /// `CallExt` that reached it -- which is precisely the accounting under
     /// test, and precisely what the alignment below arranges.
     ///
-    /// The loop costs 4 reductions per iteration and `SLOT_BUDGET` is 4000, a
-    /// multiple of 4, so entering the loop with the full budget would put every
-    /// boundary on a call instruction and never overshoot. The two-reduction
-    /// prologue offsets the loop's starting budget to 3998 == 2 (mod 4), so
-    /// after 999 iterations the loop head is reached with exactly 2 reductions
-    /// left: the `CallExt` takes it to 1 (no yield), and `os:timestamp/0`'s
-    /// declared cost of 2 takes it to -1. The loop never returns; the scheduler
-    /// preempts it at the reduction boundary.
-    fn timestamp_loop_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex) {
+    /// The authored `CallExt` owns a direct call's entry reduction, so a BIF is
+    /// charged its declared cost less that one. `os:env/0` declares 10, a body
+    /// of 9. (`os:timestamp/0` declares none, as in OTP, and cannot overshoot.)
+    /// The loop costs 11 reductions per iteration, and `SLOT_BUDGET` is 4000,
+    /// which is 7 (mod 11). The two-reduction prologue offsets the loop's
+    /// starting budget to 3998 == 5 (mod 11), so after 363 iterations the loop
+    /// head is reached with exactly 5 reductions left: the `CallExt` takes it to
+    /// 4 (no yield), and the BIF body of 9 takes it to -5. The loop never
+    /// returns; the scheduler preempts it at the reduction boundary.
+    fn heavy_bif_loop_module(atom_table: &AtomTable, name: &str) -> (DreamModule, AtomIndex) {
         make_module_with_atoms(
             atom_table,
             name,
             "run",
             0,
             1,
-            ["os", "timestamp"],
-            |[os, timestamp_fn]| {
+            ["os", "env"],
+            |[os, env_fn]| {
                 vec![
                     Instruction::Label { n: 1 },
                     Instruction::CallOnly {
@@ -9898,7 +9899,7 @@ mod tests {
                         arity: 0,
                         dest: ExtFunc {
                             module: os,
-                            function: timestamp_fn,
+                            function: env_fn,
                             arity: 0,
                             bif_slot: None,
                         },
@@ -12222,9 +12223,9 @@ mod tests {
     // `SLOT_BUDGET - max(0, fcalls)`, silently dropping the overshoot. R4
     // removes the clamp.
     //
-    // `timestamp_loop_module` is aligned so the last `os:timestamp/0` of the
-    // slot is entered with one reduction left and charges two, driving `fcalls`
-    // to -1 (see that fixture's arithmetic). The reduction tally after the
+    // `heavy_bif_loop_module` is aligned so the last `os:env/0` of the slot is
+    // entered with four reductions left after its call and charges nine more,
+    // driving `fcalls` to -5 (see that fixture's arithmetic). The reduction tally after the
     // yield slot must therefore be STRICTLY GREATER than SLOT_BUDGET. Before
     // the fix it was exactly SLOT_BUDGET. A passing assertion on
     // `> SLOT_BUDGET` would have failed under the old clamp.
@@ -12233,7 +12234,7 @@ mod tests {
         use dreamvm_interp::SchedulingPolicy;
 
         let atom_table = AtomTable::default();
-        let (module, loop_fn) = timestamp_loop_module(&atom_table, "overshooter");
+        let (module, loop_fn) = heavy_bif_loop_module(&atom_table, "overshooter");
 
         let mut sched = make_scheduler_with_atom_table(atom_table);
         let pid = spawn_portable_test_module(
@@ -12244,11 +12245,11 @@ mod tests {
                 args: vec![],
             },
             // Keep this reduction-boundary test independent of the allocation-
-            // pressure boundary. `os:timestamp/0` allocates a tuple each
+            // pressure boundary. `os:env/0` allocates the environment list each
             // iteration; the normal 233-word heap now (correctly) yields for GC
             // before consuming a 4000-reduction slot.
             SpawnOpts {
-                min_heap_size: Some(100_000),
+                min_heap_size: Some(8_000_000),
                 ..SpawnOpts::default()
             },
         );
