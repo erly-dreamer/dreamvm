@@ -1,0 +1,1050 @@
+//! Root-inventory collection, root admission and post-collection refresh.
+
+use super::*;
+
+impl ProcessTermScope<'_> {
+    /// Collect this process through one complete scheduler-admitted root set.
+    #[doc(hidden)]
+    pub fn collect_with_region_root_inventory<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
+            InventoryError,
+        >,
+    ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        self.heap
+            .collect_with_region_root_inventory_and_min_heap_size(
+                lease,
+                kind,
+                INITIAL_HEAP_SIZE,
+                build,
+            )
+    }
+
+    /// Collect with the current process-local ordinary-GC heap floor.
+    ///
+    /// The process flag owner supplies the already OTP-rounded floor. It is an
+    /// input to ordinary collection sizing, not an immediate heap growth when
+    /// the flag changes. Hibernate deliberately uses the floorless entry point
+    /// above because OTP may compact below `min_heap_size` there.
+    #[doc(hidden)]
+    pub fn collect_with_region_root_inventory_and_min_heap_size<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        min_heap_size: usize,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
+            InventoryError,
+        >,
+    ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        self.heap
+            .collect_with_region_root_inventory_and_min_heap_size(lease, kind, min_heap_size, build)
+    }
+
+    /// Collect while preserving the BEAM-semantic capacity history that
+    /// excludes graph reachability private to one selected root range.
+    #[doc(hidden)]
+    pub fn collect_with_region_root_inventory_and_max_heap_semantics<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        min_heap_size: usize,
+        reserved_young_words: usize,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (
+                Rootset<'roots>,
+                ProcessRegionPostCollection<'roots>,
+                Option<RegionSetCollectionRootRange>,
+            ),
+            InventoryError,
+        >,
+    ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        self.heap
+            .collect_with_region_root_inventory_and_max_heap_semantics(
+                lease,
+                kind,
+                min_heap_size,
+                reserved_young_words,
+                build,
+            )
+    }
+
+    /// Collect a running process while retaining current lexical authority
+    /// through yielding-map postcollection refresh.
+    #[doc(hidden)]
+    pub fn collect_with_region_root_inventory_and_max_heap_semantics_lexical<
+        'roots,
+        InventoryError,
+    >(
+        &mut self,
+        lease: &SchedulerTermLease,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        kind: RegionSetCollectionKind,
+        min_heap_size: usize,
+        reserved_young_words: usize,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (
+                Rootset<'roots>,
+                ProcessRegionPostCollection<'roots>,
+                Option<RegionSetCollectionRootRange>,
+            ),
+            InventoryError,
+        >,
+    ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        self.heap
+            .collect_with_region_root_inventory_and_max_heap_semantics_lexical(
+                lease,
+                capability,
+                kind,
+                min_heap_size,
+                reserved_young_words,
+                build,
+            )
+    }
+}
+
+/// Narrow owner-bound validator for one process root enumeration.
+///
+/// The admission carries no projection, construction, collection, import,
+/// retirement, or raw owner access. It exists only while preparing one exact
+/// collection or Fragment-import root inventory.
+#[doc(hidden)]
+pub struct ProcessRegionRootAdmission<'scan> {
+    view: dreamvm_term::RegionSetRootAdmissionView<'scan>,
+    identity: RegionRootScanIdentity,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl<'scan> ProcessRegionRootAdmission<'scan> {
+    pub(super) fn new(
+        view: dreamvm_term::RegionSetRootAdmissionView<'scan>,
+        identity: RegionRootScanIdentity,
+    ) -> Self {
+        Self {
+            view,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+}
+
+/// One collection-only post-rewrite operation over verified root geometry.
+///
+/// The scheduler constructs this value from its sealed category ranges. It
+/// retains no root slot or RegionSet owner. The collector consumes it against
+/// the already rewritten word buffer before finalizing the pass accounting.
+#[doc(hidden)]
+pub struct ProcessRegionPostCollection<'roots> {
+    map_update: Option<ProcessRegionSemanticRefresh<'roots>>,
+    map_query: Option<ProcessRegionSemanticRefresh<'roots>>,
+    lexical_semantic: Option<ProcessRegionSemanticRefresh<'roots>>,
+    yielding_map_snapshots: Vec<ProcessRegionYieldingMapSnapshotPostCollection<'roots>>,
+    yielding_semantic_pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
+    message_send_semantic_pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
+    message_receive_semantic_pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
+}
+
+/// One running semantic workspace and the verified category it refreshes: the
+/// holder roots, then the semantic roots, then `trailing_roots_len` roots (a
+/// separate result slot and any pending point) which the refresh does not read.
+pub(super) struct ProcessRegionSemanticRefresh<'roots> {
+    update_generation: u64,
+    category_start: usize,
+    roots_len: usize,
+    semantic_roots_len: usize,
+    trailing_roots_len: usize,
+    workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+}
+
+impl ProcessRegionSemanticRefresh<'_> {
+    fn run(
+        self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+        rewritten: &[ExecutionWord],
+        what: &str,
+    ) {
+        let category_len = self
+            .roots_len
+            .checked_add(self.semantic_roots_len)
+            .and_then(|count| count.checked_add(self.trailing_roots_len))
+            .unwrap_or_else(|| panic!("{what} collection category length fits usize"));
+        let category_end = self
+            .category_start
+            .checked_add(category_len)
+            .unwrap_or_else(|| panic!("{what} collection range end fits usize"));
+        let category = rewritten
+            .get(self.category_start..category_end)
+            .unwrap_or_else(|| panic!("verified {what} category remains in rewritten roots"));
+        let (roots, tail) = category.split_at(self.roots_len);
+        let (semantic_roots, _trailing) = tail.split_at(self.semantic_roots_len);
+        owner
+            .refresh_map_update_candidate_semantics_after_collection(
+                lease,
+                self.update_generation,
+                self.workspace,
+                roots,
+                semantic_roots,
+            )
+            .unwrap_or_else(|_| {
+                panic!("postcollection {what} identity refresh is allocation-free")
+            });
+    }
+}
+
+/// One yielding snapshot workspace bound to exact `YieldingBif` category
+/// coordinates for allocation-free postcollection refresh.
+#[doc(hidden)]
+pub struct ProcessRegionYieldingMapSnapshotPostCollection<'roots> {
+    snapshot_generation: u64,
+    source_category_ordinal: usize,
+    semantic_category_start: usize,
+    semantic_roots_len: usize,
+    workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+}
+
+/// One yielding semantic-pair workspace bound to `YieldingBif` coordinates.
+#[doc(hidden)]
+pub struct ProcessRegionYieldingSemanticPairPostCollection<'roots> {
+    generation: u64,
+    left_category_ordinal: usize,
+    right_category_ordinal: usize,
+    semantic_category_start: usize,
+    semantic_roots_len: usize,
+    workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+}
+
+impl<'roots> ProcessRegionYieldingSemanticPairPostCollection<'roots> {
+    #[must_use]
+    pub fn new(
+        generation: u64,
+        left_category_ordinal: usize,
+        right_category_ordinal: usize,
+        semantic_category_start: usize,
+        semantic_roots_len: usize,
+        workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+    ) -> Self {
+        Self {
+            generation,
+            left_category_ordinal,
+            right_category_ordinal,
+            semantic_category_start,
+            semantic_roots_len,
+            workspace,
+        }
+    }
+
+    fn bind_category(&mut self, category_start: usize, category_len: usize) {
+        assert!(self.left_category_ordinal < category_len);
+        assert!(self.right_category_ordinal < category_len);
+        assert!(
+            self.semantic_category_start
+                .checked_add(self.semantic_roots_len)
+                .is_some_and(|end| end <= category_len)
+        );
+        self.left_category_ordinal = category_start
+            .checked_add(self.left_category_ordinal)
+            .expect("yielding semantic left ordinal fits usize");
+        self.right_category_ordinal = category_start
+            .checked_add(self.right_category_ordinal)
+            .expect("yielding semantic right ordinal fits usize");
+        self.semantic_category_start = category_start
+            .checked_add(self.semantic_category_start)
+            .expect("yielding semantic root start fits usize");
+    }
+}
+
+impl<'roots> ProcessRegionYieldingMapSnapshotPostCollection<'roots> {
+    #[must_use]
+    pub fn new(
+        snapshot_generation: u64,
+        source_category_ordinal: usize,
+        semantic_category_start: usize,
+        semantic_roots_len: usize,
+        workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+    ) -> Self {
+        Self {
+            snapshot_generation,
+            source_category_ordinal,
+            semantic_category_start,
+            semantic_roots_len,
+            workspace,
+        }
+    }
+}
+
+impl<'roots> ProcessRegionPostCollection<'roots> {
+    /// Construct an empty post-rewrite operation for a taskless or hibernate
+    /// inventory.
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            map_update: None,
+            map_query: None,
+            lexical_semantic: None,
+            yielding_map_snapshots: Vec::new(),
+            yielding_semantic_pair: None,
+            message_send_semantic_pair: None,
+            message_receive_semantic_pair: None,
+        }
+    }
+
+    /// Bind the original map workspace and its unpublished point-root suffix.
+    ///
+    /// The suffix contains only the original local current-map, key and value
+    /// slots; semantic workspace ordinals still name the unchanged prefix.
+    ///
+    /// # Panics
+    /// Panics if the suffix is neither empty nor one complete point, or if
+    /// checked category geometry disagrees with the original holder inventory.
+    #[must_use]
+    pub fn map_update_with_pending_point_roots(
+        update_generation: u64,
+        category_start: usize,
+        category_len: usize,
+        roots_len: usize,
+        semantic_roots_len: usize,
+        pending_point_roots_len: usize,
+        workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+    ) -> Self {
+        assert!(
+            matches!(pending_point_roots_len, 0 | 3),
+            "one pending point retains exactly its original local root cohort"
+        );
+        let expected = roots_len
+            .checked_add(semantic_roots_len)
+            .and_then(|count| count.checked_add(1))
+            .and_then(|count| count.checked_add(pending_point_roots_len))
+            .expect("map-update collection category length fits usize");
+        assert_eq!(
+            category_len, expected,
+            "map-update collection category matches holder root geometry"
+        );
+        Self {
+            map_update: Some(ProcessRegionSemanticRefresh {
+                update_generation,
+                category_start,
+                roots_len,
+                semantic_roots_len,
+                trailing_roots_len: 1 + pending_point_roots_len,
+                workspace,
+            }),
+            map_query: None,
+            lexical_semantic: None,
+            yielding_map_snapshots: Vec::new(),
+            yielding_semantic_pair: None,
+            message_send_semantic_pair: None,
+            message_receive_semantic_pair: None,
+        }
+    }
+
+    /// Add one running resident map-query workspace to the collection hook.
+    ///
+    /// # Panics
+    ///
+    /// Panics if root counts overflow, category geometry disagrees, or a
+    /// map-query workspace is already bound.
+    #[must_use]
+    pub fn with_map_query(
+        mut self,
+        update_generation: u64,
+        category_start: usize,
+        category_len: usize,
+        roots_len: usize,
+        semantic_roots_len: usize,
+        workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+    ) -> Self {
+        let expected = roots_len
+            .checked_add(semantic_roots_len)
+            .and_then(|count| count.checked_add(1))
+            .expect("map-query collection category length fits usize");
+        assert_eq!(
+            category_len, expected,
+            "map-query collection category matches holder root geometry"
+        );
+        assert!(
+            self.map_query.is_none(),
+            "one process owns at most one resident map-query workspace"
+        );
+        self.map_query = Some(ProcessRegionSemanticRefresh {
+            update_generation,
+            category_start,
+            roots_len,
+            semantic_roots_len,
+            trailing_roots_len: 1,
+            workspace,
+        });
+        self
+    }
+
+    /// Add one running lexical semantic workspace to the collection hook.
+    ///
+    /// # Panics
+    ///
+    /// Panics if root counts overflow, category geometry disagrees, or a
+    /// lexical semantic workspace is already bound.
+    #[must_use]
+    pub fn with_lexical_semantic(
+        mut self,
+        update_generation: u64,
+        category_start: usize,
+        category_len: usize,
+        roots_len: usize,
+        semantic_roots_len: usize,
+        workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+    ) -> Self {
+        let expected = roots_len
+            .checked_add(semantic_roots_len)
+            .expect("lexical semantic collection category length fits usize");
+        assert_eq!(
+            category_len, expected,
+            "lexical semantic collection category matches holder root geometry"
+        );
+        assert!(
+            self.lexical_semantic.is_none(),
+            "one process owns at most one lexical semantic workspace"
+        );
+        self.lexical_semantic = Some(ProcessRegionSemanticRefresh {
+            update_generation,
+            category_start,
+            roots_len,
+            semantic_roots_len,
+            trailing_roots_len: 0,
+            workspace,
+        });
+        self
+    }
+
+    /// Add every active yielding snapshot workspace under the verified
+    /// `YieldingBif` category geometry.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a snapshot lies outside its category, global ordinals overflow,
+    /// or snapshot workspaces are already bound.
+    #[must_use]
+    pub fn with_yielding_map_snapshots(
+        mut self,
+        category_start: usize,
+        category_len: usize,
+        mut snapshots: Vec<ProcessRegionYieldingMapSnapshotPostCollection<'roots>>,
+    ) -> Self {
+        for snapshot in &mut snapshots {
+            assert!(
+                snapshot.source_category_ordinal < category_len,
+                "yielding snapshot source belongs to its category"
+            );
+            assert!(
+                snapshot
+                    .semantic_category_start
+                    .checked_add(snapshot.semantic_roots_len)
+                    .is_some_and(|end| end <= category_len),
+                "yielding snapshot semantic roots belong to its category"
+            );
+            snapshot.source_category_ordinal = category_start
+                .checked_add(snapshot.source_category_ordinal)
+                .expect("yielding snapshot source global ordinal fits usize");
+            snapshot.semantic_category_start = category_start
+                .checked_add(snapshot.semantic_category_start)
+                .expect("yielding snapshot semantic global ordinal fits usize");
+        }
+        assert!(
+            self.yielding_map_snapshots.is_empty(),
+            "yielding snapshot postcollection authority installs once"
+        );
+        self.yielding_map_snapshots = snapshots;
+        self
+    }
+
+    /// Add the active yielding semantic pair under verified category geometry.
+    ///
+    /// # Panics
+    ///
+    /// Panics if pair roots lie outside the category, global ordinals overflow,
+    /// or a semantic pair is already bound.
+    #[must_use]
+    pub fn with_yielding_semantic_pair(
+        mut self,
+        category_start: usize,
+        category_len: usize,
+        mut pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
+    ) -> Self {
+        if let Some(pair) = pair.as_mut() {
+            pair.bind_category(category_start, category_len);
+        }
+        assert!(self.yielding_semantic_pair.is_none());
+        self.yielding_semantic_pair = pair;
+        self
+    }
+
+    /// Bind the independent original send and receive trace comparisons.
+    /// Each tuple carries its own sealed root-category start and length.
+    /// These holders can coexist with a parked interpreter primitive.
+    ///
+    /// # Panics
+    /// Panics on duplicate bank custody, invalid category geometry or overflow.
+    #[must_use]
+    pub fn with_message_trace_semantic_pairs(
+        mut self,
+        send: Option<(
+            usize,
+            usize,
+            ProcessRegionYieldingSemanticPairPostCollection<'roots>,
+        )>,
+        receive: Option<(
+            usize,
+            usize,
+            ProcessRegionYieldingSemanticPairPostCollection<'roots>,
+        )>,
+    ) -> Self {
+        assert!(self.message_send_semantic_pair.is_none());
+        assert!(self.message_receive_semantic_pair.is_none());
+        self.message_send_semantic_pair = send.map(|(start, len, mut pair)| {
+            pair.bind_category(start, len);
+            pair
+        });
+        self.message_receive_semantic_pair = receive.map(|(start, len, mut pair)| {
+            pair.bind_category(start, len);
+            pair
+        });
+        self
+    }
+
+    pub(crate) fn run(
+        self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+        yielding_map_capability: Option<
+            &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        >,
+        rewritten: &[ExecutionWord],
+    ) {
+        if let Some(map_update) = self.map_update {
+            map_update.run(owner, lease, rewritten, "map-update");
+        }
+        if let Some(map_query) = self.map_query {
+            map_query.run(owner, lease, rewritten, "map-query");
+        }
+        if let Some(lexical_semantic) = self.lexical_semantic {
+            lexical_semantic.run(owner, lease, rewritten, "lexical semantic");
+        }
+        for snapshot in self.yielding_map_snapshots {
+            let source = rewritten
+                .get(snapshot.source_category_ordinal)
+                .copied()
+                .expect("verified yielding snapshot source remains in rewritten roots");
+            let semantic_end = snapshot
+                .semantic_category_start
+                .checked_add(snapshot.semantic_roots_len)
+                .expect("yielding snapshot semantic range fits usize");
+            let semantic_roots = rewritten
+                .get(snapshot.semantic_category_start..semantic_end)
+                .expect("verified yielding snapshot semantics remain in rewritten roots");
+            let refreshed = match yielding_map_capability {
+                Some(capability) => owner
+                    .refresh_lexical_map_update_candidate_semantics_after_collection(
+                        lease,
+                        capability,
+                        snapshot.snapshot_generation,
+                        snapshot.workspace,
+                        core::slice::from_ref(&source),
+                        semantic_roots,
+                    ),
+                None => owner.refresh_map_update_candidate_semantics_after_collection(
+                    lease,
+                    snapshot.snapshot_generation,
+                    snapshot.workspace,
+                    core::slice::from_ref(&source),
+                    semantic_roots,
+                ),
+            };
+            refreshed.expect("post-rewrite yielding snapshot refresh is allocation-free");
+        }
+        for pair in self
+            .yielding_semantic_pair
+            .into_iter()
+            .chain(self.message_send_semantic_pair)
+            .chain(self.message_receive_semantic_pair)
+        {
+            let left = rewritten
+                .get(pair.left_category_ordinal)
+                .copied()
+                .expect("verified yielding semantic left root remains rewritten");
+            let right = rewritten
+                .get(pair.right_category_ordinal)
+                .copied()
+                .expect("verified yielding semantic right root remains rewritten");
+            let semantic_end = pair
+                .semantic_category_start
+                .checked_add(pair.semantic_roots_len)
+                .expect("yielding semantic range fits usize");
+            let semantic_roots = rewritten
+                .get(pair.semantic_category_start..semantic_end)
+                .expect("verified yielding semantic roots remain rewritten");
+            owner
+                .refresh_map_update_candidate_semantics_after_collection(
+                    lease,
+                    pair.generation,
+                    pair.workspace,
+                    &[left, right],
+                    semantic_roots,
+                )
+                .expect("postcollection yielding semantic refresh is allocation-free");
+        }
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "the body is a compile-time negative capability proof"
+)]
+pub(super) fn assert_process_region_capabilities_are_move_only_and_thread_bound() {
+    struct InvalidClone;
+    trait AmbiguousIfClone<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfClone<()> for T {}
+    impl<T: Clone> AmbiguousIfClone<InvalidClone> for T {}
+    let _ = <ProcessTermScope<'static> as AmbiguousIfClone<_>>::check;
+    let _ = <ProcessDetachedMessageRootBatch as AmbiguousIfClone<_>>::check;
+    let _ = <ProcessRegionRootAdmission<'static> as AmbiguousIfClone<_>>::check;
+    let _ = <ProcessRegionFragmentInstaller<'static, 'static> as AmbiguousIfClone<_>>::check;
+    let _ = <ProcessRegionTermBuilder<'static, 'static> as AmbiguousIfClone<_>>::check;
+    let _ = <ProcessRegionWritableAppendInstaller<'static, 'static> as AmbiguousIfClone<_>>::check;
+    let _ = <ProcessRegionModuleLiteralTermBuildInstaller<'static, 'static> as AmbiguousIfClone<
+        _,
+    >>::check;
+    let _ =
+        <ProcessRegionOwnedTermTermBuildInstaller<'static, 'static> as AmbiguousIfClone<_>>::check;
+    let _ = <ProcessBuiltTerm as AmbiguousIfClone<_>>::check;
+    let _ = <ProcessBuiltTermCohort as AmbiguousIfClone<_>>::check;
+    let _ = <ProcessRegionOwnedTermInstaller<'static, 'static> as AmbiguousIfClone<_>>::check;
+    let _ =
+        <ProcessRegionModuleLiteralBatchInstaller<'static, 'static> as AmbiguousIfClone<_>>::check;
+    let _ = <ProcessRegionOwnedTermCohortInstaller<'static, 'static, 'static> as AmbiguousIfClone<
+        _,
+    >>::check;
+    let _ = <ProcessRegionOwnedTermImportBatchInstaller<
+        'static,
+        'static,
+        'static,
+    > as AmbiguousIfClone<_>>::check;
+
+    struct InvalidSend;
+    trait AmbiguousIfSend<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+    impl<T: ?Sized + Send> AmbiguousIfSend<InvalidSend> for T {}
+    let _ = <ProcessTermScope<'static> as AmbiguousIfSend<_>>::check;
+    let _ = <ProcessRegionRootAdmission<'static> as AmbiguousIfSend<_>>::check;
+    let _ = <ProcessRegionFragmentInstaller<'static, 'static> as AmbiguousIfSend<_>>::check;
+    let _ = <ProcessRegionTermBuilder<'static, 'static> as AmbiguousIfSend<_>>::check;
+    let _ = <ProcessRegionWritableAppendInstaller<'static, 'static> as AmbiguousIfSend<_>>::check;
+    let _ = <ProcessRegionModuleLiteralTermBuildInstaller<'static, 'static> as AmbiguousIfSend<
+        _,
+    >>::check;
+    let _ =
+        <ProcessRegionOwnedTermTermBuildInstaller<'static, 'static> as AmbiguousIfSend<_>>::check;
+    let _ = <ProcessBuiltTerm as AmbiguousIfSend<_>>::check;
+    let _ = <ProcessBuiltTermCohort as AmbiguousIfSend<_>>::check;
+    let _ = <ProcessRegionOwnedTermInstaller<'static, 'static> as AmbiguousIfSend<_>>::check;
+    let _ =
+        <ProcessRegionModuleLiteralBatchInstaller<'static, 'static> as AmbiguousIfSend<_>>::check;
+    let _ = <ProcessRegionOwnedTermCohortInstaller<'static, 'static, 'static> as AmbiguousIfSend<
+        _,
+    >>::check;
+    let _ = <ProcessRegionOwnedTermImportBatchInstaller<
+        'static,
+        'static,
+        'static,
+    > as AmbiguousIfSend<_>>::check;
+
+    struct InvalidSync;
+    trait AmbiguousIfSync<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+    impl<T: ?Sized + Sync> AmbiguousIfSync<InvalidSync> for T {}
+    let _ = <ProcessTermScope<'static> as AmbiguousIfSync<_>>::check;
+    let _ = <ProcessRegionRootAdmission<'static> as AmbiguousIfSync<_>>::check;
+    let _ = <ProcessRegionFragmentInstaller<'static, 'static> as AmbiguousIfSync<_>>::check;
+    let _ = <ProcessRegionTermBuilder<'static, 'static> as AmbiguousIfSync<_>>::check;
+    let _ = <ProcessRegionWritableAppendInstaller<'static, 'static> as AmbiguousIfSync<_>>::check;
+    let _ = <ProcessRegionModuleLiteralTermBuildInstaller<'static, 'static> as AmbiguousIfSync<
+        _,
+    >>::check;
+    let _ =
+        <ProcessRegionOwnedTermTermBuildInstaller<'static, 'static> as AmbiguousIfSync<_>>::check;
+    let _ = <ProcessBuiltTerm as AmbiguousIfSync<_>>::check;
+    let _ = <ProcessBuiltTermCohort as AmbiguousIfSync<_>>::check;
+    let _ = <ProcessRegionOwnedTermInstaller<'static, 'static> as AmbiguousIfSync<_>>::check;
+    let _ =
+        <ProcessRegionModuleLiteralBatchInstaller<'static, 'static> as AmbiguousIfSync<_>>::check;
+    let _ = <ProcessRegionOwnedTermCohortInstaller<'static, 'static, 'static> as AmbiguousIfSync<
+        _,
+    >>::check;
+    let _ = <ProcessRegionOwnedTermImportBatchInstaller<
+        'static,
+        'static,
+        'static,
+    > as AmbiguousIfSync<_>>::check;
+}
+
+impl ProcessRegionRootAdmission<'_> {
+    /// Validate one root word against the exact process owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact malformed, stale, foreign, or missing-locus
+    /// rejection before the root inventory can seal.
+    pub fn admit(
+        &mut self,
+        word: ExecutionWord,
+    ) -> Result<RegionRootLocus, RegionRootValidationRejection> {
+        self.view.admit(&self.identity, word)
+    }
+}
+
+/// Terminal of one process root-inventory collection operation.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ProcessRegionCollectionFailure<InventoryError> {
+    /// The scheduler lease does not name the process owner domain.
+    TermDomain(TermDomainClockRejection),
+    /// The exact holder inventory rejected before collection.
+    Inventory(InventoryError),
+    /// The RegionSet collector rejected before publication.
+    Collection(RegionSetCollectionRejection),
+}
+
+impl ProcessHeap {
+    /// Compact the selected RegionSet from one complete mutable root view.
+    ///
+    /// This is the stopped collector boundary used while the holder inventory
+    /// moves to execution words. It rewrites the caller's exact slots only
+    /// after the replacement RegionSet publishes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact prepublication RegionSet domain, root, allocation,
+    /// or storage rejection with the original heap authority restored.
+    #[doc(hidden)]
+    fn collect_region_set_roots(
+        &mut self,
+        lease: &SchedulerTermLease,
+        policy: RegionSetCollectionPolicy,
+        roots: &mut Rootset<'_>,
+        post_collection: ProcessRegionPostCollection<'_>,
+        yielding_map_capability: Option<
+            &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        >,
+    ) -> Result<RegionSetGcCommit, RegionSetCollectionRejection> {
+        let RegionSetCollectionPolicy {
+            kind,
+            min_heap_size,
+            reserved_young_words,
+            excluded_roots,
+        } = policy;
+        #[cfg(feature = "test-observability")]
+        self.region_set.record_collection_allocation_phase(
+            kind,
+            dreamvm_term::collection_allocation_observation::CollectionAllocationPhase::Begin,
+        );
+        let started = Instant::now();
+        let (young_before, old_before) = self.region_set.generation_word_lens();
+        let binary_young_before = self.binary_vheap_policy.bin_vheap;
+        let mut words = Vec::<ExecutionWord>::new();
+        words
+            .try_reserve_exact(roots.len())
+            .map_err(|_| RegionSetCollectionRejection::AllocationFailure)?;
+        words.extend(roots.iter().copied());
+        let commit = self.region_set.compact_stopped_roots_with_excluded_range(
+            lease,
+            kind,
+            &mut words,
+            excluded_roots,
+        )?;
+        self.cold_collection_baseline_words = self.region_set.occupied_cold_record_words();
+        self.has_collected = true;
+        roots.publish_rewritten(&self.region_set, lease, &words);
+        post_collection.run(&self.region_set, lease, yielding_map_capability, &words);
+        let report = commit.report;
+        let semantic_young_before = young_before
+            .checked_sub(report.excluded.young_direct_words_before)
+            .expect("exclusive young roots cannot exceed physical young occupancy");
+        let semantic_old_before = old_before
+            .checked_sub(report.excluded.old_direct_words_before)
+            .expect("exclusive old roots cannot exceed physical old occupancy");
+        let (young_after, old_after) = self.region_set.generation_word_lens();
+        let semantic_young_after = young_after
+            .checked_sub(report.excluded.young_direct_words_after)
+            .expect("exclusive young roots cannot exceed post-GC young occupancy");
+        let semantic_old_after = old_after
+            .checked_sub(report.excluded.old_direct_words_after)
+            .expect("exclusive old roots cannot exceed post-GC old occupancy");
+        match kind {
+            RegionSetCollectionKind::Minor => {
+                size_limits_after_minor(
+                    young_before,
+                    &mut self.young_limit,
+                    &mut self.old_limit,
+                    report.reachable_young_words,
+                    old_before,
+                    old_after,
+                    min_heap_size,
+                );
+                self.binary_vheap_policy = self
+                    .binary_vheap_policy
+                    .after_minor(report.young_binary_words, report.old_binary_words);
+                self.minor_gc_count = self.minor_gc_count.saturating_add(1);
+            }
+            RegionSetCollectionKind::Full | RegionSetCollectionKind::Hibernate => {
+                self.old_limit = 0;
+                self.young_limit = if kind == RegionSetCollectionKind::Hibernate {
+                    hibernate_region_set_young_limit(young_after)
+                } else {
+                    adjust_after_fullsweep(self.young_limit, young_after, min_heap_size)
+                };
+                self.binary_vheap_policy = self
+                    .binary_vheap_policy
+                    .after_full_sweep(binary_young_before, report.young_binary_words);
+                self.minor_gc_count = 0;
+            }
+        }
+        let semantic_young_kept = report
+            .reachable_young_words
+            .checked_sub(report.excluded.young_direct_words_before)
+            .expect("exclusive roots are a subset of reachable young roots");
+        size_max_heap_limits_after_region_collection(
+            &mut self.max_heap_limits,
+            MaxHeapCollectionSizing {
+                kind,
+                young_before: semantic_young_before,
+                young_kept: semantic_young_kept,
+                old_before: semantic_old_before,
+                young_after: semantic_young_after,
+                old_after: semantic_old_after,
+                min_heap_size,
+                reserved_young_words,
+            },
+        );
+        let physical_required = young_after.saturating_add(reserved_young_words);
+        if physical_required > self.young_limit {
+            self.young_limit = grow_to_fit(self.young_limit, physical_required);
+        }
+        let (old_kept, old_dropped) = if kind == RegionSetCollectionKind::Minor {
+            (0, 0)
+        } else {
+            (
+                report.reachable_old_words,
+                old_before.saturating_sub(report.reachable_old_words),
+            )
+        };
+        let result = RegionSetGcCommit {
+            stats: GcStats {
+                young_kept: report.reachable_young_words,
+                young_dropped: young_before.saturating_sub(report.reachable_young_words),
+                old_kept,
+                old_dropped,
+                elapsed: started.elapsed(),
+            },
+            retirement_incident: commit.retirement_incident,
+            excluded: report.excluded,
+        };
+        #[cfg(feature = "test-observability")]
+        crate::observability::record_completed_collection(kind, roots.len(), &result.stats);
+        #[cfg(feature = "test-observability")]
+        self.region_set.record_collection_allocation_phase(
+            kind,
+            dreamvm_term::collection_allocation_observation::CollectionAllocationPhase::Settled,
+        );
+        Ok(result)
+    }
+
+    /// Validate, seal, and collect one complete process root inventory.
+    ///
+    /// The builder runs while the exact RegionSet owner is borrowed only for
+    /// shallow root admission. Returning the finished rootset ends that borrow
+    /// before collection begins. The private scheduler sink is the sole caller
+    /// and couples each admission to one category placement. The collector
+    /// independently revalidates every returned slot before publication. No
+    /// caller can obtain the owner, root-scan identity, or collector
+    /// independently.
+    ///
+    /// # Errors
+    ///
+    /// Returns a term-domain failure, the caller's typed inventory failure, or
+    /// the exact prepublication collection rejection.
+    #[doc(hidden)]
+    pub fn collect_with_region_root_inventory<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
+            InventoryError,
+        >,
+    ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        self.collect_with_region_root_inventory_and_min_heap_size(
+            lease,
+            kind,
+            INITIAL_HEAP_SIZE,
+            build,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn collect_with_region_root_inventory_and_min_heap_size<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        min_heap_size: usize,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
+            InventoryError,
+        >,
+    ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        let identity = self
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionCollectionFailure::TermDomain)?;
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.region_set.root_admission_view(), identity);
+        let (mut roots, post_collection) =
+            build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
+        drop(admission);
+        self.collect_region_set_roots(
+            lease,
+            RegionSetCollectionPolicy {
+                kind,
+                min_heap_size,
+                reserved_young_words: 0,
+                excluded_roots: None,
+            },
+            &mut roots,
+            post_collection,
+            None,
+        )
+        .map_err(ProcessRegionCollectionFailure::Collection)
+    }
+
+    #[doc(hidden)]
+    pub fn collect_with_region_root_inventory_and_max_heap_semantics<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        min_heap_size: usize,
+        reserved_young_words: usize,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (
+                Rootset<'roots>,
+                ProcessRegionPostCollection<'roots>,
+                Option<RegionSetCollectionRootRange>,
+            ),
+            InventoryError,
+        >,
+    ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        self.collect_with_region_root_inventory_and_max_heap_semantics_inner(
+            lease,
+            kind,
+            min_heap_size,
+            reserved_young_words,
+            None,
+            build,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn collect_with_region_root_inventory_and_max_heap_semantics_lexical<
+        'roots,
+        InventoryError,
+    >(
+        &mut self,
+        lease: &SchedulerTermLease,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        kind: RegionSetCollectionKind,
+        min_heap_size: usize,
+        reserved_young_words: usize,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (
+                Rootset<'roots>,
+                ProcessRegionPostCollection<'roots>,
+                Option<RegionSetCollectionRootRange>,
+            ),
+            InventoryError,
+        >,
+    ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        self.collect_with_region_root_inventory_and_max_heap_semantics_inner(
+            lease,
+            kind,
+            min_heap_size,
+            reserved_young_words,
+            Some(capability),
+            build,
+        )
+    }
+
+    fn collect_with_region_root_inventory_and_max_heap_semantics_inner<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        min_heap_size: usize,
+        reserved_young_words: usize,
+        yielding_map_capability: Option<
+            &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        >,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (
+                Rootset<'roots>,
+                ProcessRegionPostCollection<'roots>,
+                Option<RegionSetCollectionRootRange>,
+            ),
+            InventoryError,
+        >,
+    ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        let identity = self
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionCollectionFailure::TermDomain)?;
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.region_set.root_admission_view(), identity);
+        let (mut roots, post_collection, excluded_roots) =
+            build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
+        drop(admission);
+        self.collect_region_set_roots(
+            lease,
+            RegionSetCollectionPolicy {
+                kind,
+                min_heap_size,
+                reserved_young_words,
+                excluded_roots,
+            },
+            &mut roots,
+            post_collection,
+            yielding_map_capability,
+        )
+        .map_err(ProcessRegionCollectionFailure::Collection)
+    }
+}
