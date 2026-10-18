@@ -258,6 +258,39 @@ pub(super) struct MaxHeapSizeLimits {
     pub(super) old: usize,
 }
 
+/// Original stopped-stack and allocation reservation for one collection.
+///
+/// The prospective Full block includes `stack_and_guard_words` but excludes
+/// the triggering allocation. Post-sweep sizing uses `reserved_young_words`,
+/// which already includes the requesting stack, guard and allocation sum.
+/// Neither value grants heap or root authority; the caller retains the
+/// original process and request through the collection transaction.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProcessRegionCollectionCapacity {
+    pub(super) stack_and_guard_words: usize,
+    pub(super) reserved_young_words: usize,
+}
+
+impl ProcessRegionCollectionCapacity {
+    /// Retain the original combined reservation and the current stopped stack.
+    ///
+    /// If the current stack differs from the request's stack, preserve the
+    /// larger capacity requirement. The combined reservation already sums its
+    /// original stack, guard and allocation; do not add the current stack again.
+    #[must_use]
+    pub const fn new(stack_and_guard_words: usize, reserved_young_words: usize) -> Self {
+        Self {
+            stack_and_guard_words,
+            reserved_young_words: if reserved_young_words > stack_and_guard_words {
+                reserved_young_words
+            } else {
+                stack_and_guard_words
+            },
+        }
+    }
+}
+
 pub(super) struct MaxHeapCollectionSizing {
     pub(super) kind: RegionSetCollectionKind,
     pub(super) young_before: usize,
@@ -266,13 +299,13 @@ pub(super) struct MaxHeapCollectionSizing {
     pub(super) young_after: usize,
     pub(super) old_after: usize,
     pub(super) min_heap_size: usize,
-    pub(super) reserved_young_words: usize,
+    pub(super) capacity: ProcessRegionCollectionCapacity,
 }
 
 pub(super) struct RegionSetCollectionPolicy {
     pub(super) kind: RegionSetCollectionKind,
     pub(super) min_heap_size: usize,
-    pub(super) reserved_young_words: usize,
+    pub(super) capacity: ProcessRegionCollectionCapacity,
     pub(super) excluded_roots: Option<RegionSetCollectionRootRange>,
 }
 
@@ -431,9 +464,9 @@ pub(super) fn size_limits_after_minor(
 /// The RegionSet physically owns selected off-heap mailbox graphs, while OTP
 /// keeps those graphs in message fragments. Callers therefore pass occupancy
 /// with the mailbox-exclusive reachability removed. The sizing transitions
-/// use the original semantic occupancy and combined reservation.
-/// `reserved_young_words` covers the allocation that caused the collection,
-/// so the semantic limit is ready for the instruction to retry. Full follows
+/// use the original semantic occupancy, stopped stack and combined reservation.
+/// The reservation covers the allocation that caused the collection, so the
+/// semantic limit is ready for the instruction to retry. Full follows
 /// the prospective block and undoubled post-sweep need from OTP's
 /// `major_collection` and `adjust_after_fullsweep`; physical growth headroom
 /// does not select this observable max-heap quantity.
@@ -449,7 +482,7 @@ pub(super) fn size_max_heap_limits_after_region_collection(
         young_after,
         old_after,
         min_heap_size,
-        reserved_young_words,
+        capacity,
     } = sizing;
     match kind {
         RegionSetCollectionKind::Minor => size_limits_after_minor(
@@ -465,21 +498,20 @@ pub(super) fn size_max_heap_limits_after_region_collection(
             limits.old = 0;
             // OTP first constructs the replacement from the original occupied
             // generations, then adjusts that block from the surviving need.
-            // Keep the existing combined stack/allocation reservation, without
-            // importing the physical collector's doubled growth policy.
+            // The triggering allocation participates only in post-sweep need.
+            // Physical doubled growth does not select either semantic block.
             let replacement = next_heap_size(
                 young_before
                     .saturating_add(old_before)
-                    .saturating_add(reserved_young_words)
+                    .saturating_add(capacity.stack_and_guard_words)
                     .max(min_heap_size),
                 0,
             );
-            let needed = young_after.saturating_add(reserved_young_words);
+            let needed = young_after.saturating_add(capacity.reserved_young_words);
             limits.young = if needed > replacement {
                 next_heap_size(needed.max(min_heap_size), 0)
             } else if needed.saturating_mul(4) < replacement && replacement > min_heap_size {
-                next_heap_size(needed.saturating_mul(2).max(min_heap_size), 0)
-                    .min(replacement)
+                next_heap_size(needed.saturating_mul(2).max(min_heap_size), 0).min(replacement)
             } else {
                 replacement
             };
@@ -490,7 +522,7 @@ pub(super) fn size_max_heap_limits_after_region_collection(
         }
     }
 
-    let required = young_after.saturating_add(reserved_young_words);
+    let required = young_after.saturating_add(capacity.reserved_young_words);
     if required > limits.young {
         limits.young = grow_to_fit(limits.young, required);
     }
@@ -632,7 +664,7 @@ mod selected_max_heap_limit_tests {
                 young_after: 0,
                 old_after: 2,
                 min_heap_size: INITIAL_HEAP_SIZE,
-                reserved_young_words: 0,
+                capacity: ProcessRegionCollectionCapacity::default(),
             },
         );
 
@@ -662,7 +694,7 @@ mod selected_max_heap_limit_tests {
                 young_after: 1,
                 old_after: 0,
                 min_heap_size: INITIAL_HEAP_SIZE,
-                reserved_young_words: 0,
+                capacity: ProcessRegionCollectionCapacity::default(),
             },
         );
         assert_eq!(limits.young, INITIAL_HEAP_SIZE);
@@ -679,7 +711,7 @@ mod selected_max_heap_limit_tests {
                 young_after: 400,
                 old_after: 0,
                 min_heap_size: INITIAL_HEAP_SIZE,
-                reserved_young_words: 0,
+                capacity: ProcessRegionCollectionCapacity::default(),
             },
         );
         assert_eq!(limits.young, 401);
@@ -707,7 +739,7 @@ mod selected_max_heap_limit_tests {
                 young_after: 2_200,
                 old_after: 0,
                 min_heap_size: INITIAL_HEAP_SIZE,
-                reserved_young_words: 2,
+                capacity: ProcessRegionCollectionCapacity::new(2, 2),
             },
         );
         assert_eq!(limits.young, 2_586);
@@ -736,7 +768,7 @@ mod selected_max_heap_limit_tests {
                 young_after: 100,
                 old_after: 0,
                 min_heap_size: INITIAL_HEAP_SIZE,
-                reserved_young_words: 510,
+                capacity: ProcessRegionCollectionCapacity::new(0, 510),
             },
         );
 
@@ -752,7 +784,7 @@ mod selected_max_heap_limit_tests {
         // Conversely, surviving usage plus BOTH stack and request crosses 233
         // in the second case; taking their maximum would miss the growth.
         for (young_after, stack_and_guard, allocation, expected) in
-            [(100, 2, 100, 233), (200, 4, 30, 376)]
+            [(100, 2, 100, 233), (200, 4, 30, 376), (199, 4, 30, 233)]
         {
             let mut limits = MaxHeapSizeLimits { young: 233, old: 0 };
             size_max_heap_limits_after_region_collection(
@@ -765,7 +797,10 @@ mod selected_max_heap_limit_tests {
                     young_after,
                     old_after: 0,
                     min_heap_size: INITIAL_HEAP_SIZE,
-                    reserved_young_words: stack_and_guard + allocation,
+                    capacity: ProcessRegionCollectionCapacity::new(
+                        stack_and_guard,
+                        stack_and_guard + allocation,
+                    ),
                 },
             );
             assert_eq!(limits.young, expected, "live={young_after}");

@@ -831,11 +831,15 @@ block rounded through OTP's heap table with the process minimum heap floor.
 The original process's semantic capacity history supplies unused space. The
 base already charges stopped stack and guard words once; the shared GC helper
 subtracts them from unused young space. A successful Full replaces semantic
-capacity from the original occupied generations and combined reservation,
-then applies the undoubled surviving need and shrink rule. Physical B5 growth
-headroom does not enter that max-heap capacity history. Existing reservations
-and off-heap exclusions retain their original owners. Deferred Full growth
-and compatibility with OTP's selected frame
+capacity from the original occupied generations and stopped stack, then
+applies the undoubled surviving need, complete allocation reservation and
+shrink rule. The collection input retains stopped stack and guard separately
+from the existing combined reservation, which already sums the requesting
+stack, guard and allocation. It preserves the larger reservation if the
+current stack changes before collection. Physical B5 growth headroom does not
+enter that max-heap capacity history. Existing reservations and off-heap
+exclusions retain their original owners. Deferred Full growth and
+compatibility with OTP's selected frame
 reserve remain unfinished. Minor unused-space and potential old-block
 geometry, cold occupancy and maturity remain unfinished.
 

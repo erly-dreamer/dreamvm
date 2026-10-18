@@ -56,7 +56,7 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         kind: RegionSetCollectionKind,
         min_heap_size: usize,
-        reserved_young_words: usize,
+        capacity: ProcessRegionCollectionCapacity,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<
@@ -73,7 +73,7 @@ impl ProcessTermScope<'_> {
                 lease,
                 kind,
                 min_heap_size,
-                reserved_young_words,
+                capacity,
                 build,
             )
     }
@@ -90,7 +90,7 @@ impl ProcessTermScope<'_> {
         capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
         kind: RegionSetCollectionKind,
         min_heap_size: usize,
-        reserved_young_words: usize,
+        capacity: ProcessRegionCollectionCapacity,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<
@@ -108,7 +108,7 @@ impl ProcessTermScope<'_> {
                 capability,
                 kind,
                 min_heap_size,
-                reserved_young_words,
+                capacity,
                 build,
             )
     }
@@ -754,7 +754,7 @@ impl ProcessHeap {
         let RegionSetCollectionPolicy {
             kind,
             min_heap_size,
-            reserved_young_words,
+            capacity,
             excluded_roots,
         } = policy;
         #[cfg(feature = "test-observability")]
@@ -837,10 +837,10 @@ impl ProcessHeap {
                 young_after: semantic_young_after,
                 old_after: semantic_old_after,
                 min_heap_size,
-                reserved_young_words,
+                capacity,
             },
         );
-        let physical_required = young_after.saturating_add(reserved_young_words);
+        let physical_required = young_after.saturating_add(capacity.reserved_young_words);
         if physical_required > self.young_limit {
             self.young_limit = grow_to_fit(self.young_limit, physical_required);
         }
@@ -934,7 +934,7 @@ impl ProcessHeap {
             RegionSetCollectionPolicy {
                 kind,
                 min_heap_size,
-                reserved_young_words: 0,
+                capacity: ProcessRegionCollectionCapacity::default(),
                 excluded_roots: None,
             },
             &mut roots,
@@ -950,7 +950,7 @@ impl ProcessHeap {
         lease: &SchedulerTermLease,
         kind: RegionSetCollectionKind,
         min_heap_size: usize,
-        reserved_young_words: usize,
+        capacity: ProcessRegionCollectionCapacity,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<
@@ -966,7 +966,7 @@ impl ProcessHeap {
             lease,
             kind,
             min_heap_size,
-            reserved_young_words,
+            capacity,
             None,
             build,
         )
@@ -982,7 +982,7 @@ impl ProcessHeap {
         capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
         kind: RegionSetCollectionKind,
         min_heap_size: usize,
-        reserved_young_words: usize,
+        capacity: ProcessRegionCollectionCapacity,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<
@@ -998,7 +998,7 @@ impl ProcessHeap {
             lease,
             kind,
             min_heap_size,
-            reserved_young_words,
+            capacity,
             Some(capability),
             build,
         )
@@ -1009,7 +1009,7 @@ impl ProcessHeap {
         lease: &SchedulerTermLease,
         kind: RegionSetCollectionKind,
         min_heap_size: usize,
-        reserved_young_words: usize,
+        capacity: ProcessRegionCollectionCapacity,
         yielding_map_capability: Option<
             &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
         >,
@@ -1038,7 +1038,7 @@ impl ProcessHeap {
             RegionSetCollectionPolicy {
                 kind,
                 min_heap_size,
-                reserved_young_words,
+                capacity,
                 excluded_roots,
             },
             &mut roots,

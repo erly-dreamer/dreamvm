@@ -10508,12 +10508,11 @@ impl Scheduler {
                                         ),
                                     ));
                                 }
-                                let reserved_young_words = heap_capacity_request
-                                    .unwrap_or(0)
-                                    .max(
-                                        current_stack_words.saturating_add(
-                                            dreamvm_gc::STACK_HEAP_RESERVED_WORDS,
-                                        ),
+                                let capacity = dreamvm_gc::ProcessRegionCollectionCapacity::new(
+                                    current_stack_words.saturating_add(
+                                        dreamvm_gc::STACK_HEAP_RESERVED_WORDS,
+                                    ),
+                                    heap_capacity_request.unwrap_or(0),
                                 );
                                 let mut retained_zero_roots = None;
                                 #[cfg(feature = "test-observability")]
@@ -10524,7 +10523,7 @@ impl Scheduler {
                                         &capability,
                                         kind,
                                         gc_snapshot.min_heap_size,
-                                        reserved_young_words,
+                                        capacity,
                                         |admission| {
                                             let inventory = inventory.admit(admission)?;
                                             #[cfg(feature = "test-observability")]
