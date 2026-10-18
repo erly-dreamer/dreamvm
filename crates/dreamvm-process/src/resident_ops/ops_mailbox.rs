@@ -1,0 +1,555 @@
+//! `ResidentOps` mailbox and receive methods.
+
+use super::*;
+
+impl<'a> ResidentOps<'a> {
+    /// Try the original slot's non-suspending same-owner send consumer.
+    /// A miss publishes nothing and leaves owning settlement available.
+    #[doc(hidden)]
+    pub fn try_fitting_owner_local_send(
+        &mut self,
+        target: &Pid,
+        message: ExecutionWord,
+        priority: bool,
+    ) -> FittingOwnerLocalSend {
+        let Some(current) = self.current else {
+            return FittingOwnerLocalSend::Miss;
+        };
+        let Some(source) = self.current_heap else {
+            return FittingOwnerLocalSend::Miss;
+        };
+        let mut result = FittingOwnerLocalSend::Miss;
+        source.with_fitting_send_source(&mut |scope| {
+            result = self.backend.try_fitting_owner_local_send(
+                scope,
+                current.pid,
+                target,
+                message,
+                priority,
+            );
+        });
+        result
+    }
+
+    /// Retire canceled native receive preparation while leaving its source unread.
+    #[doc(hidden)]
+    pub fn cancel_native_mailbox_receive(&mut self, pid: &Pid) {
+        self.write_process(pid, |process| {
+            if let Some(process) = process {
+                if let Some(request) = process.resident_native_mailbox_detach_request() {
+                    process.cancel_resident_native_mailbox_detach(request);
+                }
+                process.clear_selected_native_ref_scan();
+            }
+        });
+    }
+
+    /// Reserve one exact current-process mailbox publication and mint its
+    /// inert destination slots under the already-bound heap controller.
+    ///
+    /// The returned transaction exposes no word or slot. Its only fill
+    /// terminal consumes a prepared GC installer for this same process.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns exact move-only publication owners without another allocation"
+    )]
+    pub fn prepare_exact_current_resident_message(
+        &mut self,
+        message: ResidentStagedMessage,
+    ) -> Result<PreparedResidentInboxPublication, ResidentInboxPublicationPreparationError> {
+        let pid = self
+            .current_pid()
+            .cloned()
+            .expect("resident mailbox preparation requires one exact current process");
+        let placeholder = self
+            .current_heap
+            .expect("resident mailbox preparation requires the exact current heap controller")
+            .nil();
+        self.write_process(&pid, |process| {
+            process
+                .expect("the exact current resident remains seated during mailbox preparation")
+                .prepare_resident_message_publication(placeholder, message)
+        })
+    }
+
+    /// Whether the exact current resident retains a delivered monitor `DOWN`.
+    ///
+    /// This reads only purpose-specific scalar metadata. It never opens the
+    /// process term heap or exposes the resident message word.
+    #[doc(hidden)]
+    pub fn has_exact_current_delivered_monitor_down(&self, monitor_ref: &DreamRef) -> bool {
+        let pid = self
+            .current_pid()
+            .expect("selected monitor-DOWN lookup requires one exact current process");
+        self.read_process(pid, |process| {
+            process.is_some_and(|process| process.inbox.has_delivered_monitor_down(monitor_ref))
+        })
+    }
+
+    /// Remove one delivered monitor `DOWN` from the exact current resident.
+    ///
+    /// The terminal is allocation-free and operates only on the inbox's
+    /// private scalar DOWN identity. A wrong ref leaves every mailbox cursor,
+    /// message count, and resident root count unchanged.
+    #[doc(hidden)]
+    pub fn remove_exact_current_delivered_monitor_down(&mut self, monitor_ref: &DreamRef) -> bool {
+        let pid = self
+            .current_pid()
+            .cloned()
+            .expect("selected monitor-DOWN removal requires one exact current process");
+        self.write_process(&pid, |process| {
+            process.is_some_and(|process| process.inbox.remove_delivered_monitor_down(monitor_ref))
+        })
+    }
+
+    /// Seat one already reserved runtime mailbox as a taskless resident.
+    ///
+    /// The nonresident file-device bridge is the only host that mints its PID
+    /// before its mailbox is seated, so the reservation arrives already
+    /// armed and private and this call is what makes it resident. Answers
+    /// `false`, consuming the reservation, when the supposedly fresh pid is
+    /// already resident.
+    ///
+    /// The process record is built by the owner rather than the caller: the
+    /// spawn defaults and identity domain it needs live in the owner's
+    /// resident-independent half, and a caller that has neither half cannot
+    /// reach them.
+    pub fn publish_runtime_mailbox(&mut self, pid: &Pid, reservation: FreshPidReservation) -> bool {
+        self.backend.publish_runtime_mailbox(pid, reservation)
+    }
+
+    /// Whether the exact current selected receive cursor has an unread entry.
+    ///
+    /// The result is scalar and read-only. The mailbox payload, token, lane,
+    /// and save position remain private to the resident owner; LoopRec is the
+    /// sole operation that may install an exact candidate into a Task root.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn exact_current_has_unscanned_message(&self, pid: &Pid) -> bool {
+        if !self.addresses_current(pid) {
+            return false;
+        }
+        let current = self
+            .current
+            .expect("addresses_current qualifies the current resident");
+        visit_process_by_key_owned(self.backend, current.key, |process| {
+            process.is_some_and(|process| process.inbox.has_unscanned_message())
+        })
+    }
+
+    /// Take a pending I/O reply slot after its monitor reports DOWN.
+    pub fn take_io_reply_waiter(
+        &mut self,
+        pid: &Pid,
+        monitor_ref: &DreamRef,
+    ) -> Option<IoReplyCell> {
+        self.write_process(pid, |process| {
+            process?.take_io_reply_waiter_for_resident_down(monitor_ref)
+        })
+    }
+
+    /// Settle the one-shot observer half of a DOWN signal.
+    ///
+    /// Returns `(priority, deactivate_alias)`.
+    pub fn settle_monitor_down(&mut self, pid: &Pid, monitor_ref: &DreamRef) -> (bool, bool) {
+        self.write_process(pid, |process| {
+            let Some(process) = process else {
+                return (false, false);
+            };
+            let rare = process.rare_mut();
+            rare.monitors_out.remove(monitor_ref);
+            let priority = rare.priority_monitors_out.remove(monitor_ref);
+            let deactivate_alias = rare.alias_monitors_out.remove(monitor_ref).is_some();
+            (priority, deactivate_alias)
+        })
+    }
+
+    /// Install the exact current selected receive candidate into one already
+    /// reserved interpreter root slot.
+    ///
+    /// This operation is current-resident only. It returns one opaque scalar
+    /// candidate and exposes no mailbox word or trace label to the caller.
+    #[doc(hidden)]
+    pub fn install_exact_current_receive_candidate(
+        &self,
+        pid: &Pid,
+        target: &mut ExecutionWord,
+    ) -> Result<Option<crate::ResidentReceiveCandidate>, crate::ResidentReceiveCandidateRejection>
+    {
+        if !self.addresses_current(pid) {
+            return Err(crate::ResidentReceiveCandidateRejection::Stale);
+        }
+        self.read_process(pid, |process| {
+            process
+                .ok_or(crate::ResidentReceiveCandidateRejection::Stale)?
+                .inbox
+                .install_current_resident_receive_candidate(target)
+        })
+    }
+
+    /// Advance past one exact selected receive candidate without allocation.
+    #[doc(hidden)]
+    pub fn advance_exact_current_receive_candidate(
+        &mut self,
+        pid: &Pid,
+        candidate: &crate::ResidentReceiveCandidate,
+    ) -> Result<(), crate::ResidentReceiveCandidateRejection> {
+        if !self.addresses_current(pid) {
+            return Err(crate::ResidentReceiveCandidateRejection::Stale);
+        }
+        self.write_process(pid, |process| {
+            process
+                .ok_or(crate::ResidentReceiveCandidateRejection::Stale)?
+                .inbox
+                .advance_resident_receive_candidate(candidate)
+        })
+    }
+
+    /// Remove the exact current tokenless candidate inside its original loan.
+    ///
+    /// Traced candidates and armed timers retain owning settlement. A refusal
+    /// changes neither the candidate nor its process-local timeout bookkeeping.
+    ///
+    /// # Panics
+    /// Panics if the canonical commit loses its prevalidated candidate despite
+    /// the exclusive current-process loan.
+    #[doc(hidden)]
+    pub fn try_remove_tokenless_current_receive(
+        &mut self,
+        pid: &Pid,
+        candidate: &crate::ResidentReceiveCandidate,
+    ) -> bool {
+        if !self.addresses_current(pid) {
+            return false;
+        }
+        self.write_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            if process.receive_timer.is_some() || process.has_selected_seq_trace_token() {
+                return false;
+            }
+            let prepared =
+                process
+                    .inbox
+                    .with_resident_receive_candidate_words(candidate, |_, live_trace| {
+                        live_trace.is_none().then(|| {
+                            PreparedResidentReceiveRemoval::tokenless(candidate.generation())
+                        })
+                    });
+            let Ok(Some(prepared)) = prepared else {
+                return false;
+            };
+            // The original candidate loan has ended; the sole process remains
+            // exclusively borrowed through canonical removal and timer reset.
+            commit_prepared_resident_receive_payload_from(process, prepared);
+            let timer = process.take_armed_receive_timer();
+            debug_assert!(timer.is_none());
+            true
+        })
+    }
+
+    /// Commit one trace-settled selected receive without allocation.
+    #[doc(hidden)]
+    pub fn commit_exact_current_receive_removal(
+        &mut self,
+        pid: &Pid,
+        prepared: PreparedResidentReceiveRemoval,
+    ) -> Option<DreamRef> {
+        assert!(
+            self.addresses_current(pid),
+            "a selected receive commit remains bound to the exact current resident"
+        );
+        self.write_process(pid, |process| {
+            let process = process.expect("the exact current resident remains installed");
+            commit_prepared_resident_receive_removal_from(process, prepared)
+        })
+    }
+
+    /// Commit one trace-settled selected BEAM-fiber receive without allocating.
+    #[doc(hidden)]
+    pub fn commit_exact_current_fiber_receive_removal(
+        &mut self,
+        pid: &Pid,
+        prepared: PreparedResidentFiberReceiveRemoval,
+    ) -> Option<DreamRef> {
+        assert!(
+            self.addresses_current(pid),
+            "a selected fiber receive commit remains bound to the exact current resident"
+        );
+        self.write_process(pid, |process| {
+            let process = process.expect("the exact current resident remains installed");
+            commit_prepared_resident_fiber_receive_removal_from(process, prepared)
+        })
+    }
+
+    /// Commit the exact selected mailbox-await terminal after its return,
+    /// cleanup, and optional receive tracing have been prepared.
+    ///
+    /// This removes the nil placeholder, applies the retained sequential-trace
+    /// token, clears the process holder, and returns only rootless cleanup
+    /// identities. It performs no allocation.
+    #[doc(hidden)]
+    pub fn commit_exact_current_selected_mailbox_await(
+        &mut self,
+        pid: &Pid,
+        generation: core::num::NonZeroU64,
+    ) -> Option<crate::SelectedMailboxAwaitCleanup> {
+        assert!(
+            self.addresses_current(pid),
+            "a selected mailbox-await commit remains bound to the exact resident"
+        );
+        self.write_process(pid, |process| {
+            let process = process.expect("the exact mailbox-await resident remains installed");
+            let (cleanup, token) = process
+                .commit_selected_mailbox_await_terminal(generation)
+                .expect("one selected mailbox terminal remains exact through commit");
+            if let Some((token, live_token)) = token {
+                commit_selected_mailbox_await_token(process, token, live_token, &cleanup.monitor);
+            }
+            Some(cleanup)
+        })
+    }
+
+    /// Commit one selected inet mailbox forwarding removal without changing
+    /// the old owner's unrelated receive timer.
+    #[doc(hidden)]
+    pub fn commit_exact_current_inet_control_forward(
+        &mut self,
+        pid: &Pid,
+        prepared: PreparedResidentInetControlForward,
+    ) {
+        assert!(
+            self.addresses_current(pid),
+            "an inet mailbox commit remains bound to the exact current resident"
+        );
+        self.write_process(pid, |process| {
+            let process = process.expect("the exact inet old owner remains installed");
+            commit_prepared_resident_receive_payload_from(process, prepared.removal);
+        });
+    }
+
+    /// Detach and remove one exact current native-resident mailbox message.
+    ///
+    /// The payload and optional live sequential-trace label become immutable
+    /// owners before the inbox entry, save pointers, root accounting, or
+    /// receiver token changes. A detach rejection leaves all of those source
+    /// fields unchanged. The resident label moves directly from the removed
+    /// entry into the receiver's active token; only an owned copy paired with
+    /// rootless scalar metadata can cross this call.
+    #[doc(hidden)]
+    pub fn take_native_mailbox_message_owned(
+        &mut self,
+        pid: &Pid,
+    ) -> Result<
+        Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
+        ResidentNativeMailboxTakeFailure,
+    > {
+        self.take_native_mailbox_message_with_selection(
+            pid,
+            NativeMailboxTakeMode::Any,
+            NativeMailboxOutput::Message(None),
+        )
+    }
+
+    /// Detach one service message with its original-parent classification.
+    /// Suspended services select only system envelopes and that exact exit.
+    #[doc(hidden)]
+    pub fn take_native_service_message_owned(
+        &mut self,
+        pid: &Pid,
+        suspended: bool,
+    ) -> Result<
+        Option<(
+            OwnedTerm,
+            Option<crate::OwnedSeqTraceToken>,
+            ResidentNativeMessageKind,
+        )>,
+        ResidentNativeMailboxTakeFailure,
+    > {
+        let mut kind = ResidentNativeMessageKind::Message;
+        let mode = if suspended {
+            NativeMailboxTakeMode::System
+        } else {
+            NativeMailboxTakeMode::Service
+        };
+        self.take_native_mailbox_message_with_selection(
+            pid,
+            mode,
+            NativeMailboxOutput::Message(Some(&mut kind)),
+        )
+        .map(|message| message.map(|(message, token)| (message, token, kind)))
+    }
+
+    /// Detach the original native dictionary without withdrawing inbox mail.
+    #[doc(hidden)]
+    pub fn take_native_sys_metadata_owned(
+        &mut self,
+        pid: &Pid,
+    ) -> Result<Option<ResidentNativeSysMetadata>, ResidentNativeMailboxTakeFailure> {
+        let mut metadata = None;
+        self.take_native_mailbox_message_with_selection(
+            pid,
+            NativeMailboxTakeMode::Metadata,
+            NativeMailboxOutput::Metadata(&mut metadata),
+        )?;
+        Ok(metadata)
+    }
+
+    fn take_native_mailbox_message_with_selection(
+        &mut self,
+        pid: &Pid,
+        purpose: NativeMailboxTakeMode<'static>,
+        output: NativeMailboxOutput<'_>,
+    ) -> Result<
+        Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
+        ResidentNativeMailboxTakeFailure,
+    > {
+        let Some(_current) = self.current.filter(|_| self.addresses_current(pid)) else {
+            return Ok(None);
+        };
+        let Some(heap) = self.current_heap else {
+            return Ok(None);
+        };
+        self.backend.take_native_mailbox_message_owned(
+            pid,
+            ResidentNativeMailboxTermScope {
+                heap,
+                purpose,
+                output,
+            },
+        )
+    }
+
+    /// Advance a resident's selective-receive save position.
+    pub fn advance_receive_save(&mut self, pid: &Pid) -> bool {
+        self.write_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            process.inbox.advance_save();
+            true
+        })
+    }
+
+    /// Reset a resident's selective-receive cursor to the inbox head.
+    pub fn reset_receive_save(&mut self, pid: &Pid) -> bool {
+        self.write_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            process.inbox.reset_save();
+            true
+        })
+    }
+
+    /// Whether a resident already owns a receive-after timer.
+    #[must_use]
+    pub fn receive_timer_armed(&self, pid: &Pid) -> bool {
+        self.read_process(pid, |process| {
+            process.is_some_and(|process| process.receive_timer.is_some())
+        })
+    }
+
+    /// Whether one resident owns unfinished deferred message builders.
+    #[must_use]
+    pub fn has_deferred_message_builders(&self, pid: &Pid) -> bool {
+        self.read_process(pid, |process| {
+            process.is_some_and(Process::has_deferred_message_builders)
+        })
+    }
+
+    /// Apply one exact receive-after expiry and publish its wake obligation.
+    pub fn fire_receive_timeout(&mut self, pid: &Pid, timer_ref: &DreamRef) -> bool {
+        let wake = self.write_process(pid, |process| {
+            let process = process?;
+            if process.receive_timer.as_ref() != Some(timer_ref) {
+                return None;
+            }
+            process.receive_timer = None;
+            process.receive_timed_out = process.receive_timeout_ip.take();
+            if process.wake_eligible() {
+                process.status = ProcessStatus::Runnable;
+            }
+            Some(process.pid.clone())
+        });
+        let Some(wake) = wake else {
+            return false;
+        };
+
+        drop(wake);
+        true
+    }
+
+    /// Republish one exact native-fiber trap after its deadline expires.
+    pub fn fire_fiber_wake(&mut self, pid: &Pid, timer_ref: &DreamRef) -> bool {
+        let accepted = self.write_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            if process.fiber_wake_timer() != Some(timer_ref) {
+                return false;
+            }
+            process.take_fiber_wake_timer();
+            process.flags.is_fiber && process.pending_trap.is_some()
+        });
+        accepted && self.backend.publish_pending_trap(pid)
+    }
+
+    /// Register a one-shot I/O reply completion slot on a process.
+    pub fn register_io_reply_waiter(
+        &mut self,
+        pid: &Pid,
+        reply_ref: DreamRef,
+        slot: IoReplyCell,
+    ) -> bool {
+        self.write_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            process.rare_mut().io_reply_waiters.insert(reply_ref, slot);
+            true
+        })
+    }
+
+    /// Cancel an exact receive timer reference.
+    pub fn cancel_receive_timer_ref(&mut self, timer_ref: &DreamRef) {
+        self.backend.cancel_receive_timer_ref(timer_ref);
+    }
+
+    /// Record one selective-receive scan when observability is enabled.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn record_selective_receive_scan(&mut self, found: bool) {
+        self.backend.record_selective_receive_scan(found);
+    }
+
+    /// Record one selective-receive removal when observability is enabled.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn record_selective_receive_removal(&mut self) {
+        self.backend.record_selective_receive_removal();
+    }
+
+    /// Replace the mailbox storage policy and return whether it was off-heap.
+    pub fn set_message_queue_data_off_heap(&mut self, pid: &Pid, value: bool) -> Option<bool> {
+        self.write_process(pid, |process| {
+            Some(std::mem::replace(
+                &mut process?.flags.message_queue_data_off_heap,
+                value,
+            ))
+        })
+    }
+
+    /// Restore a deferred-message signal to its original arrival slot.
+    pub fn restore_deferred_message_signal(&mut self, pid: &Pid, index: usize, id: u64) {
+        self.write_process(pid, |process| {
+            if let Some(process) = process {
+                process
+                    .inbox
+                    .restore_signal_in_place(index, Signal::DeferredMessage { id });
+            }
+        });
+    }
+}
