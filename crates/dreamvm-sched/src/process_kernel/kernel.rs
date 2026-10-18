@@ -11,3 +11,5 @@ mod residents;
 mod rust_host;
 mod spawn;
 mod test_hooks;
+#[cfg(feature = "beam")]
+mod trace;
