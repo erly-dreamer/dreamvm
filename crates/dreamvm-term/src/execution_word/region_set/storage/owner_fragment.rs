@@ -64,6 +64,24 @@ impl RegionSetOwner {
         })
     }
 
+    /// Detach a new persistent-term key/value area without inherited origins.
+    ///
+    /// This chooses OTP's `copy_literals` purpose before any bounded child
+    /// materialization or final sealing. Ordinary detach keeps its origins.
+    ///
+    /// # Errors
+    /// Returns the original detach admission rejection before publication.
+    #[doc(hidden)]
+    pub fn start_persistent_term_root_batch_detach(
+        &self,
+        lease: &SchedulerTermLease,
+        roots: Vec<ExecutionWord>,
+    ) -> Result<RegionSetFragmentDetachSession, RegionSetFragmentDetachRejection> {
+        let mut session = self.start_fragment_root_batch_detach(lease, roots)?;
+        session.traversal.copy_literals = true;
+        Ok(session)
+    }
+
     /// Advance at most one charged unit of a suspended Fragment detach.
     #[doc(hidden)]
     pub fn advance_fragment_root_batch_detach(
@@ -2116,6 +2134,7 @@ impl RegionSetOwner {
                 .try_reserve(1)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             let fragment = &fragments[source_index];
+            let persistent_value = fragment.persistent_value_source().map(Arc::clone);
             let mut plan = FragmentCopyPlan::prepare_qualified(
                 fragment,
                 next_direct,
@@ -2139,15 +2158,27 @@ impl RegionSetOwner {
                 message_copy_complete &= expanded;
                 if expanded {
                     plan.prepare_copied_map_records(next_descriptor, |store, slot| {
-                        self.prepare_message_map_records(
+                        self.prepare_copied_map_records(
                             lease,
                             destination_stamp,
                             store,
                             slot,
                             fragments,
+                            None,
                         )
                     })?;
                 }
+            } else if let Some(value) = persistent_value {
+                plan.prepare_copied_map_records(next_descriptor, |store, slot| {
+                    self.prepare_copied_map_records(
+                        lease,
+                        destination_stamp,
+                        store,
+                        slot,
+                        fragments,
+                        Some(&value),
+                    )
+                })?;
             }
             imported_allocation_words = imported_allocation_words
                 .checked_add(plan.imported_allocation_words)

@@ -179,7 +179,9 @@ use super::super::fragment_lifecycle::{
     arm_fragment_heap_copy_rejection_panic_for_test, arm_fragment_heap_copy_retire_panic_for_test,
     arm_fragment_heap_copy_transfer_panic_for_test,
 };
-use super::super::persistent_map::{PersistentMapPairRoot, PersistentRoot, PortableImmediate};
+use super::super::persistent_map::{
+    PersistentMapPairRoot, PersistentRoot, PersistentTermValueSource, PortableImmediate,
+};
 use super::super::persistent_map_store::{
     CanonicalBigInt, CanonicalSmall, ExactFiniteFloat, ExactMapKeySemanticSource, FixedMapKeyState,
     LexicalBoundedMapField, LexicalSocketAddress, LexicalSocketControlMessage, LexicalSocketField,
@@ -19252,6 +19254,9 @@ type DetachMap<K, V> =
 type DetachSet<K> = hashbrown::HashSet<K, std::collections::hash_map::RandomState, OriginAllocator>;
 
 struct RegionSetDetachTraversal {
+    /// A new persistent-term area copies literals rather than retaining
+    /// their old module or table-value qualification.
+    copy_literals: bool,
     nodes: BuildVec<RegionSetDetachNode>,
     index: DetachMap<RegionSetDetachCoordinate, usize>,
     binary_carriers: DetachMap<RegionSetDetachBinaryLeaseKey, usize>,
@@ -20025,6 +20030,7 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
         }
     }
     Ok(RegionSetDetachTraversal {
+        copy_literals: false,
         nodes,
         index,
         binary_carriers,
@@ -20051,6 +20057,7 @@ fn seal_region_set_detach_traversal(
     let source = LiveB5Source::open_region_set_detach(owner)
         .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
     let RegionSetDetachTraversal {
+        copy_literals,
         nodes,
         index,
         binary_carriers,
@@ -20070,10 +20077,11 @@ fn seal_region_set_detach_traversal(
     let origin_count = nodes
         .iter()
         .filter(|node| {
-            source
-                .literal_origins
-                .iter()
-                .any(|entry| entry.word == node.word)
+            !copy_literals
+                && source
+                    .literal_origins
+                    .iter()
+                    .any(|entry| entry.word == node.word)
         })
         .count();
     let allocator = nodes.allocator().clone();
@@ -20087,7 +20095,7 @@ fn seal_region_set_detach_traversal(
         .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
     let literal_origin_metadata_requested_allocations = usize::from(origin_count != 0);
     let vm = lease.vm_identity_domain();
-    for node in &nodes {
+    for node in nodes.iter().filter(|_| !copy_literals) {
         let Some(entry) = source
             .literal_origins
             .iter()

@@ -676,7 +676,9 @@ holder after validating both coordinates and admitting any X-bank growth.
 Selected persistent-term calls retain one generation-stamped resident holder
 at the original call instruction. Its operation fixes the source roles:
 `get/1`, `get/2`, and `erase/1` retain only the key, while `put/2` and
-`put_new/2` retain key then value in one cohort detach session. Snapshot,
+`put_new/2` retain key then value in one cohort detach session. That write
+session selects forced literal copying before child materialization and
+sealing; read and erase key detachment retain their original purpose. Snapshot,
 measurement, imported result, and `badarg` states remain in that holder until
 one same-instruction terminal consumes it. Every nonterminal stage returns the
 same request to the scheduler; allocation retry and collection therefore
@@ -684,12 +686,12 @@ preserve the arguments, completed detachment, and other completed pre-table
 stages. A selected table allocation failure restores the exact cohort and
 retries `Action::Point`; work inside that failed table attempt may repeat.
 
-Table-owned compound lookup results still enter generic owned-term import
-without their persistent literal-area provenance. Repeated map lookups can
-therefore lose the original map and binary header identity and charge global
-binary payload to the caller. Point results and borrowed values within the
-fresh list and pair containers of `get/0` need that original immutable-value
-qualification through the existing holder and build plan.
+Table-owned lookup results retain their original value source through the
+existing holder and shared import batch. Snapshot keys have ordinary copy
+purpose while values retain that source; list and pair containers stay fresh.
+Opaque Store children use the same resident map-child copy transaction with
+the value's original qualification. Literal lineage, late publication and the
+retired-value release consumer still need their complete parity qualification.
 
 Ordinary selected lexical pair and hash operations use a separate rooted
 semantic holder when an operand graph reaches a resident Hybrid map. It owns

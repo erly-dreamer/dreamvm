@@ -1,4 +1,4 @@
-//! Resident children for one actual Message copy of a Store map.
+//! Resident children for copied Message maps and borrowed persistent values.
 //!
 //! Child sources join the original multi-source transaction. A large map uses
 //! the same resident HAMT origins as flat-map promotion, so later lookup and
@@ -59,13 +59,14 @@ impl BulkKeySemantics<ResidentMapOriginToken> for CopiedMapTokenOrder {
 }
 
 impl RegionSetOwner {
-    pub(super) fn prepare_message_map_records(
+    pub(super) fn prepare_copied_map_records(
         &self,
         lease: &SchedulerTermLease,
         destination: &FragmentHeapCopyDestination,
         store: Arc<PersistentMapStore>,
         map_slot: usize,
         sources: &mut Vec<FragmentHeapCopySource>,
+        persistent_value: Option<&Arc<PersistentTermValueSource>>,
     ) -> Result<Vec<PreparedFragmentDescriptor>, FragmentHeapCopyRejection> {
         const FLAT_MAP_LIMIT: usize = 32;
         let rows = store
@@ -103,10 +104,23 @@ impl RegionSetOwner {
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         }
         for (pair, (hash, key, value)) in rows.into_iter().enumerate() {
-            // Select each original field independently. This must not restore
-            // aliases that the incoming Message copy duplicates across fields.
-            fields.push(self.prepare_message_map_field(lease, destination, key, sources)?);
-            fields.push(self.prepare_message_map_field(lease, destination, value, sources)?);
+            // Message occurrences remain independent. A persistent value
+            // instead qualifies every child by its original binding and
+            // actual Fragment coordinate in this same source transaction.
+            fields.push(self.prepare_copied_map_field(
+                lease,
+                destination,
+                key,
+                sources,
+                persistent_value,
+            )?);
+            fields.push(self.prepare_copied_map_field(
+                lease,
+                destination,
+                value,
+                sources,
+                persistent_value,
+            )?);
             if large {
                 let origin_slot = map_slot
                     .checked_add(pair)
@@ -177,12 +191,13 @@ impl RegionSetOwner {
         Ok(records)
     }
 
-    fn prepare_message_map_field(
+    fn prepare_copied_map_field(
         &self,
         lease: &SchedulerTermLease,
         destination: &FragmentHeapCopyDestination,
         root: PersistentMapPairRoot,
         sources: &mut Vec<FragmentHeapCopySource>,
+        persistent_value: Option<&Arc<PersistentTermValueSource>>,
     ) -> Result<PreparedCopiedMapField, FragmentHeapCopyRejection> {
         let term = match root {
             PersistentMapPairRoot::Inline(value) => {
@@ -244,10 +259,15 @@ impl RegionSetOwner {
         let (_, binding) = self
             .begin_fragment_heap_copy(lease)
             .map_err(FragmentHeapCopyRejection::TermDomain)?;
-        let source = shared
+        let mut source = shared
             .into_vec()
             .pop()
             .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
+        if let Some(value) = persistent_value
+            && !source.qualify_persistent_value_source(value)
+        {
+            return Err(FragmentHeapCopyRejection::InvalidReference);
+        }
         let source = source
             .into_import_heap_copy_transit(binding)
             .into_heap_copy_source(destination)

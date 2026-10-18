@@ -3477,13 +3477,16 @@ impl ImmutableLiteralSourceQualification {
 }
 
 impl ImmutableLiteralSourceOrigin {
-    fn persistent_value(source: &Arc<PersistentTermValueSource>) -> Self {
+    fn persistent_value(
+        source: &Arc<PersistentTermValueSource>,
+        fragment: UniqueFragmentIdentity,
+    ) -> Self {
         Self {
             qualification: ImmutableLiteralSourceQualification::PersistentValue(Arc::downgrade(
                 source,
             )),
             vm: source.root.vm().clone(),
-            fragment: source.root.fragment_identity(),
+            fragment,
         }
     }
 
@@ -4205,12 +4208,28 @@ impl PreparedOwnedTermImportBatch {
 }
 
 impl PreparedSharedOwnedTermImport {
+    pub(super) fn qualify_persistent_value_source(
+        &mut self,
+        source: &Arc<PersistentTermValueSource>,
+    ) -> bool {
+        if self.persistent_value_source.is_some()
+            || !self.fragment.backing.vm().same_vm(source.root.vm())
+        {
+            return false;
+        }
+        self.persistent_value_source = Some(Arc::clone(source));
+        true
+    }
+
     fn into_copy_source_parts(self) -> (FragmentHeapCopyBacking, FragmentHeapCopyRootSelection) {
         let roots = match self.persistent_value_source {
             Some(source) => FragmentHeapCopyRootSelection::PersistentValueCohort {
                 roots: self.roots,
-                origin: ImmutableLiteralSourceOrigin::persistent_value(&source),
-                _source: source,
+                origin: ImmutableLiteralSourceOrigin::persistent_value(
+                    &source,
+                    self.fragment.identity(),
+                ),
+                source,
             },
             None => FragmentHeapCopyRootSelection::OwnedCohort(self.roots),
         };
@@ -5598,7 +5617,7 @@ enum FragmentHeapCopyRootSelection {
         roots: Box<[ResolvedFragmentRoot]>,
         origin: ImmutableLiteralSourceOrigin,
         // Finite publication custody, not an additional resident tracing root.
-        _source: Arc<PersistentTermValueSource>,
+        source: Arc<PersistentTermValueSource>,
     },
     ModuleLiteralCohort {
         roots: Box<[ResolvedFragmentRoot]>,
@@ -5869,6 +5888,13 @@ impl FragmentHeapCopySource {
                 ..
             } => Some(origin),
             _ => self.backing().activated_module_literal_origin.as_ref(),
+        }
+    }
+
+    pub(super) fn persistent_value_source(&self) -> Option<&Arc<PersistentTermValueSource>> {
+        match &self.roots {
+            FragmentHeapCopyRootSelection::PersistentValueCohort { source, .. } => Some(source),
+            _ => None,
         }
     }
 

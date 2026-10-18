@@ -575,7 +575,7 @@ fn persistent_root_from_detach_word(
     lease: &SchedulerTermLease,
     word: ExecutionWord,
     replacements: &[RegionSetDetachHybridReplacement],
-    traversal_index: &DetachMap<RegionSetDetachCoordinate, usize>,
+    original_traversal: &RegionSetDetachTraversal,
     detached_roots: &mut DetachMap<usize, PersistentRoot>,
     active_writable_slots: &mut BuildVec<usize>,
 ) -> Result<PersistentRoot, RegionSetFragmentDetachRejection> {
@@ -624,7 +624,8 @@ fn persistent_root_from_detach_word(
                 }
                 _ => unreachable!("the compound arm was selected above"),
             };
-            let node_ordinal = traversal_index
+            let node_ordinal = original_traversal
+                .index
                 .get(&coordinate)
                 .copied()
                 .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
@@ -659,13 +660,14 @@ fn persistent_root_from_detach_word(
                 }
                 return Ok(root);
             }
-            let traversal = trace_region_set_detach_cohort_with_hybrid_replacements(
-                traversal_index.allocator().clone(),
+            let mut traversal = trace_region_set_detach_cohort_with_hybrid_replacements(
+                original_traversal.index.allocator().clone(),
                 &source,
                 &[word],
                 RegionSetFragmentDetachFaultSelector::default(),
                 Some(replacements),
             )?;
+            traversal.copy_literals = original_traversal.copy_literals;
             let commit = seal_region_set_detach_traversal(
                 owner,
                 lease,
@@ -835,13 +837,14 @@ pub(super) fn advance_detach_hybrid_materializer(
         if hybrid.cursor == hybrid.order.len() {
             let source = LiveB5Source::open_region_set_detach(owner)
                 .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            let replaced = trace_region_set_detach_cohort_with_hybrid_replacements(
+            let mut replaced = trace_region_set_detach_cohort_with_hybrid_replacements(
                 traversal.nodes.allocator().clone(),
                 &source,
                 roots,
                 RegionSetFragmentDetachFaultSelector::default(),
                 Some(&hybrid.replacements),
             )?;
+            replaced.copy_literals = traversal.copy_literals;
             cancellation_maps
                 .try_reserve(
                     replaced
@@ -889,7 +892,7 @@ pub(super) fn advance_detach_hybrid_materializer(
                 lease,
                 entry.key_word,
                 &hybrid.replacements,
-                &traversal.index,
+                traversal,
                 &mut hybrid.detached_roots,
                 &mut hybrid.active_writable_slots,
             ) {
@@ -909,7 +912,7 @@ pub(super) fn advance_detach_hybrid_materializer(
                 lease,
                 entry.value_word,
                 &hybrid.replacements,
-                &traversal.index,
+                traversal,
                 &mut hybrid.detached_roots,
                 &mut hybrid.active_writable_slots,
             ) {

@@ -675,6 +675,28 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
     ) -> Result<ProcessOwnedTermCohortDetachSession, ProcessOwnedTermCohortDetachFailure> {
+        self.start_owned_term_cohort_detach_inner(lease, roots, false)
+    }
+
+    /// Preadmit the original write cohort with OTP's forced literal copy.
+    ///
+    /// # Errors
+    /// Returns the original cohort projection or detach admission rejection.
+    #[doc(hidden)]
+    pub fn start_persistent_term_write_cohort_detach(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+    ) -> Result<ProcessOwnedTermCohortDetachSession, ProcessOwnedTermCohortDetachFailure> {
+        self.start_owned_term_cohort_detach_inner(lease, roots, true)
+    }
+
+    fn start_owned_term_cohort_detach_inner(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+        copy_literals: bool,
+    ) -> Result<ProcessOwnedTermCohortDetachSession, ProcessOwnedTermCohortDetachFailure> {
         let CohortRootProjection {
             roles,
             compound_roots,
@@ -684,12 +706,16 @@ impl ProcessTermScope<'_> {
         let detach = if compound_roots.is_empty() {
             None
         } else {
-            Some(
+            let detach = if copy_literals {
+                self.region
+                    .owner()
+                    .start_persistent_term_root_batch_detach(lease, compound_roots)
+            } else {
                 self.region
                     .owner()
                     .start_fragment_root_batch_detach(lease, compound_roots)
-                    .map_err(ProcessOwnedTermCohortDetachFailure::Fragment)?,
-            )
+            };
+            Some(detach.map_err(ProcessOwnedTermCohortDetachFailure::Fragment)?)
         };
         Ok(ProcessOwnedTermCohortDetachSession {
             roles,

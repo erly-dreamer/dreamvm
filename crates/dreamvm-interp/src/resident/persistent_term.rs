@@ -326,7 +326,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let Some(roots) = self.x_regs.get(..source_count) else {
             return Err(ResidentPersistentTermFailure::StaleRequest);
         };
-        let detach = match heap_scope.start_owned_term_cohort_detach(lease, roots) {
+        let detach = if matches!(
+            request.operation,
+            ResidentPersistentTermOperation::Put | ResidentPersistentTermOperation::PutNew
+        ) {
+            heap_scope.start_persistent_term_write_cohort_detach(lease, roots)
+        } else {
+            heap_scope.start_owned_term_cohort_detach(lease, roots)
+        };
+        let detach = match detach {
             Ok(detach) => detach,
             Err(failure) => return Ok(Err(failure)),
         };

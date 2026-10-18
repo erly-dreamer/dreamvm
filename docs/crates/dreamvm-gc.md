@@ -840,6 +840,13 @@ session. The cancellation owner has no root visitor or resume API. It retires
 each role and output independently after the caller's resident scope ends,
 preserving the first incident while releasing the remaining sources.
 
+Persistent-term writes select forced literal copying on that same cohort
+session before bounded child work. The original traversal carries the purpose
+through Hybrid child detachment and final sealing, discarding inherited
+module and global origin sidecars for the new key/value area. Ordinary cohort
+detachment preserves its original immutable origins. No collection policy or
+root inventory changes at this boundary.
+
 ### Collection allocation evidence
 
 The diagnostic observer records scalar physical B5 requested bytes before

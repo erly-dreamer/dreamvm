@@ -4411,6 +4411,119 @@ fn persistent_snapshot_binary_key_is_charged_separately_from_borrowed_value() {
 }
 
 #[test]
+fn persistent_write_detach_rebinds_value_and_copies_key_binary_origin() {
+    use crate::ResidentPersistentTermStoreVersion;
+    use core::convert::Infallible;
+
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let bytes: Arc<[u8]> = Arc::from(vec![0x49; 1024]);
+    let value = fragments
+        .sealed_leased_binary(
+            BinaryStorage::ordinary(Arc::clone(&bytes)),
+            ObjectKind::Binary,
+            8192,
+            0,
+            1,
+        )
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let version = ResidentPersistentTermStoreVersion::new(domain.vm.clone())
+        .put(OwnedTerm::portable_small(1).unwrap(), value)
+        .unwrap()
+        .into_version()
+        .unwrap();
+    let prepare = |values| {
+        OwnedTerm::prepare_same_vm_process_import_batch(
+            values,
+            |_| -> Result<AtomIndex, Infallible> { unreachable!("all selected roots are binary") },
+        )
+        .unwrap()
+    };
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let commit = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare(vec![
+                version
+                    .lookup(OwnedTerm::portable_small(1).unwrap())
+                    .unwrap()
+                    .unwrap(),
+            ]),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let original = commit.exported_roots;
+    let ordinary = owner
+        .detach_fragment_root_batch(&domain.lease, &original)
+        .unwrap();
+    assert!(ordinary.report.literal_origin_metadata_requested_bytes > 0);
+    let ordinary_roles = ordinary
+        .fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .collect();
+    let commit = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            original,
+            prepare(ordinary_roles),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let original = commit.rewritten_existing_roots.unwrap();
+    assert_eq!(commit.exported_roots[0], original[0]);
+    assert_eq!(commit.report.imported_young_binary_words, 0);
+
+    let session = owner
+        .start_persistent_term_root_batch_detach(&domain.lease, vec![original[0], original[0]])
+        .unwrap();
+    let copied = owner
+        .finish_fragment_root_batch_detach(&domain.lease, session)
+        .unwrap();
+    assert_eq!(copied.report.literal_origin_metadata_requested_bytes, 0);
+    let cohort = copied.fragment.into_owned_roots().unwrap();
+    let rebound = ResidentPersistentTermStoreVersion::new(domain.vm.clone())
+        .put_cohort(cohort)
+        .unwrap_or_else(|_| panic!("the forced write retains its original key/value cohort"))
+        .into_version()
+        .unwrap();
+    let (key, value) = rebound.snapshot().unwrap().pop().unwrap();
+    let commit = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            original,
+            prepare(vec![key, value]),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let original = commit.rewritten_existing_roots.unwrap();
+    assert_ne!(commit.exported_roots[0], original[0]);
+    assert_ne!(commit.exported_roots[1], original[0]);
+    assert_ne!(commit.exported_roots[0], commit.exported_roots[1]);
+    assert_eq!(commit.report.imported_young_binary_words, 128);
+    assert_eq!(commit.report.imported_young_binary_leases, 1);
+    for root in original.iter().chain(commit.exported_roots.iter()).copied() {
+        owner
+            .with_owner_term_ref(root, |binary| {
+                let mut contents = [0; 1024];
+                assert!(binary.copy_binary_window(0, &mut contents).unwrap());
+                assert_eq!(contents.as_slice(), bytes.as_ref());
+            })
+            .unwrap();
+    }
+    owner.close();
+    drop(version);
+    drop(rebound);
+    assert_eq!(Arc::strong_count(&bytes), 1);
+}
+
+#[test]
 fn production_same_vm_owned_binary_cohort_retires_source_and_output_fault_rolls_back() {
     use core::convert::Infallible;
 
@@ -5419,6 +5532,15 @@ fn incoming_cold_message_duplicates_integer_edges_and_uses_complete_fit() {
 
 #[test]
 fn copied_store_map_reuses_its_original_binary_shell() {
+    imported_store_map_reuses_its_original_binary_shell(false);
+}
+
+#[test]
+fn persistent_store_map_borrows_its_original_binary_shell() {
+    imported_store_map_reuses_its_original_binary_shell(true);
+}
+
+fn imported_store_map_reuses_its_original_binary_shell(persistent: bool) {
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
     let binary = fragments.leased_binary_root(
@@ -5434,12 +5556,36 @@ fn copied_store_map_reuses_its_original_binary_shell() {
     let edge = PersistentNestedStoreEdge::from_shared(store);
     let (fragment, _) = seal_nested_store_owned_fragment(&domain.lease, &edge).unwrap();
     let roles = fragment.into_owned_roots().unwrap().into_terms().collect();
+    let (version, roles) = if persistent {
+        let mut roles: Vec<OwnedTerm> = roles;
+        let version = crate::ResidentPersistentTermStoreVersion::new(domain.vm.clone())
+            .put(
+                OwnedTerm::portable_small(777).unwrap(),
+                roles.pop().unwrap(),
+            )
+            .unwrap()
+            .into_version()
+            .unwrap();
+        assert!(roles.is_empty());
+        let value = version
+            .lookup(OwnedTerm::portable_small(777).unwrap())
+            .unwrap()
+            .unwrap();
+        (Some(version), vec![value])
+    } else {
+        (None, roles)
+    };
     let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
         roles,
         |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
     )
-    .unwrap()
-    .with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(10_000)));
+    .unwrap();
+    let prepared = if persistent {
+        prepared
+    } else {
+        prepared
+            .with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(10_000)))
+    };
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let commit = owner
         .install_prepared_same_vm_owned_term_import_batch(
@@ -5450,6 +5596,10 @@ fn copied_store_map_reuses_its_original_binary_shell() {
         )
         .unwrap();
     let mut roots = vec![commit.exported_roots[0], ExecutionWord::small(0).unwrap()];
+    if persistent {
+        assert_eq!(commit.report.imported_allocation_words, 0);
+        assert_eq!(commit.report.imported_young_binary_words, 0);
+    }
     for kind in [
         RegionSetCollectionKind::Full,
         RegionSetCollectionKind::Minor,
@@ -5457,6 +5607,29 @@ fn copied_store_map_reuses_its_original_binary_shell() {
         owner
             .compact_stopped_roots(&domain.lease, kind, &mut roots)
             .unwrap();
+    }
+    if let Some(version) = version {
+        let value = version
+            .lookup(OwnedTerm::portable_small(777).unwrap())
+            .unwrap()
+            .unwrap();
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+            vec![value],
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        )
+        .unwrap();
+        let commit = owner
+            .install_prepared_same_vm_owned_term_import_batch(
+                &domain.lease,
+                roots.into_boxed_slice(),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        roots = commit.rewritten_existing_roots.unwrap().into_vec();
+        assert_eq!(commit.exported_roots[0], roots[0]);
+        assert_eq!(commit.report.imported_allocation_words, 0);
+        assert_eq!(commit.report.imported_young_binary_words, 0);
     }
     let qualification = domain
         .lease
@@ -5585,11 +5758,15 @@ fn copied_store_map_reuses_its_original_binary_shell() {
     assert_eq!(roots[roots.len() - 2], roots[roots.len() - 1]);
     assert_eq!(
         owner.scan_binary_vheap(&roots).unwrap(),
-        B5BinaryVHeapScan {
-            young_words: 0,
-            old_words: 128,
-            young_leases: 0,
-            old_leases: 1,
+        if persistent {
+            B5BinaryVHeapScan::default()
+        } else {
+            B5BinaryVHeapScan {
+                young_words: 0,
+                old_words: 128,
+                young_leases: 0,
+                old_leases: 1,
+            }
         }
     );
     owner.close();
