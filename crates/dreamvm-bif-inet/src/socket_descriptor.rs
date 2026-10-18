@@ -489,13 +489,10 @@ impl ClassicSocket {
         let original_read = state.read.clone();
         let original_write = state.write.clone();
         let old_read = if state.owner.is_some()
-            && (state
+            && state
                 .selected_read
                 .iter()
                 .any(|selected| std::sync::Arc::ptr_eq(&selected.queue, &original_read))
-                || matches!(&state.read_wait,
-                    Some(ReadWait { phase: ReadPhase::CurrentData(queue), .. })
-                        if std::sync::Arc::ptr_eq(queue, &original_read)))
         {
             Some(Self::prebound_queue(state.descriptor, false)?)
         } else {
@@ -520,15 +517,6 @@ impl ClassicSocket {
                     selected.queue = old_read.clone();
                 }
             }
-            if let Some(ReadWait {
-                phase: ReadPhase::CurrentData(queue),
-                ..
-            }) = &mut state.read_wait
-            {
-                if std::sync::Arc::ptr_eq(queue, &original_read) {
-                    *queue = old_read;
-                }
-            }
         }
         if let (Some(old_write), Some(wait)) = (old_write, &mut state.write_wait) {
             wait.queue = old_write;
@@ -543,6 +531,16 @@ impl ClassicSocket {
         state.supplied_type = Some(supplied_type);
         state.read = read;
         state.write = write;
+        let current = state.read.clone();
+        if let Some(ReadWait {
+            phase: ReadPhase::CurrentData(queue),
+            ..
+        }) = &mut state.read_wait
+        {
+            // This queue is only a current-data wake. Actual admitted events
+            // remain unchanged, including across repeated replacement.
+            *queue = current;
+        }
         Ok(())
     }
 
@@ -553,6 +551,15 @@ impl ClassicSocket {
             .lock()
             .expect("classic selection poisoned")
             .read_wait
+            .as_ref()
+            .and_then(|wait| wait.waker.clone())
+    }
+
+    pub(crate) fn write_waker(&self) -> Option<std::task::Waker> {
+        self.selection
+            .lock()
+            .expect("classic selection poisoned")
+            .write_wait
             .as_ref()
             .and_then(|wait| wait.waker.clone())
     }
@@ -721,17 +728,11 @@ impl ClassicSocket {
         }
     }
 
-    fn poll_io<T>(
+    fn poll_write_input<T>(
         &self,
         cx: &mut std::task::Context<'_>,
-        write: bool,
-        read_enabled: bool,
-        retain_ready: bool,
         mut operation: impl FnMut(Nonowning) -> io::Result<T>,
     ) -> std::task::Poll<io::Result<T>> {
-        if !write {
-            return self.poll_read_input(cx, read_enabled, operation);
-        }
         use std::task::Poll;
         let mut state = self.selection.lock().expect("classic selection poisoned");
         let mut wait = state.write_wait.take().unwrap_or_else(|| SocketWait {
@@ -755,7 +756,7 @@ impl ClassicSocket {
                 }
                 match wait
                     .queue
-                    .poll_attempt(cx, write, || operation(state.descriptor))
+                    .poll_attempt(cx, true, || operation(state.descriptor))
                 {
                     Poll::Pending => {
                         state.write_wait = Some(wait);
@@ -780,7 +781,6 @@ impl ClassicSocket {
                     }
                 }
                 result => {
-                    let _ = retain_ready;
                     return Poll::Ready(result);
                 }
             }
@@ -793,7 +793,7 @@ impl ClassicSocket {
         enabled: bool,
         operation: impl FnMut(Nonowning) -> io::Result<T>,
     ) -> std::task::Poll<io::Result<T>> {
-        self.poll_io(cx, false, enabled, true, operation)
+        self.poll_read_input(cx, enabled, operation)
     }
 
     // An already admitted stream reader can remain selected while FDOPEN
@@ -807,7 +807,7 @@ impl ClassicSocket {
         if bytes.is_empty() {
             return std::task::Poll::Ready(Ok(0));
         }
-        self.poll_io(cx, false, read_enabled, false, |descriptor| {
+        self.poll_read_input(cx, read_enabled, |descriptor| {
             nix::sys::socket::recv(descriptor.0, bytes, nix::sys::socket::MsgFlags::empty())
                 .map_err(|error| io::Error::from_raw_os_error(error as i32))
         })
@@ -844,9 +844,7 @@ impl ClassicSocket {
             target_os = "fuchsia"
         )))]
         let flags = nix::sys::socket::MsgFlags::empty();
-        self.poll_io(cx, true, true, false, |descriptor| {
-            Self::send(descriptor, bytes, flags)
-        })
+        self.poll_write_input(cx, |descriptor| Self::send(descriptor, bytes, flags))
     }
     fn send(
         descriptor: Nonowning,

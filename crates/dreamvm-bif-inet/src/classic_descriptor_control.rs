@@ -39,6 +39,7 @@ impl PreparedClassicDescriptorControl {
     /// Panics if an internal descriptor action has no admitted socket source.
     pub fn execute(mut self) -> Vec<u8> {
         let mut read_waker = None;
+        let mut write_waker = None;
         let mut bound_port = None;
         let result = if self
             .closed
@@ -70,6 +71,7 @@ impl PreparedClassicDescriptorControl {
                         };
                         if connected {
                             read_waker = socket.read_waker();
+                            write_waker = socket.write_waker();
                         }
                         Ok(())
                     }),
@@ -139,6 +141,9 @@ impl PreparedClassicDescriptorControl {
             }
         }
         if let Some(waker) = read_waker {
+            waker.wake();
+        }
+        if let Some(waker) = write_waker {
             waker.wake();
         }
         self.reply

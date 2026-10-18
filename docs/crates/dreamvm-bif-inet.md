@@ -10,8 +10,16 @@ LISTEN publish this same SocketState with Listening role. Native Resource
 listen and accept providers retain their existing separate ListenerState.
 
 The input lender retains the actual read half and selected event through a
-role change. Its role transitions use the same role mutex, with role before
-selection and no guard across suspension. A new Listening ACCEPT resets a
+role change. Actual selected read events remain with that original descriptor
+selection. A current-data wake after EAGAIN can nominate work but cannot replace
+an old event's actual readiness. Repeated FDOPEN moves only this disposable
+current-data wake to the newly current queue. Before an owned descriptor becomes
+prebound, retained read and write registrations receive independently owned
+observers; all fallible preparation precedes releasing the old socket owner.
+Connected restoration nominates the original read and write wakers only after
+the role and selection guards end. Unchanged exclusive owned sockets retain
+their direct registration. Its role transitions use the same role mutex, with
+role before selection and no guard across suspension. A new Listening ACCEPT resets a
 retired selection for its own first attempt. Full current-role byte, token,
 timer and active-admission consumers remain unfinished in the original Port
 bank; this source checkpoint does not qualify those runtime behaviors.
