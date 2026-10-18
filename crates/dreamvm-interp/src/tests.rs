@@ -7887,6 +7887,121 @@ fn real_call_ext_original_argument_completion_invokes_once_and_charges_once() {
     );
 }
 
+/// A real file wrapper must park its accepted embedded recipe in the
+/// original cohort, rather than expose an unadmitted paid source.
+#[test]
+fn real_embedded_file_call_retains_its_original_prebody_cohort() {
+    struct RegistryRestore(Option<Arc<dreamvm_bif_erlang::VmRegistries>>);
+    impl Drop for RegistryRestore {
+        fn drop(&mut self) {
+            dreamvm_bif_erlang::restore_current_vm(self.0.take());
+        }
+    }
+    let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
+    let atoms = Arc::new(make_atom_table());
+    let bifs = BifTable::new();
+    let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+    let domain = activation
+        .server
+        .lock()
+        .unwrap()
+        .vm_identity_domain()
+        .clone();
+    let portable = lower_test_module(dreamvm_test_fixtures::fixture_bytes("file_bif_test"), &bifs);
+    let name = portable.module_name().clone();
+    let module = activation.publish(
+        Arc::new(portable),
+        dreamvm_loader::LoadedModuleInfo {
+            name,
+            md5: [0; 16],
+            on_load: None,
+        },
+        None,
+    );
+    let mut table = ProcessTable::new_with_runtime_limits_in_term_domain(
+        Arc::clone(&atoms),
+        Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+        Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
+        dreamvm_process::ProcessLimit::DEFAULT,
+        domain.clone(),
+        activation._term_owner.acquire_scheduler_lease().unwrap(),
+    );
+    let vm = Arc::new(
+        dreamvm_bif_erlang::VmRegistries::with_spawn_defaults_environment_and_identity(
+            Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+            Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+            domain.clone(),
+        )
+        .unwrap(),
+    );
+    dreamvm_bif_erlang::set_current_vm(Arc::clone(&vm));
+    let providers = ProcessBifTable::new();
+    let mut heap =
+        dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 128).unwrap();
+    let mut process = heap
+        .with_term_scope(|scope| Process::new_in_term_scope(domain.mint_pid(1, 0).unwrap(), scope));
+    process.ip = module
+        .module()
+        .resolve_function(&Atom::known("wrapper_list"), 1)
+        .unwrap();
+    process.seed_activated_dispatch_module(&module);
+    process.fcalls = 1;
+    process.x_regs[0] = dreamvm_term::execution_word_proof()
+        .atom(atoms.intern("/__dream_prebody__/missing").unwrap().index())
+        .unwrap();
+    let bank = process.x_regs.clone();
+    let mut path = dreamvm_code_server::CodePath::new();
+    // Valid empty ZIP: the missing path is owned by the real virtual root.
+    let mut archive = vec![0; 22];
+    archive[..4].copy_from_slice(b"PK\x05\x06");
+    path.add_embedded_archive(dreamvm_code_server::EmbeddedArchive::from_zip_bytes(
+        archive,
+        "/__dream_prebody__",
+    ));
+    let path = Arc::new(RwLock::new(path));
+    heap.with_term_scope(|mut scope| {
+        let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+        let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+        context.term_context = Some(&terms);
+        context.vm_registries = Some(&vm);
+        context.code_path = Some(path);
+        let mut dispatcher =
+            test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context))
+                .with_preemptible(true);
+        assert!(matches!(
+            dispatcher.run_slot(),
+            Err(InterpError::Yielded { .. })
+        ));
+        assert_eq!(
+            dispatcher.process.fcalls, 0,
+            "the sole source entry is paid"
+        );
+        assert_eq!(
+            dispatcher.process.x_regs, bank,
+            "complete original bank stays rooted"
+        );
+        assert!(
+            dispatcher.process.paid_call_source.is_none(),
+            "the cohort owns its receipt"
+        );
+        assert_eq!(dispatcher.test_inline_stateless_bif_invocations, 0);
+        let holder = dispatcher.process.resident_stateless_bif.as_ref().unwrap();
+        assert_eq!(holder.target, ResidentBifTarget::CompatibilityBuild);
+        assert_eq!(holder.resume_ip, dispatcher.process.ip);
+        assert!(holder.owner.same_owner(dispatcher.cur_module.owner()));
+        assert!(holder.opcode_paid);
+        assert!(holder.prebody_request.is_some());
+        assert!(
+            holder.terminal.is_none(),
+            "no process value is published before the stop"
+        );
+        assert!(matches!(
+            holder.compatibility_build,
+            Some(ResidentCompatibilityBuildAnswer::Directory { names: None, .. })
+        ));
+    });
+}
+
 #[test]
 fn real_call_ext_promoted_build_rewrites_operands_before_replay() {
     fn publish_plan(

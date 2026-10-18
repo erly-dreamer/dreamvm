@@ -1844,6 +1844,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if !code_path.embedded_owns(virtual_path) {
                 return None;
             }
+            // Only a qualified embedded path prepares this host-owned recipe.
+            // The original compatibility cohort owns its prebody stop before
+            // constructing any process term, as with the other file providers.
             if is_list_dir {
                 let metadata = code_path.embedded_metadata(virtual_path);
                 let missing_reason = if metadata.is_some_and(|info| {

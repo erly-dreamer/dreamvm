@@ -16776,8 +16776,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         use MfaDispatchOutcome::Handled;
         let is_tail = site.is_tail();
 
-        // This shared funnel has already qualified wrapper readiness, traced
-        // the original MFA and run the route-specific before_body exactly once.
+        // This shared funnel has already qualified wrapper readiness and the
+        // original MFA's selected trace preflight.
         if let Some(result) =
             self.try_intercept_direct_classic_birth(module_name, func_name, arity, is_tail)
         {
@@ -16968,7 +16968,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 static_bif: static_bif_hint,
                 process_bif: process_bif_hint,
             },
-            |_| {},
             None,
             None,
         )
@@ -16993,7 +16992,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         site: DispatchSite,
         hints: MfaDispatchHints,
-        before_body: impl FnOnce(&mut Self),
         original_lender: Option<&ExecutionModuleDispatchBorrow>,
         prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
     ) -> MfaDispatchOutcome {
@@ -17008,15 +17006,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             && self.process.paid_call_source.is_some()
             && !is_apply_instruction
             && Self::module_may_intercept(module_name)
+            // File claimants retain their original prebody holders, or stop
+            // after actual embedded ownership. A module match cannot prevent
+            // an unclaimed export from reaching its real BEAM admission.
+            && module_name != "file"
         {
-            if module_name == "file"
-                && std::env::var_os("DREAM_DEBUGGER_DIAGNOSTIC").is_some()
-            {
-                eprintln!(
-                    "DEBUGGER file coarse pid={:?} function={func_name}/{arity} ip={} fcalls={}",
-                    self.process.pid, self.process.ip, self.process.fcalls
-                );
-            }
             return MfaDispatchOutcome::Handled(Err(InterpError::Yielded {
                 resume_ip: self.process.ip,
             }));
@@ -17124,12 +17118,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return Handled(Err(error));
         }
-
-        // Route-specific continuation state becomes visible only after the
-        // shared selected call boundary has settled. Ordinary routes pass a
-        // no-op. A staged native higher-order callback installs its sentinel
-        // and one-shot in-flight state here, immediately before body dispatch.
-        before_body(self);
 
         // Canonical classic handles are actual Port values. Their loaded OTP
         // close wrappers own the zero-time receives, UDP pre-close skip and
@@ -18888,7 +18876,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 static_bif: dest.bif_ref(),
                 process_bif: dest.process_bif_index(),
             },
-            |_| {},
             None,
             prepared_scope,
         ) {
@@ -19248,7 +19235,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 static_bif: dest.bif_ref(),
                 process_bif: dest.process_bif_index(),
             },
-            |_| {},
             Some(module),
             None,
         ) {

@@ -2583,11 +2583,15 @@ entry hooks and routes with no further hook. The observable extent comes from
 that admitted generation's actual function metadata; native hook argument
 arity remains its original separate input. Actual target transitions,
 completed process-call handoffs and validated exception terminals consume the
-source receipt. Body and GC work keep their existing owners. The current module-level
-intercept guard can also stop an ordinary loaded BEAM fallback in a module
-with unrelated intercepts. That source has no admitted callee extent yet and
-remains an explicit inspection gap; successful user-module controls do not
-qualify those library entries.
+source receipt. Body and GC work keep their existing owners. File intercepts
+stop through their actual selected process/stateless call holders. Embedded
+file reads qualify original virtual-path ownership before preparing their
+host-owned answer recipe. The original compatibility-build cohort retains that
+recipe before its prebody stop and process-value construction. A declined file
+export therefore reaches the original loaded BEAM admission instead of stopping merely because other
+exports in that module have intercepts. Other module-level intercept guards
+can still stop an ordinary loaded fallback without an admitted callee extent;
+those library entries remain an explicit inspection gap.
 
 A native external escape retains its original unadmitted call action.
 Ordinary arrival service waits for one admission attempt, while terminal
