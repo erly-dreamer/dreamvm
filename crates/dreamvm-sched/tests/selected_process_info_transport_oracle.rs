@@ -493,7 +493,15 @@ fn run_pinned_otp_port_relationship_oracle() -> Option<()> {
     let output = Command::new("timeout")
         .args(["--kill-after=5s", "30s"])
         .arg(erl)
-        .args(["-noinput", "-noshell", "-boot", "no_dot_erlang", "+S", "1:1", "-eval"])
+        .args([
+            "-noinput",
+            "-noshell",
+            "-boot",
+            "no_dot_erlang",
+            "+S",
+            "1:1",
+            "-eval",
+        ])
         .arg(eval)
         .env_clear()
         .env(
@@ -515,8 +523,7 @@ fn run_pinned_otp_port_relationship_oracle() -> Option<()> {
         String::from_utf8_lossy(&output.stderr),
     );
     assert_eq!(
-        output.stdout,
-        b"F303_OTP_PORT_RELATIONSHIPS_PASS\n",
+        output.stdout, b"F303_OTP_PORT_RELATIONSHIPS_PASS\n",
         "OTP oracle must validate ordered duplicate keys and Port-monitor retirement"
     );
     Some(())
@@ -1256,11 +1263,7 @@ fn selected_process_info_includes_real_port_links_and_monitors_until_close() {
     );
     let exits = scenario.drive_until_exits(&[closer.clone(), close_observer.clone()]);
     assert_eq!(exits.value(&closer), &Value::atom("ok"));
-    let closed = envelope_fields(
-        exits.value(&close_observer),
-        "port_relationship_closed",
-        3,
-    );
+    let closed = envelope_fields(exits.value(&close_observer), "port_relationship_closed", 3);
     assert_eq!(closed[1], Value::Pid(target.clone()));
     assert_eq!(closed[2], Value::Port(port.clone()));
     scenario.drive_until_status(TARGET_HOME, &target, ProcessStatus::Waiting);
@@ -1270,14 +1273,7 @@ fn selected_process_info_includes_real_port_links_and_monitors_until_close() {
         Value::Pid(requester) => requester.clone(),
         other => panic!("process-info reply must identify its requester, got {other:?}"),
     };
-    assert_port_relationship_snapshot(
-        &after_close,
-        &requester,
-        &target,
-        &port,
-        &peer,
-        true,
-    );
+    assert_port_relationship_snapshot(&after_close, &requester, &target, &port, &peer, true);
 
     let stop_observer = scenario.spawn_observer();
     let stopper = scenario.spawn_fixture(
@@ -1288,18 +1284,11 @@ fn selected_process_info_includes_real_port_links_and_monitors_until_close() {
             EtfTerm::Pid(target.to_erly()),
         ],
     );
-    let exits = scenario.drive_until_exits(&[
-        target.clone(),
-        stopper.clone(),
-        stop_observer.clone(),
-    ]);
+    let exits =
+        scenario.drive_until_exits(&[target.clone(), stopper.clone(), stop_observer.clone()]);
     assert_eq!(exits.value(&target), &Value::atom("ok"));
     assert_eq!(exits.value(&stopper), &Value::atom("ok"));
-    let stopped = envelope_fields(
-        exits.value(&stop_observer),
-        "port_relationship_stopped",
-        3,
-    );
+    let stopped = envelope_fields(exits.value(&stop_observer), "port_relationship_stopped", 3);
     assert_eq!(stopped[1], Value::Pid(target));
     assert_eq!(stopped[2], Value::Pid(peer));
 }
