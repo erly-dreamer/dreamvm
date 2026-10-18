@@ -2561,8 +2561,10 @@ impl YieldingBifContinuation for NodesContinuation {
 /// Heap and traceback defaults affect subsequent processes. Scheduler count
 /// and binding options retain the current documented reporting policy.
 /// `max_heap_size` accepts an integer or an option map with a required `size`.
-/// Invalid flag values raise `badarg`; `error_logger` reports the `badopt`
-/// cause. The scheduler prepares the previous value before changing VM state.
+/// Invalid flag names raise `badarg` with the `badopt` error-info cause;
+/// ordinary value validation identifies the second argument. OTP recognizes
+/// `time_offset` only together with the `finalize` value.
+/// The scheduler prepares the previous value before changing VM state.
 ///
 /// OTP source: `erts/emulator/beam/bif.c::system_flag_2` and
 /// `erl_gc.c::erts_max_heap_size`.
@@ -2618,7 +2620,7 @@ fn selected_system_flag_plan(
     let name = args
         .with_term_ref(0, |value| value.as_atom())
         .map_err(|_| ExceptionSpec::RustPanic)?;
-    let name = selected_system_flag_projection(name)?.ok_or(ExceptionSpec::Badarg)?;
+    let name = selected_system_flag_projection(name)?.ok_or(ExceptionSpec::BadOption)?;
     args.with_term_ref(1, |value| {
         let atom =
             || selected_system_flag_projection(value.as_atom())?.ok_or(ExceptionSpec::Badarg);
@@ -2714,9 +2716,12 @@ fn selected_system_flag_plan(
             "trace_control_word" => Flag::TraceControlWord(
                 u32::try_from(nonnegative()?).map_err(|_| ExceptionSpec::Badarg)?,
             ),
-            "time_offset" if atom()?.as_str() == "finalize" => Flag::TimeOffset,
+            "time_offset" => match selected_system_flag_projection(value.as_atom())? {
+                Some(atom) if atom.as_str() == "finalize" => Flag::TimeOffset,
+                _ => return Err(ExceptionSpec::BadOption),
+            },
             "error_logger" => return Err(ExceptionSpec::BadOption),
-            _ => return Err(ExceptionSpec::Badarg),
+            _ => return Err(ExceptionSpec::BadOption),
         })
     })
     .map_err(|_| ExceptionSpec::RustPanic)?

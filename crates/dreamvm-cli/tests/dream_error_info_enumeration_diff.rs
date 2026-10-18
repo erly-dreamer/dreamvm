@@ -1,5 +1,5 @@
-//! Differential: EEP-54 `error_info` for the `unicode`, `os`, `re`, `atomics`,
-//! `counters` and `persistent_term` modules, DREAM vs the pinned OTP 29.
+//! Differential: EEP-54 `error_info` for `erlang`, `unicode`, `os`, `re`,
+//! `atomics`, `counters` and `persistent_term`, DREAM vs the pinned OTP 29.
 //!
 //! ## How this set was chosen
 //!
@@ -143,6 +143,9 @@ atomics_cases(Ref) ->
      {get, [Ref, bad_index]},
      {info, [abc]},
      {new, [0, []]},
+     {new, [11, bad_option_list]},
+     {new, [11, [bad_option]]},
+     {new, [1 bsl 64, []]},
      {put, [Ref, 0, 42]},
      {put, [Ref, 0, abc]},
      {sub, [Ref, 0, 99]},
@@ -165,6 +168,34 @@ persistent_term_cases() ->
     [{get, [{?MODULE, certainly_not_existing}]},
      {get, [{?MODULE, certainly_not_existing}, default]},
      {erase, [{?MODULE, certainly_not_existing}]}].
+
+%% `exception_SUITE:error_info/1` distinguishes an invalid discriminator from
+%% invalid remaining arguments through the BIF's `badopt` cause. Ordinary
+%% value validation keeps its argument-specific branch. The time_offset flag
+%% is recognized only with finalize, so other values select badopt too.
+erlang_cases() ->
+    [{decode_packet, [xyz, not_binary, not_list]},
+     {decode_packet, [xyz, <<>>, []]},
+     {decode_packet, [xyz, not_binary, [bad_option]]},
+     {decode_packet, [-1, <<>>, []]},
+     {decode_packet, [3, <<>>, []]},
+     {decode_packet, [<<>>, <<>>, []]},
+     {decode_packet, [raw, not_binary, []]},
+     {decode_packet, [raw, <<0:1>>, []]},
+     {decode_packet, [raw, <<>>, not_list]},
+     {decode_packet, [asn1, <<"abc">>, [bad_option]]},
+     {decode_packet, [raw, <<>>, [{packet_size, -1}]]},
+     {decode_packet, [raw, <<"body">>, []]},
+     {decode_packet, [line, <<"hello\nrest">>, []]},
+     {system_flag, [bad_flag, some_value]},
+     {system_flag, [{bad, flag}, whatever]},
+     {system_flag, [42, whatever]},
+     {system_flag, [time_offset, invalid]},
+     {system_flag, [time_offset, 42]},
+     {system_flag, [backtrace_depth, bad_depth]},
+     {system_flag, [min_heap_size, bad_size]},
+     {system_flag, [trace_control_word, -1]},
+     {system_flag, [error_logger, false]}].
 
 %% The rendered exception: what a user sees, and what the error_info map's
 %% marker and cause unlock.
@@ -191,6 +222,7 @@ scrub(Bin) ->
     re:replace(Bin, "#Ref<[0-9.]+>", "#Ref", [global, unicode, {return, binary}]).
 
 main() ->
+    [render(erlang, F, A) || {F, A} <- erlang_cases()],
     [render(unicode, F, A) || {F, A} <- unicode_cases()],
     [render(os, F, A) || {F, A} <- os_cases()],
     [render(re, F, A) || {F, A} <- re_cases()],
@@ -245,6 +277,7 @@ fn dream_bif_error_info_maps_match_otp() {
         "*** argument 1: not a list of characters",
         "*** argument 3: not a valid replacement",
         "*** argument 1: invalid atomics reference",
+        "*** argument 1: atomics array size reached a system limit",
         "*** argument 1: no persistent term stored with this key",
         // Shape 2: the `badopt` cause selecting the other formatter branch.
         "*** argument 2: not a map",
@@ -252,6 +285,9 @@ fn dream_bif_error_info_maps_match_otp() {
         "*** argument 2: invalid options",
         "*** argument 3: invalid options",
         "*** argument 4: invalid options",
+        "*** argument 1: invalid packet type",
+        "*** argument 1: invalid system flag",
+        "*** argument 2: invalid value for this system flag",
         // Validation the enumeration found missing outright.
         r#"*** argument 1: "=" characters is not allowed in environment variable names"#,
         "*** argument 1: not a list",

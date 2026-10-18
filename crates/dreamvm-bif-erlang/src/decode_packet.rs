@@ -79,6 +79,8 @@ fn parse_packet(ptype: PacketType, bytes: &[u8], opts: &Options) -> PacketValue 
 /// resident owner, then install the source-free result in one destination
 /// transaction. OTP validates type, bitstring/list classes, options, and
 /// finally whole-byte alignment in that order.
+/// An invalid packet type raises `badarg` with the `badopt` error-info cause,
+/// so exception formatting identifies the first argument.
 
 #[bif(module = "erlang", name = "decode_packet", arity = 3, cost = 5)]
 pub fn bif_decode_packet_3<'call>(
@@ -118,7 +120,7 @@ fn selected_packet_arguments(args: BifArgs<'_>) -> Result<(PacketType, Options),
         })
         .map_err(crate::arith::selected_access_exception)?
         .map_err(crate::arith::selected_projection_exception)?
-        .ok_or(ExceptionSpec::Badarg)?;
+        .ok_or(ExceptionSpec::BadOption)?;
 
     let bitstring = args
         .with_term_ref(1, |value| value.bitstring_bit_len())
