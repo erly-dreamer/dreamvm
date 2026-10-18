@@ -133,12 +133,15 @@ pub fn run_nested_native_callers_benchmark(
     );
     service.close();
     let close_deadline = Instant::now() + BUILD_DEADLINE;
-    while service.snapshot().lifecycle != ServiceLifecycle::Closed
+    while lock(&service.inner.state).lifecycle != ServiceLifecycle::Closed
         && Instant::now() < close_deadline
     {
         std::thread::yield_now();
     }
-    assert_eq!(service.snapshot().lifecycle, ServiceLifecycle::Closed);
+    assert_eq!(
+        lock(&service.inner.state).lifecycle,
+        ServiceLifecycle::Closed
+    );
     assert!(
         binding_witnesses
             .iter()
