@@ -1988,9 +1988,9 @@ one-name-per-live-target rule is checked and exit cleanup can remove the reverse
 entry. A registered target may be a process or a port. Process registration
 uses the same observable-liveness boundary as process introspection: absent,
 `Exiting`, `Exited`, and queued-fatal-exit targets are rejected before the
-shared registry is changed. Read-only lookup can borrow the canonical atom
-without constructing a temporary packed name key; registration and removal
-retain their owned key because those operations change the map.
+shared registry is changed. Read-only name lookup borrows the canonical atom
+without constructing a temporary packed name key. Registration and removal
+keep their existing packed-key APIs and write transactions.
 
 `AliasRegistry` distinguishes process aliases from native completion aliases.
 The latter carry a type-erased, non-blocking completion sender so a native
