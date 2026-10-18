@@ -1534,9 +1534,8 @@ async fn full_plaintext_output_rejects_noproc_and_teardown_controls_atomically()
     .await
     .expect("the initial link enters the live relationship table");
     let second_teardown_remote = ErlPid::new("server@127.0.0.1".parse().unwrap(), 79, 0, 2);
-    let second_teardown_ref = DreamRef::external(
-        ErlRef::new("client@127.0.0.1".parse().unwrap(), 1, &[80]).unwrap(),
-    );
+    let second_teardown_ref =
+        DreamRef::external(ErlRef::new("client@127.0.0.1".parse().unwrap(), 1, &[80]).unwrap());
     let second_teardown_target =
         DistMonitorTarget::Pid(DreamPid::external(second_teardown_remote.clone()));
     peer.send_monitor_p(
@@ -1630,8 +1629,15 @@ async fn full_plaintext_output_rejects_noproc_and_teardown_controls_atomically()
         DistError::Connection(erly_erldist_tokio::DistTokioError::WriteBufferFull { .. })
     ));
     assert!(
-        peer.dist_monitors.is_empty(),
+        !peer.dist_monitors.contains(&monitor_ref.to_erly()),
         "the exact queued monitor is retired before the uncertain write"
+    );
+    assert!(peer.dist_monitors.contains(&first_reverse_ref));
+    assert!(peer.dist_monitors.contains(&second_reverse_ref));
+    assert_eq!(
+        peer.dist_monitors.len(),
+        2,
+        "unrelated monitors remain recorded"
     );
 
     let demonitor_error = peer
@@ -1669,7 +1675,7 @@ async fn full_plaintext_output_rejects_noproc_and_teardown_controls_atomically()
     let setup_remote = ErlPid::new("server@127.0.0.1".parse().unwrap(), 79, 0, 2);
     let setup_target = DistMonitorTarget::Pid(DreamPid::external(setup_remote.clone()));
     let setup_ref =
-        DreamRef::external(ErlRef::new("client@127.0.0.1".parse().unwrap(), 1, &[80]).unwrap());
+        DreamRef::external(ErlRef::new("client@127.0.0.1".parse().unwrap(), 1, &[83]).unwrap());
     let monitor_error = peer
         .send_monitor_p(&setup_local, &setup_target, setup_ref.clone())
         .await
