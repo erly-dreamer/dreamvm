@@ -106,14 +106,14 @@ fn activate(scheduler: &mut crate::Scheduler, name: &str) {
 
 fn run_fixture(
     scheduler: &mut crate::Scheduler,
-    module: &str,
-    function: &str,
+    entry: (&str, &str),
     count: Option<usize>,
     second_arg: Option<usize>,
     service_polls: &mut usize,
     diagnostic: &WorkerDiagnostic,
     round: Option<usize>,
 ) -> erly_etf::Term {
+    let (module, function) = entry;
     let name = scheduler.atom_table().intern(module).unwrap();
     let activated = scheduler
         .env
@@ -179,8 +179,7 @@ fn compute(
 ) {
     let result = run_fixture(
         scheduler,
-        "jit_tailchain",
-        "run",
+        ("jit_tailchain", "run"),
         Some(count),
         None,
         service_polls,
@@ -343,14 +342,14 @@ pub(crate) fn run_from_env() {
                     }
                     Work::Monitor => {
                         for round in 0..total {
-                            assert!(matches!(run_fixture(&mut scheduler, "system_monitor_large_heap", "run", None, None, &mut service_polls, &diagnostic, Some(round)),
+                            assert!(matches!(run_fixture(&mut scheduler, ("system_monitor_large_heap", "run"), None, None, &mut service_polls, &diagnostic, Some(round)),
                                 erly_etf::Term::Atom(ref atom) if atom.as_str()=="pass"));
                         }
                         format!("owner=0:monitor-receipts={total}")
                     }
                     Work::Port => {
                         for round in 0..total {
-                            let result = run_fixture(&mut scheduler, "trace_port_lifecycle", "run", None, None, &mut service_polls, &diagnostic, Some(round));
+                            let result = run_fixture(&mut scheduler, ("trace_port_lifecycle", "run"), None, None, &mut service_polls, &diagnostic, Some(round));
                             assert!(matches!(&result, erly_etf::Term::Tuple(items) if items.len()==7 && items.iter().all(|item|
                                 matches!(item, erly_etf::Term::Atom(atom) if atom.as_str()=="true"))));
                         }
@@ -359,8 +358,7 @@ pub(crate) fn run_from_env() {
                     Work::PortRead => {
                         let result = run_fixture(
                             &mut scheduler,
-                            "trace_port_lifecycle",
-                            "read_probe",
+                            ("trace_port_lifecycle", "read_probe"),
                             Some(total),
                             port_trace_mode,
                             &mut service_polls,
