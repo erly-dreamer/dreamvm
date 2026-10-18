@@ -2308,3 +2308,16 @@ The raw_sockopt necessary-FFI seam preserves opaque address and ancillary
 bytes: nix MultiHeaders exposes decoded controls and hides the raw ABI buffers,
 while its infallible preallocation cannot express original admission refusal.
 Unsupported host platforms retain a typed unsupported syscall result.
+
+Canonical raw TCP output now retains its current caller notice in the same
+callback owner as the original driver alarm. Valid caller replacement and
+queue/busy admission share the existing history loan. Immediate replies are
+captured there and published after the Home loans end; old notices retire
+without fabricating a reply. Low-water and error callbacks finish the current
+notice, while revoked output workers cannot settle a replacement cohort.
+Payload and writer serialization stay in the original dormant worker.
+Its start message moves the same source and any native/UDP reply together,
+and a publication incident does not abandon already admitted output.
+The focused socket law qualifies stale reply/Drop across clear and replacement
+with exact new byte order and recipient. The inherited busy alarm differential
+still awaits moving its worker timer into the shared multi-timer owner.

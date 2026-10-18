@@ -1391,6 +1391,7 @@ dependencies = [
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-error",
+ "dreamvm-etf",
  "dreamvm-gc",
  "dreamvm-process",
  "dreamvm-resources",

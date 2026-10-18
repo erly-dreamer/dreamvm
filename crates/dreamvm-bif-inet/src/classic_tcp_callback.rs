@@ -19,6 +19,7 @@ struct CallbackState {
     multi: Vec<Arc<tokio::time::Instant>>,
     wake: Option<Waker>,
     runtime: Option<tokio::runtime::Handle>,
+    caller: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
 }
 
 /// The original request's unique timer receipt, independent of its wire ref.
@@ -96,6 +97,32 @@ impl ClassicTcpCallback {
     #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    // Both operations run under the original output-history loan. This
+    // serializes init_caller with queue admission and low-water callbacks.
+    pub(crate) fn replace_caller(
+        &self,
+        caller: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+    ) -> Option<dreamvm_resources::socket_delivery::PreparedSocketNotice> {
+        std::mem::replace(
+            &mut self
+                .state
+                .lock()
+                .expect("TCP callback mutex poisoned")
+                .caller,
+            caller,
+        )
+    }
+
+    pub(crate) fn take_caller(
+        &self,
+    ) -> Option<dreamvm_resources::socket_delivery::PreparedSocketNotice> {
+        self.state
+            .lock()
+            .expect("TCP callback mutex poisoned")
+            .caller
+            .take()
     }
 
     /// Set or cancel the actual driver alarm without copying its deadline.

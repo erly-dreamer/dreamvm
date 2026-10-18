@@ -5,29 +5,55 @@ pub(crate) use dreamvm_node_substrate::selected_port_home::{
 };
 use std::sync::Arc;
 
+type ClassicCallbackStart = (
+    dreamvm_bif_inet::PreparedClassicDriverCommand,
+    Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+);
+
 /// The same dormant worker latch as selected OS port commands. Dropping an
 /// unpublished latch retires its owned source at the existing offlease owner.
 /// A failed start returns that same admitted command for contained retirement.
 pub(crate) struct PreparedClassicDatagramCallback {
-    start: Option<tokio::sync::oneshot::Sender<dreamvm_bif_inet::PreparedClassicDriverCommand>>,
+    start: Option<tokio::sync::oneshot::Sender<ClassicCallbackStart>>,
     command: Option<dreamvm_bif_inet::PreparedClassicDriverCommand>,
+    notice: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
 }
 
 impl PreparedClassicDatagramCallback {
     /// Open only after original result/IP and preceding trace publication.
     pub(crate) fn commit(mut self) {
         let mut command = self.command.take().expect("one original callback source");
-        command.admit_callback();
-        if let Err(command) = self
+        let mut notice = self.notice.take();
+        command.admit_callback(&mut notice);
+        // Admission captures effects without invoking notices. Their original
+        // offloan containment must not prevent the admitted worker starting.
+        let mut first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            command.publish_callback_effects()
+        }))
+        .err();
+        if let Err((command, notice)) = self
             .start
             .take()
             .expect("one original callback latch")
-            .send(command)
+            .send((command, notice))
         {
-            // commit is called inside the original offlease containment. This
-            // retains any accepted prefix/accounting and retires its same
-            // pending output, selected wait and captured notices once.
-            drop(command);
+            for result in [
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(command))),
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(notice))),
+            ] {
+                if let Err(incident) = result {
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else if let Err(secondary) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                    {
+                        std::mem::forget(secondary);
+                    }
+                }
+            }
+        }
+        if let Some(incident) = first {
+            std::panic::resume_unwind(incident);
         }
     }
 }
@@ -48,12 +74,11 @@ pub(crate) fn prepare_classic_datagram_callback(
         publish,
         "the original valid tag has its admitted notice"
     );
-    let (start, ready) =
-        tokio::sync::oneshot::channel::<dreamvm_bif_inet::PreparedClassicDriverCommand>();
+    let (start, ready) = tokio::sync::oneshot::channel::<ClassicCallbackStart>();
     runtime.spawn(async move {
         use futures_util::FutureExt;
         let mut incident = None;
-        let mut notice = notice;
+        let mut notice = None;
         macro_rules! contained {
             ($effect:expr) => {
                 if let Err(payload) =
@@ -69,7 +94,8 @@ pub(crate) fn prepare_classic_datagram_callback(
                 }
             };
         }
-        if let Ok(command) = ready.await {
+        if let Ok((command, admitted_notice)) = ready.await {
+            notice = admitted_notice;
             let future = command.start_after_caller_admission().unwrap_or_else(|_| {
                 panic!("original payload preparation precedes worker admission")
             });
@@ -147,6 +173,7 @@ pub(crate) fn prepare_classic_datagram_callback(
     PreparedClassicDatagramCallback {
         start: Some(start),
         command: Some(command),
+        notice,
     }
 }
 

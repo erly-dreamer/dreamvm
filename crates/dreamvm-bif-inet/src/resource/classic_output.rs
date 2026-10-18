@@ -44,7 +44,22 @@ impl PreparedClassicSocketSend {
 
     /// Admit the original mutex position and at most one nonblocking syscall.
     /// Notice and terminal wake effects stay with the same original worker.
+    #[cfg(test)]
     pub(crate) fn admit(&mut self) {
+        self.admit_impl(None);
+    }
+
+    pub(crate) fn admit_caller(
+        &mut self,
+        caller: &mut Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+    ) {
+        self.admit_impl(Some(caller));
+    }
+
+    fn admit_impl(
+        &mut self,
+        caller: Option<&mut Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>>,
+    ) {
         assert!(self.admitted.is_none(), "original TCP callback admits once");
         let mut admission = ClassicSocketSendAdmission {
             pending: None,
@@ -55,14 +70,12 @@ impl PreparedClassicSocketSend {
             drain: PendingOutputDrain::default(),
         };
         let ready = (|| {
-            self.inner.preflight_io(IoDirection::Write)?;
-            if *self.inner.role.lock().expect("TCP role mutex poisoned") != TcpRole::Connected {
-                return Err(std::io::Error::from_raw_os_error(libc::ENOTCONN));
-            }
             admission.pending = Some(PendingSocketSend::admit_classic(
                 &self.inner,
                 self.data.len(),
                 self.timeout_zero,
+                caller,
+                &mut admission.drain,
             )?);
             // This typed poll only registers the original Tokio FIFO mutex
             // position. It does not poll an arbitrary callback or reactor.
@@ -88,7 +101,11 @@ impl PreparedClassicSocketSend {
             match result {
                 Ok(bytes) if bytes != 0 || self.data.is_empty() => {
                     admission.written = bytes;
-                    let (_, drain) = pending.written_deferred(bytes);
+                    let (_, mut drain) = pending.written_deferred(bytes);
+                    drain.retired_caller = admission.drain.retired_caller.take();
+                    if admission.drain.reply.is_some() {
+                        drain.reply = admission.drain.reply.take();
+                    }
                     admission.drain = drain;
                     Ok(())
                 }
@@ -127,7 +144,52 @@ impl PreparedClassicSocketSend {
             }
         })();
         admission.error = ready.err();
+        if let Some(error) = admission.error.as_ref()
+            && let Some((_, result)) = admission.drain.reply.as_mut()
+        {
+            *result = Err(crate::classic_error::classic_error_atom(error));
+        }
         self.admitted = Some(admission);
+    }
+
+    pub(crate) fn publish_callback_effects(&mut self) {
+        let admission = self.admitted.as_mut().expect("same admitted callback");
+        if std::mem::take(&mut admission.wake_terminal) {
+            admission.drain.terminal = Some(Arc::clone(&self.inner.shutdown));
+        }
+        std::mem::take(&mut admission.drain).finish();
+    }
+
+    pub(crate) fn settle_current_reply(&self, result: Result<(), erly_symbols::Atom>) {
+        let Some(pending) = self
+            .admitted
+            .as_ref()
+            .and_then(|admission| admission.pending.as_ref())
+        else {
+            return;
+        };
+        let history = pending
+            .stats
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let notice = if Arc::ptr_eq(&history.output_cohort, &pending.cohort) {
+            self.inner.tcp_callback.take_caller()
+        } else {
+            None
+        };
+        drop(history);
+        PendingOutputDrain {
+            reply: notice.map(|notice| (notice, result)),
+            retired_caller: None,
+            terminal: None,
+            retired: None,
+            wake: None,
+            deferred: None,
+            first: None,
+            batches: None,
+        }
+        .finish();
     }
 
     // Reply custody leaves this object, but the original writer loan does not.
@@ -179,9 +241,18 @@ impl PreparedClassicSocketSend {
         loop {
             let drain = std::mem::take(&mut self.admitted.as_mut().unwrap().drain);
             drain.finish();
-            if !self.step().await? {
-                std::mem::take(&mut self.admitted.as_mut().unwrap().drain).finish();
-                return Ok(());
+            match self.step().await {
+                Ok(true) => {}
+                Ok(false) => {
+                    std::mem::take(&mut self.admitted.as_mut().unwrap().drain).finish();
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.settle_current_reply(Err(crate::classic_error::classic_error_atom(
+                        &error,
+                    )));
+                    return Err(error);
+                }
             }
         }
     }
@@ -246,6 +317,172 @@ mod tests {
             Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
         )
         .unwrap()
+    }
+
+    fn caller_notice(
+        registry: &Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+        owner: dreamvm_term::Pid,
+        port: dreamvm_term::Port,
+        tag: u8,
+    ) -> dreamvm_resources::socket_delivery::PreparedSocketNotice {
+        let mut decode = dreamvm_etf::SelectedEtfDecodeSession::new(
+            vec![131, 97, tag].into_boxed_slice(),
+            dreamvm_etf::SelectedEtfDecodeOptions::new(false, false),
+            registry.identity_domain().clone(),
+            dreamvm_etf::SelectedEtfTermBuildLimits::unlimited(),
+        );
+        let tag = loop {
+            match decode.resume(64) {
+                dreamvm_etf::SelectedEtfDecodeProgress::Pending { session, .. } => decode = session,
+                dreamvm_etf::SelectedEtfDecodeProgress::Ready { decoded, .. } => {
+                    break Arc::new(decoded.into_parts().0);
+                }
+                _ => panic!("the original scalar caller tag must decode"),
+            }
+        };
+        registry
+            .prepare_inet_reply_notice(owner, port, tag)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn revoked_callback_cannot_finish_the_replacement_current_caller() {
+        let (sender, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let state = socket(sender);
+        let inner = state.clone_inner();
+        let registry = Arc::new(
+            dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(
+                dreamvm_term::VmIdentityDomain::new(),
+            ),
+        );
+        let first_owner = registry.identity_domain().mint_pid(1, 0).unwrap();
+        let current_owner = registry.identity_domain().mint_pid(2, 0).unwrap();
+        let port = registry.identity_domain().mint_port(1).unwrap();
+        let held = inner.write_half.lock().await;
+        let mut first = PreparedClassicSocketSend::prepare(inner.clone(), b"old".to_vec(), false);
+        let mut notice = Some(caller_notice(
+            &registry,
+            first_owner.clone(),
+            port.clone(),
+            1,
+        ));
+        first.admit_caller(&mut notice);
+        assert!(notice.is_none());
+        assert!(registry.drain().is_empty());
+        first.publish_callback_effects();
+        assert_eq!(registry.drain().len(), 1);
+        {
+            let mut options = inner.soft_opts.lock().unwrap();
+            options.high_watermark = 1;
+            options.low_watermark = 0;
+        }
+        let mut old = PreparedClassicSocketSend::prepare(inner.clone(), b"tail".to_vec(), false);
+        let mut notice = Some(caller_notice(
+            &registry,
+            first_owner.clone(),
+            port.clone(),
+            2,
+        ));
+        old.admit_caller(&mut notice);
+        old.publish_callback_effects();
+        assert!(registry.drain().is_empty());
+        PreparedSocketOutputClear::prepare(&inner).clear();
+        let mut next = PreparedClassicSocketSend::prepare(inner.clone(), b"one".to_vec(), false);
+        let mut notice = Some(caller_notice(&registry, first_owner, port.clone(), 3));
+        next.admit_caller(&mut notice);
+        next.publish_callback_effects();
+        assert_eq!(registry.drain().len(), 1);
+        let mut current = PreparedClassicSocketSend::prepare(inner.clone(), b"two".to_vec(), false);
+        let mut notice = Some(caller_notice(&registry, current_owner.clone(), port, 4));
+        current.admit_caller(&mut notice);
+        current.publish_callback_effects();
+        assert!(registry.drain().is_empty());
+        old.settle_current_reply(Err(erly_symbols::Atom::known("timeout")));
+        drop(old);
+        drop(first);
+        assert_eq!(inner.stats.pending_output_bytes(), 6);
+        assert!(registry.drain().is_empty());
+        drop(held);
+        let first = tokio::spawn(next.finish());
+        let second = tokio::spawn(current.finish());
+        let mut bytes = [0; 6];
+        tokio::time::timeout(Duration::from_secs(3), peer.read_exact(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&bytes, b"onetwo");
+        tokio::time::timeout(Duration::from_secs(3), first)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), second)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let delivered = registry.drain();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].owner, current_owner);
+        assert!(matches!(
+            delivered[0].message,
+            dreamvm_resources::socket_delivery::SocketMessage::InetReply { result: Ok(()), .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn abandoned_start_retires_payload_without_finishing_current_reply() {
+        let (sender, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let state = socket(sender);
+        let inner = state.clone_inner();
+        let registry = Arc::new(
+            dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(
+                dreamvm_term::VmIdentityDomain::new(),
+            ),
+        );
+        let owner = registry.identity_domain().mint_pid(1, 0).unwrap();
+        let port = registry.identity_domain().mint_port(1).unwrap();
+        let held = inner.write_half.lock().await;
+        let mut first = PreparedClassicSocketSend::prepare(inner.clone(), b"old".to_vec(), false);
+        let mut notice = Some(caller_notice(&registry, owner.clone(), port.clone(), 1));
+        first.admit_caller(&mut notice);
+        first.publish_callback_effects();
+        assert_eq!(registry.drain().len(), 1);
+        {
+            let mut options = inner.soft_opts.lock().unwrap();
+            options.high_watermark = 1;
+            options.low_watermark = 0;
+        }
+        let mut busy = PreparedClassicSocketSend::prepare(inner.clone(), b"tail".to_vec(), false);
+        let mut notice = Some(caller_notice(&registry, owner.clone(), port.clone(), 2));
+        busy.admit_caller(&mut notice);
+        busy.publish_callback_effects();
+        drop(first);
+        drop(busy);
+        assert_eq!(inner.stats.pending_output_bytes(), 0);
+        assert!(
+            registry.drain().is_empty(),
+            "retirement cannot fabricate a successful callback"
+        );
+        let mut next = PreparedClassicSocketSend::prepare(inner.clone(), b"alive".to_vec(), false);
+        let mut notice = Some(caller_notice(&registry, owner, port, 3));
+        next.admit_caller(&mut notice);
+        next.publish_callback_effects();
+        assert_eq!(registry.drain().len(), 1);
+        drop(held);
+        let send = tokio::spawn(next.finish());
+        let mut bytes = [0; 5];
+        tokio::time::timeout(Duration::from_secs(3), peer.read_exact(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&bytes, b"alive");
+        tokio::time::timeout(Duration::from_secs(3), send)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(registry.drain().is_empty());
     }
 
     #[tokio::test]

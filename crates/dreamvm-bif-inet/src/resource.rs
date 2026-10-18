@@ -504,6 +504,9 @@ impl PreparedSocketOutputClear {
             deferred: None,
             first,
             batches,
+            retired_caller: None,
+            reply: None,
+            terminal: None,
         }
         .finish();
     }
@@ -520,6 +523,7 @@ struct PendingSocketSend {
     had_pending: bool,
     reply: ClassicSendReply,
     options: Option<Arc<std::sync::Mutex<SoftOpts>>>,
+    callback: Option<Arc<crate::ClassicTcpCallback>>,
 }
 
 #[derive(Clone, Copy)]
@@ -529,8 +533,16 @@ enum ClassicSendReply {
     Timeout,
 }
 
+type PendingInetReply = (
+    dreamvm_resources::socket_delivery::PreparedSocketNotice,
+    Result<(), erly_symbols::Atom>,
+);
+
 #[derive(Default)]
 struct PendingOutputDrain {
+    retired_caller: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+    reply: Option<PendingInetReply>,
+    terminal: Option<Arc<tokio::sync::Notify>>,
     retired: Option<crate::socket_descriptor::QueuedWriteRetirement>,
     wake: Option<Arc<SocketOutputCohort>>,
     deferred: Option<PreparedDeferredShutdown>,
@@ -544,47 +556,52 @@ impl PendingOutputDrain {
     }
 
     fn flush(&mut self) {
-        // Clear all custody before effects: finish may unwind, and Drop must
-        // not repeat a notice or run another effect during that unwind.
+        // Clear every source before independent effects. Drop must not repeat
+        // any publication or waker retirement if an earlier effect panics.
         let retired = self.retired.take();
+        let retired_caller = self.retired_caller.take();
+        let reply = self.reply.take();
+        let terminal = self.terminal.take();
         let wake = self.wake.take();
         let deferred = self.deferred.take();
         let first = self.first.take();
         let batches = self.batches.take();
-        let incident =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retired))).err();
-        let wake_incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Some(wake) = wake {
-                wake.changed.notify_waiters();
-            }
-        }))
-        .err();
-        let later = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            publish_output_drain(deferred, first, batches);
-        }))
-        .err();
-        let incident = match (incident, wake_incident) {
-            (Some(first), Some(later)) => {
-                if let Err(secondary) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(later)))
+        let effects = [
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retired))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retired_caller))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some((notice, result)) = reply {
+                    notice.commit_inet_reply(result);
+                }
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(wake) = wake {
+                    wake.changed.notify_waiters();
+                }
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(terminal) = terminal {
+                    terminal.notify_waiters();
+                }
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                publish_output_drain(deferred, first, batches)
+            })),
+        ];
+        let mut first_incident = None;
+        for result in effects {
+            if let Err(incident) = result {
+                if first_incident.is_none() {
+                    first_incident = Some(incident);
+                } else if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
                 {
                     std::mem::forget(secondary);
                 }
-                Some(first)
             }
-            (first, later) => first.or(later),
-        };
-        match (incident, later) {
-            (Some(incident), Some(later)) => {
-                if let Err(secondary) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(later)))
-                {
-                    std::mem::forget(secondary);
-                }
-                std::panic::resume_unwind(incident);
-            }
-            (Some(incident), None) | (None, Some(incident)) => std::panic::resume_unwind(incident),
-            (None, None) => {}
+        }
+        if let Some(incident) = first_incident {
+            std::panic::resume_unwind(incident);
         }
     }
 }
@@ -604,6 +621,7 @@ impl PendingSocketSend {
             None,
         )?;
         pending.options = Some(Arc::clone(&inner.soft_opts));
+        pending.callback = Some(Arc::clone(&inner.tcp_callback));
         Ok(pending)
     }
 
@@ -611,13 +629,53 @@ impl PendingSocketSend {
         inner: &SocketInner,
         bytes: usize,
         timeout_zero: bool,
+        caller: Option<&mut Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>>,
+        effects: &mut PendingOutputDrain,
     ) -> Result<Self, std::io::Error> {
-        Self::admit_from_stats(
-            Arc::clone(&inner.stats),
-            Some(Arc::clone(&inner.socket_fd)),
-            bytes,
-            Some((&inner.soft_opts, timeout_zero)),
-        )
+        let mut history = inner
+            .stats
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let is_callback = caller.is_some();
+        if let Some(caller) = caller {
+            effects.retired_caller = inner.tcp_callback.replace_caller(caller.take());
+        }
+        let admitted = (|| {
+            inner.preflight_io(IoDirection::Write)?;
+            if *inner.role.lock().expect("TCP role mutex poisoned") != TcpRole::Connected {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOTCONN));
+            }
+            let mut pending = Self::admit_locked(
+                &inner.stats,
+                Some(Arc::clone(&inner.socket_fd)),
+                bytes,
+                Some((&inner.soft_opts, timeout_zero)),
+                &mut history,
+            )?;
+            if is_callback {
+                pending.callback = Some(Arc::clone(&inner.tcp_callback));
+            }
+            Ok(pending)
+        })();
+        if is_callback {
+            let reply = match &admitted {
+                Err(error) => Some(Err(crate::classic_error::classic_error_atom(error))),
+                Ok(pending) => match pending.reply {
+                    ClassicSendReply::Immediate => Some(Ok(())),
+                    ClassicSendReply::Timeout => Some(Err(erly_symbols::Atom::known("timeout"))),
+                    ClassicSendReply::LowWatermark => None,
+                },
+            };
+            if let Some(result) = reply {
+                effects.reply = inner
+                    .tcp_callback
+                    .take_caller()
+                    .map(|notice| (notice, result));
+            }
+        }
+        drop(history);
+        admitted
     }
 
     #[cfg(test)]
@@ -631,12 +689,22 @@ impl PendingSocketSend {
         bytes: usize,
         options: Option<(&Arc<std::sync::Mutex<SoftOpts>>, bool)>,
     ) -> Result<Self, std::io::Error> {
-        let bytes =
-            u64::try_from(bytes).map_err(|_| std::io::Error::other("send backlog overflow"))?;
         let mut history = stats
             .history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::admit_locked(&stats, socket, bytes, options, &mut history)
+    }
+
+    fn admit_locked(
+        stats: &Arc<SocketStats>,
+        socket: Option<Arc<SocketDescriptor>>,
+        bytes: usize,
+        options: Option<(&Arc<std::sync::Mutex<SoftOpts>>, bool)>,
+        history: &mut stats::SocketStatsHistory,
+    ) -> Result<Self, std::io::Error> {
+        let bytes =
+            u64::try_from(bytes).map_err(|_| std::io::Error::other("send backlog overflow"))?;
         let previous = stats
             .pending_send
             .fetch_update(
@@ -647,7 +715,7 @@ impl PendingSocketSend {
             .map_err(|_| std::io::Error::other("send backlog overflow"))?;
         // inet_output_count precedes the queue/write attempt, including framed
         // header bytes and accepted zero-length output.
-        stats.record_send_locked(&mut history, bytes as usize);
+        stats.record_send_locked(history, bytes as usize);
         let reply = if previous != 0
             && options.is_some_and(|(options, _)| {
                 let options = options.lock().expect("soft options mutex poisoned");
@@ -664,15 +732,15 @@ impl PendingSocketSend {
             ClassicSendReply::Immediate
         };
         let cohort = history.output_cohort.clone();
-        drop(history);
         Ok(Self {
-            stats,
+            stats: Arc::clone(stats),
             socket,
             remaining: bytes,
             cohort,
             had_pending: previous != 0,
             reply,
             options: options.map(|(options, _)| Arc::clone(options)),
+            callback: None,
         })
     }
     fn written(&mut self, bytes: usize) -> bool {
@@ -705,6 +773,11 @@ impl PendingSocketSend {
             .pending_send
             .fetch_sub(bytes, std::sync::atomic::Ordering::SeqCst);
         let wake = self.release_busy(&mut history, previous - bytes);
+        let reply = wake
+            .as_ref()
+            .and(self.callback.as_ref())
+            .and_then(|callback| callback.take_caller())
+            .map(|notice| (notice, Ok(())));
         let notices = if previous == bytes {
             if let Some(socket) = self.socket.as_ref() {
                 retired = socket.clear_queued_write();
@@ -723,9 +796,12 @@ impl PendingSocketSend {
             PendingOutputDrain {
                 retired,
                 wake,
+                reply,
                 deferred: notices.0,
                 first: notices.1,
                 batches: notices.2,
+                retired_caller: None,
+                terminal: None,
             },
         )
     }
@@ -777,10 +853,28 @@ impl PendingSocketSend {
         }
         let (error, _, wake) =
             inner.settle_io_error(IoDirection::Write, error, IoErrorDelivery::PassiveCurrent);
+        let reply = self
+            .callback
+            .as_ref()
+            .and_then(|callback| callback.take_caller())
+            .map(|notice| {
+                (
+                    notice,
+                    Err(crate::classic_error::classic_error_atom(&error)),
+                )
+            });
         drop(history);
-        if wake {
-            inner.shutdown.notify_waiters();
+        PendingOutputDrain {
+            reply,
+            terminal: wake.then(|| Arc::clone(&inner.shutdown)),
+            retired_caller: None,
+            retired: None,
+            wake: None,
+            deferred: None,
+            first: None,
+            batches: None,
         }
+        .finish();
         Err(error)
     }
 
@@ -853,6 +947,8 @@ impl Drop for PendingSocketSend {
             .fetch_sub(remaining, std::sync::atomic::Ordering::SeqCst);
         self.remaining = 0;
         let wake = self.release_busy(&mut history, previous - remaining);
+        // Retirement is not a successful output callback. In particular,
+        // an abandoned start must not finish CURRENT merely by debiting bytes.
         let notices = if previous == remaining {
             if remaining != 0
                 && let Some(socket) = self.socket.as_ref()
@@ -871,9 +967,12 @@ impl Drop for PendingSocketSend {
         PendingOutputDrain {
             retired,
             wake,
+            reply: None,
             deferred: notices.0,
             first: notices.1,
             batches: notices.2,
+            retired_caller: None,
+            terminal: None,
         }
         .finish();
     }

@@ -118,12 +118,24 @@ impl PreparedClassicDriverCommand {
         }
     }
     /// Perform only original bounded TCP admission before transferring to its worker.
-    pub fn admit_callback(&mut self) {
+    pub fn admit_callback(
+        &mut self,
+        notice: &mut Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+    ) {
         if let Self::Tcp(command) = self {
             command.activity.record_driver_output(command.command.len());
             if let Some(sending) = command.sending.as_mut() {
-                sending.admit();
+                sending.admit_caller(notice);
             }
+        }
+    }
+
+    /// Publish captured callback effects only after original Home loans end.
+    pub fn publish_callback_effects(&mut self) {
+        if let Self::Tcp(command) = self
+            && let Some(sending) = command.sending.as_mut()
+        {
+            sending.publish_callback_effects();
         }
     }
 
@@ -261,6 +273,9 @@ impl PreparedClassicTcpCommand {
                         {
                             Ok(reply) => reply,
                             Err(_) => {
+                                sending.settle_current_reply(Err(erly_symbols::Atom::known(
+                                    "timeout",
+                                )));
                                 if timeout_close {
                                     let active = inner
                                         .active_budget
@@ -294,6 +309,9 @@ impl PreparedClassicTcpCommand {
                     }
                     Err(error) => Err(crate::classic_error::classic_error_atom(&error)),
                 };
+                if result.is_err() {
+                    sending.settle_current_reply(result.clone());
+                }
                 if sending.has_continuation() {
                     return Disposition::ReplyAndContinue {
                         result,
