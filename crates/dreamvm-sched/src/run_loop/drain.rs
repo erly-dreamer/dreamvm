@@ -4564,6 +4564,15 @@ impl Scheduler {
                         {
                             crate::host_attachment::retire_panic_contained(incident);
                         }
+                        if let Some(deliveries) = deliveries.take() {
+                            for delivery in deliveries {
+                                if let Err(incident) = std::panic::catch_unwind(
+                                    std::panic::AssertUnwindSafe(|| drop(delivery)),
+                                ) {
+                                    crate::host_attachment::retire_panic_contained(incident);
+                                }
+                            }
+                        }
                         return Err(call);
                     }
                 }
@@ -4583,6 +4592,15 @@ impl Scheduler {
                         && let Err(incident) = trace.retire()
                     {
                         crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    if let Some(deliveries) = deliveries.take() {
+                        for delivery in deliveries {
+                            if let Err(incident) = std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| drop(delivery)),
+                            ) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                        }
                     }
                     return Err(call);
                 }
