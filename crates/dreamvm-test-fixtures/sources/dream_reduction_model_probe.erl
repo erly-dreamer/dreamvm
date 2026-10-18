@@ -2,6 +2,9 @@
 -export([main/0, nop/2, arith/2, guards/2, tuples/2, lists_/2, maps_/2,
          trycatch/2, guardbifs/2, tailext/2, localcall/2, extcall/2,
          funcall/2, applycall/2, bifcall/2, callee/1]).
+-export([accounting_main/0, fixedcall/2, fixedfun/2, fixedapply/2,
+         fixedfun_loop/3, fixedapply_loop/4,
+         sendop/2, sendtwo/2, sendthree/2, sendthree_loop/3]).
 
 %% Marginal reductions for N further loop bodies. The scaffolding cost is
 %% identical in both arms and cancels.
@@ -115,3 +118,37 @@ callee(X) ->
         0 -> X + 1; 1 -> X + 2; 2 -> X + 3; 3 -> X + 4;
         4 -> X + 5; 5 -> X + 6; 6 -> X + 7; _ -> X + 8
     end.
+
+
+%% Fixed declaration costs and successful sends retain the same slope owner.
+
+
+accounting_main() ->
+    [report(P, 1000) || P <- [fixedcall, fixedfun, fixedapply,
+                            sendop, sendtwo, sendthree]],
+    halt(0).
+
+fixedcall(0, Acc) -> Acc;
+fixedcall(N, _Acc) -> fixedcall(N - 1, erlang:monotonic_time()).
+
+fixedfun(N, _Acc) -> fixedfun_loop(N, fun erlang:monotonic_time/0, 0).
+fixedfun_loop(0, _Fun, Acc) -> Acc;
+fixedfun_loop(N, Fun, _Acc) -> fixedfun_loop(N - 1, Fun, Fun()).
+
+fixedapply(N, _Acc) -> fixedapply_loop(N, erlang, monotonic_time, 0).
+fixedapply_loop(0, _Module, _Function, Acc) -> Acc;
+fixedapply_loop(N, Module, Function, _Acc) ->
+    fixedapply_loop(N - 1, Module, Function, apply(Module, Function, [])).
+
+sendop(N, _Acc) -> sendop_loop(N, self()).
+sendop_loop(0, _Pid) -> ok;
+sendop_loop(N, Pid) -> Pid ! tick, sendop_loop(N - 1, Pid).
+
+sendtwo(N, _Acc) -> sendtwo_loop(N, self()).
+sendtwo_loop(0, _Pid) -> ok;
+sendtwo_loop(N, Pid) -> erlang:send(Pid, tick), sendtwo_loop(N - 1, Pid).
+
+sendthree(N, _Acc) -> sendthree_loop(N, self(), []).
+sendthree_loop(0, _Pid, _Options) -> ok;
+sendthree_loop(N, Pid, Options) ->
+    erlang:send(Pid, tick, Options), sendthree_loop(N - 1, Pid, Options).

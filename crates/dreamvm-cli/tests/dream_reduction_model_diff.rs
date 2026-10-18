@@ -52,6 +52,10 @@ use std::process::Command;
 const N: u32 = 1000;
 
 fn run(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> String {
+    run_entry(binary, dream, otp_root, dir, "main")
+}
+
+fn run_entry(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path, entry: &str) -> String {
     let mut command = Command::new(binary);
     if dream {
         command.arg("erl");
@@ -59,7 +63,8 @@ fn run(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> String {
     let out = command
         .args(["-noshell", "-pa"])
         .arg(dir)
-        .args(["-eval", "dream_reduction_model_probe:main()."])
+        .arg("-eval")
+        .arg(format!("dream_reduction_model_probe:{entry}()."))
         .env("DREAM_OTP_ROOT", otp_root)
         .env("DREAM_LOG", "off")
         .env("RUST_LOG", "off")
@@ -170,4 +175,65 @@ fn rows(verdicts: &str) -> Vec<(&str, i64)> {
             Some((label.trim(), value.trim().parse().ok()?))
         })
         .collect()
+}
+
+#[test]
+fn fixed_bif_calls_and_send_readouts_match_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = tempdir("reduction-accounting");
+    std::fs::write(
+        dir.join("dream_reduction_model_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("dream_reduction_model_probe"),
+    )
+    .expect("write the pinned accounting probe");
+    let oracle = run_entry(
+        otp_root.join("bin/erl"),
+        false,
+        &otp_root,
+        &dir,
+        "accounting_main",
+    );
+    let oracle_verdicts = verdicts(&oracle);
+    // OTP's direct light-BIF path decrements FCALLS once. Fun and variable
+    // apply dispatch through the export entry to call_bif_shared, which has
+    // no ingress decrement (jit/x86/instr_bif.cpp, instr_fun.cpp and
+    // instr_call.cpp). Their only marginal reduction here is the loop.
+    let expected_rows = [
+        ("fixedcall", 2 * N),
+        ("fixedfun", N),
+        ("fixedapply", N),
+        ("sendop", 2 * N),
+        ("sendtwo", 2 * N),
+        ("sendthree", 2 * N),
+    ];
+    for (label, expected) in expected_rows {
+        assert!(
+            oracle_verdicts.contains(&format!("{label:<10}-> {expected}")),
+            "pinned OTP accounting drift for {label}:\n{oracle}"
+        );
+    }
+    let dream = run_entry(
+        support::dream_bin(),
+        true,
+        &otp_root,
+        &dir,
+        "accounting_main",
+    );
+    let dream_rows = rows(&verdicts(&dream))
+        .into_iter()
+        .map(|(label, value)| (label.to_owned(), value))
+        .collect::<Vec<_>>();
+    for (label, expected) in expected_rows {
+        let value = dream_rows
+            .iter()
+            .find(|(name, _)| name == label)
+            .map(|(_, value)| *value)
+            .unwrap_or_else(|| panic!("missing DREAM accounting row {label}:\n{dream}"));
+        assert!(
+            (value - i64::from(expected)).abs() <= i64::from(N / 50),
+            "{label}: expected OTP slope {expected}, DREAM {value}\nDREAM:\n{dream}\nOTP:\n{oracle}"
+        );
+    }
 }
