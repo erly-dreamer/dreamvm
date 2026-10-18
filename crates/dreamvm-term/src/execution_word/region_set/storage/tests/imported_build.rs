@@ -4846,6 +4846,8 @@ fn incoming_owned_message_copies_each_child_and_role_occurrence() {
         .next()
         .unwrap();
     let source_before = owner_projection_state(&sender);
+    // None preserves the original off-heap storage policy while selecting
+    // Message multiplicity. It does not qualify off-heap fragment lifetime.
     for (capacity, message, fast, free, role_count, expected_words, expected_fragment) in [
         (128, false, false, None, 2, 23, 0),
         (128, true, false, Some(44), 1, 43, 0),

@@ -428,11 +428,23 @@ impl ProcessTermScope<'_> {
             return Ok(Ok(None));
         }
         let base = self.heap.region_set_binary_vheap_base();
-        let result = self
+        match self
             .heap
             .region_set
-            .try_install_same_vm_owned_term_import_batch(lease, owned, resolve_atom, base)?;
-        Ok(self.settle_nonmoving_owned_inbox_batch(result, output_slots))
+            .try_install_same_vm_owned_term_import_batch(lease, owned, resolve_atom, base)?
+        {
+            Ok(Some(commit)) => {
+                debug_assert!(commit.rewritten_existing_roots.is_none());
+                self.heap.settle_region_set_install_report(&commit.report);
+                output_slots.copy_from_slice(&commit.exported_roots);
+                Ok(Ok(Some(ProcessRegionOwnedTermCohortInstallCommit {
+                    report: commit.report,
+                    retirement_incident: commit.retirement_incident,
+                })))
+            }
+            Ok(None) => Ok(Ok(None)),
+            Err(failure) => Ok(Err(failure)),
+        }
     }
 
     /// Attempt an incoming Message copy before admitting moving roots.
@@ -468,7 +480,7 @@ impl ProcessTermScope<'_> {
             return Ok(Ok(None));
         }
         let base = self.heap.region_set_binary_vheap_base();
-        let result = self
+        match self
             .heap
             .region_set
             .try_install_same_vm_incoming_message_batch(
@@ -477,31 +489,18 @@ impl ProcessTermScope<'_> {
                 resolve_atom,
                 allocation,
                 base,
-            )?;
-        Ok(self.settle_nonmoving_owned_inbox_batch(result, output_slots))
-    }
-
-    fn settle_nonmoving_owned_inbox_batch(
-        &mut self,
-        result: Result<
-            Option<dreamvm_term::RegionSetOwnedTermCohortInstallCommit>,
-            RegionSetFragmentInstallFailure,
-        >,
-        output_slots: &mut [ExecutionWord],
-    ) -> Result<Option<ProcessRegionOwnedTermCohortInstallCommit>, RegionSetFragmentInstallFailure>
-    {
-        match result {
+            )? {
             Ok(Some(commit)) => {
                 debug_assert!(commit.rewritten_existing_roots.is_none());
                 self.heap.settle_region_set_install_report(&commit.report);
                 output_slots.copy_from_slice(&commit.exported_roots);
-                Ok(Some(ProcessRegionOwnedTermCohortInstallCommit {
+                Ok(Ok(Some(ProcessRegionOwnedTermCohortInstallCommit {
                     report: commit.report,
                     retirement_incident: commit.retirement_incident,
-                }))
+                })))
             }
-            Ok(None) => Ok(None),
-            Err(failure) => Err(failure),
+            Ok(None) => Ok(Ok(None)),
+            Err(failure) => Ok(Err(failure)),
         }
     }
 

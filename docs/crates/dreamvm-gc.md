@@ -904,7 +904,10 @@ publishes the original semantic placement with its initialized starts and
 extent. The normal Message entry tries that same checked tail before root
 inventory admission. A physical miss retains its original source roles for
 the guarded installer; off-heap messages retain their copy purpose on both
-paths. Generic imports preserve aliases. Complete BuildOwned message purpose,
+paths while preserving their existing storage policy. The verified mailbox
+root subtraction still owns their max-heap exclusion; a missing fit receipt
+does not establish fragment lifetime across receive, collection or a queue-mode
+change. Generic imports preserve aliases. Complete BuildOwned message purpose,
 cold and literal fit, trace-label literal copying, off-heap lifetime and the
 physical cold-pressure gate remain unfinished.
 Max-heap refusal currently
