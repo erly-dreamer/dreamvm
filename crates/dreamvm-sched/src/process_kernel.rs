@@ -66484,7 +66484,28 @@ impl ProcessKernel {
         context: Option<&crate::selected_tracer_event::SelectedTracerEventContext>,
         scheduler_id: Option<u32>,
     ) -> SelectedReceiveTraceService {
+        #[cfg(feature = "selected-receive-lazy-runtime-bench")]
+        let pending_batch = self.pending_selected_receive_traces.contains_key(target);
+        #[cfg(feature = "selected-receive-lazy-runtime-bench")]
+        if !pending_batch
+            && !self
+                .with_resident(
+                    target,
+                    dreamvm_process::Process::has_selected_receive_trace_holder,
+                )
+                .unwrap_or(false)
+        {
+            return SelectedReceiveTraceService::None;
+        }
+
+        #[cfg(not(feature = "selected-receive-lazy-runtime-bench"))]
         let runtime = self.selected_tracer_runtime();
+        #[cfg(feature = "selected-receive-lazy-runtime-bench")]
+        let runtime = if context.is_none() || scheduler_id.is_none() {
+            self.selected_tracer_runtime()
+        } else {
+            None
+        };
         let context = context.or_else(|| runtime.as_ref().map(|(context, _)| context.as_ref()));
         let scheduler_id = scheduler_id.or_else(|| runtime.as_ref().map(|(_, id)| *id));
         let filtering = self
@@ -66494,7 +66515,9 @@ impl ProcessKernel {
         if filtering && context.is_none() {
             return SelectedReceiveTraceService::Pending;
         }
-        if !self.pending_selected_receive_traces.contains_key(target) || filtering {
+        #[cfg(not(feature = "selected-receive-lazy-runtime-bench"))]
+        let pending_batch = self.pending_selected_receive_traces.contains_key(target);
+        if !pending_batch || filtering {
             if !self
                 .with_resident(
                     target,
