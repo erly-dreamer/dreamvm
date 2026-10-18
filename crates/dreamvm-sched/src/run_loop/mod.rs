@@ -1473,8 +1473,7 @@ impl Encode for SelectedEmulatorErrorReportEncode {
             METADATA_MAP_BUDGET,
         )?;
         let log = context.atom(erly_symbols::Atom::known("log"))?;
-        let error = context.atom(erly_symbols::Atom::known("error"))?;
-        context.tuple(&[log, error, format_list, args, metadata])
+        context.tuple(&[log, error_value, format_list, args, metadata])
     }
 }
 
