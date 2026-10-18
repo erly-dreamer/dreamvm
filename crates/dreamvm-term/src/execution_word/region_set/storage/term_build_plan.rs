@@ -43,6 +43,7 @@ fn duplicate_payload(source: &TermBuildBinaryPayload) -> Result<TermBuildBinaryP
             ResidentBinaryLeaseDescriptor {
                 owner: descriptor.owner.clone_exact(),
                 generation: descriptor.generation,
+                borrowed_immutable: descriptor.borrowed_immutable,
                 writable_epoch: descriptor.writable_epoch,
                 writable_active: descriptor.writable_active,
             },

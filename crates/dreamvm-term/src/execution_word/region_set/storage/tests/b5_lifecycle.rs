@@ -3532,6 +3532,30 @@ fn b5_native_binary_selectors_over_one_allocation_charge_separate_leases() {
 }
 
 #[test]
+fn b5_borrowed_binary_lease_rejects_active_and_pinned_writer_epochs() {
+    let mut descriptor = ResidentBinaryLeaseDescriptor::try_active_writable(1024).unwrap();
+    let epoch = descriptor.writable_epoch;
+    assert!(descriptor.admits_writer_epoch(epoch));
+    descriptor.borrowed_immutable = true;
+    assert_eq!(
+        descriptor.validate_process_ownership(),
+        Err(DescriptorPayloadRejection::BorrowedBinaryWriter)
+    );
+    assert!(!descriptor.admits_writer_epoch(epoch));
+    descriptor.pin_after_detach();
+    assert!(!descriptor.writable_active);
+    assert_eq!(descriptor.writable_epoch, epoch);
+    assert_eq!(
+        descriptor.validate_process_ownership(),
+        Err(DescriptorPayloadRejection::BorrowedBinaryWriter)
+    );
+    assert_eq!(
+        descriptor.finalize_fresh_ordinary(),
+        Err(BinaryOwnerLeaseRejection::RetainedByteChargeMismatch)
+    );
+}
+
+#[test]
 fn b5_binary_lease_scan_rejects_inexact_generation_totals() {
     for generation in [BinaryLeaseGeneration::Young, BinaryLeaseGeneration::Old] {
         let mut visited = [0];
@@ -3551,6 +3575,7 @@ fn b5_binary_lease_scan_rejects_inexact_generation_totals() {
                 ValidatedBinaryLease {
                     root_identity: 0,
                     writable_active: false,
+                    borrowed_immutable: false,
                     slot_index: 0,
                     slot_generation: DescriptorSlotGeneration::INITIAL,
                     retained_words: usize::MAX,

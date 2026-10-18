@@ -4323,6 +4323,94 @@ fn persistent_value_import_reuses_binary_origin_through_full_collection() {
 }
 
 #[test]
+fn persistent_snapshot_binary_key_is_charged_separately_from_borrowed_value() {
+    use crate::ResidentPersistentTermStoreVersion;
+    use core::convert::Infallible;
+
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let bytes: Arc<[u8]> = Arc::from(vec![0x53; 1024]);
+    let value = fragments
+        .sealed_leased_binary(
+            BinaryStorage::ordinary(Arc::clone(&bytes)),
+            ObjectKind::Binary,
+            8192,
+            0,
+            1,
+        )
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let cohort = OwnedTermCohort::new(vec![value.clone(), value]).unwrap();
+    let version = ResidentPersistentTermStoreVersion::new(domain.vm.clone())
+        .put_cohort(cohort)
+        .unwrap_or_else(|_| panic!("the original key/value cohort is independently owned"))
+        .into_version()
+        .unwrap();
+    let (key, value) = version.snapshot().unwrap().pop().unwrap();
+    assert!(key.has_same_retained_root(&value));
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![key, value],
+        |_| -> Result<AtomIndex, Infallible> { unreachable!("both roles are binary roots") },
+    )
+    .unwrap();
+    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let commit = receiver
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_ne!(commit.exported_roots[0], commit.exported_roots[1]);
+    assert_eq!(commit.report.imported_young_binary_words, 128);
+    assert_eq!(commit.report.imported_young_binary_leases, 1);
+    assert_eq!(
+        receiver.scan_binary_vheap(&commit.exported_roots).unwrap(),
+        B5BinaryVHeapScan {
+            young_words: 128,
+            young_leases: 1,
+            ..B5BinaryVHeapScan::default()
+        }
+    );
+    for root in commit.exported_roots.iter().copied() {
+        receiver
+            .with_owner_term_ref(root, |binary| {
+                assert_eq!(binary.bitstring_bit_len().unwrap(), Some(8192));
+                let mut contents = [0; 1024];
+                assert!(binary.copy_binary_window(0, &mut contents).unwrap());
+                assert_eq!(contents.as_slice(), bytes.as_ref());
+            })
+            .unwrap();
+    }
+    // Only the borrowed value survives. Ordinary Full GC must retire the
+    // copied key's process charge while retaining the original global role.
+    let collected = receiver
+        .collect_stopped(Box::new([commit.exported_roots[1]]))
+        .ok()
+        .expect("the original value is the complete remaining root inventory");
+    assert_eq!(collected.retirement_incident, None);
+    receiver = collected.owner;
+    assert_eq!(
+        receiver.scan_binary_vheap(&collected.roots).unwrap(),
+        B5BinaryVHeapScan::default()
+    );
+    receiver
+        .with_owner_term_ref(collected.roots[0], |binary| {
+            let mut contents = [0; 1024];
+            assert!(binary.copy_binary_window(0, &mut contents).unwrap());
+            assert_eq!(contents.as_slice(), bytes.as_ref());
+        })
+        .unwrap();
+    receiver.close();
+    drop(version);
+    assert_eq!(Arc::strong_count(&bytes), 1);
+}
+
+#[test]
 fn production_same_vm_owned_binary_cohort_retires_source_and_output_fault_rolls_back() {
     use core::convert::Infallible;
 

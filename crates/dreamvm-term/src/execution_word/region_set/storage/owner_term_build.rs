@@ -1361,6 +1361,7 @@ impl RegionSetOwner {
                                     writable_epoch: binary.writable_epoch,
                                     generation: binary.generation,
                                     writable_active: binary.writable_active,
+                                    borrowed_immutable: binary.borrowed_immutable,
                                 },
                             ))
                         }

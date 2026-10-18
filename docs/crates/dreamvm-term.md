@@ -925,6 +925,15 @@ charge. An active accumulator keeps its allocation-capacity charge in the
 source descriptor; a projected slice charges the complete pinned backing,
 including bytes outside the slice, and cannot continue the source writer.
 
+An immutable module or persistent-value import qualifies a borrowed binary
+lease independently of allocation age and physical generation. The lease
+retains its exact backing byte extent but contributes no process binary-heap
+charge, including after ordinary collection. A copied snapshot key retains its
+ordinary charged role even when it shares backing with the borrowed value.
+Borrowed leases cannot admit active or pinned writer epochs. This metadata
+does not implement literal release: an actual release must copy retained
+global objects and create charged OLD BinRefs through its target owner.
+
 ## Public surface
 
 The bounded detached visitor can optionally retain canonical node sources for

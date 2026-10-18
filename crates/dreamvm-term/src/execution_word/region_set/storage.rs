@@ -709,6 +709,10 @@ struct ResidentBinaryLeaseDescriptor {
     generation: BinaryLeaseGeneration,
     /// Whether the current epoch may still continue this allocation.
     writable_active: bool,
+    /// This local header borrows an immutable literal owner's BinRef. Its
+    /// physical lease stays live, but ordinary GC does not charge it to the
+    /// process. Literal release must create an owned OLD lease explicitly.
+    borrowed_immutable: bool,
 }
 
 impl ResidentBinaryLeaseDescriptor {
@@ -718,6 +722,7 @@ impl ResidentBinaryLeaseDescriptor {
             generation,
             writable_epoch: 0,
             writable_active: false,
+            borrowed_immutable: false,
         }
     }
 
@@ -727,6 +732,7 @@ impl ResidentBinaryLeaseDescriptor {
             generation: BinaryLeaseGeneration::Young,
             writable_epoch: 1,
             writable_active: true,
+            borrowed_immutable: false,
         })
     }
 
@@ -737,6 +743,7 @@ impl ResidentBinaryLeaseDescriptor {
             generation: BinaryLeaseGeneration::Young,
             writable_epoch: 1,
             writable_active: true,
+            borrowed_immutable: false,
         })
     }
 
@@ -758,6 +765,7 @@ impl ResidentBinaryLeaseDescriptor {
             generation,
             writable_epoch: 0,
             writable_active: false,
+            borrowed_immutable: false,
         })
     }
 
@@ -782,6 +790,15 @@ impl ResidentBinaryLeaseDescriptor {
         Ok(())
     }
 
+    fn validate_process_ownership(&self) -> Result<(), DescriptorPayloadRejection> {
+        self.validate()
+            .map_err(DescriptorPayloadRejection::BinaryLease)?;
+        if self.borrowed_immutable && (self.writable_active || self.writable_epoch != 0) {
+            return Err(DescriptorPayloadRejection::BorrowedBinaryWriter);
+        }
+        Ok(())
+    }
+
     fn retained_words(&self) -> usize {
         self.owner.retained_byte_charge() / BEAM_WORD_BYTES
     }
@@ -797,7 +814,7 @@ impl ResidentBinaryLeaseDescriptor {
     }
 
     fn finalize_fresh_ordinary(&mut self) -> Result<(), BinaryOwnerLeaseRejection> {
-        if !self.writable_active || self.writable_epoch == 0 {
+        if self.borrowed_immutable || !self.writable_active || self.writable_epoch == 0 {
             return Err(BinaryOwnerLeaseRejection::RetainedByteChargeMismatch);
         }
         let exact_bytes = usize::try_from(
@@ -820,7 +837,10 @@ impl ResidentBinaryLeaseDescriptor {
 
     #[inline]
     fn admits_writer_epoch(&self, epoch: u64) -> bool {
-        self.writable_active && epoch != 0 && epoch == self.writable_epoch
+        !self.borrowed_immutable
+            && self.writable_active
+            && epoch != 0
+            && epoch == self.writable_epoch
     }
 }
 
@@ -7861,12 +7881,11 @@ impl<'owner> LiveB5Source<'owner> {
                 // initialized lease for the immutable source loan.
                 let descriptor =
                     unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() };
-                descriptor
-                    .validate()
-                    .map_err(DescriptorPayloadRejection::BinaryLease)?;
+                descriptor.validate_process_ownership()?;
                 ImplicitOldColdRoot::BinaryLease(ValidatedBinaryLease {
                     root_identity: descriptor.owner.root_identity(),
                     writable_active: descriptor.writable_active,
+                    borrowed_immutable: descriptor.borrowed_immutable,
                     slot_index: index,
                     slot_generation: slot.generation,
                     retained_words: descriptor.retained_words(),
@@ -8600,9 +8619,7 @@ impl<'owner> LiveB5Source<'owner> {
                 // SAFETY: the checked slot kind and record plan select this
                 // complete ordinary lease record.
                 let lease = unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() };
-                lease
-                    .validate()
-                    .map_err(DescriptorPayloadRejection::BinaryLease)?;
+                lease.validate_process_ownership()?;
                 // A LEASED window is a volatile read-only view and may name an
                 // active descriptor without inheriting writer authority.
                 // ACTIVE windows remain readable after pinning; only the
@@ -8652,6 +8669,7 @@ impl<'owner> LiveB5Source<'owner> {
                         lease: Some(ValidatedBinaryLease {
                             root_identity: lease.owner.root_identity(),
                             writable_active: lease.writable_active,
+                            borrowed_immutable: lease.borrowed_immutable,
                             slot_index,
                             slot_generation: expected_generation,
                             retained_words: lease.retained_words(),
@@ -9044,6 +9062,7 @@ enum DescriptorPayloadRejection {
     FlatMapChildCount { pair_count: usize, children: usize },
     HamtMap(HamtDescriptorRejection),
     BinaryLease(BinaryOwnerLeaseRejection),
+    BorrowedBinaryWriter,
     BinaryWindow(BinaryWindowPayloadRejection),
     MatchContext(MatchContextPayloadRejection),
     NativeRecordChildCount { field_names: usize, children: usize },
@@ -13563,9 +13582,7 @@ impl RegionSetOwner {
                 // select one concrete ordinary lease.
                 let descriptor =
                     unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() };
-                descriptor
-                    .validate()
-                    .map_err(DescriptorPayloadRejection::BinaryLease)?;
+                descriptor.validate_process_ownership()?;
                 Ok(ResidentDescriptorView::BinaryLease(descriptor))
             }
             DescriptorRecordKind::ResidentMatchContext => {
@@ -14285,6 +14302,7 @@ struct DescriptorReference {
 struct ValidatedBinaryLease {
     root_identity: usize,
     writable_active: bool,
+    borrowed_immutable: bool,
     slot_index: usize,
     slot_generation: DescriptorSlotGeneration,
     retained_words: usize,
@@ -15848,9 +15866,7 @@ fn initialize_relocated_descriptors(
                         .cast::<ResidentBinaryLeaseDescriptor>()
                         .as_ptr()
                 };
-                source_descriptor
-                    .validate()
-                    .map_err(DescriptorPayloadRejection::BinaryLease)?;
+                source_descriptor.validate_process_ownership()?;
                 ResidentDescriptorInput::BinaryLease(ResidentBinaryLeaseDescriptor {
                     owner: source_descriptor.owner.clone_exact(),
                     generation: collection.map_or(source_descriptor.generation, |collection| {
@@ -15858,6 +15874,7 @@ fn initialize_relocated_descriptors(
                     }),
                     writable_epoch: source_descriptor.writable_epoch,
                     writable_active: source_descriptor.writable_active,
+                    borrowed_immutable: source_descriptor.borrowed_immutable,
                 })
             }
             DescriptorRecordKind::ResidentMatchContext => {
@@ -21747,8 +21764,7 @@ fn b5_trace_traversal_bound(
             DescriptorRecordKind::ResidentBinaryLease => {
                 // SAFETY: checked concrete-record premise.
                 unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() }
-                    .validate()
-                    .map_err(DescriptorPayloadRejection::BinaryLease)?;
+                    .validate_process_ownership()?;
                 0
             }
             DescriptorRecordKind::ResidentMatchContext => {
@@ -21826,6 +21842,9 @@ fn mark_reachable_binary_lease(
         .get_mut(lease.slot_index)
         .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
     if std::mem::replace(visited, 1) != 0 {
+        return Ok(());
+    }
+    if lease.borrowed_immutable {
         return Ok(());
     }
     fold_binary_lease_charge(lease.generation, lease.retained_words, 1, report)?;

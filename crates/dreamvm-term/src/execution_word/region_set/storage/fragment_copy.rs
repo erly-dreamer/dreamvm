@@ -1365,10 +1365,13 @@ impl FragmentCopyPlan {
                             binary_lease_by_carrier
                                 .try_reserve(1)
                                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                            let descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
-                                BinaryLeaseGeneration::Young,
-                                owner.clone_exact(),
-                            );
+                            let mut descriptor =
+                                ResidentBinaryLeaseDescriptor::from_validated_owner(
+                                    BinaryLeaseGeneration::Young,
+                                    owner.clone_exact(),
+                                );
+                            descriptor.borrowed_immutable =
+                                source.immutable_literal_source_origin().is_some();
                             if binary_lease_by_carrier
                                 .insert(carrier, descriptor)
                                 .is_some()
