@@ -133,19 +133,18 @@ pub(super) fn splice_env_seed_after_ac(
     true
 }
 
-/// Run one synchronous boot-executor batch while keeping an already-connected
-/// master distribution runtime live.
+/// Run one synchronous boot-executor batch while progressing its configured
+/// distribution startup and connected peers.
 ///
-/// Ordinary launches pass `None` and retain the executor's historical drive
-/// loop byte-for-byte. `erl -master` passes the one retained runtime through
-/// every synchronous pre-serve boot batch; its hook performs one nonblocking
-/// distribution cycle before each bounded scheduler slot.
+/// Named launches pass the one retained transport through every synchronous
+/// pre-serve batch. Its hook publishes scripted distribution at the original
+/// kernel child's claim and drives live peers before each scheduler slot.
 pub(super) fn run_boot_executor_with_distribution(
     scheduler: &mut Scheduler,
     script: &dreamvm_code_server::BootScript,
-    boot_distribution: Option<&mut DistributionRuntime>,
+    boot_distribution: Option<&mut BootDistribution>,
     publishes_boot_status: bool,
-) -> Result<(), dreamvm_sched::BootExecError> {
+) -> Result<(), DaemonError> {
     run_configured_boot_executor(scheduler, script, boot_distribution, |executor| {
         if publishes_boot_status {
             executor.with_init_status_lifecycle()
@@ -156,26 +155,45 @@ pub(super) fn run_boot_executor_with_distribution(
 }
 
 /// Build a boot executor, let `configure` set it up, and run `script`,
-/// attaching the `-master` distribution progress hook when a boot distribution
-/// runtime is serving. The single home of that hook.
+/// attaching the configured distribution progress hook when one is retained.
+/// The single home of that hook.
 pub(super) fn run_configured_boot_executor(
     scheduler: &mut Scheduler,
     script: &dreamvm_code_server::BootScript,
-    boot_distribution: Option<&mut DistributionRuntime>,
+    boot_distribution: Option<&mut BootDistribution>,
     configure: impl for<'a> FnOnce(dreamvm_sched::BootExecutor<'a>) -> dreamvm_sched::BootExecutor<'a>,
-) -> Result<(), dreamvm_sched::BootExecError> {
+) -> Result<(), DaemonError> {
     let executor = configure(dreamvm_sched::BootExecutor::new(scheduler));
     let Some(distribution) = boot_distribution else {
-        return executor.run(script);
+        return executor
+            .run(script)
+            .map_err(|error| DaemonError::load(error.to_string()));
     };
 
     let runtime = tokio::runtime::Handle::current();
-    let mut progress_hook = move |scheduler: &mut Scheduler| {
-        tokio::task::block_in_place(|| {
-            runtime.block_on(serve_master_distribution_boot_step(distribution, scheduler));
-        });
+    let mut publication_error = None;
+    let result = {
+        let mut progress_hook = |scheduler: &mut Scheduler| {
+            if publication_error.is_some() {
+                return;
+            }
+            let result =
+                tokio::task::block_in_place(|| runtime.block_on(distribution.progress(scheduler)));
+            if let Err(error) = result {
+                // Refuse the original child startup wait so its supervisor
+                // unwinds through the existing boot failure path. Retain the
+                // concrete listen error rather than replacing it with the
+                // child's resulting nodistribution diagnostic.
+                scheduler.net_kernel_start_queue().close();
+                publication_error = Some(error);
+            }
+        };
+        executor.with_progress_hook(&mut progress_hook).run(script)
     };
-    executor.with_progress_hook(&mut progress_hook).run(script)
+    match publication_error {
+        Some(error) => Err(error),
+        None => result.map_err(|error| DaemonError::load(error.to_string())),
+    }
 }
 
 pub(super) fn run_boot_script(
@@ -184,7 +202,7 @@ pub(super) fn run_boot_script(
     _config: &VmConfig,
     env_tuples: &[EnvTuple],
     bundle: &dreamvm_code_server::RuntimeBundle,
-    boot_distribution: Option<&mut DistributionRuntime>,
+    boot_distribution: Option<&mut BootDistribution>,
 ) -> Result<(), DaemonError> {
     use dreamvm_code_server::parse_boot_script;
 
@@ -391,7 +409,7 @@ pub(super) fn run_start_apps(
     config: &VmConfig,
     boot_script_ran: bool,
     env_tuples: &[EnvTuple],
-    boot_distribution: Option<&mut DistributionRuntime>,
+    boot_distribution: Option<&mut BootDistribution>,
 ) -> Result<Vec<String>, DaemonError> {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
     use dreamvm_sched::{kernel_app_keys_from_code_path, pack_app_descriptor_etf};
@@ -650,7 +668,7 @@ pub(super) fn run_start_apps(
 pub(super) fn run_deferred_distributed_apps(
     scheduler: &mut Scheduler,
     apps: &[String],
-    boot_distribution: Option<&mut DistributionRuntime>,
+    boot_distribution: Option<&mut BootDistribution>,
 ) -> Result<(), DaemonError> {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
     use erly_etf::Term as EtfTerm;
@@ -759,7 +777,7 @@ pub(super) fn distributed_app_names(env_tuples: &[EnvTuple]) -> Vec<String> {
 /// `register_kernel_io_processes` bring-up guards the same name.
 pub(super) fn register_init_relay(
     scheduler: &mut Scheduler,
-    boot_distribution: Option<&mut DistributionRuntime>,
+    boot_distribution: Option<&mut BootDistribution>,
 ) -> Result<(), DaemonError> {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
     use erly_symbols::Atom;

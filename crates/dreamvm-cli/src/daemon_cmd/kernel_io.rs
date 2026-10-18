@@ -23,7 +23,7 @@ use super::*;
 /// `user_drv`/`group` stack over DREAM's native `prim_tty` implementation.
 pub(super) fn register_kernel_io_processes(
     scheduler: &mut Scheduler,
-    boot_distribution: Option<&mut DistributionRuntime>,
+    boot_distribution: Option<&mut BootDistribution>,
 ) -> Result<(), DaemonError> {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
     use erly_symbols::Atom;

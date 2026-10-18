@@ -89,8 +89,9 @@ specific arrangement.
 Connections are established lazily, when one node first tries to reach another
 — by sending to a remote process, or explicitly with `net_adm:ping/1`.
 
-During scripted startup, an early incoming connection waits for the real
-`net_kernel` process to register before completing its handshake. An EPMD
+During scripted startup, DREAM advertises its listener when the real
+`net_kernel` process registers and requests transport startup. Incoming
+handshakes can then progress while the remaining applications start. An EPMD
 entry alone does not mean application startup has finished. Use the node's
 readiness endpoint when a caller needs the applications to be ready too.
 

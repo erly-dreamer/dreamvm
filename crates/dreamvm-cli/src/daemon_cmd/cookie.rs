@@ -262,26 +262,125 @@ pub(super) fn install_selected_pg_runtime(
     .map_err(|_| DaemonError::load("selected pg host was installed more than once"))
 }
 
-pub(super) async fn start_static_configured_distribution(
+/// The original configured transport and its not-yet-consumed listen operation.
+/// Scripted boot publishes it when the registered kernel child requests startup.
+pub(super) struct BootDistribution {
+    runtime: DistributionRuntime,
+    pending_listen: Option<StaticDistributionListen>,
+}
+
+struct StaticDistributionListen {
+    address: SocketAddr,
+    epmd_address: SocketAddr,
+    epmd_bypassed: bool,
+    longnames: bool,
+}
+
+impl BootDistribution {
+    pub(super) fn running(runtime: DistributionRuntime) -> Self {
+        Self {
+            runtime,
+            pending_listen: None,
+        }
+    }
+
+    pub(super) fn node(&self) -> &DreamNode {
+        self.runtime.node()
+    }
+
+    pub(super) async fn publish(&mut self, scheduler: &mut Scheduler) -> Result<(), DaemonError> {
+        let Some(listen) = self.pending_listen.take() else {
+            return Ok(());
+        };
+        let node = self.runtime.node_mut();
+        let listen_result = if node.uses_custom_epmd_module() && !listen.epmd_bypassed {
+            pump_scheduler_until_tracked(scheduler, &mut None, node.listen(listen.address))
+                .await
+                .map_err(|code| {
+                    DaemonError::load(format!(
+                        "scheduler stopped (exit code {code}) while dist listen was pending"
+                    ))
+                })?
+        } else {
+            node.listen(listen.address).await
+        };
+        let bound = listen_result
+            .map_err(|error| DaemonError::load(format!("dist listen failed: {error}")))?;
+        let node_name = node.local_name().as_str().to_owned();
+        let vm_regs = scheduler.vm_registries();
+        dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
+        dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
+        dreamvm_bif_erlang::lifecycle::seed_node_name_domain(&vm_regs, Some(listen.longnames));
+        dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, node.node_creation());
+
+        // The pg host inherits the finalized name and EPMD-assigned creation.
+        // OTP kernel starts net_sup before the safe supervisor's pg child.
+        install_selected_pg_runtime(scheduler, node)?;
+
+        if listen.epmd_bypassed {
+            let port = listen.address.port();
+            daemon_note!(
+                "dreamvm daemon: {node_name} listening on dist port {bound} \
+                 (ERL_DIST_PORT={port}; EPMD bypassed -- peers connect directly)"
+            );
+        } else {
+            let epmd_kind = if self.runtime.epmd_ownership() == Some(EpmdOwnership::Embedded) {
+                "embedded EPMD"
+            } else {
+                "external EPMD"
+            };
+            let epmd_addr = listen.epmd_address;
+            daemon_note!(
+                "dreamvm daemon: {node_name} listening on dist port {bound}, \
+                 registered with {epmd_kind} at {epmd_addr}"
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) async fn progress(&mut self, scheduler: &mut Scheduler) -> Result<(), DaemonError> {
+        if self.pending_listen.is_some() {
+            // The original native child registers before submitting its startup
+            // claim. Publishing earlier lets EPMD discovery spend a peer's
+            // setup deadline while boot cannot yet service that connection.
+            let registered = matches!(
+                scheduler
+                    .process_services()
+                    .whereis_name(&dreamvm_term::AtomIndex::pack(
+                        erly_symbols::Atom::known("net_kernel"),
+                        0,
+                        0,
+                    )),
+                Some(dreamvm_process::RegName::Pid(_))
+            );
+            if !registered || scheduler.net_kernel_start_queue().is_empty() {
+                return Ok(());
+            }
+            self.publish(scheduler).await?;
+        }
+        serve_master_distribution_boot_step(&mut self.runtime, scheduler).await;
+        Ok(())
+    }
+
+    pub(super) fn into_runtime(self) -> DistributionRuntime {
+        assert!(
+            self.pending_listen.is_none(),
+            "configured listener was not published"
+        );
+        self.runtime
+    }
+}
+
+pub(super) async fn prepare_static_configured_distribution(
     scheduler: &mut Scheduler,
     args: &DaemonArgs,
     config: &VmConfig,
     node_name: &str,
-) -> Result<DistributionRuntime, DaemonError> {
+) -> Result<BootDistribution, DaemonError> {
     let cookie = resolve_configured_cookie(config)?;
     let vm_regs = scheduler.vm_registries();
     dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie)
         .map_err(|error| DaemonError::load(error.to_string()))?;
-    dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
-    dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, node_name);
-    // The name domain this incarnation is actually running under, so
-    // `net_kernel:longnames/0` and `net_kernel:get_state/0` agree. See
-    // `lifecycle::seed_node_name_domain`.
-    dreamvm_bif_erlang::lifecycle::seed_node_name_domain(
-        &vm_regs,
-        Some(config.node_name_mode.is_long()),
-    );
-
     let configured_epmd_addr = config
         .dist
         .epmd
@@ -350,46 +449,27 @@ pub(super) async fn start_static_configured_distribution(
         .or(args.listen_port)
         .or(config.dist.port_range.map(|(low, _)| low))
         .unwrap_or(0);
-    let listen_addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let listen_result = if node.uses_custom_epmd_module() && config.dist.erl_dist_port.is_none() {
-        pump_scheduler_until_tracked(scheduler, &mut None, node.listen(listen_addr))
-            .await
-            .map_err(|code| {
-                DaemonError::load(format!(
-                    "scheduler stopped (exit code {code}) while dist listen was pending"
-                ))
-            })?
-    } else {
-        node.listen(listen_addr).await
-    };
-    let bound =
-        listen_result.map_err(|error| DaemonError::load(format!("dist listen failed: {error}")))?;
-    let creation = node.node_creation();
-    dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, creation);
+    Ok(BootDistribution {
+        runtime: DistributionRuntime::new(node, epmd),
+        pending_listen: Some(StaticDistributionListen {
+            address: SocketAddr::from(([0, 0, 0, 0], port)),
+            epmd_address: epmd_addr,
+            epmd_bypassed: config.dist.erl_dist_port.is_some(),
+            longnames: config.node_name_mode.is_long(),
+        }),
+    })
+}
 
-    install_selected_pg_runtime(scheduler, &mut node)?;
-
-    if config.dist.erl_dist_port.is_some() {
-        daemon_note!(
-            "dreamvm daemon: {node_name} listening on dist port {bound} \
-             (ERL_DIST_PORT={port}; EPMD bypassed -- peers connect directly)"
-        );
-    } else {
-        let epmd_kind = if epmd
-            .as_ref()
-            .is_some_and(|lease| lease.ownership() == EpmdOwnership::Embedded)
-        {
-            "embedded EPMD"
-        } else {
-            "external EPMD"
-        };
-        daemon_note!(
-            "dreamvm daemon: {node_name} listening on dist port {bound}, \
-             registered with {epmd_kind} at {epmd_addr}"
-        );
-    }
-
-    Ok(DistributionRuntime::new(node, epmd))
+pub(super) async fn start_static_configured_distribution(
+    scheduler: &mut Scheduler,
+    args: &DaemonArgs,
+    config: &VmConfig,
+    node_name: &str,
+) -> Result<DistributionRuntime, DaemonError> {
+    let mut distribution =
+        prepare_static_configured_distribution(scheduler, args, config, node_name).await?;
+    distribution.publish(scheduler).await?;
+    Ok(distribution.into_runtime())
 }
 
 pub(super) async fn start_dynamic_remsh_distribution(

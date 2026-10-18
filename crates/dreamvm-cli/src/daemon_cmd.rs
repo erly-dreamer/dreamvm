@@ -117,8 +117,8 @@ use cookie::resolve_missing_cookie;
 #[cfg(unix)]
 use cookie::start_custom_epmd;
 use cookie::{
-    acquire_epmd, print_banner, start_dynamic_remsh_distribution,
-    start_static_configured_distribution,
+    BootDistribution, acquire_epmd, prepare_static_configured_distribution, print_banner,
+    start_dynamic_remsh_distribution, start_static_configured_distribution,
 };
 #[cfg(test)]
 use erlexec::CompatFlagSupport;
@@ -1771,10 +1771,9 @@ async fn run_node(
         &tokio::runtime::Handle::current(),
     );
 
-    // Configured native distribution exists before OTP's kernel boot. The
-    // original net_sup child claims that runtime through the selected start
-    // queue. Master-mode file/user relays and ordinary named startup share its
-    // progress hook and retain the same listener through the serving phase.
+    // Master relays require transport before OTP boot. Ordinary named boot
+    // retains the same configured node but publishes its listener only when
+    // the registered net_sup child submits the original startup claim.
     let master_node = scheduler
         .init_args()
         .get("master")
@@ -1838,7 +1837,7 @@ async fn run_node(
         // `drive_scheduler_once`; master boot needs the same step before the
         // boot driver starts rather than after its first drain.
         serve_master_distribution_boot_step(&mut distribution, &mut scheduler).await;
-        Some(distribution)
+        Some(BootDistribution::running(distribution))
     } else {
         {
             if let (Some(host), Some(target)) = (dynamic_host.as_deref(), dynamic_target.as_deref())
@@ -1846,7 +1845,7 @@ async fn run_node(
                 let (distribution, assigned_name) =
                     start_dynamic_remsh_distribution(&mut scheduler, &config, host, target).await?;
                 node_name = Some(assigned_name);
-                Some(distribution)
+                Some(BootDistribution::running(distribution))
             } else if let Some(name) = node_name.as_deref() {
                 if config.dist.erl_dist_port.is_none()
                     && config.dist.effective_epmd_module() != "erl_epmd"
@@ -1858,10 +1857,19 @@ async fn run_node(
                         config.dist.effective_epmd_module()
                     )));
                 }
-                Some(
-                    start_static_configured_distribution(&mut scheduler, &args, &config, name)
-                        .await?,
-                )
+                let mut distribution =
+                    prepare_static_configured_distribution(&mut scheduler, &args, &config, name)
+                        .await?;
+                // Bare launches already installed their actual query host.
+                // Scripted launches wait for the original supervised child.
+                if args.boot.is_none()
+                    && config.boot.start_apps.is_empty()
+                    && args.start.is_empty()
+                    && !args.shell
+                {
+                    distribution.publish(&mut scheduler).await?;
+                }
+                Some(distribution)
             } else {
                 None
             }
@@ -1923,9 +1931,10 @@ async fn run_node(
 
     // Custom scripts can omit kernel startup entirely. Only that absent
     // subtree needs the original bare query host after the script completes.
-    if let Some(distribution) = early_distribution.as_ref() {
+    if let Some(distribution) = early_distribution.as_mut() {
         let name = distribution.node().local_name().as_str().to_owned();
         install_native_net_kernel_host(&mut scheduler, &name, config.node_name_mode.is_long());
+        distribution.publish(&mut scheduler).await?;
     }
 
     // `user_sup` has now started `user_drv` in the temporary no-shell mode
@@ -2241,7 +2250,7 @@ async fn run_node(
 
     let mut distribution = early_distribution
         .take()
-        .expect("selected named startup installs distribution before BEAM boot");
+        .expect("selected named startup retains its configured distribution");
 
     // C9: the seed nodes the daemon dials on boot + reconnects to on drop.
     let seeds = config
@@ -2287,6 +2296,7 @@ async fn run_node(
         &deferred_distributed_apps,
         Some(&mut distribution),
     )?;
+    let mut distribution = distribution.into_runtime();
 
     // The native transport is already bound. Run only the remaining bare or
     // explicitly deferred startup concurrently with its original serve loop,

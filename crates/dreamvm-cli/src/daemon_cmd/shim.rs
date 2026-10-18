@@ -1160,7 +1160,7 @@ pub(super) fn terminal_s_flag_to_mfa(raw_args: &[String]) -> Result<ShimMfa, Dae
 /// allowed to abort boot.
 pub(super) fn read_erlang_startup_file(
     scheduler: &mut Scheduler,
-    boot_distribution: Option<&mut DistributionRuntime>,
+    boot_distribution: Option<&mut BootDistribution>,
 ) {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
     use erly_symbols::Atom;

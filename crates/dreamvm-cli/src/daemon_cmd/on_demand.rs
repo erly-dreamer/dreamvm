@@ -741,8 +741,8 @@ pub(super) async fn serve_master_distribution_boot_step(
 ) {
     dist.service_configured_net_kernel(scheduler).await;
     // OTP registers net_kernel before its init opens distribution. The
-    // configured listener can bind earlier here, but must not accept a peer
-    // whose original name monitor would observe the still-absent boot child.
+    // master listener can bind earlier for outbound boot relays, but must not
+    // accept a peer whose name monitor would observe the absent boot child.
     let kernel_registered = matches!(
         scheduler
             .process_services()

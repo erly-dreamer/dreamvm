@@ -478,14 +478,17 @@ Before installing the native `file_server_2`, `code_server`,
 `global_name_server`, or `net_kernel` host, the CLI checks the rooted
 `ProcessServices` name registry. Occupancy alone decides the no-collide rule;
 the composition layer neither borrows resident storage nor treats the lookup
-as a liveness proof. Configured named startup binds transport before
-application boot. During boot, inbound acceptance waits for the actual
-`net_kernel` name registration, matching OTP's name-before-listen ordering.
-The original compiled child claim, outbound connections, and connected peer
-traffic continue progressing before that point. Bare launches retain their
-root query host; a custom script without kernel startup gets that host only
-after the script completes. No second surrogate claims a supervised child's
-name.
+as a liveness proof. Scripted named startup retains its configured node and
+EPMD lease without publishing a listener. The actual registered `net_kernel`
+child's original startup claim consumes that listen operation, then the same
+boot progress hook services inbound connections. EPMD discovery therefore
+does not spend a peer's setup deadline waiting for that child to exist. The
+listener still finalizes the shared node identity and creation before the pg
+host is installed. Master launches retain their early outbound connection;
+their inbound acceptance waits for actual `net_kernel` registration. Bare
+launches retain their root query host; a custom script without kernel startup
+gets that host and publishes its listener after the script completes. No
+second surrogate claims a supervised child's name.
 
 `--epmd-mode auto` uses an external EPMD when one answers and otherwise starts
 the embedded host at the configured address. `embedded` requires the in-process
@@ -537,10 +540,10 @@ or replacement supervisor is created. The actual supervisor releases its
 public startup result only after the child completes original ready admission.
 
 The child's already-normalized tick time and intensity reach both listening
-and dialing options. A statically configured transport can bind before that
-child starts; its original claim applies the selected values to existing
-peers, and every later completed handshake receives the current configuration
-before pool publication. Listener construction options do not remain a second
+and dialing options. Its original claim applies the selected values before
+inbound service; an early master connection receives the same update, and
+every later completed handshake receives the current configuration before
+pool publication. Listener construction options do not remain a second
 wire-tick authority. Live ticktime changes retain the selected divisor. Both
 the configured serve wait and the on-demand scheduler's bounded parks use the
 current periodic or transition deadline, retaining their original shutdown,
@@ -554,12 +557,13 @@ producer fence but never terminates or awaits that already-closing child.
 Its reply releases the child watcher and original deferred close. Final halt
 also fences producers and closes the existing stop queue after transport
 teardown, settling admitted and late stop waits without a circular join.
-For an initial `-name` or `-sname` launch, the transport binds before BEAM
-boot. The actual `net_sup` child then claims that same runtime through the
-original startup queue. It retains static stop classification; a bare launch
-without an OTP supervisor keeps the existing root host. Public init name flags
-remain visible, so OTP resolver initialization follows the selected name mode.
-The child's same-PID `auth:sync_cookie/0` completes before startup readiness.
+For an initial scripted `-name` or `-sname` launch, the registered `net_sup`
+child claims the retained configured transport through the original startup
+queue before it is advertised. It retains static stop classification; a bare
+launch without an OTP supervisor keeps the existing root host. Public init
+name flags remain visible, so OTP resolver initialization follows the selected
+name mode. The child's same-PID `auth:sync_cookie/0` completes before startup
+readiness.
 
 The node name and creation enter the shared VM identity domain as one atomic
 snapshot. Publication and worker activation keep the same existing fatal
