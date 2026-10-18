@@ -487,6 +487,75 @@ pub(super) struct ClassicPortOperations {
     pub(super) reserved: Arc<AtomicUsize>,
 }
 
+/// The original operation cohort lent outside its Home table loan.
+/// Tokens, completion credits and request deadlines move together; the Live
+/// Port keeps only the vacant seat until this exact cohort is restored.
+#[doc(hidden)]
+#[must_use = "restore the original cohort or retire it after Port withdrawal"]
+pub struct PreparedClassicOperationWork {
+    table: Arc<Notify>,
+    port: DreamPort,
+    operations: ClassicPortOperations,
+}
+
+impl PreparedClassicOperationWork {
+    /// Poll one nominated original source outside table and resident loans.
+    /// The Home retains its existing containment around this host poll.
+    #[doc(hidden)]
+    pub fn poll_host(&mut self) {
+        if let Some(operation) = self.operations.io.iter_mut().find(|op| op.is_nominated()) {
+            let _ = operation.poll_host();
+        } else if let Some(operation) = self
+            .operations
+            .operations
+            .iter_mut()
+            .find(|op| op.is_nominated())
+        {
+            let _ = operation.poll_host();
+        }
+    }
+
+    /// Retire the original cohort after its exact Live Port is withdrawn.
+    /// No accepted request is retried or assigned a replacement token.
+    ///
+    /// # Errors
+    /// Returns the first independently contained retirement incident.
+    ///
+    /// # Panics
+    /// Panics if the original Home still publishes this Port, or an original
+    /// unpublished child admission cannot be rolled back in its owning table.
+    #[doc(hidden)]
+    pub fn retire_after_withdrawal(mut self, table: &mut PortTable) -> std::thread::Result<()> {
+        assert!(
+            Arc::ptr_eq(&self.table, &table.data_notify),
+            "the cohort retires in its original Home"
+        );
+        assert!(
+            self.port.local_parts(&table.identity_domain).is_some_and(|key| {
+                !matches!(table.classic_ports.get(&key), Some(ClassicPortSeat::Live { port, .. }) if port == &self.port)
+            }),
+            "the original Port is withdrawn before cohort retirement"
+        );
+        let mut first = None;
+        for mut operation in self.operations.operations.drain(..) {
+            operation
+                .rollback(table)
+                .expect("original child rollback after Port withdrawal");
+            PortTable::retain_first_incident(&mut first, operation.retire());
+        }
+        for operation in self.operations.io.drain(..) {
+            PortTable::retain_first_incident(&mut first, operation.retire());
+        }
+        PortTable::retain_first_incident(
+            &mut first,
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(self.operations.retired_io.take());
+            })),
+        );
+        first.map_or(Ok(()), Err)
+    }
+}
+
 /// One reserved seat in the original listener operation cohort.
 #[doc(hidden)]
 #[must_use = "retain the original accept seat until install or cancellation"]
@@ -556,7 +625,7 @@ pub(super) enum ClassicPortSeat {
     Live {
         port: DreamPort,
         resource: dreamvm_bif_inet::ClassicPortResource,
-        accepts: ClassicPortOperations,
+        accepts: Option<ClassicPortOperations>,
     },
 }
 
@@ -980,10 +1049,12 @@ impl PortTable {
             ClassicPortSeat::Live {
                 port: port.clone(),
                 resource,
-                accepts: admission
-                    .accepts
-                    .take()
-                    .expect("classic publication retains its admitted accept seat"),
+                accepts: Some(
+                    admission
+                        .accepts
+                        .take()
+                        .expect("classic publication retains its admitted accept seat"),
+                ),
             },
         );
         inherit();
@@ -1093,7 +1164,11 @@ impl PortTable {
         key: u64,
     ) -> Result<Vec<ClassicAsyncAcceptState>, PortIdentityError> {
         let mut sources = Vec::new();
-        if let Some(ClassicPortSeat::Live { accepts, .. }) = self.classic_ports.get(&key) {
+        if let Some(ClassicPortSeat::Live {
+            accepts: Some(accepts),
+            ..
+        }) = self.classic_ports.get(&key)
+        {
             sources
                 .try_reserve_exact(accepts.operations.len())
                 .map_err(|_| PortIdentityError::Storage)?;
@@ -1335,7 +1410,11 @@ impl PortTable {
         listener: &DreamPort,
     ) -> Result<Option<PreparedClassicAsyncAcceptSlot>, PortIdentityError> {
         let key = self.require_local_port(listener)?;
-        let Some(ClassicPortSeat::Live { port, accepts, .. }) = self.classic_ports.get_mut(&key)
+        let Some(ClassicPortSeat::Live {
+            port,
+            accepts: Some(accepts),
+            ..
+        }) = self.classic_ports.get_mut(&key)
         else {
             return Ok(None);
         };
@@ -1390,7 +1469,11 @@ impl PortTable {
         let Some(key) = slot.listener.local_parts(&self.identity_domain) else {
             return Err((slot, operation));
         };
-        let Some(ClassicPortSeat::Live { port, accepts, .. }) = self.classic_ports.get_mut(&key)
+        let Some(ClassicPortSeat::Live {
+            port,
+            accepts: Some(accepts),
+            ..
+        }) = self.classic_ports.get_mut(&key)
         else {
             return Err((slot, operation));
         };
@@ -1413,6 +1496,80 @@ impl PortTable {
         Ok(())
     }
 
+    /// Lend the complete original operation cohort without lending the table.
+    /// Existing detached request reservations must finish before this handoff.
+    #[doc(hidden)]
+    pub fn take_classic_operation_cohort(
+        &mut self,
+        port: &DreamPort,
+    ) -> Option<PreparedClassicOperationWork> {
+        let key = port.local_parts(&self.identity_domain)?;
+        let ClassicPortSeat::Live {
+            port: actual,
+            accepts,
+            ..
+        } = self.classic_ports.get_mut(&key)?
+        else {
+            return None;
+        };
+        if actual != port || accepts.as_ref()?.reserved.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        let operations = accepts.take().expect("qualified original operation cohort");
+        self.installed_classic_accepts -= operations.operations.len();
+        self.installed_classic_io -= operations.io.len();
+        Some(PreparedClassicOperationWork {
+            table: Arc::clone(&self.data_notify),
+            port: port.clone(),
+            operations,
+        })
+    }
+
+    /// Restore the same cohort, including its reserved capacities and timers.
+    ///
+    /// # Errors
+    /// Returns all original custody if the Home or Live Port no longer matches.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the same move-only cohort inline"
+    )]
+    pub fn restore_classic_operation_cohort(
+        &mut self,
+        work: PreparedClassicOperationWork,
+    ) -> Result<(), PreparedClassicOperationWork> {
+        if !Arc::ptr_eq(&self.data_notify, &work.table) {
+            return Err(work);
+        }
+        let Some(key) = work.port.local_parts(&self.identity_domain) else {
+            return Err(work);
+        };
+        let Some(ClassicPortSeat::Live { port, accepts, .. }) = self.classic_ports.get_mut(&key)
+        else {
+            return Err(work);
+        };
+        if port != &work.port || accepts.is_some() {
+            return Err(work);
+        }
+        let nominated = work
+            .operations
+            .io
+            .iter()
+            .any(PendingClassicAsyncIo::is_nominated)
+            || work
+                .operations
+                .operations
+                .iter()
+                .any(PendingClassicAsyncAccept::is_nominated);
+        self.installed_classic_accepts += work.operations.operations.len();
+        self.installed_classic_io += work.operations.io.len();
+        *accepts = Some(work.operations);
+        if nominated {
+            self.data_notify.notify_one();
+        }
+        Ok(())
+    }
+
     /// Detach one nominated original source for polling outside table loans.
     /// A dead caller also selects its source for exact cancellation.
     #[doc(hidden)]
@@ -1421,7 +1578,12 @@ impl PortTable {
             return None;
         }
         for seat in self.classic_ports.values_mut() {
-            let ClassicPortSeat::Live { port, accepts, .. } = seat else {
+            let ClassicPortSeat::Live {
+                port,
+                accepts: Some(accepts),
+                ..
+            } = seat
+            else {
                 continue;
             };
             let Some(index) = accepts

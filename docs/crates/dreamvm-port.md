@@ -778,6 +778,12 @@ acceptance plan. The first host attempt precedes timer arming; completion,
 close and cancellation retire that same timer with the original record.
 Current-role input and single/multi-accept timer dispatch are an unfinished
 consumer cut; this custody change does not qualify FDOPEN role replacement.
+The original Live seat can lend the complete operation cohort for a host
+poll, retaining its tokens, timers, reserved capacities and completion
+credits together. Its vacant seat admits no second request cohort. Exact
+Home restoration refuses a withdrawn Port; original child rollback and
+contained retirement then release the detached cohort independently of
+the same Resource close. Current-role input dispatch is not wired yet.
 
 
 The original classic admission reserves an actual unpublished table row and

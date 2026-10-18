@@ -393,7 +393,7 @@ impl PreparedLinkedInetControl {
                 let Some(ClassicPortSeat::Live {
                     port,
                     resource,
-                    accepts,
+                    accepts: Some(accepts),
                 }) = table.classic_ports.get_mut(&self.key)
                 else {
                     return Err(Error::Badarg);
@@ -801,7 +801,7 @@ impl PortTable {
         }
         let Some(ClassicPortSeat::Live {
             port: actual,
-            accepts,
+            accepts: Some(accepts),
             resource,
             ..
         }) = self.classic_ports.get_mut(&key)
@@ -1391,7 +1391,7 @@ impl PortTable {
                 return false;
             };
             let reference = u16::from_be_bytes([*high, *low]);
-            return matches!(self.classic_ports.get(&key), Some(ClassicPortSeat::Live { port: actual, resource, accepts })
+            return matches!(self.classic_ports.get(&key), Some(ClassicPortSeat::Live { port: actual, resource, accepts: Some(accepts) })
                 if actual == port && accepts.io.first().is_some_and(|pending|
                     &pending.port == port && pending.reference == Some(reference) && pending.future.is_some())
                 && resource.tcp_receive_admission_pending());
@@ -1428,7 +1428,7 @@ impl PortTable {
             return match self.classic_ports.get(&key) {
                 Some(ClassicPortSeat::Live {
                     port: actual,
-                    accepts,
+                    accepts: Some(accepts),
                     ..
                 }) if actual == port && accepts.next_reference == reference.wrapping_add(1) => {
                     Ok(true)
@@ -1461,7 +1461,7 @@ impl PortTable {
         let ready = PendingClassicAsyncIo::is_nominated;
         let nominated = self.inet_drivers.values().any(|(_, _, _, pending)| pending.as_ref().is_some_and(&ready))
             || self.classic_ports.values().any(|seat| {
-                matches!(seat, ClassicPortSeat::Live { accepts, .. } if accepts.io.first().is_some_and(&ready))
+                matches!(seat, ClassicPortSeat::Live { accepts: Some(accepts), .. } if accepts.io.first().is_some_and(&ready))
             });
         if !nominated {
             return;
@@ -1484,7 +1484,10 @@ impl PortTable {
             }
         }
         for (key, seat) in &mut self.classic_ports {
-            if let ClassicPortSeat::Live { accepts, .. } = seat
+            if let ClassicPortSeat::Live {
+                accepts: Some(accepts),
+                ..
+            } = seat
                 && accepts.io.first().is_some_and(&ready)
             {
                 cohort.push((
@@ -1584,10 +1587,10 @@ impl PortTable {
                 ClassicPortSeat::Live {
                     port,
                     resource,
-                    accepts: ClassicPortOperations {
+                    accepts: Some(ClassicPortOperations {
                         next_reference,
                         ..Default::default()
-                    },
+                    }),
                 },
             );
             drop(old);
@@ -1632,7 +1635,10 @@ impl PortTable {
         operation: PendingClassicAsyncIo,
     ) {
         if classic {
-            let Some(ClassicPortSeat::Live { accepts, .. }) = self.classic_ports.get_mut(&key)
+            let Some(ClassicPortSeat::Live {
+                accepts: Some(accepts),
+                ..
+            }) = self.classic_ports.get_mut(&key)
             else {
                 unreachable!("poll cannot withdraw the original Port");
             };

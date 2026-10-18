@@ -1220,8 +1220,12 @@ impl PortTable {
                 }))
             || ((self.installed_classic_io != 0 || self.installed_classic_accepts != 0)
                 && self.classic_ports.values().any(|seat| match seat {
-                    ClassicPortSeat::Pending { .. } => false,
-                    ClassicPortSeat::Live { accepts, .. } => {
+                    ClassicPortSeat::Pending { .. }
+                    | ClassicPortSeat::Live { accepts: None, .. } => false,
+                    ClassicPortSeat::Live {
+                        accepts: Some(accepts),
+                        ..
+                    } => {
                         accepts
                             .io
                             .first()

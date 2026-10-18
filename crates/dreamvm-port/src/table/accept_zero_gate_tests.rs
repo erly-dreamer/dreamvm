@@ -203,8 +203,11 @@ fn count(table: &PortTable, expected: usize) {
         .classic_ports
         .values()
         .map(|seat| match seat {
-            ClassicPortSeat::Pending { .. } => 0,
-            ClassicPortSeat::Live { accepts, .. } => accepts.operations.len(),
+            ClassicPortSeat::Pending { .. } | ClassicPortSeat::Live { accepts: None, .. } => 0,
+            ClassicPortSeat::Live {
+                accepts: Some(accepts),
+                ..
+            } => accepts.operations.len(),
         })
         .sum();
     assert_eq!(actual, expected);
@@ -328,7 +331,11 @@ fn installed_accept_count_preserves_refused_preparation_and_caller_cancellation(
         0
     );
     for seat in f.table.classic_ports.values() {
-        if let ClassicPortSeat::Live { accepts, .. } = seat {
+        if let ClassicPortSeat::Live {
+            accepts: Some(accepts),
+            ..
+        } = seat
+        {
             assert_eq!(accepts.reserved.load(Ordering::Acquire), 0);
         }
     }
@@ -400,4 +407,47 @@ fn accepted_deadline_completes_the_original_operation_and_credit() {
     );
     count(&f.table, 0);
     f.close();
+}
+
+#[test]
+fn original_operation_cohort_preserves_requests_through_loan_and_refusal() {
+    let mut f = Fixture::new();
+    let caller = f.caller();
+    f.install(&caller);
+    f.install(&caller);
+    count(&f.table, 2);
+    let mut work = f.table.take_classic_operation_cohort(&f.listener).unwrap();
+    count(&f.table, 0);
+    assert!(f.table.take_classic_async_accept_work().is_none());
+    assert!(f.table.take_classic_operation_cohort(&f.listener).is_none());
+    assert!(
+        f.table
+            .reserve_classic_async_accept_slot(&f.listener)
+            .unwrap()
+            .is_none()
+    );
+    work.poll_host();
+    let mut foreign = PortTable::new(f.table.identity_domain().clone());
+    let work = foreign
+        .restore_classic_operation_cohort(work)
+        .err()
+        .unwrap();
+    assert!(f.table.restore_classic_operation_cohort(work).is_ok());
+    count(&f.table, 2);
+    let work = f.table.take_classic_operation_cohort(&f.listener).unwrap();
+    f.close();
+    let work = f
+        .table
+        .restore_classic_operation_cohort(work)
+        .err()
+        .unwrap();
+    work.retire_after_withdrawal(&mut f.table).unwrap();
+    count(&f.table, 0);
+    assert!(f.table.classic_ports.is_empty());
+    assert_eq!(
+        f.table
+            .pending_port_delivery_credits
+            .load(Ordering::Acquire),
+        0
+    );
 }

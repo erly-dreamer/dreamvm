@@ -830,23 +830,21 @@ impl PortTable {
             let Some(ClassicPortSeat::Live {
                 port,
                 resource,
-                mut accepts,
+                accepts,
             }) = self.classic_ports.remove(&port_id)
             else {
                 unreachable!("selected classic close retains a live seat");
             };
-            {
+            let driver_retirement = accepts.map(|mut accepts| {
                 self.installed_classic_accepts -= accepts.operations.len();
-            }
-            self.close_classic_accept_operations(&port, &mut accepts, &mut accept_sources);
+                self.close_classic_accept_operations(&port, &mut accepts, &mut accept_sources);
+                SelectedPortDriverRetirement::ClassicAccepts(accepts, accept_sources)
+            });
             let live_close_observer =
                 self.drain_monitors_to_downs_canonical(port_id, &port, reason);
             let close_incident = None;
             return SelectedClosedPort {
-                driver_retirement: Some(SelectedPortDriverRetirement::ClassicAccepts(
-                    accepts,
-                    accept_sources,
-                )),
+                driver_retirement,
                 live_close_observer,
                 deferred_os_port: None,
                 callbacks_pending: false,
@@ -1073,21 +1071,16 @@ impl PortTable {
             };
             assert_eq!(actual, port, "shutdown retains the exact full Port");
             let Some(ClassicPortSeat::Live {
-                resource,
-                mut accepts,
-                ..
+                resource, accepts, ..
             }) = self.classic_ports.remove(&key)
             else {
                 unreachable!("same original classic seat");
             };
-            {
+            closed.sources.driver_retirement = accepts.map(|mut accepts| {
                 self.installed_classic_accepts -= accepts.operations.len();
-            }
-            self.close_classic_accept_operations(port, &mut accepts, &mut accept_sources);
-            closed.sources.driver_retirement = Some(SelectedPortDriverRetirement::ClassicAccepts(
-                accepts,
-                accept_sources,
-            ));
+                self.close_classic_accept_operations(port, &mut accepts, &mut accept_sources);
+                SelectedPortDriverRetirement::ClassicAccepts(accepts, accept_sources)
+            });
             closed.sources.classic_resource = Some(resource);
         }
         closed.sources.port_data = self.port_data.remove(&key);
