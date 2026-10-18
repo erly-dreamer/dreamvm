@@ -32,8 +32,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             },
         }
 
-        let defaults = self.context.state.spawn_defaults().get();
-        let heap = heap_scope.observation();
         let mut force_yield = false;
         let (prior, prepared) = match flag {
             dreamvm_process::SelectedProcessFlag::Scheduler(binding) => {
@@ -152,6 +150,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 )
             }
             dreamvm_process::SelectedProcessFlag::MinHeapSize(requested) => {
+                let defaults = self.context.state.spawn_defaults().get();
                 let requested = requested.max(defaults.min_heap_size);
                 let value = dreamvm_gc::heap_sizes_slice()
                     .iter()
@@ -169,13 +168,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     ),
                 )
             }
-            dreamvm_process::SelectedProcessFlag::FullsweepAfter(value) => (
-                Prior::Unsigned(heap.max_minor_gcs as u64),
-                PreparedSelectedProcessFlag::Plain(
-                    dreamvm_process::SelectedProcessFlag::FullsweepAfter(value),
-                ),
-            ),
+            dreamvm_process::SelectedProcessFlag::FullsweepAfter(value) => {
+                let heap = heap_scope.observation();
+                (
+                    Prior::Unsigned(heap.max_minor_gcs as u64),
+                    PreparedSelectedProcessFlag::Plain(
+                        dreamvm_process::SelectedProcessFlag::FullsweepAfter(value),
+                    ),
+                )
+            }
             dreamvm_process::SelectedProcessFlag::MinBinVheapSize(requested) => {
+                let defaults = self.context.state.spawn_defaults().get();
+                let heap = heap_scope.observation();
                 let value = dreamvm_gc::next_bin_vheap_size_with_floor(
                     requested,
                     defaults.min_bin_vheap_size,
@@ -193,6 +197,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 error_logger,
                 include_shared_binaries,
             } => {
+                let defaults = self.context.state.spawn_defaults().get();
                 if size.is_some_and(|size| size < self.process().flags.min_heap_size) {
                     return Ok((
                         ResidentStatelessBifStagedTerminal::Exception {
