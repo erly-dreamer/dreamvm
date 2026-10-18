@@ -11,17 +11,12 @@ description = "DREAM's BEAM bytecode interpreter and scheduler handoff layer"
 binary-match-admission-consumer = []
 # Fixed real-BEAM map-update consumer, independent of the measured candidate.
 map-update-effective-operands-consumer = []
-# Private fixed-work real-BEAM workload for the boolean-guard short-circuit.
-# This consumer is independent of the candidate toggle.
+# Private fixed-work real-BEAM workload for ordinary is_boolean dispatch.
 boolean-guard-short-circuit-consumer = []
-# Measured direct-Interp candidate: skip the false-name probe after a true match.
-boolean-guard-short-circuit = []
 # Private fixed-work real-ETS consumer for selected match-spec And/Or evaluation.
 selected-call-trace-and-or-bench = []
 # Private owning-Harness consumer for the stacktrace-cap comparison.
 resident-stacktrace-capture-bench = []
-# Private direct-Interp candidate for selected ETF fun environment projection.
-selected-etf-fun-env-index = []
 # Shared owning-Harness consumer for real closure term_to_binary work.
 selected-etf-fun-env-index-consumer = []
 # Private consumer wiring for the owning backend's scoped term component.
