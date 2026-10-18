@@ -234,6 +234,8 @@ jobs:
             execution_word::region_set::storage::tests::b5_lifecycle::b5_minor_keeps_old_cold_objects_but_collects_a_fresh_import_after_growth
             execution_word::region_set::storage::tests::b5_lifecycle::b5_minor_preserves_survivor_age_after_compacting_a_dead_prefix_object
             execution_word::region_set::storage::tests::b5_lifecycle::b5_minor_refusal_preserves_original_survivor_and_cold_ages
+            execution_word::region_set::storage::tests::term_builder::lexical_peer_message_copy_uses_repeated_edges_and_strict_fit
+            execution_word::region_set::storage::tests::term_builder::lexical_peer_message_copy_refuses_flattened_overflow_without_mutation
             execution_word::region_set::storage::tests::b5_families::b5_miri_fragment_copy_alias_numeric_identity_record_rollback_and_retirement
             execution_word::region_set::storage::tests::b5_families::b5_miri_fragment_binary_copy_alias_fault_relocation_and_retirement
             execution_word::region_set::storage::tests::b5_families::b5_miri_fragment_resource_copy_alias_fault_relocation_and_retirement

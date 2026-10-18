@@ -665,7 +665,7 @@ fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
         if outputs.len() == 2 {
             assert_ne!(outputs[0], outputs[1]);
         }
-        for output in outputs {
+        for output in outputs.iter().copied() {
             let mut left = ExecutionWord::nil();
             let mut right = ExecutionWord::nil();
             assert!(
@@ -702,7 +702,34 @@ fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
             before.base_address
         );
         assert_eq!(owner_projection_state(&sender), source_before);
-        receiver.close();
+        let grown = receiver
+            .grow_stopped(
+                outputs,
+                B5Growth {
+                    young_capacity: 256,
+                    old_capacity: 0,
+                    cold_capacity: 0,
+                },
+            )
+            .ok()
+            .expect("physical growth preserves every incoming object class");
+        assert_eq!(
+            grown.owner.heap_word_observation().young_fragment_words,
+            expected_fragment
+        );
+        assert_eq!(grown.owner.heap_word_observation().young_survivor_words, 0);
+        let collected = grown
+            .owner
+            .collect_stopped_for(&domain.lease, grown.roots, B5CollectionMode::Full, None)
+            .ok()
+            .expect("actual collection consumes fragment placement once");
+        let after = collected.owner.heap_word_observation();
+        assert_eq!(after.young_words, copied_words);
+        assert_eq!(after.young_fragment_words, 0);
+        assert_eq!(after.young_survivor_words, copied_words);
+        assert_eq!(after.old_words, 0);
+        assert_eq!(owner_projection_state(&sender), source_before);
+        collected.owner.close();
     }
     let mut receiver = build(32);
     let before = owner_projection_state(&receiver);

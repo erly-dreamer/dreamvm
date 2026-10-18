@@ -889,12 +889,16 @@ with pinned OTP after the Full allocation-cap transition. Deferred Full
 growth, compatibility with OTP's selected frame reserve, complete cold and
 literal occupancy, shared map/global binary shells, arithmetic heap-fragment
 placement and ordinary-builder capacity freshness remain unfinished.
-Unread on-heap message imports currently consume contiguous-young pressure
-even when OTP leaves their copied words in message fragments. Early Minor
-collections can create an old block and make a later explicit Full kill a
-parked mailbox that OTP keeps alive. The original incoming allocation needs
-its placement retained through physical relocation and its first actual GC;
-current mailbox membership cannot recover that fact.
+Original receiver-authored message birth retains heap or fragment placement
+through physical relocation until the first actual collection consumes it.
+Qualified direct messages use their complete copied quantity for strict
+free-space admission independently of the physical B5 tail. The original
+unread-list mailbox control agrees with
+pinned OTP without subtracting current mailbox membership from contiguous
+capacity. Direct nonliteral cons and nonempty-tuple messages publish repeated
+objects rather than merely charging a flattened quantity. Complete imported
+message-purpose copying, cold and literal fit, off-heap lifetime and the
+physical cold-pressure gate remain unfinished.
 Max-heap refusal currently
 follows completed collection; OTP instead rejects the first over-limit phase
 before completing it, emits no GC-end trace and does not count a completed
