@@ -424,7 +424,7 @@ async fn admit_inbound_name_monitors(
     let atom_table = Arc::new(AtomTable::new(1024));
     let records = inbound_monitor_records(ids, population, duplicates);
     let name = Atom::known("selected_inbound_worker");
-    let target = DistMonitorTarget::Name {
+    let wire_target = DistMonitorTarget::Name {
         node: Atom::known("fanout_server@127.0.0.1"),
         name: name.clone(),
     };
@@ -432,7 +432,7 @@ async fn admit_inbound_name_monitors(
         sender
             .send_monitor_p(
                 &DreamPid::external(watcher.clone()),
-                &target,
+                &wire_target,
                 DreamRef::external(reference.clone()),
             )
             .await
