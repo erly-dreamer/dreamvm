@@ -218,6 +218,7 @@ fn birth(scheduler: &mut crate::Scheduler, controller: &DreamPid, tcp: bool) -> 
             ready.resource(),
             &route,
             ready.backend_override(),
+            ready.tcp_runtime(),
         )
         .unwrap();
     let locator = scheduler

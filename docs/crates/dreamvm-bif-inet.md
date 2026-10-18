@@ -36,6 +36,10 @@ framing and terminal consumer. The same pending publication owns the lender's
 existing buffer until completion. Canonical channel installation and bank
 eligibility still need the complete producer/consumer join; this preparation
 does not qualify active token delivery or closure.
+Input preparation preserves the original closed-versus-capacity distinction:
+an inaccessible Resource returns closed, while only buffer reservation raises
+SystemLimit. Scalar mode queries do not clone channel capabilities. The lender
+also retains the original request or birth runtime for later bank polling.
 Unchanged exclusive owned sockets retain
 their direct registration. Its role transitions use the same role mutex, with
 role before selection and no guard across suspension. A new Listening ACCEPT resets a

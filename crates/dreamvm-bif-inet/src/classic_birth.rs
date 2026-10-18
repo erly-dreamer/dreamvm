@@ -244,8 +244,7 @@ impl ClassicTcpAcceptRequest {
     /// # Errors
     /// Returns the original backing or allocation refusal before host input.
     pub fn prepare_input(&self) -> Result<crate::ClassicTcpInput, ClassicBirthFailure> {
-        crate::ClassicTcpInput::prepare(self.listener.clone())
-            .map_err(|()| ClassicBirthFailure::Raise(ExceptionSpec::SystemLimit))
+        crate::ClassicTcpInput::prepare(self.listener.clone(), self.context.handle.clone())
     }
 
     /// Build the original accepted child after current-role input succeeds.
@@ -344,6 +343,15 @@ impl PreparedClassicBirth {
     pub fn backend_override(&self) -> Option<ClassicTcpFamily> {
         self.backend_override
     }
+    /// Borrow the original TCP host runtime before canonical input admission.
+    #[doc(hidden)]
+    pub fn tcp_runtime(&self) -> Option<&tokio::runtime::Handle> {
+        match &self.prepared {
+            PreparedBirth::Tcp(ready) => ready.runtime(),
+            PreparedBirth::Udp(_) => None,
+        }
+    }
+
     /// Borrow the same allocation that the canonical port seat will retain.
     ///
     /// # Panics

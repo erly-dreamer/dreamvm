@@ -783,6 +783,14 @@ admissions until capacity is available. The public count excludes reservations.
 
 ## Canonical classic publication custody
 
+TCP birth qualification stages one original input lender and wake in the
+same dormant operation bank before Live publication. It retains the exact
+prepared Resource and admitted runtime. Capacity refusal returns Storage and
+retries the same completed birth, preserving its resource and host result;
+identity and closed-source failures retain their existing terminal boundary.
+Canonical active channel installation, complete bank eligibility and linked
+setup promotion are still unfinished consumer joins.
+
 The original async ACCEPT record owns its deadline separately from the host
 acceptance plan. The first host attempt precedes timer arming; completion,
 close and cancellation retire that same timer with the original record.

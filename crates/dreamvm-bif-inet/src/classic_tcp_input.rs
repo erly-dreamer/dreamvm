@@ -58,6 +58,7 @@ pub enum ClassicTcpActiveOutcome {
 #[doc(hidden)]
 pub struct ClassicTcpInput {
     resource: dreamvm_resources::Resource<crate::resource::SocketState>,
+    runtime: tokio::runtime::Handle,
     inner: SocketInner,
     // Withdraw the selection before lending the actual half to another owner.
     selection: Option<ClassicReadSelection>,
@@ -70,17 +71,21 @@ pub struct ClassicTcpInput {
 impl ClassicTcpInput {
     pub(crate) fn prepare(
         resource: dreamvm_resources::Resource<crate::resource::SocketState>,
-    ) -> Result<Self, ()> {
+        runtime: tokio::runtime::Handle,
+    ) -> Result<Self, crate::ClassicBirthFailure> {
         let inner = resource
             .with_value(crate::resource::SocketState::clone_inner)
-            .map_err(|_| ())?;
+            .map_err(|_| crate::ClassicBirthFailure::Error(erly_symbols::Atom::known("closed")))?;
         let mut buffer = Vec::new();
-        buffer.try_reserve_exact(4096).map_err(|_| ())?;
+        buffer.try_reserve_exact(4096).map_err(|_| {
+            crate::ClassicBirthFailure::Raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
+        })?;
         buffer.resize(4096, 0);
         let half = Some(InputHalf::acquire(&inner));
         let stopped = Box::pin(inner.shutdown.clone().notified_owned());
         Ok(Self {
             resource,
+            runtime,
             inner,
             selection: None,
             half,
@@ -88,6 +93,11 @@ impl ClassicTcpInput {
             buffer,
             active_publication: None,
         })
+    }
+
+    /// Borrow the actual runtime admitted with this original input source.
+    pub fn runtime(&self) -> &tokio::runtime::Handle {
+        &self.runtime
     }
 
     /// Read the current role from the same descriptor owner used by input.
@@ -289,23 +299,32 @@ impl ClassicPortResource {
     /// Its bank must exclude a second input lender before construction.
     ///
     /// # Errors
-    /// Refuses allocation, closed backing or a non-TCP original resource.
+    /// Returns None for a non-TCP original resource.
+    ///
+    /// # Errors
+    /// Returns Error(closed) for inaccessible backing and raises SystemLimit
+    /// only when the original input buffer cannot be reserved.
+    ///
+    /// # Panics
+    /// Panics if a TCP caller omits its original admitted host runtime.
     #[doc(hidden)]
-    #[allow(
-        clippy::result_unit_err,
-        reason = "refusal leaves the original Port bank unchanged"
-    )]
-    pub fn prepare_current_tcp_input(&self) -> Result<ClassicTcpInput, ()> {
+    pub fn prepare_current_tcp_input(
+        &self,
+        runtime: Option<tokio::runtime::Handle>,
+    ) -> Result<Option<ClassicTcpInput>, crate::ClassicBirthFailure> {
         let ClassicResource::Connected(resource) = self.original_resource() else {
-            return Err(());
+            return Ok(None);
         };
         let inner = resource
             .with_value(|state| state.clone_inner())
-            .map_err(|_| ())?;
+            .map_err(|_| crate::ClassicBirthFailure::Error(erly_symbols::Atom::known("closed")))?;
         if inner.closed.load(Ordering::Acquire) {
-            return Err(());
+            return Err(crate::ClassicBirthFailure::Error(
+                erly_symbols::Atom::known("closed"),
+            ));
         }
-        ClassicTcpInput::prepare(resource.clone())
+        let runtime = runtime.expect("original TCP preparation retains its admitted runtime");
+        ClassicTcpInput::prepare(resource.clone(), runtime).map(Some)
     }
 }
 
@@ -343,8 +362,11 @@ mod tests {
         )
         .unwrap();
         let inner = state.clone_inner();
-        let mut source =
-            ClassicTcpInput::prepare(dreamvm_resources::Resource::new_unregistered(state)).unwrap();
+        let mut source = ClassicTcpInput::prepare(
+            dreamvm_resources::Resource::new_unregistered(state),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
         assert_eq!(source.admit_accept().unwrap(), TcpRole::Listening);
         assert_eq!(source.current_role(), TcpRole::Accepting);
         assert!(source.admission_pending());
@@ -422,9 +444,11 @@ mod tests {
             } else {
                 None
             };
-            let mut source =
-                ClassicTcpInput::prepare(dreamvm_resources::Resource::new_unregistered(state))
-                    .unwrap();
+            let mut source = ClassicTcpInput::prepare(
+                dreamvm_resources::Resource::new_unregistered(state),
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap();
             assert_eq!(source.admit_accept().unwrap(), TcpRole::Listening);
             if phase != 0 {
                 assert!(

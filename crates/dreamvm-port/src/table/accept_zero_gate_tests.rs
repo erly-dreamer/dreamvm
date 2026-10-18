@@ -151,6 +151,7 @@ impl Fixture {
                 ready.resource(),
                 &route,
                 ready.backend_override(),
+                ready.tcp_runtime(),
             )
             .unwrap();
         let locator = table.prepared_classic_port_locator(&admission).unwrap();

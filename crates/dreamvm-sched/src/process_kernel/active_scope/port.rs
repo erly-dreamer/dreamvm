@@ -1615,15 +1615,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         else {
             return RunningResidentMaterialization::Retry(pending);
         };
-        if table
-            .prepare_classic_port_resource(
-                admission,
-                prepared.resource(),
-                route,
-                prepared.backend_override(),
-            )
-            .is_err()
-        {
+        if let Err(error) = table.prepare_classic_port_resource(
+            admission,
+            prepared.resource(),
+            route,
+            prepared.backend_override(),
+            prepared.tcp_runtime(),
+        ) {
+            if error == dreamvm_port::PortIdentityError::Storage {
+                return RunningResidentMaterialization::Retry(pending);
+            }
             task.pending_resident_materialization.set(Some(
                 crate::task::PendingResidentMaterialization::ClassicBirth(pending),
             ));

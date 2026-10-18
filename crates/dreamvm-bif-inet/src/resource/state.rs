@@ -240,7 +240,6 @@ pub(crate) struct ClassicActiveDelivery {
     pub(crate) waker: dreamvm_resources::socket_delivery::SocketDeliveryWaker,
 }
 
-#[derive(Clone)]
 enum ActiveOwner {
     // Before read admission, this allocation owns the descriptor's active
     // intent. After admission, the original delivery row owns its mode.
@@ -546,17 +545,17 @@ impl SocketState {
         &self,
         registered: impl FnOnce(u64) -> Option<dreamvm_resources::socket_delivery::ActiveMode>,
     ) -> dreamvm_resources::socket_delivery::ActiveMode {
-        let owner = self
-            .active_owner
-            .lock()
-            .expect("active owner mutex poisoned")
-            .clone();
-        match owner {
-            ActiveOwner::Unregistered(mode) => mode,
-            ActiveOwner::Registered { id, .. } => {
-                registered(id).unwrap_or(dreamvm_resources::socket_delivery::ActiveMode::Passive)
+        let registration = {
+            let owner = self
+                .active_owner
+                .lock()
+                .expect("active owner mutex poisoned");
+            match &*owner {
+                ActiveOwner::Unregistered(mode) => return *mode,
+                ActiveOwner::Registered { id, .. } => *id,
             }
-        }
+        };
+        registered(registration).unwrap_or(dreamvm_resources::socket_delivery::ActiveMode::Passive)
     }
 
     pub(crate) fn set_unregistered_active(

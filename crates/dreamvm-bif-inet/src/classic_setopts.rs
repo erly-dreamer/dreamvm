@@ -708,7 +708,9 @@ mod active_callback_tests {
             let inner = state.clone_inner();
             let socket = dreamvm_resources::Resource::new_unregistered(state);
             let resource = socket.as_resource_ref();
-            let mut input = crate::ClassicTcpInput::prepare(socket.clone()).unwrap();
+            let mut input =
+                crate::ClassicTcpInput::prepare(socket.clone(), tokio::runtime::Handle::current())
+                    .unwrap();
             input.admit_accept().unwrap();
             assert!(
                 std::future::poll_fn(|cx| Poll::Ready(input.poll_input(cx).is_pending())).await

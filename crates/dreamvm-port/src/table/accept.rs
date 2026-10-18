@@ -176,6 +176,7 @@ impl PendingClassicAsyncAccept {
                 &resource,
                 &self.route,
                 backend,
+                Some(&self.runtime),
             )?;
         }
         Ok(())
@@ -1146,6 +1147,7 @@ impl PortTable {
         resource: &dreamvm_term::ResourceRef,
         route: &dreamvm_bif_inet::ClassicBirthRegistry,
         backend_override: Option<dreamvm_bif_inet::ClassicTcpFamily>,
+        runtime: Option<&tokio::runtime::Handle>,
     ) -> Result<(), PortIdentityError> {
         self.classic_admission_key(admission)?;
         if let Some(staged) = &admission.staged_resource {
@@ -1180,6 +1182,25 @@ impl PortTable {
                 |family| Some(family.backend_module()),
             )
             .ok_or(PortIdentityError::NonLocalPort)?;
+        let input = classic
+            .prepare_current_tcp_input(runtime.cloned())
+            .map_err(|failure| match failure {
+                // This input preparation raises only for its buffer capacity.
+                dreamvm_bif_inet::ClassicBirthFailure::Raise(_) => PortIdentityError::Storage,
+                dreamvm_bif_inet::ClassicBirthFailure::Error(_) => PortIdentityError::NonLocalPort,
+            })?;
+        if let Some(input) = input {
+            let operations = admission.accepts.as_mut().expect("original dormant bank");
+            assert!(
+                operations.tcp_input.is_none(),
+                "one original input before publication"
+            );
+            operations.tcp_input = Some(input);
+            operations.tcp_wake = Some(Arc::new(ClassicAsyncAcceptWake {
+                nominated: std::sync::atomic::AtomicBool::new(true),
+                notify: Arc::clone(&self.data_notify),
+            }));
+        }
         admission.staged_backend_data =
             Some(OwnedTerm::portable_atom(erly_symbols::Atom::known(backend)));
         admission.staged_resource = Some(classic);

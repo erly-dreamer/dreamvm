@@ -587,6 +587,12 @@ enum ClassicTcpBirthResult {
 }
 
 impl ClassicTcpBirthReady {
+    pub(crate) fn runtime(&self) -> Option<&tokio::runtime::Handle> {
+        match &self.0 {
+            ClassicTcpBirthResult::Connected(prepared) => Some(&prepared.handle),
+            _ => None,
+        }
+    }
     pub(crate) fn resource(&self) -> Option<&dreamvm_term::ResourceRef> {
         match &self.0 {
             ClassicTcpBirthResult::Connected(value) => Some(&value.socket),
