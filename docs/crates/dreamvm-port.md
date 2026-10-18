@@ -31,7 +31,11 @@ original reference, lifecycle and completion credit into the existing TCP
 receive terminal carrier. Active input leaves that token intact. Native
 Resource and datagram receive providers retain their separate actual owners.
 
-Full role-dependent timeout/caller-exit/close dispatch, active first-selection
+Close dispatch reads the same current input role. Open and Listening leave
+old ACCEPT tokens unanswered, and Connected does not reply to its retained
+multi-accept list. Suppressed receipts and unused child admissions retire
+through the withdrawn original bank rather than entering the reply FIFO.
+Full role-dependent timeout/caller-exit dispatch, active first-selection
 admission and output role gating remain unfinished. The new passive bank
 consumer still requires the original full lifecycle differential. This
 checkpoint does not qualify the complete FDOPEN role boundary.

@@ -1621,21 +1621,44 @@ impl PortTable {
         Ok(sources)
     }
 
-    // OTP tcp_close_check replies closed only to still-pending accepts. Already
-    // completed delivery sources keep their original result and FIFO position.
+    // OTP tcp_close_check dispatches pending replies by the current role.
+    // Completed sources keep their original result and FIFO position.
     pub(super) fn close_classic_accept_operations(
         &mut self,
         listener: &DreamPort,
         accepts: &mut ClassicPortOperations,
         sources: &mut Vec<ClassicAsyncAcceptState>,
     ) {
-        accepts.retired_io = self.close_linked_async_io(accepts.io.pop());
+        use dreamvm_bif_inet::TcpRole;
+        let role = accepts.tcp_input.as_ref().map(|input| input.current_role());
+        if role.is_none_or(|role| matches!(role, TcpRole::Connecting | TcpRole::Connected)) {
+            accepts.retired_io = self.close_linked_async_io(accepts.io.pop());
+        } else {
+            // The original token is not answered in Open/Listening. Leave its
+            // receipt in this withdrawn cohort for off-loan retirement.
+            self.installed_classic_io -= accepts.io.len();
+        }
         let mut index = 0;
         while index < accepts.operations.len() {
             if !accepts.operations[index].caller_is_live() {
                 accepts.operations[index]
                     .rollback(self)
                     .expect("closing caller cancels original child");
+                index += 1;
+                continue;
+            }
+            let operation = &mut accepts.operations[index];
+            let replies = role.is_none_or(|role| match role {
+                TcpRole::Accepting | TcpRole::Connecting | TcpRole::Connected => {
+                    operation.queue == ClassicAcceptQueue::Single
+                }
+                TcpRole::MultiAccepting => operation.queue == ClassicAcceptQueue::Multi,
+                TcpRole::Open | TcpRole::Listening => false,
+            });
+            if !operation.is_complete() && !replies {
+                operation
+                    .rollback(self)
+                    .expect("unanswered close retires original child admission");
                 index += 1;
                 continue;
             }
