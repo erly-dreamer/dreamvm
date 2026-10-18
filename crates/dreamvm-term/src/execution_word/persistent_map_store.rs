@@ -17077,16 +17077,6 @@ impl PersistentMapStore {
         key: PersistentRoot,
         value: PersistentRoot,
     ) -> Result<(Self, bool), PersistentMapMutationError> {
-        // A lookup capability is not a newly detached write input, even when
-        // its old table versions have retired. Keep its original source on
-        // refusal rather than turning that binding into a key or new value.
-        if key.is_persistent_term_value() || value.is_persistent_term_value() {
-            return Err(PersistentMapMutationError {
-                cause: PersistentMapRejection::AliasedIndependentCohorts,
-                key,
-                value,
-            });
-        }
         self.scope(&self.vm)
             .expect("a Store accepts its own VM domain")
             .put(key, value)
@@ -17105,16 +17095,6 @@ impl PersistentMapStore {
         key: PersistentRoot,
         value: PersistentRoot,
     ) -> Result<(Self, bool), PersistentMapMutationError> {
-        // A lookup capability is not a newly detached write input, even when
-        // its old table versions have retired. Keep its original source on
-        // refusal rather than turning that binding into a key or new value.
-        if key.is_persistent_term_value() || value.is_persistent_term_value() {
-            return Err(PersistentMapMutationError {
-                cause: PersistentMapRejection::AliasedIndependentCohorts,
-                key,
-                value,
-            });
-        }
         let ownership = match persistent_term_cohort_policy(&key, &value) {
             Ok(ownership) => ownership,
             Err(cause) => return Err(PersistentMapMutationError { cause, key, value }),

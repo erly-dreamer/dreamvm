@@ -630,9 +630,12 @@ impl ResidentPersistentTermStoreVersion {
         cohort: OwnedTermCohort,
     ) -> Result<ResidentPersistentTermMutation, ResidentPersistentTermCohortMutationFailure> {
         let (key, value, storage) = persistent_term_cohort_pair(cohort)?;
-        let key = owned_into_root(key);
-        let value = owned_value_into_root(value);
-        match self.store.persistent_term_cohort_value_equals(&key, &value) {
+        let comparison = {
+            let key = key.clone_persistent_root_for_semantics();
+            let value = value.clone_persistent_root_for_semantics();
+            self.store.persistent_term_cohort_value_equals(&key, &value)
+        };
+        match comparison {
             Ok(Some(true)) => {
                 drop((key, value));
                 Ok(ResidentPersistentTermMutation {
@@ -640,14 +643,23 @@ impl ResidentPersistentTermStoreVersion {
                     outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
                 })
             }
-            Ok(Some(false) | None) => match self.store.persistent_term_put_cohort(key, value) {
-                Ok((store, _changed)) => Ok(ResidentPersistentTermMutation {
-                    version: Some(Self { store }),
-                    outcome: ResidentPersistentTermPutNewOutcome::Inserted,
-                }),
-                Err(failure) => Err(cohort_mutation_failure(failure, storage)),
-            },
-            Err(rejection) => Err(cohort_roots_failure(key, value, storage, rejection)),
+            Ok(Some(false) | None) => {
+                let (key, value) = match detached_mutation_inputs(key, value) {
+                    Ok(pair) => pair,
+                    Err(failure) => {
+                        let (key, value, rejection) = failure.into_parts();
+                        return Err(cohort_owners_failure(key, value, storage, rejection));
+                    }
+                };
+                match self.store.persistent_term_put_cohort(key, value) {
+                    Ok((store, _changed)) => Ok(ResidentPersistentTermMutation {
+                        version: Some(Self { store }),
+                        outcome: ResidentPersistentTermPutNewOutcome::Inserted,
+                    }),
+                    Err(failure) => Err(cohort_mutation_failure(failure, storage)),
+                }
+            }
+            Err(rejection) => Err(cohort_owners_failure(key, value, storage, rejection.into())),
         }
     }
 
@@ -668,9 +680,12 @@ impl ResidentPersistentTermStoreVersion {
         key: OwnedTerm,
         value: OwnedTerm,
     ) -> Result<ResidentPersistentTermMutation, ResidentPersistentTermMutationFailure> {
-        let key = owned_into_root(key);
-        let value = owned_value_into_root(value);
-        match self.store.persistent_term_value_equals(&key, &value) {
+        let comparison = {
+            let key = key.clone_persistent_root_for_semantics();
+            let value = value.clone_persistent_root_for_semantics();
+            self.store.persistent_term_value_equals(&key, &value)
+        };
+        match comparison {
             Ok(Some(true)) => {
                 drop((key, value));
                 Ok(ResidentPersistentTermMutation {
@@ -678,16 +693,19 @@ impl ResidentPersistentTermStoreVersion {
                     outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
                 })
             }
-            Ok(Some(false) | None) => match self.store.persistent_term_put(key, value) {
-                Ok((store, _changed)) => Ok(ResidentPersistentTermMutation {
-                    version: Some(Self { store }),
-                    outcome: ResidentPersistentTermPutNewOutcome::Inserted,
-                }),
-                Err(failure) => Err(mutation_failure(failure)),
-            },
+            Ok(Some(false) | None) => {
+                let (key, value) = detached_mutation_inputs(key, value)?;
+                match self.store.persistent_term_put(key, value) {
+                    Ok((store, _changed)) => Ok(ResidentPersistentTermMutation {
+                        version: Some(Self { store }),
+                        outcome: ResidentPersistentTermPutNewOutcome::Inserted,
+                    }),
+                    Err(failure) => Err(mutation_failure(failure)),
+                }
+            }
             Err(rejection) => Err(ResidentPersistentTermMutationFailure {
-                key: root_into_owned(key),
-                value: root_into_owned(value),
+                key,
+                value,
                 rejection: rejection.into(),
             }),
         }
@@ -704,9 +722,12 @@ impl ResidentPersistentTermStoreVersion {
         key: OwnedTerm,
         value: OwnedTerm,
     ) -> Result<ResidentPersistentTermMutation, ResidentPersistentTermMutationFailure> {
-        let key = owned_into_root(key);
-        let value = owned_value_into_root(value);
-        match self.store.persistent_term_value_equals(&key, &value) {
+        let comparison = {
+            let key = key.clone_persistent_root_for_semantics();
+            let value = value.clone_persistent_root_for_semantics();
+            self.store.persistent_term_value_equals(&key, &value)
+        };
+        match comparison {
             Ok(Some(true)) => {
                 drop((key, value));
                 Ok(ResidentPersistentTermMutation {
@@ -721,16 +742,19 @@ impl ResidentPersistentTermStoreVersion {
                     outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentDifferent,
                 })
             }
-            Ok(None) => match self.store.persistent_term_put(key, value) {
-                Ok((store, _changed)) => Ok(ResidentPersistentTermMutation {
-                    version: Some(Self { store }),
-                    outcome: ResidentPersistentTermPutNewOutcome::Inserted,
-                }),
-                Err(failure) => Err(mutation_failure(failure)),
-            },
+            Ok(None) => {
+                let (key, value) = detached_mutation_inputs(key, value)?;
+                match self.store.persistent_term_put(key, value) {
+                    Ok((store, _changed)) => Ok(ResidentPersistentTermMutation {
+                        version: Some(Self { store }),
+                        outcome: ResidentPersistentTermPutNewOutcome::Inserted,
+                    }),
+                    Err(failure) => Err(mutation_failure(failure)),
+                }
+            }
             Err(rejection) => Err(ResidentPersistentTermMutationFailure {
-                key: root_into_owned(key),
-                value: root_into_owned(value),
+                key,
+                value,
                 rejection: rejection.into(),
             }),
         }
@@ -753,9 +777,12 @@ impl ResidentPersistentTermStoreVersion {
         cohort: OwnedTermCohort,
     ) -> Result<ResidentPersistentTermMutation, ResidentPersistentTermCohortMutationFailure> {
         let (key, value, storage) = persistent_term_cohort_pair(cohort)?;
-        let key = owned_into_root(key);
-        let value = owned_value_into_root(value);
-        match self.store.persistent_term_cohort_value_equals(&key, &value) {
+        let comparison = {
+            let key = key.clone_persistent_root_for_semantics();
+            let value = value.clone_persistent_root_for_semantics();
+            self.store.persistent_term_cohort_value_equals(&key, &value)
+        };
+        match comparison {
             Ok(Some(true)) => {
                 drop((key, value));
                 Ok(ResidentPersistentTermMutation {
@@ -770,14 +797,23 @@ impl ResidentPersistentTermStoreVersion {
                     outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentDifferent,
                 })
             }
-            Ok(None) => match self.store.persistent_term_put_cohort(key, value) {
-                Ok((store, _changed)) => Ok(ResidentPersistentTermMutation {
-                    version: Some(Self { store }),
-                    outcome: ResidentPersistentTermPutNewOutcome::Inserted,
-                }),
-                Err(failure) => Err(cohort_mutation_failure(failure, storage)),
-            },
-            Err(rejection) => Err(cohort_roots_failure(key, value, storage, rejection)),
+            Ok(None) => {
+                let (key, value) = match detached_mutation_inputs(key, value) {
+                    Ok(pair) => pair,
+                    Err(failure) => {
+                        let (key, value, rejection) = failure.into_parts();
+                        return Err(cohort_owners_failure(key, value, storage, rejection));
+                    }
+                };
+                match self.store.persistent_term_put_cohort(key, value) {
+                    Ok((store, _changed)) => Ok(ResidentPersistentTermMutation {
+                        version: Some(Self { store }),
+                        outcome: ResidentPersistentTermPutNewOutcome::Inserted,
+                    }),
+                    Err(failure) => Err(cohort_mutation_failure(failure, storage)),
+                }
+            }
+            Err(rejection) => Err(cohort_owners_failure(key, value, storage, rejection.into())),
         }
     }
 
@@ -858,9 +894,37 @@ fn owned_value_into_root(owned: OwnedTerm) -> PersistentRoot {
     match owned.storage {
         OwnedTermStorage::Inline(immediate) => PersistentRoot::inline(immediate),
         OwnedTermStorage::FragmentRoot(root) => PersistentRoot::from_persistent_term_value(root),
-        OwnedTermStorage::PersistentTermValue(source) => {
-            PersistentRoot::from_persistent_term_source(source)
+        OwnedTermStorage::PersistentTermValue(_) => {
+            unreachable!("new table sources require the original detached write role")
         }
+    }
+}
+
+fn detached_mutation_inputs(
+    key: OwnedTerm,
+    value: OwnedTerm,
+) -> Result<(PersistentRoot, PersistentRoot), ResidentPersistentTermMutationFailure> {
+    if matches!(&key.storage, OwnedTermStorage::PersistentTermValue(_))
+        || matches!(&value.storage, OwnedTermStorage::PersistentTermValue(_))
+    {
+        return Err(ResidentPersistentTermMutationFailure {
+            key,
+            value,
+            rejection: ResidentPersistentTermRejection::Invariant,
+        });
+    }
+    Ok((owned_into_root(key), owned_value_into_root(value)))
+}
+
+// A fresh candidate source has never been returned by a lookup or published
+// in a table version. Restore its ordinary detached input role on refusal.
+fn unpublished_input_into_owned(root: PersistentRoot) -> OwnedTerm {
+    let owned = root_into_owned(root);
+    match owned.storage {
+        OwnedTermStorage::PersistentTermValue(source) => OwnedTerm {
+            storage: OwnedTermStorage::FragmentRoot(source.root.clone()),
+        },
+        storage => OwnedTerm { storage },
     }
 }
 
@@ -880,20 +944,17 @@ fn persistent_term_cohort_pair(
     Ok((key, value, storage))
 }
 
-fn cohort_roots_failure(
-    key: PersistentRoot,
-    value: PersistentRoot,
+fn cohort_owners_failure(
+    key: OwnedTerm,
+    value: OwnedTerm,
     mut storage: Vec<OwnedTerm>,
-    rejection: PersistentMapRejection,
+    rejection: ResidentPersistentTermRejection,
 ) -> ResidentPersistentTermCohortMutationFailure {
-    storage.push(root_into_owned(key));
-    storage.push(root_into_owned(value));
+    storage.push(key);
+    storage.push(value);
     let cohort = OwnedTermCohort::from_preallocated(storage)
         .expect("a rejected persistent-term pair retains its exact cohort backing");
-    ResidentPersistentTermCohortMutationFailure {
-        cohort,
-        rejection: rejection.into(),
-    }
+    ResidentPersistentTermCohortMutationFailure { cohort, rejection }
 }
 
 fn root_into_owned(root: PersistentRoot) -> OwnedTerm {
@@ -904,8 +965,8 @@ fn root_into_owned(root: PersistentRoot) -> OwnedTerm {
 fn mutation_failure(failure: PersistentMapMutationError) -> ResidentPersistentTermMutationFailure {
     let (rejection, key, value) = failure.into_parts();
     ResidentPersistentTermMutationFailure {
-        key: root_into_owned(key),
-        value: root_into_owned(value),
+        key: unpublished_input_into_owned(key),
+        value: unpublished_input_into_owned(value),
         rejection: rejection.into(),
     }
 }
@@ -915,7 +976,12 @@ fn cohort_mutation_failure(
     storage: Vec<OwnedTerm>,
 ) -> ResidentPersistentTermCohortMutationFailure {
     let (rejection, key, value) = failure.into_parts();
-    cohort_roots_failure(key, value, storage, rejection)
+    cohort_owners_failure(
+        unpublished_input_into_owned(key),
+        unpublished_input_into_owned(value),
+        storage,
+        rejection.into(),
+    )
 }
 
 #[cfg(test)]
@@ -1173,7 +1239,21 @@ mod tests {
         assert!(key_probe.upgrade().is_some());
         assert!(value_probe.upgrade().is_some());
 
-        drop((key_owner, value_owner));
+        assert!(matches!(
+            &key_owner.storage,
+            OwnedTermStorage::FragmentRoot(_)
+        ));
+        assert!(matches!(
+            &value_owner.storage,
+            OwnedTermStorage::FragmentRoot(_)
+        ));
+        let retried = empty
+            .put_if_changed(key_owner, value_owner)
+            .unwrap()
+            .into_version()
+            .expect("the original unchanged inputs remain independently admissible");
+        assert_eq!(retried.len(), 1);
+        drop(retried);
         drop((
             key._manifest_owner,
             key._manifest_domain,

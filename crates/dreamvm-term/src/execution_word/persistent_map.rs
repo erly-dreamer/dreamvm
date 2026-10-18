@@ -449,10 +449,6 @@ impl PersistentRoot {
         }
     }
 
-    pub(super) fn is_persistent_term_value(&self) -> bool {
-        matches!(self.repr, PersistentRootRepr::PersistentTermValue(_))
-    }
-
     pub(super) fn from_persistent_term_source(source: Arc<PersistentTermValueSource>) -> Self {
         Self {
             repr: PersistentRootRepr::PersistentTermValue(source),
