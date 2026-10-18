@@ -782,11 +782,7 @@ async fn drive(
         // error means the scheduler-side channel has closed; the inbound side
         // will close as the process is torn down.
         if let Some(envelope) = GenCallEnvelope::try_from_term(&etf_term) {
-            let reply_to = Some(envelope.clone());
             if let Some(node) = passive_connect_request_node(&envelope.request) {
-                let Some(reply_to) = reply_to else {
-                    continue;
-                };
                 match node {
                     Some(node) => spawn_connect_reply(
                         &connect_state,
@@ -796,13 +792,14 @@ async fn drive(
                                 Arc::clone(&pid_gen),
                                 supervisor_pid.clone(),
                             ),
-                            reply_to,
+                            envelope,
                         ),
                         node,
                         &lifecycle,
                     ),
                     None => {
-                        let _ = tx.reply_gen_call(&reply_to, EtfTerm::Atom(Atom::known("false")));
+                        let _ = tx
+                            .reply_gen_call(&envelope, EtfTerm::Atom(Atom::known("false")));
                     }
                 }
                 continue;
@@ -815,9 +812,6 @@ async fn drive(
             // (mirrors the `dreamvm_internal:connect_node/1` BIF trap). The read-only
             // state queries below still answer synchronously.
             if let Some(node) = connect_request_node(&envelope.request) {
-                let Some(reply_to) = reply_to else {
-                    continue;
-                };
                 spawn_connect_reply(
                     &connect_state,
                     inbound.connect_reply_to(
@@ -826,7 +820,7 @@ async fn drive(
                             Arc::clone(&pid_gen),
                             supervisor_pid.clone(),
                         ),
-                        reply_to,
+                        envelope,
                     ),
                     node,
                     &lifecycle,
@@ -838,9 +832,6 @@ async fn drive(
                 transition_milliseconds,
             }) = NetKernelRequest::decode(&envelope.request)
             {
-                let Some(reply_to) = reply_to else {
-                    continue;
-                };
                 spawn_net_ticktime_reply(
                     &config.net_ticktime,
                     inbound.substrate(
@@ -848,7 +839,7 @@ async fn drive(
                         Arc::clone(&pid_gen),
                         supervisor_pid.clone(),
                     ),
-                    reply_to,
+                    envelope,
                     milliseconds,
                     transition_milliseconds,
                     &lifecycle,
