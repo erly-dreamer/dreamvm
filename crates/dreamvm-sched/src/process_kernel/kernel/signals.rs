@@ -1,0 +1,3529 @@
+//! Signal folds, suspension and host link and monitor commits.
+
+use crate::process_kernel::*;
+
+impl ProcessKernel {
+    /// Withdraw the retained relationship at the current HostOp FIFO head.
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_pending_host_relationship(&mut self) -> Option<HostOp> {
+        if let Some(head) = self.pending_selected_host_relationship.as_mut()
+            && let Some(trace) = head.1.as_ref()
+            && let Some((port, true)) = trace.storage[0].input.as_ref()
+        {
+            let Some(HostOp::SelectedPortHome(request)) = head.0.as_ref() else {
+                return None;
+            };
+            assert!(&request.port == port, "same original input Port");
+            return head.0.take();
+        }
+        if let Some(head) = self.pending_selected_host_relationship.as_mut()
+            && let Some(trace) = head.1.as_ref()
+            && trace.storage[0].completion.is_none()
+            && let Some((port, target)) = trace.storage[0].connect.as_ref()
+        {
+            assert!(head.2.is_empty());
+            let Some(HostOp::SelectedPortHome(request)) = head.0.as_ref() else {
+                return None;
+            };
+            assert!(&request.port == port);
+            let dreamvm_node_substrate::selected_port_home::SelectedPortHomeCall::ConnectAwait {
+                prepared,
+                ..
+            } = &request.call
+            else {
+                unreachable!("the original connect head retains only its own grant");
+            };
+            assert!(prepared.port() == port && prepared.target() == target);
+            return head.0.take();
+        }
+        if self
+            .pending_selected_host_relationship
+            .as_ref()
+            .is_some_and(|head| head.1.is_some() || !head.2.is_empty())
+        {
+            return None;
+        }
+        self.pending_selected_host_relationship
+            .take()
+            .map(PendingSelectedHostRelationship::take)
+    }
+
+    /// Retain the exact deferred link until its older target prefix settles.
+    #[cfg(feature = "beam")]
+    pub(crate) fn retain_pending_host_link(&mut self, from: DreamPid, to: DreamPid) {
+        assert!(self.pending_selected_host_relationship.is_none());
+        self.pending_selected_host_relationship = Some(
+            PendingSelectedHostRelationship::from_operation(Some(HostOp::CommitLink { from, to })),
+        );
+    }
+
+    /// Retain the original monitor operation, including its acknowledgement.
+    #[cfg(feature = "beam")]
+    pub(crate) fn retain_pending_host_monitor(&mut self, operation: HostOp) {
+        assert!(matches!(
+            &operation,
+            HostOp::Monitor {
+                deferred: false,
+                ..
+            } | HostOp::CommitMonitor { .. }
+        ));
+        assert!(self.pending_selected_host_relationship.is_none());
+        self.pending_selected_host_relationship = Some(
+            PendingSelectedHostRelationship::from_operation(Some(operation)),
+        );
+    }
+
+    /// Settle one selected native relationship HostOp at its original FIFO
+    /// position. Preparation refusal retains the whole operation, including
+    /// its acknowledgement, ahead of every later trusted or bounded HostOp.
+    #[cfg(not(feature = "beam"))]
+    pub(crate) fn apply_selected_native_host_relationship(&mut self, op: HostOp) -> Option<HostOp> {
+        match op {
+            HostOp::Monitor {
+                from,
+                target,
+                ref_,
+                deferred,
+                ack,
+            } => {
+                let outcome = if from.local_parts(self.state.identity_domain()).is_none()
+                    || !self.resident_is_alive(&from)
+                {
+                    Err(ProcessEffectError::ProcessGone)
+                } else if deferred {
+                    match &target {
+                        HostMonitorTarget::Pid(pid)
+                            if pid.local_parts(self.state.identity_domain()).is_none() =>
+                        {
+                            Err(ProcessEffectError::RemoteUnsupported)
+                        }
+                        _ => Ok(ProcessEffectOutcome::Done),
+                    }
+                } else if matches!(&target, HostMonitorTarget::Pid(pid)
+                    if pid.local_parts(self.state.identity_domain()).is_none())
+                    && ack.is_some()
+                {
+                    Err(ProcessEffectError::RemoteUnsupported)
+                } else {
+                    let reason = match &target {
+                        HostMonitorTarget::Pid(pid)
+                            if pid.local_parts(self.state.identity_domain()).is_none() =>
+                        {
+                            if pid.node_atom() == self.state.local_node() {
+                                erly_symbols::Atom::known("noproc")
+                            } else {
+                                erly_symbols::Atom::known("noconnection")
+                            }
+                        }
+                        _ => erly_symbols::Atom::known("noproc"),
+                    };
+                    match self.commit_selected_native_host_monitor(&from, &target, &ref_, reason) {
+                        Ok(()) => Ok(ProcessEffectOutcome::Done),
+                        Err(()) => {
+                            assert!(self.pending_selected_host_relationship.is_none());
+                            self.pending_selected_host_relationship =
+                                Some(PendingSelectedHostRelationship::from_operation(Some(
+                                    HostOp::Monitor {
+                                        from,
+                                        target,
+                                        ref_,
+                                        deferred,
+                                        ack,
+                                    },
+                                )));
+                            return None;
+                        }
+                    }
+                };
+                if let Some(ack) = ack {
+                    ack.complete(outcome);
+                }
+                None
+            }
+            HostOp::CommitMonitor { from, target, ref_ } => {
+                if from.local_parts(self.state.identity_domain()).is_some()
+                    && self.resident_is_alive(&from)
+                    && !matches!(&target, HostMonitorTarget::Pid(pid)
+                        if pid.local_parts(self.state.identity_domain()).is_none())
+                    && self
+                        .commit_selected_native_host_monitor(
+                            &from,
+                            &target,
+                            &ref_,
+                            erly_symbols::Atom::known("noproc"),
+                        )
+                        .is_err()
+                {
+                    assert!(self.pending_selected_host_relationship.is_none());
+                    self.pending_selected_host_relationship =
+                        Some(PendingSelectedHostRelationship::from_operation(Some(
+                            HostOp::CommitMonitor { from, target, ref_ },
+                        )));
+                }
+                None
+            }
+            HostOp::Demonitor { from, ref_, ack } => {
+                let outcome = if from.local_parts(self.state.identity_domain()).is_none()
+                    || !self.resident_is_alive(&from)
+                {
+                    Err(ProcessEffectError::ProcessGone)
+                } else {
+                    match self.commit_selected_native_host_demonitor(&from, &ref_) {
+                        Ok(active) => Ok(ProcessEffectOutcome::Demonitored(active)),
+                        Err(()) => {
+                            assert!(self.pending_selected_host_relationship.is_none());
+                            self.pending_selected_host_relationship =
+                                Some(PendingSelectedHostRelationship::from_operation(Some(
+                                    HostOp::Demonitor { from, ref_, ack },
+                                )));
+                            return None;
+                        }
+                    }
+                };
+                if let Some(ack) = ack {
+                    ack.complete(outcome);
+                }
+                None
+            }
+            HostOp::Link {
+                from,
+                to,
+                deferred,
+                ack,
+            } => {
+                let outcome = if from.local_parts(self.state.identity_domain()).is_none()
+                    || !self.resident_is_alive(&from)
+                {
+                    Err(ProcessEffectError::ProcessGone)
+                } else if to.local_parts(self.state.identity_domain()).is_none() {
+                    Err(ProcessEffectError::RemoteUnsupported)
+                } else if deferred {
+                    if self.resident_is_alive_observed(&to) {
+                        let commit = from != to
+                            && self
+                                .with_resident(&from, |process| {
+                                    !process.selected_process_link_state(&to).0
+                                })
+                                .unwrap_or(false);
+                        Ok(ProcessEffectOutcome::LinkPrepared { commit })
+                    } else {
+                        Err(ProcessEffectError::NoProcess)
+                    }
+                } else {
+                    match self.commit_selected_native_host_link(&from, &to) {
+                        Ok(SelectedNativeHostLinkOutcome::Linked) => Ok(ProcessEffectOutcome::Done),
+                        Ok(SelectedNativeHostLinkOutcome::Missing) => {
+                            Err(ProcessEffectError::NoProcess)
+                        }
+                        Ok(SelectedNativeHostLinkOutcome::Contained) => {
+                            Err(ProcessEffectError::ProcessGone)
+                        }
+                        Err(()) => {
+                            assert!(self.pending_selected_host_relationship.is_none());
+                            self.pending_selected_host_relationship =
+                                Some(PendingSelectedHostRelationship::from_operation(Some(
+                                    HostOp::Link {
+                                        from,
+                                        to,
+                                        deferred,
+                                        ack,
+                                    },
+                                )));
+                            return None;
+                        }
+                    }
+                };
+                if let Some(ack) = ack {
+                    ack.complete(outcome);
+                }
+                None
+            }
+            HostOp::CommitLink { from, to } => {
+                if from.local_parts(self.state.identity_domain()).is_none()
+                    || !self.resident_is_alive(&from)
+                    || to.local_parts(self.state.identity_domain()).is_none()
+                {
+                    return None;
+                }
+                let attempt = match self.commit_selected_native_host_link(&from, &to) {
+                    Ok(SelectedNativeHostLinkOutcome::Missing) => {
+                        self.publish_selected_native_host_link_noproc(&from, &to)
+                    }
+                    attempt => attempt,
+                };
+                if attempt.is_err() {
+                    assert!(self.pending_selected_host_relationship.is_none());
+                    self.pending_selected_host_relationship =
+                        Some(PendingSelectedHostRelationship::from_operation(Some(
+                            HostOp::CommitLink { from, to },
+                        )));
+                }
+                None
+            }
+            HostOp::Unlink { from, to, ack } => {
+                let outcome = if from.local_parts(self.state.identity_domain()).is_none()
+                    || !self.resident_is_alive(&from)
+                {
+                    Err(ProcessEffectError::ProcessGone)
+                } else if to.local_parts(self.state.identity_domain()).is_none() {
+                    Err(ProcessEffectError::RemoteUnsupported)
+                } else {
+                    match self.commit_selected_native_host_unlink(&from, &to) {
+                        Ok(SelectedNativeHostLinkOutcome::Contained) => {
+                            Err(ProcessEffectError::ProcessGone)
+                        }
+                        Ok(_) => Ok(ProcessEffectOutcome::Done),
+                        Err(()) => {
+                            assert!(self.pending_selected_host_relationship.is_none());
+                            self.pending_selected_host_relationship =
+                                Some(PendingSelectedHostRelationship::from_operation(Some(
+                                    HostOp::Unlink { from, to, ack },
+                                )));
+                            return None;
+                        }
+                    }
+                };
+                if let Some(ack) = ack {
+                    ack.complete(outcome);
+                }
+                None
+            }
+            op => Some(op),
+        }
+    }
+
+    #[cfg(not(feature = "beam"))]
+    pub(crate) fn drain_native_signals(&mut self) -> bool {
+        let pids: Vec<_> = self.fibers.keys().cloned().collect();
+        let mut progressed = false;
+        for pid in &pids {
+            progressed |= self.drain_native_process_signals(pid);
+        }
+        let defaults = self.state().pending_work_defaults().get();
+        let candidates: Vec<_> = if defaults.pending_messages().is_some() {
+            pids.into_iter().chain(self.rust_host_pids()).collect()
+        } else if !self.has_pending_work_limited_residents() {
+            return progressed;
+        } else {
+            self.pending_work_limited_pids()
+                .into_iter()
+                .filter(|limited| {
+                    self.host_attachments.contains(limited) || self.fibers.contains(limited)
+                })
+                .collect()
+        };
+        // A folded signal can become a mailbox message. Recheck only the
+        // native homes selected by VM policy or a process-local constraint. With
+        // unbounded defaults, ordinary native homes do no post-fold work.
+        let overloaded: Vec<_> = candidates
+            .into_iter()
+            .filter_map(|pid| {
+                self.with_resident(&pid, |process| {
+                    let limit = defaults
+                        .tightened_with(process.pending_work_limits())
+                        .pending_messages()?;
+                    (process.pending_message_len() as u64 >= limit.get())
+                        .then_some((process.pid.clone(), limit))
+                })
+                .flatten()
+            })
+            .collect();
+        for (pid, limit) in overloaded {
+            self.terminate_native_selected_pending_overflow(
+                &pid,
+                PendingWorkOverflowReason {
+                    kind: dreamvm_process::PendingWorkKind::PendingMessages,
+                    limit,
+                },
+            );
+
+            progressed = true;
+        }
+        progressed
+    }
+
+    /// Fold queued signals into one native process in unified-inbox order.
+    ///
+    /// Besides lifecycle bookkeeping, a BEAM-capable kernel executes system
+    /// tasks here for processes that have no interpreter loop of their own.
+    #[cfg(any(test, not(feature = "beam")))]
+    pub(crate) fn drain_native_process_signals(&mut self, resident_pid: &DreamPid) -> bool {
+        if self.resident_has_pending_owner_exit(resident_pid) {
+            return false;
+        }
+
+        let allow_selected_system_task_service = !self.resident_has_pending_service(resident_pid);
+
+        self.drain_native_process_signals_with_service(
+            resident_pid,
+            allow_selected_system_task_service,
+            #[cfg(feature = "beam")]
+            None,
+            #[cfg(feature = "beam")]
+            None,
+            #[cfg(feature = "beam")]
+            None,
+        )
+    }
+
+    /// Fold native signals while an earlier Service marker retains exclusive
+    /// authority to retry accepted selected system tasks.
+    #[cfg(test)]
+    pub(crate) fn drain_native_process_signals_without_service(
+        &mut self,
+        resident_pid: &DreamPid,
+    ) -> bool {
+        self.drain_native_process_signals_with_service(
+            resident_pid,
+            false,
+            #[cfg(feature = "beam")]
+            None,
+            #[cfg(feature = "beam")]
+            None,
+            #[cfg(feature = "beam")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn drain_selected_signals_with_progress(
+        &mut self,
+        pid: &DreamPid,
+        ports: &mut dreamvm_port::PortTable,
+        deliveries: &Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+        progress: &mut bool,
+    ) -> bool {
+        if self.resident_has_pending_owner_exit(pid) {
+            return false;
+        }
+        self.drain_native_process_signals_with_service(
+            pid,
+            true,
+            Some(progress),
+            Some(ports),
+            Some(deliveries),
+        )
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn drive_selected_deferred_message(
+        &mut self,
+        pid: &DreamPid,
+    ) -> DeferredMessageSliceOutcome {
+        let Some(kind) = self.resident_execution_kind(pid) else {
+            return DeferredMessageSliceOutcome::Absent;
+        };
+        let atom_table = Arc::clone(&self.atom_table);
+        match kind {
+            ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless => {
+                let Ok((state, residents, absence)) = self.split_resident_gc_owner(pid) else {
+                    return DeferredMessageSliceOutcome::Retry;
+                };
+                let Some(mut lease) = residents
+                    .lease_pid(pid)
+                    .expect("a classified deferred-message owner retains Store authority")
+                else {
+                    return DeferredMessageSliceOutcome::Absent;
+                };
+                let term_lease = state.term_domain_lease();
+                let outcome = match kind {
+                    ResidentExecutionKind::Beam => lease
+                        .with_active_beam(|scope| {
+                            let (task, mut heap_scope, store_roots, mut resident) =
+                                scope.into_parts();
+                            let Some((index, id)) =
+                                resident.process().inbox.next_deferred_message_signal()
+                            else {
+                                return DeferredMessageSliceOutcome::Absent;
+                            };
+                            let (x_extent, y_extent) =
+                                task.interp.suspended_execution_root_extents();
+                            let plan = RootCountPlan::running(
+                                resident.process(),
+                                &task.interp,
+                                x_extent,
+                                y_extent,
+                                task.parked_apply_task(),
+                            );
+                            let authorities = BeamResidentRootAuthorities {
+                                state: state.gc_root_authorities(),
+                                store: store_roots,
+                            };
+                            let mut task_roots = task.split_gc_roots();
+                            let scope = RootScope::split_running(
+                                resident.process_mut(),
+                                &mut task_roots,
+                                TaskNativeOwnerAuthority {
+                                    absence: absence.reborrow(),
+                                },
+                                x_extent,
+                                y_extent,
+                                authorities,
+                            );
+                            RunningRootInventory::new(scope, plan).drive_deferred_message_slice(
+                                &mut heap_scope,
+                                term_lease,
+                                &atom_table,
+                                index,
+                                id,
+                            )
+                        })
+                        .expect("the classified BEAM owner retains its exact task"),
+                    ResidentExecutionKind::Taskless => lease
+                        .with_taskless_gc_scope(|process, mut heap_scope, store_roots| {
+                            let Some((index, id)) = process.inbox.next_deferred_message_signal()
+                            else {
+                                return DeferredMessageSliceOutcome::Absent;
+                            };
+                            let plan = RootCountPlan::taskless(process);
+                            let authorities = TasklessResidentRootAuthorities {
+                                state: state.gc_root_authorities(),
+                                store: store_roots,
+                            };
+                            let scope = RootScope::split_taskless(
+                                process,
+                                authorities,
+                                TasklessNativeOwnerAuthority { absence },
+                            );
+                            RunningRootInventory::new(scope, plan).drive_deferred_message_slice(
+                                &mut heap_scope,
+                                term_lease,
+                                &atom_table,
+                                index,
+                                id,
+                            )
+                        })
+                        .unwrap_or(DeferredMessageSliceOutcome::Retry),
+                    _ => unreachable!(),
+                };
+                let _ = lease.restore_origin();
+                outcome
+            }
+            ResidentExecutionKind::RustHost => {
+                let Some((directory, key)) = self.host_attachments.active_identity(pid) else {
+                    return DeferredMessageSliceOutcome::Retry;
+                };
+                let Ok((state, residents, native_owner)) = self.split_rust_host_gc_owner(
+                    pid,
+                    directory,
+                    crate::host_attachment::RustHostEffectPurpose::Live,
+                ) else {
+                    return DeferredMessageSliceOutcome::Retry;
+                };
+                let Some(mut lease) = residents
+                    .lease_pid(pid)
+                    .expect("an active RustHost retains Store authority")
+                else {
+                    return DeferredMessageSliceOutcome::Absent;
+                };
+                let term_lease = state.term_domain_lease();
+                let outcome = lease
+                    .with_rust_host_gc_scope(key, |process, mut heap_scope, mut store_roots| {
+                        let Some((index, id)) = process.inbox.next_deferred_message_signal() else {
+                            return DeferredMessageSliceOutcome::Absent;
+                        };
+                        let plan = RootCountPlan::rust_host(process);
+                        let authorities = RustHostResidentRootAuthorities {
+                            state: state.gc_root_authorities(),
+                            store: store_roots.reborrow(),
+                        };
+                        let scope = RootScope::split_rust_host(process, authorities, native_owner);
+                        RustHostRootInventory::new(scope, plan).drive_deferred_message_slice(
+                            &mut heap_scope,
+                            term_lease,
+                            &atom_table,
+                            index,
+                            id,
+                        )
+                    })
+                    .unwrap_or(DeferredMessageSliceOutcome::Retry);
+                let _ = lease.restore_origin();
+                outcome
+            }
+            ResidentExecutionKind::PendingSpawn | ResidentExecutionKind::Fiber => {
+                DeferredMessageSliceOutcome::Retry
+            }
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    fn drive_selected_signal_fold_message(
+        &mut self,
+        pid: &DreamPid,
+        request: ResidentSignalFoldRequest,
+        priority: bool,
+        monitor_ref: Option<DreamRef>,
+    ) -> ResidentSignalFoldSliceOutcome {
+        let Some(kind) = self.resident_execution_kind(pid) else {
+            return ResidentSignalFoldSliceOutcome::Absent;
+        };
+        let Some(message_plan) = self
+            .with_resident(pid, |process| {
+                process.prepare_resident_signal_fold_message(request)
+            })
+            .and_then(Result::ok)
+        else {
+            return ResidentSignalFoldSliceOutcome::Retry;
+        };
+        let atom_table = Arc::clone(&self.atom_table);
+        match kind {
+            ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless => {
+                let Ok((state, residents, absence)) = self.split_resident_gc_owner(pid) else {
+                    return ResidentSignalFoldSliceOutcome::Retry;
+                };
+                let Some(mut lease) = residents
+                    .lease_pid(pid)
+                    .expect("a classified signal-fold owner retains Store authority")
+                else {
+                    return ResidentSignalFoldSliceOutcome::Absent;
+                };
+                let term_lease = state.term_domain_lease();
+                let outcome = match kind {
+                    ResidentExecutionKind::Beam => lease
+                        .with_active_beam(|scope| {
+                            let (task, mut heap_scope, mut store_roots, mut resident) =
+                                scope.into_parts();
+                            let (x_extent, y_extent) =
+                                task.interp.suspended_execution_root_extents();
+                            let root_plan = RootCountPlan::running(
+                                resident.process(),
+                                &task.interp,
+                                x_extent,
+                                y_extent,
+                                task.parked_apply_task(),
+                            );
+                            let authorities = BeamResidentRootAuthorities {
+                                state: state.gc_root_authorities(),
+                                store: store_roots.reborrow(),
+                            };
+                            let mut task_roots = task.split_gc_roots();
+                            let scope = RootScope::split_running(
+                                resident.process_mut(),
+                                &mut task_roots,
+                                TaskNativeOwnerAuthority {
+                                    absence: absence.reborrow(),
+                                },
+                                x_extent,
+                                y_extent,
+                                authorities,
+                            );
+                            RunningRootInventory::new(scope, root_plan)
+                                .drive_resident_signal_fold_slice(
+                                    &mut heap_scope,
+                                    term_lease,
+                                    &atom_table,
+                                    request,
+                                    message_plan,
+                                    priority,
+                                    monitor_ref,
+                                )
+                        })
+                        .expect("the classified BEAM signal-fold owner retains its task"),
+                    ResidentExecutionKind::Taskless => lease
+                        .with_taskless_gc_scope(|process, mut heap_scope, store_roots| {
+                            let root_plan = RootCountPlan::taskless(process);
+                            let authorities = TasklessResidentRootAuthorities {
+                                state: state.gc_root_authorities(),
+                                store: store_roots,
+                            };
+                            let scope = RootScope::split_taskless(
+                                process,
+                                authorities,
+                                TasklessNativeOwnerAuthority { absence },
+                            );
+                            RunningRootInventory::new(scope, root_plan)
+                                .drive_resident_signal_fold_slice(
+                                    &mut heap_scope,
+                                    term_lease,
+                                    &atom_table,
+                                    request,
+                                    message_plan,
+                                    priority,
+                                    monitor_ref,
+                                )
+                        })
+                        .unwrap_or(ResidentSignalFoldSliceOutcome::Retry),
+                    _ => unreachable!(),
+                };
+                let _ = lease.restore_origin();
+                outcome
+            }
+            ResidentExecutionKind::RustHost => {
+                let Some((directory, key)) = self.host_attachments.active_identity(pid) else {
+                    return ResidentSignalFoldSliceOutcome::Retry;
+                };
+                let Ok((state, residents, native_owner)) = self.split_rust_host_gc_owner(
+                    pid,
+                    directory,
+                    crate::host_attachment::RustHostEffectPurpose::Live,
+                ) else {
+                    return ResidentSignalFoldSliceOutcome::Retry;
+                };
+                let Some(mut lease) = residents
+                    .lease_pid(pid)
+                    .expect("an active RustHost signal-fold owner retains Store authority")
+                else {
+                    return ResidentSignalFoldSliceOutcome::Absent;
+                };
+                let term_lease = state.term_domain_lease();
+                let outcome = lease
+                    .with_rust_host_gc_scope(key, |process, mut heap_scope, mut store_roots| {
+                        let root_plan = RootCountPlan::rust_host(process);
+                        let authorities = RustHostResidentRootAuthorities {
+                            state: state.gc_root_authorities(),
+                            store: store_roots.reborrow(),
+                        };
+                        let scope = RootScope::split_rust_host(process, authorities, native_owner);
+                        RustHostRootInventory::new(scope, root_plan)
+                            .drive_resident_signal_fold_slice(
+                                &mut heap_scope,
+                                term_lease,
+                                &atom_table,
+                                request,
+                                message_plan,
+                                priority,
+                                monitor_ref,
+                            )
+                    })
+                    .unwrap_or(ResidentSignalFoldSliceOutcome::Retry);
+                let _ = lease.restore_origin();
+                outcome
+            }
+            ResidentExecutionKind::PendingSpawn | ResidentExecutionKind::Fiber => {
+                ResidentSignalFoldSliceOutcome::Retry
+            }
+        }
+    }
+
+    /// Build a converting native signal with the complete process word census.
+    /// The original signal and its arrival marker remain installed on every
+    /// preparation refusal. The native execution owner is retained beside the
+    /// Store and ProcessState root proofs through the heap commit.
+    #[cfg(not(feature = "beam"))]
+    fn drive_selected_signal_fold_message(
+        &mut self,
+        pid: &DreamPid,
+        request: ResidentSignalFoldRequest,
+        priority: bool,
+        monitor_ref: Option<DreamRef>,
+    ) -> ResidentSignalFoldSliceOutcome {
+        let Some(message_plan) = self
+            .with_resident(pid, |process| {
+                process.prepare_resident_signal_fold_message(request)
+            })
+            .and_then(Result::ok)
+        else {
+            return ResidentSignalFoldSliceOutcome::Retry;
+        };
+        let Self {
+            state,
+            residents,
+            host_attachments,
+            fibers,
+            ..
+        } = self;
+        residents
+            .claim_current_thread()
+            .expect("native signal fold stays on its Store home");
+        let Some(mut lease) = residents
+            .lease_pid(pid)
+            .expect("a selected signal retains Store identity")
+        else {
+            return ResidentSignalFoldSliceOutcome::Absent;
+        };
+        let Some(holder) = native_selected_holder_root_authority(
+            lease.execution_kind(),
+            pid,
+            lease.address().directory_generation(),
+            host_attachments,
+            fibers,
+        ) else {
+            lease.finish_parked();
+            return ResidentSignalFoldSliceOutcome::Retry;
+        };
+        let term_lease = state.term_domain_lease();
+        let atom_table = state.atom_table();
+        let state_roots = state.gc_root_authorities();
+        let result = lease.with_native_selected_action_gc_scope(
+            |process, mut heap_scope, store_roots, _action| {
+                if process.resident_signal_fold_request() != Some(request) {
+                    return ResidentSignalFoldSliceOutcome::Absent;
+                }
+                let publication = match process.reserve_resident_signal_fold_publication(
+                    request,
+                    priority,
+                    monitor_ref,
+                ) {
+                    Ok(publication) => publication,
+                    Err(()) => return ResidentSignalFoldSliceOutcome::Retry,
+                };
+                let mut publication = Some(publication);
+                let (plan, root_count) = message_plan.into_parts();
+                let counts = process.execution_root_counts();
+                if counts.get(dreamvm_process::ProcessExecutionRootKind::ResidentSignalFold)
+                    != root_count
+                {
+                    let _ = process.cancel_resident_signal_fold_publication(
+                        publication
+                            .take()
+                            .expect("one fold retains its reservation"),
+                    );
+                    return ResidentSignalFoldSliceOutcome::Retry;
+                }
+                let mut ordinals = Vec::new();
+                if ordinals.try_reserve_exact(root_count).is_err() {
+                    let _ = process.cancel_resident_signal_fold_publication(
+                        publication
+                            .take()
+                            .expect("one fold retains its reservation"),
+                    );
+                    return ResidentSignalFoldSliceOutcome::Retry;
+                }
+                let mut ordinal = 0usize;
+                let census = process.visit_execution_roots_mut(|kind, _slot| {
+                    if kind == dreamvm_process::ProcessExecutionRootKind::ResidentSignalFold {
+                        ordinals.push(ordinal);
+                    }
+                    ordinal += 1;
+                });
+                census.retain_selected();
+                if ordinal != counts.total() || ordinals.len() != root_count {
+                    let _ = process.cancel_resident_signal_fold_publication(
+                        publication
+                            .take()
+                            .expect("one fold retains its reservation"),
+                    );
+                    return ResidentSignalFoldSliceOutcome::Retry;
+                }
+                let Ok(root_map) = dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                    counts.total(),
+                    ordinals.into_boxed_slice(),
+                ) else {
+                    let _ = process.cancel_resident_signal_fold_publication(
+                        publication
+                            .take()
+                            .expect("one fold retains its reservation"),
+                    );
+                    return ResidentSignalFoldSliceOutcome::Retry;
+                };
+                let mut retained_zero_roots = None;
+                let (prepared, preparation_failed) = match heap_scope.prepare_term_build(
+                    term_lease,
+                    plan,
+                    root_map,
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                    |admission| {
+                        let (roots, zero) = admit_native_selected_process_roots(
+                            process,
+                            state_roots,
+                            store_roots,
+                            holder,
+                            admission,
+                        )
+                        .map_err(|_| ())?;
+                        retained_zero_roots = Some(zero);
+                        Ok::<_, ()>(roots)
+                    },
+                ) {
+                    Ok(prepared) => (Some(prepared), false),
+                    Err(_) => (None, true),
+                };
+                if preparation_failed {
+                    // End the complete root loan before cancelling the reservation.
+                    drop(prepared);
+                    #[allow(clippy::drop_non_drop)]
+                    drop(retained_zero_roots);
+                    let _ = process.cancel_resident_signal_fold_publication(
+                        publication
+                            .take()
+                            .expect("one fold retains its reservation"),
+                    );
+                    return ResidentSignalFoldSliceOutcome::Retry;
+                }
+                let prepared =
+                    prepared.expect("successful native fold preparation retains its builder");
+                let Some(retained_zero_roots) = retained_zero_roots else {
+                    unreachable!("a prepared native fold admits its complete inventory")
+                };
+                let commit = prepared.build();
+                let Ok(commit) = commit else {
+                    // End the inventory loan before cancelling its resident reservation.
+                    #[allow(clippy::drop_non_drop)]
+                    drop(retained_zero_roots);
+                    let _ = process.cancel_resident_signal_fold_publication(
+                        publication
+                            .take()
+                            .expect("one fold retains its reservation"),
+                    );
+                    return ResidentSignalFoldSliceOutcome::Retry;
+                };
+                let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                let mut output = [heap_scope.nil()];
+                if heap_scope
+                    .unpack_built_tuple_into_slice(built, &mut output)
+                    .is_err()
+                {
+                    panic!("one signal fold selects its single-message tuple");
+                }
+                retained_zero_roots.retain();
+                // End the inventory loan before publishing into the resident.
+                #[allow(clippy::drop_non_drop)]
+                drop(retained_zero_roots);
+                process.publish_resident_signal_fold(
+                    request,
+                    publication
+                        .take()
+                        .expect("one committed fold retains its reservation"),
+                    output[0],
+                );
+                ResidentSignalFoldSliceOutcome::Installed {
+                    retirement_incident,
+                }
+            },
+        );
+        lease.finish_parked();
+        result.unwrap_or(ResidentSignalFoldSliceOutcome::Retry)
+    }
+
+    fn prepare_selected_reply_demonitor(
+        &mut self,
+        owner: &DreamPid,
+        alias: &DreamRef,
+    ) -> Result<Option<PreparedSelectedReplyDemonitor>, ()> {
+        let Some((reference, target)) = self
+            .with_resident(owner, |process| {
+                let rare = process.rare_opt()?;
+                // Keep first-entry hits cheap before constructing a key. Unique
+                // registry identities make an exact non-reply match final too.
+                let (reference, _) = {
+                    let first = rare.alias_monitors_out.iter().next()?;
+                    let (reference, mode) = if first.0 == alias {
+                        first
+                    } else if rare.alias_monitors_out.len() == 1 {
+                        return None;
+                    } else {
+                        rare.alias_monitors_out.get_key_value(alias)?
+                    };
+                    matches!(mode, dreamvm_process::AliasMonitorMode::ReplyDemonitor)
+                        .then_some((reference, mode))?
+                };
+                let target = rare.monitors_out.get(reference)?.process_pid()?.clone();
+                Some((reference.clone(), target))
+            })
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        if target.local_parts(self.state().identity_domain()).is_none() {
+            #[cfg(not(feature = "beam"))]
+            return Ok(None);
+            #[cfg(feature = "beam")]
+            {
+                let pending = dreamvm_process::PendingDistDemonitor {
+                    watcher: owner.clone(),
+                    target: dreamvm_process::DistMonitorTarget::Pid(target.clone()),
+                    ref_: reference.clone(),
+                };
+                let admission = self
+                    .state_mut()
+                    .prepare_selected_dist_demonitor(pending)
+                    .map_err(|_| ())?;
+                return Ok(Some(PreparedSelectedReplyDemonitor::Remote {
+                    reference,
+                    target,
+                    admission,
+                }));
+            }
+        }
+        if self.with_resident(&target, |_| true).unwrap_or(false) {
+            return Ok(Some(PreparedSelectedReplyDemonitor::Local {
+                reference,
+                target,
+            }));
+        }
+        let Some(route) = self.state().prepare_resident_delivery_route(&target)? else {
+            // The target can exit after sending an alias reply but before this
+            // owner folds it. No target-side monitor remains to demonitor.
+            return Ok(Some(PreparedSelectedReplyDemonitor::Local {
+                reference,
+                target,
+            }));
+        };
+        let delivery = route
+            .prepare_process_demonitor(reference.clone())
+            .map_err(|_| ())?;
+        Ok(Some(PreparedSelectedReplyDemonitor::Sibling {
+            reference,
+            target,
+            delivery,
+        }))
+    }
+
+    fn commit_selected_reply_demonitor(
+        &mut self,
+        owner: &DreamPid,
+        alias: &DreamRef,
+        prepared: PreparedSelectedReplyDemonitor,
+    ) -> Result<(), crate::host_attachment::HostPanic> {
+        let (reference, target) = match prepared {
+            PreparedSelectedReplyDemonitor::Local { reference, target } => {
+                self.with_resident_mut(&target, |process| {
+                    process.remove_incoming_monitor(&reference);
+                });
+                (reference, target)
+            }
+            PreparedSelectedReplyDemonitor::Sibling {
+                reference,
+                target,
+                delivery,
+            } => {
+                self.with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                })?;
+                (reference, target)
+            }
+            #[cfg(feature = "beam")]
+            PreparedSelectedReplyDemonitor::Remote {
+                reference,
+                target,
+                admission,
+            } => {
+                self.state_mut().commit_selected_dist_demonitor(admission);
+                (reference, target)
+            }
+        };
+        let removed = self
+            .with_resident_mut(owner, |process| {
+                let rare = process.rare_mut();
+                let target_matches = rare
+                    .monitors_out
+                    .get(&reference)
+                    .and_then(dreamvm_process::OutgoingMonitorTarget::process_pid)
+                    == Some(&target);
+                if target_matches {
+                    rare.monitors_out.remove(&reference);
+                    rare.priority_monitors_out.remove(&reference);
+                    rare.alias_monitors_out.remove(&reference);
+                }
+                target_matches
+            })
+            .unwrap_or(false);
+        assert!(removed, "a prepared reply-demonitor retains its origin");
+        let selected_tag = self
+            .with_resident_mut(owner, |process| {
+                process
+                    .rare_opt_mut()
+                    .and_then(|rare| rare.selected_monitor_tags.remove(&reference))
+            })
+            .flatten();
+        self.state_mut().remove_alias(alias);
+        if let Some(incident) = retire_selected_send_values(selected_tag) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        Ok(())
+    }
+
+    /// Release the original fold only after its accepted timer frontier settles.
+    fn finish_selected_suspension_fold(
+        &mut self,
+        pid: &DreamPid,
+        request: dreamvm_process::ResidentSignalFoldRequest,
+        outcome: Option<(dreamvm_resources::ProcessSuspensionResult, bool)>,
+    ) -> SelectedSignalFoldService {
+        use dreamvm_resources::ProcessSuspensionResult as Result;
+        let signal = self
+            .with_resident_mut(pid, |process| {
+                process.take_discarded_resident_signal_fold(request)
+            })
+            .expect("original suspension resident")
+            .expect("original suspension fold");
+        let Signal::ProcessSuspensionRequest {
+            mut reply,
+            mut tag_reply,
+            ..
+        } = signal
+        else {
+            unreachable!("original suspension source")
+        };
+        if let Some((result, suspended)) = outcome {
+            reply.select_process_suspension_result(result);
+            if let Some(tag) = tag_reply.as_mut() {
+                tag.select_suspension_tag_status(erly_symbols::Atom::known(if suspended {
+                    "suspended"
+                } else {
+                    "not_suspended"
+                }));
+            }
+            // Count refusal generates no asynchronous status reply.
+            if result == Result::SystemLimit
+                && let Some(tag) = tag_reply.take()
+                && let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(tag)))
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+        let mut incident = None;
+        if let Some(tag) = tag_reply
+            && let Err(error) = self.with_resident_owner(|owner| {
+                dreamvm_process::commit_prepared_resident_signal_delivery(owner, tag)
+            })
+        {
+            incident = Some(error);
+        }
+        if let Err(error) = self.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
+        }) && let Some(previous) = incident.replace(error)
+        {
+            crate::host_attachment::retire_panic_contained(previous);
+        }
+        if let Some(incident) = incident {
+            self.exit_process_with_contained_incident(pid, ExitReason::SystemLimit, incident);
+            return SelectedSignalFoldService::Exited;
+        }
+        SelectedSignalFoldService::Progressed
+    }
+
+    /// Complete admitted exit release before accepting another timer arm or body.
+    pub(crate) fn settle_suspension_timer_release(&mut self, pid: &DreamPid) -> bool {
+        let restore = self
+            .with_resident(pid, |process| {
+                process.suspend_count() == 0
+                    && process.has_suspension_timer_custody()
+                    && !process.has_pending_suspension_timer_pause()
+                    && !process.inbox.has_pending_direct_kill()
+                    && !process.has_staged_arrival_high_priority_signal()
+            })
+            .unwrap_or(false);
+        if !restore {
+            return true;
+        }
+        if self.rearm_recipient_timers(pid).is_err() {
+            return false;
+        }
+        self.with_rescheduled_resident_mut(pid, |process| {
+            if !process.has_suspend_hold() && process.status == ProcessStatus::Suspended {
+                process.status = if process.pending_trap.is_some() {
+                    ProcessStatus::TrapWaiting
+                } else {
+                    ProcessStatus::Runnable
+                };
+            }
+        });
+        true
+    }
+
+    fn rearm_recipient_timers(&mut self, pid: &DreamPid) -> Result<(), ()> {
+        self.with_resident_owner(|owner| dreamvm_process::rearm_recipient_timers(owner, pid))
+    }
+
+    fn drive_selected_suspension_fold(
+        &mut self,
+        pid: &DreamPid,
+        request: dreamvm_process::ResidentSignalFoldRequest,
+        requester: DreamPid,
+        control: dreamvm_process::signal_queue::ProcessSuspensionControl,
+    ) -> SelectedSignalFoldService {
+        use dreamvm_process::signal_queue::ProcessSuspensionControl as Control;
+        use dreamvm_resources::ProcessSuspensionResult as Result;
+        if let Some(mut pauses) = self
+            .with_resident_mut(pid, |process| process.take_resident_timer_pauses(request))
+            .flatten()
+        {
+            let mut index = 0;
+            while index < pauses.len() {
+                match pauses[index].commit() {
+                    Ok(Some(home)) => self.state.wake_timer_cancellation_home(home),
+                    Ok(None) => {}
+                    Err(()) => {
+                        index += 1;
+                        continue;
+                    }
+                }
+                match pauses[index].try_take() {
+                    dreamvm_resources::SelectedTimerPausePoll::Ready(timer) => {
+                        self.with_resident_mut(pid, |process| {
+                            process.commit_recipient_timer_pause(pauses[index].reference(), timer)
+                        });
+                        pauses.swap_remove(index);
+                    }
+                    dreamvm_resources::SelectedTimerPausePoll::Pending => index += 1,
+                    dreamvm_resources::SelectedTimerPausePoll::Closed => {
+                        unreachable!("receipt qualifies original wheel retirement")
+                    }
+                }
+            }
+            if !pauses.is_empty() {
+                self.with_resident_mut(pid, |process| {
+                    process.install_resident_timer_pauses(request, pauses)
+                });
+                return SelectedSignalFoldService::Retry;
+            }
+            let suspended = self
+                .with_resident(pid, |process| process.is_suspended())
+                .unwrap_or(false);
+            if !suspended && self.rearm_recipient_timers(pid).is_err() {
+                self.with_resident_mut(pid, |process| {
+                    process.install_resident_timer_pauses(request, pauses)
+                });
+                return SelectedSignalFoldService::Retry;
+            }
+            if !suspended {
+                self.with_rescheduled_resident_mut(pid, |process| {
+                    if !process.has_suspend_hold() && process.status == ProcessStatus::Suspended {
+                        process.status = if process.pending_trap.is_some() {
+                            ProcessStatus::TrapWaiting
+                        } else {
+                            ProcessStatus::Runnable
+                        };
+                    }
+                });
+            }
+            return self.finish_selected_suspension_fold(
+                pid,
+                request,
+                Some((Result::True, suspended)),
+            );
+        }
+        let alive = self.state.live_set_handle().contains(&requester)
+            && self
+                .with_resident(pid, |process| {
+                    !matches!(
+                        process.status,
+                        ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                    )
+                })
+                .unwrap_or(false);
+        if !alive {
+            return self.finish_selected_suspension_fold(pid, request, None);
+        }
+        match control {
+            Control::Suspend {
+                increment: false, ..
+            } => {
+                let suspended = self
+                    .with_resident(pid, |process| process.is_suspended())
+                    .unwrap_or(false);
+                self.finish_selected_suspension_fold(pid, request, Some((Result::False, suspended)))
+            }
+            Control::Suspend {
+                increment: true, ..
+            } => {
+                let first = self
+                    .with_resident(pid, |process| process.suspend_count() == 0)
+                    .unwrap_or(false);
+                let prepared = self.with_resident_mut(pid, |process| {
+                    let hold = process
+                        .prepare_selected_suspend_hold(requester)
+                        .map_err(|_| ())?;
+                    let timers = if first {
+                        process.prepare_recipient_active_timer_snapshot()?
+                    } else {
+                        Vec::new()
+                    };
+                    Ok::<_, ()>((hold, timers))
+                });
+                let Some(Ok((hold, mut timers))) = prepared else {
+                    return self.finish_selected_suspension_fold(
+                        pid,
+                        request,
+                        Some((Result::SystemLimit, false)),
+                    );
+                };
+                if first
+                    && let Some((reference, moved_wheel)) = self
+                        .with_resident(pid, dreamvm_process::Process::receive_timer_pause_snapshot)
+                        .flatten()
+                {
+                    if timers.try_reserve(1).is_err() {
+                        return self.finish_selected_suspension_fold(
+                            pid,
+                            request,
+                            Some((Result::SystemLimit, false)),
+                        );
+                    }
+                    let wheel = if dreamvm_timer::arming_home_of_ref(&reference)
+                        == self.state.cross_sched_home()
+                    {
+                        self.state.timers_mut().retirement_receipt()
+                    } else {
+                        moved_wheel.expect(
+                            "moving an armed receive preserves its original cancellation custody",
+                        )
+                    };
+                    timers.push((reference, wheel));
+                }
+                let mut local = Vec::new();
+                let mut remote = Vec::new();
+                if local.try_reserve_exact(timers.len()).is_err()
+                    || remote.try_reserve_exact(timers.len()).is_err()
+                {
+                    return self.finish_selected_suspension_fold(
+                        pid,
+                        request,
+                        Some((Result::SystemLimit, false)),
+                    );
+                }
+                for (reference, wheel) in timers {
+                    if dreamvm_timer::arming_home_of_ref(&reference)
+                        == self.state.cross_sched_home()
+                    {
+                        local.push(reference);
+                    } else {
+                        let pause = match self
+                            .state
+                            .prepare_recipient_timer_pause(pid, reference, wheel)
+                        {
+                            Ok(pause) => pause,
+                            Err(()) => {
+                                return self.finish_selected_suspension_fold(
+                                    pid,
+                                    request,
+                                    Some((Result::SystemLimit, false)),
+                                );
+                            }
+                        };
+                        remote.push(pause);
+                    }
+                }
+                self.with_rescheduled_resident_mut(pid, |process| {
+                    let total = process.commit_selected_suspend_hold(hold);
+                    if total == 1
+                        && matches!(
+                            process.status,
+                            ProcessStatus::Created
+                                | ProcessStatus::Runnable
+                                | ProcessStatus::Running
+                                | ProcessStatus::Waiting
+                                | ProcessStatus::TrapWaiting
+                        )
+                    {
+                        process.status = ProcessStatus::Suspended;
+                    }
+                })
+                .expect("prepared original suspension recipient");
+                let now = dreamvm_timer::now_ms();
+                for reference in local {
+                    let timer = self
+                        .state
+                        .timers_mut()
+                        .take_selected_for_pause(&reference, pid, now);
+                    self.with_resident_mut(pid, |process| {
+                        process.commit_recipient_timer_pause(&reference, timer)
+                    });
+                }
+                self.with_resident_mut(pid, |process| {
+                    process.install_resident_timer_pauses(request, remote)
+                });
+                SelectedSignalFoldService::Retry
+            }
+            Control::Resume => {
+                let final_release = self
+                    .with_resident(pid, |process| {
+                        process.suspend_count() == 1
+                            && process
+                                .rare_opt()
+                                .is_some_and(|rare| rare.suspenders.get(&requester) == Some(&1))
+                    })
+                    .unwrap_or(false);
+                if final_release && self.rearm_recipient_timers(pid).is_err() {
+                    return SelectedSignalFoldService::Retry;
+                }
+                let outcome = self.with_rescheduled_resident_mut(pid, |process| {
+                    let result = match process.remove_suspender(&requester) {
+                        Some(total) => {
+                            if total == 0
+                                && !process.has_suspend_hold()
+                                && process.status == ProcessStatus::Suspended
+                            {
+                                process.status = if process.pending_trap.is_some() {
+                                    ProcessStatus::TrapWaiting
+                                } else {
+                                    ProcessStatus::Runnable
+                                };
+                            }
+                            Result::True
+                        }
+                        None => Result::Badarg,
+                    };
+                    (result, process.status == ProcessStatus::Suspended)
+                });
+                self.finish_selected_suspension_fold(pid, request, outcome)
+            }
+        }
+    }
+
+    fn drive_next_selected_signal_fold(
+        &mut self,
+        pid: &DreamPid,
+        resident_pid: &DreamPid,
+    ) -> SelectedSignalFoldService {
+        // A front direct kill needs no term fold. Earlier installed markers
+        // remain ahead of it in the original arrival queue.
+        if self
+            .with_resident(pid, |process| process.inbox.has_high_priority_signal())
+            .unwrap_or(false)
+        {
+            return SelectedSignalFoldService::Absent;
+        }
+        #[cfg(feature = "beam")]
+        if self
+            .with_resident(
+                pid,
+                dreamvm_process::Process::has_selected_receive_trace_holder,
+            )
+            .unwrap_or(false)
+        {
+            // The original receive-trace owner settles this accepted message
+            // before another signal can change its route or consume its roots.
+            return SelectedSignalFoldService::Retry;
+        }
+        // Ordinary folds remove physical Inbox seats. Preserve the exact
+        // selected receive coordinate until its original task commits removal.
+        // Front direct kill keeps the preceding scalar path.
+        #[cfg(feature = "beam")]
+        if self
+            .with_beam_task(pid, |task| {
+                task.interp.has_active_resident_receive_candidate()
+            })
+            .unwrap_or(false)
+        {
+            return SelectedSignalFoldService::Retry;
+        }
+        let admission = self
+            .with_resident_mut(
+                pid,
+                dreamvm_process::Process::admit_next_resident_signal_fold,
+            )
+            .unwrap_or(ResidentSignalFoldAdmission::NotFront);
+        let request = match admission {
+            ResidentSignalFoldAdmission::NotFront => return SelectedSignalFoldService::Absent,
+            ResidentSignalFoldAdmission::Retry => return SelectedSignalFoldService::Retry,
+            ResidentSignalFoldAdmission::Accepted(request) => request,
+        };
+        let suspension = self
+            .with_resident(pid, |process| {
+                process
+                    .with_resident_signal_fold(request, |signal| match signal {
+                        Signal::ProcessSuspensionRequest {
+                            requester, control, ..
+                        } => Some((requester.clone(), *control)),
+                        _ => None,
+                    })
+                    .ok()
+                    .flatten()
+            })
+            .flatten();
+        if let Some((requester, control)) = suspension {
+            return self.drive_selected_suspension_fold(pid, request, requester, control);
+        }
+        let Some(snapshot) = self
+            .with_resident(pid, |process| {
+                process.resident_signal_fold_snapshot(request)
+            })
+            .and_then(Result::ok)
+        else {
+            return SelectedSignalFoldService::Retry;
+        };
+
+        match snapshot {
+            ResidentSignalFoldSnapshot::TimeOffsetChange { ref_id, .. } => {
+                let Some((subscribed, priority)) = self.with_resident(pid, |process| {
+                    (
+                        process.has_time_offset_monitor(&ref_id),
+                        process
+                            .rare_opt()
+                            .is_some_and(|rare| rare.priority_monitors_out.contains(&ref_id)),
+                    )
+                }) else {
+                    return SelectedSignalFoldService::Retry;
+                };
+                if !subscribed {
+                    let _ = self.with_resident_mut(pid, |process| {
+                        process.take_discarded_resident_signal_fold(request)
+                    });
+                    return SelectedSignalFoldService::Progressed;
+                }
+                match self.drive_selected_signal_fold_message(pid, request, priority, None) {
+                    ResidentSignalFoldSliceOutcome::Absent
+                    | ResidentSignalFoldSliceOutcome::Retry => SelectedSignalFoldService::Retry,
+                    ResidentSignalFoldSliceOutcome::Installed {
+                        retirement_incident,
+                    } => {
+                        if retirement_incident {
+                            self.exit_process(resident_pid, ExitReason::SystemLimit);
+                            SelectedSignalFoldService::Exited
+                        } else {
+                            SelectedSignalFoldService::Progressed
+                        }
+                    }
+                }
+            }
+            ResidentSignalFoldSnapshot::Down { ref_id, .. } => {
+                let Some((still_subscribed, priority, deactivate_alias)) =
+                    self.with_resident(pid, |process| {
+                        let Some(rare) = process.rare_opt() else {
+                            return (false, false, false);
+                        };
+                        (
+                            rare.monitors_out.contains_key(&ref_id),
+                            rare.priority_monitors_out.contains(&ref_id),
+                            rare.alias_monitors_out.contains_key(&ref_id),
+                        )
+                    })
+                else {
+                    return SelectedSignalFoldService::Retry;
+                };
+                if !still_subscribed {
+                    let _ = self.with_resident_mut(pid, |process| {
+                        process.take_discarded_resident_signal_fold(request)
+                    });
+                    return SelectedSignalFoldService::Progressed;
+                }
+                match self.drive_selected_signal_fold_message(
+                    pid,
+                    request,
+                    priority,
+                    Some(ref_id.clone()),
+                ) {
+                    ResidentSignalFoldSliceOutcome::Absent
+                    | ResidentSignalFoldSliceOutcome::Retry => SelectedSignalFoldService::Retry,
+                    ResidentSignalFoldSliceOutcome::Installed {
+                        retirement_incident,
+                    } => {
+                        let removed_alias = self
+                            .with_resident_mut(pid, |process| {
+                                let rare = process.rare_mut();
+                                rare.monitors_out.remove(&ref_id);
+                                rare.priority_monitors_out.remove(&ref_id);
+                                rare.alias_monitors_out.remove(&ref_id).is_some()
+                            })
+                            .unwrap_or(false);
+                        if deactivate_alias || removed_alias {
+                            self.state_mut().remove_alias(&ref_id);
+                        }
+                        if retirement_incident {
+                            self.exit_process(resident_pid, ExitReason::SystemLimit);
+                            SelectedSignalFoldService::Exited
+                        } else {
+                            SelectedSignalFoldService::Progressed
+                        }
+                    }
+                }
+            }
+            ResidentSignalFoldSnapshot::Exit {
+                from,
+                origin,
+                reason,
+                link_exit,
+                normal_kills,
+                alias_priority,
+                ..
+            } => {
+                let source_is_valid = match &origin {
+                    dreamvm_process::ResidentSignalExitOrigin::LocalSource
+                    | dreamvm_process::ResidentSignalExitOrigin::LocalAlias(_) => {
+                        from.local_parts(self.state().identity_domain()).is_some()
+                    }
+                    dreamvm_process::ResidentSignalExitOrigin::ValidatedInboundDistribution
+                    | dreamvm_process::ResidentSignalExitOrigin::ValidatedInboundAlias(_) => true,
+                    dreamvm_process::ResidentSignalExitOrigin::SelectedLinkFailure => {
+                        link_exit
+                            && self
+                                .with_resident(pid, |process| {
+                                    process.selected_process_link_state(&from) == (true, false)
+                                })
+                                .unwrap_or(false)
+                    }
+                };
+                if !source_is_valid {
+                    let _ = self.with_resident_mut(pid, |process| {
+                        process.take_discarded_resident_signal_fold(request)
+                    });
+                    return SelectedSignalFoldService::Progressed;
+                }
+                let alias_priority = match &origin {
+                    dreamvm_process::ResidentSignalExitOrigin::LocalAlias(alias)
+                    | dreamvm_process::ResidentSignalExitOrigin::ValidatedInboundAlias(alias) => {
+                        let target = self
+                            .state()
+                            .resolve_selected_inbound_alias_exit(alias, alias_priority);
+                        let Some((owner, priority)) = target
+                            .map(|target| target.into_parts())
+                            .filter(|(owner, _)| owner == pid)
+                        else {
+                            let _ = self.with_resident_mut(pid, |process| {
+                                process.take_discarded_resident_signal_fold(request)
+                            });
+                            return SelectedSignalFoldService::Progressed;
+                        };
+                        let _ = owner;
+                        priority
+                    }
+                    _ => alias_priority,
+                };
+                let Some((trap_exit, active_link, link_priority)) =
+                    self.with_resident(pid, |process| {
+                        let active_link = if link_exit {
+                            process.rare_opt().is_some_and(|rare| {
+                                rare.links.contains(&from)
+                                    && !rare.links_unlinking.contains_key(&from)
+                            })
+                        } else {
+                            true
+                        };
+                        let link_priority = link_exit
+                            && process
+                                .rare_opt()
+                                .is_some_and(|rare| rare.priority_links.contains(&from));
+                        (process.flags.trap_exit, active_link, link_priority)
+                    })
+                else {
+                    return SelectedSignalFoldService::Retry;
+                };
+                if !active_link {
+                    let _ = self.with_resident_mut(pid, |process| {
+                        process.take_discarded_resident_signal_fold(request)
+                    });
+                    self.with_resident_mut(pid, |process| {
+                        let rare = process.rare_mut();
+                        rare.links.remove(&from);
+                        rare.priority_links.remove(&from);
+                        rare.links_unlinking.remove(&from);
+                    });
+                    return SelectedSignalFoldService::Progressed;
+                }
+                let direct_kill = reason == ResidentSignalFoldReason::Kill && !link_exit;
+                let convert = trap_exit && !direct_kill;
+                if convert {
+                    match self.drive_selected_signal_fold_message(
+                        pid,
+                        request,
+                        link_priority || alias_priority,
+                        None,
+                    ) {
+                        ResidentSignalFoldSliceOutcome::Absent
+                        | ResidentSignalFoldSliceOutcome::Retry => SelectedSignalFoldService::Retry,
+                        ResidentSignalFoldSliceOutcome::Installed {
+                            retirement_incident,
+                        } => {
+                            if link_exit {
+                                self.with_resident_mut(pid, |process| {
+                                    let rare = process.rare_mut();
+                                    rare.links.remove(&from);
+                                    rare.priority_links.remove(&from);
+                                });
+                            }
+                            if retirement_incident {
+                                self.exit_process(resident_pid, ExitReason::SystemLimit);
+                                SelectedSignalFoldService::Exited
+                            } else {
+                                SelectedSignalFoldService::Progressed
+                            }
+                        }
+                    }
+                } else if reason == ResidentSignalFoldReason::Normal && !normal_kills {
+                    let discarded = self.with_resident_mut(pid, |process| {
+                        process.take_discarded_resident_signal_fold(request)
+                    });
+                    if !matches!(discarded, Some(Ok(Signal::Exit { .. }))) {
+                        return SelectedSignalFoldService::Retry;
+                    }
+                    if link_exit {
+                        self.with_resident_mut(pid, |process| {
+                            let rare = process.rare_mut();
+                            rare.links.remove(&from);
+                            rare.priority_links.remove(&from);
+                            rare.links_unlinking.remove(&from);
+                        });
+                    }
+                    SelectedSignalFoldService::Progressed
+                } else {
+                    let source = self
+                        .with_resident_mut(pid, |process| {
+                            process.take_discarded_resident_signal_fold(request)
+                        })
+                        .and_then(Result::ok);
+                    if link_exit {
+                        self.with_resident_mut(pid, |process| {
+                            let rare = process.rare_mut();
+                            rare.links.remove(&from);
+                            rare.priority_links.remove(&from);
+                        });
+                    }
+                    let Some(Signal::Exit { reason, .. }) = source else {
+                        return SelectedSignalFoldService::Retry;
+                    };
+                    let reason = if link_exit && matches!(reason, ExitReason::Kill) {
+                        ExitReason::LinkedKill
+                    } else {
+                        reason
+                    };
+                    self.retain_selected_signal_exit_for_scheduler(resident_pid, reason);
+                    SelectedSignalFoldService::Exited
+                }
+            }
+            ResidentSignalFoldSnapshot::PortExit { from, reason } => {
+                let trapping = self
+                    .with_resident(pid, |process| process.flags.trap_exit)
+                    .unwrap_or(false);
+                let priority = self
+                    .with_resident(pid, |process| process.selected_port_link_priority(&from))
+                    .unwrap_or(false);
+                if trapping {
+                    match self.drive_selected_signal_fold_message(pid, request, priority, None) {
+                        ResidentSignalFoldSliceOutcome::Absent
+                        | ResidentSignalFoldSliceOutcome::Retry => SelectedSignalFoldService::Retry,
+                        ResidentSignalFoldSliceOutcome::Installed {
+                            retirement_incident,
+                        } => {
+                            if retirement_incident {
+                                self.exit_process(resident_pid, ExitReason::SystemLimit);
+                                SelectedSignalFoldService::Exited
+                            } else {
+                                self.with_resident_mut(pid, |process| {
+                                    process.commit_selected_port_link_priority(from.clone(), false)
+                                });
+                                #[cfg(feature = "beam")]
+                                self.record_consumed_port_link_exit(pid, &from);
+                                SelectedSignalFoldService::Progressed
+                            }
+                        }
+                    }
+                } else if reason == ResidentSignalFoldReason::Normal {
+                    let consumed = self.with_resident_mut(pid, |process| {
+                        process.take_discarded_resident_signal_fold(request)
+                    });
+                    if matches!(consumed, Some(Ok(_))) {
+                        self.with_resident_mut(pid, |process| {
+                            process.commit_selected_port_link_priority(from.clone(), false)
+                        });
+                        #[cfg(feature = "beam")]
+                        self.record_consumed_port_link_exit(pid, &from);
+                    }
+                    SelectedSignalFoldService::Progressed
+                } else {
+                    let source = self
+                        .with_resident_mut(pid, |process| {
+                            process.take_discarded_resident_signal_fold(request)
+                        })
+                        .and_then(Result::ok);
+                    let Some(Signal::PortExit { reason, .. }) = source else {
+                        return SelectedSignalFoldService::Retry;
+                    };
+                    self.exit_process_from_port_signal(resident_pid, reason);
+                    SelectedSignalFoldService::Exited
+                }
+            }
+            ResidentSignalFoldSnapshot::AliasMessage {
+                alias,
+                from,
+                priority,
+            } => {
+                if self.state().resolve_alias(&alias).as_ref() != Some(resident_pid) {
+                    let _ = self.with_resident_mut(pid, |process| {
+                        process.take_discarded_resident_signal_fold(request)
+                    });
+                    return SelectedSignalFoldService::Progressed;
+                }
+                let reply_demonitor = match self.prepare_selected_reply_demonitor(pid, &alias) {
+                    Ok(reply_demonitor) => reply_demonitor,
+                    Err(()) => return SelectedSignalFoldService::Retry,
+                };
+                let priority = priority && self.state().is_priority_alias(&alias);
+                #[cfg(feature = "beam")]
+                let receive_vm = self.vm_registries.clone();
+                #[cfg(not(feature = "beam"))]
+                let _ = from;
+                let outcome = match self.with_resident_mut(pid, |process| {
+                    #[cfg(feature = "beam")]
+                    let routes =
+                        prepare_selected_receive_trace_routes(receive_vm.as_deref(), process)?;
+                    let bookmark = process.publish_resident_alias_signal_fold(request, priority)?;
+                    #[cfg(feature = "beam")]
+                    if !routes.is_empty() {
+                        process.install_selected_receive_trace_holder(
+                            dreamvm_process::SelectedPendingReceiveTrace {
+                                bookmark,
+                                from,
+                                routes,
+                                message_source: None,
+                                batch_prepared: false,
+                            },
+                        );
+                    }
+                    #[cfg(not(feature = "beam"))]
+                    let _ = bookmark;
+                    Ok::<(), ()>(())
+                }) {
+                    Some(Ok(())) => ResidentSignalFoldSliceOutcome::Installed {
+                        retirement_incident: false,
+                    },
+                    Some(Err(())) => ResidentSignalFoldSliceOutcome::Retry,
+                    None => ResidentSignalFoldSliceOutcome::Absent,
+                };
+                match outcome {
+                    ResidentSignalFoldSliceOutcome::Absent
+                    | ResidentSignalFoldSliceOutcome::Retry => SelectedSignalFoldService::Retry,
+                    ResidentSignalFoldSliceOutcome::Installed {
+                        retirement_incident,
+                    } => {
+                        if let Some(reply_demonitor) = reply_demonitor
+                            && let Err(incident) =
+                                self.commit_selected_reply_demonitor(pid, &alias, reply_demonitor)
+                        {
+                            self.exit_process_with_contained_incident(
+                                resident_pid,
+                                ExitReason::SystemLimit,
+                                incident,
+                            );
+                            return SelectedSignalFoldService::Exited;
+                        }
+                        self.state()
+                            .consume_selected_reply_alias(&alias, resident_pid);
+                        if retirement_incident {
+                            self.exit_process(resident_pid, ExitReason::SystemLimit);
+                            SelectedSignalFoldService::Exited
+                        } else {
+                            SelectedSignalFoldService::Progressed
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn drain_native_process_signals_with_service(
+        &mut self,
+        resident_pid: &DreamPid,
+        allow_selected_system_task_service: bool,
+        #[cfg(feature = "beam")] mut trace_progress: Option<&mut bool>,
+        #[cfg(feature = "beam")] mut port_table: Option<&mut dreamvm_port::PortTable>,
+        #[cfg(feature = "beam")] deliveries: Option<
+            &Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+        >,
+    ) -> bool {
+        // Complete admitted final release before another arm can join the
+        // recipient cohort. Direct kill retains its original resource-free
+        // prefix drain; paused payloads then retire with that terminal.
+        if !self.settle_suspension_timer_release(resident_pid) {
+            return false;
+        }
+        // Native-only owners have no interpreter system-task service.
+        let _ = allow_selected_system_task_service;
+        let Some(pid_key) = self.local_pid_key(resident_pid) else {
+            return false;
+        };
+        let Some(resident_pid) = self.resident_pid(resident_pid) else {
+            return false;
+        };
+        let pid = pid_key;
+        let mut progressed = false;
+        #[cfg(feature = "beam")]
+        if self
+            .with_resident(pid, |process| process.inbox.has_pending_direct_kill())
+            .unwrap_or(false)
+        {
+            // The original rootless receive coordinate cannot execute after
+            // kill. Withdraw only that barrier so earlier ordered relationship
+            // effects can settle before the fatal signal is consumed.
+            self.with_beam_task_mut(pid, |task| {
+                task.interp.abort_resident_receive_candidate();
+            });
+        }
+        #[cfg(feature = "beam")]
+        match self.advance_target_relationship_trace(&resident_pid, port_table.as_deref_mut()) {
+            None => {}
+            Some(Ok(false)) => return false,
+            Some(Ok(true)) => progressed = true,
+            Some(Err(incident)) => {
+                self.exit_process_with_contained_incident(
+                    &resident_pid,
+                    ExitReason::SystemLimit,
+                    incident,
+                );
+                return true;
+            }
+        }
+        #[cfg(feature = "beam")]
+        let tracer_scheduler_id = self.selected_tracer_runtime.as_ref().map(|(_, id)| *id);
+        loop {
+            #[cfg(feature = "beam")]
+            if self
+                .with_beam_task(pid, |task| {
+                    task.interp.has_active_resident_receive_candidate()
+                })
+                .unwrap_or(false)
+                && !self
+                    .with_resident(pid, |process| process.inbox.has_high_priority_signal())
+                    .unwrap_or(false)
+            {
+                // Every ordinary front consumer can change the physical
+                // receive coordinate, including discarded signal placeholders.
+                // Resume its original task first; direct kill stays eligible.
+                break;
+            }
+            // A socket can be handed to a Rust host, lifecycle-only process, or
+            // fiber. Those owners have no Dispatcher slot, so advance the same
+            // arrival-positioned HTTP charlist builder here. One invocation
+            // performs at most one bounded slice; the scheduler wrapper
+            // re-publishes a wake while construction remains.
+            #[cfg(feature = "beam")]
+            match self.drive_selected_deferred_message(pid) {
+                DeferredMessageSliceOutcome::Absent => {}
+                DeferredMessageSliceOutcome::Retry => break,
+                DeferredMessageSliceOutcome::Yielded {
+                    retirement_incident,
+                }
+                | DeferredMessageSliceOutcome::Installed {
+                    retirement_incident,
+                } => {
+                    progressed = true;
+                    if retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::http_delivery",
+                            "deferred HTTP build committed after contained root retirement"
+                        );
+                    }
+                    break;
+                }
+            }
+
+            #[cfg(feature = "beam")]
+            if allow_selected_system_task_service
+                && matches!(
+                    self.resident_execution_kind(pid),
+                    Some(ResidentExecutionKind::Taskless | ResidentExecutionKind::RustHost)
+                )
+            {
+                let (system_task_pending, introspect_pending) = self
+                    .with_resident(pid, |process| {
+                        (
+                            process.has_pending_system_gc()
+                                || process.has_pending_system_code_checks(),
+                            !process.pending_introspect_is_empty(),
+                        )
+                    })
+                    .unwrap_or((false, false));
+                if system_task_pending
+                    && self.resident_execution_kind(pid) == Some(ResidentExecutionKind::Taskless)
+                {
+                    progressed = true;
+                    match self.complete_taskless_selected_system_tasks(pid) {
+                        SelectedSystemTaskService::Completed => continue,
+                        SelectedSystemTaskService::Retry => break,
+                        SelectedSystemTaskService::Contained(incident) => {
+                            self.exit_process_with_contained_incident(
+                                &resident_pid,
+                                ExitReason::SystemLimit,
+                                incident,
+                            );
+                            break;
+                        }
+                    }
+                }
+                if introspect_pending {
+                    progressed = true;
+                    let completion = match self.resident_execution_kind(pid) {
+                        Some(ResidentExecutionKind::RustHost) => {
+                            self.complete_rust_host_selected_introspect(pid, port_table.as_deref())
+                        }
+                        _ => self.complete_taskless_selected_introspect(pid, port_table.as_deref()),
+                    };
+                    match completion {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(SelectedIntrospectTargetBuildFailure::Retry) => break,
+                        Err(SelectedIntrospectTargetBuildFailure::Fatal) => {
+                            self.exit_process(&resident_pid, ExitReason::SystemLimit);
+                            break;
+                        }
+                        Err(SelectedIntrospectTargetBuildFailure::Contained(incident)) => {
+                            self.exit_process_with_contained_incident(
+                                &resident_pid,
+                                ExitReason::SystemLimit,
+                                incident,
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "beam")]
+            if matches!(
+                self.resident_execution_kind(pid),
+                Some(
+                    ResidentExecutionKind::Beam
+                        | ResidentExecutionKind::Taskless
+                        | ResidentExecutionKind::RustHost
+                )
+            ) && self
+                .with_resident(pid, |process| {
+                    process.next_signal_is_selected_introspect_request()
+                })
+                .unwrap_or(false)
+            {
+                if !allow_selected_system_task_service {
+                    break;
+                }
+                match self.with_resident_owner(|owner| {
+                    ResidentCallbackContext::admit_next_selected_introspect(owner, pid)
+                }) {
+                    dreamvm_process::SelectedSignalAdmission::Accepted => {
+                        progressed = true;
+                    }
+                    dreamvm_process::SelectedSignalAdmission::NotFront => {
+                        unreachable!("the resident request probe retains the boxed front")
+                    }
+                    dreamvm_process::SelectedSignalAdmission::Retry
+                    | dreamvm_process::SelectedSignalAdmission::Exiting => {}
+                }
+                break;
+            }
+            #[cfg(feature = "beam")]
+            if self
+                .with_resident(pid, |process| {
+                    process.next_signal_is_selected_internal_system_task()
+                })
+                .unwrap_or(false)
+            {
+                if !allow_selected_system_task_service {
+                    break;
+                }
+                if self.resident_execution_kind(pid) == Some(ResidentExecutionKind::Beam) {
+                    let key = LocalPidKey::validated(self.state.identity_domain(), &resident_pid)
+                        .expect("the parked code-check target belongs to this VM");
+                    let Some(mut lease) = self
+                        .residents
+                        .lease_pid(&resident_pid)
+                        .expect("the parked code-check target retains its exact owner")
+                    else {
+                        break;
+                    };
+                    let admission = lease.with_exact_resident(|resident, _heap| {
+                        let mut context = ResidentCallbackContext {
+                            state: &mut self.state,
+                            residents: ResidentAccess::Current(resident),
+                            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                        };
+                        ResidentOps::with_callbacks(
+                            &mut context,
+                            &ResidentCallbackContext::CALLBACKS,
+                            Some(CurrentResident::new(&resident_pid, &key)),
+                            |residents| {
+                                residents.admit_next_selected_internal_system_task(&resident_pid)
+                            },
+                        )
+                    });
+                    lease
+                        .restore_origin()
+                        .expect("parked code-check admission restores its exact membership");
+                    match admission {
+                        dreamvm_process::SelectedSignalAdmission::Accepted => {
+                            progressed = true;
+                        }
+                        dreamvm_process::SelectedSignalAdmission::NotFront => {
+                            unreachable!("the internal system-task probe retains its boxed front")
+                        }
+                        dreamvm_process::SelectedSignalAdmission::Retry
+                        | dreamvm_process::SelectedSignalAdmission::Exiting => {}
+                    }
+                    break;
+                }
+                let (kind, reply) = self
+                    .with_resident_mut(pid, |process| {
+                        process.inbox.take_next_selected_internal_system_task()
+                    })
+                    .flatten()
+                    .expect("the internal system-task probe retains its boxed front");
+                let SystemTaskKind::CheckProcessCode { .. } = kind else {
+                    unreachable!("internal purge fanout carries only code checks")
+                };
+                progressed = true;
+                let publication = self.with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
+                });
+                if let Err(incident) = publication {
+                    self.exit_process_with_contained_incident(
+                        &resident_pid,
+                        ExitReason::SystemLimit,
+                        incident,
+                    );
+                    break;
+                }
+                continue;
+            }
+
+            if let Some(has_registered_name) = self
+                .with_resident(pid, |process| {
+                    process.next_signal_selected_monitor_has_registered_name()
+                })
+                .flatten()
+                && self
+                    .with_resident_mut(pid, |process| {
+                        process.try_reserve_selected_process_monitor_target(has_registered_name)
+                    })
+                    .is_none_or(|reservation| reservation.is_err())
+            {
+                break;
+            }
+
+            match self.drive_next_selected_signal_fold(pid, &resident_pid) {
+                SelectedSignalFoldService::Absent => {}
+                SelectedSignalFoldService::Retry => break,
+                SelectedSignalFoldService::Progressed => {
+                    progressed = true;
+                    continue;
+                }
+                SelectedSignalFoldService::Exited => {
+                    progressed = true;
+                    break;
+                }
+            }
+
+            #[cfg(feature = "beam")]
+            if self
+                .with_resident(pid, |process| {
+                    process.inbox.next_signal_is_selected_trace_change()
+                })
+                .unwrap_or(false)
+                && self
+                    .with_beam_task_mut(pid, |task| {
+                        matches!(task.pending_resident_materialization.as_ref(),
+                        Some(crate::task::PendingResidentMaterialization::RootlessTrace(pending))
+                            if pending.relationship_call.is_some())
+                    })
+                    .unwrap_or(false)
+            {
+                // PID trace/3 takes target MAIN in OTP-29.0.5. It cannot mutate
+                // this source while its original link BIF is awaiting callbacks.
+                break;
+            }
+
+            #[cfg(feature = "beam")]
+            if let Some((snapshot, admission, mut retained_probe)) = self
+                .with_resident_mut(pid, |process| {
+                    process.inbox.take_next_selected_trace_change_probe()
+                })
+                .flatten()
+            {
+                let mut first = None;
+                let mut preparation_failure = None;
+                let port_subject =
+                    matches!(snapshot.target, dreamvm_error::YieldingTraceTarget::Port(_));
+                if port_subject {
+                    // OTP-29.0.5 start_trace probes enabled under the Port lock.
+                    // The same Home head therefore owns probe, callback and
+                    // final mutation, not merely a pre-callback observation.
+                    self.with_resident_mut(pid, |process| {
+                        process
+                            .inbox
+                            .restore_next_selected_trace_change_probe(retained_probe.take());
+                    })
+                    .expect("same actor retains the original front request");
+                    match self.transfer_selected_port_trace_change_home(
+                        &resident_pid,
+                        port_table.as_deref(),
+                        &snapshot,
+                    ) {
+                        Ok(accepted) => {
+                            if let Some(admission) = admission {
+                                retain_first_panic(admission.retire(), &mut first);
+                            }
+                            retain_first_panic(
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    drop(snapshot)
+                                })),
+                                &mut first,
+                            );
+                            if let Some(incident) = first {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            progressed = true;
+                            if accepted {
+                                continue;
+                            }
+                            break;
+                        }
+                        Err(outcome) => preparation_failure = Some(outcome),
+                    }
+                }
+                if !port_subject && admission.is_some() && retained_probe.is_none() {
+                    match self.prepare_selected_trace_change_probe(&resident_pid, &snapshot) {
+                        Ok(probe) => retained_probe = probe,
+                        Err(outcome) => preparation_failure = Some(outcome),
+                    }
+                }
+                let settlement = if let Some(outcome) = preparation_failure {
+                    Some((outcome, None))
+                } else if let Some(admission) = admission.as_ref() {
+                    match retained_probe.as_mut() {
+                        None => None,
+                        Some(probe) => match self.advance_selected_trace_change_probe(
+                            &resident_pid,
+                            &snapshot,
+                            admission,
+                            probe,
+                        ) {
+                            Ok(Ok(SelectedTraceProbeStep::Advanced)) => {
+                                if let Some(progress) = trace_progress.as_deref_mut() {
+                                    *progress = true;
+                                }
+                                None
+                            }
+                            Ok(Ok(SelectedTraceProbeStep::Retry)) => None,
+                            Ok(Ok(SelectedTraceProbeStep::Ready)) => self
+                                .settle_selected_owner_trace_change(
+                                    &resident_pid,
+                                    &snapshot,
+                                    port_table.as_deref(),
+                                    Some(admission),
+                                    Some(probe),
+                                    None,
+                                ),
+                            Ok(Err(outcome)) => Some((outcome, None)),
+                            Err(incident) => Some((
+                                dreamvm_error::SelectedTraceChangeOutcome::Retired,
+                                Some(incident),
+                            )),
+                        },
+                    }
+                } else {
+                    self.settle_selected_owner_trace_change(
+                        &resident_pid,
+                        &snapshot,
+                        port_table.as_deref(),
+                        None,
+                        None,
+                        None,
+                    )
+                };
+                if !port_subject {
+                    self.with_resident_mut(pid, |process| {
+                        process
+                            .inbox
+                            .restore_next_selected_trace_change_probe(retained_probe.take());
+                    })
+                    .expect("the target service retains its resident owner");
+                }
+                if let Some(admission) = admission {
+                    retain_first_panic(admission.retire(), &mut first);
+                }
+                let Some((outcome, incident)) = settlement else {
+                    retain_first_panic(
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(snapshot))),
+                        &mut first,
+                    );
+                    if let Some(incident) = first {
+                        self.exit_process_with_contained_incident(
+                            &resident_pid,
+                            ExitReason::SystemLimit,
+                            incident,
+                        );
+                    }
+                    progressed = true;
+                    break;
+                };
+                if let Some(incident) = incident {
+                    retain_first_panic(Err(incident), &mut first);
+                }
+
+                let signal = self
+                    .with_resident_mut(pid, dreamvm_process::Process::next_signal)
+                    .flatten()
+                    .expect("the target transaction retains its exact front request");
+                let Signal::SelectedTraceChange { request: transfer } = signal else {
+                    unreachable!("target-owner settlement cannot replace its arrival slot")
+                };
+                // Both resident visits and the registry guard have ended.
+                // Retire owned tracer state before waking its unique caller.
+                let dreamvm_process::SelectedTraceChangeRequest {
+                    request,
+                    session,
+                    admission,
+                    probe,
+                    ack,
+                } = transfer;
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(request))),
+                    &mut first,
+                );
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(session))),
+                    &mut first,
+                );
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(snapshot))),
+                    &mut first,
+                );
+                if let Some(probe) = probe {
+                    retain_first_panic(probe.retire(), &mut first);
+                }
+                if let Some(admission) = admission {
+                    retain_first_panic(admission.retire(), &mut first);
+                }
+                let outcome = if first.is_some() {
+                    dreamvm_error::SelectedTraceChangeOutcome::Retired
+                } else {
+                    outcome
+                };
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        ack.complete(outcome)
+                    })),
+                    &mut first,
+                );
+                if let Some(incident) = first {
+                    tracing::error!(
+                        target: "dreamvm_sched::trace_change",
+                        "target trace settlement contains a retirement or acknowledgement incident"
+                    );
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                progressed = true;
+                continue;
+            }
+
+            let link_snapshot = match self.with_resident(pid, |process| {
+                process.inbox.next_signal_selected_link_source()
+            }) {
+                Some(Ok(snapshot)) => snapshot,
+                Some(Err(_)) => break,
+                None => None,
+            };
+
+            if link_snapshot.is_some()
+                && self
+                    .with_resident_mut(pid, |process| process.try_reserve_selected_process_link())
+                    .is_none_or(|reservation| reservation.is_err())
+            {
+                break;
+            }
+            #[cfg(not(feature = "beam"))]
+            if link_snapshot
+                .as_ref()
+                .is_some_and(|(_, inheritance)| inheritance.is_some())
+            {
+                break;
+            }
+            // Keep the unlink front and its correlation intact until its
+            // exact local acknowledgement carrier has been admitted. Remote
+            // acknowledgements belong to the distribution connection, which
+            // emits them before admitting the inbound unlink event.
+
+            let unlink_snapshot = self
+                .with_resident(pid, |process| {
+                    process.inbox.next_signal_selected_unlink_source()
+                })
+                .flatten();
+            let prepared_unlink_ack = if let Some((from, id)) = unlink_snapshot.as_ref() {
+                if from.local_parts(self.state().identity_domain()).is_some() {
+                    match self.state_mut().prepare_resident_delivery_route(from) {
+                        Ok(Some(route)) => {
+                            match route.prepare_dist_unlink_ack(resident_pid.clone(), *id) {
+                                Ok(delivery) => Some(delivery),
+                                Err(_) => break,
+                            }
+                        }
+                        Ok(None) => None,
+                        Err(()) => break,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            #[cfg(not(feature = "beam"))]
+            drop(unlink_snapshot);
+            #[cfg(feature = "beam")]
+            let trace_vm = if link_snapshot.is_some() || unlink_snapshot.is_some() {
+                self.vm_registries.clone()
+            } else {
+                None
+            };
+            #[cfg(feature = "beam")]
+            let mut trace_sessions = trace_vm.as_ref().map(|vm| {
+                vm.trace
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
+            #[cfg(feature = "beam")]
+            let prepared_inheritance = if let Some(inheritance) = link_snapshot
+                .as_ref()
+                .and_then(|(_, inheritance)| inheritance.as_ref())
+            {
+                let Some(sessions) = trace_sessions.as_mut() else {
+                    break;
+                };
+                match sessions.prepare_selected_link_trace_target(&resident_pid, inheritance) {
+                    Ok(prepared) => Some(prepared),
+                    Err(dreamvm_trace::registry::SelectedTraceePublicationRejection::IdentityExhausted) => {
+                        // A finite identity namespace cannot recover by retrying
+                        // this same front. Release the registry before terminal work.
+                        drop(trace_sessions);
+                        self.exit_process(&resident_pid, ExitReason::SystemLimit);
+                        progressed = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            } else {
+                None
+            };
+            #[cfg(feature = "beam")]
+            let prepared_target_trace = {
+                use dreamvm_process::inbox::ResidentRelationshipTraceOperation as Operation;
+                let event = if let Some((from, _)) = link_snapshot.as_ref() {
+                    (!self
+                        .with_resident(pid, |process| process.selected_process_link_state(from).0)
+                        .unwrap_or(false))
+                    .then_some((from, Operation::GettingLinked))
+                } else if let Some((from, _)) = unlink_snapshot.as_ref() {
+                    (self
+                        .with_resident(pid, |process| process.selected_process_link_state(from))
+                        .unwrap_or((false, false))
+                        == (true, false))
+                        .then_some((from, Operation::GettingUnlinked))
+                } else {
+                    None
+                };
+                match (event, trace_sessions.as_ref()) {
+                    (Some((from, operation)), Some(sessions)) => {
+                        let routes;
+                        let selected_routes = match prepared_inheritance.as_ref() {
+                            Some(prepared) => prepared.routes(),
+                            None => {
+                                routes = match sessions.selected_proc_routes(&resident_pid) {
+                                    Ok(routes) => routes,
+                                    Err(_) => break,
+                                };
+                                &routes
+                            }
+                        };
+                        match prepare_selected_relationship_trace(
+                            &mut self.state,
+                            port_table.as_deref_mut(),
+                            &resident_pid,
+                            selected_routes,
+                            operation,
+                            from,
+                            None,
+                            tracer_scheduler_id,
+                            self.host_op_router
+                                .as_ref()
+                                .map(|router| router.senders.as_slice()),
+                        ) {
+                            Ok(prepared) => Some(prepared),
+                            Err(()) => break,
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            #[cfg(feature = "beam")]
+            let target_trace_deferred = prepared_target_trace
+                .as_ref()
+                .is_some_and(|trace| trace.needs_postlease());
+            #[cfg(feature = "beam")]
+            if target_trace_deferred
+                && self
+                    .nominate_pending_resident_service(&resident_pid, 0, dreamvm_timer::now_ms())
+                    .is_err()
+            {
+                drop(trace_sessions);
+                if let Some(trace) = prepared_target_trace
+                    && let Err(incident) = trace.retire()
+                {
+                    self.exit_process_with_contained_incident(
+                        &resident_pid,
+                        ExitReason::SystemLimit,
+                        incident,
+                    );
+                    progressed = true;
+                }
+                break;
+            }
+            let prepared_save_calls = match self.with_resident_mut(pid, |process| {
+                let Some(Some(depth)) = process.inbox.next_signal_process_flag_depth() else {
+                    return Ok(None);
+                };
+                if matches!(
+                    process.status,
+                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                ) {
+                    return Ok(None);
+                }
+                prepare_save_calls_history(process, depth).map(|calls| Some((depth, calls)))
+            }) {
+                Some(Ok(prepared)) => prepared,
+                Some(Err(())) | None => break,
+            };
+            let signal = self
+                .with_resident_mut(pid, dreamvm_process::Process::next_signal)
+                .flatten();
+            let Some(signal) = signal else { break };
+            progressed = true;
+            match signal {
+                Signal::Exit {
+                    reason, link_exit, ..
+                } => {
+                    assert!(
+                        reason.is_kill() && !link_exit,
+                        "only direct kill bypasses the selected arrival-ordered fold"
+                    );
+                    self.retain_selected_signal_exit_for_scheduler(&resident_pid, reason);
+                    break;
+                }
+
+                Signal::Down { .. }
+                | Signal::TimeOffsetChange { .. }
+                | Signal::PortExit { .. }
+                | Signal::AliasMsg { .. }
+                | Signal::ResidentSignalFold { .. } => {
+                    unreachable!("selected term-bearing signals are retained by the owner fold")
+                }
+                Signal::Monitor {
+                    ref_id,
+                    by,
+                    registered_name,
+                } => {
+                    // Distribution ingress has already classified remote
+                    // relationship sources. Retain that external provenance;
+                    // only the resident target needs this kernel's authority.
+                    self.with_resident_mut(pid, |process| {
+                        process.record_incoming_monitor(ref_id, by, registered_name);
+                    });
+                }
+                Signal::Demonitor { ref_id } => {
+                    self.with_resident_mut(pid, |process| {
+                        process.remove_incoming_monitor(&ref_id);
+                    });
+                }
+                Signal::Link { from, .. } => {
+                    #[cfg(feature = "beam")]
+                    let trace_route_published = prepared_inheritance.as_ref().is_some_and(
+                        dreamvm_trace::registry::PreparedSelectedLinkTraceTarget::has_changes,
+                    );
+                    #[cfg(feature = "beam")]
+                    let retired_inheritance = if let Some(prepared) = prepared_inheritance {
+                        let (flags, retired) = trace_sessions
+                            .as_mut()
+                            .expect("inherited trace rows retain their registry guard")
+                            .commit_selected_link_trace_target(resident_pid.clone(), prepared);
+                        self.with_resident_mut(pid, |process| process.flags.trace_flags = flags);
+                        Some(retired)
+                    } else {
+                        None
+                    };
+                    self.with_resident_mut(pid, |process| {
+                        process.rare_mut().links.insert(from);
+                    });
+                    #[cfg(feature = "beam")]
+                    {
+                        drop(trace_sessions.take());
+                        if trace_route_published
+                            && let Some(barrier) = self.state.trace_code_barrier()
+                        {
+                            barrier();
+                        }
+                        if let Some(prepared) = prepared_target_trace {
+                            let publication = if target_trace_deferred {
+                                let mut source = Some(prepared);
+                                match self
+                                    .residents
+                                    .retain_pending_relationship_trace(&resident_pid, &mut source)
+                                {
+                                    Ok(()) => Ok(()),
+                                    Err(error) => {
+                                        let mut first =
+                                            Some(Box::new(error)
+                                                as crate::host_attachment::HostPanic);
+                                        if let Some(source) = source {
+                                            retain_first_panic(source.retire(), &mut first);
+                                        }
+                                        Err(first.expect("attachment failure owns its incident"))
+                                    }
+                                }
+                            } else {
+                                self.with_resident_owner(|owner| {
+                                    publish_selected_relationship_trace(
+                                        owner,
+                                        port_table.as_deref_mut(),
+                                        prepared,
+                                    )
+                                })
+                            };
+                            if let Err(incident) = publication {
+                                self.exit_process_with_contained_incident(
+                                    &resident_pid,
+                                    ExitReason::SystemLimit,
+                                    incident,
+                                );
+                                break;
+                            }
+                        }
+                        if let Err(incident) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                drop(retired_inheritance)
+                            }))
+                        {
+                            self.exit_process_with_contained_incident(
+                                &resident_pid,
+                                ExitReason::SystemLimit,
+                                incident,
+                            );
+                            break;
+                        }
+                        if target_trace_deferred {
+                            break;
+                        }
+                    }
+                }
+                Signal::Unlink { from, id } => {
+                    #[cfg(feature = "beam")]
+                    {
+                        drop(trace_sessions.take());
+                        if let Some(prepared) = prepared_target_trace {
+                            let publication = if target_trace_deferred {
+                                let mut source = Some(prepared);
+                                match self
+                                    .residents
+                                    .retain_pending_relationship_trace(&resident_pid, &mut source)
+                                {
+                                    Ok(()) => Ok(()),
+                                    Err(error) => {
+                                        let mut first =
+                                            Some(Box::new(error)
+                                                as crate::host_attachment::HostPanic);
+                                        if let Some(source) = source {
+                                            retain_first_panic(source.retire(), &mut first);
+                                        }
+                                        Err(first.expect("attachment failure owns its incident"))
+                                    }
+                                }
+                            } else {
+                                self.with_resident_owner(|owner| {
+                                    publish_selected_relationship_trace(
+                                        owner,
+                                        port_table.as_deref_mut(),
+                                        prepared,
+                                    )
+                                })
+                            };
+                            if let Err(incident) = publication {
+                                self.exit_process_with_contained_incident(
+                                    &resident_pid,
+                                    ExitReason::SystemLimit,
+                                    incident,
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    let unlinking_back = self
+                        .with_resident(pid, |process| {
+                            process
+                                .rare_opt()
+                                .is_some_and(|rare| rare.links_unlinking.contains_key(&from))
+                        })
+                        .unwrap_or(false);
+                    if !unlinking_back {
+                        self.with_resident_mut(pid, |process| {
+                            if let Some(rare) = process.rare_opt_mut() {
+                                rare.links.remove(&from);
+                                rare.priority_links.remove(&from);
+                            }
+                        });
+                    }
+
+                    {
+                        let _ = id;
+                        if let Some(delivery) = prepared_unlink_ack {
+                            let publication = self.with_resident_owner(|owner| {
+                                dreamvm_process::commit_prepared_resident_signal_delivery(
+                                    owner, delivery,
+                                )
+                            });
+                            if let Err(incident) = publication {
+                                self.exit_process_with_contained_incident(
+                                    &resident_pid,
+                                    ExitReason::SystemLimit,
+                                    incident,
+                                );
+                                break;
+                            }
+                        }
+                        #[cfg(feature = "beam")]
+                        if target_trace_deferred {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                Signal::UnlinkAck { from, id } => {
+                    self.with_resident_mut(pid, |process| {
+                        let pending_id = process
+                            .rare_opt()
+                            .and_then(|rare| rare.links_unlinking.get(&from).copied());
+                        if pending_id == Some(id) {
+                            let rare = process.rare_mut();
+                            rare.links.remove(&from);
+                            rare.links_unlinking.remove(&from);
+                            rare.priority_links.remove(&from);
+                        }
+                    });
+                }
+                #[cfg(feature = "beam")]
+                Signal::SystemTask {
+                    request_id,
+                    requester,
+                    kind,
+                } => {
+                    match self.serve_taskless_system_task(
+                        pid,
+                        requester,
+                        request_id,
+                        kind,
+                        allow_selected_system_task_service,
+                    ) {
+                        SelectedSystemTaskService::Completed => {}
+                        SelectedSystemTaskService::Retry => break,
+                        SelectedSystemTaskService::Contained(incident) => {
+                            self.exit_process_with_contained_incident(
+                                &resident_pid,
+                                ExitReason::SystemLimit,
+                                incident,
+                            );
+                            break;
+                        }
+                    };
+                }
+                #[cfg(feature = "beam")]
+                Signal::InternalSystemTask { .. } => unreachable!(
+                    "selected native drains preclassify internal tasks under Service authority"
+                ),
+
+                Signal::ResetSeqTrace { mut reply } => {
+                    self.with_resident_mut(pid, |process| process.retire_stale_seq_trace_state());
+                    reply.mark_process_liveness_alive();
+                    if let Err(incident) = self.with_resident_owner(|owner| {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
+                    }) {
+                        self.exit_process_with_contained_incident(
+                            &resident_pid,
+                            ExitReason::SystemLimit,
+                            incident,
+                        );
+                        break;
+                    }
+                }
+
+                Signal::NativeInfoRequest { mut reply } => {
+                    let snapshot = self
+                        .with_resident(
+                            &resident_pid,
+                            dreamvm_process::NativeResidentSnapshot::capture,
+                        )
+                        .flatten();
+                    reply.select_native_info_snapshot(snapshot);
+                    if let Err(incident) = self.with_resident_owner(|owner| {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
+                    }) {
+                        self.exit_process_with_contained_incident(
+                            &resident_pid,
+                            ExitReason::SystemLimit,
+                            incident,
+                        );
+                        break;
+                    }
+                }
+
+                Signal::GroupLeaderRequest {
+                    new_leader,
+                    mut reply,
+                } => {
+                    let changed = self
+                        .with_rescheduled_resident_mut(pid, |process| {
+                            if matches!(
+                                process.status,
+                                ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                            ) {
+                                return false;
+                            }
+                            process.group_leader = Some(new_leader);
+                            true
+                        })
+                        .unwrap_or(false);
+                    if changed {
+                        reply.select_suspension_tag_status(erly_symbols::Atom::known("true"));
+                    }
+                    if let Err(incident) = self.with_resident_owner(|owner| {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
+                    }) {
+                        self.exit_process_with_contained_incident(
+                            &resident_pid,
+                            ExitReason::SystemLimit,
+                            incident,
+                        );
+                        break;
+                    }
+                }
+
+                Signal::ProcessFlagRequest {
+                    save_calls,
+                    mut reply,
+                } => {
+                    if let Some(depth) = save_calls {
+                        let previous = self
+                            .with_rescheduled_resident_mut(pid, |process| {
+                                if matches!(
+                                    process.status,
+                                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                                ) {
+                                    return None;
+                                }
+                                let (prepared_depth, calls) = prepared_save_calls
+                                    .expect("the exact front request reserves before removal");
+                                assert_eq!(prepared_depth, depth);
+                                let previous = process.flags.save_calls_depth.unwrap_or(0);
+                                commit_save_calls_history(process, depth, calls);
+                                Some(previous)
+                            })
+                            .flatten();
+                        if let Some(previous) = previous {
+                            reply.select_process_flag_previous(previous);
+                        }
+                    }
+                    if let Err(incident) = self.with_resident_owner(|owner| {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
+                    }) {
+                        self.exit_process_with_contained_incident(
+                            &resident_pid,
+                            ExitReason::SystemLimit,
+                            incident,
+                        );
+                        break;
+                    }
+                }
+
+                Signal::ProcessBooleanQuery { query, mut reply } => {
+                    let value = match query {
+                        dreamvm_process::ProcessBooleanQuery::Alive => true,
+                        dreamvm_process::ProcessBooleanQuery::SystemProcess => self
+                            .with_resident(pid, |process| process.flags.system_process)
+                            .unwrap_or(false),
+                    };
+                    if value {
+                        reply.mark_process_liveness_alive();
+                    }
+                    if let Err(incident) = self.with_resident_owner(|owner| {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
+                    }) {
+                        self.exit_process_with_contained_incident(
+                            &resident_pid,
+                            ExitReason::SystemLimit,
+                            incident,
+                        );
+                        break;
+                    }
+                }
+
+                Signal::RecipientTimerArm {
+                    deadline,
+                    payload,
+                    kind,
+                    ack,
+                } => {
+                    #[cfg(not(feature = "beam"))]
+                    {
+                        let _ = (deadline, kind);
+                        drop(ack);
+                        if let Some(incident) = retire_selected_send_values(payload) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                    }
+                    #[cfg(feature = "beam")]
+                    {
+                        use dreamvm_resources::SelectedTimerArmResult;
+                        let admitted = self
+                            .with_rescheduled_resident_mut(pid, |process| {
+                                if matches!(
+                                    process.status,
+                                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                                ) {
+                                    return None;
+                                }
+                                Some(process.prepare_recipient_bif_timer())
+                            })
+                            .flatten();
+                        if admitted.is_none() {
+                            // Target retirement selects the original no-timer Ref.
+                            drop(ack);
+                            if let Some(incident) = retire_selected_send_values(payload) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            continue;
+                        }
+                        if admitted == Some(Err(()))
+                            || self.state.reserve_selected_timer_insertion().is_err()
+                        {
+                            ack.complete(SelectedTimerArmResult::SystemLimit);
+                            if let Some(incident) = retire_selected_send_values(payload) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            continue;
+                        }
+                        let reference = self.state.reserve_selected_timer_ref();
+                        let payload = match build_selected_timer_payload(
+                            &self.state,
+                            &reference,
+                            payload,
+                            kind,
+                        ) {
+                            Ok(payload) => payload,
+                            Err(_) => {
+                                ack.complete(SelectedTimerArmResult::SystemLimit);
+                                continue;
+                            }
+                        };
+                        if let Err((_reference, _destination, payload)) =
+                            self.state.commit_selected_timer(
+                                reference.clone(),
+                                deadline,
+                                dreamvm_timer::SelectedTimerDestination::Pid(pid.clone()),
+                                payload,
+                                kind,
+                            )
+                        {
+                            ack.complete(SelectedTimerArmResult::SystemLimit);
+                            if let Some(incident) = retire_selected_send_values(payload) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            continue;
+                        }
+                        let held = self
+                            .with_resident(pid, |process| {
+                                process.is_suspended() || process.has_suspension_timer_custody()
+                            })
+                            .unwrap_or(false);
+                        let entry = if held {
+                            dreamvm_process::ResidentBifTimer::Paused(
+                                self.state
+                                    .timers_mut()
+                                    .take_selected_for_pause(
+                                        &reference,
+                                        pid,
+                                        dreamvm_timer::now_ms(),
+                                    )
+                                    .expect("the exact recipient owns its newly committed timer"),
+                            )
+                        } else {
+                            dreamvm_process::ResidentBifTimer::Active {
+                                wheel: self.state.timers_mut().retirement_receipt(),
+                            }
+                        };
+                        let retirement = self
+                            .with_rescheduled_resident_mut(pid, |process| {
+                                process.commit_recipient_bif_timer(reference.clone(), entry)
+                            })
+                            .expect("the original timer recipient retains its admitted slot");
+                        if !held {
+                            self.state
+                                .timers_mut()
+                                .attach_recipient_retirement(&reference, retirement);
+                        }
+                        ack.complete(SelectedTimerArmResult::Armed(reference));
+                    }
+                }
+
+                Signal::ProcessSuspensionRequest { .. } => {
+                    unreachable!(
+                        "the original suspension request remains in its signal-fold holder"
+                    )
+                }
+
+                Signal::SuspendTargetGone { target } => {
+                    self.with_resident_mut(pid, |process| {
+                        process.retire_selected_suspend_origin(&target)
+                    });
+                }
+
+                Signal::ProcessSuspensionReply {
+                    target,
+                    control,
+                    fence,
+                } => {
+                    use dreamvm_process::signal_queue::ProcessSuspensionControl as Control;
+                    use dreamvm_resources::ProcessSuspensionResult as Result;
+                    let result = fence.result();
+                    self.with_resident_mut(pid, |process| match (result, control) {
+                        (Result::Badarg | Result::DeadUnlessSuspending, _) => {
+                            process.retire_selected_suspend_origin(&target)
+                        }
+                        (Result::True, Control::Suspend { .. }) => {
+                            process.activate_selected_suspend_origin(&target)
+                        }
+                        (Result::True, Control::Resume)
+                        | (
+                            Result::SystemLimit,
+                            Control::Suspend {
+                                increment: true, ..
+                            },
+                        ) => process.release_selected_suspend_origin(&target),
+                        _ => {}
+                    });
+                    fence.complete();
+                    #[cfg(feature = "beam")]
+                    let _ = self.publish_pending_trap(pid);
+                }
+
+                Signal::NativeInfoReply { fence } => {
+                    fence.complete();
+                    #[cfg(feature = "beam")]
+                    let _ = self.publish_pending_trap(pid);
+                }
+
+                Signal::ProcessLivenessReply { fence } => {
+                    fence.complete();
+                    #[cfg(feature = "beam")]
+                    let _ = self.publish_pending_trap(pid);
+                }
+
+                Signal::IntrospectRequest { .. } => unreachable!(
+                    "selected taskless introspection is admitted before taking its boxed signal"
+                ),
+
+                Signal::IntrospectReply { fence } => {
+                    fence.complete();
+                    #[cfg(feature = "beam")]
+                    let _ = self.publish_pending_trap(pid);
+                }
+
+                Signal::PrimitivePortConnectGrant { grant } => {
+                    #[cfg(feature = "beam")]
+                    if let Some(deliveries) = deliveries {
+                        if let Err(incident) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                grant.serve(&resident_pid, deliveries);
+                            }))
+                        {
+                            self.exit_process_with_contained_incident(
+                                &resident_pid,
+                                ExitReason::SystemLimit,
+                                incident,
+                            );
+                            return true;
+                        }
+                    } else {
+                        drop(grant);
+                    }
+                    #[cfg(not(feature = "beam"))]
+                    drop(grant);
+                }
+                Signal::InetControlOwnerGrant { grant } => {
+                    grant.commit(resident_pid.clone());
+                }
+                _ => {}
+            }
+        }
+        progressed
+    }
+
+    /// Apply one native host monitor under the selected relationship owner.
+    /// A capacity refusal leaves the HostOp at the private FIFO cutoff.
+    #[cfg(not(feature = "beam"))]
+    fn commit_selected_native_host_monitor(
+        &mut self,
+        observer: &DreamPid,
+        target: &HostMonitorTarget,
+        reference: &DreamRef,
+        missing_reason: erly_symbols::Atom,
+    ) -> Result<(), ()> {
+        use dreamvm_process::signal_queue::MonitorObject;
+
+        let (resolved, registered_name, object) = match target {
+            HostMonitorTarget::Pid(pid) => {
+                (Some(pid.clone()), None, MonitorObject::Pid(pid.clone()))
+            }
+            HostMonitorTarget::Name(name) => {
+                let name = AtomIndex::pack(name.clone(), 0, 0);
+                let node = AtomIndex::pack(self.state.local_node(), 0, 0);
+                let resolved = match self.state.whereis_name(&name) {
+                    Some(RegName::Pid(pid)) => Some(pid),
+                    _ => None,
+                };
+                (
+                    resolved,
+                    Some(name.clone()),
+                    MonitorObject::Name { name, node },
+                )
+            }
+        };
+        if let Some(pid) = resolved
+            && pid.local_parts(self.state.identity_domain()).is_some()
+        {
+            // OTP bif.c::erts_monitor skips the relationship when an internal
+            // process monitors itself, while still returning the fresh ref.
+            if &pid == observer {
+                return Ok(());
+            }
+            if self.home_is_local(&pid) {
+                if self.resident_is_alive_observed(&pid) {
+                    let origin_ready = self
+                        .with_resident_mut(observer, |process| {
+                            process
+                                .try_reserve_selected_process_monitor_origin()
+                                .is_ok()
+                        })
+                        .unwrap_or(false);
+                    if !origin_ready {
+                        return Err(());
+                    }
+                    let target_ready = self
+                        .with_resident_mut(&pid, |process| {
+                            process
+                                .try_reserve_selected_process_monitor_target(
+                                    registered_name.is_some(),
+                                )
+                                .is_ok()
+                        })
+                        .unwrap_or(false);
+                    if !target_ready {
+                        return Err(());
+                    }
+                    let established = self.with_resident_owner(|owner| {
+                        ResidentCallbackContext::monitor(
+                            owner,
+                            observer,
+                            &pid,
+                            reference.clone(),
+                            registered_name.clone(),
+                        )
+                        .is_some()
+                    });
+                    if established {
+                        return Ok(());
+                    }
+                }
+            } else {
+                let route = self.state.prepare_resident_delivery_route(&pid)?;
+                if let Some(route) = route {
+                    let delivery = route.prepare_process_monitor_with_name(
+                        reference.clone(),
+                        observer.clone(),
+                        registered_name.clone(),
+                    )?;
+                    let origin_ready = self
+                        .with_resident_mut(observer, |process| {
+                            process
+                                .try_reserve_selected_process_monitor_origin()
+                                .is_ok()
+                        })
+                        .unwrap_or(false);
+                    if !origin_ready {
+                        drop(delivery);
+                        return Err(());
+                    }
+                    let local_node = AtomIndex::pack(self.state.local_node(), 0, 0);
+                    let committed = self.with_resident_mut(observer, |process| {
+                        if let Some(name) = registered_name.clone() {
+                            process.commit_selected_local_name_monitor_origin(
+                                reference.clone(),
+                                name,
+                                local_node,
+                                pid.clone(),
+                            );
+                        } else {
+                            process.commit_selected_process_monitor_origin(
+                                reference.clone(),
+                                pid.clone(),
+                            );
+                        }
+                    });
+                    if committed.is_none() {
+                        drop(delivery);
+                        return Ok(());
+                    }
+                    let mut context = ResidentCallbackContext {
+                        state: &mut self.state,
+                        residents: ResidentAccess::Unleased(&mut self.residents),
+                        current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                    };
+                    match dreamvm_process::commit_prepared_resident_signal_delivery(
+                        &mut context,
+                        delivery,
+                    ) {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {
+                            self.with_resident_mut(observer, |process| {
+                                process.take_selected_process_monitor_origin(reference)
+                            });
+                        }
+                        Err(incident) => {
+                            self.exit_process_with_contained_incident(
+                                observer,
+                                ExitReason::SystemLimit,
+                                incident,
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        match self.publish_selected_immediate_monitor_down(
+            observer,
+            reference,
+            object,
+            missing_reason,
+        ) {
+            SelectedInboundMonitorExitPublication::Retry => Err(()),
+            SelectedInboundMonitorExitPublication::Settled {
+                retirement_incident,
+                incident,
+            }
+            | SelectedInboundMonitorExitPublication::Fatal {
+                retirement_incident,
+                incident,
+            } => {
+                if let Some(incident) = incident {
+                    self.exit_process_with_contained_incident(
+                        observer,
+                        ExitReason::SystemLimit,
+                        incident,
+                    );
+                } else if retirement_incident {
+                    self.exit_process(observer, ExitReason::SystemLimit);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Remove the selected monitor's target half before its observer origin.
+    #[cfg(not(feature = "beam"))]
+    fn commit_selected_native_host_demonitor(
+        &mut self,
+        observer: &DreamPid,
+        reference: &DreamRef,
+    ) -> Result<bool, ()> {
+        let target = self
+            .with_resident(observer, |process| {
+                process
+                    .rare_opt()
+                    .and_then(|rare| rare.monitors_out.get(reference))
+                    .and_then(OutgoingMonitorTarget::process_pid)
+                    .cloned()
+            })
+            .flatten();
+        let cleanup_target = if let Some(target) = target {
+            if self.home_is_local(&target) {
+                Some(target)
+            } else {
+                if let Some(route) = self.state.prepare_resident_delivery_route(&target)? {
+                    let delivery = route.prepare_process_demonitor(reference.clone())?;
+                    let mut context = ResidentCallbackContext {
+                        state: &mut self.state,
+                        residents: ResidentAccess::Unleased(&mut self.residents),
+                        current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                    };
+                    if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
+                        &mut context,
+                        delivery,
+                    ) {
+                        self.exit_process_with_contained_incident(
+                            observer,
+                            ExitReason::SystemLimit,
+                            incident,
+                        );
+                        return Ok(false);
+                    }
+                }
+                None
+            }
+        } else {
+            None
+        };
+        Ok(self.with_resident_owner(|owner| {
+            ResidentCallbackContext::commit_selected_process_demonitor(
+                owner,
+                observer,
+                cleanup_target.as_ref(),
+                reference,
+                false,
+            )
+        }))
+    }
+
+    /// Publish both halves of a native host link, or preserve the source for
+    /// retry before either half becomes visible.
+    #[cfg(not(feature = "beam"))]
+    fn commit_selected_native_host_link(
+        &mut self,
+        observer: &DreamPid,
+        target: &DreamPid,
+    ) -> Result<SelectedNativeHostLinkOutcome, ()> {
+        if observer == target {
+            return Ok(SelectedNativeHostLinkOutcome::Linked);
+        }
+        if !self.resident_is_alive_observed(target) {
+            return Ok(SelectedNativeHostLinkOutcome::Missing);
+        }
+        if self
+            .with_resident(observer, |process| {
+                process.selected_process_link_state(target).0
+            })
+            .unwrap_or(false)
+        {
+            return Ok(SelectedNativeHostLinkOutcome::Linked);
+        }
+        if self.home_is_local(target) {
+            let origin_ready = self
+                .with_resident_mut(observer, |process| {
+                    process.try_reserve_selected_process_link().is_ok()
+                })
+                .unwrap_or(false);
+            if !origin_ready {
+                return Err(());
+            }
+            let target_ready = self
+                .with_resident_mut(target, |process| {
+                    process.try_reserve_selected_process_link().is_ok()
+                })
+                .unwrap_or(false);
+            if !target_ready {
+                return Err(());
+            }
+            return Ok(
+                if self.with_resident_owner(|owner| {
+                    ResidentCallbackContext::link(owner, observer, target)
+                }) {
+                    SelectedNativeHostLinkOutcome::Linked
+                } else {
+                    SelectedNativeHostLinkOutcome::Missing
+                },
+            );
+        }
+        let Some(route) = self.state.prepare_resident_delivery_route(target)? else {
+            return Ok(SelectedNativeHostLinkOutcome::Missing);
+        };
+        let delivery = route.prepare_dist_link(observer.clone()).map_err(|_| ())?;
+        let origin_ready = self
+            .with_resident_mut(observer, |process| {
+                process.try_reserve_selected_process_link().is_ok()
+            })
+            .unwrap_or(false);
+        if !origin_ready {
+            drop(delivery);
+            return Err(());
+        }
+        self.with_resident_mut(observer, |process| {
+            process.commit_selected_process_link(target.clone());
+        });
+        let published = {
+            let mut context = ResidentCallbackContext {
+                state: &mut self.state,
+                residents: ResidentAccess::Unleased(&mut self.residents),
+                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            };
+            dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery)
+        };
+        match published {
+            Ok(true) => Ok(SelectedNativeHostLinkOutcome::Linked),
+            Ok(false) => {
+                self.with_resident_mut(observer, |process| {
+                    process.take_selected_process_link(target)
+                });
+                Ok(SelectedNativeHostLinkOutcome::Missing)
+            }
+            Err(incident) => {
+                self.exit_process_with_contained_incident(
+                    observer,
+                    ExitReason::SystemLimit,
+                    incident,
+                );
+                Ok(SelectedNativeHostLinkOutcome::Contained)
+            }
+        }
+    }
+
+    /// Complete a previously acknowledged deferred link whose target has
+    /// disappeared. The selected fold applies the linked noproc exit only
+    /// after this source half and its signal carrier are published together.
+    #[cfg(not(feature = "beam"))]
+    fn publish_selected_native_host_link_noproc(
+        &mut self,
+        observer: &DreamPid,
+        target: &DreamPid,
+    ) -> Result<SelectedNativeHostLinkOutcome, ()> {
+        let Some(route) = self.state.prepare_resident_delivery_route(observer)? else {
+            return Ok(SelectedNativeHostLinkOutcome::Missing);
+        };
+        let mut roots = Vec::new();
+        roots.try_reserve_exact(1).map_err(|_| ())?;
+        roots.push(OwnedTerm::portable_atom(erly_symbols::Atom::known(
+            "noproc",
+        )));
+        let recipe = dreamvm_process::ResidentSignalPublicationRecipe::selected_local_exit(
+            target.clone(),
+            dreamvm_process::SelectedInboundDistExitReasonKind::Abnormal,
+            roots,
+            None,
+            true,
+        )
+        .expect("a linked noproc exit retains exactly one owned reason");
+        let delivery = match route.prepare_signal_recipe_recover(recipe) {
+            Ok(delivery) => delivery,
+            Err((route, recipe)) => {
+                let incident = retire_selected_send_values((route, recipe));
+                if let Some(incident) = incident {
+                    self.exit_process_with_contained_incident(
+                        observer,
+                        ExitReason::SystemLimit,
+                        incident,
+                    );
+                    return Ok(SelectedNativeHostLinkOutcome::Contained);
+                }
+                return Err(());
+            }
+        };
+        let reserved = self
+            .with_resident_mut(observer, |process| {
+                process.try_reserve_selected_process_link().is_ok()
+            })
+            .unwrap_or(false);
+        if !reserved {
+            if let Some(incident) = retire_selected_send_values(delivery) {
+                self.exit_process_with_contained_incident(
+                    observer,
+                    ExitReason::SystemLimit,
+                    incident,
+                );
+                return Ok(SelectedNativeHostLinkOutcome::Contained);
+            }
+            return Err(());
+        }
+        self.with_resident_mut(observer, |process| {
+            process.commit_selected_process_link(target.clone());
+        });
+        let published = {
+            let mut context = ResidentCallbackContext {
+                state: &mut self.state,
+                residents: ResidentAccess::Unleased(&mut self.residents),
+                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            };
+            dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery)
+        };
+        match published {
+            Ok(true) => Ok(SelectedNativeHostLinkOutcome::Linked),
+            Ok(false) => {
+                self.with_resident_mut(observer, |process| {
+                    process.take_selected_process_link(target)
+                });
+                Ok(SelectedNativeHostLinkOutcome::Missing)
+            }
+            Err(incident) => {
+                self.exit_process_with_contained_incident(
+                    observer,
+                    ExitReason::SystemLimit,
+                    incident,
+                );
+                Ok(SelectedNativeHostLinkOutcome::Contained)
+            }
+        }
+    }
+
+    /// Settle a selected unlink locally or publish its correlated target
+    /// signal before acknowledging the native host operation.
+    #[cfg(not(feature = "beam"))]
+    fn commit_selected_native_host_unlink(
+        &mut self,
+        observer: &DreamPid,
+        target: &DreamPid,
+    ) -> Result<SelectedNativeHostLinkOutcome, ()> {
+        if observer == target {
+            return Ok(SelectedNativeHostLinkOutcome::Linked);
+        }
+        let (linked, unlinking) = self
+            .with_resident(observer, |process| {
+                process.selected_process_link_state(target)
+            })
+            .unwrap_or((false, false));
+        if !linked || unlinking {
+            return Ok(SelectedNativeHostLinkOutcome::Linked);
+        }
+        if self.home_is_local(target) {
+            self.with_resident_owner(|owner| {
+                ResidentCallbackContext::unlink(owner, observer, target)
+            });
+            return Ok(SelectedNativeHostLinkOutcome::Linked);
+        }
+        let Some(route) = self.state.prepare_resident_delivery_route(target)? else {
+            self.with_resident_mut(observer, |process| {
+                process.take_selected_process_link(target)
+            });
+            return Ok(SelectedNativeHostLinkOutcome::Linked);
+        };
+        let reserved = self
+            .with_resident_mut(observer, |process| {
+                process.try_reserve_selected_process_unlink().is_ok()
+            })
+            .unwrap_or(false);
+        if !reserved {
+            drop(route);
+            return Err(());
+        }
+        let Some(id) = self.with_resident(observer, dreamvm_process::Process::next_unlink_id)
+        else {
+            return Ok(SelectedNativeHostLinkOutcome::Missing);
+        };
+        let delivery = route
+            .prepare_dist_unlink(observer.clone(), id)
+            .map_err(|_| ())?;
+        self.with_resident_mut(observer, |process| {
+            process.commit_selected_process_unlink(target.clone(), id);
+        });
+        let published = {
+            let mut context = ResidentCallbackContext {
+                state: &mut self.state,
+                residents: ResidentAccess::Unleased(&mut self.residents),
+                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            };
+            dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery)
+        };
+        match published {
+            Ok(true) => Ok(SelectedNativeHostLinkOutcome::Linked),
+            Ok(false) => {
+                self.with_resident_mut(observer, |process| {
+                    process.take_selected_process_link(target)
+                });
+                Ok(SelectedNativeHostLinkOutcome::Linked)
+            }
+            Err(incident) => {
+                self.exit_process_with_contained_incident(
+                    observer,
+                    ExitReason::SystemLimit,
+                    incident,
+                );
+                Ok(SelectedNativeHostLinkOutcome::Contained)
+            }
+        }
+    }
+
+    /// Release one dead suspender under the target's current exact generation.
+    #[cfg(any(feature = "beam", test))]
+    pub(crate) fn commit_selected_release_suspend(
+        &mut self,
+        target: &DreamPid,
+        suspender: DreamPid,
+    ) -> bool {
+        let route = match self.state.pid_directory_handle().resolve_route(target) {
+            Ok(route) => route,
+            Err(_) => return false,
+        };
+        self.commit_routed_resident_action(
+            dreamvm_process::PreparedResidentPostleaseReconcile::release_suspend(route, suspender),
+        )
+    }
+}

@@ -9,6 +9,7 @@ mod port;
 mod publish;
 mod residents;
 mod rust_host;
+mod signals;
 mod spawn;
 mod test_hooks;
 #[cfg(feature = "beam")]
