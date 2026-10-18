@@ -181,7 +181,7 @@ fn fixed_bif_calls_and_send_readouts_match_otp() {
         &dir,
         "accounting_main",
     );
-    let oracle_verdicts = verdicts(&oracle);
+    let oracle_verdicts = support::verdicts(&oracle, "->");
     // OTP's direct light-BIF path decrements FCALLS once. Fun and variable
     // apply dispatch through the export entry to call_bif_shared, which has
     // no ingress decrement (jit/x86/instr_bif.cpp, instr_fun.cpp and
@@ -207,7 +207,7 @@ fn fixed_bif_calls_and_send_readouts_match_otp() {
         &dir,
         "accounting_main",
     );
-    let dream_rows = rows(&verdicts(&dream))
+    let dream_rows = rows(&support::verdicts(&dream, "->"))
         .into_iter()
         .map(|(label, value)| (label.to_owned(), value))
         .collect::<Vec<_>>();
@@ -248,7 +248,7 @@ fn send_readouts_with_saved_calls_match_otp() {
         &dir,
         "send_saved_main",
     );
-    let oracle_verdicts = verdicts(&oracle);
+    let oracle_verdicts = support::verdicts(&oracle, "->");
     let expected = ["sendop", "sendtwo", "sendthree"];
     for label in expected {
         assert!(
@@ -263,7 +263,7 @@ fn send_readouts_with_saved_calls_match_otp() {
         &dir,
         "send_saved_main",
     );
-    let dream_rows = rows(&verdicts(&dream))
+    let dream_rows = rows(&support::verdicts(&dream, "->"))
         .into_iter()
         .map(|(label, value)| (label.to_owned(), value))
         .collect::<Vec<_>>();
@@ -320,12 +320,12 @@ fn canonical_declared_body_costs_match_otp() {
         ("timerplain", 3 * N),
         ("timeropts", 3 * N),
     ] {
-        let stock = read_slope(&verdicts(&oracle), label);
+        let stock = read_slope(&support::verdicts(&oracle, "->"), label);
         assert!(
             (stock - i64::from(expected)).abs() <= i64::from(N / 50),
             "new body-cost oracle moved for {label}: expected {expected}, got {stock}\n{oracle}"
         );
-        let actual = read_slope(&verdicts(&dream), label);
+        let actual = read_slope(&support::verdicts(&dream, "->"), label);
         if (actual - stock).abs() > i64::from(N / 50) {
             wrong.push(format!("{label}: OTP {stock}, DREAM {actual}"));
         }
@@ -372,12 +372,12 @@ fn check_dictionary_reductions(recording: bool) {
         ("pdcycle", 1),
     ] {
         let expected = if recording { N } else { normal_entries * N };
-        let stock = read_slope(&verdicts(&oracle), label);
+        let stock = read_slope(&support::verdicts(&oracle, "->"), label);
         assert!(
             (stock - i64::from(expected)).abs() <= i64::from(N / 50),
             "pinned dictionary oracle moved for {label}: expected {expected}, got {stock}\n{oracle}"
         );
-        let actual = read_slope(&verdicts(&dream), label);
+        let actual = read_slope(&support::verdicts(&dream, "->"), label);
         if (actual - stock).abs() > i64::from(N / 50) {
             wrong.push(format!("{label}: OTP {stock}, DREAM {actual}"));
         }
