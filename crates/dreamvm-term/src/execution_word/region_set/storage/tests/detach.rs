@@ -1,0 +1,1969 @@
+//! Fragment detach tests.
+
+use super::*;
+
+#[test]
+fn production_b5_root_batch_detaches_without_source_authority() {
+    let domain = Domain::new();
+    let fixture_fragments = HamtFragmentDomain::new(&domain.vm);
+    let source = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let (fixture, fixture_probe) = fixture_fragments.sealed_two_root_alias_graph();
+    let transit = source
+        .prepare_fragment_heap_copy_transit(&domain.lease, fixture)
+        .unwrap();
+    let installed = source
+        .install_fragment_copy(&domain.lease, Box::new([]), transit)
+        .unwrap_or_else(|_| panic!("source fixture must install"));
+    assert!(fixture_probe.upgrade().is_none());
+    let mut source_owner = installed.owner;
+    let mut source_roots = installed.exported_roots;
+    let source_before = owner_projection_state(&source_owner);
+    let source_identity = source_owner.root_scan_identity(&domain.lease).unwrap();
+    for root in source_roots.iter().copied() {
+        source_owner
+            .shallow_validate_root_word(&source_identity, root)
+            .unwrap();
+    }
+
+    let lifecycle_before_detach = domain.lease.fragment_lifecycle_snapshot_for_test();
+    let detached = source_owner
+        .detach_fragment_root_batch(&domain.lease, &source_roots)
+        .unwrap();
+    let lifecycle_with_detached = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(detached.report.source_projection_plan_capacity, 0);
+    assert_eq!(detached.report.source_projection_requested_bytes, 0);
+    assert_eq!(detached.report.exported_roots, 2);
+    assert_eq!(detached.report.copied_objects, 2);
+    assert_eq!(detached.report.segment_live_words, 4);
+    assert_eq!(detached.report.manifest_leases, 0);
+    assert_eq!(detached.report.structural.seal_attempts, 1);
+    assert_eq!(detached.report.structural.seal_successes, 1);
+    assert_eq!(detached.report.structural.segments_checked, 1);
+    assert_eq!(detached.report.structural.roots_checked, 2);
+    assert_eq!(detached.report.structural.objects_indexed, 2);
+    assert_eq!(detached.report.structural.segment_live_words, 4);
+    assert_eq!(
+        detached
+            .report
+            .structural
+            .retained_temporary_requested_bytes,
+        0
+    );
+    assert!(detached.report.traversal_work_peak_len >= 2);
+    assert!(
+        detached.report.planner_vec_payload_requested_bytes_peak
+            >= detached.report.structural.segment_capacity_requested_bytes as usize
+    );
+    assert!(detached.report.retained_structural_requested_bytes > 0);
+    assert!(detached.report.retained_structural_requested_allocations > 0);
+    assert_eq!(
+        lifecycle_with_detached.builds,
+        lifecycle_before_detach.builds + 1
+    );
+    assert_eq!(
+        lifecycle_with_detached.seals,
+        lifecycle_before_detach.seals + 1
+    );
+    assert_eq!(
+        lifecycle_with_detached.live_registrations,
+        lifecycle_before_detach.live_registrations + 1
+    );
+    assert_eq!(
+        lifecycle_with_detached.live_backing_requested_bytes,
+        lifecycle_before_detach.live_backing_requested_bytes
+            + detached.report.retained_structural_requested_bytes
+    );
+    assert_eq!(
+        lifecycle_with_detached.live_backing_requested_allocations,
+        lifecycle_before_detach.live_backing_requested_allocations
+            + detached.report.retained_structural_requested_allocations
+    );
+    assert_eq!(
+        lifecycle_with_detached.live_manifest_requested_bytes,
+        lifecycle_before_detach.live_manifest_requested_bytes
+            + detached.report.retained_manifest_requested_bytes
+    );
+    assert_eq!(
+        lifecycle_with_detached.live_manifest_requested_allocations,
+        lifecycle_before_detach.live_manifest_requested_allocations
+            + detached.report.retained_manifest_requested_allocations
+    );
+    assert_eq!(
+        lifecycle_with_detached.live_manifest_retained_binary_bytes,
+        lifecycle_before_detach.live_manifest_retained_binary_bytes
+            + detached.report.retained_manifest_binary_bytes
+    );
+    assert_eq!(owner_projection_state(&source_owner), source_before);
+    for root in source_roots.iter().copied() {
+        source_owner
+            .shallow_validate_root_word(&source_identity, root)
+            .unwrap();
+    }
+    let stale_source_roots = source_roots.clone();
+    source_owner
+        .compact_stopped_roots(
+            &domain.lease,
+            RegionSetCollectionKind::Full,
+            &mut source_roots,
+        )
+        .unwrap();
+    let collected_identity = source_owner.root_scan_identity(&domain.lease).unwrap();
+    for root in source_roots.iter().copied() {
+        source_owner
+            .shallow_validate_root_word(&collected_identity, root)
+            .unwrap();
+    }
+    for stale in stale_source_roots.iter().copied() {
+        assert!(
+            source_owner
+                .shallow_validate_root_word(&collected_identity, stale)
+                .is_err(),
+            "source collection must rewrite every direct root after detach"
+        );
+    }
+    assert!(matches!(
+        source_owner.detach_fragment_root_batch(&domain.lease, &stale_source_roots),
+        Err(RegionSetFragmentDetachRejection::Root { .. })
+    ));
+    let collected_source = LiveB5Source::open(&source_owner).unwrap();
+    let DecodedExecutionWord::Direct(tuple) = source_roots[0].decode().unwrap() else {
+        panic!("collected source payload must remain a tuple")
+    };
+    let (tuple_space, tuple_index, _) = collected_source
+        .direct_coordinate(tuple, RelocationWordLocation::Root(0))
+        .unwrap();
+    assert_eq!(
+        collected_source
+            .word(tuple_space, tuple_index + 1)
+            .unwrap()
+            .decode_execution()
+            .unwrap(),
+        source_roots[1]
+    );
+    source_owner.close();
+
+    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let received = receiver
+        .install_fragment_root_batch(
+            &domain.lease,
+            Box::new([]),
+            detached.fragment,
+            2,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let lifecycle_after_import = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(
+        lifecycle_after_import.live_registrations,
+        lifecycle_before_detach.live_registrations
+    );
+    assert_eq!(
+        lifecycle_after_import.live_backing_requested_bytes,
+        lifecycle_before_detach.live_backing_requested_bytes
+    );
+    assert_eq!(
+        lifecycle_after_import.live_backing_requested_allocations,
+        lifecycle_before_detach.live_backing_requested_allocations
+    );
+    assert_eq!(
+        lifecycle_after_import.live_manifest_requested_bytes,
+        lifecycle_before_detach.live_manifest_requested_bytes
+    );
+    assert_eq!(
+        lifecycle_after_import.live_manifest_requested_allocations,
+        lifecycle_before_detach.live_manifest_requested_allocations
+    );
+    assert_eq!(
+        lifecycle_after_import.live_manifest_retained_binary_bytes,
+        lifecycle_before_detach.live_manifest_retained_binary_bytes
+    );
+    assert_eq!(
+        lifecycle_after_import.retirements,
+        lifecycle_before_detach.retirements + 1
+    );
+    assert_eq!(received.exported_roots.len(), 2);
+    let source = LiveB5Source::open(&receiver).unwrap();
+    let DecodedExecutionWord::Direct(tuple) = received.exported_roots[0].decode().unwrap() else {
+        panic!("detached payload root must remain a tuple")
+    };
+    let (space, index, kind) = source
+        .direct_coordinate(tuple, RelocationWordLocation::Root(0))
+        .unwrap();
+    assert_eq!(kind, DirectKind::Boxed);
+    assert_eq!(
+        source
+            .word(space, index + 1)
+            .unwrap()
+            .decode_execution()
+            .unwrap(),
+        received.exported_roots[1],
+        "one detached root batch must preserve cross-root alias identity"
+    );
+    let DecodedExecutionWord::Direct(cons) = received.exported_roots[1].decode().unwrap() else {
+        panic!("detached alias root must remain a cons")
+    };
+    let (cons_space, cons_index, cons_kind) = source
+        .direct_coordinate(cons, RelocationWordLocation::Root(1))
+        .unwrap();
+    assert_eq!(cons_kind, DirectKind::Cons);
+    assert_eq!(
+        source
+            .word(cons_space, cons_index)
+            .unwrap()
+            .decode_execution()
+            .unwrap(),
+        ExecutionWord::small(29).unwrap()
+    );
+    assert_eq!(
+        source
+            .word(cons_space, cons_index + 1)
+            .unwrap()
+            .decode_execution()
+            .unwrap(),
+        ExecutionWord::nil()
+    );
+    assert_eq!(stale_source_roots.len(), received.exported_roots.len());
+    receiver.close();
+}
+
+#[test]
+fn production_b5_inverse_detach_round_trips_every_descriptor_family() {
+    let domain = Domain::new();
+    let fixtures = HamtFragmentDomain::new(&domain.vm);
+
+    let (numeric, roots) =
+        inverse_detach_round_trip(&domain, fixtures.sealed_alias_numeric_graph());
+    assert_eq!(roots.len(), 5);
+    assert_eq!(roots[0], roots[1]);
+    assert!(matches!(
+        roots[3].decode().unwrap(),
+        DecodedExecutionWord::External(_)
+    ));
+    assert!(matches!(
+        roots[4].decode().unwrap(),
+        DecodedExecutionWord::External(_)
+    ));
+    match numeric
+        .project_descriptor(
+            numeric
+                .descriptor_reference(NonZeroU32::new(1).unwrap())
+                .unwrap(),
+        )
+        .unwrap()
+    {
+        ResidentDescriptorView::Float(value) => {
+            assert_eq!(value.bits, (-0.0_f64).to_bits());
+        }
+        _ => panic!("the round-trip must preserve Float descriptor kind"),
+    }
+    match numeric
+        .project_descriptor(
+            numeric
+                .descriptor_reference(NonZeroU32::new(2).unwrap())
+                .unwrap(),
+        )
+        .unwrap()
+    {
+        ResidentDescriptorView::BigInt(value) => {
+            assert_eq!(value.sign, ResidentBigIntSign::Negative);
+            assert_eq!(value.limbs.as_ref(), &[9, 1]);
+        }
+        _ => panic!("the round-trip must preserve BigInt descriptor kind"),
+    }
+    numeric.close();
+
+    let (local_identity, roots) =
+        inverse_detach_round_trip(&domain, fixtures.sealed_local_identity_graph());
+    assert_eq!(roots.len(), 6);
+    assert_eq!(roots[0], roots[1]);
+    assert_resident_ref(
+        &local_identity,
+        roots[2],
+        &Ref::from_internal(
+            domain.vm.clone(),
+            &[(1 << 18) - 1, (1 << 16) | (1 << 17), u32::MAX, 0x43, 0],
+        ),
+    );
+    assert_resident_port(
+        &local_identity,
+        roots[3],
+        &domain.vm.mint_port((1 << 60) - 1).unwrap(),
+    );
+    assert_resident_pid(
+        &local_identity,
+        roots[4],
+        &domain.vm.mint_pid((1 << 28) - 1, u32::MAX).unwrap(),
+    );
+    local_identity.close();
+
+    let (external_fragment, probe, lease, node, creation) =
+        fixtures.sealed_external_identity_graph();
+    let (external_identity, roots) = inverse_detach_round_trip(&domain, external_fragment);
+    assert!(probe.upgrade().is_none());
+    assert_eq!(roots[0], roots[1]);
+    for root in &roots[2..] {
+        let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+            panic!("external identities remain resident descriptors");
+        };
+        match external_identity
+            .project_descriptor(
+                external_identity
+                    .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+                    .unwrap(),
+            )
+            .unwrap()
+        {
+            ResidentDescriptorView::Ref(value) => {
+                assert_eq!(value.identity.node_atom().as_str(), node.as_str());
+                assert_eq!(value.identity.creation(), creation);
+            }
+            ResidentDescriptorView::Port(value) => {
+                assert_eq!(value.identity.node_atom().as_str(), node.as_str());
+                assert_eq!(value.identity.creation(), creation);
+            }
+            ResidentDescriptorView::Pid(value) => {
+                assert_eq!(value.identity.node_atom().as_str(), node.as_str());
+                assert_eq!(value.identity.creation(), creation);
+            }
+            _ => panic!("the external identity descriptor kind is closed"),
+        }
+    }
+    drop(lease);
+    external_identity.close();
+
+    let (fun_fragment, fun_probe) = fixtures.sealed_fun_with_aliased_tuple();
+    let (fun_owner, roots) = inverse_detach_round_trip(&domain, fun_fragment);
+    assert!(fun_probe.upgrade().is_none());
+    assert_eq!(roots.len(), 2);
+    let local = fun_owner
+        .project_fun_descriptor(root_descriptor_reference(&fun_owner, roots[0]))
+        .unwrap();
+    assert_eq!(local.kind, FunKind::Local);
+    assert_eq!(local.environment[0], local.environment[1]);
+    let external = fun_owner
+        .project_fun_descriptor(root_descriptor_reference(&fun_owner, roots[1]))
+        .unwrap();
+    assert_eq!(external.kind, FunKind::External);
+    assert!(external.environment.is_empty());
+    fun_owner.close();
+
+    let (flat_fragment, flat_probe) = fixtures.sealed_flat_map(&[(3, 5), (7, 11)]);
+    let (flat_owner, roots) = inverse_detach_round_trip(&domain, flat_fragment);
+    assert!(flat_probe.upgrade().is_none());
+    match flat_owner
+        .project_descriptor(root_descriptor_reference(&flat_owner, roots[0]))
+        .unwrap()
+    {
+        ResidentDescriptorView::FlatMap(map) => {
+            assert_eq!(map.pair_count, 2);
+            assert_eq!(map.children.len(), 4);
+        }
+        _ => panic!("the round-trip must preserve FlatMap descriptor kind"),
+    }
+    flat_owner.close();
+
+    let (record_owner, roots) =
+        inverse_detach_round_trip(&domain, fixtures.sealed_native_record_graph());
+    assert_eq!(roots.len(), 4);
+    assert_eq!(roots[0], roots[1]);
+    match record_owner
+        .project_descriptor(root_descriptor_reference(&record_owner, roots[0]))
+        .unwrap()
+    {
+        ResidentDescriptorView::NativeRecord(record) => {
+            assert!(record.is_exported);
+            assert_eq!(record.field_names.len(), 3);
+            assert_eq!(record.children.slots[0], record.children.slots[2]);
+        }
+        _ => panic!("the round-trip must preserve NativeRecord descriptor kind"),
+    }
+    record_owner.close();
+
+    let (resource_ref, close_calls, drops) = resource_fixture(None);
+    let resource_alias = resource_ref.clone();
+    let (resource_owner, roots) =
+        inverse_detach_round_trip(&domain, fixtures.sealed_resource(resource_ref, 2));
+    assert_eq!(roots[0], roots[1]);
+    match resource_owner
+        .project_descriptor(root_descriptor_reference(&resource_owner, roots[0]))
+        .unwrap()
+    {
+        ResidentDescriptorView::Resource(resource) => {
+            assert!(resource.resource.ptr_eq(&resource_alias));
+        }
+        _ => panic!("the round-trip must preserve Resource owner identity"),
+    }
+    resource_owner.close();
+    assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(resource_alias);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+    let magic_identity = domain.vm.mint_ref([149, 151, 157]).unwrap();
+    let (magic_payload, saves, magic_drops) = tracked_magic_payload(None);
+    let (magic_owner, roots) = inverse_detach_round_trip(
+        &domain,
+        fixtures.sealed_magic(magic_identity.clone(), magic_payload, 2),
+    );
+    assert_eq!(roots[0], roots[1]);
+    match magic_owner
+        .project_descriptor(root_descriptor_reference(&magic_owner, roots[0]))
+        .unwrap()
+    {
+        ResidentDescriptorView::MagicRef(magic) => {
+            assert_eq!(magic.identity, magic_identity);
+        }
+        _ => panic!("the round-trip must preserve MagicRef identity"),
+    }
+    assert_eq!(saves.load(Ordering::SeqCst), 0);
+    assert_eq!(magic_drops.load(Ordering::SeqCst), 0);
+    magic_owner.close();
+    assert_eq!(magic_drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn owned_visitor_walks_nested_alias_numeric_graphs_without_source_authority() {
+    let domain = Domain::new();
+    let fixtures = HamtFragmentDomain::new(&domain.vm);
+    let roots = fixtures
+        .sealed_alias_numeric_graph()
+        .into_owned_roots()
+        .unwrap();
+    let mut summary = OwnedVisitSummary::default();
+    for term in roots.into_terms() {
+        term.visit_consuming(&mut summary)
+            .unwrap_or_else(|_| panic!("the sealed graph must visit"));
+    }
+    assert_eq!(summary.tuples, 2);
+    assert_eq!(summary.conses, 5);
+    assert_eq!(summary.smalls, 5);
+    assert_eq!(summary.nils, 5);
+    assert_eq!(summary.floats, 3);
+    assert_eq!(summary.bigints, 1);
+    assert_eq!(summary.ends, 7);
+}
+
+#[test]
+fn owned_visitor_rejects_resource_and_saves_magic_reference_once() {
+    let domain = Domain::new();
+    let fixtures = HamtFragmentDomain::new(&domain.vm);
+    let (resource, close_calls, resource_drops) = resource_fixture(None);
+    let mut resource_terms = fixtures
+        .sealed_resource(resource, 1)
+        .into_owned_roots()
+        .unwrap()
+        .into_terms();
+    let resource = resource_terms.next().unwrap();
+    drop(resource_terms);
+    let mut resource_visitor = OwnedVisitSummary::default();
+    assert!(matches!(
+        resource.visit_consuming(&mut resource_visitor),
+        Err(OwnedTermVisitFailure::Resource)
+    ));
+    assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(resource_drops.load(Ordering::SeqCst), 1);
+
+    let identity = domain.vm.mint_ref([163, 167, 173]).unwrap();
+    let (payload, saves, magic_drops) = tracked_magic_payload(None);
+    let mut magic_terms = fixtures
+        .sealed_magic(identity, payload, 1)
+        .into_owned_roots()
+        .unwrap()
+        .into_terms();
+    let magic = magic_terms.next().unwrap();
+    drop(magic_terms);
+    let mut magic_visitor = OwnedVisitSummary::default();
+    magic
+        .visit_consuming(&mut magic_visitor)
+        .unwrap_or_else(|_| panic!("MagicRef must visit as a reference"));
+    assert_eq!(magic_visitor.references, 1);
+    assert_eq!(saves.load(Ordering::SeqCst), 1);
+    assert_eq!(magic_drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn production_b5_detach_does_not_observe_unselected_hamt_descriptors() {
+    let domain = Domain::new();
+    let fixtures = HamtFragmentDomain::new(&domain.vm);
+    let store = persistent_store(&domain);
+    let hamt_owner = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
+    assert_eq!(Arc::strong_count(&store), 4);
+    let (payload_fragment, _) = fixtures.sealed_two_root_alias_graph();
+    let payload_transit = hamt_owner
+        .prepare_fragment_heap_copy_transit(&domain.lease, payload_fragment)
+        .unwrap();
+    let mut installed = hamt_owner
+        .install_fragment_copy(&domain.lease, Box::new([]), payload_transit)
+        .unwrap_or_else(|_| panic!("payload fixture must preserve the HAMT sibling"));
+    assert_eq!(Arc::strong_count(&store), 4);
+
+    arm_persistent_map_fault(PersistentMapFault::BeforeExternalLeaseObservation);
+    let detached = installed
+        .owner
+        .detach_fragment_root_batch(&domain.lease, &installed.exported_roots)
+        .expect("a cohort-local detach must not census an unselected HAMT sibling");
+    assert_eq!(Arc::strong_count(&store), 4);
+
+    assert_eq!(
+        store.external_lease_census().unwrap_err(),
+        PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeExternalLeaseObservation,),
+        "the detacher must leave the unselected Store census fault armed"
+    );
+    drop(detached.fragment);
+    assert_eq!(Arc::strong_count(&store), 4);
+    installed.owner.close();
+    assert_eq!(Arc::strong_count(&store), 1);
+}
+
+#[test]
+fn production_b5_inverse_detach_preserves_hamt_store_lineage_and_rollback() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let (fragment_key, fragment_probe) = fragments.tuple_root(&[211, 223, 227]);
+    let nested_store = Arc::new(
+        PersistentMapStore::from_hamt_pairs_last_wins(
+            domain.vm.clone(),
+            vec![(persistent_small(5), persistent_small(7))],
+        )
+        .unwrap(),
+    );
+    let nested_value = PersistentRoot::from_nested_store_edge(
+        PersistentNestedStoreEdge::from_shared(Arc::clone(&nested_store)),
+    );
+    let mut pairs = (0_i64..128)
+        .map(|value| (persistent_small(value), persistent_small(value + 1000)))
+        .collect::<Vec<_>>();
+    pairs.push((fragment_key, nested_value));
+    let store =
+        Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), pairs).unwrap());
+    let store_before = store.observe().unwrap();
+    let census_before = store.external_lease_census().unwrap();
+    let mut owner = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
+    let roots = [external_word(1), external_word(1)];
+    let owner_before = owner_projection_state(&owner);
+    let root_identity = owner.root_scan_identity(&domain.lease).unwrap();
+    assert_eq!(Arc::strong_count(&store), 4);
+
+    for (fault, expected) in [
+        (
+            RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
+            RegionSetFragmentDetachRejection::AllocationFailure,
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::ReachableNodeAllocation,
+            RegionSetFragmentDetachRejection::AllocationFailure,
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::ReachableIndexAllocation,
+            RegionSetFragmentDetachRejection::AllocationFailure,
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::WordBackingAllocation,
+            RegionSetFragmentDetachRejection::AllocationFailure,
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::ObjectLedgerAllocation,
+            RegionSetFragmentDetachRejection::AllocationFailure,
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::ManifestPlanAllocation,
+            RegionSetFragmentDetachRejection::AllocationFailure,
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::AfterManifestOwnerClone(1),
+            RegionSetFragmentDetachRejection::AllocationFailure,
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::RootBackingAllocation,
+            RegionSetFragmentDetachRejection::AllocationFailure,
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::SegmentBackingAllocation,
+            RegionSetFragmentDetachRejection::AllocationFailure,
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::StructuralObjectIndexAllocation,
+            RegionSetFragmentDetachRejection::Structural(
+                StructuralFragmentSealRejection::TemporaryAllocation,
+            ),
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::StructuralColorAllocation,
+            RegionSetFragmentDetachRejection::Structural(
+                StructuralFragmentSealRejection::TemporaryAllocation,
+            ),
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::StructuralWorklistAllocation,
+            RegionSetFragmentDetachRejection::Structural(
+                StructuralFragmentSealRejection::TemporaryAllocation,
+            ),
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::StructuralSealedSegmentAllocation,
+            RegionSetFragmentDetachRejection::Structural(
+                StructuralFragmentSealRejection::TemporaryAllocation,
+            ),
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::StructuralStartIndexAllocation,
+            RegionSetFragmentDetachRejection::Structural(
+                StructuralFragmentSealRejection::TemporaryAllocation,
+            ),
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::StructuralCounterOverflow,
+            RegionSetFragmentDetachRejection::Structural(
+                StructuralFragmentSealRejection::CounterOverflow,
+            ),
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::LifecycleManifestAllocation,
+            RegionSetFragmentDetachRejection::Fragment(FragmentBuildRejection::ManifestStorage),
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::LifecycleAfterJoin,
+            RegionSetFragmentDetachRejection::Fragment(FragmentBuildRejection::DomainClosed),
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::LifecycleSealPublication,
+            RegionSetFragmentDetachRejection::Fragment(FragmentBuildRejection::VmTerminal),
+        ),
+    ] {
+        assert_eq!(
+            owner
+                .detach_fragment_root_batch_with_fault(&domain.lease, &roots, fault)
+                .unwrap_err(),
+            expected
+        );
+        assert_eq!(owner_projection_state(&owner), owner_before);
+        assert_eq!(Arc::strong_count(&store), 4);
+        assert_eq!(store.observe().unwrap(), store_before);
+        assert_eq!(store.external_lease_census().unwrap(), census_before);
+        for root in roots {
+            owner
+                .shallow_validate_root_word(&root_identity, root)
+                .unwrap();
+        }
+    }
+
+    let detached = owner
+        .detach_fragment_root_batch(&domain.lease, &roots)
+        .unwrap();
+    assert_eq!(Arc::strong_count(&store), 5);
+    assert!(fragment_probe.upgrade().is_some());
+    owner.close();
+    assert_eq!(Arc::strong_count(&store), 2);
+
+    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let received = receiver
+        .install_fragment_root_batch(
+            &domain.lease,
+            Box::new([]),
+            detached.fragment,
+            roots.len(),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(received.exported_roots[0], received.exported_roots[1]);
+    let descriptor = receiver
+        .project_hamt_descriptor(root_descriptor_reference(
+            &receiver,
+            received.exported_roots[0],
+        ))
+        .unwrap();
+    assert!(Arc::ptr_eq(&descriptor.store, &store));
+    assert_eq!(descriptor.store.observe().unwrap(), store_before);
+    assert_eq!(
+        descriptor.store.external_lease_census().unwrap(),
+        census_before
+    );
+    assert_eq!(Arc::strong_count(&store), 4);
+    assert_eq!(Arc::strong_count(&nested_store), 3);
+    drop(store);
+    receiver.close();
+    assert_eq!(Arc::strong_count(&nested_store), 1);
+    assert!(fragment_probe.upgrade().is_none());
+
+    let foreign = Domain::new();
+    let foreign_store = persistent_store(&foreign);
+    assert!(matches!(
+        RegionSetOwner::build(&domain.lease, hamt_only_input(&foreign_store, 1, 1)),
+        Err(B5BuildRejection::ForeignPersistentMapStore { one_based_slot: 1 })
+    ));
+    assert_eq!(Arc::strong_count(&foreign_store), 1);
+}
+
+#[test]
+fn production_b5_binary_detach_preserves_qualified_slot_aliasing_and_rollback() {
+    let domain = Domain::new();
+    let mut fixture = binary_graph_fixture(&domain);
+    let young_binary = fixture
+        .owner
+        .direct_execution_word_for_test(
+            DirectSpace::Young,
+            fixture.young_binary_index,
+            DirectKind::Boxed,
+        )
+        .unwrap();
+    let young_bit_binary = fixture
+        .owner
+        .direct_execution_word_for_test(
+            DirectSpace::Young,
+            fixture.young_bit_binary_index,
+            DirectKind::Boxed,
+        )
+        .unwrap();
+    let old_binary = fixture
+        .owner
+        .direct_execution_word_for_test(
+            DirectSpace::Old,
+            fixture.old_binary_index,
+            DirectKind::Boxed,
+        )
+        .unwrap();
+    let source_before = owner_projection_state(&fixture.owner);
+    assert_eq!(Arc::strong_count(&fixture.payload), 3);
+    assert_eq!(
+        fixture
+            .owner
+            .detach_fragment_root_batch(&domain.lease, &[external_word(3)])
+            .unwrap_err(),
+        RegionSetFragmentDetachRejection::UnsupportedFamily(TermFamily::MatchContext,)
+    );
+    assert_eq!(owner_projection_state(&fixture.owner), source_before);
+
+    for (fault, expected) in [
+        (
+            RegionSetFragmentDetachFaultPoint::BinaryCarrierIndexAllocation,
+            RegionSetFragmentDetachRejection::AllocationFailure,
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::ManifestPlanAllocation,
+            RegionSetFragmentDetachRejection::AllocationFailure,
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::AfterManifestOwnerClone(1),
+            RegionSetFragmentDetachRejection::AllocationFailure,
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::LifecycleManifestAllocation,
+            RegionSetFragmentDetachRejection::Fragment(FragmentBuildRejection::ManifestStorage),
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::LifecycleAfterJoin,
+            RegionSetFragmentDetachRejection::Fragment(FragmentBuildRejection::DomainClosed),
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::LifecycleSealPublication,
+            RegionSetFragmentDetachRejection::Fragment(FragmentBuildRejection::VmTerminal),
+        ),
+    ] {
+        let lifecycle_before = domain.lease.fragment_lifecycle_snapshot_for_test();
+        assert_eq!(
+            fixture
+                .owner
+                .detach_fragment_root_batch_with_fault(
+                    &domain.lease,
+                    &[young_binary, old_binary],
+                    fault,
+                )
+                .unwrap_err(),
+            expected
+        );
+        assert_eq!(owner_projection_state(&fixture.owner), source_before);
+        assert_eq!(Arc::strong_count(&fixture.payload), 3);
+        let lifecycle_after = domain.lease.fragment_lifecycle_snapshot_for_test();
+        assert_eq!(
+            lifecycle_after.live_backing_requested_bytes,
+            lifecycle_before.live_backing_requested_bytes
+        );
+        assert_eq!(
+            lifecycle_after.live_backing_requested_allocations,
+            lifecycle_before.live_backing_requested_allocations
+        );
+        assert_eq!(
+            lifecycle_after.live_manifest_requested_bytes,
+            lifecycle_before.live_manifest_requested_bytes
+        );
+        assert_eq!(
+            lifecycle_after.live_manifest_requested_allocations,
+            lifecycle_before.live_manifest_requested_allocations
+        );
+        assert_eq!(
+            lifecycle_after.live_manifest_retained_binary_bytes,
+            lifecycle_before.live_manifest_retained_binary_bytes
+        );
+    }
+
+    let lifecycle_before = domain.lease.fragment_lifecycle_snapshot_for_test();
+    let detached = fixture
+        .owner
+        .detach_fragment_root_batch(
+            &domain.lease,
+            &[young_binary, young_bit_binary, young_binary],
+        )
+        .unwrap();
+    assert_eq!(detached.report.exported_roots, 3);
+    assert_eq!(detached.report.copied_objects, 2);
+    assert_eq!(detached.report.manifest_leases, 1);
+    assert!(detached.report.binary_carrier_index_capacity >= 1);
+    assert_eq!(detached.report.binary_manifest_plan_capacity, 1);
+    assert!(detached.report.retained_structural_requested_bytes > 0);
+    assert!(detached.report.retained_manifest_requested_bytes > 0);
+    assert!(detached.report.retained_manifest_requested_allocations > 0);
+    assert_eq!(
+        detached.report.retained_manifest_binary_bytes,
+        u64::try_from(fixture.payload.len()).unwrap()
+    );
+    assert_eq!(Arc::strong_count(&fixture.payload), 4);
+    let lifecycle_detached = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(lifecycle_detached.builds, lifecycle_before.builds + 1);
+    assert_eq!(lifecycle_detached.seals, lifecycle_before.seals + 1);
+    assert_eq!(
+        lifecycle_detached.live_backing_requested_bytes,
+        lifecycle_before.live_backing_requested_bytes
+            + detached.report.retained_structural_requested_bytes
+    );
+    assert_eq!(
+        lifecycle_detached.live_backing_requested_allocations,
+        lifecycle_before.live_backing_requested_allocations
+            + detached.report.retained_structural_requested_allocations
+    );
+    assert_eq!(
+        lifecycle_detached.live_manifest_requested_bytes,
+        lifecycle_before.live_manifest_requested_bytes
+            + detached.report.retained_manifest_requested_bytes
+    );
+    assert_eq!(
+        lifecycle_detached.live_manifest_requested_allocations,
+        lifecycle_before.live_manifest_requested_allocations
+            + detached.report.retained_manifest_requested_allocations
+    );
+    assert_eq!(
+        lifecycle_detached.live_manifest_retained_binary_bytes,
+        lifecycle_before.live_manifest_retained_binary_bytes
+            + detached.report.retained_manifest_binary_bytes
+    );
+    let stale_source_roots = [young_binary, young_bit_binary, young_binary];
+    let mut collected_source_roots = stale_source_roots.to_vec();
+    fixture
+        .owner
+        .compact_stopped_roots(
+            &domain.lease,
+            RegionSetCollectionKind::Full,
+            &mut collected_source_roots,
+        )
+        .unwrap();
+    assert_eq!(
+        fixture
+            .owner
+            .scan_binary_vheap(&collected_source_roots)
+            .unwrap(),
+        B5BinaryVHeapScan {
+            young_words: 128,
+            young_leases: 1,
+            ..Default::default()
+        }
+    );
+    let collected_identity = fixture.owner.root_scan_identity(&domain.lease).unwrap();
+    for root in collected_source_roots {
+        fixture
+            .owner
+            .shallow_validate_root_word(&collected_identity, root)
+            .unwrap();
+    }
+    for stale in stale_source_roots {
+        assert!(
+            fixture
+                .owner
+                .shallow_validate_root_word(&collected_identity, stale)
+                .is_err()
+        );
+    }
+    assert_eq!(Arc::strong_count(&fixture.payload), 3);
+    fixture.owner.close();
+    assert_eq!(Arc::strong_count(&fixture.payload), 2);
+
+    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let installed = receiver
+        .install_fragment_root_batch(
+            &domain.lease,
+            Box::new([]),
+            detached.fragment,
+            3,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(installed.exported_roots[0], installed.exported_roots[2]);
+    assert_ne!(installed.exported_roots[0], installed.exported_roots[1]);
+    let installed_source = LiveB5Source::open(&receiver).unwrap();
+    let installed_windows = installed
+        .exported_roots
+        .iter()
+        .take(2)
+        .enumerate()
+        .map(|(root_index, word)| {
+            let DecodedExecutionWord::Direct(reference) = word.decode().unwrap() else {
+                panic!("installed binary window must be direct")
+            };
+            let (space, index, _) = installed_source
+                .direct_coordinate(reference, RelocationWordLocation::Root(root_index))
+                .unwrap();
+            let header = match installed_source
+                .word(space, index)
+                .unwrap()
+                .decode_control()
+                .unwrap()
+            {
+                ObjectStorageControl::Header(header) => header,
+                _ => panic!("installed binary window must retain its header"),
+            };
+            let window = installed_source
+                .validate_binary_window(space, index, header)
+                .unwrap();
+            (
+                window.lease.unwrap().slot_index,
+                window.bit_len,
+                window.bit_start,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(installed_windows, [(0, 1024, Some(0)), (0, 701, Some(3))]);
+    assert_eq!(
+        receiver
+            .scan_binary_vheap(&installed.exported_roots)
+            .unwrap(),
+        B5BinaryVHeapScan {
+            young_words: 128,
+            young_leases: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(Arc::strong_count(&fixture.payload), 2);
+    receiver.close();
+    assert_eq!(Arc::strong_count(&fixture.payload), 1);
+    let lifecycle_retired = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(
+        lifecycle_retired.live_backing_requested_bytes,
+        lifecycle_before.live_backing_requested_bytes
+    );
+    assert_eq!(
+        lifecycle_retired.live_manifest_requested_bytes,
+        lifecycle_before.live_manifest_requested_bytes
+    );
+    assert_eq!(
+        lifecycle_retired.live_manifest_retained_binary_bytes,
+        lifecycle_before.live_manifest_retained_binary_bytes
+    );
+
+    let mut rollback = binary_graph_fixture(&domain);
+    let rollback_binary = rollback
+        .owner
+        .direct_execution_word_for_test(
+            DirectSpace::Young,
+            rollback.young_binary_index,
+            DirectKind::Boxed,
+        )
+        .unwrap();
+    let rollback_alias = rollback
+        .owner
+        .direct_execution_word_for_test(
+            DirectSpace::Young,
+            rollback.young_bit_binary_index,
+            DirectKind::Boxed,
+        )
+        .unwrap();
+    let rollback_lifecycle_before = domain.lease.fragment_lifecycle_snapshot_for_test();
+    let detached = rollback
+        .owner
+        .detach_fragment_root_batch(&domain.lease, &[rollback_binary, rollback_alias])
+        .unwrap();
+    assert_eq!(Arc::strong_count(&rollback.payload), 4);
+    rollback.owner.close();
+    assert_eq!(Arc::strong_count(&rollback.payload), 2);
+    let mut rollback_receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let rollback_receiver_before = owner_projection_state(&rollback_receiver);
+    let failure = rollback_receiver
+        .install_fragment_root_batch_with_fault(
+            &domain.lease,
+            Box::new([]),
+            detached.fragment,
+            2,
+            RegionSetFragmentInstallVHeapBase::default(),
+            FragmentHeapCopyFaultPoint::AfterCandidateValidation,
+        )
+        .unwrap_err();
+    assert_eq!(
+        failure.rejection,
+        RegionSetFragmentInstallRejection::PreparationPanicked
+    );
+    assert!(!failure.retirement_incident);
+    assert_eq!(
+        owner_projection_state(&rollback_receiver),
+        rollback_receiver_before
+    );
+    assert_eq!(Arc::strong_count(&rollback.payload), 1);
+    let rollback_lifecycle_after = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(
+        rollback_lifecycle_after.live_backing_requested_bytes,
+        rollback_lifecycle_before.live_backing_requested_bytes
+    );
+    assert_eq!(
+        rollback_lifecycle_after.live_manifest_requested_bytes,
+        rollback_lifecycle_before.live_manifest_requested_bytes
+    );
+    assert_eq!(
+        rollback_lifecycle_after.live_manifest_retained_binary_bytes,
+        rollback_lifecycle_before.live_manifest_retained_binary_bytes
+    );
+    rollback_receiver.close();
+
+    let mut distinct = binary_graph_fixture(&domain);
+    let young = distinct
+        .owner
+        .direct_execution_word_for_test(
+            DirectSpace::Young,
+            distinct.young_binary_index,
+            DirectKind::Boxed,
+        )
+        .unwrap();
+    let old = distinct
+        .owner
+        .direct_execution_word_for_test(
+            DirectSpace::Old,
+            distinct.old_binary_index,
+            DirectKind::Boxed,
+        )
+        .unwrap();
+    let detached = distinct
+        .owner
+        .detach_fragment_root_batch(&domain.lease, &[young, old])
+        .unwrap();
+    assert_eq!(detached.report.manifest_leases, 2);
+    assert_eq!(detached.report.binary_manifest_plan_capacity, 2);
+    distinct.owner.close();
+    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let installed = receiver
+        .install_fragment_root_batch(
+            &domain.lease,
+            Box::new([]),
+            detached.fragment,
+            2,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        receiver
+            .scan_binary_vheap(&installed.exported_roots)
+            .unwrap(),
+        B5BinaryVHeapScan {
+            young_words: 256,
+            young_leases: 2,
+            ..Default::default()
+        }
+    );
+    let projection = owner_projection_state(&receiver);
+    assert_eq!(
+        projection
+            .descriptors
+            .iter()
+            .filter(|descriptor| matches!(
+                descriptor,
+                DescriptorProjectionState::BinaryLease { .. }
+            ))
+            .count(),
+        2
+    );
+    receiver.close();
+    assert_eq!(Arc::strong_count(&distinct.payload), 1);
+}
+
+#[test]
+fn selected_binary_reply_excludes_unselected_manifest_owners_and_charge() {
+    let domain = Domain::new();
+    let mut distinct = binary_graph_fixture(&domain);
+    let young = distinct
+        .owner
+        .direct_execution_word_for_test(
+            DirectSpace::Young,
+            distinct.young_binary_index,
+            DirectKind::Boxed,
+        )
+        .unwrap();
+    let old = distinct
+        .owner
+        .direct_execution_word_for_test(
+            DirectSpace::Old,
+            distinct.old_binary_index,
+            DirectKind::Boxed,
+        )
+        .unwrap();
+    let lifecycle_before = domain.lease.fragment_lifecycle_snapshot_for_test();
+    let detached = distinct
+        .owner
+        .detach_fragment_root_batch(&domain.lease, &[young, old])
+        .unwrap();
+    assert_eq!(detached.report.manifest_leases, 2);
+    assert_eq!(Arc::strong_count(&distinct.payload), 5);
+    let selected = RegionSetDetachedMessageCommit {
+        fragment: Some(detached.fragment),
+        report: Some(detached.report),
+        payload: RegionSetDetachedMessageRole::FragmentRoot(1),
+        live_label: None,
+        io_reply: Some(RegionSetDetachedIoReply {
+            reply_as: domain.vm.mint_ref([31, 37, 41]).unwrap(),
+            body: RegionSetDetachedMessageRole::FragmentRoot(0),
+            positive_integer: false,
+        }),
+    }
+    .into_selected_reply()
+    .unwrap();
+    distinct.owner.close();
+    assert_eq!(Arc::strong_count(&distinct.payload), 3);
+    let (_, detached, positive_integer, report) = selected;
+    assert!(!positive_integer);
+    assert_eq!(report.unwrap().manifest_leases, 2);
+
+    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let installed = receiver
+        .install_detached_term(
+            &domain.lease,
+            Box::new([]),
+            detached,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(installed.report.exported_roots, 1);
+    assert_eq!(installed.report.imported_young_binary_words, 128);
+    assert_eq!(installed.report.imported_young_binary_leases, 1);
+    assert_eq!(
+        receiver
+            .scan_binary_vheap(&[installed.exported_root])
+            .unwrap(),
+        B5BinaryVHeapScan {
+            young_words: 128,
+            young_leases: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(Arc::strong_count(&distinct.payload), 2);
+    receiver.close();
+    assert_eq!(Arc::strong_count(&distinct.payload), 1);
+    let lifecycle_after = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(
+        lifecycle_after.live_backing_requested_bytes,
+        lifecycle_before.live_backing_requested_bytes
+    );
+    assert_eq!(
+        lifecycle_after.live_manifest_requested_bytes,
+        lifecycle_before.live_manifest_requested_bytes
+    );
+    assert_eq!(
+        lifecycle_after.live_manifest_retained_binary_bytes,
+        lifecycle_before.live_manifest_retained_binary_bytes
+    );
+    assert_eq!(
+        lifecycle_after.retirements,
+        lifecycle_before.retirements + 1
+    );
+
+    let mut alias = binary_graph_fixture(&domain);
+    let carrier = alias
+        .owner
+        .direct_execution_word_for_test(
+            DirectSpace::Young,
+            alias.young_binary_index,
+            DirectKind::Boxed,
+        )
+        .unwrap();
+    let alias_window = alias
+        .owner
+        .direct_execution_word_for_test(
+            DirectSpace::Young,
+            alias.young_bit_binary_index,
+            DirectKind::Boxed,
+        )
+        .unwrap();
+    let detached = alias
+        .owner
+        .detach_fragment_root_batch(&domain.lease, &[carrier, alias_window])
+        .unwrap();
+    assert_eq!(detached.report.manifest_leases, 1);
+    assert_eq!(Arc::strong_count(&alias.payload), 4);
+    let selected = RegionSetDetachedMessageCommit {
+        fragment: Some(detached.fragment),
+        report: Some(detached.report),
+        payload: RegionSetDetachedMessageRole::FragmentRoot(0),
+        live_label: None,
+        io_reply: Some(RegionSetDetachedIoReply {
+            reply_as: domain.vm.mint_ref([43, 47, 53]).unwrap(),
+            body: RegionSetDetachedMessageRole::FragmentRoot(1),
+            positive_integer: false,
+        }),
+    }
+    .into_selected_reply()
+    .unwrap();
+    alias.owner.close();
+    assert_eq!(Arc::strong_count(&alias.payload), 2);
+    let (_, detached, positive_integer, _) = selected;
+    assert!(!positive_integer);
+    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let installed = receiver
+        .install_detached_term(
+            &domain.lease,
+            Box::new([]),
+            detached,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(installed.report.imported_young_binary_words, 128);
+    assert_eq!(installed.report.imported_young_binary_leases, 1);
+    let source = LiveB5Source::open(&receiver).unwrap();
+    let DecodedExecutionWord::Direct(reference) = installed.exported_root.decode().unwrap() else {
+        panic!("selected alias reply must install as one direct binary window")
+    };
+    let (space, index, _) = source
+        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    let ObjectStorageControl::Header(header) =
+        source.word(space, index).unwrap().decode_control().unwrap()
+    else {
+        panic!("selected alias reply must retain its header")
+    };
+    let window = source.validate_binary_window(space, index, header).unwrap();
+    assert_eq!(window.bit_start, Some(3));
+    assert_eq!(window.bit_len, 701);
+    drop(source);
+    assert_eq!(Arc::strong_count(&alias.payload), 2);
+    receiver.close();
+    assert_eq!(Arc::strong_count(&alias.payload), 1);
+
+    let mut rollback = binary_graph_fixture(&domain);
+    let selected_binary = rollback
+        .owner
+        .direct_execution_word_for_test(
+            DirectSpace::Young,
+            rollback.young_binary_index,
+            DirectKind::Boxed,
+        )
+        .unwrap();
+    let unselected_binary = rollback
+        .owner
+        .direct_execution_word_for_test(
+            DirectSpace::Old,
+            rollback.old_binary_index,
+            DirectKind::Boxed,
+        )
+        .unwrap();
+    let lifecycle_before = domain.lease.fragment_lifecycle_snapshot_for_test();
+    let detached = rollback
+        .owner
+        .detach_fragment_root_batch(&domain.lease, &[selected_binary, unselected_binary])
+        .unwrap();
+    let selected = RegionSetDetachedMessageCommit {
+        fragment: Some(detached.fragment),
+        report: Some(detached.report),
+        payload: RegionSetDetachedMessageRole::FragmentRoot(1),
+        live_label: None,
+        io_reply: Some(RegionSetDetachedIoReply {
+            reply_as: domain.vm.mint_ref([59, 61, 67]).unwrap(),
+            body: RegionSetDetachedMessageRole::FragmentRoot(0),
+            positive_integer: false,
+        }),
+    }
+    .into_selected_reply()
+    .unwrap();
+    rollback.owner.close();
+    assert_eq!(Arc::strong_count(&rollback.payload), 3);
+    let (_, detached, positive_integer, _) = selected;
+    assert!(!positive_integer);
+    let DetachedTermStorage::UniqueFragmentRoot(selected) = detached.into_storage() else {
+        panic!("the selected binary reply must retain its unique Fragment")
+    };
+    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let receiver_before = owner_projection_state(&receiver);
+    let transit = receiver
+        .prepare_selected_fragment_heap_copy_transit(&domain.lease, selected)
+        .unwrap();
+    let failure = receiver
+        .install_fragment_transit_inner(
+            &domain.lease,
+            Box::new([]),
+            transit,
+            1,
+            RegionSetFragmentInstallVHeapBase::default(),
+            None,
+            FragmentHeapCopyFaultSelector::selected(
+                FragmentHeapCopyFaultPoint::AfterCandidateValidation,
+            ),
+        )
+        .unwrap_err();
+    assert_eq!(
+        failure.rejection,
+        RegionSetFragmentInstallRejection::PreparationPanicked
+    );
+    assert!(!failure.retirement_incident);
+    assert_eq!(owner_projection_state(&receiver), receiver_before);
+    assert_eq!(Arc::strong_count(&rollback.payload), 1);
+    let lifecycle_after = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(
+        lifecycle_after.live_backing_requested_bytes,
+        lifecycle_before.live_backing_requested_bytes
+    );
+    assert_eq!(
+        lifecycle_after.live_manifest_requested_bytes,
+        lifecycle_before.live_manifest_requested_bytes
+    );
+    assert_eq!(
+        lifecycle_after.live_manifest_retained_binary_bytes,
+        lifecycle_before.live_manifest_retained_binary_bytes
+    );
+    assert_eq!(
+        lifecycle_after.retirements,
+        lifecycle_before.retirements + 1
+    );
+    receiver.close();
+}
+
+#[test]
+fn selected_inline_io_reply_retires_compound_fragment_before_exact_atom_install() {
+    let domain = Domain::new();
+    let io_reply = crate::atom_registry::intern("io_reply");
+    let ok = crate::atom_registry::intern("ok");
+    let mut young = direct_input(4, DirectStartShape::Boxed);
+    young.words[1] = ObjectStorageWord::execution(
+        ExecutionWord::atom(io_reply.index()).expect("canonical io_reply index fits"),
+    );
+    young.words[2] = ObjectStorageWord::execution(external_word(1));
+    young.words[3] = ObjectStorageWord::execution(
+        ExecutionWord::atom(ok.index()).expect("canonical ok index fits"),
+    );
+    let mut source = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![Some(reference(&domain, [71, 73, 79]))].into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 1,
+        },
+    )
+    .unwrap();
+    let payload = source
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    let lifecycle_before = domain.lease.fragment_lifecycle_snapshot_for_test();
+    let detached = source
+        .detach_process_message_root_batch(&domain.lease, payload, None, &io_reply)
+        .unwrap();
+    detached
+        .io_reply_as()
+        .expect("the exact same-VM Internal ReplyAs is classified")
+        .with_erly_parts(|_, _, ids| assert_eq!(ids, &[71, 73, 79]));
+    let lifecycle_detached = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(
+        lifecycle_detached.live_registrations,
+        lifecycle_before.live_registrations + 1
+    );
+    assert_eq!(lifecycle_detached.retirements, lifecycle_before.retirements);
+    source.close();
+
+    let selected = detached.into_selected_reply().unwrap();
+    let lifecycle_selected = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(
+        lifecycle_selected.live_registrations,
+        lifecycle_before.live_registrations
+    );
+    assert_eq!(
+        lifecycle_selected.live_backing_requested_bytes,
+        lifecycle_before.live_backing_requested_bytes
+    );
+    assert_eq!(
+        lifecycle_selected.live_manifest_requested_bytes,
+        lifecycle_before.live_manifest_requested_bytes
+    );
+    assert_eq!(
+        lifecycle_selected.live_manifest_retained_binary_bytes,
+        lifecycle_before.live_manifest_retained_binary_bytes
+    );
+    assert_eq!(
+        lifecycle_selected.retirements,
+        lifecycle_before.retirements + 1,
+        "selecting an inline ReplyBody retires the compound payload Fragment exactly once"
+    );
+    let (_, detached, positive_integer, report) = selected;
+    assert!(!positive_integer);
+    assert_eq!(report.unwrap().copied_objects, 2);
+    let inline = match detached.into_storage() {
+        DetachedTermStorage::Inline(inline @ DetachedInlineTerm::Atom(_)) => inline,
+        _ => panic!("the selected ReplyBody must retain the exact inline atom"),
+    };
+    let DetachedInlineTerm::Atom(atom) = &inline else {
+        unreachable!("the match above admits only an atom")
+    };
+    assert_eq!(atom, &ok);
+    let detached = DetachedTerm::from_inline(inline);
+
+    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let installed = receiver
+        .install_detached_term(
+            &domain.lease,
+            Box::new([]),
+            detached,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        installed.exported_root.decode().unwrap(),
+        DecodedExecutionWord::Atom(ok.index())
+    );
+    assert_eq!(
+        domain.lease.fragment_lifecycle_snapshot_for_test(),
+        lifecycle_selected,
+        "exact inline installation performs no Fragment or manifest admission"
+    );
+    receiver.close();
+}
+
+#[test]
+fn io_reply_classifier_distinguishes_positive_integer_before_detach() {
+    fn classify(
+        domain: &Domain,
+        io_reply: &AtomIndex,
+        reply: ExecutionWord,
+        ids: [u32; 3],
+    ) -> bool {
+        let mut young = direct_input(4, DirectStartShape::Boxed);
+        young.words[1] = ObjectStorageWord::execution(
+            ExecutionWord::atom(io_reply.index()).expect("canonical io_reply index fits"),
+        );
+        young.words[2] = ObjectStorageWord::execution(external_word(1));
+        young.words[3] = ObjectStorageWord::execution(reply);
+        let mut source = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(reference(domain, ids))].into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 1,
+            },
+        )
+        .unwrap();
+        let payload = source
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let selected = source
+            .detach_process_message_root_batch(&domain.lease, payload, None, io_reply)
+            .unwrap()
+            .into_selected_reply()
+            .unwrap();
+        source.close();
+        let (_, detached, positive_integer, _) = selected;
+        drop(detached);
+        positive_integer
+    }
+
+    let domain = Domain::new();
+    let io_reply = crate::atom_registry::intern("io_reply");
+    assert!(classify(
+        &domain,
+        &io_reply,
+        ExecutionWord::small(17).unwrap(),
+        [83, 89, 97],
+    ));
+    assert!(!classify(
+        &domain,
+        &io_reply,
+        ExecutionWord::small(0).unwrap(),
+        [101, 103, 107],
+    ));
+    assert!(!classify(
+        &domain,
+        &io_reply,
+        ExecutionWord::small(-1).unwrap(),
+        [109, 113, 127],
+    ));
+}
+
+#[test]
+fn production_b5_detach_rejections_and_faults_preserve_source() {
+    let mut domain = Domain::new();
+    let fixtures = HamtFragmentDomain::new(&domain.vm);
+    let source = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let (fixture, _) = fixtures.sealed_two_root_alias_graph();
+    let transit = source
+        .prepare_fragment_heap_copy_transit(&domain.lease, fixture)
+        .unwrap();
+    let installed = source
+        .install_fragment_copy(&domain.lease, Box::new([]), transit)
+        .unwrap_or_else(|_| panic!("source fixture must install"));
+    let mut source = installed.owner;
+    let roots = installed.exported_roots;
+    let before = owner_projection_state(&source);
+    let identity = source.root_scan_identity(&domain.lease).unwrap();
+
+    assert_eq!(
+        source
+            .detach_fragment_root_batch(&domain.lease, &[])
+            .unwrap_err(),
+        RegionSetFragmentDetachRejection::ZeroRoots
+    );
+    let foreign = Domain::new();
+    assert_eq!(
+        source
+            .detach_fragment_root_batch(&foreign.lease, &roots)
+            .unwrap_err(),
+        RegionSetFragmentDetachRejection::TermDomain(TermDomainClockRejection::DomainMismatch)
+    );
+    assert_eq!(
+        source
+            .detach_fragment_root_batch(&domain.lease, &[ExecutionWord::non_value()])
+            .unwrap_err(),
+        RegionSetFragmentDetachRejection::Word(FragmentStorageWordError::InternalNonValueForbidden)
+    );
+
+    for (fault, expected) in [
+        (
+            RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
+            RegionSetFragmentDetachRejection::AllocationFailure,
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::ReachableNodeAllocation,
+            RegionSetFragmentDetachRejection::AllocationFailure,
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::ReachableIndexAllocation,
+            RegionSetFragmentDetachRejection::AllocationFailure,
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::WordBackingAllocation,
+            RegionSetFragmentDetachRejection::AllocationFailure,
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::ObjectLedgerAllocation,
+            RegionSetFragmentDetachRejection::AllocationFailure,
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::RootBackingAllocation,
+            RegionSetFragmentDetachRejection::AllocationFailure,
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::SegmentBackingAllocation,
+            RegionSetFragmentDetachRejection::AllocationFailure,
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::StructuralObjectIndexAllocation,
+            RegionSetFragmentDetachRejection::Structural(
+                StructuralFragmentSealRejection::TemporaryAllocation,
+            ),
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::StructuralColorAllocation,
+            RegionSetFragmentDetachRejection::Structural(
+                StructuralFragmentSealRejection::TemporaryAllocation,
+            ),
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::StructuralWorklistAllocation,
+            RegionSetFragmentDetachRejection::Structural(
+                StructuralFragmentSealRejection::TemporaryAllocation,
+            ),
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::StructuralSealedSegmentAllocation,
+            RegionSetFragmentDetachRejection::Structural(
+                StructuralFragmentSealRejection::TemporaryAllocation,
+            ),
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::StructuralStartIndexAllocation,
+            RegionSetFragmentDetachRejection::Structural(
+                StructuralFragmentSealRejection::TemporaryAllocation,
+            ),
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::StructuralCounterOverflow,
+            RegionSetFragmentDetachRejection::Structural(
+                StructuralFragmentSealRejection::CounterOverflow,
+            ),
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::LifecycleManifestAllocation,
+            RegionSetFragmentDetachRejection::Fragment(FragmentBuildRejection::ManifestStorage),
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::LifecycleAfterJoin,
+            RegionSetFragmentDetachRejection::Fragment(FragmentBuildRejection::DomainClosed),
+        ),
+        (
+            RegionSetFragmentDetachFaultPoint::LifecycleSealPublication,
+            RegionSetFragmentDetachRejection::Fragment(FragmentBuildRejection::VmTerminal),
+        ),
+    ] {
+        let lifecycle_before_fault = domain.lease.fragment_lifecycle_snapshot_for_test();
+        assert_eq!(
+            source
+                .detach_fragment_root_batch_with_fault(&domain.lease, &roots, fault)
+                .unwrap_err(),
+            expected
+        );
+        assert_eq!(owner_projection_state(&source), before);
+        for root in roots.iter().copied() {
+            source.shallow_validate_root_word(&identity, root).unwrap();
+        }
+        let lifecycle_after_fault = domain.lease.fragment_lifecycle_snapshot_for_test();
+        assert_eq!(
+            lifecycle_after_fault.live_backing_requested_bytes,
+            lifecycle_before_fault.live_backing_requested_bytes
+        );
+        assert_eq!(
+            lifecycle_after_fault.live_backing_requested_allocations,
+            lifecycle_before_fault.live_backing_requested_allocations
+        );
+        assert_eq!(
+            lifecycle_after_fault.live_manifest_requested_bytes,
+            lifecycle_before_fault.live_manifest_requested_bytes
+        );
+        assert_eq!(
+            lifecycle_after_fault.live_manifest_requested_allocations,
+            lifecycle_before_fault.live_manifest_requested_allocations
+        );
+        assert_eq!(
+            lifecycle_after_fault.live_manifest_retained_binary_bytes,
+            lifecycle_before_fault.live_manifest_retained_binary_bytes
+        );
+        if matches!(
+            fault,
+            RegionSetFragmentDetachFaultPoint::LifecycleAfterJoin
+                | RegionSetFragmentDetachFaultPoint::LifecycleSealPublication
+        ) {
+            assert_eq!(
+                lifecycle_after_fault.builds,
+                lifecycle_before_fault.builds + 1
+            );
+            assert_eq!(
+                lifecycle_after_fault.retirements,
+                lifecycle_before_fault.retirements + 1
+            );
+            assert_eq!(
+                lifecycle_after_fault.live_registrations,
+                lifecycle_before_fault.live_registrations
+            );
+            assert_eq!(lifecycle_after_fault.seals, lifecycle_before_fault.seals);
+            assert_eq!(
+                lifecycle_after_fault.seal_vm_terminal_rejections,
+                lifecycle_before_fault.seal_vm_terminal_rejections
+                    + u64::from(
+                        fault == RegionSetFragmentDetachFaultPoint::LifecycleSealPublication,
+                    )
+            );
+        } else {
+            assert_eq!(lifecycle_after_fault, lifecycle_before_fault);
+        }
+    }
+
+    let before_lifecycle = domain.lease.fragment_lifecycle_snapshot_for_test();
+    let detached = source
+        .detach_fragment_root_batch(&domain.lease, &roots)
+        .unwrap();
+    let live_lifecycle = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(live_lifecycle.builds, before_lifecycle.builds + 1);
+    assert_eq!(live_lifecycle.seals, before_lifecycle.seals + 1);
+    assert_eq!(
+        live_lifecycle.live_registrations,
+        before_lifecycle.live_registrations + 1
+    );
+    assert_eq!(
+        live_lifecycle.live_backing_requested_bytes,
+        before_lifecycle.live_backing_requested_bytes
+            + detached.report.retained_structural_requested_bytes
+    );
+    assert_eq!(
+        live_lifecycle.live_backing_requested_allocations,
+        before_lifecycle.live_backing_requested_allocations
+            + detached.report.retained_structural_requested_allocations
+    );
+    assert_eq!(
+        live_lifecycle.live_manifest_requested_bytes,
+        before_lifecycle.live_manifest_requested_bytes
+            + detached.report.retained_manifest_requested_bytes
+    );
+    assert_eq!(
+        live_lifecycle.live_manifest_requested_allocations,
+        before_lifecycle.live_manifest_requested_allocations
+            + detached.report.retained_manifest_requested_allocations
+    );
+    assert_eq!(
+        live_lifecycle.live_manifest_retained_binary_bytes,
+        before_lifecycle.live_manifest_retained_binary_bytes
+            + detached.report.retained_manifest_binary_bytes
+    );
+    drop(detached.fragment);
+    let retired_lifecycle = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(
+        retired_lifecycle.live_registrations,
+        before_lifecycle.live_registrations
+    );
+    assert_eq!(
+        retired_lifecycle.retirements,
+        before_lifecycle.retirements + 1
+    );
+    assert_eq!(
+        retired_lifecycle.live_backing_requested_bytes,
+        before_lifecycle.live_backing_requested_bytes
+    );
+    assert_eq!(
+        retired_lifecycle.live_backing_requested_allocations,
+        before_lifecycle.live_backing_requested_allocations
+    );
+    assert_eq!(
+        retired_lifecycle.live_manifest_requested_bytes,
+        before_lifecycle.live_manifest_requested_bytes
+    );
+    assert_eq!(
+        retired_lifecycle.live_manifest_requested_allocations,
+        before_lifecycle.live_manifest_requested_allocations
+    );
+    assert_eq!(
+        retired_lifecycle.live_manifest_retained_binary_bytes,
+        before_lifecycle.live_manifest_retained_binary_bytes
+    );
+
+    domain.owner.begin_close();
+    let closed_lifecycle = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(
+        source
+            .detach_fragment_root_batch_with_fault(
+                &domain.lease,
+                &roots,
+                RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
+            )
+            .unwrap_err(),
+        RegionSetFragmentDetachRejection::TermDomain(TermDomainClockRejection::Closing)
+    );
+    assert_eq!(
+        domain.lease.fragment_lifecycle_snapshot_for_test(),
+        closed_lifecycle,
+        "Closing must reject before inverse-copy or Fragment publication work"
+    );
+    assert_eq!(owner_projection_state(&source), before);
+    source.close();
+
+    drop(foreign);
+    domain.terminalize_vm();
+
+    let mut terminal_domain = Domain::new();
+    let terminal_fixtures = HamtFragmentDomain::new(&terminal_domain.vm);
+    let terminal_source = RegionSetOwner::build_empty(&terminal_domain.lease).unwrap();
+    let (terminal_fixture, _) = terminal_fixtures.sealed_two_root_alias_graph();
+    let terminal_transit = terminal_source
+        .prepare_fragment_heap_copy_transit(&terminal_domain.lease, terminal_fixture)
+        .unwrap();
+    let mut terminal_installed = terminal_source
+        .install_fragment_copy(&terminal_domain.lease, Box::new([]), terminal_transit)
+        .unwrap_or_else(|_| panic!("terminal fixture must install before VM teardown"));
+    terminal_domain.terminalize_vm();
+    let terminal_lifecycle = terminal_domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(
+        terminal_installed
+            .owner
+            .detach_fragment_root_batch_with_fault(
+                &terminal_domain.lease,
+                &terminal_installed.exported_roots,
+                RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
+            )
+            .unwrap_err(),
+        RegionSetFragmentDetachRejection::TermDomain(TermDomainClockRejection::VmIdentityTerminal,)
+    );
+    assert_eq!(
+        terminal_domain.lease.fragment_lifecycle_snapshot_for_test(),
+        terminal_lifecycle,
+        "VM terminal must reject before inverse-copy or publication work"
+    );
+    terminal_installed.owner.close();
+}
+
+#[test]
+fn production_b5_detach_is_iterative_for_deep_cons_graphs() {
+    const DEPTH: usize = 10_000;
+
+    std::thread::Builder::new()
+        .name("region-set-detach-deep".to_owned())
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let domain = Domain::new();
+            let fixtures = HamtFragmentDomain::new(&domain.vm);
+            let source = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let transit = source
+                .prepare_fragment_heap_copy_transit(
+                    &domain.lease,
+                    fixtures.sealed_deep_cons_chain(DEPTH),
+                )
+                .unwrap();
+            let mut installed = source
+                .install_fragment_copy(&domain.lease, Box::new([]), transit)
+                .unwrap_or_else(|_| panic!("deep source fixture must install"));
+            let before = domain.lease.fragment_lifecycle_snapshot_for_test();
+            let detached = installed
+                .owner
+                .detach_fragment_root_batch(&domain.lease, &installed.exported_roots)
+                .unwrap();
+            assert_eq!(detached.report.exported_roots, 1);
+            assert_eq!(detached.report.copied_objects, DEPTH);
+            assert_eq!(detached.report.segment_live_words, DEPTH * 2);
+            assert_eq!(detached.report.structural.objects_indexed, DEPTH as u64);
+            assert!(detached.report.traversal_work_peak_len <= 2);
+            assert_eq!(
+                domain
+                    .lease
+                    .fragment_lifecycle_snapshot_for_test()
+                    .live_registrations,
+                before.live_registrations + 1
+            );
+            installed.owner.close();
+
+            let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let received = receiver
+                .install_fragment_root_batch(
+                    &domain.lease,
+                    Box::new([]),
+                    detached.fragment,
+                    1,
+                    RegionSetFragmentInstallVHeapBase::default(),
+                )
+                .unwrap();
+            assert_eq!(received.exported_roots.len(), 1);
+            let after = domain.lease.fragment_lifecycle_snapshot_for_test();
+            assert_eq!(after.live_registrations, before.live_registrations);
+            assert_eq!(after.retirements, before.retirements + 1);
+            receiver.close();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn production_fragment_batch_import_vheap_preserves_base_and_rejects_overflow() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let retained_fragment = fragments.sealed_leased_binary(
+        BinaryStorage::ordinary(Arc::from(vec![0x3c; 65])),
+        ObjectKind::Binary,
+        520,
+        0,
+        1,
+    );
+    let transit = owner
+        .prepare_fragment_heap_copy_transit(&domain.lease, retained_fragment)
+        .unwrap();
+    let retained = owner
+        .install_fragment_copy(&domain.lease, Box::new([]), transit)
+        .unwrap_or_else(|_| panic!("fixture binary must install"));
+    let retained_words = retained
+        .owner
+        .scan_binary_vheap(&retained.exported_roots)
+        .unwrap()
+        .young_words;
+    assert!(retained_words > 0);
+    let mut owner = retained.owner;
+    drop(retained.exported_roots);
+    assert_eq!(owner_projection_state(&owner).descriptor.cold_len, 1);
+
+    let base = RegionSetFragmentInstallVHeapBase {
+        young_binary_words: retained_words + 11,
+        old_binary_words: usize::MAX,
+    };
+    let existing_roots = Box::new([ExecutionWord::nil()]);
+    let (binary_free, _) = fragments.sealed_two_root_alias_graph();
+    let binary_free_commit = owner
+        .install_fragment_root_batch(&domain.lease, existing_roots, binary_free, 2, base)
+        .unwrap();
+    assert_eq!(
+        binary_free_commit.report.replacement_young_binary_words,
+        base.young_binary_words
+    );
+    assert_eq!(
+        binary_free_commit.report.replacement_old_binary_words,
+        usize::MAX
+    );
+    assert_eq!(binary_free_commit.report.imported_young_binary_words, 0);
+    assert_eq!(binary_free_commit.report.imported_young_binary_leases, 0);
+    assert_eq!(binary_free_commit.report.imported_allocation_words, 4);
+    assert_eq!(owner_projection_state(&owner).descriptor.cold_len, 1);
+
+    let existing_roots = binary_free_commit.exported_roots;
+    let imported_bytes: Arc<[u8]> = Arc::from(vec![0xa5; 65]);
+    let aliased = fragments.sealed_leased_binary(
+        BinaryStorage::ordinary(Arc::clone(&imported_bytes)),
+        ObjectKind::BitBinary,
+        513,
+        7,
+        2,
+    );
+    let imported = owner
+        .install_fragment_root_batch(&domain.lease, existing_roots, aliased, 2, base)
+        .unwrap();
+    let imported_words = 65 / BEAM_WORD_BYTES;
+    assert_eq!(imported.exported_roots.len(), 2);
+    assert_eq!(imported.exported_roots[0], imported.exported_roots[1]);
+    assert_eq!(
+        imported.report.replacement_young_binary_words,
+        base.young_binary_words + imported_words
+    );
+    assert_eq!(
+        imported.report.replacement_old_binary_words,
+        base.old_binary_words
+    );
+    assert_eq!(imported.report.imported_young_binary_words, imported_words);
+    assert_eq!(imported.report.imported_young_binary_leases, 1);
+    assert_eq!(imported.report.imported_allocation_words, 8);
+    assert_eq!(owner_projection_state(&owner).descriptor.cold_len, 2);
+
+    let all_roots = imported
+        .rewritten_existing_roots
+        .iter()
+        .copied()
+        .chain(imported.exported_roots)
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    let owner_before = owner_projection_state(&owner);
+    let retirements = fragments.fragment_domain.lifecycle_snapshot().retirements;
+    let overflow_bytes: Arc<[u8]> = Arc::from(vec![0x5a; 65]);
+    let overflow = fragments.sealed_leased_binary(
+        BinaryStorage::ordinary(Arc::clone(&overflow_bytes)),
+        ObjectKind::Binary,
+        520,
+        0,
+        1,
+    );
+    let failure = owner
+        .install_fragment_root_batch(
+            &domain.lease,
+            all_roots,
+            overflow,
+            1,
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: usize::MAX,
+                old_binary_words: base.old_binary_words,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        failure.rejection,
+        RegionSetFragmentInstallRejection::YoungBinaryVHeapAccountingOverflow
+    );
+    assert!(!failure.retirement_incident);
+    assert_eq!(owner_projection_state(&owner), owner_before);
+    assert_eq!(
+        fragments.fragment_domain.lifecycle_snapshot().retirements,
+        retirements + 1
+    );
+    assert_eq!(Arc::strong_count(&overflow_bytes), 1);
+    drop(imported_bytes);
+    drop(overflow_bytes);
+    owner.close();
+}
