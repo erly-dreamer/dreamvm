@@ -74,28 +74,6 @@ main() ->
     halt(0).
 "#;
 
-fn compile(erlc: &Path, out_dir: &Path) {
-    let loaded = out_dir.join("dream_code_stick_loaded_target.erl");
-    let unloaded = out_dir.join("dream_code_stick_unloaded_target.erl");
-    let probe = out_dir.join("dream_code_stick_module_probe.erl");
-    std::fs::write(&loaded, LOADED_SRC).expect("write loaded sticky target source");
-    std::fs::write(&unloaded, UNLOADED_SRC).expect("write unloaded sticky target source");
-    std::fs::write(&probe, PROBE_SRC).expect("write sticky-module probe source");
-    let output = Command::new(erlc)
-        .arg("-o")
-        .arg(out_dir)
-        .arg(&loaded)
-        .arg(&unloaded)
-        .arg(&probe)
-        .output()
-        .expect("run pinned erlc");
-    assert!(
-        output.status.success(),
-        "pinned erlc failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 fn command(binary: PathBuf, dream: bool, otp_root: &Path, code_dir: &Path) -> Command {
     let mut command = Command::new(binary);
     if dream {
@@ -132,7 +110,15 @@ fn selected_code_stick_module_matches_pinned_otp() {
         return;
     };
     let code_dir = tempdir("code-stick-module-selected");
-    compile(&otp_root.join("bin").join("erlc"), &code_dir);
+    support::erlc(
+        &otp_root.join("bin").join("erlc"),
+        &code_dir,
+        &[
+            ("dream_code_stick_loaded_target", LOADED_SRC),
+            ("dream_code_stick_unloaded_target", UNLOADED_SRC),
+            ("dream_code_stick_module_probe", PROBE_SRC),
+        ],
+    );
 
     let oracle = run(command(
         otp_root.join("bin").join("erl"),

@@ -49,25 +49,6 @@ main() ->
     halt(0).
 "#;
 
-fn compile(erlc: &Path, out_dir: &Path) {
-    let target = out_dir.join("dream_code_ensure_loaded_target.erl");
-    let probe = out_dir.join("dream_code_ensure_loaded_probe.erl");
-    std::fs::write(&target, TARGET_SRC).expect("write ensure_loaded target source");
-    std::fs::write(&probe, PROBE_SRC).expect("write ensure_loaded probe source");
-    let output = Command::new(erlc)
-        .arg("-o")
-        .arg(out_dir)
-        .arg(&target)
-        .arg(&probe)
-        .output()
-        .expect("run pinned erlc");
-    assert!(
-        output.status.success(),
-        "pinned erlc failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 fn command(binary: PathBuf, dream: bool, otp_root: &Path, code_dir: &Path) -> Command {
     let mut command = Command::new(binary);
     if dream {
@@ -104,7 +85,14 @@ fn selected_code_ensure_loaded_matches_pinned_otp() {
         return;
     };
     let code_dir = tempdir("code-ensure-loaded-selected");
-    compile(&otp_root.join("bin").join("erlc"), &code_dir);
+    support::erlc(
+        &otp_root.join("bin").join("erlc"),
+        &code_dir,
+        &[
+            ("dream_code_ensure_loaded_target", TARGET_SRC),
+            ("dream_code_ensure_loaded_probe", PROBE_SRC),
+        ],
+    );
 
     let oracle = run(command(
         otp_root.join("bin").join("erl"),

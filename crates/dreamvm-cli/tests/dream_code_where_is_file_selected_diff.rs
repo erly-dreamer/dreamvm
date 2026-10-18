@@ -39,22 +39,6 @@ main() ->
     halt(0).
 "#;
 
-fn compile(erlc: &Path, out_dir: &Path) {
-    let source = out_dir.join("dream_code_where_is_file_probe.erl");
-    std::fs::write(&source, PROBE_SRC).expect("write where_is_file probe source");
-    let output = Command::new(erlc)
-        .arg("-o")
-        .arg(out_dir)
-        .arg(&source)
-        .output()
-        .expect("run pinned erlc");
-    assert!(
-        output.status.success(),
-        "pinned erlc failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 fn command(binary: PathBuf, dream: bool, otp_root: &Path, code_dir: &Path) -> Command {
     let mut command = Command::new(binary);
     if dream {
@@ -91,7 +75,11 @@ fn selected_code_where_is_file_matches_pinned_otp() {
         return;
     };
     let code_dir = tempdir("code-where-is-file-selected");
-    compile(&otp_root.join("bin").join("erlc"), &code_dir);
+    support::erlc(
+        &otp_root.join("bin").join("erlc"),
+        &code_dir,
+        &[("dream_code_where_is_file_probe", PROBE_SRC)],
+    );
     std::fs::write(code_dir.join("dream_where_marker.app"), "marker")
         .expect("write code-path marker");
 
