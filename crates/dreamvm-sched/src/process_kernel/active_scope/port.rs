@@ -1100,9 +1100,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let atom_table = self.context.state.atom_table();
             let fixed_atom = |task: &mut crate::Task<crate::LatencyPolicy>,
                               scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-                              atom: &erly_symbols::Atom| {
+                              atom: &str| {
                 let atom = atom_table
-                    .intern(atom.as_str())
+                    .intern(atom)
                     .map_err(|_| Failure::TerminalInstall)?;
                 task.interp
                     .prepare_direct_port_atom_return(scope, &atom)
@@ -1124,7 +1124,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 // slot signal service folds accepted arrivals before this purpose.
                 if pending.link.as_ref().is_some_and(|link| link.exit_consumed) {
                     return Ok((
-                        fixed_atom(task, heap_scope, &erly_symbols::Atom::known("true"))?,
+                        fixed_atom(task, heap_scope, "true")?,
                         false,
                     ));
                 }
@@ -1145,7 +1145,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 };
                 return Ok((
-                    fixed_atom(task, heap_scope, &erly_symbols::Atom::known("true"))?,
+                    fixed_atom(task, heap_scope, "true")?,
                     false,
                 ));
             }
@@ -1211,7 +1211,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     };
                     if let Some(sentinel) = sentinel {
                         return Ok((
-                            fixed_atom(task, heap_scope, &erly_symbols::Atom::known(sentinel))?,
+                            fixed_atom(task, heap_scope, sentinel)?,
                             false,
                         ));
                     }
@@ -1241,11 +1241,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 } => fixed_atom(
                     task,
                     heap_scope,
-                    &erly_symbols::Atom::known(if !options.info || *was_active {
+                    if !options.info || *was_active {
                         "true"
                     } else {
                         "false"
-                    }),
+                    },
                 )?,
                 ResultSource::Control {
                     result: Ok(bytes),
@@ -1280,9 +1280,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Plan::Bool(value) => fixed_atom(
                         task,
                         heap_scope,
-                        &erly_symbols::Atom::known(if *value { "true" } else { "false" }),
+                        if *value { "true" } else { "false" },
                     )?,
-                    Plan::Atom(atom) => fixed_atom(task, heap_scope, atom)?,
+                    Plan::Atom(atom) => fixed_atom(task, heap_scope, atom.as_str())?,
                     Plan::Argument(index) => Terminal::Word(
                         task.interp
                             .prepare_direct_port_argument_return(request, usize::from(*index))?,
@@ -1351,7 +1351,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         )?)
                     }
                     Plan::Build(Build::Data(dreamvm_port::SelectedPortDataSnapshot::Undefined)) => {
-                        fixed_atom(task, heap_scope, &erly_symbols::Atom::known("undefined"))?
+                        fixed_atom(task, heap_scope, "undefined")?
                     }
                     Plan::Build(Build::Data(dreamvm_port::SelectedPortDataSnapshot::Value(
                         value,
@@ -1374,7 +1374,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         ..
                     } => match value {
                         dreamvm_port::SelectedPortWriteReturn::Atom(atom) => {
-                            fixed_atom(task, heap_scope, atom)?
+                            fixed_atom(task, heap_scope, atom.as_str())?
                         }
                         dreamvm_port::SelectedPortWriteReturn::Owned(value) => Terminal::Build(
                             self.build_running_owned_value(task, heap_scope, value.clone())?,
@@ -1389,10 +1389,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         ..
                     } => match return_role {
                         dreamvm_port::ResidentPortReturnRole::True => {
-                            fixed_atom(task, heap_scope, &erly_symbols::Atom::known("true"))?
+                            fixed_atom(task, heap_scope, "true")?
                         }
                         dreamvm_port::ResidentPortReturnRole::False => {
-                            fixed_atom(task, heap_scope, &erly_symbols::Atom::known("false"))?
+                            fixed_atom(task, heap_scope, "false")?
                         }
                         dreamvm_port::ResidentPortReturnRole::Argument(index) => {
                             Terminal::Word(task.interp.prepare_direct_port_argument_return(
