@@ -744,4 +744,31 @@ mod selected_max_heap_limit_tests {
         assert_eq!(limits.old, 0);
         assert!(limits.young >= 610);
     }
+
+    #[test]
+    fn semantic_full_separates_stopped_stack_from_triggering_allocation() {
+        // Garbage can disappear before the request retries. Including that
+        // request in the initial block would retain 376 instead of 233.
+        // Conversely, surviving usage plus BOTH stack and request crosses 233
+        // in the second case; taking their maximum would miss the growth.
+        for (young_after, stack_and_guard, allocation, expected) in
+            [(100, 2, 100, 233), (200, 4, 30, 376)]
+        {
+            let mut limits = MaxHeapSizeLimits { young: 233, old: 0 };
+            size_max_heap_limits_after_region_collection(
+                &mut limits,
+                MaxHeapCollectionSizing {
+                    kind: RegionSetCollectionKind::Full,
+                    young_before: 200,
+                    young_kept: young_after,
+                    old_before: 0,
+                    young_after,
+                    old_after: 0,
+                    min_heap_size: INITIAL_HEAP_SIZE,
+                    reserved_young_words: stack_and_guard + allocation,
+                },
+            );
+            assert_eq!(limits.young, expected, "live={young_after}");
+        }
+    }
 }
