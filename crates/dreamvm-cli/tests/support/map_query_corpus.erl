@@ -56,6 +56,7 @@ main() ->
     gc_interleaved(),
     literal_keys_in_hamt(),
     maps_built_differently(),
+    overlay_removes(),
     ok.
 
 %% ---------------------------------------------------------------- equality
@@ -317,6 +318,35 @@ maps_built_differently() ->
 
 eqline(Name, A, B) ->
     io:format("MB ~w ~s~s~n", [Name, eqrow(A, B), eqrow(B, A)]).
+
+%% ------------------------------------- removes through the overlay
+
+overlay_removes() ->
+    Base = [{{base, I}, I} || I <- lists:seq(1, 40)],
+    H0 = maps:from_list(Base),
+    %% keys that enter through the overlay of a Store-backed map
+    H1 = lists:foldl(fun(I, M) -> M#{{ov, I} => I} end, H0, lists:seq(1, 10)),
+    %% remove some overlay keys and some base keys
+    H2 = lists:foldl(fun(K, M) -> maps:remove(K, M) end, H1,
+                     [{ov, 2}, {ov, 5}, {ov, 10}, {base, 3}, {base, 40}]),
+    %% re-add a removed overlay key and a removed base key with new values
+    H3 = H2#{{ov, 5} => again, {base, 3} => back},
+    lists:foreach(
+      fun({Name, H}) ->
+              Q = [maps:is_key(K, H) || K <- probe_keys()],
+              G = [maps:get(K, H, none) || K <- probe_keys()],
+              io:format("OV ~w size=~w ~w ~w~n", [Name, map_size(H), Q, G]),
+              io:format("OV ~w literal=~w~n", [Name,
+                  [maps:is_key({ov, 2}, H), maps:is_key({ov, 3}, H),
+                   maps:get({ov, 5}, H, none), maps:is_key({base, 3}, H),
+                   maps:get({base, 3}, H, none), maps:is_key({base, 40}, H),
+                   case H of #{{ov, 10} := _} -> yes; _ -> no end]])
+      end, [{h1, H1}, {h2, H2}, {h3, H3}]),
+    eqline(h2_vs_rebuilt, H2, maps:from_list(maps:to_list(H2))),
+    eqline(h3_vs_h2, H3, H2).
+
+probe_keys() ->
+    [{ov, I} || I <- lists:seq(1, 11)] ++ [{base, I} || I <- [1, 2, 3, 4, 39, 40, 41]].
 
 %% ---------------------------------------- slot-exit and reduction loops
 
