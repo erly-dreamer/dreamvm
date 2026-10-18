@@ -2549,3 +2549,297 @@ async fn native_output_wait_survives_ordinary_cancel_and_settles_before_handoff(
         assert_eq!(inner.stats.pending_output_bytes(), 0);
     }
 }
+
+#[tokio::test]
+async fn revoked_output_releases_blocked_writers_without_debiting_new_output() {
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+    for blocked_on_mutex in [false, true] {
+        let (sender, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let inner = SocketState::new(
+            AcceptedStream::Unix(sender),
+            None,
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        )
+        .unwrap()
+        .clone_inner();
+        inner
+            .socket_fd
+            .descriptor()
+            .write_integer_option(libc::SOL_SOCKET, libc::SO_SNDBUF, 4096)
+            .unwrap();
+        let clear = PreparedSocketOutputClear::prepare(&inner);
+        let mut writer = Some(Arc::clone(&inner.write_half).lock_owned().await);
+        let mut filled = 0;
+        loop {
+            match writer
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .try_write(&[7; 4096])
+            {
+                Ok(n) => {
+                    assert!(n > 0);
+                    filled += n;
+                    assert!(filled <= 1 << 20);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                result => panic!("bounded physical fill: {result:?}"),
+            }
+        }
+        if !blocked_on_mutex {
+            drop(writer.take());
+        }
+        let mut old = Box::pin(socket_send(&inner, b"old".to_vec()));
+        assert!(std::future::poll_fn(|cx| Poll::Ready(old.as_mut().poll(cx).is_pending())).await);
+        assert_eq!(inner.stats.pending_output_bytes(), 3);
+        clear.clear();
+        assert_eq!(inner.stats.pending_output_bytes(), 0);
+        let mut new = Box::pin(socket_send(&inner, b"new".to_vec()));
+        assert!(std::future::poll_fn(|cx| Poll::Ready(new.as_mut().poll(cx).is_pending())).await);
+        assert_eq!(inner.stats.pending_output_bytes(), 3);
+        tokio::time::timeout(Duration::from_secs(3), old)
+            .await
+            .unwrap()
+            .unwrap();
+        // The mutex remains held in this arm: cancellation must wake its waiter
+        // without first requiring ownership of the write half.
+        assert_eq!(inner.stats.pending_output_bytes(), 3);
+        drop(writer.take());
+        let mut prefix = vec![0; filled];
+        tokio::time::timeout(Duration::from_secs(3), peer.read_exact(&mut prefix))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(prefix.iter().all(|byte| *byte == 7));
+        tokio::time::timeout(Duration::from_secs(3), new)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut result = [0; 3];
+        tokio::time::timeout(Duration::from_secs(3), peer.read_exact(&mut result))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&result, b"new");
+        assert_eq!(inner.stats.pending_output_bytes(), 0);
+        assert_eq!(&inner.stats.snapshot()[5..7], &[6, 2]);
+        assert!(inner.write_half.lock().await.is_some());
+        assert!(
+            peer.try_read(&mut result)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    }
+}
+
+#[tokio::test]
+async fn revoked_output_fences_ready_io_and_stale_completion() {
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+    let (sender, mut peer) = tokio::net::UnixStream::pair().unwrap();
+    let inner = SocketState::new(
+        AcceptedStream::Unix(sender),
+        None,
+        Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+    )
+    .unwrap()
+    .clone_inner();
+    let mut old = PendingSocketSend::admit(&inner, 3).unwrap();
+    PreparedSocketOutputClear::prepare(&inner).clear();
+    let mut new = PendingSocketSend::admit(&inner, 3).unwrap();
+    let mut writer = inner.write_half.lock().await;
+    let half = writer.as_mut().unwrap();
+    assert!(old.try_write(half, b"old").is_none());
+    assert!(
+        std::future::poll_fn(|cx| old.poll_write(cx, half, b"old"))
+            .await
+            .is_none()
+    );
+    assert!(!old.written(3));
+    drop(old);
+    assert_eq!(inner.stats.pending_output_bytes(), 3);
+    assert_eq!(new.try_write(half, b"new").unwrap().unwrap(), 3);
+    assert!(new.written(3));
+    let mut bytes = [0; 3];
+    tokio::time::timeout(Duration::from_secs(3), peer.read_exact(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&bytes, b"new");
+    assert_eq!(inner.stats.pending_output_bytes(), 0);
+}
+
+#[tokio::test]
+async fn revoked_output_publishes_empty_once_and_retains_deferred_shutdown() {
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+    let (sender, mut peer) = tokio::net::UnixStream::pair().unwrap();
+    let registry = Arc::new(
+        dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ),
+    );
+    let owner = registry.identity_domain().mint_pid(1, 0).unwrap();
+    let port = registry.identity_domain().mint_port(1).unwrap();
+    let resource = dreamvm_resources::Resource::new_unregistered(
+        SocketState::new(
+            AcceptedStream::Unix(sender),
+            Some(owner.clone()),
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        )
+        .unwrap(),
+    );
+    let inner = resource.with_value(SocketState::clone_inner).unwrap();
+    let old = PendingSocketSend::admit(&inner, 3).unwrap();
+    let notice = registry
+        .prepare_driver_failure_notice(owner.clone(), port.clone(), 1)
+        .unwrap();
+    socket_shutdown_driver_or_defer(
+        &inner,
+        std::net::Shutdown::Write,
+        PreparedDeferredShutdown::new(resource.downgrade(), std::net::Shutdown::Write, notice),
+    )
+    .unwrap();
+    let empty = || {
+        registry
+            .prepare_empty_out_notice(owner.clone(), port.clone())
+            .unwrap()
+    };
+    assert_eq!(
+        PreparedOutputSubscriptions::try_new(inner.stats.clone(), vec![empty()])
+            .unwrap()
+            .commit()
+            .0,
+        3
+    );
+    PreparedSocketOutputClear::prepare(&inner).clear();
+    let delivered = registry.drain();
+    assert_eq!(delivered.len(), 1);
+    assert!(matches!(
+        delivered[0].message,
+        dreamvm_resources::socket_delivery::SocketMessage::EmptyOutQueue
+    ));
+    let mut byte = [0];
+    assert!(
+        peer.try_read(&mut byte)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+    );
+    assert!(
+        inner
+            .stats
+            .history
+            .lock()
+            .unwrap()
+            .deferred_shutdown
+            .is_some()
+    );
+    let mut new = PendingSocketSend::admit(&inner, 1).unwrap();
+    assert_eq!(
+        PreparedOutputSubscriptions::try_new(inner.stats.clone(), vec![empty()])
+            .unwrap()
+            .commit()
+            .0,
+        1
+    );
+    drop(old);
+    assert_eq!(inner.stats.pending_output_bytes(), 1);
+    assert!(registry.drain().is_empty());
+    assert!(
+        inner
+            .stats
+            .history
+            .lock()
+            .unwrap()
+            .deferred_shutdown
+            .is_some()
+    );
+    let writer = inner.write_half.lock().await;
+    assert_eq!(
+        new.try_write(writer.as_ref().unwrap(), b"n")
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    new.written(1);
+    assert_eq!(registry.drain().len(), 1);
+    assert!(
+        inner
+            .stats
+            .history
+            .lock()
+            .unwrap()
+            .deferred_shutdown
+            .is_none()
+    );
+    tokio::time::timeout(Duration::from_secs(3), peer.read_exact(&mut byte))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&byte, b"n");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), peer.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn revoked_output_cannot_apply_old_descriptor_error_to_replacement() {
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+    let (old_socket, old_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (current_socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let mut peer = tokio::net::UnixStream::from_std(peer).unwrap();
+    let socket = SocketDescriptor::new(old_socket.as_raw_fd(), (5, 1)).unwrap();
+    let inner = SocketState::new(
+        AcceptedStream::External(socket),
+        None,
+        Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+    )
+    .unwrap()
+    .clone_inner();
+    let old = PendingSocketSend::admit(&inner, 3).unwrap();
+    let clear = PreparedSocketOutputClear::prepare(&inner);
+    let mut writer = inner.write_half.lock().await;
+    drop(old_peer);
+    let error = old
+        .try_write(writer.as_ref().unwrap(), b"old")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    // The old syscall has returned, but its caller has not settled that error.
+    // Revoke and admit replacement output at this exact unlocked frontier.
+    inner
+        .socket_fd
+        .replace(current_socket.as_raw_fd(), (5, 1))
+        .unwrap();
+    clear.clear();
+    let mut new = PendingSocketSend::admit(&inner, 3).unwrap();
+    assert!(old.failed(&inner, error).is_ok());
+    assert!(old.discard_half(&mut writer).is_ok());
+    assert!(
+        writer.is_some(),
+        "stale discard cannot take the reusable half"
+    );
+    assert_eq!(inner.stats.pending_output_bytes(), 3);
+    drop(old);
+    assert_eq!(
+        new.try_write(writer.as_ref().unwrap(), b"new")
+            .unwrap()
+            .unwrap(),
+        3
+    );
+    assert!(new.written(3));
+    let mut bytes = [0; 3];
+    tokio::time::timeout(Duration::from_secs(3), peer.read_exact(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&bytes, b"new");
+    assert!(!inner.io_terminal.lock().unwrap().write_closed);
+}

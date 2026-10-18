@@ -318,6 +318,15 @@ struct SocketWait {
     waker: Option<std::task::Waker>,
 }
 
+pub(crate) struct QueuedWriteRetirement {
+    _retired: RetiredQueuedWrite,
+}
+
+enum RetiredQueuedWrite {
+    Wait { _wait: SocketWait },
+    Parked { _parked: ParkedWriter },
+}
+
 /// The original CONNECT record lends the same output selection, not its half.
 pub(crate) struct ClassicConnectSelection(Option<std::sync::Arc<ClassicSocket>>);
 
@@ -1052,10 +1061,10 @@ impl ClassicSocket {
         }
     }
 
-    pub(crate) fn clear_queued_write(&self) {
+    pub(crate) fn clear_queued_write(&self) -> Option<QueuedWriteRetirement> {
         let mut state = self.selection.lock().expect("classic selection poisoned");
         let Some(wait) = state.write_wait.as_mut() else {
-            return;
+            return None;
         };
         match &mut wait.purpose {
             WriteWaitPurpose::Connecting { parked } => {
@@ -1063,14 +1072,20 @@ impl ClassicSocket {
                     .as_ref()
                     .is_some_and(|writer| writer.owner == WriteWaitOwner::Queued)
                 {
-                    *parked = None;
+                    return parked.take().map(|parked| QueuedWriteRetirement {
+                        _retired: RetiredQueuedWrite::Parked { _parked: parked },
+                    });
                 }
+                None
             }
             WriteWaitPurpose::Writer(WriteWaitOwner::Queued) => {
-                state.write_wait = None;
+                let retired = state.write_wait.take().map(|wait| QueuedWriteRetirement {
+                    _retired: RetiredQueuedWrite::Wait { _wait: wait },
+                });
                 Self::withdraw_current_write(&mut state);
+                retired
             }
-            WriteWaitPurpose::Writer(WriteWaitOwner::Native) => {}
+            WriteWaitPurpose::Writer(WriteWaitOwner::Native) => None,
         }
     }
 

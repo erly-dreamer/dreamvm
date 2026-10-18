@@ -13,6 +13,7 @@ pub(super) struct SocketStatsHistory {
     pub(super) deferred_shutdown: Option<PreparedDeferredShutdown>,
     pub(super) empty_out_first: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
     pub(super) empty_out_batches: Option<Vec<OutputSubscriptionBatch>>,
+    pub(super) output_cohort: Arc<SocketOutputCohort>,
 }
 
 // Original weak resource avoids a Stats -> SocketInner -> Stats ownership cycle.

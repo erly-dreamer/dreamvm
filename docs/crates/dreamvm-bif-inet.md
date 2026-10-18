@@ -2131,6 +2131,18 @@ are preserved. Native sendfile does not contribute to this ordinary queue.
 This follows OTP inet_drv.c's TCP_REQ_SHUTDOWN, tcp_shutdown_async and
 tcp_shutdown_error paths; the deferred path does not remap EPIPE to reset.
 
+Ordinary output cancellation can revoke the current cohort under the same
+SocketStats history that admits its pending-byte total. Each original send
+retains that cohort, and its synchronous write attempt takes the history loan
+before the current role and selection loans. Revocation therefore fences
+already-ready I/O, clears the original total, and wakes both readiness and
+writer-mutex waiters without closing or taking the reusable half. Stale write
+completion and Drop cannot debit a replacement cohort or retire its selection
+and notices. Empty-output notices retire once; a deferred shutdown remains in
+its original history, as tcp_clear_output does not execute tcp_shutdown_async.
+This checkpoint prepares that disposition but does not yet join the original
+CONNECT timeout or result-publication activation frontier.
+
 Successful raw TCP SETOPTS returns its original final callback trigger to the
 Home owner. Buffered delivery and a physical input attempt remain distinct;
 the same Port operation bank retains their progress before exposing the

@@ -176,6 +176,21 @@ impl SocketInner {
         error: std::io::Error,
         delivery: IoErrorDelivery,
     ) -> (std::io::Error, bool) {
+        let (result, terminal, wake) = self.settle_io_error(direction, error, delivery);
+        if wake {
+            self.shutdown.notify_waiters();
+        }
+        (result, terminal)
+    }
+
+    // Settle state and the descriptor effect while the original ordinary
+    // output history may be borrowed. The caller wakes after that loan ends.
+    pub(super) fn settle_io_error(
+        &self,
+        direction: IoDirection,
+        error: std::io::Error,
+        delivery: IoErrorDelivery,
+    ) -> (std::io::Error, bool, bool) {
         let (result, newly_terminal, shutdown) = {
             let mut terminal = self
                 .io_terminal
@@ -192,14 +207,14 @@ impl SocketInner {
                         IoDirection::Write => terminal.delayed_write.take(),
                     };
                     if let Some(reason) = delayed {
-                        return (reason.into_error(), true);
+                        return (reason.into_error(), true, false);
                     }
                 }
                 return if direction == IoDirection::Read
                     && terminal.read_half_closed
                     && !terminal.read_closed
                 {
-                    (TerminalReason::Closed.into_error(), true)
+                    (TerminalReason::Closed.into_error(), true, false)
                 } else {
                     (
                         std::io::Error::new(
@@ -207,6 +222,7 @@ impl SocketInner {
                             "socket is not connected",
                         ),
                         true,
+                        false,
                     )
                 };
             }
@@ -217,7 +233,7 @@ impl SocketInner {
                 terminal.shutdown_wr_done,
                 cfg!(windows),
             ) else {
-                return (error, false);
+                return (error, false, false);
             };
 
             let reason = if normalized == NormalizedTerminal::Reset
@@ -277,9 +293,8 @@ impl SocketInner {
 
         if newly_terminal {
             let _ = self.socket_fd.shutdown_terminal(shutdown);
-            self.shutdown.notify_waiters();
         }
-        (result, true)
+        (result, true, newly_terminal)
     }
 
     /// Serialize an oversized framed packet before waking waiters or releasing

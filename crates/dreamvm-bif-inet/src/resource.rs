@@ -407,6 +407,78 @@ pub(crate) struct SocketInner {
 /// Locks only the write half, so a concurrent `socket_recv` (which locks the
 /// read half) is not blocked.
 ///
+/// Revocation receipt shared by the original ordinary output holders.
+#[derive(Debug, Default)]
+pub(super) struct SocketOutputCohort {
+    revoked: std::sync::atomic::AtomicBool,
+    changed: tokio::sync::Notify,
+}
+
+impl SocketOutputCohort {
+    fn is_revoked(&self) -> bool {
+        self.revoked.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    async fn cancelled(&self) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.is_revoked() {
+                return;
+            }
+            changed.await;
+        }
+    }
+}
+
+/// Preadmitted replacement of the original ordinary-output cohort.
+pub(crate) struct PreparedSocketOutputClear {
+    stats: Arc<SocketStats>,
+    socket: Arc<SocketDescriptor>,
+    next: Arc<SocketOutputCohort>,
+}
+
+impl PreparedSocketOutputClear {
+    pub(crate) fn prepare(inner: &SocketInner) -> Self {
+        Self {
+            stats: inner.stats.clone(),
+            socket: inner.socket_fd.clone(),
+            next: Arc::new(SocketOutputCohort::default()),
+        }
+    }
+
+    pub(crate) fn clear(self) {
+        let (old, retired, first, batches) = {
+            let mut history = self
+                .stats
+                .history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let old = std::mem::replace(&mut history.output_cohort, self.next);
+            // The same history lock also fences every synchronous ordinary
+            // syscall. A ready write arm cannot bypass this revocation.
+            old.revoked
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.stats
+                .pending_send
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            let retired = self.socket.clear_queued_write();
+            // tcp_clear_output emits empty notices but does not execute or
+            // erase a retained TCP_ADDF_PENDING_SHUTDOWN operation.
+            (
+                old,
+                retired,
+                history.empty_out_first.take(),
+                history.empty_out_batches.take(),
+            )
+        };
+        old.changed.notify_waiters();
+        drop(retired);
+        publish_output_drain(None, first, batches);
+    }
+}
+
 /// OTP: `gen_tcp:send/2`.
 // Exact ordinary writer admission. This owns only scalar accounting and
 // shares the already canonical SocketStats; it adds no output queue.
@@ -414,6 +486,7 @@ struct PendingSocketSend {
     stats: Arc<SocketStats>,
     socket: Option<Arc<SocketDescriptor>>,
     remaining: u64,
+    cohort: Arc<SocketOutputCohort>,
 }
 impl PendingSocketSend {
     fn admit(inner: &SocketInner, bytes: usize) -> Result<Self, std::io::Error> {
@@ -451,14 +524,16 @@ impl PendingSocketSend {
         // inet_output_count precedes the queue/write attempt, including framed
         // header bytes and accepted zero-length output.
         stats.record_send_locked(&mut history, bytes as usize);
+        let cohort = history.output_cohort.clone();
         drop(history);
         Ok(Self {
             stats,
             socket,
             remaining: bytes,
+            cohort,
         })
     }
-    fn written(&mut self, bytes: usize) {
+    fn written(&mut self, bytes: usize) -> bool {
         let bytes = bytes as u64;
         assert!(
             bytes <= self.remaining,
@@ -469,6 +544,11 @@ impl PendingSocketSend {
             .history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !Arc::ptr_eq(&history.output_cohort, &self.cohort) {
+            self.remaining = 0;
+            return false;
+        }
+        let mut retired = None;
         self.remaining -= bytes;
         let previous = self
             .stats
@@ -476,7 +556,7 @@ impl PendingSocketSend {
             .fetch_sub(bytes, std::sync::atomic::Ordering::SeqCst);
         let notices = if previous == bytes {
             if let Some(socket) = self.socket.as_ref() {
-                socket.clear_queued_write();
+                retired = socket.clear_queued_write();
             }
             (
                 history.deferred_shutdown.take(),
@@ -487,7 +567,76 @@ impl PendingSocketSend {
             (None, None, None)
         };
         drop(history);
+        drop(retired);
         publish_output_drain(notices.0, notices.1, notices.2);
+        true
+    }
+    fn failed(&self, inner: &SocketInner, error: std::io::Error) -> Result<(), std::io::Error> {
+        let history = self
+            .stats
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !Arc::ptr_eq(&history.output_cohort, &self.cohort) {
+            return Ok(());
+        }
+        let (error, _, wake) =
+            inner.settle_io_error(IoDirection::Write, error, IoErrorDelivery::PassiveCurrent);
+        drop(history);
+        if wake {
+            inner.shutdown.notify_waiters();
+        }
+        Err(error)
+    }
+
+    fn discard_half(&self, half: &mut Option<OwnedWriteHalf>) -> Result<(), std::io::Error> {
+        let history = self
+            .stats
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !Arc::ptr_eq(&history.output_cohort, &self.cohort) {
+            return Ok(());
+        }
+        let retired = half.take();
+        drop(history);
+        drop(retired);
+        Err(socket_closed_error())
+    }
+
+    fn try_write(&self, half: &OwnedWriteHalf, bytes: &[u8]) -> Option<std::io::Result<usize>> {
+        let history = self
+            .stats
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !Arc::ptr_eq(&history.output_cohort, &self.cohort) {
+            return None;
+        }
+        // Ordinary output serializes history -> current role -> selection.
+        // No guard crosses suspension; revocation cannot pass this syscall.
+        let result = half.try_write(bytes);
+        drop(history);
+        Some(result)
+    }
+
+    fn poll_write(
+        &self,
+        cx: &mut Context<'_>,
+        half: &mut OwnedWriteHalf,
+        bytes: &[u8],
+    ) -> Poll<Option<std::io::Result<usize>>> {
+        let history = self
+            .stats
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !Arc::ptr_eq(&history.output_cohort, &self.cohort) {
+            return Poll::Ready(None);
+        }
+        let result = half.poll_queued_write(cx, bytes);
+        drop(history);
+        result.map(Some)
     }
 }
 impl Drop for PendingSocketSend {
@@ -497,6 +646,11 @@ impl Drop for PendingSocketSend {
             .history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !Arc::ptr_eq(&history.output_cohort, &self.cohort) {
+            self.remaining = 0;
+            return;
+        }
+        let mut retired = None;
         let remaining = self.remaining;
         let previous = self
             .stats
@@ -507,7 +661,7 @@ impl Drop for PendingSocketSend {
             if remaining != 0
                 && let Some(socket) = self.socket.as_ref()
             {
-                socket.clear_queued_write();
+                retired = socket.clear_queued_write();
             }
             (
                 history.deferred_shutdown.take(),
@@ -518,6 +672,7 @@ impl Drop for PendingSocketSend {
             (None, None, None)
         };
         drop(history);
+        drop(retired);
         publish_output_drain(notices.0, notices.1, notices.2);
     }
 }
@@ -584,13 +739,24 @@ fn socket_send_command(
             return Err(std::io::Error::from_raw_os_error(libc::ENOTCONN));
         }
         let mut pending = PendingSocketSend::admit(&inner, data.len())?;
+        let cohort = pending.cohort.clone();
         // A close ends the wait for the writer lock. It also ends the caller's
         // wait for the write itself, but not the write: see `write_committed`.
         let wh = tokio::select! {
             wh = Arc::clone(&inner.write_half).lock_owned() => wh,
-            () = socket_closed_signal(&inner) => return Err(socket_closed_error()),
+            () = cohort.cancelled() => return Ok(()),
+            () = socket_closed_signal(&inner) => return if cohort.is_revoked() { Ok(()) } else { Err(socket_closed_error()) },
         };
-        inner.preflight_io(IoDirection::Write)?;
+        if cohort.is_revoked() {
+            return Ok(());
+        }
+        if let Err(error) = inner.preflight_io(IoDirection::Write) {
+            return if cohort.is_revoked() {
+                Ok(())
+            } else {
+                Err(error)
+            };
+        }
         let Some(half) = wh.as_ref() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
@@ -600,15 +766,28 @@ fn socket_send_command(
         // Most sends fit the kernel buffer: finish them here with no task.
         let mut written = 0;
         while written < data.len() {
-            match half.try_write(&data[written..]) {
-                Ok(0) => return Err(write_zero(&inner)),
+            let Some(result) = pending.try_write(half, &data[written..]) else {
+                return Ok(());
+            };
+            match result {
+                Ok(0) => {
+                    return pending.failed(
+                        &inner,
+                        std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "socket write returned zero",
+                        ),
+                    );
+                }
                 Ok(bytes) => {
                     written += bytes;
-                    pending.written(bytes);
+                    if !pending.written(bytes) {
+                        return Ok(());
+                    }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(error) => return Err(write_failed(&inner, error)),
+                Err(error) => return pending.failed(&inner, error),
             }
         }
         if written == data.len() {
@@ -626,22 +805,10 @@ fn socket_send_command(
                     "send task ended",
                 ))
             }),
-            () = socket_closed_signal(&inner) => Err(socket_closed_error()),
+            () = cohort.cancelled() => Ok(()),
+            () = socket_closed_signal(&inner) => if cohort.is_revoked() { Ok(()) } else { Err(socket_closed_error()) },
         }
     }
-}
-
-fn write_zero(inner: &SocketInner) -> std::io::Error {
-    write_failed(
-        inner,
-        std::io::Error::new(std::io::ErrorKind::WriteZero, "socket write returned zero"),
-    )
-}
-
-fn write_failed(inner: &SocketInner, error: std::io::Error) -> std::io::Error {
-    inner
-        .finish_io_error(IoDirection::Write, error, IoErrorDelivery::PassiveCurrent)
-        .0
 }
 
 // The native provider borrows the original writer after serialization. Its
@@ -683,28 +850,50 @@ async fn write_committed(
     mut written: usize,
     mut pending: PendingSocketSend,
 ) -> Result<(), std::io::Error> {
+    if pending.cohort.is_revoked() {
+        return Ok(());
+    }
     let Some(s) = wh.as_mut() else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotConnected,
             "socket is closed",
         ));
     };
+    let cohort = pending.cohort.clone();
+    enum WriteStep {
+        Io(std::io::Result<usize>),
+        Revoked,
+        Closed,
+    }
     while written < data.len() {
         let step = tokio::select! {
-            result = std::future::poll_fn(|cx| s.poll_queued_write(cx, &data[written..])) => Some(result),
-            () = output_discarded(&inner) => None,
+            result = std::future::poll_fn(|cx| pending.poll_write(cx, s, &data[written..])) => match result {
+                Some(result) => WriteStep::Io(result), None => WriteStep::Revoked,
+            },
+            () = cohort.cancelled() => WriteStep::Revoked,
+            () = output_discarded(&inner) => WriteStep::Closed,
         };
         match step {
-            None => {
-                wh.take();
-                return Err(socket_closed_error());
+            WriteStep::Revoked => return Ok(()),
+            WriteStep::Closed => {
+                return pending.discard_half(&mut wh);
             }
-            Some(Ok(0)) => return Err(write_zero(&inner)),
-            Some(Ok(bytes)) => {
+            WriteStep::Io(Ok(0)) => {
+                return pending.failed(
+                    &inner,
+                    std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "socket write returned zero",
+                    ),
+                );
+            }
+            WriteStep::Io(Ok(bytes)) => {
                 written += bytes;
-                pending.written(bytes);
+                if !pending.written(bytes) {
+                    return Ok(());
+                }
             }
-            Some(Err(error)) => return Err(write_failed(&inner, error)),
+            WriteStep::Io(Err(error)) => return pending.failed(&inner, error),
         }
     }
     Ok(())
