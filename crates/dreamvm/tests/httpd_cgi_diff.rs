@@ -207,6 +207,8 @@ fn dream_run(otp_ebins: &[PathBuf], fixtures_dir: &Path) -> String {
     BootExecutor::new(&mut sched)
         .run(&io_bootstrap)
         .expect("canonical init relay and kernel I/O bootstrap");
+    dreamvm_sched::controllers::boot_executor::admit_boot_init_identity(&mut sched)
+        .expect("original boot owner admits its init relay");
 
     let outcome = BootExecutor::new(&mut sched)
         .with_apply_slot_budget(100_000_000)
