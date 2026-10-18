@@ -44,7 +44,7 @@ impl dreamvm_rust_process::RustProcess for PgBatchMember {
 /// Drive a real host-backed PG membership notification through the installed
 /// service, scheduler mailbox, and selected Fiber receive classifier.
 pub fn run(batch_size: usize, cycles: usize) -> Summary {
-    assert!(batch_size > 0 && batch_size <= 1024);
+    assert!(batch_size > 0 && batch_size <= 4096);
     assert!(cycles > 0 && cycles <= 1024);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

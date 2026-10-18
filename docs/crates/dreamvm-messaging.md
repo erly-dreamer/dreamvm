@@ -75,9 +75,10 @@ The direct default-off `selected-metadata-list-tail-cursor` feature is a
 private implementation comparison for selected node and pg list decoding.
 Its maintained pg consumer is in `dreamvm-bif-pg`: real `PgHost` join/leave
 notifications pass through the installed `SelectedPgService`, scheduler
-mailbox delivery, and `Fiber::recv`. It adds no scheduler or host-runtime
-dependency to this data crate. The experiment does not alter message
-vocabulary, budgets, refusal, or source-retirement contracts.
+mailbox delivery, and `Fiber::recv`, with fixed batches of 1, 64, 1,024, and
+4,096 members. The experiment does not alter message vocabulary, budgets,
+refusal, or source-retirement contracts. It adds no scheduler or host-runtime
+dependency to this data crate.
 
 ## OTP wire and reply routing
 
