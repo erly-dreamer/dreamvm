@@ -1326,7 +1326,6 @@ impl RegionSetOwner {
             }
             PreparedFragmentCopy::DirectGraphAppend(prepared) => {
                 let tail = PreparedTermBuildTail {
-                    placement: HeapObjectPlacement::Heap,
                     starts: PreparedTermTailStarts::Borrowed(&prepared.starts),
                     ..prepared.tail
                 };
@@ -2443,19 +2442,18 @@ impl RegionSetOwner {
                 ));
             }
         }
-        // The same admitted descriptor-free Fragment graph can use the sole
-        // nonmoving writer for ordinary messages and activated literals alike.
-        if incoming_message_allocation.is_none()
-            && matches!(
-                output_plan,
-                MultiFragmentOutputPlan::ExportSelectedRoots { .. }
-            )
-            && next_direct <= source.descriptor.young_capacity
+        // The same admitted descriptor-free graph uses the sole nonmoving
+        // writer. Its original placement is published with starts and extent;
+        // semantic Fragment placement does not require physical relocation.
+        if matches!(
+            output_plan,
+            MultiFragmentOutputPlan::ExportSelectedRoots { .. }
+        ) && next_direct <= source.descriptor.young_capacity
             && next_descriptor == source.descriptor.cold_len
             && plans.iter().all(Self::is_direct_fragment_graph)
         {
             import_faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
-            let (tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
+            let (mut tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
                 &source,
                 fragments,
                 &plans,
@@ -2463,6 +2461,7 @@ impl RegionSetOwner {
                 exported_root_count,
                 copy_faults,
             )?;
+            tail.placement = new_placement;
             let source_root_counts = finish_exact_box(root_counts, source_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             return Ok((

@@ -899,8 +899,9 @@ capacity. Direct nonliteral cons and nonempty-tuple messages publish repeated
 objects rather than merely charging a flattened quantity. Prepared Owned
 imports retain message purpose independently of an on-heap fit and bind each
 selected nonliteral cons or nonempty-tuple occurrence in the original Fragment
-plan. Both existing writers consume those bindings; generic imports preserve
-aliases. Complete BuildOwned message purpose, cold and literal fit, trace-label
+plan. Both existing writers consume those bindings; a fitting physical tail
+publishes the original semantic placement with its initialized starts and
+extent. Generic imports preserve aliases. Complete BuildOwned message purpose, cold and literal fit, trace-label
 literal copying, off-heap lifetime and the physical cold-pressure gate remain
 unfinished.
 Max-heap refusal currently

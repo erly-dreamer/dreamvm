@@ -4797,9 +4797,9 @@ fn production_owned_import_batch_faults_retire_every_source_before_publication()
 #[test]
 fn incoming_owned_message_copies_each_child_and_role_occurrence() {
     let domain = Domain::new();
-    let build = || {
+    let build = |capacity| {
         let mut young = FreshDirectInput::empty();
-        young.capacity = 128;
+        young.capacity = capacity;
         RegionSetOwner::build(
             &domain.lease,
             FreshB5Input {
@@ -4812,7 +4812,7 @@ fn incoming_owned_message_copies_each_child_and_role_occurrence() {
         )
         .unwrap()
     };
-    let mut sender = build();
+    let mut sender = build(128);
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
         let item = builder.small(7)?;
         let mut list = builder.nil()?;
@@ -4846,14 +4846,16 @@ fn incoming_owned_message_copies_each_child_and_role_occurrence() {
         .next()
         .unwrap();
     let source_before = owner_projection_state(&sender);
-    for (message, free, role_count, expected_words, expected_fragment) in [
-        (false, None, 2, 23, 0),
-        (true, Some(44), 1, 43, 0),
-        (true, Some(43), 1, 43, 43),
-        (true, Some(87), 2, 86, 0),
-        (true, None, 2, 86, 0),
+    for (capacity, message, free, role_count, expected_words, expected_fragment) in [
+        (128, false, None, 2, 23, 0),
+        (128, true, Some(44), 1, 43, 0),
+        (128, true, Some(43), 1, 43, 43),
+        (128, true, Some(87), 2, 86, 0),
+        (128, true, None, 2, 86, 0),
+        (16, true, Some(44), 1, 43, 0),
     ] {
-        let mut receiver = build();
+        let mut receiver = build(capacity);
+        let original = owner_projection_state(&receiver);
         let prepare = || {
             let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
                 vec![owned.clone(); role_count],
@@ -4898,6 +4900,13 @@ fn incoming_owned_message_copies_each_child_and_role_occurrence() {
                 base,
             )
             .unwrap();
+        let installed = owner_projection_state(&receiver);
+        if capacity >= expected_words {
+            assert_eq!(installed.base_address, original.base_address);
+            assert_eq!(installed.requested_bytes, original.requested_bytes);
+        } else {
+            assert_ne!(installed.base_address, original.base_address);
+        }
         assert_eq!(commit.exported_roots.len(), role_count);
         assert_eq!(receiver.heap_word_observation().young_words, expected_words);
         assert_eq!(commit.report.imported_allocation_words, expected_words);
