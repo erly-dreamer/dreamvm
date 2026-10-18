@@ -3055,10 +3055,7 @@ impl Inbox {
         generation: core::num::NonZeroU64,
         signal: Signal,
     ) -> Result<(), Signal> {
-        #[cfg(not(feature = "signal-fold-floor"))]
         let mut entries = self.entries.iter_mut();
-        #[cfg(feature = "signal-fold-floor")]
-        let mut entries = self.entries.iter_mut().skip(self.signal_floor);
         let Some(slot) = entries.find_map(|entry| match entry {
             InboxEntry::Signal(slot)
                 if matches!(

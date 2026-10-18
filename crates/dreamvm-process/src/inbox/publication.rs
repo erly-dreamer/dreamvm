@@ -2631,17 +2631,6 @@ impl Inbox {
         if !(1..=2).contains(&root_count) {
             return Err(());
         }
-        #[cfg(feature = "signal-fold-floor")]
-        let index = (self.signal_floor..self.entries.len()).find(|&index| {
-            matches!(
-                &self.entries[index],
-                InboxEntry::Signal(signal)
-                    if matches!(signal.as_ref(), Signal::ResidentSignalFold {
-                        generation: installed
-                    } if *installed == generation)
-            )
-        });
-        #[cfg(not(feature = "signal-fold-floor"))]
         let index = self.entries.iter().position(|entry| {
             matches!(
                 entry,
@@ -2800,17 +2789,6 @@ impl Inbox {
         &mut self,
         generation: core::num::NonZeroU64,
     ) -> bool {
-        #[cfg(feature = "signal-fold-floor")]
-        let index = (self.signal_floor..self.entries.len()).find(|&index| {
-            matches!(
-                &self.entries[index],
-                InboxEntry::Signal(signal)
-                    if matches!(signal.as_ref(), Signal::ResidentSignalFold {
-                        generation: installed
-                    } if *installed == generation)
-            )
-        });
-        #[cfg(not(feature = "signal-fold-floor"))]
         let index = self.entries.iter().position(|entry| {
             matches!(
                 entry,

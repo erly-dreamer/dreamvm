@@ -11,8 +11,6 @@ description = "BEAM process lifecycle, links, monitors, signals, and process tab
 process-owner-alias-index = []
 # Normal-library owning standalone alias workload, identical in both peers.
 alias-owner-bench = ["dep:core_affinity"]
-# Private marker-terminal search experiment, owned by the inbox candidate.
-signal-fold-floor = []
 # Private exact inbound name-monitor target-cohort experiment.
 inbound-name-monitor-index = []
 # Private exact 0/1/2 selected owner-exit root reservation experiment.
