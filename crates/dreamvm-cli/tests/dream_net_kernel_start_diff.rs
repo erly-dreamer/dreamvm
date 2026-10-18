@@ -548,18 +548,7 @@ fn net_kernel_stop_resets_and_restarts_the_on_demand_owner() {
     ));
     let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("start private epmd");
 
-    let output = Command::new(support::dream_bin())
-        .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("ERL_CRASH_DUMP", &crash_dump)
-        .env("RUST_LOG", "off")
-        .args([
-            "erl",
-            "-noshell",
-            "+S",
-            "2:2",
-            "-eval",
-            "spawn(fun() -> timer:sleep(20000), halt(2) end), \
+    let script = "spawn(fun() -> timer:sleep(20000), halt(2) end), \
                  {ok,P1}=net_kernel:start([restartable,shortnames]), \
                  C1=erlang:system_info(creation), \
                  Nk=whereis(net_kernel), \
@@ -585,10 +574,22 @@ fn net_kernel_stop_resets_and_restarts_the_on_demand_owner() {
                  io:format(\"RESTART=~w~n\", \
                            [{P1=/=P2,C1=/=C2,OldControl,StaleControl,Stopped,Running, \
                              node(),is_alive(),whereis(net_kernel)}]), \
-                 halt(0).",
-        ])
+                 halt(0).";
+    let otp_output = Command::new(otp_root.join("bin/erl"))
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .env("ERL_CRASH_DUMP", &crash_dump)
+        .args(["-noshell", "-eval", script])
+        .output()
+        .expect("spawn restartable OTP node");
+    let output = Command::new(support::dream_bin())
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("ERL_CRASH_DUMP", &crash_dump)
+        .env("RUST_LOG", "off")
+        .args(["erl", "-noshell", "+S", "2:2", "-eval", script])
         .output()
         .expect("spawn restartable DREAM node");
+    let otp_out = String::from_utf8_lossy(&otp_output.stdout);
     let dream_out = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),
@@ -597,15 +598,23 @@ fn net_kernel_stop_resets_and_restarts_the_on_demand_owner() {
         dream_out,
         String::from_utf8_lossy(&output.stderr)
     );
-    let result = tagged_line(&dream_out, "RESTART=")
+    let otp = tagged_line(&otp_out, "RESTART=")
+        .unwrap_or_else(|| panic!("OTP produced no RESTART= line; got {otp_out:?}"));
+    let dream = tagged_line(&dream_out, "RESTART=")
         .unwrap_or_else(|| panic!("DREAM produced no RESTART= line; got {dream_out:?}"));
-    assert!(
-        result.starts_with(
-            "{true,true,settled,false,{nonode@nohost,false,[],0,undefined},\
-             {restartable@"
-        ) && result.ends_with(",true,[],true},nonode@nohost,false,undefined}"),
+    // net_kernel:terminate/2 does not answer a connect request still in
+    // flight, so OTP's caller sees no reply by the time stop/0 returns
+    // (`late`); the assertion pins that DREAM agrees rather than asserting a
+    // reply OTP never sends.
+    assert_eq!(
+        dream, otp,
         "stop must reset every visible identity surface and permit a fresh \
-         multi-scheduler activation; got {result:?}; stdout={dream_out}"
+         multi-scheduler activation exactly as OTP does"
+    );
+    assert!(
+        dream.starts_with("{true,true,late,false,{nonode@nohost,false,[],0,undefined},")
+            && dream.ends_with(",true,[],true},nonode@nohost,false,undefined}"),
+        "restart shape lost; got {dream:?}"
     );
 }
 
