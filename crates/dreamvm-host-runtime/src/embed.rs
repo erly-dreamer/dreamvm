@@ -893,7 +893,9 @@ impl Vm {
         let runtime_bundle = config.runtime_bundle;
         let runtime_profile = runtime_bundle.profile();
         let start_applications = config.start_applications;
-        let runtime_service_factories = config.runtime_service_factories;
+        // Preserve the original config owner until boot returns: factories can
+        // hold user-defined captures whose destructor timing is observable.
+        let runtime_service_factories = config.runtime_service_factories.clone();
         let atom_limit = config.atom_limit;
         let environment = config.beam_environment.store();
         let child_commands = config
