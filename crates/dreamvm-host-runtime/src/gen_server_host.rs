@@ -1001,7 +1001,7 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
         reason: EtfTerm,
         state: Self::State,
     ) {
-        let _ = begin_hosted_exit_etf(tx, pid, reason.clone()).await;
+        let _ = begin_hosted_exit_etf(tx, pid, &reason).await;
         let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut context = raw::Context::new_terminal(&state.reply_router);
             G::terminate(reason.clone(), state.inner, &mut context);
@@ -2727,7 +2727,7 @@ async fn apply_selected_facade_call_reply<G: RawGenServer>(
                 reply_router,
             }),
             raw::CallReply::Stop(reply) => {
-                let _ = begin_hosted_exit_etf(tx, pid, reply.reason.clone()).await;
+                let _ = begin_hosted_exit_etf(tx, pid, &reply.reason).await;
                 let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut context = raw::Context::new_terminal(&reply_router);
                     G::terminate(reply.reason.clone(), reply.state, &mut context);
@@ -2748,7 +2748,7 @@ async fn apply_selected_facade_call_reply<G: RawGenServer>(
                 Served::Stopped
             }
             raw::CallReply::StopNoReply { reason, state } => {
-                let _ = begin_hosted_exit_etf(tx, pid, reason.clone()).await;
+                let _ = begin_hosted_exit_etf(tx, pid, &reason).await;
                 let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut context = raw::Context::new_terminal(&reply_router);
                     G::terminate(reason.clone(), state, &mut context);
@@ -2803,7 +2803,7 @@ async fn stop_for_term_conversion<G: RawGenServer>(
         EtfTerm::Atom(Atom::known(reason_tag)),
         EtfTerm::Binary(error.to_string().into_bytes()),
     ]);
-    let _ = begin_hosted_exit_etf(tx, pid, callback_reason.clone()).await;
+    let _ = begin_hosted_exit_etf(tx, pid, &callback_reason).await;
     let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut context = raw::Context::new_terminal(&reply_router);
         G::terminate(callback_reason.clone(), state, &mut context);
@@ -2815,9 +2815,13 @@ async fn stop_for_term_conversion<G: RawGenServer>(
     Served::Stopped
 }
 
-async fn begin_hosted_exit_etf(tx: &mut DreamSubstrateTx, pid: &DreamPid, reason: EtfTerm) -> bool {
+async fn begin_hosted_exit_etf(
+    tx: &mut DreamSubstrateTx,
+    pid: &DreamPid,
+    reason: &EtfTerm,
+) -> bool {
     if tx
-        .prepare_hosted_exit_etf(pid.to_erly(), &reason)
+        .prepare_hosted_exit_etf(pid.to_erly(), reason)
         .await
         .is_err()
     {
