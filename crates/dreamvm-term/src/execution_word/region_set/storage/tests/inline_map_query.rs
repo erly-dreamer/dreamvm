@@ -429,6 +429,50 @@ mod hamt {
     }
 
     #[test]
+    fn detached_store_maps_decide_without_an_overlay() {
+        use Shape::*;
+        let domain = Domain::new();
+        let base = vec![
+            Small(1),
+            Atom(1),
+            Tuple(vec![Small(3), Atom(2)]),
+            Bin(vec![7; 70]),
+            float(-0.0),
+        ];
+        let store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                base.iter()
+                    .enumerate()
+                    .map(|(index, key)| {
+                        (
+                            persistent_root(&domain, key),
+                            persistent_small(index as i64),
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let mut owner =
+            RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1 + 64)).unwrap();
+        let probes = probes(&base);
+        let words = install(&domain, &mut owner, &probes);
+        for (probe, word) in probes.iter().zip(&words) {
+            let expected = position(&base, probe).is_some();
+            let observed = query(&owner, external_word(1), *word);
+            match (observed, expected) {
+                (RegionSetInlineMapQuery::Present(None), true)
+                | (RegionSetInlineMapQuery::Absent, false) => {}
+                (observed, expected) => {
+                    panic!("{observed:?} but membership is {expected} for {probe:?}")
+                }
+            }
+        }
+        owner.close();
+    }
+
+    #[test]
     fn base_overlay_and_absent_keys_are_decided_exactly() {
         use Shape::*;
         check(

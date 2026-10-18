@@ -76,11 +76,8 @@ fn parse(output: &str) -> Loops {
         .collect()
 }
 
-/// Loops that build maps with `maps:put/3` or `maps:from_list/1`. They are
-/// map updates, not queries: they allocate a result, which is a separate lane.
-const UPDATE_LOOPS: [&str; 2] = ["sets_add_element", "sets_from_list"];
-
-fn assert_loops_match_otp(select: impl Fn(&str) -> bool) {
+#[test]
+fn bounded_map_queries_stay_in_the_slot_like_otp() {
     if otp_root().is_none() {
         return;
     }
@@ -92,7 +89,7 @@ fn assert_loops_match_otp(select: impl Fn(&str) -> bool) {
     );
     assert!(!otp.is_empty(), "the OTP oracle printed no loops");
     let mut failures = Vec::new();
-    for (name, (otp_switches, otp_reductions)) in otp.iter().filter(|(name, _)| select(name)) {
+    for (name, (otp_switches, otp_reductions)) in &otp {
         let (switches, reductions) = dream[name];
         if otp_switches.abs() > SLOT_EXIT_NOISE {
             failures.push(format!(
@@ -113,15 +110,4 @@ fn assert_loops_match_otp(select: impl Fn(&str) -> bool) {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-#[test]
-fn bounded_map_queries_stay_in_the_slot_like_otp() {
-    assert_loops_match_otp(|name| !UPDATE_LOOPS.contains(&name));
-}
-
-#[test]
-#[ignore = "map updates charge engine debits and are tracked in the backlog"]
-fn bounded_map_updates_stay_in_the_slot_like_otp() {
-    assert_loops_match_otp(|name| UPDATE_LOOPS.contains(&name));
 }

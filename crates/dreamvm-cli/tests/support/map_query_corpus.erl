@@ -4,7 +4,7 @@
 %% results are printed, never pids, references or funs, so the output does not
 %% depend on the engine's identity encodings.
 -module(map_query_corpus).
--export([main/0, loops/0, lit_flat/0, lit_hamt/0, query_loops/1]).
+-export([main/0, loops/0, lit_flat/0, lit_hamt/0, query_loops/1, noop2/2]).
 
 %% Keys are rebuilt on every call so resident copies never share words with
 %% module literals or with a previous round.
@@ -243,6 +243,9 @@ query_loops(N) ->
     Hamt = maps:from_list(Ks),
     Puts = lists:foldl(fun({K, V}, M) -> M#{K => V} end, #{}, Ks),
     Key = {v, {3, a}},
+    %% The compiler folds Key into a module literal. RKey is built at run time,
+    %% so queries with it read a resident register rather than a literal.
+    RKey = {v, {list_to_integer("3"), a}},
     Flat2 = Flat#{Key => 1},
     Hamt2 = Hamt#{Key => 1},
     Puts2 = Puts#{Key => 1},
@@ -255,7 +258,6 @@ query_loops(N) ->
     EqC = Mk(3, b),
     DeepA = {Mk(1, 2), {Mk(2, 3), Mk(4, 5)}},
     DeepB = {Mk(1, 2), {Mk(2, 3), Mk(4, 5)}},
-    Control = measure(fun() -> loop(N, fun() -> ok end) end),
     Cases =
         [{is_key_flat, fun() -> maps:is_key(Key, Flat2) end},
          {is_key_hamt, fun() -> maps:is_key(Key, Hamt2) end},
@@ -265,15 +267,30 @@ query_loops(N) ->
          {get_puts, fun() -> maps:get(Key, Puts2) end},
          {match_puts, fun() -> case Puts2 of #{Key := _} -> ok end end},
          {absent_puts, fun() -> maps:is_key({v, {4, a}}, Puts2) end},
-         {sets_from_list, fun() -> sets:is_element(Key, SFrom) end},
-         {sets_add_element, fun() -> sets:is_element(Key, SAdd) end},
+         {is_key_resident, fun() -> maps:is_key(RKey, Hamt2) end},
+         {get_resident, fun() -> maps:get(RKey, Puts2) end},
+         {match_resident, fun() -> case Puts2 of #{RKey := _} -> ok end end},
+         %% These call a function with the compound key as an argument. The
+         %% control makes the same call to a function that does nothing, so
+         %% the argument-passing cost is not charged to the query.
+         {sets_from_list, fun() -> sets:is_element(RKey, SFrom) end,
+          fun() -> noop2(RKey, SFrom) end},
+         {sets_add_element, fun() -> sets:is_element(RKey, SAdd) end,
+          fun() -> noop2(RKey, SAdd) end},
          {eq_compound, fun() -> EqA =:= EqB end},
          {ne_compound, fun() -> EqA =/= EqC end},
          {eq_deep, fun() -> DeepA =:= DeepB end}],
     [begin
+         {Name, F, ControlF} = case Case of
+                                   {Name0, F0} -> {Name0, F0, fun() -> ok end};
+                                   {_, _, _} -> Case
+                               end,
+         {ControlCs, ControlRed} = measure(fun() -> loop(N, ControlF) end),
          {Cs, Red} = measure(fun() -> loop(N, F) end),
-         {Name, Cs - element(1, Control), Red - element(2, Control)}
-     end || {Name, F} <- Cases].
+         {Name, Cs - ControlCs, Red - ControlRed}
+     end || Case <- Cases].
+
+noop2(_, _) -> ok.
 
 loop(0, _) -> ok;
 loop(N, F) -> F(), loop(N - 1, F).
