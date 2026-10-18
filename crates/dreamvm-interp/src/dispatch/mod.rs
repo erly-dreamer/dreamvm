@@ -19,6 +19,7 @@
 
 pub(crate) mod binary;
 
+pub(crate) mod float;
 pub(crate) mod records;
 pub(crate) mod runtime_code_loading;
 pub(crate) mod runtime_erts_internal;
