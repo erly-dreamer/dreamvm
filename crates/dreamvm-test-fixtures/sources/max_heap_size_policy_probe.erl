@@ -15,7 +15,8 @@
          persistent_retained_value_origin/0, running_kill_phase/0,
          running_minor_kill_phase/0, running_minor_fallback_phase/0,
          heap_reservation_boundaries/0, heap_reservation_target/2,
-         message_fit_boundaries/0, message_fit_target/2]).
+         message_fit_boundaries/0, message_fit_target/2,
+         heap_reservation_edges/0, message_fit_send_first_boundaries/0]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -661,3 +662,58 @@ message_fit_shape(Count, Before, After) ->
     {heap_size, NewOccupied} = lists:keyfind(heap_size, 1, After),
     {mbuf_size, FragmentWords} = lists:keyfind(mbuf_size, 1, After),
     {Stack, NewOccupied - Occupied, FragmentWords}.
+
+
+%% Preserve the raw baseline provider-stack observation in the entry above.
+%% This report asks only whether the later sequence crosses its real heap check.
+heap_reservation_edges() ->
+    [{Count, Edges} || {Count, {_BaselineStack, Edges}}
+                          <- heap_reservation_boundaries()].
+
+%% A preliminary GC-info query allocates its own reply on the DREAM target.
+%% Keep that separate before-law above; this entry observes the send first.
+message_fit_send_first_boundaries() ->
+    process_flag(min_heap_size, 100000),
+    true = erlang:garbage_collect(),
+    [{Count, message_fit_send_first_boundary(Count)} || Count <- [92,93,94,95]].
+
+message_fit_send_first_boundary(Count) ->
+    Parent = self(),
+    Tracer = spawn_opt(fun() -> collect_kill_events([]) end,
+                       [{min_heap_size, 10000}]),
+    {Pid, Monitor} = spawn_opt(?MODULE, message_fit_target, [Parent, Count],
+                               [monitor, {min_heap_size, 233}]),
+    1 = erlang:trace(Pid, true, [garbage_collection, {tracer, Tracer}]),
+    Pid ! go,
+    receive ready -> ok after 5000 -> error(message_fit_ready_timeout) end,
+    true = erlang:suspend_process(Pid),
+    Payload = lists:seq(1, 20),
+    Pid ! Payload,
+    {garbage_collection_info, After} = process_info(Pid, garbage_collection_info),
+    Barrier = erlang:trace_delivered(Pid),
+    receive {trace_delivered, Pid, Barrier} -> ok
+    after 5000 -> error(message_fit_barrier_timeout) end,
+    Tracer ! {finish, Parent},
+    Events = receive {events, Tracer, E} -> E
+             after 5000 -> error(message_fit_trace_timeout) end,
+    {_BaselineStack, []} = heap_reservation_shape(Pid, Events),
+    true = erlang:resume_process(Pid),
+    Pid ! stop,
+    receive {message_fit_data, Pid, Data, Received} ->
+        Data = lists:seq(1, Count),
+        Payload = Received
+    after 5000 -> error(message_fit_data_timeout) end,
+    receive {'DOWN', Monitor, process, Pid, normal} -> ok
+    after 5000 -> error(message_fit_down_timeout) end,
+    Keys = [old_heap_block_size, heap_block_size, mbuf_size, recent_size,
+            stack_size, old_heap_size, heap_size, bin_vheap_size,
+            bin_vheap_block_size, bin_old_vheap_size, bin_old_vheap_block_size],
+    Keys = [Key || {Key, _} <- After],
+    true = lists:all(fun({_, V}) -> is_integer(V) andalso V >= 0 end, After),
+    {heap_block_size, 233} = lists:keyfind(heap_block_size, 1, After),
+    {recent_size, 0} = lists:keyfind(recent_size, 1, After),
+    {old_heap_size, 0} = lists:keyfind(old_heap_size, 1, After),
+    {stack_size, Stack} = lists:keyfind(stack_size, 1, After),
+    {heap_size, Occupied} = lists:keyfind(heap_size, 1, After),
+    {mbuf_size, FragmentWords} = lists:keyfind(mbuf_size, 1, After),
+    {Stack, Occupied - 2 * Count, FragmentWords}.
