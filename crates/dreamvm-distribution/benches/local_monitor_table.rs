@@ -5,14 +5,16 @@
 //! default `tail` mode performs 4096 fresh insert/hit/remove rounds;
 //! `middle-churn` instead removes and reinserts the current expected-order
 //! midpoint, exercising non-tail removal for populations with an interior
-//! key. The hybrid-only controls cover the 7/8 promotion boundary, a populated
-//! burst followed by sustained one-entry lookups, full watcher drain and
-//! reuse, and repeated 2-to-8-to-2 transitions. The 7/8 control promotes once
-//! and remains indexed across the boundary because demotion waits until two
-//! entries. Setup and validation remain in the process that an external
-//! counter measures. The final snapshot and watcher drain verify complete
-//! entry identity, ownership, target, and order. This measures the table API,
-//! not a complete node or network path.
+//! key. The hybrid-only controls cover the 31/32 promotion boundary, a
+//! populated burst followed by sustained one-entry lookups, full watcher
+//! drain and reuse, a retained-index transition, the legacy 2-to-8 workload,
+//! and repeated 2-to-32 conversion. The 31/32 control promotes once and stays
+//! indexed after returning to 31 because demotion waits until two entries.
+//! The 2-to-8 workload remains as a control but no longer crosses the active
+//! promotion threshold. Setup and validation remain in the process that an
+//! external counter measures. The final snapshot and watcher drain verify
+//! complete entry identity, ownership, target, and order. This measures the
+//! table API, not a complete node or network path.
 
 #![allow(missing_docs)]
 
@@ -25,7 +27,7 @@ use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, VmIdentityDomain};
 use erly_erldist_tokio::MonitorTarget;
 
 const ROUNDS: usize = 4096;
-const POPULATIONS: [usize; 7] = [0, 1, 7, 8, 9, 64, 1024];
+const POPULATIONS: [usize; 10] = [0, 1, 7, 8, 9, 64, 1024, 31, 32, 33];
 const HYBRID_CONTROL_BASE: u32 = 500_001;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +38,7 @@ enum ChurnMode {
     PostBurstOne,
     DrainReuse,
     CrossThreshold,
+    CrossThreshold32,
 }
 
 impl ChurnMode {
@@ -46,7 +49,8 @@ impl ChurnMode {
             Self::RetainedIndexBoundary => "retained-index-boundary",
             Self::PostBurstOne => "post-burst-one",
             Self::DrainReuse => "drain-reuse",
-            Self::CrossThreshold => "cross-threshold",
+            Self::CrossThreshold => "cross-2-to-8-control",
+            Self::CrossThreshold32 => "cross-2-to-32",
         }
     }
 
@@ -57,6 +61,7 @@ impl ChurnMode {
                 | Self::PostBurstOne
                 | Self::DrainReuse
                 | Self::CrossThreshold
+                | Self::CrossThreshold32
         )
     }
 }
@@ -270,8 +275,8 @@ fn run_hybrid_control(domain: &VmIdentityDomain, population: usize, mode: ChurnM
     match mode {
         ChurnMode::RetainedIndexBoundary => {
             assert_eq!(
-                population, 7,
-                "threshold control starts immediately below 8"
+                population, 31,
+                "retained-index control starts immediately below 32"
             );
             let first_extra = monitor_entry(
                 local_ref(domain, base + 20_000),
@@ -294,7 +299,7 @@ fn run_hybrid_control(domain: &VmIdentityDomain, population: usize, mode: ChurnM
                 &channel_watcher,
             );
             counts.inserts += 1;
-            assert_eq!(table.len(), 8);
+            assert_eq!(table.len(), 32);
             record_insert(
                 &mut table,
                 &mut expected_order,
@@ -302,13 +307,13 @@ fn run_hybrid_control(domain: &VmIdentityDomain, population: usize, mode: ChurnM
                 &channel_watcher,
             );
             counts.inserts += 1;
-            assert_eq!(table.len(), 9);
+            assert_eq!(table.len(), 33);
             record_remove(&mut table, &mut expected_order, &second_extra);
             counts.removals += 1;
-            assert_eq!(table.len(), 8);
+            assert_eq!(table.len(), 32);
             record_remove(&mut table, &mut expected_order, &first_extra);
             counts.removals += 1;
-            assert_eq!(table.len(), 7);
+            assert_eq!(table.len(), 31);
 
             for _ in 0..ROUNDS {
                 assert!(!table.contains(&absent_ref));
@@ -323,10 +328,10 @@ fn run_hybrid_control(domain: &VmIdentityDomain, population: usize, mode: ChurnM
                 );
                 counts.inserts += 1;
                 counts.hit_queries += 1;
-                assert_eq!(table.len(), 8);
+                assert_eq!(table.len(), 32);
                 record_remove(&mut table, &mut expected_order, &first_extra);
                 counts.removals += 1;
-                assert_eq!(table.len(), 7);
+                assert_eq!(table.len(), 31);
             }
         }
         ChurnMode::PostBurstOne => {
@@ -388,13 +393,11 @@ fn run_hybrid_control(domain: &VmIdentityDomain, population: usize, mode: ChurnM
             }
         }
         ChurnMode::CrossThreshold => {
-            assert_eq!(
-                population, 2,
-                "cross-threshold control starts at demotion bound"
-            );
-            let crossing_entries = (0..6)
+            assert_eq!(population, 2, "2-to-8 control starts at demotion bound");
+            let crossing_count = 6;
+            let crossing_entries = (0..crossing_count)
                 .map(|index| {
-                    let index = u32::try_from(index).expect("six entries fit u32");
+                    let index = u32::try_from(index).expect("fixed cohort fits u32");
                     monitor_entry(
                         local_ref(domain, base + 20_000 + index),
                         &process_watcher,
@@ -412,7 +415,39 @@ fn run_hybrid_control(domain: &VmIdentityDomain, population: usize, mode: ChurnM
                     counts.inserts += 1;
                     counts.hit_queries += 1;
                 }
-                assert_eq!(table.len(), 8);
+                assert_eq!(table.len(), population + crossing_count);
+                for entry in &crossing_entries {
+                    let before_len = expected_order.len();
+                    let index = record_remove(&mut table, &mut expected_order, entry);
+                    counts.removals += 1;
+                    counts.interior_removals += usize::from(index > 0 && index + 1 < before_len);
+                }
+                assert_eq!(table.len(), 2);
+            }
+        }
+        ChurnMode::CrossThreshold32 => {
+            assert_eq!(population, 2, "2-to-32 control starts at demotion bound");
+            let crossing_entries = (0..30)
+                .map(|index| {
+                    let index = u32::try_from(index).expect("30 entries fit u32");
+                    monitor_entry(
+                        local_ref(domain, base + 20_000 + index),
+                        &process_watcher,
+                        &channel_watcher,
+                        &local_pid(domain, base + 30_000 + index),
+                        index % 2 == 1,
+                    )
+                })
+                .collect::<Vec<_>>();
+            for _ in 0..ROUNDS {
+                assert!(!table.contains(&absent_ref));
+                counts.absent_contains += 1;
+                for entry in &crossing_entries {
+                    record_insert(&mut table, &mut expected_order, entry, &channel_watcher);
+                    counts.inserts += 1;
+                    counts.hit_queries += 1;
+                }
+                assert_eq!(table.len(), 32);
                 for entry in &crossing_entries {
                     let before_len = expected_order.len();
                     let index = record_remove(&mut table, &mut expected_order, entry);
@@ -444,7 +479,7 @@ fn run_row(domain: &VmIdentityDomain, population: usize, mode: ChurnMode) {
         .iter()
         .position(|candidate| *candidate == population)
         .expect("population is one of the fixed rows");
-    let base = 1 + u32::try_from(row).expect("five rows fit u32") * 100_000;
+    let base = 1 + u32::try_from(row).expect("fixed row index fits u32") * 100_000;
     let process_watcher = local_pid(domain, base);
     let channel_watcher = local_pid(domain, base + 1);
 
@@ -543,7 +578,8 @@ fn run_row(domain: &VmIdentityDomain, population: usize, mode: ChurnMode) {
         ChurnMode::RetainedIndexBoundary
         | ChurnMode::PostBurstOne
         | ChurnMode::DrainReuse
-        | ChurnMode::CrossThreshold => unreachable!("hybrid controls use run_hybrid_control"),
+        | ChurnMode::CrossThreshold
+        | ChurnMode::CrossThreshold32 => unreachable!("hybrid controls use run_hybrid_control"),
     };
     finish_row(
         &mut table,
@@ -578,9 +614,10 @@ fn main() {
         Some("retained-index-boundary") => ChurnMode::RetainedIndexBoundary,
         Some("post-burst-one") => ChurnMode::PostBurstOne,
         Some("drain-reuse") => ChurnMode::DrainReuse,
-        Some("cross-threshold") => ChurnMode::CrossThreshold,
+        Some("cross-2-to-8-control" | "cross-threshold") => ChurnMode::CrossThreshold,
+        Some("cross-threshold-32") => ChurnMode::CrossThreshold32,
         Some(other) => panic!(
-            "unknown churn mode {other:?}; use tail, middle-churn, retained-index-boundary, post-burst-one, drain-reuse, or cross-threshold"
+            "unknown churn mode {other:?}; use tail, middle-churn, retained-index-boundary, post-burst-one, drain-reuse, cross-2-to-8-control, or cross-threshold-32"
         ),
     };
     assert!(
@@ -589,9 +626,9 @@ fn main() {
     );
     let valid_population = match mode {
         ChurnMode::Tail | ChurnMode::Middle => POPULATIONS.contains(&population),
-        ChurnMode::RetainedIndexBoundary => population == 7,
+        ChurnMode::RetainedIndexBoundary => population == 31,
         ChurnMode::PostBurstOne | ChurnMode::DrainReuse => population == 64,
-        ChurnMode::CrossThreshold => population == 2,
+        ChurnMode::CrossThreshold | ChurnMode::CrossThreshold32 => population == 2,
     };
     assert!(
         valid_population,

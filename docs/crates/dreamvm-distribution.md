@@ -163,15 +163,17 @@ This keeps source relationships, the destination FIFO, acknowledgements, and
 monitor retirement coordinated across retries.
 
 The direct `dreamvm-distribution/keyed-local-monitors` feature selects a
-per-peer local-origin monitor table that keeps a `Vec` through seven entries,
-promotes to an ordered `IndexMap` at eight, and demotes back to a `Vec` at two
-or fewer. Replacing a reference removes its prior entry and appends the new
-one, so node-down and watcher-exit fan-outs retain their existing order.
-Representation changes are best-effort: if the destination collection cannot
-reserve its live entries, the current complete representation remains active.
-Demotion preserves entry order and releases duplicate map-key references in
-the caller's context. The default remains the Vec-backed implementation; this
-private candidate has no facade forwarding.
+private per-peer local-origin monitor-table policy that keeps a `Vec` through
+31 entries, promotes to an ordered `IndexMap` at 32, and demotes back to a
+`Vec` at two or fewer. Replacing a reference removes its prior entry and
+appends the new one, so node-down and watcher-exit fan-outs retain their
+existing order. Representation changes are best-effort: if the destination
+collection cannot reserve its live entries, the current complete
+representation remains active. Demotion preserves entry order and releases
+duplicate map-key references in the caller's context. The default remains the
+Vec-backed implementation; this private candidate has no facade forwarding.
+The measured 8/2 policy is recorded separately as rejected; this 32/2 policy
+is a bounded follow-up experiment, not an adopted default.
 
 Reverse local-exit fan-out constructs each link message and then each
 monitor message as the existing non-blocking peer dispatch attempts it. It

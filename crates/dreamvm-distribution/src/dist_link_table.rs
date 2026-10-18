@@ -581,7 +581,7 @@ pub struct DistLocalMonitorTable {
 }
 
 #[cfg(feature = "keyed-local-monitors")]
-const LOCAL_MONITOR_PROMOTE_LEN: usize = 8;
+const LOCAL_MONITOR_PROMOTE_LEN: usize = 32;
 #[cfg(feature = "keyed-local-monitors")]
 const LOCAL_MONITOR_DEMOTE_LEN: usize = 2;
 
@@ -1550,7 +1550,7 @@ mod tests {
         let watcher = local_pid(&domain, 1);
         let replacement_watcher = local_pid(&domain, 2);
         let channel_watcher = local_pid(&domain, 99);
-        let entries = (0..7)
+        let entries = (0..31)
             .map(|index| DistLocalMonitorEntry {
                 ref_: local_ref(&domain, index + 1),
                 recipient: DistLocalMonitorRecipient::Process(watcher.clone()),
@@ -1585,7 +1585,7 @@ mod tests {
         );
 
         let channel_entry = DistLocalMonitorEntry {
-            ref_: local_ref(&domain, 8),
+            ref_: local_ref(&domain, 32),
             recipient: DistLocalMonitorRecipient::ChannelAlias {
                 wire_watcher: channel_watcher.clone(),
             },
@@ -1593,21 +1593,43 @@ mod tests {
         };
         table.insert_channel_target(
             channel_entry.ref_.clone(),
-            channel_watcher,
+            channel_watcher.clone(),
             channel_entry.wire_target.clone(),
         );
         expected.push(channel_entry.clone());
+        assert!(matches!(&table.monitors, LocalMonitorStorage::Indexed(_)));
+        assert_eq!(table.len(), 32);
+        assert_eq!(
+            table.entries_on_nodedown_borrowed().collect::<Vec<_>>(),
+            expected
+        );
+
+        assert_eq!(
+            table.remove_channel_entry(&channel_entry.ref_),
+            Some(channel_entry.clone())
+        );
+        expected.pop();
+        assert_eq!(table.len(), 31);
         assert!(matches!(&table.monitors, LocalMonitorStorage::Indexed(_)));
         assert_eq!(
             table.entries_on_nodedown_borrowed().collect::<Vec<_>>(),
             expected
         );
 
-        for entry in &entries[1..6] {
+        table.insert_channel_target(
+            channel_entry.ref_.clone(),
+            channel_watcher,
+            channel_entry.wire_target.clone(),
+        );
+        expected.push(channel_entry.clone());
+        assert_eq!(table.len(), 32);
+        assert!(matches!(&table.monitors, LocalMonitorStorage::Indexed(_)));
+
+        for entry in &entries[1..30] {
             assert_eq!(table.remove_entry(&entry.ref_), Some(entry.clone()));
         }
         let expected_at_three = vec![
-            entries[6].clone(),
+            entries[30].clone(),
             replacement.clone(),
             channel_entry.clone(),
         ];
@@ -1631,7 +1653,7 @@ mod tests {
         assert!(matches!(&table.monitors, LocalMonitorStorage::Small(_)));
         assert_eq!(
             table.entries_on_nodedown_borrowed().collect::<Vec<_>>(),
-            vec![entries[6].clone(), replacement]
+            vec![entries[30].clone(), replacement]
         );
     }
 
@@ -1641,7 +1663,7 @@ mod tests {
         let mut table = DistLocalMonitorTable::new();
         let domain = VmIdentityDomain::new();
         let watcher = local_pid(&domain, 1);
-        let entries = (0..8)
+        let entries = (0..32)
             .map(|index| DistLocalMonitorEntry {
                 ref_: local_ref(&domain, index + 1),
                 recipient: DistLocalMonitorRecipient::Process(watcher.clone()),
