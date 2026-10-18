@@ -42930,6 +42930,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Some(crate::resident_store::PendingBeamSeqTrace {
                     label,
                     metadata: token.selected_metadata(),
+                    counters: crate::resident_store::PendingBeamSeqTraceCounters::LocalSpawn,
                 })
             } else {
                 None
@@ -43625,6 +43626,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .map(|token| crate::resident_store::PendingBeamSeqTrace {
                     label: token.label.clone(),
                     metadata: token.metadata.clone(),
+                    counters: token.counters,
                 })
         } else if let Some(prepared) = parent_token.as_ref() {
             let lease = self.context.state.term_domain_lease();
@@ -43635,6 +43637,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Some(crate::resident_store::PendingBeamSeqTrace {
                 label,
                 metadata: prepared.selected_metadata(),
+                counters: crate::resident_store::PendingBeamSeqTraceCounters::LocalSpawn,
             })
         } else {
             None
@@ -98630,6 +98633,7 @@ impl ProcessKernel {
         } else {
             plan
         };
+        let inherited_counters = inherited.as_ref().map(|token| token.counters);
         let mut inherited_metadata = inherited.take().map(|token| {
             args.push(token.label);
             token.metadata
@@ -98711,8 +98715,17 @@ impl ProcessKernel {
                 return SelectedPendingBeamBuild::Fatal;
             }
             if let Some(label) = label {
-                process.commit_selected_spawn_seq_trace(label,
-                    inherited_metadata.take().expect("one imported child label retains its exact metadata"), heap_scope.nil());
+                let metadata = inherited_metadata.take()
+                    .expect("one imported child label retains its exact metadata");
+                let received = matches!(inherited_counters,
+                    Some(crate::resident_store::PendingBeamSeqTraceCounters::DistributedSpawn))
+                    .then(|| metadata.clone());
+                process.commit_selected_spawn_seq_trace(label, metadata, heap_scope.nil());
+                if let Some(received) = received {
+                    // The wire token keeps its original LastCnt, while the
+                    // consumed argument receive advances the child's counters.
+                    process.commit_selected_spawn_reply_counters(&received);
+                }
             }
             interp.ip = entry_ip;
             SelectedPendingBeamBuild::Ready {
@@ -98730,6 +98743,8 @@ impl ProcessKernel {
                             .pop()
                             .expect("a retry retains the appended inherited label"),
                         metadata,
+                        counters: inherited_counters
+                            .expect("a retained label keeps its counter purpose"),
                     }
                 });
                 claim.restore_seq_trace(token);
@@ -101051,8 +101066,9 @@ impl ProcessKernel {
             let Some(vm) = self.vm_registries.as_deref() else {
                 return Err(Failure::Fatal);
             };
-            let receiver =
-                dreamvm_resources::SeqTraceSender::Node(self.state.identity_domain().node_atom());
+            let receiver = dreamvm_resources::SeqTraceSender::Node(
+                self.state.identity_domain().wire_identity().atom().clone(),
+            );
             match prepare_selected_inbound_dist_spawn_trace(
                 &mut self.state,
                 vm,

@@ -358,11 +358,20 @@ impl FiberAttachmentKey {
     }
 }
 
+/// Which original spawn receive has already advanced the child's counters.
+#[cfg(feature = "beam")]
+#[derive(Clone, Copy)]
+pub(crate) enum PendingBeamSeqTraceCounters {
+    LocalSpawn,
+    DistributedSpawn,
+}
+
 /// Exact detached label and reset-stamped metadata owned by one pending child.
 #[cfg(feature = "beam")]
 pub(crate) struct PendingBeamSeqTrace {
     pub(crate) label: dreamvm_term::OwnedTerm,
     pub(crate) metadata: dreamvm_process::inbox::ResidentSeqTraceMetadata,
+    pub(crate) counters: PendingBeamSeqTraceCounters,
 }
 
 /// Post-seat construction authority before one execution owner activates.
@@ -4716,6 +4725,7 @@ impl ResidentStore {
         let trace = source.seq_trace.as_ref().map(|trace| PendingBeamSeqTrace {
             label: trace.label.clone(),
             metadata: trace.metadata.clone(),
+            counters: trace.counters,
         });
         let intent = SpawnIntent::resident_mfa(module, function, arguments);
         let Ok(seat) = self.prepare_runtime_seat(
@@ -4917,6 +4927,7 @@ impl ResidentStore {
         let pending_token = trace.map(|(roles, _)| PendingBeamSeqTrace {
             label: roles.label.clone(),
             metadata: roles.metadata.clone(),
+            counters: PendingBeamSeqTraceCounters::DistributedSpawn,
         });
         let seat = match self.prepare_runtime_seat(
             candidate,
