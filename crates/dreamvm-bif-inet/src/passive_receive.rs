@@ -7,7 +7,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll};
 
 use dreamvm_error::{ResumeRecipe, TrapCompletion};
@@ -15,13 +15,27 @@ use dreamvm_resources::socket_delivery::SocketDeliveryWaker;
 
 use crate::trap::{InetTrapAdmission, InetTrapAdmissionError};
 
+const VACANT: u8 = 0;
+const ADMITTED: u8 = 1;
+const ATTEMPTED: u8 = 2;
+
 #[derive(Clone, Default)]
-pub(crate) struct PassiveReceiveSlot(Arc<AtomicBool>);
+pub(crate) struct PassiveReceiveSlot(Arc<AtomicU8>);
 
 impl PassiveReceiveSlot {
+    pub(crate) fn admission_pending(&self) -> bool {
+        self.0.load(Ordering::Acquire) == ADMITTED
+    }
+
+    pub(crate) fn attempted(&self) {
+        let _ = self
+            .0
+            .compare_exchange(ADMITTED, ATTEMPTED, Ordering::AcqRel, Ordering::Acquire);
+    }
+
     pub(crate) fn acquire(&self) -> Option<PassiveReceivePermit> {
         self.0
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(VACANT, ADMITTED, Ordering::AcqRel, Ordering::Acquire)
             .ok()
             .map(|_| PassiveReceivePermit {
                 slot: Arc::clone(&self.0),
@@ -31,7 +45,7 @@ impl PassiveReceiveSlot {
 }
 
 pub(crate) struct PassiveReceivePermit {
-    slot: Arc<AtomicBool>,
+    slot: Arc<AtomicU8>,
     selection: Option<crate::socket_descriptor::ClassicReadSelection>,
 }
 impl PassiveReceivePermit {
@@ -48,7 +62,7 @@ impl Drop for PassiveReceivePermit {
     fn drop(&mut self) {
         // A replacement request cannot inherit the previous token's event.
         drop(self.selection.take());
-        self.slot.store(false, Ordering::Release);
+        self.slot.store(VACANT, Ordering::Release);
     }
 }
 

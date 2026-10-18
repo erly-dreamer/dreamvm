@@ -282,7 +282,7 @@ impl DatagramSocket {
 }
 
 /// The error a `gen_udp` data-path call gets when handed an SCTP descriptor.
-pub(super) fn recv_datagram_ordinal(fd: i32, buf: &mut [u8]) -> std::io::Result<(usize, Endpoint)> {
+pub(crate) fn recv_datagram_ordinal(fd: i32, buf: &mut [u8]) -> std::io::Result<(usize, Endpoint)> {
     use nix::sys::socket::{SockaddrStorage, recvfrom};
     let (length, address) = recvfrom::<SockaddrStorage>(fd, buf).map_err(std::io::Error::from)?;
     let address = match address {

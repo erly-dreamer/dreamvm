@@ -906,6 +906,25 @@ impl ClassicSocket {
         &self,
         cx: &mut std::task::Context<'_>,
         enabled: bool,
+        operation: impl FnMut(Nonowning) -> io::Result<T>,
+    ) -> std::task::Poll<io::Result<T>> {
+        self.poll_read_input_policy(cx, enabled, false, operation)
+    }
+
+    pub(crate) fn poll_datagram_input<T>(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        passive: bool,
+        operation: impl FnMut(Nonowning) -> io::Result<T>,
+    ) -> std::task::Poll<io::Result<T>> {
+        self.poll_read_input_policy(cx, true, passive, operation)
+    }
+
+    fn poll_read_input_policy<T>(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        enabled: bool,
+        select_on_eagain: bool,
         mut operation: impl FnMut(Nonowning) -> io::Result<T>,
     ) -> std::task::Poll<io::Result<T>> {
         use std::task::Poll;
@@ -970,6 +989,11 @@ impl ClassicSocket {
                     wait.phase = SelectionPhase::Initial(attempted);
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // packet_inet_input reselects the CURRENT descriptor on
+                    // passive EAGAIN. TCP and active UDP retain their event.
+                    if select_on_eagain {
+                        Self::select_current_read(&mut state);
+                    }
                     wait.phase = SelectionPhase::CurrentData(state.read.clone());
                 }
                 result => {

@@ -1603,6 +1603,17 @@ impl PortTable {
                 && bank.operations.iter().any(|pending| pending.reference == reference && pending.ready().is_none())
                 && bank.tcp_input.as_ref().is_some_and(|input| input.admission_pending()));
         }
+        if operation == 0x03f1_a33c {
+            let [1, high, low] = reply else {
+                return false;
+            };
+            let reference = u16::from_be_bytes([*high, *low]);
+            return matches!(self.classic_ports.get(&key), Some(ClassicPortSeat::Live {
+                port: actual, resource, accepts: Some(bank),
+            }) if actual == port && bank.io.first().is_some_and(|pending|
+                &pending.port == port && pending.reference == Some(reference) && pending.future.is_some())
+                && resource.datagram_receive_admission_pending());
+        }
         if operation == 0x03f1_a32a {
             let [1, high, low] = reply else {
                 return false;
@@ -1649,7 +1660,7 @@ impl PortTable {
                 _ => Err(Error::Badarg),
             };
         }
-        if matches!(operation, 0x03f1_a31a | 0x03f1_a32a) {
+        if matches!(operation, 0x03f1_a31a | 0x03f1_a32a | 0x03f1_a33c) {
             let [1, high, low] = reply else {
                 return Err(Error::Badarg);
             };

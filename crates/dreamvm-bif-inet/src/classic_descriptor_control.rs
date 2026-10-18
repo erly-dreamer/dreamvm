@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 enum DescriptorAction {
     Replace(FdopenDescriptor),
+    ReplaceDatagram(crate::udp::UdpInner, FdopenDescriptor),
     Ignore(bool),
     Bind {
         address: socket2::SockAddr,
@@ -50,6 +51,10 @@ impl PreparedClassicDescriptorControl {
         } else {
             match self.action {
                 DescriptorAction::Error(error) => Err(error),
+                DescriptorAction::ReplaceDatagram(inner, descriptor) => descriptor
+                    .inspect()
+                    .map_err(error_name)
+                    .and_then(|_| inner.replace_original_descriptor(descriptor)),
                 DescriptorAction::Replace(descriptor) => descriptor
                     .inspect()
                     .map_err(error_name)
@@ -184,19 +189,28 @@ impl ClassicPortResource {
         let mut reply = Vec::new();
         reply.try_reserve_exact(64).map_err(|_| ())?;
         let activity = self.activity_source().ok_or(())?.reserve()?;
-        let (socket, closed, role) = match self.original_resource() {
+        let (socket, closed, role, datagram) = match self.original_resource() {
             ClassicResource::Connected(socket) => socket
                 .with_value(|state| {
                     (
                         Some(state.inner().socket_fd.clone()),
                         Some(state.inner().closed.clone()),
                         Some(state.inner().role.clone()),
+                        None,
                     )
                 })
                 .map_err(|_| ())?,
-            _ => (None, None, None),
+            ClassicResource::Datagram(socket) if operation == 0x03f1_a30d => socket
+                .with_value(|state| (None, None, None, Some(state.clone_inner())))
+                .map_err(|_| ())?,
+            _ => (None, None, None, None),
         };
-        let action = if let Some(socket) = socket.as_ref() {
+        let action = if let Some(inner) = datagram {
+            match FdopenDescriptor::parse(InetDriverProtocol::Udp, data) {
+                Ok(descriptor) => DescriptorAction::ReplaceDatagram(inner, descriptor),
+                Err(error) => DescriptorAction::Error(error_name(error)),
+            }
+        } else if let Some(socket) = socket.as_ref() {
             if operation == 0x03f1_a306 {
                 let family = socket.address_family();
                 match crate::inet_driver_selected::linked_address(data, family) {

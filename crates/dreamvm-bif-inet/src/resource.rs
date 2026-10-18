@@ -43,7 +43,7 @@ mod state;
 mod stats;
 mod terminal;
 pub(crate) use classic_output::{ClassicSocketSendReply, PreparedClassicSocketSend};
-pub(crate) use datagram::DatagramSocket;
+pub(crate) use datagram::{DatagramSocket, recv_datagram_ordinal};
 use framing::FrameError;
 #[cfg(test)]
 use framing::try_extract_frame;

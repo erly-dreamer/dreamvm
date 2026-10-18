@@ -340,7 +340,12 @@ impl UdpInner {
             .state
             .lock()
             .expect("udp reconnect state poisoned");
-        if state.transitioning {
+        if state.transitioning
+            || self
+                .active_budget
+                .load(std::sync::atomic::Ordering::Acquire)
+                == 0
+        {
             return false;
         }
         debug_assert!(!state.reader_receiving, "one active UDP reader per socket");
@@ -350,18 +355,16 @@ impl UdpInner {
 
     /// Release active-reader ownership and acknowledge a reconnect pause.
     fn end_active_receive(&self) {
-        let notify = {
+        {
             let mut state = self
                 .reconnect
                 .state
                 .lock()
                 .expect("udp reconnect state poisoned");
             state.reader_receiving = false;
-            state.transitioning
-        };
-        if notify {
-            self.reconnect.reader_quiesced.notify_waiters();
         }
+        // Passive receive handoff and reconnect share this original reader receipt.
+        self.reconnect.reader_quiesced.notify_waiters();
     }
 
     /// Wait until an active receive selected the reconnect notification and
@@ -449,11 +452,61 @@ impl UdpInner {
     /// Publish the reader's delivery budget for `mode` and wake a parked
     /// reader. Called on every arm and re-arm, including the transition to
     /// `Passive`, which is what makes the reader stop draining the descriptor.
+    pub(crate) fn replace_original_descriptor(
+        &self,
+        descriptor: crate::inet_driver_selected::FdopenDescriptor,
+    ) -> Result<(), &'static str> {
+        let DatagramSocket::External(socket) = self.sock_handle.as_ref() else {
+            return Err("einval");
+        };
+        let wake = {
+            let _active = self
+                .active_transition
+                .lock()
+                .expect("udp active transition poisoned");
+            let mut state = self
+                .reconnect
+                .state
+                .lock()
+                .expect("udp reconnect state poisoned");
+            if self.is_closed() || state.transitioning {
+                return Err("einval");
+            }
+            socket
+                .replace(descriptor.fd, (descriptor.family, descriptor.kind))
+                .map_err(|error| crate::classic_error::classic_error_name(&error))?;
+            // packet_inet_ctl leaves the driver OPEN even if the donor has a
+            // kernel peer. This is the original reconnect publication owner.
+            state.peer = None;
+            state.local = self.sock_handle.local_endpoint();
+            if self
+                .active_budget
+                .load(std::sync::atomic::Ordering::Acquire)
+                != 0
+            {
+                socket.set_read_interest(true, false)
+            } else {
+                None
+            }
+        };
+        if let Some(wake) = wake {
+            wake.wake();
+        }
+        Ok(())
+    }
+
     pub(crate) fn arm_budget(&self, mode: ActiveMode) {
         self.active_budget.store(
             crate::resource::active_budget_for(mode),
             std::sync::atomic::Ordering::SeqCst,
         );
+        if let DatagramSocket::External(socket) = self.sock_handle.as_ref() {
+            let wake = socket.set_read_interest(mode.is_active(), false);
+            if let Some(wake) = wake {
+                wake.wake();
+            }
+            self.reconnect.changed.notify_waiters();
+        }
         self.arm_changed.notify_one();
     }
 
@@ -1424,12 +1477,16 @@ fn spawn_udp_reader(
                 () = &mut reconnect_changed => ReaderStep::Restart,
                 _ = inner.arm_changed.notified() => ReaderStep::Restart,
                 _ = inner.receive_control_changed.notified() => ReaderStep::Restart,
-                result = udp_recv_datagram(
-                    &socket_arc,
-                    published_peer.as_ref(),
-                    receive_control,
-                    &mut scratch,
-                ) => {
+                result = async {
+                    match socket_arc.as_ref() {
+                        DatagramSocket::External(socket) => {
+                            udp_recv_canonical_datagram(&inner, socket, false, &mut scratch).await
+                        }
+                        socket => udp_recv_datagram(
+                            socket, published_peer.as_ref(), receive_control, &mut scratch,
+                        ).await,
+                    }
+                } => {
                     ReaderStep::Datagram(result)
                 },
             };
@@ -2790,6 +2847,70 @@ async fn udp_recv_from_connected_peer(
     }
 }
 
+// Lend the same selected event to the current descriptor callback. Reconnect
+// state precedes descriptor selection; neither synchronous guard crosses await.
+async fn udp_recv_canonical_datagram(
+    inner: &UdpInner,
+    socket: &Arc<crate::socket_descriptor::ClassicSocket>,
+    passive: bool,
+    scratch: &mut [u8],
+) -> std::io::Result<ReceivedDatagram> {
+    std::future::poll_fn(|cx| {
+        let _active = inner
+            .active_transition
+            .lock()
+            .expect("udp active transition poisoned");
+        if (inner
+            .active_budget
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0)
+            != passive
+        {
+            return std::task::Poll::Pending;
+        }
+        let state = inner
+            .reconnect
+            .state
+            .lock()
+            .expect("udp reconnect state poisoned");
+        socket.poll_datagram_input(cx, passive, |descriptor| {
+            if passive {
+                inner.passive_receive.attempted();
+            }
+            if let Some(peer) = &state.peer {
+                if matches!(peer, Endpoint::Unix(_)) {
+                    let bytes = nix::sys::socket::recv(
+                        descriptor.as_raw_fd(),
+                        scratch,
+                        nix::sys::socket::MsgFlags::empty(),
+                    )
+                    .map_err(std::io::Error::from)?;
+                    return Ok((
+                        peer.clone(),
+                        Vec::new(),
+                        copy_datagram_bytes(&scratch[..bytes]),
+                    ));
+                }
+                loop {
+                    let (bytes, actual) =
+                        crate::resource::recv_datagram_ordinal(descriptor.as_raw_fd(), scratch)?;
+                    if same_endpoint(&actual, peer) {
+                        return Ok((actual, Vec::new(), copy_datagram_bytes(&scratch[..bytes])));
+                    }
+                }
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if inner.receives_control() && descriptor.address(false)?.as_socket().is_some() {
+                return udp_recv_control_datagram(descriptor.as_raw_fd(), scratch);
+            }
+            let (bytes, peer) =
+                crate::resource::recv_datagram_ordinal(descriptor.as_raw_fd(), scratch)?;
+            Ok((peer, Vec::new(), copy_datagram_bytes(&scratch[..bytes])))
+        })
+    })
+    .await
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 async fn udp_recv_datagram(
     socket: &DatagramSocket,
@@ -2812,71 +2933,70 @@ async fn udp_recv_datagram(
         let (bytes, peer) = socket.recv_from(scratch).await?;
         return Ok((peer, Vec::new(), copy_datagram_bytes(&scratch[..bytes])));
     }
-    // `async_io` may call its closure on any worker thread and more than
-    // once, so the borrow is handed over through a lock rather than captured
-    // directly. It is never contended: one receive owns the buffer.
-    let scratch = std::sync::Mutex::new(scratch);
     socket
         .async_io(Interest::READABLE, || {
-            use nix::sys::socket::{ControlMessageOwned, MsgFlags, SockaddrStorage, recvmsg};
-
-            let mut buffer = scratch.lock().expect("udp recv scratch poisoned");
-            let mut cmsg_buffer = nix::cmsg_space!(libc::c_int, u8, libc::c_int);
-            let (peer, ancillary, bytes) = {
-                let mut iov = [IoSliceMut::new(&mut buffer[..])];
-                let message = recvmsg::<SockaddrStorage>(
-                    socket.as_raw_fd(),
-                    &mut iov,
-                    Some(&mut cmsg_buffer),
-                    MsgFlags::empty(),
-                )
-                .map_err(nix_io_error)?;
-
-                let peer = match message.address {
-                    Some(address) => {
-                        if let Some(address) = address.as_sockaddr_in() {
-                            SocketAddr::from(address.to_owned())
-                        } else if let Some(address) = address.as_sockaddr_in6() {
-                            SocketAddr::from(address.to_owned())
-                        } else {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "UDP recvmsg returned a non-IP peer",
-                            ));
-                        }
-                    }
-                    None => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "UDP recvmsg omitted the peer address",
-                        ));
-                    }
-                };
-
-                let mut ancillary = Vec::new();
-                for control in message.cmsgs().map_err(nix_io_error)? {
-                    match control {
-                        ControlMessageOwned::Ipv4Ttl(value) => {
-                            if let Ok(value) = u8::try_from(value) {
-                                ancillary.push(DatagramAncillary::Ttl(value));
-                            }
-                        }
-                        ControlMessageOwned::Ipv4Tos(value) => {
-                            ancillary.push(DatagramAncillary::Tos(value));
-                        }
-                        ControlMessageOwned::Ipv6TClass(value) => {
-                            if let Ok(value) = u8::try_from(value) {
-                                ancillary.push(DatagramAncillary::TClass(value));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                (Endpoint::Inet(peer), ancillary, message.bytes)
-            };
-            Ok((peer, ancillary, copy_datagram_bytes(&buffer[..bytes])))
+            udp_recv_control_datagram(socket.as_raw_fd(), scratch)
         })
         .await
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn udp_recv_control_datagram(
+    fd: std::os::fd::RawFd,
+    scratch: &mut [u8],
+) -> std::io::Result<ReceivedDatagram> {
+    use nix::sys::socket::{ControlMessageOwned, MsgFlags, SockaddrStorage, recvmsg};
+
+    let mut cmsg_buffer = nix::cmsg_space!(libc::c_int, u8, libc::c_int);
+    let (peer, ancillary, bytes) = {
+        let mut iov = [IoSliceMut::new(&mut scratch[..])];
+        let message =
+            recvmsg::<SockaddrStorage>(fd, &mut iov, Some(&mut cmsg_buffer), MsgFlags::empty())
+                .map_err(nix_io_error)?;
+
+        let peer = match message.address {
+            Some(address) => {
+                if let Some(address) = address.as_sockaddr_in() {
+                    SocketAddr::from(address.to_owned())
+                } else if let Some(address) = address.as_sockaddr_in6() {
+                    SocketAddr::from(address.to_owned())
+                } else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "UDP recvmsg returned a non-IP peer",
+                    ));
+                }
+            }
+            None => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "UDP recvmsg omitted the peer address",
+                ));
+            }
+        };
+
+        let mut ancillary = Vec::new();
+        for control in message.cmsgs().map_err(nix_io_error)? {
+            match control {
+                ControlMessageOwned::Ipv4Ttl(value) => {
+                    if let Ok(value) = u8::try_from(value) {
+                        ancillary.push(DatagramAncillary::Ttl(value));
+                    }
+                }
+                ControlMessageOwned::Ipv4Tos(value) => {
+                    ancillary.push(DatagramAncillary::Tos(value));
+                }
+                ControlMessageOwned::Ipv6TClass(value) => {
+                    if let Ok(value) = u8::try_from(value) {
+                        ancillary.push(DatagramAncillary::TClass(value));
+                    }
+                }
+                _ => {}
+            }
+        }
+        (Endpoint::Inet(peer), ancillary, message.bytes)
+    };
+    Ok((peer, ancillary, copy_datagram_bytes(&scratch[..bytes])))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -3251,6 +3371,30 @@ async fn classic_udp_receive_io(
         biased;
         () = &mut closed => Err(socket_closed_error()),
         received = async {
+            if matches!(inner.sock_handle.as_ref(), DatagramSocket::External(_)) {
+                let receive = udp_recv(&inner, None);
+                tokio::pin!(receive);
+                let mut deadline = None;
+                return std::future::poll_fn(|cx| {
+                    use std::future::Future;
+                    if let std::task::Poll::Ready(result) = receive.as_mut().poll(cx) {
+                        return std::task::Poll::Ready(result);
+                    }
+                    if !inner.passive_receive.admission_pending() {
+                        if let Some(milliseconds) = timeout_ms {
+                            let timer = deadline.get_or_insert_with(|| Box::pin(tokio::time::sleep(
+                                std::time::Duration::from_millis(milliseconds),
+                            )));
+                            if timer.as_mut().poll(cx).is_ready() {
+                                return std::task::Poll::Ready(Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut, "timeout",
+                                )));
+                            }
+                        }
+                    }
+                    std::task::Poll::Pending
+                }).await;
+            }
             match timeout_ms {
                 None => udp_recv(&inner, None).await,
                 Some(milliseconds) => {
@@ -3580,7 +3724,45 @@ async fn udp_recv(
     inner: &UdpInner,
     _max_len: Option<usize>,
 ) -> Result<ReceivedDatagram, std::io::Error> {
+    let _selection = if let DatagramSocket::External(socket) = inner.sock_handle.as_ref() {
+        loop {
+            let changed = inner.reconnect.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            inner.wait_active_reader_quiescent().await;
+            let selection = {
+                let _active = inner
+                    .active_transition
+                    .lock()
+                    .expect("udp active transition poisoned");
+                (inner
+                    .active_budget
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == 0)
+                    .then(|| socket.begin_receive())
+            };
+            if selection.is_some() {
+                break selection;
+            }
+            changed.await;
+        }
+    } else {
+        None
+    };
     loop {
+        if matches!(inner.sock_handle.as_ref(), DatagramSocket::External(_)) {
+            let changed = inner.reconnect.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if inner
+                .active_budget
+                .load(std::sync::atomic::Ordering::Acquire)
+                != 0
+            {
+                changed.await;
+                continue;
+            }
+        }
         let io_guard = inner.lock_descriptor_io().await;
         let reconnect_changed = inner.reconnect.changed.notified();
         tokio::pin!(reconnect_changed);
@@ -3617,13 +3799,20 @@ async fn udp_recv(
                     // Retain the outer guard across the receive so concurrent
                     // passive callers cannot consume the same socket at once.
                     let mut scratch = inner.recv_scratch.lock().await;
-                    let (peer, ancillary, data) = udp_recv_datagram(
-                        sock,
-                        published_peer.as_ref(),
-                        inner.receives_control(),
-                        &mut scratch,
-                    )
-                    .await?;
+                    let (peer, ancillary, data) = match sock.as_ref() {
+                        DatagramSocket::External(socket) => {
+                            udp_recv_canonical_datagram(inner, socket, true, &mut scratch).await?
+                        }
+                        socket => {
+                            udp_recv_datagram(
+                                socket,
+                                published_peer.as_ref(),
+                                inner.receives_control(),
+                                &mut scratch,
+                            )
+                            .await?
+                        }
+                    };
                     inner.stats.record_recv(data.len());
                     Ok((peer, ancillary, data))
                 }

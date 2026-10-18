@@ -611,6 +611,18 @@ impl ClassicPortResource {
         }
     }
 
+    /// Keep the original UDP token reply behind its actual first callback.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn datagram_receive_admission_pending(&self) -> bool {
+        match &self.resource {
+            ClassicResource::Datagram(socket) => socket
+                .with_value(|state| state.inner().passive_receive.admission_pending())
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
     /// Observe the same live backing's owner, driver counters, and output queue.
     /// Missing activity custody or inaccessible native state refuses the snapshot.
     #[must_use]
