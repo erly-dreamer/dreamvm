@@ -4793,3 +4793,114 @@ fn production_owned_import_batch_faults_retire_every_source_before_publication()
     );
     receiver.close();
 }
+
+#[test]
+fn incoming_owned_message_copies_each_child_and_role_occurrence() {
+    let domain = Domain::new();
+    let build = || {
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 128;
+        RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap()
+    };
+    let mut sender = build();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let item = builder.small(7)?;
+        let mut list = builder.nil()?;
+        for _ in 0..10 {
+            list = builder.cons(item, list)?;
+        }
+        let pair = builder.tuple(&[list, list])?;
+        builder.select_result(pair)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        0,
+    )
+    .unwrap();
+    let base = RegionSetFragmentInstallVHeapBase::default();
+    let root = sender
+        .install_prepared_term_build(&domain.lease, Box::new([]), base, plan)
+        .unwrap()
+        .exported_root;
+    assert_eq!(sender.heap_word_observation().young_words, 23);
+    let detached = sender
+        .detach_fragment_root_batch(&domain.lease, &[root])
+        .unwrap();
+    let owned = detached
+        .fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let source_before = owner_projection_state(&sender);
+    for (message, free, role_count, expected_words, expected_fragment) in [
+        (false, None, 2, 23, 0),
+        (true, Some(44), 1, 43, 0),
+        (true, Some(43), 1, 43, 43),
+        (true, Some(87), 2, 86, 0),
+        (true, None, 2, 86, 0),
+    ] {
+        let mut receiver = build();
+        let mut prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+            vec![owned.clone(); role_count],
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        )
+        .unwrap();
+        if message {
+            prepared = prepared.with_incoming_message_allocation(
+                free.map(RegionSetIncomingMessageAllocation::new),
+            );
+        }
+        let commit = receiver
+            .install_prepared_same_vm_owned_term_import_batch(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                base,
+            )
+            .unwrap();
+        assert_eq!(commit.exported_roots.len(), role_count);
+        assert_eq!(receiver.heap_word_observation().young_words, expected_words);
+        assert_eq!(commit.report.imported_allocation_words, expected_words);
+        let source = LiveB5Source::open(&receiver).unwrap();
+        assert_eq!(source.descriptor.young_fragment_words, expected_fragment);
+        drop(source);
+        for root in commit.exported_roots.iter().copied() {
+            receiver
+                .with_term_ref(&domain.lease, root, |term| {
+                    let first = term.tuple_element_word(0).unwrap().unwrap();
+                    let second = term.tuple_element_word(1).unwrap().unwrap();
+                    assert_eq!(first == second, !message);
+                    assert_eq!(term.flat_copy_words(), Ok(43));
+                })
+                .unwrap();
+        }
+        if role_count == 2 {
+            assert_eq!(
+                commit.exported_roots[0] == commit.exported_roots[1],
+                !message
+            );
+        }
+        trace_b5_reachability(
+            &LiveB5Source::open(&receiver).unwrap(),
+            &commit.exported_roots,
+        )
+        .unwrap();
+        receiver.close();
+        assert_eq!(owner_projection_state(&sender), source_before);
+    }
+    sender.close();
+}

@@ -3662,10 +3662,6 @@ impl PreparedResidentDeliveryRoute {
         owner: &mut O,
     ) -> Option<(Pid, O::PreparedOwnerLocalArrival)> {
         let PreparedResidentDeliveryTarget::OwnerLocal(target) = &self.0 else {
-            eprintln!(
-                "HEAP_COPY_DIAGNOSTIC routed_target={:?}",
-                self.same_owner_arrival_pid()
-            );
             return None;
         };
         let prepared = owner.prepare_owner_local_arrival(target).ok()??;
