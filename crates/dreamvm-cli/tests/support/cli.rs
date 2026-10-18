@@ -266,36 +266,6 @@ pub fn collect_ebins_from_root(root: &std::path::Path) -> Vec<std::path::PathBuf
     out
 }
 
-/// Locate the OTP install selected by this workspace's mise configuration.
-pub fn mise_otp_root_dir() -> Option<std::path::PathBuf> {
-    static ROOT: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    ROOT.get_or_init(|| mise_tool_root("erlang")).clone()
-}
-
-/// Locate the Elixir install selected by this workspace's mise configuration.
-pub fn mise_elixir_root_dir() -> Option<std::path::PathBuf> {
-    static ROOT: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    ROOT.get_or_init(|| mise_tool_root("elixir")).clone()
-}
-
-/// Locate the Gleam install selected by this workspace's mise configuration.
-pub fn mise_gleam_root_dir() -> Option<std::path::PathBuf> {
-    static ROOT: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    ROOT.get_or_init(|| mise_tool_root("gleam")).clone()
-}
-
-pub fn mise_tool_root(tool: &str) -> Option<std::path::PathBuf> {
-    let output = std::process::Command::new("mise")
-        .args(["where", tool])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let root = std::path::PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
-    root.is_dir().then_some(root)
-}
-
 /// Verify that invoking the binary as `erl` (via a symlink) routes to the
 /// OTP-compat flag parser instead of clap subcommands.
 ///

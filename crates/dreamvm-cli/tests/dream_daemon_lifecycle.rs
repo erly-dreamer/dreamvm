@@ -5,9 +5,9 @@ mod support;
 use predicates::prelude::*;
 #[cfg(all(unix, feature = "test-observability"))]
 use support::cli::boot_then_sigterm;
-use support::cli::dreamvm_cli;
 #[cfg(unix)]
-use support::cli::{collect_ebins_from_root, mise_elixir_root_dir, mise_otp_root_dir};
+use support::cli::collect_ebins_from_root;
+use support::cli::dreamvm_cli;
 
 #[test]
 fn daemon_log_level_initializes_otp_and_application_environment() {
@@ -113,11 +113,11 @@ fn daemon_start_flag_boots_acceptance_app_and_exits_cleanly() {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    let Some(otp_root) = mise_otp_root_dir() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skipping phase6.0 integration: mise OTP 29.0.5 not installed");
         return;
     };
-    let Some(elixir_root) = mise_elixir_root_dir() else {
+    let Some(elixir_root) = support::elixir_root() else {
         eprintln!("skipping phase6.0 integration: mise Elixir 1.19.4-otp-28 not installed");
         return;
     };

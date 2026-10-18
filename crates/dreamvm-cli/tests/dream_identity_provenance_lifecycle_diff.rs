@@ -18,7 +18,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use dreamvm_test_toolchain::SpawnedEpmd;
-use dreamvm_test_toolchain::{OtpInstallation, free_port};
+use dreamvm_test_toolchain::free_port;
 use support::{dream_bin, tempfile, tool_bin, toolchain_path};
 
 /// Wall-clock ceiling for one probe leg.
@@ -88,77 +88,13 @@ impl Run {
 }
 
 fn required_otp_root() -> PathBuf {
-    let installation = if let Some(root) = std::env::var_os("DREAM_OTP_ROOT") {
-        OtpInstallation::from_root(root)
-    } else {
-        let erl = std::env::var_os("PATH")
-            .and_then(|path| {
-                std::env::split_paths(&path)
-                    .map(|directory| directory.join("erl"))
-                    .find(|candidate| candidate.is_file())
-            })
-            .unwrap_or_else(|| {
-                panic!(
-                    "identity-provenance coverage requires the mise.toml-pinned \
-                     OTP 29.0.5 `erl` on PATH or a valid DREAM_OTP_ROOT; run \
-                     `mise install`"
-                )
-            });
-        let mut command = Command::new(erl);
-        command
-            .args([
-                "-noshell",
-                "-eval",
-                "io:put_chars(code:root_dir()), halt().",
-            ])
-            .env("ERL_EPMD_ADDRESS", "127.0.0.1")
-            .env_remove("ERL_FLAGS")
-            .env_remove("ERL_AFLAGS")
-            .env_remove("ERL_ZFLAGS")
-            .env("LANG", "C.UTF-8");
-        let discovery = run(command);
-        discovery.assert_success("OTP root discovery");
-        let root = discovery.stdout.trim();
-        assert!(
-            !root.is_empty(),
-            "OTP root discovery returned an empty path\nstderr:\n{}",
-            discovery.stderr
-        );
-        OtpInstallation::from_root(root)
-    }
-    .unwrap_or_else(|error| {
-        panic!(
-            "identity-provenance coverage requires the mise.toml-pinned OTP \
-             29.0.5 installation; run `mise install` or set a valid \
-             DREAM_OTP_ROOT: {error}"
-        )
-    });
-
-    for executable in ["erl", "escript", "epmd"] {
-        installation
-            .executable(executable)
-            .unwrap_or_else(|error| panic!("invalid selected OTP installation: {error}"));
-    }
-    installation
-        .ebin_dirs()
-        .unwrap_or_else(|error| panic!("invalid selected OTP installation: {error}"));
-
-    let release_marker = installation.root().join("releases/29/OTP_VERSION");
-    let release = std::fs::read_to_string(&release_marker).unwrap_or_else(|error| {
-        panic!(
-            "selected OTP installation has no readable 29/OTP_VERSION marker at {}: {error}",
-            release_marker.display()
-        )
-    });
-    assert_eq!(
-        release.trim(),
-        "29.0.5",
-        "identity-provenance capture requires exact OTP 29.0.5, but {} records {:?}",
-        release_marker.display(),
-        release.trim()
+    let otp = support::canonical_otp().expect(
+        "identity-provenance coverage requires the mise.toml-pinned OTP `erl` on PATH or a \
+         valid DREAM_OTP_ROOT; run `mise install`",
     );
-
-    installation.root().to_path_buf()
+    otp.executable("epmd")
+        .unwrap_or_else(|error| panic!("invalid selected OTP installation: {error}"));
+    otp.root().to_path_buf()
 }
 
 fn run(mut command: Command) -> Run {

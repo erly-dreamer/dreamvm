@@ -5,7 +5,7 @@ mod support;
 use predicates::prelude::*;
 #[cfg(unix)]
 use support::cli::compat_path_symlink_dir;
-use support::cli::{dreamvm_cli, mise_otp_root_dir};
+use support::cli::dreamvm_cli;
 
 /// Both public launcher forms implement Elixir's detached `run_erl` contract
 /// without invoking host Elixir or OTP executables. This speaks the small
@@ -603,7 +603,7 @@ fn compatibility_detached_launcher_heartbeat_matches_run_erl() {
     use std::os::unix::process::CommandExt;
     use std::time::{Duration, Instant};
 
-    let otp_root = mise_otp_root_dir().expect("mise-selected OTP install is required");
+    let otp_root = support::otp_root().expect("mise-selected OTP install is required");
     let run_erl = otp_root.join("bin").join("run_erl");
     assert!(run_erl.is_file(), "pinned run_erl missing: {run_erl:?}");
 
@@ -792,7 +792,7 @@ fn compatibility_detached_launcher_heartbeat_matches_run_erl() {
 fn compatibility_run_erl_disable_flowcntrl_clears_xon_xoff() {
     use std::time::{Duration, Instant};
 
-    let otp_root = mise_otp_root_dir().expect("mise-selected OTP install is required");
+    let otp_root = support::otp_root().expect("mise-selected OTP install is required");
     let run_erl = otp_root.join("bin").join("run_erl");
     assert!(run_erl.is_file(), "pinned run_erl missing: {run_erl:?}");
 

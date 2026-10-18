@@ -5,7 +5,7 @@ mod support;
 use predicates::prelude::*;
 use support::cli::dreamvm_cli;
 #[cfg(unix)]
-use support::cli::{collect_ebins_from_root, command_output_with_timeout, mise_otp_root_dir};
+use support::cli::{collect_ebins_from_root, command_output_with_timeout};
 
 /// A node name whose host part the selected domain cannot run under must be
 /// refused before the node boots, the way OTP refuses it.
@@ -118,7 +118,7 @@ fn erl_noshell_s_init_stop_exits_0() {
     // behavior, not embedded-OTP boot speed. The embedded default boots in
     // ~12s (a separately-tracked startup-perf bug), which would trip the 10s
     // dispatch deadline below. The disk path boots in ~1s.
-    let Some(otp_root) = mise_otp_root_dir() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skipping erl_noshell_s_init_stop_exits_0: mise OTP 29.0.5 not installed");
         return;
     };
@@ -192,7 +192,7 @@ fn dream_erl_noshell_run_init_stop_exits_0() {
 
     // Pin DREAM_OTP_ROOT to the disk OTP (see erl_noshell_s_init_stop_exits_0):
     // tests -run dispatch, not embedded boot speed (~12s, tracked separately).
-    let Some(otp_root) = mise_otp_root_dir() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skipping dream_erl_noshell_run_init_stop_exits_0: mise OTP 29.0.5 not installed"
         );
@@ -259,7 +259,7 @@ fn dream_erl_noshell_run_init_stop_exits_0() {
 #[cfg(unix)]
 #[test]
 fn dream_erl_eval_init_stop_badarg_reports_init_frame() {
-    let Some(otp_root) = mise_otp_root_dir() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_erl_eval_init_stop_badarg_reports_init_frame requires \
              mise-pinned OTP 29.0.5"
@@ -324,21 +324,15 @@ fn dream_erl_eval_init_stop_badarg_reports_init_frame() {
 /// `dreamvm erl -- -noshell -eval 'halt().'` must exit 0.
 ///
 /// OTP-confirmed: `erl -noshell -eval 'halt().'` exits 0.
-/// Requires mise OTP 29.0.5: erl_eval must be auto-loadable from stdlib.
+/// Requires the pinned OTP: erl_eval must be auto-loadable from stdlib.
 /// The test skips when OTP is not installed.
 #[cfg(unix)]
 #[test]
 fn dream_erl_noshell_eval_halt_exits_0() {
-    // Require mise OTP install for erl_eval.
-    let home = std::env::var_os("HOME").expect("HOME must be set");
-    let otp_root = std::path::Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    if !otp_root.is_dir() {
-        eprintln!(
-            "skip: dream_erl_noshell_eval_halt_exits_0 requires mise-pinned OTP 29.0.5 \
-             (run `mise install` to provision it)"
-        );
+    // Require the pinned OTP install for erl_eval.
+    let Some(otp_root) = support::otp_root() else {
         return;
-    }
+    };
 
     // Collect stdlib ebin dirs so erl_eval can be auto-loaded.
     let ebins: Vec<std::path::PathBuf> = std::fs::read_dir(otp_root.join("lib"))
@@ -404,7 +398,7 @@ fn dream_erl_noshell_eval_halt_exits_0() {
 #[cfg(unix)]
 #[test]
 fn dream_erl_eval_preserves_string_literals() {
-    let Some(otp_root) = mise_otp_root_dir() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_erl_eval_preserves_string_literals requires mise-pinned OTP 29.0.5");
         return;
     };
@@ -458,7 +452,7 @@ fn dream_erl_eval_preserves_string_literals() {
 #[cfg(unix)]
 #[test]
 fn dream_erl_eval_without_trailing_period_matches_c_beam() {
-    let Some(otp_root) = mise_otp_root_dir() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_erl_eval_without_trailing_period_matches_c_beam requires \
              mise-pinned OTP 29.0.5"
@@ -535,7 +529,7 @@ fn dream_erl_eval_without_trailing_period_matches_c_beam() {
 #[cfg(unix)]
 #[test]
 fn dream_erl_eval_boot_tail_stacktrace_matches_c_beam() {
-    let Some(otp_root) = mise_otp_root_dir() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_erl_eval_boot_tail_stacktrace_matches_c_beam requires \
              mise-pinned OTP 29.0.5"
@@ -606,7 +600,7 @@ fn dream_erl_eval_boot_tail_stacktrace_matches_c_beam() {
 #[cfg(unix)]
 #[test]
 fn dream_erl_eval_lists_foldl_does_not_collide_with_ets_bif() {
-    let Some(otp_root) = mise_otp_root_dir() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_erl_eval_lists_foldl_does_not_collide_with_ets_bif requires \
              mise-pinned OTP 29.0.5"
@@ -680,7 +674,7 @@ fn dream_erl_eval_lists_foldl_does_not_collide_with_ets_bif() {
 #[cfg(unix)]
 #[test]
 fn dream_erl_eval_bang_operator_sends_and_receives() {
-    let Some(otp_root) = mise_otp_root_dir() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_erl_eval_bang_operator_sends_and_receives requires \
              mise-pinned OTP 29.0.5"
@@ -751,7 +745,7 @@ fn dream_erl_eval_bang_operator_sends_and_receives() {
 #[cfg(unix)]
 #[test]
 fn dream_erl_eval_spawn3_autoloads_unloaded_module() {
-    let Some(otp_root) = mise_otp_root_dir() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_erl_eval_spawn3_autoloads_unloaded_module requires \
              mise-pinned OTP 29.0.5"
@@ -838,7 +832,7 @@ fn dream_erl_eval_spawn3_autoloads_unloaded_module() {
 #[cfg(unix)]
 #[test]
 fn dream_monitor_custom_tag_drives_down_first_element() {
-    let Some(otp_root) = mise_otp_root_dir() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_monitor_custom_tag_drives_down_first_element requires mise OTP 29.0.5"
         );
@@ -899,7 +893,7 @@ fn dream_monitor_custom_tag_drives_down_first_element() {
 #[cfg(unix)]
 #[test]
 fn dream_ets_heir_data_survives_owner_gc_and_exit() {
-    let Some(otp_root) = mise_otp_root_dir() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_ets_heir_data_survives_owner_gc_and_exit requires mise OTP 29.0.5");
         return;
     };
@@ -961,7 +955,7 @@ fn dream_ets_heir_data_survives_owner_gc_and_exit() {
 #[cfg(unix)]
 #[test]
 fn dream_ets_update_element_survives_caller_gc() {
-    let Some(otp_root) = mise_otp_root_dir() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_ets_update_element_survives_caller_gc requires mise OTP 29.0.5");
         return;
     };
@@ -1062,7 +1056,7 @@ fn dream_erl_args_file_noshell_in_file_suppresses_shell_and_exits_0() {
     // Pin DREAM_OTP_ROOT to the disk OTP (see erl_noshell_s_init_stop_exits_0):
     // tests -args_file -noshell visibility + dispatch, not embedded boot speed
     // (~12s, tracked separately) which would trip the 10s deadline.
-    let Some(otp_root) = mise_otp_root_dir() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skipping dream_erl_args_file_noshell_in_file_suppresses_shell_and_exits_0: \
              mise OTP 29.0.5 not installed"

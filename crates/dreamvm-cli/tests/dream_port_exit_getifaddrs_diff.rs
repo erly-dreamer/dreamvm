@@ -530,10 +530,7 @@ fn grouped_address_facts_reject_swapped_netmasks() {
 #[test]
 fn port_exit_and_getifaddrs_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!(
-            "skip: port_exit_and_getifaddrs_match_otp requires mise OTP 29.0.5 at \
-             ~/.local/share/mise/installs/erlang/29.0.5"
-        );
+        eprintln!("skip: port_exit_and_getifaddrs_match_otp requires the mise.toml-pinned OTP");
         return;
     };
 

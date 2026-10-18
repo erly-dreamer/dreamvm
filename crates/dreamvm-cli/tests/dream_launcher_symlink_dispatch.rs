@@ -5,8 +5,8 @@ mod support;
 #[cfg(unix)]
 use support::cli::{
     boot_then_sigterm, collect_ebins_from_root, command_output_with_timeout,
-    compat_path_symlink_dir, dream_path_command, mise_elixir_root_dir, mise_otp_root_dir,
-    path_with_prepended, symlink_dispatch_then_sigterm,
+    compat_path_symlink_dir, dream_path_command, path_with_prepended,
+    symlink_dispatch_then_sigterm,
 };
 
 #[cfg(unix)]
@@ -157,7 +157,7 @@ fn compat_path_resolves_erl_to_temp_dream_symlink() {
 #[cfg(unix)]
 #[test]
 fn compat_path_erlang_frontends_match_pinned_otp_smokes() {
-    let Some(otp_root) = mise_otp_root_dir() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skipping CB-4c PATH smoke: mise OTP 29.0.5 not installed");
         return;
     };
@@ -282,7 +282,7 @@ fn compat_path_erlang_frontends_match_pinned_otp_smokes() {
 #[cfg(unix)]
 #[test]
 fn compat_path_elixir_basenames_skip_self_symlinks_for_root_discovery() {
-    let Some(_elixir_root) = mise_elixir_root_dir() else {
+    let Some(_elixir_root) = support::elixir_root() else {
         eprintln!("skipping CB-4c Elixir PATH smoke: mise Elixir not installed");
         return;
     };

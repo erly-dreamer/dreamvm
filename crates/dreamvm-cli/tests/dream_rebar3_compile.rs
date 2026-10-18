@@ -4,8 +4,7 @@ mod support;
 
 #[cfg(unix)]
 use support::cli::{
-    command_output_with_timeout_drained, compat_path_symlink_dir, mise_elixir_root_dir,
-    mise_otp_root_dir, path_with_prepended,
+    command_output_with_timeout_drained, compat_path_symlink_dir, path_with_prepended,
 };
 
 /// Locate the pinned OTP-29 `rebar3` escript that ships with the mise Elixir
@@ -13,7 +12,7 @@ use support::cli::{
 /// the OTP compiler + eunit/CT on the host VM.
 #[cfg(unix)]
 fn pinned_rebar3() -> Result<Option<std::path::PathBuf>, String> {
-    let Some(elixir_root) = mise_elixir_root_dir() else {
+    let Some(elixir_root) = support::elixir_root() else {
         return Ok(None);
     };
     let archive_dir = elixir_root.join(".mix/elixir");
@@ -77,7 +76,7 @@ fn pinned_rebar3() -> Result<Option<std::path::PathBuf>, String> {
 #[cfg(unix)]
 #[test]
 fn dream_rebar3_compile_and_eunit_matches_otp() {
-    let Some(otp_root) = mise_otp_root_dir() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_rebar3_compile_and_eunit_matches_otp requires mise OTP 29.0.5");
         return;
     };

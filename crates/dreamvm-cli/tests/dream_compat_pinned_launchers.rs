@@ -2,10 +2,7 @@
 
 mod support;
 
-use support::cli::{
-    DIALYZER_OTP29_OPTIONS, help_mentions_option, mise_elixir_root_dir, mise_gleam_root_dir,
-    mise_otp_root_dir,
-};
+use support::cli::{DIALYZER_OTP29_OPTIONS, help_mentions_option};
 #[cfg(unix)]
 use support::cli::{
     command_output_with_timeout, compat_path_symlink_dir, dream_path_command, path_with_prepended,
@@ -153,9 +150,10 @@ fn launcher_flag_names(help: &str) -> std::collections::BTreeSet<String> {
 #[test]
 #[ignore = "requires the pinned OTP and Elixir tools; run as a strict compatibility check"]
 fn compatibility_launchers_match_the_pinned_tools() {
-    let otp_root = mise_otp_root_dir().expect("mise-selected OTP install is required");
-    let elixir_root = mise_elixir_root_dir().expect("mise-selected Elixir install is required");
-    let gleam_root = mise_gleam_root_dir().expect("mise-selected Gleam install is required");
+    let otp_root = support::otp_root().expect("mise-selected OTP install is required");
+    let elixir_root = support::elixir_root().expect("mise-selected Elixir install is required");
+    let gleam = dreamvm_test_toolchain::gleam_executable()
+        .expect("mise-selected Gleam install is required");
     let symlinks = compat_path_symlink_dir();
     let path = path_with_prepended(symlinks.path());
 
@@ -735,7 +733,7 @@ fn compatibility_launchers_match_the_pinned_tools() {
     // Gleam is a build-time producer, not a runtime launcher. Lock the one
     // command DREAM relies on to the selected Gleam release without claiming
     // the rest of Gleam's CLI as DREAM commands.
-    let gleam_export = std::process::Command::new(gleam_root.join("gleam"))
+    let gleam_export = std::process::Command::new(&gleam)
         .args(["export", "--help"])
         .output()
         .expect("run pinned gleam export --help");

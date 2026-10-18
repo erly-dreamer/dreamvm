@@ -14,10 +14,8 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-fn mise_otp_erl() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let binary = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5/bin/erl");
-    binary.is_file().then_some(binary)
+fn otp_erl() -> Option<PathBuf> {
+    support::otp_root().map(|root| support::tool_bin(&root, "erl"))
 }
 
 fn run_with_config_descriptors(binary: &Path, prefix: &[&str]) -> (Output, String) {
@@ -80,7 +78,7 @@ fn configfd_launcher_matches_otp_order_and_init_argument() {
         dream_expected
     );
 
-    let Some(otp) = mise_otp_erl() else {
+    let Some(otp) = otp_erl() else {
         eprintln!("skip OTP comparison: requires mise-pinned Erlang 29.0.5");
         return;
     };
@@ -101,7 +99,7 @@ fn configfd_launcher_matches_otp_order_and_init_argument() {
 // bounded independently of nextest, and retain both streams on a boot failure.
 fn run_kernel_config(binary: &Path, prefix: &[&str], configs: &[&str], flags: &[&str]) -> Output {
     let directory = support::tempdir("kernel-config-launcher");
-    let otp = mise_otp_erl().expect("pinned OTP launcher");
+    let otp = otp_erl().expect("pinned OTP launcher");
     let root = otp.parent().unwrap().parent().unwrap();
     let epmd_port = dreamvm_test_toolchain::free_port();
     let _epmd = dreamvm_test_toolchain::SpawnedEpmd::start(root, epmd_port)
@@ -137,7 +135,7 @@ fn run_kernel_config(binary: &Path, prefix: &[&str], configs: &[&str], flags: &[
 }
 
 fn assert_kernel_ready(configs: &[&str], flags: &[&str]) {
-    let Some(otp) = mise_otp_erl() else {
+    let Some(otp) = otp_erl() else {
         eprintln!("skip OTP comparison: requires mise-pinned Erlang 29.0.5");
         return;
     };
@@ -187,7 +185,7 @@ fn command_kernel_environment_resets_file_sync_policy() {
 
 #[test]
 fn file_epmd_value_validation_precedes_init_argument_conflict() {
-    let Some(otp) = mise_otp_erl() else {
+    let Some(otp) = otp_erl() else {
         eprintln!("skip OTP comparison: requires mise-pinned Erlang 29.0.5");
         return;
     };
@@ -242,12 +240,12 @@ fn file_epmd_value_validation_precedes_init_argument_conflict() {
 }
 
 fn assert_unnamed_registrar(config: &str, flags: &[&str], expression: &str, expected: &str) {
-    let Some(otp) = mise_otp_erl() else {
+    let Some(otp) = otp_erl() else {
         eprintln!("skip OTP comparison: requires mise-pinned Erlang 29.0.5");
         return;
     };
     for (binary, prefix) in [(otp, &[][..]), (support::dream_bin(), &["erl"][..])] {
-        let root = mise_otp_erl().unwrap();
+        let root = otp_erl().unwrap();
         let root = root.parent().unwrap().parent().unwrap();
         let port = dreamvm_test_toolchain::free_port();
         let _epmd = dreamvm_test_toolchain::SpawnedEpmd::start(root, port)
@@ -321,7 +319,7 @@ fn unnamed_boot_does_not_consume_registrar_configuration() {
 
 #[test]
 fn enabled_sync_validation_checks_timeout_before_node_lists() {
-    let Some(otp) = mise_otp_erl() else {
+    let Some(otp) = otp_erl() else {
         eprintln!("skip OTP comparison: requires mise-pinned Erlang 29.0.5");
         return;
     };
@@ -363,7 +361,7 @@ fn absent_sync_timeout_skips_missing_mandatory_nodes() {
 
 #[test]
 fn file_registrar_conflicts_with_init_argument_at_named_startup() {
-    let Some(otp) = mise_otp_erl() else {
+    let Some(otp) = otp_erl() else {
         eprintln!("skip OTP comparison: requires mise-pinned Erlang 29.0.5");
         return;
     };
@@ -506,7 +504,7 @@ fn on_demand_native_child_preserves_original_traced_start_admission() {
 
 #[test]
 fn on_demand_custom_registrar_keeps_supervisor_identity_and_refuses_native_fallback() {
-    let otp = mise_otp_erl().expect("pinned OTP registrar oracle");
+    let otp = otp_erl().expect("pinned OTP registrar oracle");
     let directory = support::tempdir("on-demand-registrar");
     std::fs::write(
         directory.join("on_demand_registrar_probe.beam"),
@@ -574,7 +572,7 @@ fn on_demand_custom_registrar_keeps_supervisor_identity_and_refuses_native_fallb
 
 #[test]
 fn enabled_sync_consumes_malformed_elements_and_improper_lists_like_otp() {
-    let otp = mise_otp_erl().expect("pinned OTP synchronization oracle");
+    let otp = otp_erl().expect("pinned OTP synchronization oracle");
     let cases = [
         ("mandatory", "[7]", "function_clause", "net_adm"),
         ("optional", "[7]", "function_clause", "net_adm"),
@@ -623,7 +621,7 @@ fn enabled_sync_consumes_malformed_elements_and_improper_lists_like_otp() {
 
 #[test]
 fn finite_sync_timeout_retains_original_mandatory_failure() {
-    let otp = mise_otp_erl().expect("pinned OTP synchronization oracle");
+    let otp = otp_erl().expect("pinned OTP synchronization oracle");
     for (binary, prefix) in [(otp, &[][..]), (support::dream_bin(), &["erl"][..])] {
         let output = run_kernel_config(
             &binary,
@@ -653,7 +651,7 @@ fn finite_sync_timeout_retains_original_mandatory_failure() {
 
 #[test]
 fn oversized_sync_timeout_fails_only_its_linked_timer_worker() {
-    let otp = mise_otp_erl().expect("pinned OTP synchronization oracle");
+    let otp = otp_erl().expect("pinned OTP synchronization oracle");
     for (binary, prefix) in [(otp, &[][..]), (support::dream_bin(), &["erl"][..])] {
         let output = run_kernel_config(
             &binary,
@@ -695,7 +693,7 @@ fn oversized_sync_timeout_fails_only_its_linked_timer_worker() {
 
 #[test]
 fn infinite_optional_sync_keeps_boot_waiting_for_its_peer() {
-    let otp = mise_otp_erl().expect("pinned OTP synchronization oracle");
+    let otp = otp_erl().expect("pinned OTP synchronization oracle");
     for (binary, prefix) in [(otp, &[][..]), (support::dream_bin(), &["erl"][..])] {
         let output = run_kernel_config(
             &binary,
@@ -744,7 +742,7 @@ fn sync_startup_uses_real_mandatory_and_optional_peer_readiness() {
             let _ = self.0.wait();
         }
     }
-    let otp = mise_otp_erl().expect("pinned OTP synchronization oracle");
+    let otp = otp_erl().expect("pinned OTP synchronization oracle");
     let root = otp.parent().unwrap().parent().unwrap();
     for (binary, prefix) in [(otp.clone(), &[][..]), (support::dream_bin(), &["erl"][..])] {
         for kind in ["mandatory", "optional"] {
@@ -855,7 +853,7 @@ fn bare_sync_readiness_with_peer(
     use std::time::{Duration, Instant};
 
     let directory = support::tempdir("bare-kernel-sync");
-    let otp = mise_otp_erl().expect("pinned OTP synchronization tools");
+    let otp = otp_erl().expect("pinned OTP synchronization tools");
     let epmd_port = dreamvm_test_toolchain::free_port();
     let _epmd = dreamvm_test_toolchain::SpawnedEpmd::start(
         otp.parent().unwrap().parent().unwrap(),
@@ -1097,7 +1095,7 @@ fn original_kernel_child_preserves_structured_sync_failures() {
         io:format("SYNC_CAUSES=true~n"),erlang:halt().
     "#;
     for (binary, prefix) in [
-        (mise_otp_erl().expect("pinned OTP child oracle"), &[][..]),
+        (otp_erl().expect("pinned OTP child oracle"), &[][..]),
         (support::dream_bin(), &["erl"][..]),
     ] {
         let directory = support::tempdir("kernel-sync-child");

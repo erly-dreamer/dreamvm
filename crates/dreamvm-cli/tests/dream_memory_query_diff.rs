@@ -8,8 +8,6 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use dreamvm_test_toolchain::OtpInstallation;
-
 const WALL: Duration = Duration::from_secs(60);
 
 struct ChildGuard(Option<Child>);
@@ -71,7 +69,7 @@ fn result(output: &Output) -> String {
 
 #[test]
 fn ordinary_run_memory_query_matches_pinned_otp() {
-    let otp = OtpInstallation::discover().expect("pinned OTP must be installed");
+    let otp = support::canonical_otp().expect("pinned OTP must be installed");
     let fixture_dir =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-test-fixtures/fixtures");
     let fixture = fixture_dir.join("memory_query_parity.beam");

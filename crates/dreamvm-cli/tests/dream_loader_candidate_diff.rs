@@ -4,11 +4,11 @@
 
 #![cfg(unix)]
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-use dreamvm_test_toolchain::OtpInstallation;
 
 const FIXTURE: &str = "loader_candidate_oracle";
 // OTP's internal flatmap atom-key order uses node-local atom indices
@@ -101,7 +101,7 @@ fn fallback_lines(output: &str) -> Vec<&str> {
 
 #[test]
 fn loader_candidate_and_logger_terminals_match_pinned_otp() {
-    let otp = OtpInstallation::discover().expect("pinned OTP installation");
+    let otp = support::canonical_otp().expect("pinned OTP installation");
     otp.require_pinned_version().expect("workspace OTP pin");
     otp.require_canonical_beam().expect("canonical C BEAM");
 
@@ -177,7 +177,7 @@ fn loader_candidate_and_logger_terminals_match_pinned_otp() {
 
 #[test]
 fn compiler_compressed_binary_and_file_execute_on_both_runtimes() {
-    let otp = OtpInstallation::discover().expect("pinned OTP installation");
+    let otp = support::canonical_otp().expect("pinned OTP installation");
     otp.require_pinned_version().expect("workspace OTP pin");
     otp.require_canonical_beam().expect("canonical C BEAM");
     let scratch = tempfile::tempdir().expect("on-disk loader scratch");
@@ -287,7 +287,7 @@ fn fixture_form(chunks: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
 
 #[test]
 fn executable_chunk_admission_matches_pinned_otp() {
-    let otp = OtpInstallation::discover().expect("pinned OTP installation");
+    let otp = support::canonical_otp().expect("pinned OTP installation");
     otp.require_pinned_version().expect("workspace OTP pin");
     otp.require_canonical_beam().expect("canonical C BEAM");
     let scratch = tempfile::tempdir().expect("on-disk executable admission scratch");
@@ -470,7 +470,7 @@ fn executable_chunk_admission_matches_pinned_otp() {
 
 #[test]
 fn module_digest_query_matches_otp_structural_validation() {
-    let otp = OtpInstallation::discover().expect("pinned OTP installation");
+    let otp = support::canonical_otp().expect("pinned OTP installation");
     otp.require_pinned_version().expect("workspace OTP pin");
     otp.require_canonical_beam().expect("canonical C BEAM");
     let scratch = tempfile::tempdir().expect("on-disk module digest scratch");
@@ -726,7 +726,7 @@ fn module_digest_query_matches_otp_structural_validation() {
 
 #[test]
 fn local_native_record_creation_requires_its_definition_before_loading() {
-    let otp = OtpInstallation::discover().expect("pinned OTP installation");
+    let otp = support::canonical_otp().expect("pinned OTP installation");
     otp.require_pinned_version().expect("workspace OTP pin");
     otp.require_canonical_beam().expect("canonical C BEAM");
     let scratch = tempfile::tempdir().expect("on-disk record loader scratch");

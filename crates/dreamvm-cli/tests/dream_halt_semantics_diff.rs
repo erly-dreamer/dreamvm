@@ -29,7 +29,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use dreamvm_test_toolchain::OtpInstallation;
 use support::{dream_bin, tempfile, tool_bin, toolchain_path};
 
 /// A process burning CPU when another process halts the VM must stop there.
@@ -181,44 +180,13 @@ impl Run {
 }
 
 fn required_otp_root() -> PathBuf {
-    let installation = if let Some(root) = std::env::var_os("DREAM_OTP_ROOT") {
-        OtpInstallation::from_root(root)
-    } else {
-        let erl = std::env::var_os("PATH")
-            .and_then(|path| {
-                std::env::split_paths(&path)
-                    .map(|directory| directory.join("erl"))
-                    .find(|candidate| candidate.is_file())
-            })
-            .unwrap_or_else(|| {
-                panic!(
-                    "halt-semantics coverage requires the mise.toml-pinned OTP \
-                     `erl` on PATH or a valid DREAM_OTP_ROOT; run `mise install`"
-                )
-            });
-        let mut command = Command::new(erl);
-        command
-            .args([
-                "-noshell",
-                "-eval",
-                "io:put_chars(code:root_dir()), halt().",
-            ])
-            .env_remove("ERL_FLAGS")
-            .env_remove("ERL_AFLAGS")
-            .env_remove("ERL_ZFLAGS")
-            .env("LANG", "C.UTF-8");
-        let discovery = run(command);
-        discovery.assert_success("OTP root discovery");
-        OtpInstallation::from_root(discovery.stdout.trim())
-    }
-    .unwrap_or_else(|error| {
-        panic!(
-            "halt-semantics coverage requires the mise.toml-pinned OTP \
-             installation; run `mise install` or set a valid DREAM_OTP_ROOT: \
-             {error}"
-        )
-    });
-    installation.root().to_path_buf()
+    let otp = support::canonical_otp().expect(
+        "halt-semantics coverage requires the mise.toml-pinned OTP `erl` on PATH or a \
+         valid DREAM_OTP_ROOT; run `mise install`",
+    );
+    otp.executable("epmd")
+        .unwrap_or_else(|error| panic!("invalid selected OTP installation: {error}"));
+    otp.root().to_path_buf()
 }
 
 fn run_otp(otp_root: &Path, script: &Path) -> Run {
