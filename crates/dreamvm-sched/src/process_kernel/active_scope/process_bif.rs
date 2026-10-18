@@ -256,27 +256,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 )
             }
             dreamvm_process::SelectedProcessFlag::MonitorNodes { enabled, options } => {
-                let has_refcount = self
+                let refcount = self
                     .process()
                     .flags
                     .monitor_nodes_refcounts
                     .iter()
-                    .any(|(candidate, _)| *candidate == options);
+                    .find_map(|(candidate, count)| (*candidate == options).then_some(*count));
+                let has_refcount = refcount.is_some();
                 let has_delivery = self.process().flags.monitor_nodes.contains(&options);
-                let prior = self
-                    .process()
-                    .flags
-                    .monitor_nodes_refcounts
-                    .iter()
-                    .find_map(|(candidate, count)| (*candidate == options).then_some(*count))
-                    .unwrap_or_else(|| {
-                        self.process()
-                            .flags
-                            .monitor_nodes
-                            .iter()
-                            .filter(|candidate| **candidate == options)
-                            .count()
-                    });
+                let prior = refcount.unwrap_or_else(|| {
+                    self.process()
+                        .flags
+                        .monitor_nodes
+                        .iter()
+                        .filter(|candidate| **candidate == options)
+                        .count()
+                });
                 if enabled {
                     self.process_mut()
                         .flags
