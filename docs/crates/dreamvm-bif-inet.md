@@ -58,9 +58,10 @@ FDOPEN. Successful queued progress retains that same event while the original
 accepted backlog remains. The existing send history lock serializes its zero
 frontier with new admission and withdraws only a Queued-purpose write wait.
 Native sendfile keeps a scoped Native-purpose receipt after acquiring the same
-writer mutex; ordinary cancellation cannot withdraw that event. Native
-retirement either releases it or transfers it to the existing queued backlog
-before writer serialization ends. No second output queue or byte count is
+writer mutex; ordinary cancellation cannot withdraw that event. Successful
+native partial progress retains the same event until that scoped retirement.
+Native retirement either releases it or transfers it to the existing queued
+backlog before writer serialization ends. No second output queue or byte count is
 introduced. Complete control and cross-role runtime qualification remain open.
 
 

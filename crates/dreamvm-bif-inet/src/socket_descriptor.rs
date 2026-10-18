@@ -858,7 +858,9 @@ impl ClassicSocket {
                     }
                 }
                 result => {
-                    if result.is_ok() && owner == WriteWaitOwner::Queued {
+                    if result.is_ok() {
+                        // Progress does not retire an output operation. Its
+                        // queued-zero or native-scope owner withdraws this wait.
                         state.write_wait = Some(wait);
                     }
                     return Poll::Ready(result);
