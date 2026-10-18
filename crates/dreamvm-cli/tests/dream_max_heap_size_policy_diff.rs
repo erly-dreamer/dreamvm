@@ -30,7 +30,10 @@ fn compare_entry(entry: &str, expected: &str) {
 
     let prerequisite = if matches!(
         entry,
-        "heap_reservation_edges" | "message_fit_send_first_boundaries" | "message_fit_boundaries"
+        "heap_reservation_edges"
+            | "message_fit_send_first_boundaries"
+            | "message_fit_strict_boundaries"
+            | "message_fit_boundaries"
     ) {
         // CP_SIZE and S_REDZONE vary with the OTP build. These boundaries pin
         // the selected native-stack JIT without frame pointers, not all builds.
@@ -231,5 +234,13 @@ fn prior_introspection_does_not_change_message_fit() {
     compare_entry(
         "message_fit_boundaries",
         "[{92,{3,40,0}},{93,{3,40,0}},{94,{3,0,40}},{95,{3,0,40}}]",
+    );
+}
+
+#[test]
+fn equal_free_space_keeps_the_message_fragmented() {
+    compare_entry(
+        "message_fit_strict_boundaries",
+        "[{91,{3,43,0}},{92,{3,0,43}},{93,{3,0,43}}]",
     );
 }
