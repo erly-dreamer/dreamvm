@@ -672,19 +672,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .as_ref()
                 .and_then(|ctx| ctx.term_context)
                 .ok_or(InterpError::MissingLexicalTermLender)?;
-            #[cfg(feature = "boolean-guard-single-lookup")]
-            let passed = with_lexical_operand(
-                src,
-                self.process,
-                self.cur_module.activated_module(),
-                terms,
-                |term| {
-                    term.is_boolean_atom()
-                        .map_err(|_| InterpError::MalformedLexicalOperand)
-                },
-            )?;
-
-            #[cfg(not(feature = "boolean-guard-single-lookup"))]
             let passed = with_lexical_operand(
                 src,
                 self.process,

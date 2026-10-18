@@ -13,16 +13,12 @@ binary-match-admission-consumer = []
 map-update-effective-operands-consumer = []
 # Private fixed-work real-BEAM workload for ordinary is_boolean dispatch.
 boolean-guard-short-circuit-consumer = []
-# Private single-projection candidate for the owning boolean-guard opcode.
-boolean-guard-single-lookup = []
 # Private fixed-work real-ETS consumer for selected match-spec And/Or evaluation.
 selected-call-trace-and-or-bench = []
 # Private owning-Harness consumer for the stacktrace-cap comparison.
 resident-stacktrace-capture-bench = []
 # Shared owning-Harness consumer for real closure term_to_binary work.
 selected-etf-fun-env-index-consumer = []
-# Private default-off capture selection candidate for real process-info consumers.
-selected-introspect-demand-capture = []
 # Private consumer wiring for the owning backend's scoped term component.
 # This admits no invocation without its exact ready sealed artifact.
 scoped-term-control-jit = []

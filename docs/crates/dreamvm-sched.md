@@ -51,13 +51,12 @@ fixture-created relationships and normal process-info signals on one or four
 same-VM scheduler homes. Its [fixed workload contract](../perf/experiments/process-info-selected-fields-2026-10-16.md)
 requires actual owner preparation, full result validation and physical original
 birth retirement; a ready identity message alone never releases query work.
-The same consumer also has a private F20 demand-capture comparison: four
-single-home rows issue 4096 real requests to a waiting BEAM target, selecting
-status, current stacktrace, backtrace, or both capture outputs. Its fixture
+The same consumer exercises these request-selected execution snapshots with
+four single-home rows and 4096 real requests per row. The requests select
+status, current stacktrace, backtrace, or both capture outputs. The fixture
 checks the retained eight-frame call chain and backtrace markers, and the
-owning-crate oracle checks that chain against pinned OTP. The direct Interp
-selector remains default-off; the consumer adds no facade feature or runtime
-observer.
+owning-crate oracle checks that chain against pinned OTP. The consumer adds no
+facade feature or runtime observer.
 
 A remote `process_flag/3` request changes save-calls state only under the
 original target signal owner. That owner reserves the replacement history
