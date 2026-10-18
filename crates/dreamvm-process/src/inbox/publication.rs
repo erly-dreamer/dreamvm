@@ -1241,6 +1241,13 @@ impl PrevalidatedResidentInboxPublication {
             ResidentStagedMessageSource::SameOwner(arrival) => Some(arrival.clone()),
             _ => None,
         };
+        if std::env::var_os("DREAM_HEAP_PLACEMENT_DIAGNOSTIC").is_some() {
+            eprintln!(
+                "HEAP_MESSAGE incoming={incoming_message_allocation:?} same_owner={} words={:?}",
+                same_owner_arrival.is_some(),
+                heap.collection_heap_words(),
+            );
+        }
         let retirement_incident = match source {
             ResidentStagedMessageSource::SameOwner(_) => {
                 if !matches!(token, ResidentInboxMsgToken::Nil)
