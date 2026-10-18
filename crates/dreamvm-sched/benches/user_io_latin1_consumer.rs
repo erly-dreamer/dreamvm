@@ -138,6 +138,7 @@ fn main() {
         let _runtime_context = runtime.enter();
 
         let (function_name, mode, chars, codepoints) = workload(&case);
+        let _lists_bif_link_anchor = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
         let mut scheduler =
             Scheduler::new(AtomTable::default(), BifTable::new()).expect("construct scheduler");
 
