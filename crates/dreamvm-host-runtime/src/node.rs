@@ -1222,14 +1222,14 @@ impl ProcessHandle {
     }
 
     fn belongs_to(&self, node: &Node) -> bool {
-        self.node.vm_scope_id() == node.vm_scope_id()
+        self.node == *node
     }
 
     pub(crate) fn into_link_witness(
         self,
         scope: &VmScopeId,
     ) -> Result<ProcessLinkWitness, SpawnError> {
-        if &self.node.vm_scope_id() == scope {
+        if self.node.eval.vm_identity_domain().same_vm(&scope.0) {
             self.link_witness
                 .map(Arc::unwrap_or_clone)
                 .ok_or(SpawnError::UnverifiedProcessHandle {
