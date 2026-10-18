@@ -480,7 +480,7 @@ pub(crate) fn prepare_selected_process_display_plan(
 }
 
 #[cfg(feature = "process-info-selected-fields")]
-fn selected_process_info_fields(
+pub(crate) fn selected_process_info_fields(
     parsed: &dreamvm_interp::SelectedIntrospectParsedRequest,
 ) -> dreamvm_process::SelectedProcessInfoFields {
     let mut fields = dreamvm_process::SelectedProcessInfoFields::default();
