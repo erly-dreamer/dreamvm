@@ -1715,10 +1715,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
                     )?;
                     Ok(Some(DistEvent::Exit {
                         to: normalized_to,
-                        from: exit_from
-                            .as_ref()
-                            .expect("exit sender classified above")
-                            .clone(),
+                        from: exit_from.expect("exit sender classified above"),
 
                         envelope,
                         link_exit: false, // EXIT2 semantics: direct, not link-propagated
@@ -1746,10 +1743,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
                     )?;
                     Ok(Some(DistEvent::RegExit {
                         name: name.as_str().to_owned(),
-                        from: exit_from
-                            .as_ref()
-                            .expect("exit sender classified above")
-                            .clone(),
+                        from: exit_from.expect("exit sender classified above"),
 
                         envelope,
                     }))
