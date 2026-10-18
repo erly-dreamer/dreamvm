@@ -1,0 +1,223 @@
+# 0063: Bound data operations the OTP way
+
+Status: Proposed
+Date: 2026-10-19
+
+Amends: ADR 0041 (relations do not yield; fenced continuations may retain
+execution words; external words name literal-area objects), ADR 0049 (the
+literal-origin vector is deleted; minor collection commits in place within B5;
+literal areas are a narrowed immutable attachment) and ADR 0061 (the
+quiet-receiver predicate excludes fenced heaps; same-owner direct copy maps
+literal slots). Clarifies: ADR 0058 (preserving old storage within B5).
+Production replacement follows ADRs 0048 and 0051.
+
+Relates to: ADR 0008 (differential testing), ADR 0009 and 0013 (unsafe
+posture), ADR 0060 (slot-scoped storage), ADR 0062 (native helpers and frame
+records), and the [S5 design](../design/s5-bounded-data-operations.md).
+
+## Context
+
+On the 2026-10-18 attribution the ETF row costs 15.3 times its historical
+instructions, 93 percent of the gap in rooted yielding data engines and the
+replacement collector:
+
+- Compound `=:=` past a 4,096-value inline bound runs a yielding engine that
+  re-admits every child as a root and memoizes in SipHash seen-sets: about
+  13.9k instructions per value against about 65 historically, and about 57K
+  reductions for an 8,000-element compare where OTP charges none. Every
+  ordering BIF yields unconditionally.
+- `term_to_binary` and `binary_to_term` root every intermediate through the
+  yielding root slab and allow collection between slices. OTP disables
+  collection while they are trapped and holds raw terms in its trap state.
+- A B5 minor collection replaces the whole allocation, enumerates every old
+  object as a root and copies old storage: 650 to 1,100 instructions per live
+  word against 84 to 125. Its heap-size arithmetic only grows, so
+  `process_info` heap fields differ from OTP after minor collections.
+- A module literal is copied into each process that uses it. A 20,000-entry
+  literal adds 514,604 words to `total_heap_size` and 128M instructions to
+  every full collection; OTP keeps literals outside the heap and skips them.
+- `length/1` and the other list and binary scans always yield, even on short
+  inputs.
+
+Reductions over-charged by yielding BIFs are fixed generically by a separate
+lane. This decision keeps OTP's reductions and changes what the engines are.
+
+## Decision
+
+### Relations decide in one pass
+
+Exact and equivalent equality, arithmetic and total term order, `min`, `max`
+and the internal map-key hash run as one non-yielding kernel over raw
+execution words under the slot's storage segment, with an explicit stack lent
+from the per-scheduler effect workspace. The kernel follows OTP's `eq()` and
+`erts_cmp_compound()`: word identity short-circuits shared subgraphs, there is
+no work bound, no root admission and no seen-set, and it charges no reductions
+beyond the instruction or BIF call itself. Map fields compare in each
+representation's canonical order; a flat map and a HAMT map of equal size, a
+pair OTP never meets, compare by keyed lookup. Stack exhaustion raises
+`system_limit` for that call.
+
+The bounded inline kernel, the comparison continuation, the relation purposes
+of the lexical semantic workspace and the resumable semantic pair are deleted.
+Generated code reaches the kernel through one appended helper.
+
+### Continuations that OTP fences run fenced
+
+A yielding BIF runs with its owner's heap fenced exactly when its OTP
+counterpart calls `erts_set_gc_state(p, 0)` before trapping: the
+`term_to_binary` and `binary_to_term` families, binary search and split,
+`binary_to_list`, the iolist family, `++` and `--`. Other traps keep rooted
+state, as their OTP counterparts keep term arguments.
+
+The fence is set when the continuation first yields and cleared when it
+completes, raises or is dropped. While it is set:
+
+- every mover refuses: collection, growth, moving installs and imports, and
+  tail appends by anyone but the continuation;
+- collection requests, purge scans and literal-copy requests are saved and
+  run when the fence lifts, in order, before the next instruction;
+- same-owner sends append to the receiver's lane instead of its heap, and the
+  signal service leaves message arrivals staged;
+- exit drops the continuation, which clears the fence, before cleanup.
+
+A fenced continuation's frames hold inert execution words and integer
+cursors. Only its BIF arguments are admitted as roots. Each resume checks one
+fence token and projects held words as children of the unmoved owner. Encode
+writes off heap. Decode builds its recipe off heap, claims its exact word and
+cold-slot count once (as fragment-placed young words when the young block
+lacks room, B5's analogue of OTP's heap-fragment preallocation), fills the
+claim in slices and publishes it with one descriptor store. Split reserves its
+parts once after its search.
+
+This amends ADR 0041's statement that a selected yielding continuation
+retains only scalar state and opaque root IDs: that remains the rule for
+unfenced continuations.
+
+### Short scans run inline first
+
+`length/1`, `lists:member/2`, `lists:reverse/2`, the `lists:key*` family,
+`++`, `--`, the binary search family and the iolist family walk inline within
+the process's remaining reductions times OTP's per-BIF rate, and create a
+continuation only past it, charging what OTP charges at each point. BIF calls
+gain access to the remaining reduction budget.
+
+### Minor collection commits in place
+
+B5 keeps its layout. A minor collection that the heap geometry admits
+reserves scheduler scratch for the fresh region, then commits without any
+fallible step: young survivors below the high-water mark are evacuated to the
+old section's tail, fresh survivors to scratch at their final offsets and then
+to the start of the young section, forwarded words are marked with
+heap-control words, and one descriptor store publishes the result. Old words,
+old start metadata and old cold slots are not read. Young cold slots stay in
+place: dead ones become vacant with an advanced slot generation and are
+reused before the next full collection. Full and hibernate collections keep
+the replacement path and its rollback law.
+
+The in-place section writer is one new audited primitive inside ADR 0049's B5
+module. It writes only under exclusive owner authority, within the checked
+section bounds, after every fallible step of the collection has succeeded. It
+carries ADR 0049's Miri, property, fault and density obligations. No other
+unsafe code is added.
+
+Heap sizes, collection kind, escalation, `fullsweep_after`, `max_heap_size`
+checks and collection reductions come from one model of OTP's
+`erl_gc.c` arithmetic over semantic occupancy, replacing the current young,
+old and max-heap limits. Physical capacity never feeds an observable number.
+`process_info` heap fields, `garbage_collection`, `garbage_collection_info`
+and GC trace info read that model.
+
+No old object may reference a young object. The design enumerates every
+mutation point; a new one must keep its target young or add a remembered
+entry in the same change.
+
+### Literals live in literal areas
+
+An activated module's immutable literal Fragment and its HAMT stores form one
+shared `LiteralArea`. A process that holds any of its literals owns one cold
+slot of a new descriptor kind holding the area's `Arc`, and a literal is an
+external word naming that slot and an object offset. Collection keeps the slot
+and never enters the area; heap accounting counts nothing for it.
+`erts_debug:same/2` identity follows from sharing the word. The B5 header's
+literal-origin vector is deleted and its field holds the young cold-slot list,
+so the header stays 56 bytes.
+
+This is a narrowed attachment: immutable, VM-owned and released only by purge.
+Slice 5c stays closed for mailbox and public values.
+
+Literals are shared or copied site by site as OTP does: shared in local and
+alias messages, `enif_send`-style sends and spawn arguments, through a literal
+entry in the carrier's external manifest; copied into ETS, persistent terms,
+ETF, distribution, `OwnedTerm` egress and Rust host replies. A literal entry is
+created only after checking the area's release epoch at the carrier's commit
+point; after release starts, the commit copies.
+
+Releasing an area copies first. Purge sets the release epoch and sends a
+copy-literals task to every process. A holder runs a major collection, copies
+every reachable literal object of the area into its heap with one forwarding
+table, and drops its slot; staged carriers copy into their own Fragment; a
+fenced holder defers. The area frees when its last `Arc` drops, so a missed
+holder costs memory and never reads freed storage. Persistent-term values use
+the same kind and release.
+
+### Evidence gates
+
+The implementation lands with:
+
+- counter laws on real fixtures: zero yielding slices, root admissions,
+  seen-set insertions and reductions per relation; zero collections and
+  growths while fenced; zero root-slab entries per encoded or decoded value;
+  zero continuations for in-budget scans; zero old words and old cold slots
+  visited per minor collection; zero heap words copied per literal use;
+- pinned-OTP differentials for `heap_size`, `total_heap_size`,
+  `garbage_collection`, `garbage_collection_info`, collection counts,
+  reductions and `context_switches` across minor, major, `fullsweep_after`,
+  `min_heap_size` and `max_heap_size` scripts; relation results and
+  reductions across every family, including mixed map representations; ETF,
+  split and scan reductions; literal heap exclusion, aliasing, message sharing
+  and purge with live holders;
+- property models: the relation kernel against a detached reference, the
+  fence against random deliveries, requests, exits and transfers, and the
+  collector against a fresh-copy oracle with forced collections after every
+  mutation-point operation and an unchanged hash of old storage after every
+  minor collection;
+- fault injection at every reservation and in every commit, and Miri over the
+  in-place writer, slot vacancy and reuse, and literal-area slots;
+- the interop checks of the structural-change compatibility analysis, with
+  literal-bearing payloads through native hosts, fibers and typed mailboxes;
+- 10K and 100K process density rows with the fence word and young cold list.
+
+## Consequences
+
+- Relations, codecs and collection cost what OTP's do. Projected ETF ratio
+  after S1 to S5 is 2.9 at the plan's removal fractions and 1.0 to 1.5 at the
+  mechanism floor; the parser falls to about 1.5 to 1.7. The laws, not these
+  projections, gate acceptance.
+- ETF reductions equal OTP's 4.02M for the 500-iteration row, and
+  `process_info` heap fields, collection counts and GC reductions follow
+  OTP's arithmetic. The open max-heap "failed Minor then refused Full" case and
+  the literal and persistent-term heap-size rows of the parity register close.
+- A relation on an enormous term no longer yields. Its latency equals OTP's.
+- A process that touches a large literal no longer carries a private copy.
+- Purge now has work to do before an old generation's literals are freed, and
+  copying is asynchronous, as in OTP.
+- `TermRef::exact_equal_bounded` leaves the hidden BIF-author surface.
+- One new audited primitive enters the B5 module. No new crate, layer edge,
+  feature or BEAM-visible extension.
+
+## Alternatives rejected
+
+- **A cheaper rooted engine.** A four times cheaper root admission and memo
+  still leaves `=:=` tens of times behind and keeps reductions OTP never
+  charges.
+- **Allowing collection between codec slices with cheaper roots.** OTP's
+  answer is the fence; any rooted design pays per value for a guarantee OTP
+  does not need.
+- **A separate old-space allocation.** B5 already has the old section; the
+  cost was replacement, not placement.
+- **Promoting every survivor.** It drops OTP's high-water aging and changes
+  observable GC information and cadence.
+- **A VM-global literal word space.** It needs a registry read on every
+  projection and lets a holder that release missed read a reused area.
+- **Copying literals into messages.** It diverges from OTP's receiver heap
+  sizes and costs a copy per send.

@@ -1,122 +1,1398 @@
 # S5: bounded data operations, the OTP way
 
-Status: Selected (outline; the full design and its ADR follow). Owned by the
-[performance recovery plan](../plans/otp-performance-gap-closure.md).
-Date: 2026-10-18. Builds on the [S2](s2-slot-scoped-storage-access.md) and
-[S4](s4-native-frames-and-links.md) designs.
+Status: design for [ADR 0063](../decisions/0063-bounded-data-operations.md)
+(Proposed). Date: 2026-10-19. Owned by the
+[performance recovery plan](../plans/otp-performance-gap-closure.md). Builds on
+the [S2](s2-slot-scoped-storage-access.md) storage contract
+([ADR 0060](../decisions/0060-slot-scoped-storage-access.md)), the
+[S3](s3-effects-commit-in-place.md) effect workspace and quiet-receiver law
+([ADR 0061](../decisions/0061-commit-bounded-effects-in-place.md)) and the
+[S4](s4-native-frames-and-links.md) native stack segment and helper table
+([ADR 0062](../decisions/0062-native-stack-links-and-helpers.md)).
 
 ## Outcome
 
-Relations, codecs and short scans cost what OTP's do: equality and term order
-decide inside one segment without yielding or charging reductions; codec
-continuations hold raw positions while the owning process's heap is fenced
-against movement; short `length/1`, `binary:split` and `binary:matches` finish
-inline within the budget; a minor collection promotes into old storage and
-never rescans it; module literals live in an immutable range that collection
-skips and heap accounting excludes.
+Relations, codecs, short scans, collection and literals cost what OTP's do,
+with OTP's observable results:
 
-Targets (2026-10-18 attribution): ETF 398.6M to under 80M instructions per
-iteration (historical 26.0M) and reductions equal to OTP's (618.8M to 4.0M for
-the run); `=:=` on a 2,000-element list from about 28k to about 130
-instructions per element; minor collection proportional to young survivors.
+1. **Relations do not yield.** `=:=`, `==`, `/=`, `=/=`, term order, `min`,
+   `max`, `erlang:compare/2` style total order and map-key lookup decide in one
+   pass over raw words under the slot's S2 segment, with an explicit stack in
+   the per-scheduler workspace, no work bound, no root admission, no seen-set
+   and no reductions beyond the instruction or BIF call itself. This is OTP's
+   `eq()` and `erts_cmp_compound()` (`erts/emulator/beam/utils.c:1125`,
+   `:1658`).
+2. **Codec continuations hold raw words under a movement fence.** Every
+   yielding BIF that OTP runs with `erts_set_gc_state(p, 0)` runs fenced:
+   nothing moves the owner's heap until it completes, so its frames hold inert
+   execution words and integer cursors instead of root-slab IDs.
+3. **Short scans finish inline.** `length/1`, `lists:member/2`,
+   `lists:reverse/2`, the `lists:key*` family, `++`, `--`, `binary:split`,
+   `binary:match(es)` and the iolist family complete in the calling instruction
+   when the input fits the process's remaining reductions times OTP's rate, and
+   trap only past it.
+4. **A minor collection preserves old storage.** Young survivors below the
+   high-water mark are promoted into the old section of the same B5
+   allocation, fresh survivors return to the start of the young section, and
+   nothing in old storage is read, copied or rewritten. Heap sizes, GC counts
+   and GC reductions follow one model of OTP's `erl_gc.c` arithmetic.
+5. **Module literals live in literal areas.** A literal is a word into an
+   immutable, shared Fragment named by a per-process descriptor slot.
+   Collection keeps the slot and never enters the area; heap accounting
+   excludes it; local messages and spawn arguments share it; purge copies
+   referenced literals into their holders before the area is released.
 
-## Parts
+Targets, 2026-10-18 attribution, instructions:u per op unless noted:
 
-### A. Non-yielding relations
+| Row or probe | Historical | Tip | S5 target |
+| --- | ---: | ---: | ---: |
+| ETF iteration | 26.0M | 398.6M | 25M to 40M; law-gated, see section 10 |
+| ETF reductions, 500 iterations | 5.55M | 618.8M | OTP's 4.02M exactly |
+| `=:=` on a 2,000-element list, per element | 130 to 135 | 27.7k to 28.5k | under 270 |
+| `term_to_binary`, list of smalls, per element | 263 to 287 | 2,783 to 2,849 | under 400 |
+| `binary:split` part build, per part | about 1k | about 17k | under 150 |
+| forced GC holding a 20,000-entry module literal | 12K | 128M | under 20K |
+| `total_heap_size`, process holding that literal | 233 | 514,837 | 233 (OTP) |
+| minor collection | 84 to 125 per live word, O(old) enumeration | 650 to 1,100 per live word | under 100 per live young word, zero old words visited |
+| `length/1` of a short list (`ddp` cons probe) | inline | 1,015 per call | under 60 |
 
-`=:=`, `==`, term order and the map-key relation walk raw words with an
-explicit stack under the S2 segment, as OTP's `eq()` and `erts_cmp()`
-(`erts/emulator/beam/utils.c`) do: no work bound, no root admission per child,
-no seen-set hashing, no reductions. The rooted relation engine
-(`ComparisonContinuation`, `crates/dreamvm-bif-erlang/src/cmp.rs:139`, through
-`owner_map_semantic.rs:2251`) leaves the comparison path. Map operations that
-must stay resumable keep their own bounded engine, but share the raw kernel.
-The stack lives in the S3 per-scheduler workspace.
+## 1. What bounded data work costs today
 
-### B. Fenced codec continuations
+### 1.1 Relations
 
-`term_to_binary` and `binary_to_term` keep their slices and their OTP
-reduction factors, but a live continuation fences movement of its owner, as
-OTP's `erts_set_gc_state(BIF_P, 0)` does (`erts/emulator/beam/external.c`).
-Encode writes off-heap, so it never grows the heap. Decode sizes first and
-reserves once before it starts writing. While fenced, nothing moves the
-heap: no collection, no growth, no inbox import into the heap (arrivals stay
-in their Fragment or ingress), and `erlang:garbage_collect/1,2` requests are
-answered after the fence lifts. An exit drops the continuation. Frames become
-raw words on an explicit stack; the 136-byte frame moves and the per-value
-owner re-entry go.
+Compound `erlang:'=:='/2` first tries `exact_equal_bounded`
+(`crates/dreamvm-term/src/execution_word/region_set/storage/inline_exact.rs:91-116`),
+a non-yielding kernel bounded by `INLINE_EXACT_WORK = 4096` visited values and
+an `INLINE_EQUALITY_STACK` of 64 pending objects
+(`crates/dreamvm-term/src/execution_word/persistent_map_store/semantic_kernel.rs:456`,
+`:459`, `:552-629`). Past either bound the attempt is discarded and the BIF
+returns `YieldingBifStart` (`crates/dreamvm-bif-erlang/src/cmp.rs:274-294`).
+`ComparisonContinuation` (`cmp.rs:139-191`) then advances
+`context.advance_semantic_pair` in slices of `COMPARISON_WORK_PER_SLICE = 64`
+(`cmp.rs:25`), through the scheduler's `RunningYieldingSemanticPairAccess`
+(`crates/dreamvm-sched/src/process_kernel/yielding.rs:121-210`, `:2060`) into
+the map-update candidate engine
+(`storage/owner_map_semantic.rs:2251`), which re-admits each distinct child as
+a resident root and calls `start_or_resume_lexical_semantic_sources_inner`
+(`storage/lexical_semantic.rs:2824`). That call revalidates VM, domain and
+publication identity and inserts into SipHash seen-sets. Every other relation
+BIF (`<`, `>`, `=<`, `>=`, `max`, `min`, total order) always yields
+(`cmp.rs:350-412`), even on two small integers.
 
-### C. Inline short scans
+The interpreter's `is_eq_exact` and friends take the same route: an immediate
+probe, the bounded inline kernel (`crates/dreamvm-interp/src/resident/lexical.rs:1405-1440`),
+then the resumable lexical workspace, which charges its work units to `fcalls`
+(`lexical.rs:2383-2386`) and exits the slot with `LexicalSemanticService`.
 
-`binary:split`, `binary:matches` and similar BIFs complete inline when the
-input fits the remaining budget and trap only past it, building parts directly
-under the segment instead of through a term plan per part.
+Measured (data deep-dive, section 2.4): 1,709 instructions per element on the
+inline path at N=1,000 and 27.7k to 28.5k per element on the rooted engine at
+N>=2,000, against 130 to 135 historically. 2.16 to 2.26 lexical-source calls
+per list element at about 12.4k instructions each. The ETF row spends 273.3M of
+its 400M per iteration in `=:=`, and the rooted engine charges about 57K
+reductions for an 8,000-element compare where OTP charges none.
 
-### D. Preserving minor collection
+OTP: `seqeq_2` is `CMP_EQ` (`erts/emulator/beam/erl_bif_op.c:118-121`), and
+`eq()` is a loop over raw `Eterm`s with a `WSTACK` and an `is_same` pointer
+short-circuit (`utils.c:1125-1531`). It never yields, allocates only its
+stack, holds no seen-set and charges nothing.
 
-Young survivors are promoted into old storage in place; old storage is not
-rescanned or recopied by a minor collection. BEAM immutability means there are
-no old-to-young edges outside named mutation points; the design enumerates
-DREAM's (writable binary append, match-context cursors, cold-slot and
-record-byte reuse, and any destructive update the compiler emits on fresh
-tuples) and either proves each stays young or records it. Promotion and
-`fullsweep_after` follow OTP, which also fixes today's non-promotion
-divergence in `heap_size`. Whether old storage fits as a B5 section with
-header-described capacity, or needs a separate allocation, is the design's
-first question; ADR 0058 already directs trying B5 first.
+### 1.2 Codecs and other yielding data BIFs
 
-### E. Literal range
+`term_to_binary` runs `SelectedEtfContinuation` (`crates/dreamvm-bif-erlang/src/term_to_binary.rs:114-130`)
+in slices of 256 work units (`:57`). Its frames are a 136-byte enum
+(`:217-293`) whose every term position is a `YieldingRootId` into the
+process-owned `ResidentYieldingRootSlab`
+(`crates/dreamvm-process/src/yielding_roots.rs:33-44`), and every value is
+classified by re-entering the owner (`etf_term_class`, sched `yielding.rs:2236`).
+memcpy of those frames is 19.8M instructions per encode; 264 resumes per
+encode. Decode builds a `SelectedEtfTermBuildRecipe` off heap, then installs it
+in bounded chunks through the yielding destination
+(`sched yielding.rs:412-560`), admitting roots and collecting between chunks.
 
-An activated literal is a word into a qualified immutable range named by a
-B5 descriptor kind. Collection traces through it without copying; heap
-accounting excludes it, matching OTP (`erts_is_literal` in `erl_gc.c`). Purge
-copies referenced literals into every holder before the range is released, as
-OTP's literal area collector does (`beam_bif_load.c`). Same-owner message copy
-keeps literal words shared, which removes the literal-origin Fragment sidecar
-case from S3's detached path.
+Between slices the run loop keeps resuming the continuation inside the slot
+(`crates/dreamvm-sched/src/run_loop/mod.rs:7402-7449`), but a pending signal
+parks it for the signal service (`:7390-7400`), and slot-boundary collection
+and post-dispatch GC seats (`:6829-6880`) may collect a process whose
+continuation is still live. The encode-only row runs 101 collections against
+4 historically: they occur between encode slices.
 
-## Invariants
+OTP: `term_to_binary_1` disables GC before its first trap
+(`erts/emulator/beam/external.c:1444-1456`) and re-enables it when done
+(`:1419-1438`); `binary_to_term_int` does the same from its first trap
+(`:2117-2122`) to completion (`:2062-2065`, `:2102-2105`), sizes the result
+first (`B2TSize`, `:2023-2030`) and preallocates once
+(`erts_factory_proc_prealloc_init`, `:2042`). Its trap state holds raw
+`Eterm`s in a magic binary.
 
-| # | Invariant | Holds today? |
+### 1.3 Collection
+
+B5 already has a separate old section with its own header-described capacity
+(`CanonicalDescriptor` `old_len`, `old_capacity`,
+`crates/dreamvm-term/src/execution_word/region_set/storage.rs:1866-1878`), a
+high-water mark (`young_survivor_words`, same struct), and per-slot cold ages
+(`HeapObjectAge::{Fresh, Survivor, Old}`, `storage.rs:1802-1832`). Minor mode
+does promote: survivors below the high-water mark go to old, fresh survivors
+stay young (`B5CollectionPlan::prepare`, `storage/collection.rs:1135-1149`,
+`:1300-1316`). What it does not do is preserve anything:
+
+- every collection, minor included, builds a replacement allocation and
+  copies every live word into it (`finish_stopped_collection_trace`,
+  `collection.rs:584-740`, `begin_stopped_replacement` at `:639`);
+- minor mode pushes every old object as an extra root
+  (`collection.rs:452-466`) and marks implicit old cold reachability
+  (`extend_implicit_old_cold_reachability`, `:865`), so its cost includes an
+  O(old) enumeration and an O(old) copy;
+- every live word is re-validated, its object extent re-parsed
+  (`direct_object_end`, `:1469`) and the candidate re-traced after the copy
+  (`:690-697`).
+
+Forced-collection probes measure 650 to 1,100 instructions per live word
+against 84 to 125 historically (data deep-dive, S6). Decode-only spends 65
+percent of its gap in GC: 273 collections on both sides, 7.1 times the
+instructions per collection.
+
+The policy numbers are already separate from physical storage:
+`process_info(heap_size)` is `young_limit` and `total_heap_size` is
+`young_limit + old_limit` (`crates/dreamvm-process/src/process.rs:1518-1530`,
+`crates/dreamvm-gc/src/heap.rs:1010-1027`). They do not follow OTP after a
+minor collection: `size_limits_after_minor` only grows the young limit
+(`crates/dreamvm-gc/src/heap/sizing.rs:478-494`), while OTP sizes the new young
+heap from use and shrinks it when it is mostly empty (`erl_gc.c:1462-1524`).
+`old_full` (`heap.rs:962-964`) is not OTP's minor-to-major test, which compares
+the mature size with the free old space and the old binary heap
+(`erl_gc.c:1455-1457`). A parallel set of max-heap limits
+(`max_heap_limits`, `heap.rs:349`; `MaxHeapSizeLimits`, `heap/sizing.rs:256`) tracks OTP's geometry separately for
+`max_heap_size`. The `gcm` probe reports `heap_size == total_heap_size` after
+forced minors where OTP reports a 233-word young heap.
+
+### 1.4 Literals
+
+The first use of a module literal copies it into the process heap
+(`RegionSetOwner::try_reuse_activated_module_literals`,
+`storage/owner_import.rs:872-960`; gc `heap/scope_install.rs:143`). Physical
+aliasing of repeated fetches is preserved by a weak origin vector in the B5
+header (`B5Header::literal_origins`, `storage.rs:1940-1956`, ADR 0049
+"Qualified literal identity metadata"). Holding a 20,000-entry literal grows
+`total_heap_size` from 233 to 514,837 words, costs 1.0 to 1.5G instructions
+once, and every full collection then traces it: 128M per forced GC against
+12K historically. Each literal operand use pays the stateless-BIF install path,
+about 12K instructions and 6 allocations (30.7K against 968 per element in the
+literal-operand probe).
+
+Purge needs no literal handling today because no process word names literal
+storage: `erts_internal:wait_release_literal_area_switch/1` returns `ok`
+(`crates/dreamvm-bif-erlang/src/erts_internal.rs:1787-1825`), DREAM runs no
+`erts_literal_area_collector`, and `code:purge/1` is intercepted into the
+per-process `check_process_code` orchestrator
+(`crates/dreamvm-interp/src/lib.rs:14735-14770`).
+
+OTP keeps literals outside every process heap (`erts_is_literal` tests
+throughout `erl_gc.c`), shares them in local messages, `enif_send`, alias
+messages and spawn arguments (`size_object_litopt` at
+`erl_message.c:771`, `erl_nif.c:971`, `erl_proc_sig_queue.c:2171`,
+`erl_process.c:12546`), copies them into ETS (`db_store_term`, `erl_db_util.c:3559-3600`) and
+into its own area for `persistent_term`, and releases an area only after every
+process has copied what it holds (`beam_bif_load.c:1465-1520`;
+`erts_garbage_collect_literals`, `erl_gc.c:1104-1200`; `handle_cla`,
+`erl_proc_sig_queue.c:8114-8300`).
+
+### 1.5 Short scans
+
+`length/1` always returns `YieldingBifStart`
+(`crates/dreamvm-bif-erlang/src/stdlib.rs:244-273`) and sizes each slice from
+the full 4,000-reduction budget because "a continuation cannot see `fcalls`"
+(`:258-266`). `lists:member/2`, `lists:keyfind/3` and `lists:reverse/2` do the
+same (`crates/dreamvm-bif-lists/src/search.rs:34-51`, `:171-187`,
+`construction.rs:18-38`), as do `iolist_to_binary`, `iolist_size` and
+`iolist_to_iovec` (`stdlib.rs:6710-6752`) and `binary:split`
+(`binary_mod.rs:777-822`). `binary:split` builds each part through
+`prepend_binary_part` and `install_term_plan` (sched `yielding.rs:2464`,
+`:3277`), 64 parts per slice (`binary_mod.rs:672`), about 17K instructions per
+part.
+
+OTP walks inline within `ERTS_BIF_REDS_LEFT(p) * rate` and traps only past it:
+`length/1` at 16 cells per reduction (`erl_bif_guard.c:270-313`),
+`lists:member/2` at 16 (`erl_bif_lists.c:1108-1141`), the key family at
+`10 * CONTEXT_REDS` (`:1304-1361`), `lists:reverse/2` at `CELLS_PER_RED`, and
+the binary search family at its loop factor (`erl_bif_binary.c:1470-1535`).
+`do_split_global_result` allocates every part in one `HAlloc`.
+
+### 1.6 Corrections to the outline and the plan
+
+- **Promotion exists.** The outline and the attribution say nothing is
+  promoted. Minor mode promotes below-high-water survivors
+  (`collection.rs:1135-1149`). The cost is replacement and O(old) work, and the
+  observable divergence comes from the policy arithmetic (1.3), not from a
+  missing promotion.
+- **B5 already has the old section.** The outline's first question (a B5
+  section with header-described capacity, or a separate allocation) is
+  answered by the existing layout. What is missing is an in-place commit.
+- **Resident flat maps are not limited to 32 pairs.** The 66-entry maps of the
+  [inline map query record](../perf/runs/inline-map-query-2026-10-18.md) are
+  `ResidentFlatMap` descriptors, so a flat map and a HAMT map of the same size
+  and contents can meet in one relation. OTP never sees that pair. Part A
+  handles it explicitly.
+- **File fence.** The plan names `dreamvm-sched` `process_kernel/kernel/yielding.rs`;
+  the file is `crates/dreamvm-sched/src/process_kernel/yielding.rs`.
+- **`dreamvm-gc` `heap/sizing.rs` and `heap.rs`** are S2-fenced for commit 2's
+  mechanical `owner()`/`owner_mut()` change. S5's geometry commit follows it.
+
+## 2. Invariants
+
+| # | Invariant | Evidence | Holds today? | Needs |
+| --- | --- | --- | --- | --- |
+| R1 | Everything a relation reads is immutable while it reads: process direct and cold objects, activated literal Fragments, persistent map stores, binary windows. | Process storage moves or mutates only through `&mut RegionSetOwner` (S2 J1). Literal state is immutable after activation (`ActivatedModuleLiteralState`, `crates/dreamvm-term/src/execution_word/term_domain/module_literal.rs:192-200`). HAMT stores and semantic forests are `Arc`-shared and persistent (`HamtDescriptor`, `storage.rs:982-1000`). A writable binary's published window stays fixed while later epochs append past it (`ResidentBinaryLeaseDescriptor`, `storage.rs:694-706`). | Yes | S2 segment for the borrow |
+| R2 | A relation allocates nothing in the heap and runs inside one segment borrow. | The kernel is a function of `&RegionSetSegment` and `&mut RelationStack`; the borrow checker ends it before any `owner_mut` (S2 4.1). | By construction | S2 commit 2 |
+| R3 | Map field order is canonical per representation. Production flat maps are canonical at build; HAMT iteration order is a function of the key set. | `FlatMapPhysicalOrder::RetainedLifecycleOrder` is test-only (`storage.rs:869-877`). The HAMT preserves OTP iteration and collision order (ADR 0049, "Every valid BEAM graph remains admissible"). | Yes | Property test 8.3 |
+| R4 | Terms are acyclic. | Construction writes only words that already exist (S2 J6). `update_record` copies (`crates/dreamvm-interp/src/dispatch/records.rs:755-761`); no in-place tuple update exists. | Yes | Debug assertion, property test |
+| R5 | OTP relations charge no reductions beyond the instruction or BIF call. | `CMP_EQ` and `eq()` touch no `FCALLS` (`erl_bif_op.c:118`, `utils.c:1125`). | No: compound paths charge engine work | Part A |
+| F1 | Storage moves only through a named set of mover entry points. | Growth and collection replace the handle under `&mut self` (`collection.rs:222-294`); moving installs do likewise (S2 J1). Each is reached from a `ProcessTermScope` method in gc `heap/collection.rs`, `scope_install.rs` or `scope_build.rs`. | Yes | Part B adds one check per entry point |
+| F2 | A trapped process mutates its own heap only through its continuation. | One lease per slot (S1 I1). Other writers are deliveries, drains, GC requests, purge scans and owner transfer, each of which runs through the owner's scope or signal service (S2 section 8). | Yes | Part B refusal rules |
+| F3 | OTP never moves a GC-disabled heap. | GC delayed: `erl_gc.c:751`; on-heap delivery refused: `erl_message.c:638-650`; GC system tasks saved: `erl_process.c:10827-10835`; CPC and CLA deferred: `beam_bif_load.c:1018`, `:1136`; re-enabled before exit cleanup: `erl_process.c:14392`. | OTP fact | Part B mirrors it |
+| G1 | No old object references a young object, outside enumerated mutation points. | Immutable construction (R4); mutation points in section 3.4.5. | To prove per point | Part D, property test 8.4 |
+| G2 | `young_survivor_words` is OTP's `HIGH_WATER`. | Promotion boundary (`collection.rs:1150-1167`); post-collection value (`:1316-1319`); OTP `minor_collection` uses `high_water - mature` (`erl_gc.c:1371-1397`). | Yes | Nothing |
+| G3 | Heap sizes, GC counts and GC reductions are policy arithmetic, independent of physical capacity. | `process_info` reads `young_limit`/`old_limit`, not B5 capacity (`process.rs:1518-1530`). | Yes, but not OTP's arithmetic | Part D geometry |
+| G4 | Collection sees every root. | `gc_root_authorities` destructures `ProcessImpl` (S4 N3); stopped collection consumes the complete root inventory (ADR 0049). | Yes | S4 commit 4 for native records |
+| L1 | A literal area is immutable for its whole lifetime and owned by its activation. | `ActivatedModuleLiteralCohort` is `Arc`-backed and VM-qualified (`module_literal.rs:165-200`); single segment (`FRAGMENT_SEGMENT`, `:55`). | Yes | Nothing |
+| L2 | Repeated fetches of one literal are physically identical, before and after collection. | ADR 0049 literal identity; `map_ops_test` uses pinned OTP's `erts_debug:same/2`. | Yes, via origin metadata | Part E keeps it by sharing |
+| L3 | Every holder of a literal edge is a process owner or a same-VM carrier whose commit is ordered with release. | [Persistent-term release contracts](../crates/dreamvm-persistent-term.md#global-value-lifetime): the commit predicate runs under the ingress mutex or owner-local loan. | No holders yet | Part E |
+| P1 | OTP inline prefixes are pure functions of the input and `ERTS_BIF_REDS_LEFT`. | Section 1.5 citations. | No: DREAM always yields | Part C |
+
+## 3. Design
+
+### 3.1 Part A: one non-yielding relation kernel
+
+#### 3.1.1 Scope
+
+One kernel, `RelationKernel`, decides every BEAM relation on resident words:
+
+| Relation | OTP | Callers |
 | --- | --- | --- |
-| D1 | A relation runs inside one segment with no movement. | Needs S2. |
-| D2 | A fenced owner does not move until the fence lifts. | Needs B's growth and inbox rules; B5 growth is a move. |
-| D3 | No old-to-young edge exists outside enumerated mutation points. | To be proved per mutation point (part D). |
-| D4 | Every holder of a literal word is visible to purge. | Needs the holder inventory below. |
-| D5 | Collection roots include S4's in-slot native frame records. | Needs S4b. |
+| exact equality | `eq()` | `=:=`, `=/=`, `is_eq_exact`, `is_ne_exact`, `select_val` on compound literals, `lists:member/2`, key BIFs with exact keys, match specs, map key equality |
+| equivalent equality | `erts_cmp(.., 0, 1)` | `==`, `/=`, `is_eq`, `is_ne`, `lists:keyfind/3` (uses `==` on keys) |
+| arithmetic order | `erts_cmp(.., 0, 0)` | `<`, `>`, `=<`, `>=`, `max/2`, `min/2`, `is_lt`, `is_ge`, `lists:sort` paths in BIFs |
+| total order | `erts_cmp(.., 1, 0)` | map key order in `maps:from_list`, `maps:keys` sorting, term printer ordering |
+| internal key hash | `make_internal_hash` | map lookup, `get_map_elements`, `has_map_fields`, `maps:get/is_key/find` |
 
-## ADRs
+It is a function, not a continuation:
 
-A new ADR amending ADR 0041 (a suspended continuation may retain raw words
-while its owner's movement is fenced; relations do not yield) and ADR 0049
-(the literal-origin vector becomes an immutable skip range; preserving minor
-collection inside B5, or a split old space if B5 cannot hold it, with its own
-provenance, relocation, failure, accounting and density evidence). The
-reduction factors are a parity fix, not an ADR change.
+```rust
+// dreamvm-term, region_set/storage/relation.rs (#![forbid(unsafe_code)])
+pub(crate) fn relate(
+    segment: &RegionSetSegment<'_>,
+    stack: &mut RelationStack,
+    left: ExecutionWord,
+    right: ExecutionWord,
+    relation: Relation,
+) -> Result<RelationAnswer, RelationRejection>;
 
-## Interop
+pub(crate) fn key_hash(
+    segment: &RegionSetSegment<'_>,
+    stack: &mut RelationStack,
+    key: ExecutionWord,
+) -> Result<u32, RelationRejection>;
+```
 
-See the [interop compatibility analysis](structural-change-interop-compatibility.md),
-section S5. The preserving collector roots Rust parent records, the native
-mailbox detach session's partial owners and S4's native frame records; literal
-purge scans inbox Fragments, parked parents and persistent terms; `OwnedTerm`
-values never name the literal range. Rust-side `Decode` and distribution
-encoding are unaffected.
+`RelationAnswer` is `Equal(bool)` or `Order(Ordering)`. `RelationRejection`
+is `Malformed` (a storage rejection, today's `OwnerStorageMalformed`) or
+`StackExhausted` (allocation failure while growing the stack).
 
-## Risk
+#### 3.1.2 Sources and decode
 
-High for D (a missed old-to-young edge is a dangling word after collection)
-and E (purge must find every holder). Medium for A and B: their correctness
-rests on S2's borrow discipline, and the latency they give up matches OTP's
-own choice. Mitigations: a collection property model with forced minor and
-major collections after every mutation-point operation, a fresh-copy oracle,
-Miri over promotion, and pinned-OTP differentials on `process_info` heap and
-GC keys, `erts_debug:same/2` literal aliasing, purge with live literal holders,
-and large-term `=:=` and codec rows.
+The kernel walks `ExecutionWord`s only. One private `classify(word)` under the
+segment returns a node:
 
-## Expected gain
+```text
+Small | Atom | Nil                       immediate, compared by bits
+Cons { head, tail }                      direct cons, or literal-area cons
+Tuple { arity, fields }                  direct tuple, or literal-area tuple
+Binary { window }                        byte and bit window, any backing
+Float(bits) | BigInt { sign, limbs }     cold descriptors or literal-area objects
+Pid | Port | Ref | MagicRef              identity descriptors (local internal identity;
+                                         wire identity fetched lazily, S2 J7)
+Fun { header, env }                      fun descriptor, children as words
+FlatMap { pairs }                        canonical key/value children
+Hamt { store }                           immutable store plus resident origin overlay
+NativeRecord { header, fields }
+```
 
-ETF 11.8 to about 2.9 (instruction ratio after S1 to S4), parser 2.00 to about
-1.70, gen_server 2.01 to about 1.86, and boot through cheaper literal
-activation. Literal-heavy code and many processes touching a large literal
-gain memory as well as time.
+Direct objects are read through the same `LiveB5Source` accessors the
+collector uses (`direct_root_word`, `start`, `record_pointer`), with the S2
+child rule: range test in release, exact start as a debug assertion. A literal
+word (Part E) is an external word naming a literal-area slot; its children are
+returned as words of the same slot (`External(slot, child_offset)`) or as
+immediates, so the kernel never sees a second word encoding. `is_same` is word
+equality within one segment, exactly OTP's pointer test, and it short-circuits
+shared subgraphs and repeated literal edges.
+
+Nothing in the kernel projects a `RegionSetTermRef`, builds a
+`LiveRegionSemanticSource`, reads wire identity for a non-identity node, or
+touches an atomic.
+
+#### 3.1.3 Algorithm
+
+The structure is OTP's, transcribed:
+
+- **Equality.** `tailrecur`/`term_array`/`pop_next` of `eq()`: a cons chain is
+  followed in a loop, pushing the tail pair only when the heads differ by word;
+  tuples and flat maps push one `TermArray { left, right, index, len }` frame
+  for the remainder instead of one frame per field (`utils.c:1486-1529`).
+  `==` differs only at numeric leaves (`scalar_equal_with`,
+  `semantic_kernel.rs:103-138`, is reused).
+- **Order.** `erts_cmp_compound`'s operation stack (`utils.c:1658-2600`),
+  including the flat-map atom-key phase (`compare_flatmap_atom_keys`,
+  `:1536`) and the two-phase hashmap minimum-key search
+  (`HASHMAP_PHASE1_*`/`PHASE2_*`). DREAM's flat maps are term-sorted
+  (`term_to_binary.rs` module comment), so the flat phase compares positionally.
+- **Maps.** Equal size is checked first. Flat against flat: positional over
+  keys, then values. HAMT against HAMT: positional in iteration order (R3).
+  Flat against HAMT of equal size, which OTP never meets: for each flat key in
+  order, look it up in the HAMT with `key_hash` and the exact kernel, compare
+  values with the requested relation; any miss is unequal. For order, a
+  mixed or HAMT pair materializes a sorted key index in the workspace
+  (`RelationStack::keys`) and then compares as two sorted sequences. Map keys
+  always compare exactly (OTP; `semantic_kernel.rs:409-414` already does).
+- **Hash.** `make_internal_hash` over the same nodes, with the existing
+  portable hash constants and the existing atom and integer rules. A map key
+  lookup is `key_hash` plus HAMT descent plus exact equality: no slice, no
+  bound.
+- **No memo.** There is no seen-set. Two independently built DAGs with heavy
+  internal sharing cost what they cost in OTP. Word identity catches every
+  shared subgraph within one heap.
+
+#### 3.1.4 Stack and workspace
+
+`RelationStack` is part of the S3 per-scheduler `EffectWorkspace`: a `Vec` of
+16-byte frames and a key-index `Vec`, filled fallibly at slot entry with 256
+frames, grown with `try_reserve` on demand, and trimmed at slot end above
+64 KiB (reversible policy, ADR 0051). A process-BIF call, a native helper and
+the interpreter all borrow the same stack because one slot runs one relation
+at a time. Growth failure returns `StackExhausted`; the caller raises the
+process's `system_limit` the way OTP's allocator failure would end the
+operation, and no partial state exists to unwind.
+
+#### 3.1.5 Reductions
+
+The kernel charges nothing. `=:=` as an instruction charges what the
+instruction charges today for immediates (nothing, `lexical.rs:1495-1500`);
+as a BIF call it charges the BIF call's one reduction, which the scalar path
+already does (`cmp.rs:276-281`). The compound path changes from engine work
+units to exactly that. `lists:member/2`, the key family and the map BIFs
+keep OTP's per-cell or per-entry rates (Part C); their element comparisons
+add nothing.
+
+#### 3.1.6 What is cut over and deleted
+
+- `cmp.rs`: every relation BIF becomes a direct call. `ComparisonSeed`,
+  `ComparisonContinuation`, `ComparisonTerminal`, `bounded_equality`,
+  `bounded_compound_exact_equality` and `COMPARISON_WORK_PER_SLICE` are
+  deleted.
+- `inline_exact.rs`: `exact_equal_bounded`, `exact_equal_activated_bounded`
+  and the bounded map query become unbounded kernel calls;
+  `RegionSetInlineMapQuery::Undecided` is deleted.
+- `semantic_kernel.rs`: `semantic_values_equal_bounded`, `InlineWork`,
+  `INLINE_EXACT_WORK`, `INLINE_EQUALITY_STACK` and the inline hash frames are
+  deleted. `semantic_equal_using_budget` and its SipHash seen-set stay only for
+  detached Store-to-Store comparisons that do not involve a process heap
+  (persistent-term `put_new` equality and ETS key equality, both off-heap),
+  and are reimplemented over the same OTP algorithm without the memo in a
+  follow-on owned by those crates.
+- interp `lexical.rs`: `inline_exact_equality`, the relation purposes of the
+  lexical semantic workspace (`ExactEquality`, `EquivalentEquality`,
+  `ArithmeticOrder`, `TotalOrder`, `ExactHash`, `MapMembership`,
+  `GetMapElements`), their barrier, `LexicalSemanticService` exits and
+  `charge_lexical_semantic_work` for relations. The workspace keeps only the
+  map-update settlement purposes, which are not relations.
+- `dreamvm-error` `YieldingResumeContext::advance_semantic_pair` and every
+  implementation (sched `yielding.rs:2060-2097`, the message-trace primitive at
+  `crates/dreamvm-sched/src/selected_message_trace_primitive.rs:171`) become a
+  non-yielding `relate(left_root, right_root, relation)`.
+  `ResidentYieldingSemanticPair` and its owner-transfer flight
+  (`yielding_roots.rs:504-720`) are deleted.
+- `dreamvm-bif-traits` `TermRef::exact_equal_bounded` is deleted;
+  `exact_equal`, `equivalent_equal` and a new `compare` are kernel calls. The
+  surface inventory is regenerated.
+- The map-update candidate engine (`owner_map_semantic.rs`) keeps its
+  settlement role, and its key comparisons call the kernel instead of the
+  lexical sources.
+
+#### 3.1.7 Native helper
+
+Under S4, generated code tests immediates inline and calls helpers for compound
+words. The kernel is non-collecting and cannot fail except by malformed
+storage or stack exhaustion, so it is a helper by S4's classification rule.
+S5 appends ordinal 10, `RELATION(op, left, right)`, to the helper table for
+compound `is_eq_exact`, `is_ne_exact`, `is_eq`, `is_ne`, `is_lt`, `is_ge` and
+the relation BIFs. The table is append-only within ABI 4.0 (S4 2.4), so this
+is a catalog entry, not a product change. Law: zero native exits per
+compound relation on the S4 fixture set.
+
+### 3.2 Part B: fenced continuations
+
+#### 3.2.1 Which BIFs are fenced
+
+The rule is OTP's, per BIF: a DREAM continuation runs fenced exactly when its
+OTP counterpart calls `erts_set_gc_state(p, 0)` before trapping. Those that
+OTP traps with plain term arguments keep the rooted protocol, because their
+trap state is a set of ordinary roots in OTP too.
+
+| BIF | OTP trap state | S5 |
+| --- | --- | --- |
+| `term_to_binary/1,2`, `term_to_iovec/1,2` | GC disabled (`external.c:1444-1474`) | fenced, raw frames (3.2.4) |
+| `binary_to_term/1,2` | GC disabled (`external.c:2117-2122`) | fenced, claimed tail (3.2.5) |
+| `binary:match/2,3`, `matches/2,3`, `split/2,3`, `replace/3,4` | GC disabled (`erl_bif_binary.c:1470-1535`) | fenced search, one-step build (3.2.6) |
+| `list_to_binary/1`, `iolist_to_binary/1`, `list_to_bitstring/1`, `iolist_size/1`, `iolist_to_iovec/1` | GC disabled (`erl_iolist.c:764-1265`) | fenced, raw frames |
+| `binary_to_list/1,3`, `bitstring_to_list/1` | GC disabled (`binary.c:201-300`) | fenced, claimed tail |
+| `erlang:'++'/2`, `erlang:'--'/2` | GC disabled (`erl_bif_lists.c:270-345`, `:1035-1095`) | fenced after an inline prefix (Part C) |
+| `maps:merge/2`, `erlang:phash2/1,2`, `persistent_term` traps, `ets` select-replace, YCF-driven BIFs | GC disabled | rooted today; converted by their owners with a consumer, using this protocol |
+| `length/1`, `lists:member/2`, `lists:reverse/2`, `lists:key*` | trap with term arguments | rooted after an inline prefix (Part C) |
+| every I/O, socket, file, crypto and trace continuation | not data walks | unchanged |
+
+#### 3.2.2 The fence
+
+```rust
+// dreamvm-gc, heap.rs: inside the S2 ProcessHeapPolicy
+pub(crate) struct HeapFence(Option<NonZeroU64>);   // serial of the live fenced continuation
+```
+
+- **Set** when a fenced continuation first returns `Yielded`, matching OTP's
+  first-trap rule, and **cleared** when it completes, raises, or is dropped. A
+  continuation that completes in its first activation never sets it.
+- **Entry points refuse while set.** Every mover named in F1 checks the fence
+  first and returns `Fenced` with nothing changed: stopped collection of
+  every kind, stopped growth, moving installs and imports, cold-slot
+  installation outside the continuation's claim, and the nonmoving tail
+  append when the caller is not the continuation. The compiler finds them:
+  each takes `&mut ProcessTermScope`, and the fenced variants of the two
+  writers the continuation uses take a `FenceToken` that only the fence mints.
+- **Requests are deferred, not dropped.**
+  - Post-dispatch and system-task GC seats (`run_loop/mod.rs:6829-6880`,
+    `PendingGc::SystemTask`) stay saved while fenced and run when the fence
+    lifts, in their original order, before the next instruction, as OTP's
+    `save_gc_task` and `erts_set_gc_state(p, 1)` do (`erl_process.c:10827-10835`,
+    `:11841-11870`). `erlang:garbage_collect/1,2` replies after the deferred
+    collection runs.
+  - Slot-boundary pressure collection is skipped while fenced; the pressure is
+    re-evaluated when the fence lifts.
+  - Purge scans and literal-copy requests (Part E) are saved the same way
+    (`beam_bif_load.c:1018`, `:1136`).
+- **Deliveries stay out of the heap.** S3's quiet-receiver predicate gains one
+  conjunct, "the receiver's heap is not fenced", so a same-owner send to a
+  fenced receiver appends to its lane instead of copying into its heap. The
+  signal service of a fenced process folds every non-message signal in order
+  but leaves message arrivals staged, as OTP leaves them in their fragment
+  (`erl_message.c:638-650`). `message_queue_len` counts staged arrivals, as it
+  does for any unfolded arrival.
+- **Exit.** A kill or exit drops the continuation first, which clears the
+  fence, then runs exit cleanup, matching `erl_process.c:14392`.
+- **Owner transfer.** A fenced resident may be transferred: transfer moves the
+  `ProcessHeap` handle without copying words, so the continuation's words stay
+  valid and the fence moves with the heap. Fibers never run BIF continuations
+  (a fiber that applies BEAM parks first, interop analysis S4).
+
+#### 3.2.3 The protocol
+
+```rust
+// dreamvm-error
+pub trait FencedBifContinuation {
+    fn resume(&mut self, context: &mut FencedResumeContext<'_>)
+        -> Result<YieldingBifStep, YieldingResumeFailure>;
+}
+
+// dreamvm-sched supplies the context
+pub struct FencedResumeContext<'slot> {
+    segment: &'slot RegionSetSegment<'slot>,   // S2, opened once per slot
+    token: FenceToken,                         // proves the fence is this continuation's
+    relations: &'slot mut RelationStack,        // Part A, for map key order while encoding
+    budget: Reductions,                        // remaining reductions, as OTP's ERTS_BIF_REDS_LEFT
+    // plus the codec services that are not heap access: atom table, export lookup,
+    // identity domain, binary lease issue, magic-ref save
+}
+```
+
+A fenced continuation's frames hold `ExecutionWord`s and integer cursors, no
+`YieldingRootId`. Its seed admits the BIF arguments once into the root slab, as
+today, so that the trap arguments stay roots for error reporting
+(`ERTS_BIF_ERROR_TRAPPED*`) and for the final result install; nothing else
+enters the slab. On every resume the context checks that the heap's fence
+serial equals the token (one compare), and the continuation projects its words
+as children of the qualified owner (S2 range rule). This is the ADR 0041
+amendment: words held by a fenced continuation are interiors of an owner that
+has not moved since they were read.
+
+Completion lifts the fence before installing the result through the ordinary
+path. At that point the continuation holds no word except its admitted
+arguments and its result, so the install may collect.
+
+#### 3.2.4 Encode
+
+Frames shrink to a 16-byte enum on a continuation-owned `Vec`:
+
+```rust
+enum EncodeFrame {
+    Value(ExecutionWord),
+    TupleRest { tuple: ExecutionWord, next: u32, arity: u32 },
+    ListRest(ExecutionWord),                 // the remaining tail
+    FlatMapRest { map: ExecutionWord, next: u32 },
+    HamtRest { cursor: HamtCursorId },       // index into the continuation's store cursors
+    FunEnv { fun: ExecutionWord, next: u32 },
+    End,
+}
+```
+
+The writer is unchanged: `dreamvm_etf::SelectedEtfEncodeStream` writes off
+heap, so encoding never grows the heap. Large bignum limbs are copied into the
+stream directly from the descriptor. HAMT iteration holds an immutable store
+cursor. `MapDrain` and `MapEmit` with their map snapshots, `ListScan` and its
+`Vec<YieldingRootId>`, and the per-value `etf_term_class` owner re-entry are
+deleted. Reductions use OTP's loop factor (`TERM_TO_BINARY_LOOP_FACTOR = 32`,
+`erts/emulator/beam/dist.h:250`) through the parity lane's
+`set_work_accounted` hook; S5 changes what is counted, not the rate.
+
+#### 3.2.5 Decode
+
+Decode keeps its two stages and gains a claimed tail:
+
+1. **Recipe.** `SelectedEtfDecodeSession` turns bytes into a
+   `SelectedEtfTermBuildRecipe` off heap, in byte-budgeted slices, as today.
+   The input binary is an admitted argument; its bytes are re-derived from the
+   segment once per slice.
+2. **Claim.** The recipe's word and cold-slot counts are known exactly
+   (OTP's `decoded_size`, `external.c:2023-2030`). The continuation claims that
+   much young tail and cold capacity in one step. If the young tail lacks the
+   room, the claim is placed as fragment-placed young words, the B5 analogue
+   of OTP's heap-fragment preallocation (`HeapObjectPlacement::Fragment`,
+   `storage.rs:1782-1800`), and B5 grows physically before the fence is set if
+   the allocation itself lacks the capacity. Growth is not a collection and
+   changes no policy number.
+3. **Fill.** The recipe is written into the claim in slices, holes patched as
+   OTP's `dec_term` patches them. Positions are indices into the claim. Nothing
+   is published, so a failure, `badarg` or kill discards the claim with no
+   rollback: `young_len` and `cold_len` never moved.
+4. **Publish.** One descriptor store publishes the claimed words and slots
+   together, after which the fence lifts and the result word is installed.
+
+The chunked rooted install, its per-chunk root admission and precharge
+(sched `yielding.rs:412-560` for this purpose), and the `DecodeReady` plan
+session are deleted for `binary_to_term`. Socket and port delivery keep their
+detached install (they are not process continuations).
+
+#### 3.2.6 Binary search and split
+
+Search state is integer offsets into the subject, which is an admitted
+argument; the matcher (`selected_match_scanner`) is plain data. The result
+build counts parts first, reserves `parts * (window words + 2)` once through
+the S2 reservation, and writes sub-binary windows and cons cells directly.
+Every window shares the subject's lease descriptor, so no cold slot is
+created. `prepend_binary_part` and per-part `install_term_plan` are deleted for
+this family, as is `PARTS_PER_BUILD_SLICE`. Rates are OTP's loop factors
+(`AC_LOOP_FACTOR` and `BM_LOOP_FACTOR` 10, `MC_LOOP_FACTOR` 8,
+`erl_bif_binary.c`) through the parity lane.
+
+#### 3.2.7 Iolist family and `binary_to_list`
+
+`iolist_size` and the `list_to_binary` family walk with an explicit
+`Vec<ExecutionWord>` stack of pending tails and write bytes off heap, then
+install one binary. `binary_to_list` claims `2 * n` words and fills cons cells
+from the end, as `binary_to_list_chunk` does (`binary.c:201-260`).
+
+### 3.3 Part C: inline prefixes
+
+One law: a BIF whose OTP counterpart walks inline within
+`ERTS_BIF_REDS_LEFT(p) * rate` does the same, under the segment, before
+creating any continuation. Past the bound it starts the continuation with the
+walk's cursor and charges what OTP charges at that point.
+
+| BIF | Rate | On completion | Past the bound | Continuation |
+| --- | --- | --- | --- | --- |
+| `length/1` | 16 cells per reduction | `BUMP_REDS(cells / 16)` | `BUMP_ALL_REDS`, trap with `{rest, count, original}` | rooted, `erlang:length/3` frame |
+| `lists:member/2` | 16 | `reds_left - max_iter / 16` | trap with `{term, rest}` | rooted |
+| `lists:reverse/2` | `CELLS_PER_RED` | cells / rate | trap with `{rest, acc}` | rooted |
+| `lists:keyfind/3`, `keymember/3`, `keysearch/3` | `10 * CONTEXT_REDS` iterations | none beyond the call | trap with `{key, pos, rest}` | rooted |
+| `++`, `--` | OTP's `append_start`/`subtract_start` budgets | per OTP | fenced continuation | fenced |
+| `binary:split`, `match`, `matches` | loop factor | per OTP | fenced continuation | fenced |
+| `iolist_size`, `iolist_to_binary`, `list_to_binary` | OTP's iolist budget | per OTP | fenced continuation | fenced |
+
+The prefix needs the remaining budget, which a continuation cannot see today
+(`stdlib.rs:261-264`). `NativeCall` gains `remaining_reductions()`, read from
+the slot's `fcalls` for interpreter calls and from the frame context's
+reductions for S4 helpers. With it, the existing continuations also size their
+first slice from the remaining budget rather than 4,000, which is OTP's rule.
+The other lane's generic yielding-reduction fix supplies the per-slice charge;
+S5 supplies only the inline prefix and the budget accessor.
+
+Under S4 a BIF with a refusable inline prefix is helper-callable (S4 2.4), so
+`length/1` and `++` on short inputs stop exiting native code as soon as both
+land.
+
+### 3.4 Part D: preserving minor collection
+
+#### 3.4.1 Physical layout
+
+Unchanged except for the cold section bookkeeping. The allocation keeps
+header, descriptor, young words, young starts, old words, old starts and cold
+slots in checked `Layout::extend` order (ADR 0049). The B5 header keeps its 56
+bytes: the `literal_origins` vector is deleted by Part E, and its field
+becomes the young cold-slot index list (3.4.3).
+
+#### 3.4.2 The minor commit
+
+A minor collection has two phases. Every fallible step is in the first; the
+second cannot fail and writes in place.
+
+```text
+prepare (fallible, no mutation):
+    mature = young_survivor_words            // OTP's high_water - heap
+    fresh  = young_len - mature
+    require old_capacity - old_len >= mature  // OTP's mature_size <= OLD_HEND - OLD_HTOP
+    require old binary vheap below its limit   // erl_gc.c:1455-1457
+    otherwise: the geometry model escalates to Full (3.4.6)
+    reserve scheduler scratch >= fresh words and fresh start bytes
+    reserve the Cheney scan queue
+commit (infallible):
+    for each root: evacuate(root)
+    scan old tail [old_len_before .. old_top) and scratch in Cheney order:
+        for each field: evacuate(field)
+    evacuate(word):
+        not a young direct word        -> unchanged (old, cold, literal, immediate)
+        forwarded                       -> forwarding address
+        index < mature                  -> copy to old_top, write old start byte, forward
+        otherwise                       -> copy to scratch at final young offset, forward
+    young cold slots (3.4.3): age, free the dead
+    copy scratch to young[0 .. fresh_live], copy its start bytes
+    clear start bytes [fresh_live .. young_len_before)
+    publish one descriptor: young_len = fresh_live, young_survivor_words = fresh_live,
+                            old_len += promoted
+```
+
+- **Forwarding** overwrites an evacuated object's first word in from-space
+  with a heap-control word (tag `111`, "invalid as an execution value",
+  ADR 0041) carrying the destination, and for a cons the second word too. The
+  start metadata already says where objects begin, so nothing else can read a
+  forwarded word.
+- **Scratch** is a per-scheduler buffer owned by the slot driver beside the S3
+  workspace, sized to the fresh region, never larger than the young capacity,
+  and trimmed above a retained cap at slot end (ADR 0051 policy). It plays the
+  role of OTP's new young heap; the conservative reservation is OTP's own
+  (`minor_collection` checks the whole mature region against free old space,
+  `erl_gc.c:1455-1457`, and allocates the new heap from `size_before`, `:1462-1464`).
+- **Old storage is never read.** Evacuation stops at any word that is not a
+  young direct word. Old words and old start bytes below `old_len_before` are
+  not visited. Property 8.4 hashes them before and after every minor.
+- **Validation.** Each root and each scanned field is range-tested as it is
+  decoded (S2 child rule). The post-copy candidate retrace
+  (`collection.rs:690-697`) is replaced by a debug-build retrace and by
+  property 8.4.
+
+#### 3.4.3 Cold slots
+
+Cold slots do not move in a minor collection, so no external word is
+rewritten:
+
+- The B5 header's former origin vector field holds the young cold-slot index
+  list: indices of slots whose age is `Fresh` or `Survivor`, appended at
+  installation.
+- Evacuation marks a young cold slot live when a word reaches it and
+  evacuates its children words (descriptor children are separate allocations
+  under `&mut owner`). After the scan, each listed slot is either live (its
+  age advances, `HeapObjectAge::after_collection`, and it leaves the list once
+  `Old`) or dead (its payload drops, it becomes vacant, its
+  `DescriptorSlotGeneration` advances, and it joins a per-kind free list for
+  reuse by the next installation of that kind).
+- `Old` slots are never visited. Their children cannot name young storage
+  (G1).
+- Full and Hibernate collections keep compacting cold slots and rewriting
+  external words, as today, and rebuild the lists empty.
+
+Free-list heads and the young list's packing are reversible layout policy
+(ADR 0051). The design fixes three invariants: a minor collection visits no
+`Old` slot; a dead young slot and its record bytes are reusable before the
+next Full; reuse advances the slot generation.
+
+#### 3.4.4 Binaries and accounting
+
+Binary leases already carry their generation; promotion moves young lease
+bytes into `bin_old_vheap` exactly as the replacement collector does
+(`binary_vheap_policy.after_minor`, gc `heap/collection.rs:1129-1133`).
+Fragment-placed young words become heap-placed on evacuation
+(`HeapObjectPlacement::after_collection`, `storage.rs:1789-1798`).
+
+#### 3.4.5 Old-to-young edges
+
+Every place DREAM could write a reference into an existing object:
+
+| Mutation point | Can it create an old-to-young edge? | Evidence |
+| --- | --- | --- |
+| Writable binary append | No: appends bytes off heap past the published window | `storage.rs:694-706` |
+| Match-context cursor | No: a scalar `Cell<u64>` | S2 J1, `storage.rs:836` |
+| Cold-slot and record-byte reuse | No: reuse installs a new object; stale words fail the generation check | ADR 0041 reuse law |
+| `update_record`, `setelement` | No: both copy | `dispatch/records.rs:755-761` |
+| Destructive tuple update the compiler emits on fresh tuples | Not emitted by DREAM's lowering; OTP's JIT restricts its in-place form to tuples above the high-water mark | `erl_gc.c:578-582` |
+| HAMT origin overlay | Must not: a new map version gets a new overlay `Arc` | Property 8.4 asserts the shared overlay is unchanged by updates |
+| Process dictionary, mailbox, exception, apply, trace, yielding slab, deferred builders, native frame records | Roots, not heap objects | G4 |
+| Literal areas | Immutable (L1) | |
+
+Any later mutation point must either keep its target young or be listed here
+with a remembered-set entry in the same change; property 8.4 runs every
+mutation-point operation followed by a forced minor and a fresh-copy check.
+
+#### 3.4.6 The OTP geometry model
+
+`ProcessHeap`'s `young_limit`, `old_limit`, `max_heap_limits` and
+`minor_gc_count` become one private model with OTP's fields:
+
+```rust
+struct OtpHeapGeometry {
+    heap_sz: usize,          // HEAP_SIZE(p)
+    old_heap_sz: usize,      // OLD_HEND - OLD_HEAP, 0 when absent
+    old_top: usize,          // OLD_HTOP - OLD_HEAP, semantic words
+    high_water: usize,       // HIGH_WATER - HEAP_START
+    mbuf_sz: usize,          // fragment-placed young words
+    gen_gcs: u16,            // GEN_GCS
+    max_gen_gcs: u16,        // fullsweep_after
+    need_fullsweep: bool,    // F_NEED_FULLSWEEP
+    heap_grow: bool,         // F_HEAP_GROW
+}
+```
+
+Its inputs are semantic occupancy: direct words plus normalized boxed-integer
+words (`heap_word_observation`, `storage.rs:10179-10227`), minus the exclusive
+off-heap mailbox words the max-heap code already subtracts
+(gc `heap/collection.rs:98-200`), minus literal-area words (none, Part E). Its
+transitions are `erl_gc.c` line for line:
+
+- the minor or major choice: `GEN_GCS < MAX_GEN_GCS && !F_NEED_FULLSWEEP`
+  (`erl_gc.c:800`);
+- `minor_collection`: max-heap check including the potential old block
+  (`:1399-1424`), old heap creation at `erts_next_heap_size(size_before, 1)`
+  (`:1430-1446`), escalation when the mature region does not fit
+  (`:1455-1457`, returns `-1` at `:1545`), new young size from stack and use
+  (`:1462-1464`), shrink and grow (`:1493-1524`);
+- `major_collection` (`:1824-1931`) and `adjust_after_fullsweep`
+  (`:2031-2068`), including `F_HEAP_GROW`;
+- `gc_cost(size_after, adjust_size)` as the collection's reduction charge
+  (`:219-234`), with `adjust_size` the words moved by a shrink or grow, which
+  DREAM computes from the model even though its physical move differs.
+
+The physical collector follows the model's decision: a minor the model admits
+runs the in-place commit if the old section's physical capacity covers the
+mature region, and grows the allocation first otherwise (the model's new old
+block). A major or hibernate runs the existing replacement collector. Physical
+capacities never feed an observable number.
+
+`process_info` reads the model: `heap_size` is `heap_sz`; `total_heap_size`
+is `heap_sz + old_heap_sz + mbuf_sz` (`erl_bif_info.c:2021-2043`);
+`garbage_collection_info` is the eleven-item list of
+`erts_process_gc_info` (`erl_gc.c:3619-3690`); `minor_gcs` is `gen_gcs`.
+`statistics(garbage_collection)` counts completed collections as today.
+Trace `gc_minor_*`/`gc_major_*` info lists read the same model.
+
+This closes the `gcm` mismatch (1.3) and the open max-heap row's "failed Minor
+falls through to a refused Full" case in the
+[parity register](../reference/otp-parity-gaps.md), because escalation is now
+OTP's predicate.
+
+#### 3.4.7 What is deleted
+
+Minor-mode old-root enumeration (`collection.rs:452-466`), the minor branch of
+`extend_implicit_old_cold_reachability` (`:865-925`), the `Minor` arms of
+`B5CollectionPlan::prepare` and `replacement_descriptor`
+(`:1135-1149`, `:1300-1316`), `size_limits_after_minor`
+(`sizing.rs:478-494`), the parallel `max_heap_limits` and `MaxHeapSizeLimits`
+sizing, and `old_full`. `B5CollectionMode::Minor` remains as the name of the
+in-place commit.
+
+### 3.5 Part E: literal areas
+
+#### 3.5.1 Representation
+
+A literal area is the activation's existing immutable Fragment backing and its
+HAMT stores (`ActivatedModuleLiteralCohort`, `module_literal.rs:165-200`),
+behind one `Arc<LiteralArea>` that also records a release state (3.5.6).
+
+A process that holds any literal of an area owns one cold descriptor slot of a
+new kind, `ResidentLiteralArea = 0x90`, whose record is
+`{ area: Arc<LiteralArea> }`, the term-graph analogue of
+`ResidentBinaryLeaseDescriptor`. A literal word is
+`External { kind: Boxed | Cons, owner_slot: that slot, word_offset: object
+offset in the area }` (ADR 0041 `execution-word-v1` external class, 28-bit
+slot, 33-bit offset). Projection checks the slot, its generation and kind, and
+that the offset is an object start in the area; children come back as words of
+the same slot or as immediates. Atoms in the area are runtime atom indexes,
+fixed at activation, so atom words compare by bits.
+
+This is a narrowed instance of the attachment that ADR 0049 defers to slice
+5c: the attached storage is immutable, VM-owned and released only by purge,
+so it needs none of 5c's receiver-exit cleanup, attached retirement or
+inbox zero-copy schema. 5c stays closed for mailbox and public values.
+
+#### 3.5.2 Use
+
+The interpreter resolves a literal operand by the current module activation:
+`ProcessImpl` keeps a four-entry cache of `(activation, slot)` pairs,
+invalidated by any collection that renumbers cold slots (Full, Hibernate). A
+hit composes the word from the cached slot and the operand's load-time offset.
+A miss finds the slot by scanning the young cold list and, failing that,
+installs a new `ResidentLiteralArea` slot through the ordinary capacity path.
+`try_reuse_activated_module_literals`, the stateless-BIF install for literal
+operands and `ActivatedModuleLiteralTermRef` as an operand projection are
+deleted. A literal used as a register value, a message, a stored field or an
+argument is that one word.
+
+#### 3.5.3 Collection and accounting
+
+Collection marks the slot live when it reaches a literal word and stops: it
+never enters the area. Minor collection treats the slot like any young cold
+slot (3.4.3). Full collection compacts and rewrites it like any cold slot.
+`heap_word_observation` counts no words for it, so `heap_size`,
+`total_heap_size` and max-heap totals exclude literals, as OTP's do.
+`erts_debug:same/2` on two fetches of one literal compares equal words.
+`B5Header::literal_origins`, `ResidentLiteralOrigin` and the origin rewrite in
+collection are deleted (ADR 0049 amendment).
+
+#### 3.5.4 Carriers
+
+Literal sharing follows OTP site by site:
+
+| Carrier | OTP | DREAM under S5 |
+| --- | --- | --- |
+| Local message, alias message, `enif_send` | shares (`erl_message.c:771`, `erl_proc_sig_queue.c:2171`, `erl_nif.c:971`) | Fragment external manifest gains a literal entry `(Arc<LiteralArea>, offset)`; the receiver installs it into its own literal slot, like a binary lease |
+| Same-owner direct copy (S3) | shares | the copy maps the source literal slot to the receiver's literal slot |
+| Spawn arguments | shares (`erl_process.c:12546-12638`) | literal entries in the pending intent's Fragment |
+| ETS insert | copies (`db_store_term`, `erl_db_util.c:3559-3600`) | copies |
+| `persistent_term:put` | copies into its own literal area | copies into its own area (3.5.7) |
+| Distribution, `term_to_binary`, `OwnedTerm` egress, Rust host replies, timers' stored messages | encode or detach | copy; `OwnedTerm` never names an area |
+
+A literal entry is created only after checking the area's release epoch under
+the receiver's ingress mutex or owner-local loan, the commit point the
+[persistent-term release contract](../crates/dreamvm-persistent-term.md#global-value-lifetime)
+already identifies. After release starts, the same commit copies the literal
+instead, which is OTP's `INITIALIZE_LITERAL_PURGE_AREA` behavior in
+`size_object_litopt`.
+
+#### 3.5.5 Holders
+
+The complete set of places a literal edge can live (D4): process heaps and
+every root category G4 lists; same-VM carriers in a receiver's ingress or
+lane; pending spawn intents. Every other detachment copies. That set is what
+release must reach.
+
+#### 3.5.6 Release on purge
+
+Purge already decides, through the `check_process_code` orchestrator, that an
+old generation goes away. Its literal area then releases as OTP's collector
+does (`beam_bif_load.c:1465-1520`), driven by the orchestrator instead of an
+Erlang collector process:
+
+1. The area's release epoch is set. From now on every carrier commit copies
+   its literals (3.5.4).
+2. Every process receives a copy-literals system task, iterated over all
+   processes as OTP's `erlang:processes_iterator` does. A process that holds
+   no slot for the area answers at once.
+3. A holder runs OTP's literal GC: an ordinary major collection, then a copy
+   of every literal object of the area still reachable into its heap with one
+   forwarding table, so sharing inside the process is preserved
+   (`erts_garbage_collect_literals`, `erl_gc.c:1104-1200`), then drops its
+   slot. Arrivals already folded are heap words and are covered; arrivals still
+   staged copy their literal objects into their own Fragment, as `handle_cla`
+   copies into the message's fragment (`erl_proc_sig_queue.c:8185-8263`).
+4. A fenced process saves the task until its fence lifts (F3). An exiting
+   process answers after its heap is gone.
+5. When every process has answered, the orchestrator drops its own `Arc`. The
+   area frees when the last `Arc` drops, which by then is immediate; a missed
+   holder keeps the memory alive rather than dangling.
+
+`code:purge/1` returns once the release is queued, as OTP's does; the copying
+is asynchronous in both. `erts_internal:wait_release_literal_area_switch/1`
+keeps returning `ok` because DREAM has no Erlang collector process waiting on
+it; the parity register records that DREAM does not run
+`erts_literal_area_collector`, which was already true.
+
+#### 3.5.7 Persistent terms
+
+OTP stores each persistent-term value in its own literal area and returns it
+without copying; DREAM returns an `OwnedTerm` and imports a copy, losing
+identity and charging the caller's binary heap (parity register row,
+"Compound `persistent_term` lookups"). The same kind serves both: a
+persistent-term value becomes a `LiteralArea` built at `put`, `get` returns a
+literal word, and `erase` or replacement starts the same release. The producer
+cutover edits `dreamvm-persistent-term`, which the boot track owns, so it lands
+after that track's bounded detach and is coordinated with it (section 9).
+
+## 4. Types
+
+```rust
+// dreamvm-term
+pub(crate) struct RelationStack {
+    frames: Vec<RelationFrame>,           // 16 bytes each
+    keys: Vec<(ExecutionWord, ExecutionWord)>,
+}
+
+#[derive(Clone, Copy)]
+enum RelationFrame {
+    Pair(ExecutionWord, ExecutionWord),
+    TermArray { left: ExecutionWord, right: ExecutionWord, next: u32, len: u32 },
+    Op(CmpOp),                             // erts_cmp_compound operation words
+}
+
+pub(crate) struct LiteralArea {
+    backing: SharedFragmentRoot,          // the activation's immutable Fragment
+    hamts: Option<Arc<ActivatedModuleLiteralHamtCohort>>,
+    vm: VmIdentityDomain,
+    release: AtomicU64,                   // 0 while live, else the release epoch
+}
+
+// dreamvm-gc
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FenceToken(NonZeroU64);
+
+// dreamvm-sched, beside EffectWorkspace
+pub(crate) struct MinorScratch {
+    words: Vec<ExecutionWord>,
+    starts: Vec<DirectStartMetadata>,
+    queue: Vec<u32>,
+}
+```
+
+`RelationStack` and `MinorScratch` are scheduler-owned and lent for one
+operation. `FenceToken` is minted only by `ProcessTermScope::fence` and
+consumed by `unfence`; the two fenced writers take it by reference.
+
+## 5. Failure modes
+
+| Event | Under S5 |
+| --- | --- |
+| GC request while a codec is trapped | Saved, run when the fence lifts, reply sent after the collection, as OTP's delayed GC tasks. |
+| Heap pressure while fenced | No collection. Encode allocates nothing in the heap; decode and `binary_to_list` claimed their words before fencing; split reserves after its search, unfenced. |
+| Kill or exit mid-codec | The continuation drops first, clearing the fence. A decode claim was never published, so nothing to roll back. Exit cleanup then runs and may collect. |
+| Owner transfer while fenced | The heap handle moves without copying; the fence and the continuation's words stay valid. |
+| Message to a fenced receiver | Stays staged or on the lane. S3 direct application refuses by the new conjunct. |
+| Hot purge while a process holds literals | Release epoch set; copy-literals tasks; holders copy before dropping their slot; fenced holders defer; staged carriers copy into their own Fragment. A holder the purge misses keeps the area alive through its `Arc`. |
+| Purge while a fenced continuation holds literal words | The process's copy task is saved until the fence lifts, so the continuation never sees its words rewritten. |
+| `max_heap_size` | Checked by the geometry model at every collection exactly where OTP checks (`erl_gc.c:1399-1424`, `:1858-1872`, `:1166-1180` for literal GC). Not checked at a decode claim, as OTP does not check at `HAlloc`. Literals never count. |
+| `fullsweep_after` | `gen_gcs` against `max_gen_gcs`; `fullsweep_after = 0` makes every collection major, so the in-place minor never runs. |
+| Old section too small for the mature region | The model escalates to major, as OTP returns `-1`. |
+| Scratch reservation fails | The minor is refused before any write and the request becomes a Full replacement, which has its own fallible preparation. If that fails too, today's allocation-failure terminal applies. |
+| Panic inside the in-place commit | An invariant failure. Panic containment leaves one terminal owner (ADR 0049); no partially committed owner is reused. |
+| Relation stack growth fails | `system_limit` for that call; no state to unwind. |
+| Malformed storage in a relation | `RelationRejection::Malformed`, raised as today's storage rejection. A cycle (R4 violated) is caught by a debug assertion; in release it is the same class of invariant failure as any corrupted interior. |
+| Deep or exponential relation | Runs to completion without yielding, as OTP's `eq()`. Latency equals OTP's. |
+| Trace or debugger during a fenced continuation | Trace delivery is a signal and stays staged for the fenced process; tracing the fenced process's own events needs no heap movement. |
+| Hibernate | Not reachable inside a BIF continuation. |
+
+## 6. Interop
+
+Per the [interop compatibility analysis](structural-change-interop-compatibility.md),
+section S5:
+
+- **Native hosts and same-pid Rust processes: adapt.** A host's heap is a
+  process heap: relations, fences and literal slots apply unchanged. The
+  preserving minor roots everything the replacement collector roots, including
+  Rust parent records, the native mailbox detach session's partial owners and
+  S4's in-slot native frame records (G4). Host sends and replies use the S3
+  host send path; when it copies a literal-bearing term into a same-owner BEAM
+  receiver, it maps literal slots as the dispatcher's direct copy does.
+- **Borrow law: unchanged.** `TermRef<'view>` relations are kernel calls on
+  the borrowed segment and return plain values; no view enters a future or a
+  continuation. Fenced continuations hold inert words, never views.
+- **Fibers: unchanged.** No fiber runs a BIF continuation; a fiber that
+  applies BEAM parks first. Fiber bootstrap scopes take the scheduler lease as
+  S2 already requires.
+- **Typed mailboxes: adapt.** `ctx.recv::<T>()` decodes through the native
+  detach session, which now meets literal words in resident mail. The session
+  copies literal objects into the detached value it produces; `Decode`
+  implementations see ordinary values.
+- **Embedding API and SDK: unchanged contract.** `OwnedTerm` ingress copies
+  into the receiver heap and egress copies out; neither names a literal area.
+  `TermRef::exact_equal_bounded` disappears from the hidden BIF-author surface;
+  the surface inventory is regenerated.
+- **`rust/2` doubles and virtual time: unchanged.** No BIF table or clock
+  change. Helper ordinal 10 is resolved per VM like every S4 helper.
+- **`dreamvm:spawn_native`: unchanged.** Native spawn arguments are decoded
+  into Rust values; literal objects are copied by the detach.
+- **Rustler NIF shim: adapt.** `Env::send` of an argument term that contains a
+  literal copies it today and keeps copying; OTP shares it, so a receiver's
+  heap size can exceed OTP's for that one case. Recorded in the parity
+  register rather than widened, since terms built by the shim are documents
+  without literal words.
+- **Distribution: unchanged.** The router encodes detached values through
+  `dreamvm_etf`, not the BIF continuation, and literal words never cross a
+  node.
+
+## 7. ADR effect
+
+[ADR 0063](../decisions/0063-bounded-data-operations.md) records:
+
+- **ADR 0041, amended.** Relations do not yield. A fenced continuation may
+  retain execution words, without root admission, while its owner holds that
+  continuation's movement fence; they are projected as children of the fenced
+  owner. The `execution-word-v1` external class also names objects in an
+  immutable literal area through a `ResidentLiteralArea` slot. The
+  "Suspension and completion ownership" sentence that a continuation retains
+  only scalar state and `YieldingRootId`s is narrowed to unfenced
+  continuations.
+- **ADR 0049, amended.** The literal-origin vector is deleted and its header
+  field holds the young cold-slot list, so the header stays 56 bytes. A
+  minor collection commits in place within the same allocation through one new
+  audited primitive in `storage.rs`, the in-place section writer, with
+  Miri, property and fault obligations; Full and Hibernate keep the
+  replacement path and its rollback law. Literal areas are a narrowed,
+  immutable attachment; slice 5c stays closed for mailbox and public values.
+- **ADR 0058, clarified.** Its instruction to investigate preserving old
+  storage within B5 is answered: B5 holds it, and only the commit changes.
+- **ADR 0060, related.** The kernel is a segment client and adds no segment
+  API beyond the collector's existing accessors.
+- **ADR 0061, amended in one line.** The quiet-receiver predicate gains the
+  fenced-heap conjunct; same-owner direct copy maps literal slots.
+- **ADR 0062, related.** Helper ordinal 10 is appended; the collector walks
+  native frame records through S4's root inventory API.
+
+The reduction factors are a parity fix owned by the reduction lane, not an ADR
+change.
+
+## 8. Test plan
+
+Each item says what a defect would look like.
+
+### 8.1 Counter laws (test-observability, real fixtures)
+
+Laws in `crates/dreamvm-sched/tests/bounded_data_laws.rs` on the ETF row
+fixture, the data deep-dive probes (`ddp`, `gco`, `gcm`, `gcl`, `gcf`, `ddw`),
+a split and matches fixture, a length fixture and the literal-operand probe.
+Landed first at today's values, tightened per commit:
+
+- relation: zero yielding slices, zero root admissions, zero seen-set
+  insertions and zero reductions per compound relation; zero native exits per
+  compound relation once ordinal 10 lands;
+- codec: zero root-slab entries per encoded or decoded value beyond the
+  admitted arguments; zero collections, growths and heap imports while fenced;
+  one claim per `binary_to_term`; one reservation per split result;
+- prefix: zero continuations and zero slot exits for inputs within the budget;
+- minor: zero old words and zero `Old` cold slots visited; words copied equal
+  to live young words; zero replacement allocations when old capacity
+  suffices;
+- literal: zero heap words copied per literal operand use; zero literal-area
+  words traced; one slot per (process, area).
+
+A missing fence check shows as a nonzero collection count inside a fenced
+continuation; a missed old-scan deletion shows as old words visited.
+
+### 8.2 Differentials (ADR 0008, pinned OTP 29.0.5)
+
+New fixtures under `crates/dreamvm-test-fixtures/sources/`, compiled with the
+pinned `erlc`, committed with `git add -f`:
+
+1. **Heap geometry.** Scripted allocation, `garbage_collect/1,2` with
+   `{type, minor}` and `{type, major}`, `spawn_opt` with `min_heap_size`,
+   `fullsweep_after` 0, 1, 10 and default, and a retained old term
+   (`gcm`, `gco` shapes). Compare `heap_size`, `total_heap_size`,
+   `garbage_collection`, `garbage_collection_info` (all eleven items),
+   `statistics(garbage_collection)` deltas and `process_info(reductions)`
+   after every step. A wrong shrink rule shows as a `heap_size` mismatch after
+   the first minor.
+2. **GC cadence.** Allocation loops of fixed shape without explicit GC;
+   compare collection counts and `minor_gcs` at the end. Cadence follows the
+   geometry, so a wrong `heap_sz` shows here first.
+3. **Max heap.** The parity register's controls, plus the open "failed Minor
+   then refused Full" case, which must now agree.
+4. **Relations.** `=:=`, `==`, `<`, `compare` style sorting with `lists:sort/1`
+   over lists, tuples, bignums, floats including `-0.0`, refs, pids, ports,
+   funs, binaries including unaligned sub-binaries, flat and HAMT maps of
+   equal and unequal size, and mixed flat and HAMT maps of 33 to 70 entries;
+   compare results and `process_info(reductions)` deltas. A charged relation
+   shows as a reduction delta.
+5. **Codecs.** The ETF row and the per-shape table of
+   `dream_etf_reductions_diff`, plus GC counts across a large encode and decode
+   (`ddw`); `garbage_collect(Pid)` sent to a process inside a large
+   `term_to_binary`, with the reply ordered after the BIF's return.
+6. **Literals.** `gcl`, `gcf`: `total_heap_size` with a held 20,000-entry
+   literal equals OTP's; `erts_debug:same/2` on repeated fetches (the
+   `map_ops_test` fixture) and after a collection; a literal sent to another
+   process leaves the receiver's `heap_size` equal to OTP's; `code:purge/1`
+   with a live holder, then the holder's value is unchanged, its internal
+   sharing is preserved (`erts_debug:same/2` between two paths into the copied
+   value) and its heap grew as OTP's does.
+7. **Prefixes.** `length/1`, `lists:member/2`, `lists:reverse/2`,
+   `lists:keyfind/3`, `++`, `--`, `binary:split/3`, `iolist_size/1` at lengths
+   on both sides of the inline bound from a process with a known remaining
+   budget; compare results, reductions and `context_switches`.
+
+### 8.3 Property tests
+
+- **Relation kernel.** `proptest` graphs with sharing, every family, both map
+  representations and literal-area words, compared against a test-only
+  reference that detaches both operands and compares the detached values with
+  the existing Store semantics. Also: `relate(a, b, Exact)` agrees with
+  `key_hash` equality on equal keys.
+- **Fence model.** Random interleavings of fenced slices with deliveries, GC
+  requests, purge requests, exits and owner transfer. After every step: the
+  allocation base and descriptor are unchanged while fenced; every deferred
+  request is answered after the fence lifts, in order; no message is lost or
+  reordered.
+
+### 8.4 Collection model and fresh-copy oracle
+
+A model over one `ProcessHeap` interleaves construction, every mutation point
+of 3.4.5, imports, literal uses and forced minor, major and hibernate
+collections. After every collection a test-only oracle detaches every root,
+and the model asserts structural equality and internal identity (equal words
+for shared subgraphs) against the pre-collection detachment, the hash of old
+words and old start bytes is unchanged by every minor, and every young
+`Old`-aged slot invariant of 3.4.3 holds. A missed old-to-young edge shows as
+a dangling or changed root after a minor. The oracle is test scaffolding and
+never compiles into the runtime.
+
+### 8.5 Fault injection
+
+Allocation failure at the relation stack, the minor scratch and queue, the
+decode claim, the literal slot install and every release copy; panic inside a
+relation, inside the minor commit and inside a fenced slice; kill at every
+slice of encode, decode and split; exit while a GC request is deferred. Assert
+the typed terminal, an unchanged or terminal owner, no published claim and no
+lost reply.
+
+### 8.6 Miri
+
+The in-place section writer (old tail write, young prefix write, start-byte
+clear, forwarding words), cold slot vacancy and reuse, the
+`ResidentLiteralArea` record with its `Arc`, and a fabricated stale literal
+word rejected after its slot is vacated. Miri must report no undefined
+behavior.
+
+### 8.7 Interop
+
+The stage checks of the compatibility analysis, plus: a native host receiving
+a literal-bearing message and decoding it; a fiber task whose bootstrap
+arguments contain a literal; typed `call` and `reply` with literal payloads
+across schedulers; `Node::with_process` returning a literal; the Rustler
+stock-NIF differential.
+
+## 9. Commit plan and file fence
+
+Ordered. Nothing ships before the program ends, so each commit goes to its end
+state with no inactive precursor or selector; intermediate commits may be red
+and say so in the body. Commits 3, 6, 10, 13 and 16 run workspace nextest. The S5
+series ends with one `just preflight`.
+
+**S5a: relations, fences, codecs, prefixes** (after S2 commits 2 and 3, S3
+commit 6)
+
+1. **test(runtime): count bounded data work.** 8.1 counters and laws at
+   today's values; 8.2 fixtures with their current verdicts. Files: new
+   `crates/dreamvm-sched/tests/bounded_data_laws.rs`, fixture sources and
+   `.beam` files, term, gc and sched test-observability counters. Parallel with
+   S1 to S4.
+2. **perf(dreamvm-term): decide relations in one pass over the segment.**
+   `relation.rs`, `RelationStack`, the kernel for every relation and the key
+   hash; property 8.3 (relations). Files: term `storage/relation.rs` (new),
+   `storage/inline_exact.rs`, `persistent_map_store/semantic_kernel.rs`.
+3. **refactor(runtime)!: cut every relation over to the kernel.** Section 3.1.6
+   deletions; `RelationStack` lent from the S3 workspace; `TermRef` API.
+   Laws: zero yielding slices, admissions, seen-set inserts and reductions per
+   relation. Files: bif-erlang `cmp.rs`, `term_printer.rs`, `stdlib.rs`
+   relation callers; bif-maps `next.rs`, `from_list.rs`; bif-lists
+   `search.rs` comparisons; bif-traits `selected.rs`; error `yielding.rs`;
+   sched `process_kernel/yielding.rs` (semantic pair access only),
+   `selected_message_trace_primitive.rs`; process `yielding_roots.rs`
+   (`ResidentYieldingSemanticPair`); interp `resident/lexical.rs`,
+   `resident/yielding.rs`; term `owner_map_semantic.rs` key compares,
+   `lexical_semantic.rs` relation purposes. After S3 commit 6
+   (`EffectWorkspace`).
+4. **feat(dreamvm-gc, dreamvm-sched): fence a heap against movement.**
+   `HeapFence`, `FenceToken`, refusal at every mover, deferred GC seats and
+   system tasks, the staged-arrival rule in the signal service, exit order;
+   property 8.3 (fence). Files: gc `heap.rs` (policy field), `heap/collection.rs`,
+   `heap/scope_install.rs`, `heap/scope_build.rs` moving fallbacks; sched
+   `run_loop/mod.rs` GC seat range (`:6829-6880`) and yielding arm
+   (`:7390-7449`), `process_kernel/yielding.rs`, `process_kernel/kernel/signals.rs`
+   message fold. The S3 quiet-predicate conjunct in
+   `process_kernel/send.rs` is one line that S3 owns: S5 asks S3 to include it
+   in S3 commit 9, or edits it by range after that commit. After S2 commit 2
+   (gc `heap.rs` policy split) and S4 commit 3 (run-loop yield arm).
+5. **perf(dreamvm-bif-erlang): encode under the fence with raw frames.**
+   `FencedBifContinuation`, `FencedResumeContext`, encode frames;
+   `term_to_binary`, `term_to_iovec`, `external_size`; 3.2.4 deletions. Files:
+   bif-erlang `term_to_binary.rs`; error `yielding.rs` (new trait); sched
+   `process_kernel/yielding.rs` (context). After the reduction lane's
+   `set_work_accounted` commit.
+6. **perf(runtime): decode into one claimed tail.** Claim, fill, publish;
+   `binary_to_term`, `binary_to_list`, `bitstring_to_list`. Files: term
+   `storage/owner_term_build.rs` (claim writer, after S2 commit 4),
+   `storage.rs` (claim publish, by range in the append section with S2's
+   agreement); etf `selected_decode.rs` (fill order); bif-erlang
+   `term_to_binary.rs`, `stdlib.rs`.
+7. **perf(dreamvm-bif-erlang): search binaries inline and build parts once.**
+   `binary:match`, `matches`, `split`, `replace`; 3.2.6 deletions. Files:
+   bif-erlang `binary_mod.rs`; sched `process_kernel/yielding.rs`
+   (`prepend_binary_part` deleted).
+8. **perf(runtime): walk short lists and iolists inline.** Part C table;
+   `NativeCall::remaining_reductions`; fenced `++`, `--` and iolist family.
+   Files: bif-traits `selected.rs`; bif-erlang `stdlib.rs`; bif-lists
+   `search.rs`, `construction.rs`, `sequence.rs`.
+9. **feat(runtime): relate compound words from native code.** Helper ordinal
+   10. Files: as S4 commit 5's helper module, by range. After S4 commit 5.
+
+**S5b: OTP heap geometry** (after S2 commit 2)
+
+10. **refactor(dreamvm-gc)!: one OTP heap geometry model.** `OtpHeapGeometry`,
+    every transition of 3.4.6, `gc_cost` with `adjust_size`, `process_info` and
+    trace readers; 3.4.7 sizing deletions. Lands before any physical change so
+    8.2 items 1 to 3 lock the geometry independently of storage. Files: gc
+    `heap.rs`, `heap/sizing.rs`, `heap/collection.rs`, `stats.rs`; process
+    `process.rs` observation; sched `run_loop/mod.rs` minor/major selection
+    and trace info (by range), `process_kernel/introspect.rs`.
+
+**S5c: literal areas** (after S3 commit 7, S4 commit 6)
+
+The plan's diagram orders the preserving collector before the literal range.
+This series reverses the two: the literal cut deletes `literal_origins`, whose
+header field the preserving collector then takes, and the existing replacement
+collector already traces and compacts a literal slot like any cold slot, so the
+literal cut needs nothing from the in-place commit.
+
+11. **feat(runtime)!: name module literals through literal-area slots.**
+    `LiteralArea`, `ResidentLiteralArea`, projection, the operand cache,
+    collection skip, accounting exclusion; deletes `literal_origins`,
+    `ResidentLiteralOrigin`, `try_reuse_activated_module_literals` and the
+    literal-operand install. Files: term `region_set/storage.rs` (descriptor
+    kind, header), `storage/owner_import.rs`, `storage/term_ref.rs`,
+    `storage/collection.rs` (skip rule), `term_domain/module_literal.rs`; gc
+    `heap/scope_install.rs`; interp `resident/lexical.rs` operand resolution,
+    `lib.rs` `ProcessImpl` cache; code-server `activated_module.rs` (literal
+    offsets, by range after S4 commit 6).
+12. **feat(runtime): share literals in same-VM carriers.** Manifest literal
+    entries, receiver slot mapping, S3 direct-copy mapping, spawn intents,
+    release-epoch check at commit; copies at ETS, distribution, `OwnedTerm`
+    and host egress. Files: term `fragment_copy.rs`, `owner_fragment.rs`,
+    `storage/direct_copy.rs` (after S3 commit 7); process `table.rs` spawn
+    intent (by range after S1 commit 3); ets and host-runtime egress adapters.
+13. **feat(runtime): copy literals before releasing an area.** Release epoch,
+    copy-literals system task, literal GC, staged-carrier copy, fenced
+    deferral, orchestrator integration. Files: interp `lib.rs` purge
+    orchestrator, `intercept/service_intercepts.rs`; sched
+    `process_kernel/` system task arm; gc `heap/collection.rs`
+    (literal GC); term `fragment_copy.rs`.
+14. **feat(dreamvm-persistent-term): store values as literal areas.** 3.5.7.
+    Coordinated with the boot track, which owns the crate; lands after its
+    bounded detach.
+
+**S5d: preserving minor collection** (after S4 commit 4, commit 11)
+
+15. **feat(dreamvm-term)!: track young cold slots and reuse vacant ones.**
+    The header field freed by commit 11, vacancy and per-kind reuse,
+    generation advance; Miri 8.6 (vacancy). Files: term
+    `region_set/storage.rs` (header, cold slot section),
+    `storage/collection.rs`.
+16. **perf(dreamvm-term, dreamvm-gc)!: commit minor collections in place.**
+    `MinorScratch`, the in-place section writer, the two-phase commit; 3.4.7
+    deletions; property 8.4 and Miri 8.6 (writer). Laws: zero old words
+    visited, zero replacements. Files: term `region_set/storage.rs`
+    (collection section and the new audited writer), `storage/collection.rs`;
+    gc `heap/collection.rs`; sched slot driver for the scratch.
+17. **docs: accept ADR 0063.** ADR statuses (0041, 0049, 0058, 0061 status
+    lines; decisions README); scope docs for `dreamvm-term`, `dreamvm-gc`,
+    `dreamvm-interp`, `dreamvm-sched`, `dreamvm-bif-erlang`,
+    `dreamvm-persistent-term`; parity register rows closed or narrowed
+    (literal heap sizes, persistent-term identity, max-heap failed Minor,
+    `gcm` geometry) and the `Env::send` literal row added; perf run record
+    with section 10 measured.
+
+**Fence against S1.** S5 edits no lease, peer, acquisition, close, migration
+or binding code. Commit 12's spawn-intent change in `dreamvm-process`
+`table.rs` follows S1 commit 3 and edits by range.
+
+**Fence against S2.** S5 consumes the segment, its child rule, the append
+writer and the reservation. Commits 2 to 4 follow S2 commits 2 and 3. Commit 6
+follows S2 commit 4 and edits the append section of `storage.rs` only through
+a claim writer S2 agrees to host beside its append writer. Commits 10 and 16
+follow S2 commit 2's gc mechanical change. S5 owns the collection section of
+`storage.rs`; S2 owns the segment and append sections.
+
+**Fence against S3.** S5 uses `EffectWorkspace` for `RelationStack` (after S3
+commit 6) and adds one conjunct to the quiet predicate (with S3 commit 9 or
+after it). Commit 12 edits `direct_copy.rs` after S3 commit 7.
+
+**Fence against S4.** S5 edits no native stack code. The minor collector walks
+native frame records through the root inventory API of S4 commit 4. Commit 9
+appends one helper after S4 commit 5. Commit 11 edits `activated_module.rs`
+after S4 commit 6. Commit 4 follows S4 commit 3 in the run loop.
+
+**Fence against the reduction lane.** S5 changes what continuations count,
+never their rates; commit 5 follows `set_work_accounted`.
+
+## 10. Expected gain
+
+Instructions:u per op, work only. The plan's column applies its removal
+fractions (85 percent for relations and codecs, 70 for GC). The floor column is
+the mechanism estimate of what remains when the laws hold: each phase at one
+to two times its historical cost, since the tip's codec cores are already
+cheaper than the historical ones (data deep-dive 2.2). Estimates, not
+measurements; commit 17 replaces them.
+
+ETF by phase, per iteration:
+
+| Phase | Historical | Tip | S5 floor | Mechanism |
+| --- | ---: | ---: | ---: | --- |
+| `=:=` | 5.38M | 273.3M | 5M to 11M | kernel at 1 to 2 times historical per value |
+| `term_to_binary` | 4.48M | 66.4M | 5M to 7M | raw frames, no slab, no GC between slices |
+| GC | 5.99M | 40.8M | 5M to 9M | in-place minors; count equals OTP's |
+| `binary_to_term` | 9.98M | 15.4M | 9M to 12M | recipe plus one claimed fill |
+| slices | 0.02M | 2.06M | under 0.3M | fewer slices, in-slot continuation |
+| total | 26.0M | 398.6M | 25M to 40M | |
+
+| Row | after S4 (plan) | S5 removes | S5, plan fractions | S5, floor |
+| --- | ---: | --- | ---: | ---: |
+| ETF | 11.8 | M10 relations and codecs, M11, engine-multiplied M2 | 2.90 | 1.0 to 1.5 |
+| Parser | 2.00 | `binary:split`/`matches` continuations (506 of 538 per field), GC (88 of 104 per field) | 1.70 | 1.45 to 1.7 |
+| Gen_server | 2.01 | M11 22.3k, M10 8.7k per call | 1.86 | 1.84 to 1.88 |
+| Ring | 1.78 | M11 1.0k, M10 0.8k per hop | 1.69 | 1.68 to 1.72 |
+| Boot | 2.62 | M10 23.6M, per-process literal copy share of 35.7M, M11 6.9M | 2.07 | 2.0 to 2.3 |
+| External calls, append, Fib, counters, selective receive | | none | unchanged | unchanged |
+
+Probes: literal operand 30.7K to about 1.5K per element (one word, no
+install); `ddp` cons loop loses its `length/1` continuation (1,015 to under
+60) and most of its GC (2,345 to about 300); a forced GC holding a 20,000-entry
+literal falls from 128M to the cost of the live non-literal heap;
+`=:=` on a 2,000-element list from about 28k to under 270 per element.
+
+Memory: a process touching a large literal stops carrying a private copy
+(about 4 MB per process for the 20,000-entry probe); the B5 header stays 56
+bytes; `ProcessHeap` gains the fence word (8 bytes) inside the S2 policy
+struct. Commit 16's run record includes the 10K and 100K process density rows.
+
+What S5 does not reach: map construction and update settlement (the 43 times
+`#{a=>N,b=>N}` probe), interpreter dispatch self time, and the rows the
+attribution did not cover.
+
+## Not pursued
+
+- **Keeping a work bound as a latency policy.** OTP's relations have none, and
+  a bound forces either a second resumable engine or a semantic divergence.
+  Latency equals OTP's.
+- **A seen-set memo for DAG-shaped compares.** OTP has none; word identity
+  covers sharing within a heap. A memo costs every compare to speed a case OTP
+  does not speed.
+- **Rooting codec frames more cheaply.** The protocol, not the root slab's
+  constant, is the cost; OTP's answer is the fence.
+- **A separate old-space allocation.** B5 already lays out the old section;
+  the cost was replacement, not placement. A split would amend ADR 0049's
+  single-allocation law for no measured need.
+- **Sliding compaction of the young section in place.** Three passes over the
+  young region and a forwarding table, against one Cheney pass and a reusable
+  scratch the size of OTP's new young heap.
+- **Promoting every young survivor.** It would drop OTP's high-water aging and
+  change `garbage_collection_info` and GC cadence.
+- **A VM-global literal word space.** Context-free literal words would make
+  carriers trivial but need a VM-wide registry read on every projection and
+  let a holder that release missed read a reused area. Per-process slots keep
+  qualification owner-local and make a missed holder a memory cost, not a
+  stale read.
+- **An Erlang `erts_literal_area_collector` process.** DREAM's purge already
+  runs a per-process orchestrator; a second release driver would be a second
+  authority. Starting the OTP process for `erlang:processes()` parity is a
+  separate parity item.
+- **Map construction and update settlement.** Not a relation. The kernel is
+  available to it; its design needs its own measured consumer and owner.
+- **Converting `maps:merge`, `phash2`, persistent-term and ETS traps now.** They
+  are fenced in OTP and can use this protocol, but no attributed row needs
+  them; each converts with its own consumer.
