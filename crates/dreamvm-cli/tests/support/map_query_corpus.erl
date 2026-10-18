@@ -1,0 +1,281 @@
+%% Compound-key map query and exact-equality corpus for the OTP differential.
+%%
+%% Every line printed here must be byte-identical on OTP and DREAM. Only
+%% results are printed, never pids, references or funs, so the output does not
+%% depend on the engine's identity encodings.
+-module(map_query_corpus).
+-export([main/0, loops/0, lit_flat/0, lit_hamt/0, query_loops/1]).
+
+%% Keys are rebuilt on every call so resident copies never share words with
+%% module literals or with a previous round.
+keys() ->
+    Big = 1 bsl 70,
+    Bin = binary:copy(<<"x">>, 100),
+    [1, 1.0, 0, 0.0, -0.0, Big, -Big, float(Big),
+     <<"abc">>, Bin, binary:part(Bin, 3, 40), <<1:3>>, <<1:3, 7:5>>,
+     "str", [1 | 2], [a, b | c], [],
+     {}, {1, 2.0}, {1.0, 2}, {{1, a}, [b]}, {x, {1, 2.0, "s"}},
+     #{1 => x}, #{1.0 => x}, lit_hamt_key(),
+     self(), local_ref_key(), fun erlang:abs/1, fun(X) -> X end,
+     erlang:list_to_port("#Port<0.0>"), external_pid(), atom_key(),
+     <<>>, {<<"abc">>, <<1:3>>}].
+
+extra() ->
+    [nokey, 2, 2.0, {1, 2}, "stq", <<"abd">>, <<2:3>>, [1 | 3], #{1 => y},
+     {1, 2.0, 3}, {{1, a}, [c]}, lists:seq(1, 3), -1, 1 bsl 71,
+     binary:copy(<<"x">>, 99)].
+
+local_ref_key() ->
+    case get(corpus_ref) of
+        undefined -> R = make_ref(), put(corpus_ref, R), R;
+        R -> R
+    end.
+
+%% A heap copy of a term, so a map key does not share words with a literal.
+fresh(T) -> binary_to_term(term_to_binary(T)).
+external_pid() ->
+    binary_to_term(<<131, 88, 119, 6, "x@host", 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 1>>).
+atom_key() -> list_to_atom("corpus_atom_" ++ integer_to_list(7)).
+
+lit_hamt_key() -> maps:from_list([{{h, I}, I} || I <- lists:seq(1, 40)]).
+
+lit_flat() ->
+    #{1 => a, 1.0 => b, 0 => c, 0.0 => d, -0.0 => e, <<"abc">> => f, "str" => g,
+      {1, 2.0} => h, {1.0, 2} => i, {{1, a}, [b]} => j, [a, b | c] => k,
+      #{1 => x} => l, [] => m, {} => n}.
+
+lit_hamt() ->
+    maps:from_list([{{lit, I}, I} || I <- lists:seq(1, 40)]
+                   ++ [{1, a}, {1.0, b}, {"str", c}, {{1, 2.0}, d}, {<<"abc">>, e}]).
+
+main() ->
+    equality_matrix(),
+    sizes_and_builders(),
+    literal_maps(),
+    bound_keys(),
+    gc_interleaved(),
+    ok.
+
+%% ---------------------------------------------------------------- equality
+
+equality_matrix() ->
+    Ks = keys(),
+    Fresh = keys() ++ extra(),
+    lists:foreach(
+      fun({I, K}) ->
+              Row = [eqrow(K, Q) || Q <- Fresh],
+              io:format("EQ ~w ~s~n", [I, Row])
+      end, lists:zip(lists:seq(1, length(Ks)), Ks)),
+    %% the same pairs inside a tuple, so the comparison is a nested visit
+    lists:foreach(
+      fun({I, K}) ->
+              Row = [eqrow({a, [K]}, {a, [Q]}) || Q <- Fresh],
+              io:format("EQN ~w ~s~n", [I, Row])
+      end, lists:zip(lists:seq(1, length(Ks)), Ks)).
+
+eqrow(A, B) ->
+    [case A =:= B of true -> $1; false -> $0 end,
+     case A =/= B of true -> $1; false -> $0 end,
+     case A == B of true -> $1; false -> $0 end,
+     $\s].
+
+%% -------------------------------------------------------- sizes x builders
+
+sizes_and_builders() ->
+    lists:foreach(
+      fun(Builder) ->
+              lists:foreach(fun(Size) -> run_map(Builder, Size) end,
+                            [0, 1, 32, 33, 64, 1000])
+      end, [from_list, puts, updates, removes, message, ets, pterm]).
+
+pairs(Size) ->
+    Ks = [fresh(K) || K <- lists:sublist(keys(), Size)],
+    Known = [{K, I} || {I, K} <- lists:zip(lists:seq(1, length(Ks)), Ks)],
+    Pad = [{{pad, N}, 0} || N <- lists:seq(1, max(0, Size - length(Ks)))],
+    Known ++ Pad.
+
+build(from_list, Pairs) -> maps:from_list(Pairs);
+build(puts, Pairs) -> lists:foldl(fun({K, V}, M) -> M#{K => V} end, #{}, Pairs);
+build(updates, Pairs) ->
+    Zero = lists:foldl(fun({K, _}, M) -> M#{K => 0} end, #{}, Pairs),
+    lists:foldl(fun({K, V}, M) -> M#{K := V} end, Zero, Pairs);
+build(removes, Pairs) ->
+    Junk = [{{junk, N}, N} || N <- lists:seq(1, 20)],
+    M = lists:foldl(fun({K, V}, A) -> A#{K => V} end, #{}, Pairs ++ Junk),
+    lists:foldl(fun({K, _}, A) -> maps:remove(K, A) end, M, Junk);
+build(message, Pairs) ->
+    self() ! {corpus_map, build(puts, Pairs)},
+    receive {corpus_map, M} -> M end;
+build(ets, Pairs) ->
+    T = ets:new(corpus, [set]),
+    ets:insert(T, {k, build(puts, Pairs)}),
+    [{k, M}] = ets:lookup(T, k),
+    ets:delete(T),
+    M;
+build(pterm, Pairs) ->
+    persistent_term:put(corpus_pterm, build(puts, Pairs)),
+    M = persistent_term:get(corpus_pterm),
+    persistent_term:erase(corpus_pterm),
+    M.
+
+run_map(Builder, Size) ->
+    M = build(Builder, pairs(Size)),
+    Qs = keys() ++ extra(),
+    io:format("MAP ~w ~w size=~w~n", [Builder, Size, map_size(M)]),
+    lists:foreach(
+      fun({I, Q}) ->
+              io:format("Q ~w ~w ~w ~s~n", [Builder, Size, I, answers(Q, M)])
+      end, lists:zip(lists:seq(1, length(Qs)), Qs)),
+    sets_queries(Builder, Size, M).
+
+answers(Q, M) ->
+    io_lib:format("~w ~w ~w ~w ~w ~w ~w",
+                  [maps:is_key(Q, M), erlang:is_map_key(Q, M), get1(Q, M),
+                   maps:get(Q, M, dflt), maps:find(Q, M),
+                   case M of #{Q := V} -> V; _ -> nomatch end,
+                   get_erl(Q, M)]).
+
+get1(Q, M) -> try maps:get(Q, M) catch error:{badkey, _} -> badkey end.
+get_erl(Q, M) -> try erlang:map_get(Q, M) catch error:{badkey, _} -> badkey end.
+
+sets_queries(Builder, Size, M) ->
+    Elements = maps:keys(M),
+    Qs = keys() ++ extra(),
+    FromList = sets:from_list(Elements, [{version, 2}]),
+    Folded = lists:foldl(fun sets:add_element/2, sets:new([{version, 2}]), Elements),
+    lists:foreach(
+      fun({I, Q}) ->
+              io:format("S ~w ~w ~w ~w ~w~n",
+                        [Builder, Size, I, sets:is_element(Q, FromList),
+                         sets:is_element(Q, Folded)])
+      end, lists:zip(lists:seq(1, length(Qs)), Qs)).
+
+%% ---------------------------------------------------------- module literals
+
+literal_maps() ->
+    lists:foreach(
+      fun({Name, M}) ->
+              Qs = keys() ++ extra(),
+              lists:foreach(
+                fun({I, Q}) ->
+                        io:format("L ~w ~w ~s~n", [Name, I, answers(Q, M)])
+                end, lists:zip(lists:seq(1, length(Qs)), Qs))
+      end, [{flat, lit_flat()}, {hamt, lit_hamt()}]),
+    %% literal keys against resident maps
+    M = maps:from_list([{{1, 2.0}, a}, {{1.0, 2}, b}, {"str", c}, {<<"abc">>, d}]),
+    io:format("LK ~w ~w ~w ~w ~w~n",
+              [maps:is_key({1, 2.0}, M), maps:is_key({1.0, 2}, M),
+               maps:is_key({1, 2}, M), maps:is_key("str", M), maps:is_key(<<"abc">>, M)]).
+
+%% ---------------------------------------------------- keys over the bound
+
+bound_keys() ->
+    lists:foreach(
+      fun(Size) ->
+              Wide = lists:seq(1, 10000),
+              WideOther = lists:seq(1, 9999) ++ [0],
+              Deep = dag(14),
+              DeepOther = dag_other(14),
+              Pairs = [{Wide, wide}, {Deep, deep}] ++ [{{pad, N}, N} || N <- lists:seq(1, Size)],
+              M = lists:foldl(fun({K, V}, A) -> A#{K => V} end, #{}, Pairs),
+              io:format("B ~w ~w ~w ~w ~w ~w ~w ~w~n",
+                        [Size,
+                         maps:is_key(lists:seq(1, 10000), M),
+                         maps:is_key(WideOther, M),
+                         maps:get(dag(14), M, none),
+                         maps:is_key(DeepOther, M),
+                         dag(14) =:= dag(14), dag(14) =:= DeepOther,
+                         lists:seq(1, 10000) =:= WideOther])
+      end, [0, 5, 64, 300]).
+
+dag(0) -> a;
+dag(N) -> X = dag(N - 1), {X, X}.
+
+dag_other(N) -> dag_other(N, N).
+dag_other(0, _) -> b;
+dag_other(N, L) -> X = dag_other(N - 1, L), Y = dag(N - 1), {X, Y}.
+
+%% ------------------------------------------- lookups with forced collections
+
+gc_interleaved() ->
+    lists:foreach(
+      fun({Builder, Size}) ->
+              Parent = self(),
+              {Pid, Ref} =
+                  spawn_opt(fun() ->
+                                    M = build(Builder, pairs(Size)),
+                                    Qs = keys() ++ extra(),
+                                    Results =
+                                        [begin
+                                             _Junk = lists:seq(1, 300 + I),
+                                             case I rem 5 of
+                                                 0 -> erlang:garbage_collect();
+                                                 _ -> ok
+                                             end,
+                                             {maps:is_key(Q, M), maps:get(Q, M, dflt),
+                                              maps:find(Q, M), Q =:= Q}
+                                         end || {I, Q} <- lists:zip(lists:seq(1, length(Qs)), Qs)],
+                                    Parent ! {gc_done, erlang:phash2(Results)}
+                            end,
+                            [monitor, {min_heap_size, 233}, {fullsweep_after, 0}]),
+              receive
+                  {gc_done, H} ->
+                      io:format("GC ~w ~w ~w~n", [Builder, Size, H])
+              end,
+              receive {'DOWN', Ref, process, Pid, _} -> ok end
+      end, [{puts, 33}, {puts, 64}, {from_list, 64}, {updates, 33}]).
+
+%% ---------------------------------------- slot-exit and reduction loops
+
+%% One line per query shape: the extra scheduler slot openings and the extra
+%% reductions of 1000 iterations over an empty loop of the same shape.
+loops() ->
+    lists:foreach(
+      fun({Name, Cs, Red}) ->
+              io:format("LOOP ~w context_switches=~w reductions=~w~n", [Name, Cs, Red])
+      end, query_loops(1000)).
+
+%% query_loops(Iterations) -> [{Name, ContextSwitches, Reductions}] with the
+%% control loop's cost already subtracted.
+query_loops(N) ->
+    Ks = pairs(64),
+    Flat = maps:from_list(lists:sublist(Ks, 8)),
+    Hamt = maps:from_list(Ks),
+    Puts = lists:foldl(fun({K, V}, M) -> M#{K => V} end, #{}, Ks),
+    Key = {v, {3, a}},
+    Flat2 = Flat#{Key => 1},
+    Hamt2 = Hamt#{Key => 1},
+    Puts2 = Puts#{Key => 1},
+    SFrom = sets:from_list([K || {K, _} <- Ks] ++ [Key], [{version, 2}]),
+    SAdd = lists:foldl(fun sets:add_element/2, sets:new([{version, 2}]),
+                       [K || {K, _} <- Ks] ++ [Key]),
+    Control = measure(fun() -> loop(N, fun() -> ok end) end),
+    Cases =
+        [{is_key_flat, fun() -> maps:is_key(Key, Flat2) end},
+         {is_key_hamt, fun() -> maps:is_key(Key, Hamt2) end},
+         {is_key_puts, fun() -> maps:is_key(Key, Puts2) end},
+         {is_map_key_puts, fun() -> erlang:is_map_key(Key, Puts2) end},
+         {get_hamt, fun() -> maps:get(Key, Hamt2) end},
+         {get_puts, fun() -> maps:get(Key, Puts2) end},
+         {match_puts, fun() -> case Puts2 of #{Key := _} -> ok end end},
+         {absent_puts, fun() -> maps:is_key({v, {4, a}}, Puts2) end},
+         {sets_from_list, fun() -> sets:is_element(Key, SFrom) end},
+         {sets_add_element, fun() -> sets:is_element(Key, SAdd) end},
+         {eq_compound, fun() -> {v, {3, a}} =:= Key end},
+         {ne_compound, fun() -> {v, {3, b}} =/= Key end}],
+    [begin
+         {Cs, Red} = measure(fun() -> loop(N, F) end),
+         {Name, Cs - element(1, Control), Red - element(2, Control)}
+     end || {Name, F} <- Cases].
+
+loop(0, _) -> ok;
+loop(N, F) -> F(), loop(N - 1, F).
+
+measure(F) ->
+    erlang:garbage_collect(),
+    {Cs0, _} = erlang:statistics(context_switches),
+    {reductions, R0} = process_info(self(), reductions),
+    F(),
+    {reductions, R1} = process_info(self(), reductions),
+    {Cs1, _} = erlang:statistics(context_switches),
+    {Cs1 - Cs0, R1 - R0}.
