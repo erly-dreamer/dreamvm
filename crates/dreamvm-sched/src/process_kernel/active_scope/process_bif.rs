@@ -3686,15 +3686,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .state
                     .prepare_resident_delivery_route(&target)
                     .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
-                let requester = self.process().pid.clone();
+                let requester = &self
+                    .context
+                    .residents
+                    .current_process()
+                    .expect("an active BEAM scope owns its current process")
+                    .pid;
                 let reply_route = if route.is_some() {
                     self.context
                         .state
-                        .prepare_transferable_resident_delivery_route(&requester)
+                        .prepare_transferable_resident_delivery_route(requester)
                 } else {
                     self.context
                         .state
-                        .prepare_resident_delivery_route(&requester)
+                        .prepare_resident_delivery_route(requester)
                 }
                 .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
                 .ok_or(ResidentStatelessBifFailure::Dispatch)?;

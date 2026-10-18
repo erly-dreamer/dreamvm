@@ -2853,7 +2853,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         call: dreamvm_interp::ResidentProcessBifCall,
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
     {
-        let requester = self.process().pid.clone();
+        let requester = &self
+            .context
+            .residents
+            .current_process()
+            .expect("an active BEAM scope owns its current process")
+            .pid;
         let admitted = (|| -> Result<_, ()> {
             let targets = self.context.state.try_live_pids().map_err(|_| ())?;
             let mut requests = Vec::new();
@@ -2872,7 +2877,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let reply = self
                     .context
                     .state
-                    .prepare_transferable_resident_delivery_route(&requester)?
+                    .prepare_transferable_resident_delivery_route(requester)?
                     .ok_or(())?
                     .prepare_process_liveness_reply(ack)?;
                 requests.push(route.prepare_reset_seq_trace_request(reply)?);

@@ -1569,7 +1569,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 })
             }
             Query::Enumerate => {
-                let requester = self.process().pid.clone();
+                let requester = &self
+                    .context
+                    .residents
+                    .current_process()
+                    .expect("an active BEAM scope owns its current process")
+                    .pid;
                 let domain = self.context.state.identity_domain().clone();
                 let admitted = (|| -> Result<_, ()> {
                     let targets = self.context.state.try_live_pids().map_err(|_| ())?;
@@ -1592,7 +1597,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let reply = self
                             .context
                             .state
-                            .prepare_transferable_resident_delivery_route(&requester)?
+                            .prepare_transferable_resident_delivery_route(requester)?
                             .ok_or(())?
                             .prepare_native_info_reply(fence)?;
                         requests.push(route.prepare_native_info_request(reply)?);
