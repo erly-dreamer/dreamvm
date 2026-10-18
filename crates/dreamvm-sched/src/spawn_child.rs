@@ -4984,16 +4984,15 @@ impl ChildReceipt {
                 .core
                 .as_mut()
                 .ok_or(ChildReadyError::AdmissionIncomplete)?;
-            (
-                Arc::clone(
-                    core.runtime_slot
-                        .as_ref()
-                        .ok_or(ChildReadyError::AdmissionIncomplete)?,
-                ),
-                core.runtime
-                    .take()
-                    .ok_or(ChildReadyError::AdmissionIncomplete)?,
-            )
+            let runtime_slot = core
+                .runtime_slot
+                .as_ref()
+                .ok_or(ChildReadyError::AdmissionIncomplete)?;
+            let runtime = core
+                .runtime
+                .take()
+                .ok_or(ChildReadyError::AdmissionIncomplete)?;
+            (runtime_slot, runtime)
         };
         let wiring = ChildActivationWiring::runtime(
             self.runtime_installer
@@ -5043,16 +5042,15 @@ impl ChildReceipt {
                 .core
                 .as_mut()
                 .ok_or(ChildReadyError::AdmissionIncomplete)?;
-            (
-                Arc::clone(
-                    core.runtime_slot
-                        .as_ref()
-                        .ok_or(ChildReadyError::AdmissionIncomplete)?,
-                ),
-                core.runtime
-                    .take()
-                    .ok_or(ChildReadyError::AdmissionIncomplete)?,
-            )
+            let runtime_slot = core
+                .runtime_slot
+                .as_ref()
+                .ok_or(ChildReadyError::AdmissionIncomplete)?;
+            let runtime = core
+                .runtime
+                .take()
+                .ok_or(ChildReadyError::AdmissionIncomplete)?;
+            (runtime_slot, runtime)
         };
         let wiring = ChildActivationWiring::runtime(
             self.runtime_installer
