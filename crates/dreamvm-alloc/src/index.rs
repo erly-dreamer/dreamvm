@@ -1,51 +1,30 @@
 use crate::account::Account;
 use allocator_api2::alloc::System;
-use hashbrown::HashMap;
-use std::{
-    hash::{BuildHasherDefault, Hasher},
-    sync::{Mutex, MutexGuard},
-};
+use hashbrown::{HashTable, hash_table};
+use std::sync::{Mutex, MutexGuard};
 
 // Splitting the index across shards lets threads freeing unrelated blocks
 // take different locks.
 const SHARDS: usize = 16;
 
 // Keys are addresses returned by the allocator, not attacker-chosen input, so
-// a fast non-cryptographic mix is enough. It spreads the always-zero low bits
-// of aligned addresses across the hash. The map compares full keys, so a
-// collision costs a probe, never a wrong entry.
-fn mix_address(address: usize) -> u64 {
-    let mut value = address as u64;
-    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    value ^ (value >> 31)
+// a fast non-cryptographic mix is enough. A folded 128-bit multiply spreads
+// the always-zero low bits of aligned addresses across the hash. The table
+// compares full addresses, so a collision costs a probe, never a wrong entry.
+fn hash_address(address: usize) -> u64 {
+    let product = (address as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835);
+    (product as u64) ^ ((product >> 64) as u64)
 }
 
-#[derive(Default)]
-struct AddressHasher(u64);
-
-impl Hasher for AddressHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write_usize(&mut self, address: usize) {
-        self.0 = mix_address(address);
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        // The index hashes `usize` keys, which call `write_usize`. This path
-        // exists only because `Hasher` requires it.
-        for &byte in bytes {
-            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
-            self.0 = (self.0 ^ (self.0 >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        }
-    }
+// A block's shard comes from bits the table itself does not use: it takes the
+// low bits to pick a slot and the top seven to filter probes.
+fn shard_of(hash: u64) -> usize {
+    ((hash >> 32) as usize) % SHARDS
 }
 
-// The map allocates from `System` directly. Allocating through the global
+// The table allocates from `System` directly. Allocating through the global
 // allocator would re-enter `Allocator` while it holds a shard lock.
-type Entries = HashMap<usize, Entry, BuildHasherDefault<AddressHasher>, System>;
+type Entries = HashTable<(usize, Entry), System>;
 
 pub(crate) struct Entry {
     pub(crate) account: Account,
@@ -66,17 +45,12 @@ pub(crate) struct Index {
 impl Index {
     pub(crate) const fn new() -> Self {
         Self {
-            shards: [const {
-                Shard(Mutex::new(HashMap::with_hasher_in(
-                    BuildHasherDefault::new(),
-                    System,
-                )))
-            }; SHARDS],
+            shards: [const { Shard(Mutex::new(HashTable::new_in(System))) }; SHARDS],
         }
     }
 
-    fn shard(&self, address: usize) -> MutexGuard<'_, Entries> {
-        let index = (mix_address(address) as usize) % SHARDS;
+    fn shard(&self, hash: u64) -> MutexGuard<'_, Entries> {
+        let index = shard_of(hash);
         // A panic while holding a shard lock would mean unwinding out of the
         // allocator, so a poisoned lock cannot happen in a working process.
         match self.shards[index].0.lock() {
@@ -99,21 +73,20 @@ impl Index {
         // is not yet visible to any other thread, so nothing can free it in
         // between.
         account.charge(bytes);
-        let mut entries = self.shard(address);
+        let hash = hash_address(address);
+        let mut entries = self.shard(hash);
         #[cfg(test)]
         let refused = FAIL_RESERVATION.with(|armed| armed.replace(false));
         #[cfg(not(test))]
         let refused = false;
-        if refused || entries.try_reserve(1).is_err() {
+        if refused || entries.try_reserve(1, entry_hash).is_err() {
             drop(entries);
             account.release(bytes);
             return Err(account);
         }
         // An address can only be live once. A duplicate means a block was
         // freed without its entry being removed.
-        if entries.insert(address, Entry { account, bytes }).is_some() {
-            std::process::abort();
-        }
+        insert_unique(&mut entries, hash, address, Entry { account, bytes });
         Ok(())
     }
 
@@ -130,8 +103,9 @@ impl Index {
         new_bytes: usize,
         resize: impl FnOnce() -> *mut u8,
     ) -> Option<*mut u8> {
-        let mut entries = self.shard(address);
-        let entry = entries.get_mut(&address)?;
+        let hash = hash_address(address);
+        let mut entries = self.shard(hash);
+        let (_, entry) = entries.find_mut(hash, |(key, _)| *key == address)?;
         let resized = resize();
         if resized.is_null() {
             return Some(resized);
@@ -143,9 +117,10 @@ impl Index {
         }
         entry.bytes = new_bytes;
         if resized.addr() != address {
-            let Some(entry) = entries.remove(&address) else {
+            let Ok(occupied) = entries.find_entry(hash, |(key, _)| *key == address) else {
                 std::process::abort();
             };
+            let ((_, entry), _) = occupied.remove();
             drop(entries);
             self.record_moved(resized.addr(), entry);
         }
@@ -156,25 +131,49 @@ impl Index {
     // uncounted. If the shard cannot grow, the allocator is out of memory for
     // its own metadata: abort, as an out-of-memory allocation would.
     fn record_moved(&self, address: usize, entry: Entry) {
-        let mut entries = self.shard(address);
-        if entries.try_reserve(1).is_err() || entries.insert(address, entry).is_some() {
+        let hash = hash_address(address);
+        let mut entries = self.shard(hash);
+        if entries.try_reserve(1, entry_hash).is_err() {
             std::process::abort();
         }
+        insert_unique(&mut entries, hash, address, entry);
     }
 
     #[cfg(test)]
     pub(crate) fn tracks(&self, address: usize) -> bool {
-        self.shard(address).contains_key(&address)
+        let hash = hash_address(address);
+        self.shard(hash)
+            .find(hash, |(key, _)| *key == address)
+            .is_some()
     }
 
     pub(crate) fn observes(&self, address: usize, account: &Account, bytes: usize) -> bool {
-        self.shard(address)
-            .get(&address)
-            .is_some_and(|entry| entry.bytes == bytes && entry.account.is(account))
+        let hash = hash_address(address);
+        self.shard(hash)
+            .find(hash, |(key, _)| *key == address)
+            .is_some_and(|(_, entry)| entry.bytes == bytes && entry.account.is(account))
     }
 
     pub(crate) fn remove(&self, address: usize) -> Option<Entry> {
-        self.shard(address).remove(&address)
+        let hash = hash_address(address);
+        let mut entries = self.shard(hash);
+        let occupied = entries.find_entry(hash, |(key, _)| *key == address).ok()?;
+        let ((_, entry), _) = occupied.remove();
+        Some(entry)
+    }
+}
+
+fn entry_hash((address, _): &(usize, Entry)) -> u64 {
+    hash_address(*address)
+}
+
+// The caller has reserved room, so this cannot allocate.
+fn insert_unique(entries: &mut Entries, hash: u64, address: usize, entry: Entry) {
+    match entries.entry(hash, |(key, _)| *key == address, entry_hash) {
+        hash_table::Entry::Vacant(vacant) => {
+            vacant.insert((address, entry));
+        }
+        hash_table::Entry::Occupied(_) => std::process::abort(),
     }
 }
 

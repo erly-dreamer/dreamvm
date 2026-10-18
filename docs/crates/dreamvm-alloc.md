@@ -54,7 +54,7 @@ shut down still release correctly.
 - A block's index entry is removed before the block is freed, so another
   thread cannot be handed the same address while a stale entry exists. A
   duplicate key on insert aborts, because it means that rule was broken.
-- The index map allocates from `System` directly, so it never re-enters the
+- The index tables allocate from `System` directly, so it never re-enters the
   observing allocator while holding a shard lock.
 - Resizes stay in the backend's own `realloc`; the charge moves by the size
   difference. A tracked block is resized while its index shard is locked, so
