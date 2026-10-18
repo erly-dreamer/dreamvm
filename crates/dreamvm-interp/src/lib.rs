@@ -4297,6 +4297,25 @@ struct SavedDebuggerXContext {
 }
 
 impl SavedDebuggerXContext {
+    fn at_source(
+        owner: &Arc<ExecutionModuleOwnerRecord>,
+        ip: usize,
+        instruction: &Instruction,
+    ) -> Option<Self> {
+        let live = match instruction {
+            Instruction::Call { arity, .. } | Instruction::CallOnly { arity, .. } => {
+                *arity as usize
+            }
+            Instruction::Return => 1,
+            _ => return None,
+        };
+        Some(Self {
+            owner: Arc::clone(owner),
+            ip,
+            live,
+        })
+    }
+
     fn assert_detached_root_contract(&self) {
         let Self { owner, ip, live } = self;
         let _: &Arc<ExecutionModuleOwnerRecord> = owner;
@@ -9788,21 +9807,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // prefix. Return retains its actual result in X0. Capture only
                 // these qualified contexts at this original stop producer;
                 // other stop families need their own admission contract.
-                self.process.debugger_x_context = match instr {
-                    Instruction::Call { arity, .. } | Instruction::CallOnly { arity, .. } => {
-                        Some(SavedDebuggerXContext {
-                            owner: Arc::clone(&self.cur_module.owner().record),
-                            ip,
-                            live: *arity as usize,
-                        })
-                    }
-                    Instruction::Return => Some(SavedDebuggerXContext {
-                        owner: Arc::clone(&self.cur_module.owner().record),
-                        ip,
-                        live: 1,
-                    }),
-                    _ => None,
-                };
+                self.process.debugger_x_context =
+                    SavedDebuggerXContext::at_source(&self.cur_module.owner().record, ip, instr);
 
                 let receive_candidate_active = self.process.has_active_resident_receive_candidate();
 

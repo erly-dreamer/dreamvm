@@ -3141,6 +3141,14 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         state.resume = frame.resume;
         state.paid = debit.paid_reductions();
         state.returned_x_clobber = false;
+        // The original source and complete current bank now agree. Preserve
+        // the same authored call/result prefix as an interpreted stop, without
+        // treating the native transport bank or root inventory as an extent.
+        self.process.debugger_x_context = SavedDebuggerXContext::at_source(
+            &self.request.owner.0,
+            frame.source.offset.index(),
+            &module.instructions[frame.source.offset.index()],
+        );
         self.published = true;
         Ok(())
     }

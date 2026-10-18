@@ -6633,7 +6633,16 @@ mod tests {
                     return dreamvm_etf::owned_to_etf(value).expect("complete inspection report");
                 }
                 RunResult::Exception(pid, error) if pid == requester => {
-                    panic!("inspection requester raised {error:?}");
+                    let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error
+                    else {
+                        panic!("{target_function}, native={native}: {error:?}");
+                    };
+                    let (_, _, reason, trace) = exception.into_parts();
+                    panic!(
+                        "{target_function}, native={native}: {:?}, {:?}",
+                        dreamvm_etf::owned_to_etf(reason),
+                        dreamvm_etf::owned_to_etf(trace)
+                    );
                 }
                 RunResult::Drained => scheduler.park_for_io_public(1),
                 _ => {}

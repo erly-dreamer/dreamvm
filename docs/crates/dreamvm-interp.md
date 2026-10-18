@@ -2541,8 +2541,14 @@ qualified direct local-call and Return stops. The original dispatcher records
 the arranged argument prefix or X0 result with its exact retained dispatch
 owner and IP before its signal/yield boundary. Ordinary dispatch and accepted
 native entry invalidate that stopped view before register mutation; resident
-custody moves it with the original interpreter. This does not establish the
-remaining dynamic-call, trap, internal-instruction or native stop contracts.
+custody moves it with the original interpreter. Validated integer-native
+before-instruction publication records that same bounded source policy after
+restoring its original current bank, source, debit and parent state. The
+native transport-bank width and statepoint root inventory do not define the
+visible extent. The real scalar-loop control proves native invocation before
+ordinary suspension and compares its full report with pinned OTP and the
+independent interpreter. This does not establish other native statepoints or
+the remaining dynamic-call, trap and internal-instruction stop contracts.
 Those producers must retain their actual admitted context before the complete
 inspection surface can be qualified.
 
