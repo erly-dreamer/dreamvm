@@ -140,9 +140,7 @@ impl Scheduler {
             let Some(front) = downs.publishable_front() else {
                 break;
             };
-            let observer = front.observer.clone();
-            let mref = front.mref.clone();
-            let publication = if self.kernel.contains_resident(&observer) {
+            let publication = if self.kernel.contains_resident(&front.observer) {
                 let (plan, owned) =
                     match dreamvm_port::prepare_selected_port_monitor_down_plan(front, &local_node)
                     {
@@ -150,15 +148,15 @@ impl Scheduler {
                         Err(_) => break,
                     };
                 match self.kernel.publish_selected_port_monitor_down_plan(
-                    &observer,
-                    mref.clone(),
+                    &front.observer,
+                    front.mref.clone(),
                     plan,
                     owned,
                 ) {
                     Ok(publication) => publication,
                     Err(_) => break,
                 }
-            } else if self.kernel.resident_is_alive_observed(&observer) {
+            } else if self.kernel.resident_is_alive_observed(&front.observer) {
                 let object = match &front.object {
                     dreamvm_port::PortDownObject::Handle(port) => {
                         dreamvm_resources::CrossSchedPortMonitorObject::Handle(port.clone())
@@ -169,8 +167,8 @@ impl Scheduler {
                 };
                 let signal = CrossSchedSignal::PortMonitorDown(
                     dreamvm_resources::CrossSchedPortMonitorDown::new(
-                        observer.clone(),
-                        mref.clone(),
+                        front.observer.clone(),
+                        front.mref.clone(),
                         object,
                         front.reason.clone(),
                     ),
@@ -186,8 +184,8 @@ impl Scheduler {
                 .commit_front()
                 .expect("one prepared selected port DOWN remains at the front");
             if publication.is_some() {
-                let _ = self.kernel.with_resident_mut(&observer, |process| {
-                    process.take_selected_port_monitor_origin(&mref)
+                let _ = self.kernel.with_resident_mut(&down.observer, |process| {
+                    process.take_selected_port_monitor_origin(&down.mref)
                 });
             }
             if publication
