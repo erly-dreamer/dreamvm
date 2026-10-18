@@ -10003,6 +10003,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     || steps >= SLOT_STEP_CAP
                     || dreamvm_gc::young_alloc_pressure())
             {
+                if std::env::var_os("DREAM_DEBUGGER_DIAGNOSTIC").is_some() {
+                    eprintln!("DEBUGGER original opcode stop module={} ip={ip} fcalls={fcalls} steps={steps} pressure={} context={} instruction={instr:?}", module_arc.module_name(), dreamvm_gc::young_alloc_pressure(), self.process.debugger_x_context.is_some());
+                }
                 // Boundary: flush the loop-locals so the signal drain and the
                 // scheduler observe the live position/budget.
                 self.process.ip = ip;
@@ -11435,6 +11438,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .admitted_beam_call_entry
                     .take()
                     .expect("validated original local entry");
+                if std::env::var_os("DREAM_DEBUGGER_DIAGNOSTIC").is_some() {
+                    eprintln!("DEBUGGER consume admitted entry module={} ip={} arity={} fcalls={}", s.cur_module.module_name(), entry.ip, entry.arity, s.process.fcalls);
+                }
                 match entry.hooks {
                     AdmittedBeamEntryHooks::Local { label, kind } => s
                         .finish_local_call_entry(entry.arity, label, entry.ip, kind, None, false)
