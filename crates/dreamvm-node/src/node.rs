@@ -509,6 +509,10 @@ pub struct DreamNode {
     /// scheduler's processes produced it. A new claim is installed only after
     /// the previous ingress and head have fully drained.
     pub(crate) outbound_ingress: Option<crate::driver::OutboundDistIngress>,
+    /// Test hook: how many reverse-exit fanout admissions to refuse, standing in
+    /// for the allocation failure that refuses them in production.
+    #[cfg(test)]
+    pub(crate) reverse_exit_admission_refusals: std::sync::atomic::AtomicU32,
     /// Sole outbound head (send, group-leader control, spawn request or spawn
     /// reply), retained across bounded encoder and transport drive calls. While
     /// present, no later distribution operation may pass it.
@@ -1115,6 +1119,8 @@ impl DreamNode {
             pool: HashMap::new(),
 
             outbound_ingress: None,
+            #[cfg(test)]
+            reverse_exit_admission_refusals: std::sync::atomic::AtomicU32::new(0),
             selected_dist_head: None,
             dialer,
             acceptor: None,
@@ -3957,6 +3963,18 @@ impl DreamNode {
     /// Reserve exact failure bookkeeping before a reverse-exit source is
     /// consumed or any connection is touched.
     pub(crate) fn prepare_reverse_exit_fanout(&self) -> Result<ReverseExitFanoutAdmission, ()> {
+        #[cfg(test)]
+        if self
+            .reverse_exit_admission_refusals
+            .fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |left| left.checked_sub(1),
+            )
+            .is_ok()
+        {
+            return Err(());
+        }
         let mut failures = Vec::new();
         failures
             .try_reserve_exact(self.pool.len())

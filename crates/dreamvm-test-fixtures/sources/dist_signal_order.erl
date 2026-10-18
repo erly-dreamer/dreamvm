@@ -18,6 +18,7 @@
     unlink_then_exit/1,
     link_then_exit/1,
     monitor_then_exit/1,
+    quick_exit/0,
     group_leader_then_send/1,
     exit_then_large_send/1,
     large_send_then_exit/1
@@ -92,6 +93,10 @@ large_send_then_exit(R) ->
 %% The test flushes the link while the process waits here. Its quiet window is
 %% longer than this timeout, so the timer is due by the time the test resumes
 %% the scheduler.
+%% A spawned child that dies at once, for the spawn-reply ordering test.
+quick_exit() ->
+    exit(boom).
+
 go() ->
     receive
     after 200 -> ok
