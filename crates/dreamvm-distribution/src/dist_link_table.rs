@@ -321,10 +321,11 @@ impl DistMonitorTable {
 
     /// Record a monitor placed by `watcher_pid` on `local_pid` under `ref_`.
     pub fn insert(&mut self, ref_: ErlRef, local_pid: DreamPid, watcher_pid: ErlPid) {
+        let wire_target = MonitorTarget::Pid(local_pid.to_erly());
         self.monitors.push(RemoteMonitorEntry {
             ref_,
-            local_target: Some(local_pid.clone()),
-            wire_target: MonitorTarget::Pid(local_pid.to_erly()),
+            local_target: Some(local_pid),
+            wire_target,
             remote_watcher: watcher_pid,
         });
     }
@@ -353,10 +354,11 @@ impl DistMonitorTable {
             return;
         }
         debug_assert!(self.monitors.len() < self.monitors.capacity());
+        let wire_target = MonitorTarget::Pid(local_pid.to_erly());
         self.monitors.push(RemoteMonitorEntry {
             ref_,
-            local_target: Some(local_pid.clone()),
-            wire_target: MonitorTarget::Pid(local_pid.to_erly()),
+            local_target: Some(local_pid),
+            wire_target,
             remote_watcher: watcher_pid,
         });
     }
