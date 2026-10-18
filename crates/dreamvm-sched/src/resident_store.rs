@@ -14288,7 +14288,14 @@ mod tests {
     /// producer needs it; retained allocation and population density remain
     /// separate resource obligations.
     // One heap baseline word ensures new cold allocations request reclamation.
-    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1248;
+    //
+    // 1264 = 1248 + 16, both from `Process` fields (792 -> 808 bytes): the
+    // explicit `scheduler_binding` that survives offline suspension (added
+    // 2026-10-10, e60b260db) and the unsent `busy_port_send` resume request
+    // (2026-10-17, d345e3b77). Both are read on the wake and TrapWaiting
+    // paths, so they stay inline; moving them behind the rare box would add an
+    // allocation to those paths to save 16 bytes per process.
+    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1264;
 
     /// Structural density of one current resident.
     ///
