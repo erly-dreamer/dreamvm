@@ -6281,9 +6281,16 @@ impl Scheduler {
                     // A retained receive coordinate must settle before an
                     // ordinary prefix can mutate its Inbox generation. Terminal
                     // signals still preempt that original task.
+                    // A native external escape has published only its original
+                    // unpaid source. Finish one admission attempt before an
+                    // ordinary suspension can acknowledge that intermediate
+                    // state. Retained source/provider phases end the deferral;
+                    // terminal controls keep their original precedence.
                     if !retained_load_binary_barrier
                         && (terminal_signal_pending
                             || !task.interp.has_active_resident_receive_candidate())
+                        && (terminal_signal_pending
+                            || !task.interp.has_unadmitted_native_external_call())
                         && (active_kernel.process().has_pending_signals()
                             || active_kernel.has_current_staged_arrival())
                     {

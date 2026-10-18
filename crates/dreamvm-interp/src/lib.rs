@@ -9721,7 +9721,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
-        if self.prebody_budget_due()
+        if self.call_prebody_stop_due()
             && self
                 .process
                 .resident_stateless_bif
@@ -10028,7 +10028,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     || (external_call_admission
                         && self.preemptible
                         && P::ALLOW_PREEMPTION
-                        && P::YieldStrategy::should_yield(fcalls)))
+                        && (P::YieldStrategy::should_yield(fcalls)
+                            || self.original_call_has_pending_controls())))
             {
                 if self.process.paid_call_source.is_none() {
                     self.process.paid_call_source = Some(PaidCallSource {
@@ -10238,7 +10239,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
                     mut request,
                 })) => {
-                    if !semantic_continuation && self.prebody_budget_due() {
+                    if !semantic_continuation && self.call_prebody_stop_due() {
                         self.process
                             .park_stateless_bif_prebody(request)
                             .map_err(InterpError::StatelessBifDispatchFailed)?;
@@ -14512,10 +14513,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         entry_ip: usize,
         native: Option<NativeLocalCallKind>,
     ) -> Result<DispatchStep, InterpError> {
+        // The receipt still qualifies the original native action's pending
+        // controls until this actual target commit consumes it.
+        let stop_before_hooks = self.call_prebody_stop_due();
         // Committing the target consumes this invocation's source receipt even
         // when a recursive tail call keeps the same generation and coordinate.
         self.process.paid_call_source = None;
-        if self.prebody_budget_due() {
+        if stop_before_hooks {
             let arity = self
                 .cur_module
                 .function_at_ip(entry_ip)
@@ -16995,7 +16999,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 native_entry_intercept_kind(module_name, func_name, arity),
                 Some(NativeEntryInterceptKind::Apply2 | NativeEntryInterceptKind::Apply3)
             );
-        if self.prebody_budget_due()
+        if self.call_prebody_stop_due()
             && self.process.paid_call_source.is_some()
             && !is_apply_instruction
             && Self::module_may_intercept(module_name)
@@ -17449,7 +17453,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     } else {
                         ResidentStatelessBifSite::CallExt
                     };
-                    let fallback = self.prebody_budget_due().then(|| ProcessBifMfaFallback {
+                    let fallback = self.call_prebody_stop_due().then(|| ProcessBifMfaFallback {
                         module: AtomIndex::pack(module.clone(), 0, 0),
                         function: AtomIndex::pack(function.clone(), 0, 0),
                         arity,
@@ -17755,10 +17759,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.dispatch_direct_process_bif_retaining_call(&mut Some(call), true, fallback)
     }
 
-    fn prebody_budget_due(&self) -> bool {
+    fn original_call_has_pending_controls(&self) -> bool {
         self.preemptible
             && P::ALLOW_PREEMPTION
-            && P::YieldStrategy::should_yield(self.process.fcalls)
+            && (self.process.paid_call_source.is_some()
+                || self
+                    .process
+                    .pending_native_external_call_matches(self.cur_module.owner(), self.process.ip))
+            && self.proc_ctx.as_ref().is_some_and(|context| {
+                context
+                    .resident_ops
+                    .exact_current_has_pending_signal(&self.process.pid)
+            })
+    }
+
+    fn call_prebody_stop_due(&self) -> bool {
+        (self.preemptible
+            && P::ALLOW_PREEMPTION
+            && P::YieldStrategy::should_yield(self.process.fcalls))
+            || self.original_call_has_pending_controls()
     }
 
     fn resume_process_bif_prebody(&mut self) -> Result<DispatchStep, InterpError> {
@@ -17902,7 +17921,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         // Ready terminals above already own their invocation. Only the
         // original not-yet-invoked call can become a prebody continuation.
-        if allow_prebody_stop && self.prebody_budget_due() {
+        if allow_prebody_stop && self.call_prebody_stop_due() {
             self.process
                 .validate_direct_process_bif_invocation(call, &current_owner)?;
             assert!(self.process.parked_direct_process_bif_trap.is_none());

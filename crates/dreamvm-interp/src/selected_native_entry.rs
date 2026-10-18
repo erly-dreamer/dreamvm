@@ -2149,20 +2149,52 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             drop(self.native_local_call.pending_external.take());
         }
     }
+    pub(super) fn pending_native_external_call_matches(
+        &self,
+        owner: &ExecutionModuleOwner,
+        ip: usize,
+    ) -> bool {
+        self.native_local_call
+            .pending_external
+            .as_ref()
+            .and_then(|attachment| attachment.state.as_ref())
+            .is_some_and(|state| state.source.offset.index() == ip && state.owner.same_owner(owner))
+    }
+
+    /// Finish one original native external action's admission before ordinary
+    /// controls can suspend its intermediate before-instruction publication.
+    /// A retained receipt or provider phase already owns a completed admission
+    /// attempt, so it must service those controls rather than defer again.
+    #[doc(hidden)]
+    pub fn has_unadmitted_native_external_call(&self) -> bool {
+        self.paid_call_source.is_none()
+            && !self
+                .resident_stateless_bif
+                .as_ref()
+                .is_some_and(|holder| holder.prebody_request.is_some())
+            && !self
+                .parked_direct_process_bif_trap
+                .as_ref()
+                .is_some_and(|holder| {
+                    matches!(
+                        holder.stage,
+                        ParkedResidentProcessBifTrapStage::BeforeBody
+                            | ParkedResidentProcessBifTrapStage::Declined
+                    )
+                })
+            && self
+                .dispatch_module
+                .as_ref()
+                .is_some_and(|owner| self.pending_native_external_call_matches(owner, self.ip))
+    }
+
     pub(super) fn commit_native_external_caller(
         &mut self,
         owner: &ExecutionModuleOwner,
         ip: usize,
         tail: bool,
     ) -> Option<NativeExternalCallerAttachmentBox> {
-        let matches = self
-            .native_local_call
-            .pending_external
-            .as_ref()
-            .and_then(|attachment| attachment.state.as_ref())
-            .is_some_and(|state| {
-                state.source.offset.index() == ip && state.owner.same_owner(owner)
-            });
+        let matches = self.pending_native_external_call_matches(owner, ip);
         if !matches {
             return None;
         }
@@ -3149,11 +3181,6 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             frame.source.offset.index(),
             &module.instructions[frame.source.offset.index()],
         );
-        if std::env::var_os("DREAM_DEBUGGER_DIAGNOSTIC").is_some()
-            && module.module_name().as_str() == "debugger_inspection_probe"
-        {
-            eprintln!("DEBUGGER native publication ip={} fcalls={} paid={:?} instruction={:?}", frame.source.offset.index(), frame.reductions, debit.paid_reductions(), &module.instructions[frame.source.offset.index()]);
-        }
         self.published = true;
         Ok(())
     }

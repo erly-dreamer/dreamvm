@@ -2302,9 +2302,6 @@ impl ProcessKernel {
                     // slot entry; an existing callable/resume owner wins.
                     task.interp
                         .seed_activated_dispatch_module(&task.module);
-        if parsed.debugger.is_some() && std::env::var_os("DREAM_DEBUGGER_DIAGNOSTIC").is_some() {
-            eprintln!("DEBUGGER route=parked observed={:?} current={:?} hold={}", observed_status, resident.process().status, resident.process().has_suspend_hold());
-        }
                     let mut execution = task
                         .interp
                         .selected_introspect_execution_snapshot(

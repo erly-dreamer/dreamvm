@@ -6591,7 +6591,12 @@ mod tests {
             let result = scheduler.run_one();
             let counts = execution_word_invocation::observation::snapshot();
             if native {
-                if counts.calls > 0 && counts.exits[1] > 0 {
+                let stop = if target_function == "external_spin" {
+                    3
+                } else {
+                    1
+                };
+                if counts.calls > 0 && counts.exits[stop] > 0 {
                     witnessed = true;
                     break;
                 }
@@ -6615,10 +6620,11 @@ mod tests {
         // The real BEAM requester now performs ordinary suspend/query/kill.
         let function = scheduler
             .atom_table()
-            .intern(if target_function == "spin" {
-                "inspect_spinning"
-            } else {
-                "inspect_native_spinning"
+            .intern(match target_function {
+                "spin" => "inspect_spinning",
+                "external_spin" => "inspect_external_spinning",
+                "native_spin" => "inspect_native_spinning",
+                _ => panic!("a qualified real inspection entry"),
             })
             .expect("requester entry");
         let entry = scheduler
@@ -6714,6 +6720,15 @@ mod tests {
         assert_eq!(
             real_scheduler_spinning_inspection(true, "native_spin"),
             expected_native
+        );
+        let expected_external = expected("external_spin", 380);
+        assert_eq!(
+            real_scheduler_spinning_inspection(false, "external_spin"),
+            expected_external
+        );
+        assert_eq!(
+            real_scheduler_spinning_inspection(true, "external_spin"),
+            expected_external
         );
     }
 

@@ -7734,20 +7734,29 @@ fn real_recursive_external_entry_charges_each_invocation_once() {
         ),
         &atoms,
     );
-    let entry = module.module().resolve_function(&Atom::known("recursive_external"), 0)
+    let entry = module
+        .module()
+        .resolve_function(&Atom::known("recursive_external"), 0)
         .expect("the committed remote recursive entry");
     let mut process = make_process();
     process.ip = entry;
     process.seed_activated_dispatch_module(&module);
     for _ in 0..3 {
         process.fcalls = 1;
-        let result = test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None)
-            .run_slot();
-        assert!(matches!(result, Err(InterpError::Yielded { resume_ip }) if resume_ip == entry),
-            "each invocation admits the same actual target: {result:?}");
-        assert_eq!(process.fcalls, 0, "one original remote-call debit per invocation");
+        let result =
+            test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None).run_slot();
+        assert!(
+            matches!(result, Err(InterpError::Yielded { resume_ip }) if resume_ip == entry),
+            "each invocation admits the same actual target: {result:?}"
+        );
+        assert_eq!(
+            process.fcalls, 0,
+            "one original remote-call debit per invocation"
+        );
         assert!(process.paid_call_source.is_none());
-        let pending = process.admitted_beam_call_entry.as_ref()
+        let pending = process
+            .admitted_beam_call_entry
+            .as_ref()
             .expect("the original callee's remaining entry hooks");
         assert_eq!(pending.ip, entry);
         assert_eq!(pending.arity, 0);

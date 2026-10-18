@@ -249,9 +249,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             self.context.state,
         )?;
         let mut pins = std::mem::take(&mut parsed.pins);
-        if parsed.debugger.is_some() && std::env::var_os("DREAM_DEBUGGER_DIAGNOSTIC").is_some() {
-            eprintln!("DEBUGGER route=active observed={:?} current={:?} hold={}", observed_status, self.process().status, self.process().has_suspend_hold());
-        }
         let mut execution_snapshot = task
             .interp
             .selected_introspect_execution_snapshot(

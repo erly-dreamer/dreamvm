@@ -2583,6 +2583,15 @@ with unrelated intercepts. That source has no admitted callee extent yet and
 remains an explicit inspection gap; successful user-module controls do not
 qualify those library entries.
 
+A native external escape retains its original unadmitted call action.
+Ordinary arrival service waits for one admission attempt, while terminal
+controls retain their original priority. A committed BEAM target retains its
+entry hooks before requesting service; a callback prebody or failed admission
+retains its original packet or source receipt and ends that deferral. Pending
+controls therefore run before any remaining callee hook or provider body,
+without turning a before-instruction native publication into a fabricated
+callee snapshot. Copied arguments and full physical roots remain unchanged.
+
 Validated integer-native before-instruction publication still records its
 bounded source policy after restoring the original bank, source, debit and
 parents. The scalar-loop control proves actual native invocation, but cannot
