@@ -1416,6 +1416,15 @@ The remaining items share the current `DistEvent::SpawnRequest` /
   publication. DREAM decodes arguments in the router instead of delivering
   them to the child as a message; the implementation must still emit OTP's
   second seq-trace message and retain its serial and child-clock meaning.
+  In the accepted path, the child sends the spawn reply before receiving
+  the argument-list message in `erts_internal:dist_spawn_init/1`. With an
+  initial serial of zero, a pinned live-peer probe observes request receive
+  `{0,1}`, reply send `{1,2}`, then argument receive `{0,2}`. User code starts
+  with serial 2 and lastcnt 0 in its token; its first send uses `{2,3}`.
+  The refused `badopt` path instead reports request receive `{0,1}` and
+  reply send `{1,2}`, both attributed to the node rather than a child pid,
+  with no argument receive. Preserve these identities and event order when
+  projecting already-decoded arguments into the existing child admission.
 
 - **A wire-level improper spawn `Opts` is unreachable from a conforming
   sender.** `dream_dist_spawn_opts_diff.rs` now drives the improper-tail and
