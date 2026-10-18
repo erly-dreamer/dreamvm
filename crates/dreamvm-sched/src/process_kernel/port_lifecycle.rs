@@ -272,50 +272,6 @@ impl PreparedSelectedPortCloseTrace {
         Ok(prepared)
     }
 
-    #[cfg(feature = "port-read-header-reuse")]
-    fn prepare_header() -> Result<Self, Option<Self>> {
-        let mut storage = Vec::new();
-        storage.try_reserve_exact(1).map_err(|_| None)?;
-        storage.push(SelectedPortCloseTraceState {
-            incident: None,
-            send_closed: None,
-            send_routes: None,
-            connect_receive: None,
-            connect_receive_routes: None,
-            event: None,
-            routes: None,
-            retirement: None,
-            unregister: None,
-            unregister_event: None,
-            closing_name_route: None,
-            links: Vec::new(),
-            downs: None,
-            closed_delivery: None,
-            connected_delivery: None,
-            control_send: None,
-            completion: None,
-            output_delivery: None,
-            close_sources: None,
-            connect: None,
-            input: None,
-            control_schedule: None,
-        });
-        Ok(Self { storage })
-    }
-
-    #[cfg(feature = "port-read-header-reuse")]
-    fn prepare_port_header_and_identity(
-        table: &dreamvm_port::PortTable,
-        port: &dreamvm_term::Port,
-    ) -> Result<(Self, dreamvm_trace::registry::SelectedPortTraceIdentity), Option<Self>> {
-        let identity = dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(
-            port,
-            table.identity_domain(),
-        )
-        .ok_or(None)?;
-        Ok((Self::prepare_header()?, identity))
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_atomic_event(
         state: &mut ProcessState,

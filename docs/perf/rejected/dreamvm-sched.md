@@ -895,3 +895,71 @@ PortRead consumer keeps its supported no-session and SEND controls.
 trace modes and a simpler implementation demonstrates a repeatable CPU or
 cycle benefit against the concrete-class lookup without weakening refusal or
 route semantics.
+
+## Reuse the selected Port-read header across trace routes
+
+**Idea:** In the selected Port-read path, qualify the Port identity once and
+reuse the resulting header while preparing the RECEIVE and SCHEDULE trace
+routes. The candidate also skipped the RECEIVE-route snapshot when the read
+had no message. This targeted duplicate qualification and route preparation in
+`ProcessKernel::prepare_port_command_input` and the selected Port event path.
+
+**Verdict:** inconclusive. None and SEND results did not establish a CPU or
+cycle benefit or regression. The candidate also added a shared helper, a second
+header-state initializer, and conditional route plumbing without a clear
+enough result to justify that complexity. Keep the current implementation;
+this result does not close the broader Port-read opportunity.
+
+**Evidence:** Measured on 2026-10-18 on an Intel Core Ultra 9 285HX running
+Arch Linux, with `perf` 7.2.2-1. Baseline and candidate were ordinary release
+`dreamvm-sched` `host_op_capture` bench executables with the same complete
+artifact graph and profile; only the direct-crate candidate feature differed.
+The owning library used opt-level 3, no debug info, assertions or overflow
+checks, `test=false`, and no test-observability feature. Each invocation ran
+one Scheduler and sent 1,024 four-byte big-endian commands to a real `/bin/cat`
+Port, checking every full echoed payload. The two supported rows were
+`DREAM_HOST_CAPTURE_PORT_TRACE=none` and `send`; both used
+`DREAM_HOST_CAPTURE_TOTAL=1024`, `DREAM_HOST_CAPTURE_PEER_TOTAL=1`,
+`DREAM_HOST_CAPTURE_CPUS=2`, and `LC_ALL=C`. Invocations were pinned to CPU 2.
+All six functional legs passed.
+
+Each row used an initial block and an extra-seven block. Each block had two
+warmups, followed by seven AA pairs and seven AB pairs; together they provide
+14 AA and 14 AB pairs per row. The campaign retained 120 raw records: 112
+measured records and 8 warmups, with no timing exclusions. One initial
+quiet-gate check failed at a busy fraction of 0.196; it launched no workload
+and is reported separately, not counted as a measurement. The maximum
+successful-gate busy fraction was 0.020. The observer collected 5,379
+samples; no build process or CPU steal was observed. Load, PSI, and quiet-gate
+observations are context, not an explanation for the measured results.
+
+For each metric, the table gives the separate A and B arm medians, then the
+median of paired B/A percent changes and its 95% bootstrap interval. Positive
+paired changes mean the candidate cost more. Each interval uses 10,000
+resamples with seed 20261018 and sorted indices 249 and 9749. `task-clock` is
+in milliseconds; instructions and cycles are event counts.
+
+| Trace row | Phase | Pairs | Metric | A median | B median | Paired change % | 95% interval % |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| none | AA | 14 | instructions | 756226845.5 | 755992937.0 | -0.0033 | [-0.1065, +0.0887] |
+| none | AA | 14 | cycles | 1104524359.0 | 1103181762.5 | +0.0353 | [-0.2455, +0.3793] |
+| none | AA | 14 | task-clock | 632.985 | 634.245 | -0.5447 | [-1.7999, +1.0085] |
+| none | AB | 14 | instructions | 755137320.0 | 753106350.0 | -0.2221 | [-0.3536, +0.0156] |
+| none | AB | 14 | cycles | 1100333569.5 | 1096072091.0 | +0.0069 | [-0.9778, +2.1542] |
+| none | AB | 14 | task-clock | 629.310 | 620.845 | -1.1886 | [-3.4475, +0.4385] |
+| SEND | AA | 14 | instructions | 1177658722.5 | 1177127344.0 | -0.0208 | [-0.0880, +0.0685] |
+| SEND | AA | 14 | cycles | 1339364787.0 | 1338750464.0 | -0.1562 | [-1.0023, +0.0919] |
+| SEND | AA | 14 | task-clock | 732.075 | 738.785 | +0.3952 | [-0.7614, +1.3802] |
+| SEND | AB | 14 | instructions | 1176099815.5 | 1176993076.5 | +0.0423 | [-0.0647, +0.1845] |
+| SEND | AB | 14 | cycles | 1332810949.0 | 1333002083.0 | +0.2274 | [-0.4554, +0.5671] |
+| SEND | AB | 14 | task-clock | 730.565 | 734.265 | +0.7409 | [-0.9867, +1.8860] |
+
+**Source:** The candidate shared Port identity/header preparation between the
+selected read path and trace-route setup, and made the RECEIVE route snapshot
+conditional on a message being present. It retained the existing SCHEDULE
+route and refusal behavior. The candidate was not adopted; the existing
+implementation remains the baseline for any future comparison.
+
+**Reopen when:** A materially simpler implementation or a demonstrated
+consumer workload gives a reason to revisit header reuse. No minimum gain
+threshold is implied.
