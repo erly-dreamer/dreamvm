@@ -6,9 +6,11 @@ use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifTable, NetKernelStartReq};
-use dreamvm_host_runtime::install_compiled_native_child_factories;
+use dreamvm_code_server::{BootInstruction, BootScript, KernelProcessEntry};
+use dreamvm_host_runtime::{NetKernelHostLifecycle, install_compiled_native_child_factories};
 use dreamvm_node_substrate::ResidentHostEffects;
 use dreamvm_process::{ProcessStatus, SpawnOpts};
+use dreamvm_sched::controllers::boot_executor::BootExecutor;
 use dreamvm_sched::{RunResult, Scheduler, SchedulerId, SchedulerSet};
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Pid as DreamPid};
 use erly_etf::Term as EtfTerm;
@@ -29,23 +31,63 @@ fn bare_scheduler(runtime: &tokio::runtime::Runtime) -> Scheduler {
 }
 
 fn scheduler(runtime: &tokio::runtime::Runtime) -> Scheduler {
-    let mut scheduler = bare_scheduler(runtime);
-    load_cookie_sync_stand_in(&mut scheduler);
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP auth owner");
+    let ebins = otp.ebin_dirs().expect("pinned OTP module paths");
+    let modules = [
+        "auth",
+        "gen",
+        "gen_server",
+        "proc_lib",
+        "erlang",
+        "erts_internal",
+        "lists",
+        "ets",
+        "maps",
+    ]
+    .map(|name| {
+        let path = ebins
+            .iter()
+            .map(|ebin| ebin.join(format!("{name}.beam")))
+            .find(|path| path.is_file())
+            .expect("actual OTP auth dependency");
+        let bytes = std::fs::read(path).expect("read actual OTP module");
+        let module = dreamvm_loader::parse_beam(&bytes).expect("parse actual OTP module");
+        Arc::new(dreamvm_ir::lower(&module, &bifs).expect("lower actual OTP module"))
+    });
+    let mut scheduler = Scheduler::new(AtomTable::default(), bifs).expect("qualified VM");
     scheduler
-}
-
-/// The admitted child synchronizes the cookie through `auth:sync_cookie/0`
-/// before it reports readiness. This bare VM runs no kernel auth server, so
-/// load the one-function stand-in; the test still drives the real child
-/// factory, transport queue and original requester.
-fn load_cookie_sync_stand_in(scheduler: &mut Scheduler) {
-    let parsed = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("auth"))
-        .expect("auth stand-in parses");
-    let module = dreamvm_ir::lower(&parsed, &BifTable::new()).expect("auth stand-in lowers");
-    let activated = scheduler
-        .activate_portable_module(Arc::new(module))
-        .expect("auth stand-in activates");
-    scheduler.register_module(activated);
+        .activate_portable_module_batch(Vec::from(modules))
+        .expect("admit actual auth and its callback dependencies");
+    scheduler
+        .vm_registries()
+        .cookies
+        .write()
+        .unwrap()
+        .default_cookie = Some(OwnedTerm::portable_atom(Atom::known("queue_cookie")));
+    install_compiled_native_child_factories(&scheduler, runtime.handle());
+    // Transport acceptance precedes the child's real auth synchronization.
+    // Use the ordinary configured auth bootstrap and its original ETS owner;
+    // the kernel-process directive unlinks it before the boot driver exits.
+    BootExecutor::new(&mut scheduler)
+        .run(&BootScript {
+            name: "queue_auth".into(),
+            version: "1".into(),
+            instructions: vec![BootInstruction::KernelProcess(KernelProcessEntry {
+                name: Atom::known("auth"),
+                module: Atom::known("dreamvm_boot_driver"),
+                function: Atom::known("start_auth"),
+                args: vec![
+                    EtfTerm::Tuple(vec![atom("local"), atom("auth")]),
+                    atom("auth"),
+                    EtfTerm::Nil,
+                    EtfTerm::Nil,
+                ],
+            })],
+        })
+        .expect("real loaded auth is ready before transport startup");
+    scheduler
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -154,6 +196,40 @@ fn drive_until_exit(
     }
 }
 
+fn retire_transport(
+    scheduler: &mut Scheduler,
+    runtime: &tokio::runtime::Runtime,
+    child: &DreamPid,
+    lifecycle: &NetKernelHostLifecycle,
+) {
+    lifecycle.begin_stop();
+    let queue = scheduler.net_kernel_stop_queue();
+    let deadline = Instant::now() + TIMEOUT;
+    let mut acknowledged = false;
+    loop {
+        runtime.block_on(tokio::task::yield_now());
+        let result = scheduler.run_one();
+        for request in dreamvm_bif_erlang::drain_net_kernel_stop_requests(&queue) {
+            assert!(!acknowledged, "one original child retires transport once");
+            // The child publishes this request only after its producer fence.
+            runtime.block_on(lifecycle.stop());
+            request.reply.send(Ok(())).expect("original stop receipt");
+            acknowledged = true;
+        }
+        if matches!(result, RunResult::Exited(ref pid, _, _) if pid == child) {
+            assert!(
+                acknowledged,
+                "child completion follows transport retirement"
+            );
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "original transport did not retire"
+        );
+    }
+}
+
 fn assert_ok_pid(result: &OwnedTerm, expected: &DreamPid) {
     struct OkPid<'a> {
         expected: &'a DreamPid,
@@ -208,6 +284,8 @@ fn admitted_starts_and_replies_stay_with_their_exact_vm() {
     );
     let child_a = request_a.child.clone();
     let child_b = request_b.child.clone();
+    let lifecycle_a = request_a.lifecycle.clone();
+    let lifecycle_b = request_b.lifecycle.clone();
     request_a
         .reply
         .send(Ok(child_a.clone()))
@@ -225,6 +303,8 @@ fn admitted_starts_and_replies_stay_with_their_exact_vm() {
         .send(Ok(child_b.clone()))
         .expect("original B readiness");
     assert_ok_pid(&drive_until_exit(&mut b, &runtime, &caller_b), &child_b);
+    retire_transport(&mut a, &runtime, &child_a, &lifecycle_a);
+    retire_transport(&mut b, &runtime, &child_b, &lifecycle_b);
     queue_a.close();
     queue_b.close();
     a.net_kernel_stop_queue().close();
@@ -268,6 +348,7 @@ fn sibling_child_suspends_and_resumes_through_the_shared_queue() {
     .expect("primary transport owner binds same VM child");
     assert_eq!(effects.generation(), request.generation);
     let child = request.child.clone();
+    let lifecycle = request.lifecycle.clone();
     request
         .reply
         .send(Ok(child.clone()))
@@ -276,6 +357,7 @@ fn sibling_child_suspends_and_resumes_through_the_shared_queue() {
         &drive_until_exit(&mut schedulers[1], &runtime, &caller),
         &child,
     );
+    retire_transport(&mut schedulers[1], &runtime, &child, &lifecycle);
     schedulers[0].net_kernel_start_queue().close();
     schedulers[0].net_kernel_stop_queue().close();
 }
