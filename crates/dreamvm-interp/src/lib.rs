@@ -9904,7 +9904,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .is_some_and(|source| source.matches(self.cur_module.owner(), ip));
             assert!(
                 self.process.paid_call_source.is_none() || paid_call_source,
-                "unfinished call admission retains its exact paid source"
+                "unfinished call admission retains its exact paid source: current={}:{} {:?}, canonical_ip={}, source={:?}",
+                module_arc.module_name(),
+                ip,
+                instr,
+                self.process.ip,
+                self.process.paid_call_source.as_ref().map(|source| {
+                    let owner = ExecutionModuleDispatchBorrow(Arc::clone(&source.owner));
+                    format!(
+                        "{}:{} {:?} same_owner={}",
+                        owner.module_name(),
+                        source.ip,
+                        owner.instructions.get(source.ip),
+                        Arc::ptr_eq(&source.owner, &self.cur_module.owner().record)
+                    )
+                })
             );
             let mut fcalls_before_instruction = fcalls;
             let semantic_continuation = matches!(
@@ -10446,11 +10460,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    #[track_caller]
     fn finish_successful_instruction_postlude(
         &mut self,
         ip: &mut usize,
         fcalls: &mut i32,
     ) -> Result<bool, InterpError> {
+        if let Some(source) = &self.process.paid_call_source
+            && !source.matches(self.cur_module.owner(), *ip)
+        {
+            eprintln!(
+                "paid source postlude transition: caller={} local_ip={} canonical_ip={} source_ip={} same_owner={}",
+                std::panic::Location::caller(),
+                *ip,
+                self.process.ip,
+                source.ip,
+                Arc::ptr_eq(&source.owner, &self.cur_module.owner().record)
+            );
+        }
         let action = self.proc_ctx.as_deref_mut().map_or(
             dreamvm_process::ResidentInstructionAction::Continue,
             |ctx| ctx.resident_ops.take_instruction_action(self.preemptible),
