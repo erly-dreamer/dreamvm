@@ -116,13 +116,68 @@ impl std::os::fd::AsRawFd for InetDriverSocket {
 /// One parsed FDOPEN callback before host admission.
 #[doc(hidden)]
 pub struct InetDriverFdopenRequest {
-    fd: i32,
-    bound: bool,
-    family: u8,
-    kind: u8,
+    descriptor: FdopenDescriptor,
     generation: u64,
     next_generation: u64,
     state: InetDriverState,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FdopenDescriptor {
+    pub(crate) fd: i32,
+    pub(crate) bound: bool,
+    pub(crate) family: u8,
+    pub(crate) kind: u8,
+}
+impl FdopenDescriptor {
+    pub(crate) fn parse(
+        protocol: InetDriverProtocol,
+        data: &[u8],
+    ) -> Result<Self, InetDriverOpenError> {
+        use InetDriverOpenError as Error;
+        if !matches!(data.len(), 6 | 10) {
+            return Err(Error::Invalid);
+        }
+        if !matches!(data[0], 1 | 2 | 5) {
+            return Err(Error::UnsupportedFamily);
+        }
+        if (protocol == InetDriverProtocol::Tcp && data[1] != 1) || !matches!(data[1], 1 | 2) {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            fd: i32::from_be_bytes([data[2], data[3], data[4], data[5]]),
+            bound: data.len() == 6 || data[6..10] != [0, 0, 0, 0],
+            family: data[0],
+            kind: data[1],
+        })
+    }
+    pub(crate) fn inspect(self) -> Result<(bool, bool), InetDriverOpenError> {
+        use InetDriverOpenError as Error;
+        let descriptor = crate::socket_descriptor::Nonowning(self.fd);
+        let local = if self.bound {
+            let address = descriptor.address(false).map_err(Error::Host)?;
+            if !match self.family {
+                1 => address.is_ipv4(),
+                2 => address.is_ipv6(),
+                5 => address.is_unix(),
+                _ => false,
+            } {
+                return Err(Error::Invalid);
+            }
+            Some(address)
+        } else {
+            descriptor.address(false).ok()
+        };
+        let has_peer = descriptor.address(true).is_ok();
+        let datagram_ready = has_peer
+            || local
+                .and_then(crate::resource::socket2_endpoint)
+                .is_some_and(|address| match address {
+                    crate::resource::Endpoint::Inet(address) => address.port() != 0,
+                    crate::resource::Endpoint::Unix(path) => !path.is_empty(),
+                });
+        Ok((self.kind == 1 && has_peer, datagram_ready))
+    }
 }
 
 /// Backing required by the admitted original external descriptor.
@@ -876,23 +931,12 @@ impl InetDriverPort {
         data: &[u8],
     ) -> Result<InetDriverFdopenRequest, InetDriverOpenError> {
         use InetDriverOpenError as Error;
-        if !matches!(data.len(), 6 | 10) {
-            return Err(Error::Invalid);
-        }
-        if !matches!(data[0], 1 | 2 | 5) {
-            return Err(Error::UnsupportedFamily);
-        }
-        if (self.protocol == InetDriverProtocol::Tcp && data[1] != 1) || !matches!(data[1], 1 | 2) {
-            return Err(Error::Invalid);
-        }
+        let descriptor = FdopenDescriptor::parse(self.protocol, data)?;
         if self.socket.is_some() {
             return Err(Error::BadSequence);
         }
         Ok(InetDriverFdopenRequest {
-            fd: i32::from_be_bytes([data[2], data[3], data[4], data[5]]),
-            bound: data.len() == 6 || data[6..10] != [0, 0, 0, 0],
-            family: data[0],
-            kind: data[1],
+            descriptor,
             generation: self.socket_generation,
             next_generation: self
                 .socket_generation
@@ -917,35 +961,13 @@ impl InetDriverPort {
         {
             return Err(Error::BadSequence);
         }
-        let descriptor = crate::socket_descriptor::Nonowning(request.fd);
-        let local = if request.bound {
-            let address = descriptor.address(false).map_err(Error::Host)?;
-            if !match request.family {
-                1 => address.is_ipv4(),
-                2 => address.is_ipv6(),
-                5 => address.is_unix(),
-                _ => false,
-            } {
-                return Err(Error::Invalid);
-            }
-            Some(address)
-        } else {
-            descriptor.address(false).ok()
-        };
-        let has_peer = descriptor.address(true).is_ok();
-        let connected = request.kind == 1 && has_peer;
-        let datagram_ready = has_peer
-            || local
-                .and_then(crate::resource::socket2_endpoint)
-                .is_some_and(|address| match address {
-                    crate::resource::Endpoint::Inet(address) => address.port() != 0,
-                    crate::resource::Endpoint::Unix(path) => !path.is_empty(),
-                });
-        let io = crate::socket_descriptor::ClassicSocket::new(request.fd)
-            .map_err(Error::Host)?;
+        let descriptor = request.descriptor;
+        let (connected, datagram_ready) = descriptor.inspect()?;
+        let io =
+            crate::socket_descriptor::ClassicSocket::new(descriptor.fd).map_err(Error::Host)?;
         self.socket = Some(InetDriverSocket::External(io));
-        self.opened_family = Some(request.family);
-        self.opened_type = Some(request.kind);
+        self.opened_family = Some(descriptor.family);
+        self.opened_type = Some(descriptor.kind);
         self.socket_generation = request.next_generation;
         self.state = if connected {
             InetDriverState::Connected

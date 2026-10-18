@@ -1,0 +1,142 @@
+//! Accepted descriptor mutation on the original canonical classic Home row.
+use crate::classic_port::{ClassicPortResource, ClassicResource};
+use crate::inet_driver_selected::{FdopenDescriptor, InetDriverOpenError, InetDriverProtocol};
+use crate::socket_descriptor::ClassicSocket;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+enum DescriptorAction {
+    Replace(FdopenDescriptor),
+    Ignore(bool),
+    Error(&'static str),
+}
+
+/// Original descriptor, admitted reply storage and callback activity.
+#[doc(hidden)]
+pub struct PreparedClassicDescriptorControl {
+    socket: Option<Arc<ClassicSocket>>,
+    closed: Option<Arc<AtomicBool>>,
+    action: DescriptorAction,
+    reply: Vec<u8>,
+    activity: Arc<dreamvm_resources::port_profile::PortActivityToken>,
+}
+
+impl PreparedClassicDescriptorControl {
+    /// Lend the original callback activity before executing its host effects.
+    #[must_use]
+    pub fn activity(&self) -> &Arc<dreamvm_resources::port_profile::PortActivityToken> {
+        &self.activity
+    }
+    /// Execute once after caller and reply admission; refusal is a terminal reply.
+    pub fn execute(mut self) -> Vec<u8> {
+        let result = if self
+            .closed
+            .as_ref()
+            .is_some_and(|closed| closed.load(Ordering::Acquire))
+        {
+            Err("einval")
+        } else {
+            match self.action {
+                DescriptorAction::Error(error) => Err(error),
+                DescriptorAction::Replace(descriptor) => {
+                    descriptor.inspect().map_err(error_name).and_then(|_| {
+                        self.socket
+                            .as_ref()
+                            .expect("admitted original descriptor")
+                            .replace(descriptor.fd)
+                            .map_err(|error| crate::classic_error::classic_error_name(&error))
+                    })
+                }
+                DescriptorAction::Ignore(ignored) => self
+                    .socket
+                    .as_ref()
+                    .expect("admitted original descriptor")
+                    .set_ignored(ignored)
+                    .map_err(|_| "einval"),
+            }
+        };
+        match result {
+            Ok(()) => self.reply.push(1),
+            Err(error) => {
+                self.reply.push(0);
+                self.reply.extend_from_slice(error.as_bytes());
+            }
+        }
+        self.reply
+    }
+}
+
+fn error_name(error: InetDriverOpenError) -> &'static str {
+    match error {
+        InetDriverOpenError::UnsupportedFamily => "eafnosupport",
+        InetDriverOpenError::UnsupportedProtocol => "eprotonosupport",
+        InetDriverOpenError::ResourceLimit => "system_limit",
+        InetDriverOpenError::Host(error) => crate::classic_error::classic_error_name(&error),
+        InetDriverOpenError::BadSequence | InetDriverOpenError::Invalid => "einval",
+    }
+}
+
+impl ClassicPortResource {
+    /// Prepare FDOPEN or IGNOREFD on this same live stream allocation.
+    ///
+    /// # Errors
+    /// Allocation refusal preserves the original request before mutation.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "refusal retains the original Home request"
+    )]
+    pub fn prepare_descriptor_control(
+        &self,
+        operation: u32,
+        data: &[u8],
+    ) -> Result<Option<PreparedClassicDescriptorControl>, ()> {
+        if !matches!(operation, 0x03f1_a30d | 0x03f1_a31c) {
+            return Ok(None);
+        }
+        let mut reply = Vec::new();
+        reply.try_reserve_exact(64).map_err(|_| ())?;
+        let activity = self.activity_source().ok_or(())?.reserve()?;
+        let (socket, closed) = match self.original_resource() {
+            ClassicResource::Connected(socket) => socket
+                .with_value(|state| {
+                    (
+                        Some(state.inner().socket_fd.clone()),
+                        Some(state.inner().closed.clone()),
+                    )
+                })
+                .map_err(|_| ())?,
+            _ => (None, None),
+        };
+        let action = if socket.is_none() {
+            if operation == 0x03f1_a31c {
+                DescriptorAction::Error("enotconn")
+            } else {
+                return Ok(None);
+            }
+        } else if operation == 0x03f1_a30d {
+            match FdopenDescriptor::parse(InetDriverProtocol::Tcp, data) {
+                Ok(descriptor) => DescriptorAction::Replace(descriptor),
+                Err(error) => DescriptorAction::Error(error_name(error)),
+            }
+        } else if socket
+            .as_ref()
+            .is_some_and(|socket| socket.descriptor().address(true).is_err())
+        {
+            DescriptorAction::Error("enotconn")
+        } else {
+            match data.first() {
+                Some(0) => DescriptorAction::Ignore(false),
+                Some(1) => DescriptorAction::Ignore(true),
+                _ => DescriptorAction::Error("einval"),
+            }
+        };
+        Ok(Some(PreparedClassicDescriptorControl {
+            socket,
+            closed,
+            action,
+            reply,
+            activity,
+        }))
+    }
+}

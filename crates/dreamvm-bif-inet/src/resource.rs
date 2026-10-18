@@ -192,15 +192,8 @@ pub(crate) struct SocketInner {
     /// socket options synchronously via `socket2::SockRef` without needing to
     /// lock the async read/write mutexes.
     pub(crate) socket_fd: Arc<SocketDescriptor>,
-    /// Remote peer address, cached at connect/accept time.
-    ///
-    /// `getpeername` on a connected socket returns the same value for its
-    /// lifetime; caching at construction avoids any mutex on the hot path.
-    /// OTP's `prim_inet:peername` calls `getpeername` per-call, but the
-    /// result is identical and this cache is observationally equivalent.
-    pub(crate) peer_addr: Option<Endpoint>,
-    /// Local address, cached at connect/accept time. Same rationale as
-    /// `peer_addr`.
+    /// Birth endpoint used only to retain the original inet_db backend module.
+    /// Runtime endpoint queries inspect the current selected descriptor.
     pub(crate) local_addr: Option<Endpoint>,
     /// Half-close policy: whether reaching EOF on the read side also closes the
     /// write side.

@@ -743,14 +743,8 @@ pub(super) fn port_data_message(
     }
 }
 
-/// Return the cached remote peer address for a socket.
-///
-/// Connected-socket addresses are immutable; the value is cached at
-/// `SocketState::new` from a synchronous `getpeername` call, matching the
-/// result OTP's `prim_inet:peername` would return from a live `getpeername`
-/// syscall (`lib/kernel/src/inet.erl` `peername/1`). Returns `None` if the
-/// address was not available at construction (socket already closed, or OS
-/// error -- rare).
+/// Query the current selected descriptor's remote endpoint.
+/// FDOPEN can replace a connected descriptor without replacing this resource.
 pub fn socket_peer_addr(inner: &SocketInner) -> Option<Endpoint> {
     inner
         .socket_fd
@@ -760,12 +754,7 @@ pub fn socket_peer_addr(inner: &SocketInner) -> Option<Endpoint> {
         .and_then(socket2_endpoint)
 }
 
-/// Return the cached local address for a socket.
-///
-/// Cached at `SocketState::new` from a synchronous `getsockname` call.
-/// OTP's `prim_inet:sockname` calls `getsockname` per-call; the result is
-/// identical for a connected socket (`lib/kernel/src/inet.erl` `sockname/1`).
-/// Returns `None` if the address was not available at construction.
+/// Query the current selected descriptor's local endpoint.
 pub fn socket_local_addr(inner: &SocketInner) -> Option<Endpoint> {
     inner
         .socket_fd

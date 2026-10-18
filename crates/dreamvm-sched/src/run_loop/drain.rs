@@ -5769,6 +5769,37 @@ impl Scheduler {
             }
             return Ok((result, incident));
         }
+        let descriptor = match self
+            .io
+            .port_table
+            .prepare_classic_descriptor_control(port, operation, &data)
+        {
+            Ok(prepared) => prepared,
+            Err(Error::SystemLimit) => return Err(data),
+            Err(Error::Badarg) => return Ok((terminal(Err(Error::Badarg), false), None)),
+        };
+        if let Some(callback) = descriptor {
+            let activity = Arc::clone(callback.activity());
+            let mut incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = activity.activate();
+            }))
+            .err();
+            let result =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback.execute()))
+                {
+                    Ok(reply) => terminal(Ok(reply), false),
+                    Err(payload) => {
+                        retain_incident(&mut incident, payload);
+                        ResultSource::IncidentOnly
+                    }
+                };
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity)))
+            {
+                retain_incident(&mut incident, payload);
+            }
+            return Ok((result, incident));
+        }
         let setter = match self
             .io
             .port_table

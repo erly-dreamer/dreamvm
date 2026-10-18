@@ -356,11 +356,6 @@ impl SocketState {
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let peer_addr = stream
-            .descriptor()
-            .address(true)
-            .ok()
-            .and_then(socket2_endpoint);
         let local_addr = stream
             .descriptor()
             .address(false)
@@ -386,7 +381,6 @@ impl SocketState {
                 discard_output: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 closed,
                 socket_fd,
-                peer_addr,
                 local_addr,
                 // Default true: on EOF close fully, matching OTP `exitf = 1`.
                 // OTP: `inet_drv.c:10904` `desc->exitf = 1` in `tcp_inet_init`.

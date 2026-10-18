@@ -116,9 +116,9 @@ fn endpoint(
         ClassicResource::Connected(socket) => socket
             .with_value(|state| {
                 if peer {
-                    state.inner().peer_addr.clone()
+                    crate::resource::socket_peer_addr(state.inner())
                 } else {
-                    state.inner().local_addr.clone()
+                    crate::resource::socket_local_addr(state.inner())
                 }
             })
             .ok()

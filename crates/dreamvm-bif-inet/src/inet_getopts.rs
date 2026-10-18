@@ -1737,7 +1737,7 @@ fn classic_pktoptions(
     use crate::resource::Endpoint;
     let endpoint = match resource.original_resource() {
         ClassicResource::Connected(socket) => socket
-            .with_value(|state| state.inner().local_addr.clone())
+            .with_value(|state| crate::resource::socket_local_addr(state.inner()))
             .ok()
             .flatten(),
         ClassicResource::Listener(listener) => listener.with_value(|state| state.local_addr()).ok(),

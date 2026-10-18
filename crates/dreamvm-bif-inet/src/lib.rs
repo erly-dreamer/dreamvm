@@ -84,6 +84,9 @@
 mod address;
 mod classic_birth;
 mod classic_control;
+mod classic_descriptor_control;
+#[doc(hidden)]
+pub use classic_descriptor_control::PreparedClassicDescriptorControl;
 mod classic_error;
 mod classic_port;
 mod classic_shutdown;
