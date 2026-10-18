@@ -42,7 +42,7 @@ mod setters;
 mod state;
 mod stats;
 mod terminal;
-pub(crate) use classic_output::PreparedClassicSocketSend;
+pub(crate) use classic_output::{ClassicSocketSendReply, PreparedClassicSocketSend};
 pub(crate) use datagram::DatagramSocket;
 use framing::FrameError;
 #[cfg(test)]

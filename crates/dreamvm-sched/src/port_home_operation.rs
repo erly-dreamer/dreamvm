@@ -15,6 +15,10 @@ pub(crate) enum PortHomePhase {
     Running,
     /// The original lane's sole result, never a request for effect replay.
     Completed(SelectedPortHomeCompletion),
+    /// Same original unsent command waits under its existing native trap.
+    BusyCommand(SelectedPortHomeRequest),
+    /// Resume installation failed; original sources retire only postlease.
+    BusyCommandFailed(SelectedPortHomeRequest),
     /// Terminal has consumed the original call, or its caller withdrew it.
     Withdrawn,
 }
@@ -81,7 +85,9 @@ impl PendingResidentPortHome {
             request.resume_ip()
         };
         match &self.phase {
-            PortHomePhase::Admission(source) => {
+            PortHomePhase::Admission(source)
+            | PortHomePhase::BusyCommand(source)
+            | PortHomePhase::BusyCommandFailed(source) => {
                 source.resume_ip == resume_ip && source.port == self.port
             }
             PortHomePhase::Running => true,
@@ -89,6 +95,39 @@ impl PendingResidentPortHome {
                 result.resume_ip == resume_ip && result.port == self.port
             }
             PortHomePhase::Withdrawn => false,
+        }
+    }
+
+    // Freshness comes from the sole pending-trap owner: Ready removes that
+    // future and synchronously settles this retained phase before another
+    // command can run. IP is only a crosscheck, not a request identity.
+    pub(crate) fn finish_busy_command(
+        &mut self,
+        request: dreamvm_error::BusyPortCommandResumeRequest,
+        failed: bool,
+    ) -> bool {
+        if self.bang.is_some()
+            || self
+                .request
+                .as_ref()
+                .is_none_or(|original| original.resume_ip() != request.resume_ip())
+        {
+            return false;
+        }
+        let phase = std::mem::replace(&mut self.phase, PortHomePhase::Running);
+        match phase {
+            PortHomePhase::BusyCommand(source) => {
+                self.phase = if failed {
+                    PortHomePhase::BusyCommandFailed(source)
+                } else {
+                    PortHomePhase::Admission(source)
+                };
+                true
+            }
+            phase => {
+                self.phase = phase;
+                false
+            }
         }
     }
 
@@ -109,7 +148,9 @@ impl PendingResidentPortHome {
             };
         }
         match std::mem::replace(&mut self.phase, PortHomePhase::Withdrawn) {
-            PortHomePhase::Admission(source) => retire!(source.retire()),
+            PortHomePhase::Admission(source)
+            | PortHomePhase::BusyCommand(source)
+            | PortHomePhase::BusyCommandFailed(source) => retire!(source.retire()),
             PortHomePhase::Completed(result) => retire!(result.retire()),
             PortHomePhase::Running | PortHomePhase::Withdrawn => {}
         }

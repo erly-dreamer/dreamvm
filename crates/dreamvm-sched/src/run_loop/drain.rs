@@ -589,6 +589,14 @@ impl ResumeDestination for ParkedTrapResumeDestination<'_> {
             .install_parked_busy_port_send_retry(self.pid, request)
     }
 
+    fn install_busy_port_command_retry(
+        &mut self,
+        request: dreamvm_error::BusyPortCommandResumeRequest,
+    ) -> Result<(), ResumeFailure> {
+        self.kernel
+            .install_parked_busy_port_command_retry(self.pid, request)
+    }
+
     fn install_trace_admission_ready(&mut self) -> Result<(), dreamvm_error::ResumeFailure> {
         self.kernel.install_parked_trace_admission_ready(self.pid)
     }
@@ -6560,6 +6568,32 @@ impl Scheduler {
                 }
                 if policy.force {
                     return Ok(retire_source(terminal(Err(Error::Notsup)), data));
+                }
+                // Both command entry points preserve busy-before-iodata order.
+                match self
+                    .io
+                    .port_table
+                    .prepare_port_send_busy(port, policy.nosuspend)
+                {
+                    Ok(dreamvm_port::SelectedPortSendBusyAdmission::NotBusy) => {}
+                    Ok(dreamvm_port::SelectedPortSendBusyAdmission::NoSuspend) => {
+                        return Ok(retire_source(terminal(Ok(Plan::Bool(false))), data));
+                    }
+                    Ok(dreamvm_port::SelectedPortSendBusyAdmission::Drain(wait)) => {
+                        let wait = dreamvm_node_substrate::selected_port_home::SelectedPortSendBusyWait::Drain(wait);
+                        if bang {
+                            return Ok(retire_source(ResultSource::BusySend(wait), data));
+                        }
+                        return Ok((
+                            ResultSource::BusyCommand {
+                                wait,
+                                call: restore(data),
+                            },
+                            None,
+                            None,
+                        ));
+                    }
+                    Err(_) => return Err(restore(data)),
                 }
                 let classic = match self.io.port_table.classic_driver_delivery_route(port) {
                     Ok(route) => route.is_some(),
@@ -17087,7 +17121,7 @@ impl Scheduler {
         // exact drain wait and authored send arguments remain parked.
         if self
             .kernel
-            .with_resident(pid, |process| process.busy_port_send.is_some())
+            .with_resident(pid, |process| process.busy_port_wait.is_some())
             .unwrap_or(false)
         {
             match self.fold_parked_signals(pid) {
@@ -17472,12 +17506,9 @@ mod immediate_service_wake_tests {
             .expect("a registered idle waiter observes the immediate wake");
 
         scheduler.schedule_timer_wake(0);
-        tokio::time::timeout(
-            std::time::Duration::from_millis(10),
-            notify.notified(),
-        )
-        .await
-        .expect("a wake issued before polling is retained as a permit");
+        tokio::time::timeout(std::time::Duration::from_millis(10), notify.notified())
+            .await
+            .expect("a wake issued before polling is retained as a permit");
     }
 
     #[test]
@@ -17492,12 +17523,11 @@ mod immediate_service_wake_tests {
             .build()
             .expect("wake test runtime")
             .block_on(async {
-                assert!(tokio::time::timeout(
-                    std::time::Duration::from_millis(1),
-                    notify.notified(),
-                )
-                .await
-                .is_err());
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(1), notify.notified(),)
+                        .await
+                        .is_err()
+                );
             });
     }
 }

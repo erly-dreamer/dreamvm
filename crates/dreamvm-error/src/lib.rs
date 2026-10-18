@@ -213,6 +213,35 @@ impl BusyPortSendResumeRequest {
     }
 }
 
+/// Original direct Port command retained by its existing caller purpose.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BusyPortCommandResumeRequest {
+    resume_ip: usize,
+}
+impl BusyPortCommandResumeRequest {
+    /// Qualify the original retained Port request, without granting authority.
+    #[must_use]
+    pub const fn new(resume_ip: usize) -> Self {
+        Self { resume_ip }
+    }
+    /// Original call instruction, whose frame and source remain retained.
+    #[must_use]
+    pub const fn resume_ip(self) -> usize {
+        self.resume_ip
+    }
+}
+
+/// Actual unsent operation behind the original process's busy Port wait.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BusyPortWait {
+    /// Authored BEAM send with its original selected-send generation.
+    Send(BusyPortSendResumeRequest),
+    /// Direct Port command with its original retained caller purpose.
+    Command(BusyPortCommandResumeRequest),
+}
+
 /// Single-use destination-scoped continuation for one native completion.
 #[doc(hidden)]
 pub trait ResumeRecipe: Send + 'static {
@@ -609,6 +638,14 @@ pub trait ResumeDestination {
         Err(ResumeFailure::new(ResumeFailureKind::Install, false))
     }
 
+    /// Reoffer only the original direct command retained by this caller.
+    fn install_busy_port_command_retry(
+        &mut self,
+        _request: BusyPortCommandResumeRequest,
+    ) -> Result<(), ResumeFailure> {
+        Err(ResumeFailure::new(ResumeFailureKind::Install, false))
+    }
+
     /// Restore the exact yielding wrapper after its trace permission wait.
     fn install_trace_admission_ready(&mut self) -> Result<(), ResumeFailure> {
         Err(ResumeFailure::new(ResumeFailureKind::Install, false))
@@ -698,6 +735,22 @@ impl<'resume> ResumeContext<'resume> {
     ) -> Result<ResumeDisposition, ResumeFailure> {
         self.begin_attempt()?;
         self.destination.install_busy_port_send_retry(request)?;
+        self.terminal = ResumeContextTerminal::Continued;
+        Ok(ResumeDisposition {
+            kind: ResumeDispositionKind::Continued,
+        })
+    }
+
+    /// Resume the same unsent direct Port command after its drain wait.
+    ///
+    /// # Errors
+    /// Rejects a missing, replaced, or already consumed original caller purpose.
+    pub fn resume_busy_port_command(
+        &mut self,
+        request: BusyPortCommandResumeRequest,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.begin_attempt()?;
+        self.destination.install_busy_port_command_retry(request)?;
         self.terminal = ResumeContextTerminal::Continued;
         Ok(ResumeDisposition {
             kind: ResumeDispositionKind::Continued,

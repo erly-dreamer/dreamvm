@@ -1524,6 +1524,19 @@ impl dreamvm_error::ResumeRecipe for BusyPortSendResume {
 }
 
 #[cfg(feature = "beam")]
+struct BusyPortCommandResume(dreamvm_error::BusyPortCommandResumeRequest);
+
+#[cfg(feature = "beam")]
+impl dreamvm_error::ResumeRecipe for BusyPortCommandResume {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        context.resume_busy_port_command(self.0)
+    }
+}
+
+#[cfg(feature = "beam")]
 impl<'scope> ActiveBeamKernelScope<'scope> {
     pub(crate) fn into_parts(
         self,
@@ -2966,7 +2979,8 @@ impl ProcessKernel {
             let (task, _, _, resident) = scope.into_parts();
             if resident.process().status != ProcessStatus::TrapWaiting
                 || resident.process().pending_trap.is_some()
-                || resident.process().busy_port_send != Some(request)
+                || resident.process().busy_port_wait
+                    != Some(dreamvm_error::BusyPortWait::Send(request))
                 || task.interp.has_resident_exception()
             {
                 return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
@@ -2979,6 +2993,53 @@ impl ProcessKernel {
         lease
             .restore_origin()
             .expect("busy retry restores its exact parked origin");
+        result.map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
+    }
+
+    /// Validate the original retained unsent direct command at native resume.
+    #[cfg(feature = "beam")]
+    pub(crate) fn install_parked_busy_port_command_retry(
+        &mut self,
+        pid: &DreamPid,
+        request: dreamvm_error::BusyPortCommandResumeRequest,
+    ) -> Result<(), dreamvm_error::ResumeFailure> {
+        use dreamvm_error::{BusyPortWait, ResumeFailure, ResumeFailureKind};
+        let mut lease = self
+            .residents
+            .lease_pid(pid)
+            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
+            .ok_or_else(|| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?;
+        let result = lease.with_active_beam(|scope| {
+            let (task, _, _, resident) = scope.into_parts();
+            if resident.process().status != ProcessStatus::TrapWaiting
+                || resident.process().pending_trap.is_some()
+                || resident.process().busy_port_wait != Some(BusyPortWait::Command(request))
+                || task.interp.has_resident_exception()
+            {
+                return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
+            }
+            let Some(crate::task::PendingResidentMaterialization::PortHome(pending)) =
+                task.pending_resident_materialization.as_ref()
+            else {
+                return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
+            };
+            if !pending.validates(&task.interp)
+                || pending
+                    .request
+                    .as_ref()
+                    .is_none_or(|original| original.resume_ip() != request.resume_ip())
+                || !matches!(
+                    pending.phase,
+                    crate::port_home_operation::PortHomePhase::BusyCommand(_)
+                )
+            {
+                return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
+            }
+            Ok(())
+        });
+        lease
+            .restore_origin()
+            .expect("busy command resume restores original caller");
         result.map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
     }
 

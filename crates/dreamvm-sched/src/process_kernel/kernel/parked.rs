@@ -1419,8 +1419,8 @@ impl ProcessKernel {
             {
                 return false;
             }
-            let busy_port_send = resident.process().busy_port_send;
-            if busy_port_send.is_some()
+            let busy_port_wait = resident.process().busy_port_wait;
+            if busy_port_wait.is_some()
                 && !matches!(
                     terminal,
                     ResumeContextTerminal::Continued
@@ -1450,8 +1450,22 @@ impl ProcessKernel {
                 }
                 ResumeContextTerminal::Continued => {
                     if task.interp.has_resident_exception()
-                        || if let Some(request) = busy_port_send {
-                            task.interp.resume_busy_port_send(request).is_err()
+                        || if let Some(wait) = busy_port_wait {
+                            match wait {
+                                dreamvm_error::BusyPortWait::Send(request) => {
+                                    task.interp.resume_busy_port_send(request).is_err()
+                                }
+                                dreamvm_error::BusyPortWait::Command(request) => {
+                                    match task.pending_resident_materialization.as_mut() {
+                                        Some(
+                                            crate::task::PendingResidentMaterialization::PortHome(
+                                                pending,
+                                            ),
+                                        ) => !pending.finish_busy_command(request, false),
+                                        _ => true,
+                                    }
+                                }
+                            }
                         } else if direct_process_bif {
                             !task.interp.finish_parked_rustler_call_resume()
                         } else {
@@ -1463,8 +1477,20 @@ impl ProcessKernel {
                     }
                 }
                 ResumeContextTerminal::Failed | ResumeContextTerminal::Unattempted => {
-                    if let Some(request) = busy_port_send {
-                        let _ = task.interp.resume_busy_port_send(request);
+                    if let Some(wait) = busy_port_wait {
+                        match wait {
+                            dreamvm_error::BusyPortWait::Send(request) => {
+                                let _ = task.interp.resume_busy_port_send(request);
+                            }
+                            dreamvm_error::BusyPortWait::Command(request) => {
+                                if let Some(
+                                    crate::task::PendingResidentMaterialization::PortHome(pending),
+                                ) = task.pending_resident_materialization.as_mut()
+                                {
+                                    let _ = pending.finish_busy_command(request, true);
+                                }
+                            }
+                        }
                     }
                     task.interp.retire_failed_parked_yielding_bif();
                     task.interp.retire_failed_parked_rustler_call();
@@ -1493,7 +1519,7 @@ impl ProcessKernel {
             if direct_process_bif {
                 let _ = task.interp.finish_parked_direct_process_bif_resume();
             }
-            resident.process_mut().busy_port_send = None;
+            resident.process_mut().busy_port_wait = None;
             resident.process_mut().status = ProcessStatus::Runnable;
             true
         });

@@ -745,7 +745,7 @@ impl ResidentCallbackContext<'_, '_> {
             if process.pending_trap.is_some() {
                 return false;
             }
-            process.busy_port_send = None;
+            process.busy_port_wait = None;
             process.pending_trap = future.take();
             process.status = ProcessStatus::TrapWaiting;
             true

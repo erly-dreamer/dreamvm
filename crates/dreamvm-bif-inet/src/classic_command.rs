@@ -1,7 +1,8 @@
 //! Original classic driver command source, dormant until Home admission.
 
 use crate::resource::{
-    FrameMode, PacketMode, PreparedClassicSocketSend, SocketInner, socket_close_discarding,
+    ClassicSocketSendReply, FrameMode, PacketMode, PreparedClassicSocketSend, SocketInner,
+    socket_close_discarding,
 };
 use dreamvm_resources::port_profile::PortActivitySource;
 use dreamvm_term::ResourceRef;
@@ -278,8 +279,13 @@ impl PreparedClassicTcpCommand {
                     }
                     None => sending.until_reply().await,
                 };
-                let result =
-                    reply.map_err(|error| crate::classic_error::classic_error_atom(&error));
+                let result = match reply {
+                    Ok(ClassicSocketSendReply::Ready) => Ok(()),
+                    Ok(ClassicSocketSendReply::Timeout) => {
+                        Err(erly_symbols::Atom::known("timeout"))
+                    }
+                    Err(error) => Err(crate::classic_error::classic_error_atom(&error)),
+                };
                 if sending.has_continuation() {
                     return Disposition::ReplyAndContinue {
                         result,

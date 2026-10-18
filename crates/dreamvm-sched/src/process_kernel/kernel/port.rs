@@ -2691,6 +2691,17 @@ impl ProcessKernel {
                 return Some(Err(incident));
             }
         }
+        if matches!(pending.phase, Phase::BusyCommandFailed(_)) {
+            return Some(pending.retire_after_lease().map(|()| true));
+        }
+        if matches!(pending.phase, Phase::BusyCommand(_)) {
+            self.with_beam_task_mut(pid, |task| {
+                task.pending_resident_materialization
+                    .set(Some(Purpose::PortHome(pending)));
+            })
+            .expect("the original busy request stays retained");
+            return Some(Ok(false));
+        }
         if let Phase::Completed(completion) = &pending.phase {
             if completion.incident.is_some() {
                 return Some(pending.retire_after_lease().map(|()| false));

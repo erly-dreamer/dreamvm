@@ -869,7 +869,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return RunningResidentMaterialization::Retry(pending);
             }
             task.interp.park_selected_busy_port_send(original);
-            self.process_mut().busy_port_send = Some(resume);
+            self.process_mut().busy_port_wait = Some(dreamvm_error::BusyPortWait::Send(resume));
             observation.commit();
             let _ = bang.request.take();
             let containment = bang
@@ -1030,6 +1030,62 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return RunningResidentMaterialization::Retry(pending);
         };
         if completion.incident.is_some() {
+            return RunningResidentMaterialization::Retry(pending);
+        }
+        if matches!(completion.result, ResultSource::BusyCommand { .. }) {
+            use dreamvm_node_substrate::selected_port_home::{
+                SelectedPortCommandExecution, SelectedPortHomeCall, SelectedPortHomeRequest,
+                SelectedPortSendBusyWait as Wait,
+            };
+            let request = pending
+                .request
+                .as_ref()
+                .expect("same original command frame");
+            let resume = dreamvm_error::BusyPortCommandResumeRequest::new(request.resume_ip());
+            let observation =
+                match table.prepare_port_busy_suspend(&self.process().pid, &pending.port) {
+                    Ok(observation) => observation,
+                    Err(_) => return RunningResidentMaterialization::Retry(pending),
+                };
+            let Phase::Completed(completion) = &mut pending.phase else {
+                unreachable!("same completed busy source");
+            };
+            let ResultSource::BusyCommand { wait, call } =
+                std::mem::replace(&mut completion.result, ResultSource::IncidentOnly)
+            else {
+                unreachable!("same qualified command");
+            };
+            let future: dreamvm_error::TrapFuture = match wait {
+                Wait::Drain(drain) => Box::pin(async move {
+                    drain.await;
+                    dreamvm_error::TrapCompletion::Resume(Box::new(BusyPortCommandResume(resume)))
+                }),
+                Wait::Resume(future) => future,
+            };
+            if let Err(future) = self.install_pending_direct_process_bif_trap(&task.pid, future) {
+                completion.result = ResultSource::BusyCommand {
+                    wait: Wait::Resume(future),
+                    call,
+                };
+                return RunningResidentMaterialization::Retry(pending);
+            }
+            let completion = dreamvm_node_substrate::ResidentHostEffects::bind(
+                self.classic_datagram_home()
+                    .expect("original command caller ingress")
+                    .clone(),
+                self.process().pid.clone(),
+                self.schedule_directory_generation(),
+            );
+            assert!(matches!(call, SelectedPortHomeCall::CommandSource { .. }));
+            pending.phase = Phase::BusyCommand(SelectedPortHomeRequest {
+                command_execution: SelectedPortCommandExecution::Queued,
+                port: pending.port.clone(),
+                resume_ip: resume.resume_ip(),
+                call,
+                completion: completion.into(),
+            });
+            self.process_mut().busy_port_wait = Some(dreamvm_error::BusyPortWait::Command(resume));
+            observation.commit();
             return RunningResidentMaterialization::Retry(pending);
         }
         enum Terminal {
@@ -1357,7 +1413,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     } => return Err(Failure::Dispatch),
                     Plan::Effect(_) => return Err(Failure::Dispatch),
                 },
-                ResultSource::IncidentOnly | ResultSource::BusySend(_) => {
+                ResultSource::IncidentOnly
+                | ResultSource::BusySend(_)
+                | ResultSource::BusyCommand { .. } => {
                     return Err(Failure::Dispatch);
                 }
                 ResultSource::Call(Err(_)) | ResultSource::Control { result: Err(_), .. } => {

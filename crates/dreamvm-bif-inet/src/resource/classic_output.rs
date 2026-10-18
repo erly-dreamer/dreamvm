@@ -3,6 +3,12 @@
 use super::*;
 use std::future::Future;
 
+/// Driver-authored reply, separate from a physical socket errno.
+pub(crate) enum ClassicSocketSendReply {
+    Ready,
+    Timeout,
+}
+
 type WriterLoan =
     Pin<Box<dyn Future<Output = tokio::sync::OwnedMutexGuard<Option<OwnedWriteHalf>>> + Send>>;
 
@@ -125,7 +131,7 @@ impl PreparedClassicSocketSend {
     }
 
     // Reply custody leaves this object, but the original writer loan does not.
-    pub(crate) async fn until_reply(&mut self) -> Result<(), std::io::Error> {
+    pub(crate) async fn until_reply(&mut self) -> Result<ClassicSocketSendReply, std::io::Error> {
         let mut admission = self
             .admitted
             .take()
@@ -140,8 +146,8 @@ impl PreparedClassicSocketSend {
         let reply = pending.reply;
         self.admitted = Some(admission);
         match reply {
-            ClassicSendReply::Immediate => return Ok(()),
-            ClassicSendReply::Timeout => return Err(std::io::ErrorKind::TimedOut.into()),
+            ClassicSendReply::Immediate => return Ok(ClassicSocketSendReply::Ready),
+            ClassicSendReply::Timeout => return Ok(ClassicSocketSendReply::Timeout),
             ClassicSendReply::LowWatermark => {}
         }
         loop {
@@ -153,11 +159,11 @@ impl PreparedClassicSocketSend {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .output_busy;
             if pending.cohort.is_revoked() || !busy {
-                return Ok(());
+                return Ok(ClassicSocketSendReply::Ready);
             }
             match self.step().await {
                 Ok(true) => {}
-                Ok(false) => return Ok(()),
+                Ok(false) => return Ok(ClassicSocketSendReply::Ready),
                 Err(error) => return Err(error),
             }
         }
@@ -362,7 +368,7 @@ mod tests {
         let reply = tokio::time::timeout(Duration::from_secs(3), second.until_reply())
             .await
             .unwrap();
-        assert_eq!(reply.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(matches!(reply.unwrap(), ClassicSocketSendReply::Timeout));
         assert_eq!(inner.stats.pending_output_bytes(), 2);
         let mut bytes = [0; 2];
         assert!(

@@ -809,6 +809,11 @@ pub enum SelectedPortSendBusyWait {
 pub enum SelectedPortHomeResult {
     /// The command remains unsent and its original caller must retry.
     BusySend(SelectedPortSendBusyWait),
+    /// Original direct command stays unsent and retains its complete input.
+    BusyCommand {
+        wait: SelectedPortSendBusyWait,
+        call: SelectedPortHomeCall,
+    },
     Call(Result<SelectedPortHomeTerminal, ResidentPortCallError>),
     /// A contained callback incident has no invented operation result.
     IncidentOnly,
@@ -833,6 +838,23 @@ impl SelectedPortHomeResult {
     pub fn retire(self) -> std::thread::Result<()> {
         match self {
             Self::Call(Ok(result)) => result.retire(),
+            Self::BusyCommand { wait, call } => {
+                let first =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(wait))).err();
+                let later = call.retire();
+                match (first, later) {
+                    (None, result) => result,
+                    (Some(first), Ok(())) => Err(first),
+                    (Some(first), Err(later)) => {
+                        if let Err(secondary) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(later)))
+                        {
+                            std::mem::forget(secondary);
+                        }
+                        Err(first)
+                    }
+                }
+            }
             Self::BusySend(wait) => {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(wait)))
             }
