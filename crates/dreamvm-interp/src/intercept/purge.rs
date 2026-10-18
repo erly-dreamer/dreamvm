@@ -450,28 +450,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             false
         };
 
-        // Aggregate the candidate verdicts. Selected hard purge retains every
-        // positive pid for its later kill batches, so reserve that complete
-        // destination before consuming any exact wait result. A capacity
-        // failure aborts the token while `scan` still owns every source.
-        let mut pids_in_old: Vec<dreamvm_term::Pid> = Vec::new();
-
-        if pids_in_old.try_reserve_exact(scan.replies.len()).is_err() {
-            self.abort_callable_purge_token(server_arc.as_ref());
-            return self.failed_purge_scan_result(&scan);
-        }
-        for (pid, reply) in &scan.replies {
-            let is_true = reply
-                .result()
-                .expect("a completed purge wait retains its exact CPC verdict");
-            if is_true {
-                pids_in_old.push(pid.clone());
-            }
-        }
-
-        let any_in_old = self_in_old || !pids_in_old.is_empty();
-
         if scan.is_hard {
+            // Hard purge retains every positive pid for its later kill batches,
+            // so reserve that complete destination before consuming any exact
+            // wait result. A capacity failure aborts the token while `scan`
+            // still owns every source.
+            let mut pids_in_old: Vec<dreamvm_term::Pid> = Vec::new();
+            if pids_in_old.try_reserve_exact(scan.replies.len()).is_err() {
+                self.abort_callable_purge_token(server_arc.as_ref());
+                return self.failed_purge_scan_result(&scan);
+            }
+            for (pid, reply) in &scan.replies {
+                let is_true = reply
+                    .result()
+                    .expect("a completed purge wait retains its exact CPC verdict");
+                if is_true {
+                    pids_in_old.push(pid.clone());
+                }
+            }
             if !self.claim_hard_callable_purge(&name, server_arc.as_ref()) {
                 self.abort_callable_purge_token(server_arc.as_ref());
                 return self.failed_purge_scan_result(&scan);
@@ -490,17 +486,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 kill_self: self_in_old,
                 did_kill,
             });
-            self.advance_hard_purge_completion(scan, server_arc)
+            return self.advance_hard_purge_completion(scan, server_arc);
+        }
+
+        // Soft purge only needs the aggregate Boolean. Read every exact reply
+        // (rather than stopping at the first positive result) without cloning
+        // pids or reserving a hard-purge victim buffer.
+        let mut any_in_old = self_in_old;
+        for (_, reply) in &scan.replies {
+            let is_true = reply
+                .result()
+                .expect("a completed purge wait retains its exact CPC verdict");
+            any_in_old |= is_true;
+        }
+        // Refuse (`false`) iff any process holds a live old frame; otherwise
+        // remove the old generation and return `true`.
+        if any_in_old {
+            self.abort_callable_purge_token(server_arc.as_ref());
+            Ok(PurgeAnswer::Boolean(false))
         } else {
-            // Soft purge: refuse (`false`) iff any process holds a live old
-            // frame; otherwise remove the old generation and return `true`.
-            if any_in_old {
-                self.abort_callable_purge_token(server_arc.as_ref());
-                Ok(PurgeAnswer::Boolean(false))
-            } else {
-                let completed = self.complete_callable_purge_token(server_arc.as_ref());
-                Ok(PurgeAnswer::Boolean(completed))
-            }
+            let completed = self.complete_callable_purge_token(server_arc.as_ref());
+            Ok(PurgeAnswer::Boolean(completed))
         }
     }
 
