@@ -227,7 +227,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let (detached, retirement_incident) = build_selected_introspect_result(
             heap_scope,
             self.context.state.term_domain_lease(),
-            &self.context.state.arc_atom_table(),
+            self.context.state.atom_table(),
             plan,
             pins,
         )?;

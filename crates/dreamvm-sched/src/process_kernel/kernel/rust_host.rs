@@ -2600,7 +2600,7 @@ impl ProcessKernel {
                     }
                     .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
                     let (detached, retirement_incident) = build_selected_introspect_result(
-                        &mut heap_scope, term_lease, &atom_table, build_plan, pins,
+                        &mut heap_scope, term_lease, atom_table, build_plan, pins,
                     )?;
                     let request = process.rare_mut().pending_introspect.remove(0);
                     let completion = request.select_result(detached);
