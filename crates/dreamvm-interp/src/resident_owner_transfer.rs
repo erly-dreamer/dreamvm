@@ -710,3 +710,4 @@ impl Custody for dreamvm_gc::PreparedProcessRegionTermTailBuild {
         source.restore()
     }
 }
+pub(crate) mod custody;
