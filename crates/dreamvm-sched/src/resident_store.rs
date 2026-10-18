@@ -14194,7 +14194,7 @@ mod tests {
             )
         };
         let prior_token = parent_lease.with_active_beam(observe_token).unwrap();
-        assert_eq!(prior_token, (Some(41), 1, (3, 7), parent.clone()));
+        assert_eq!(prior_token, (Some(41), 1, (3, 7), parent.clone().into()));
         assert!(
             parent_lease
                 .admit_beam_child(

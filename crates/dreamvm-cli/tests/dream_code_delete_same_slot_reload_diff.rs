@@ -153,12 +153,12 @@ io:format("CPC_SELF=~p~n", [cpc_self_probe:run(V2)]), halt()."#;
             .env("DREAM_OTP_ROOT", &otp_root)
             .env("DREAM_LOG", "off")
             .env("RUST_LOG", "off");
-        let output = run_bounded(command, Duration::from_secs(25));
+        let output = support::run_bounded(command, Duration::from_secs(25));
         assert!(
-            !output.timed_out && output.code == 0,
+            !output.timed_out && output.code() == 0,
             "{} self code-check failed (exit {}, timeout {}):\n{}\n{}",
             if dream { "DREAM" } else { "OTP" },
-            output.code,
+            output.code(),
             output.timed_out,
             output.stdout,
             output.stderr,
