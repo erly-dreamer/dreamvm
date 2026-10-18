@@ -1,21 +1,19 @@
 //! Cross-implementation differential: `ssl:update_keys/2` (TLS-1.3 explicit key
 //! update, OTP 22.3+).
 //!
-//! `ssl:update_keys(Socket, write | read_write)` drives rustls
-//! `refresh_traffic_keys` through the reader-mediated control substrate (Design
-//! A): the BIF traps, the read-half owner reaches the live `Connection`, queues
-//! the `KeyUpdate`, and flushes it onto the wire. The proof that this works
-//! end-to-end is a cross-implementation connection: a DREAM client rekeys, then
-//! sends a payload that an OTP server must decrypt with its refreshed keys and
-//! echo back byte-for-byte. If the `KeyUpdate` never reached the wire, or the
-//! post-rekey send used stale keys, the OTP peer would fail to decrypt and the
-//! round-trip would break.
+//! DREAM runs OTP's own `ssl` application, so `ssl:update_keys(Socket, write |
+//! read_write)` reaches the wire through OTP's TLS-1.3 sender. The proof is a
+//! cross-implementation connection: a DREAM client rekeys, then sends a payload
+//! that an OTP server must decrypt with its refreshed keys and echo back
+//! byte-for-byte. If the `KeyUpdate` never reached the wire, or the post-rekey
+//! send used stale keys, the OTP peer would fail to decrypt and the round-trip
+//! would break.
 //!
 //! Both `write` (update our send keys) and `read_write` (also request the peer
 //! to rotate) are exercised; the Erlang-observable result is `ok` and data keeps
-//! flowing for both. TLS-1.2 is covered too: neither DREAM nor OTP supports a
-//! KeyUpdate before TLS-1.3, so both must return `{error, not_supported}` and
-//! leave the connection usable.
+//! flowing for both. TLS-1.2 is covered too: OTP does not guard the call by
+//! version, so `update_keys` there crashes the calling process, and DREAM must
+//! crash it the same way.
 
 mod support;
 
@@ -84,8 +82,9 @@ struct Rekey {
     flow: String,
 }
 
+/// One exchange; returns the client's stdout and stderr untouched.
 #[allow(clippy::too_many_arguments)]
-fn run_rekey(
+fn run_exchange(
     otp_root: &Path,
     script: &Path,
     cert: &Path,
@@ -94,7 +93,7 @@ fn run_rekey(
     client_vm: Vm,
     version: &str,
     ty: &str,
-) -> Rekey {
+) -> (String, String) {
     let port_file = tempfile("ssl-uk-port", ".port", "");
     let len_s = PAYLOAD.len().to_string();
 
@@ -128,7 +127,23 @@ fn run_rekey(
         stderr: _server_stderr,
         ..
     } = server.wait(Duration::from_secs(20));
+    (client_stdout, client_stderr)
+}
 
+#[allow(clippy::too_many_arguments)]
+fn run_rekey(
+    otp_root: &Path,
+    script: &Path,
+    cert: &Path,
+    key: &Path,
+    server_vm: Vm,
+    client_vm: Vm,
+    version: &str,
+    ty: &str,
+) -> Rekey {
+    let (client_stdout, client_stderr) = run_exchange(
+        otp_root, script, cert, key, server_vm, client_vm, version, ty,
+    );
     let update = line(&client_stdout, "update")
         .unwrap_or_else(|| {
             panic!("client ({version},{ty}) emitted no update line:\nstdout:\n{client_stdout}\nstderr:\n{client_stderr}")
@@ -251,55 +266,46 @@ fn update_keys_tls13_rekeys_and_data_flows() {
     }
 }
 
-/// `ssl:update_keys/2` before TLS-1.3 has no KeyUpdate message. This is a
-/// DELIBERATE, DOCUMENTED deviation from OTP, justified by DREAM's resilience
-/// discipline (a clean typed error beats crashing the caller):
+/// `ssl:update_keys/2` before TLS-1.3 has no KeyUpdate message.
 ///
-/// - **OTP 29.0.5** does not version-guard `update_keys/2` (its docs call it a
-///   "TLS-1.3 Only API" but the code matches `connection_cb = tls_gen_connection`,
-///   which TLS-1.2 also uses). On a TLS-1.2 socket it forwards
-///   `{key_update, update_not_requested}` to `tls_sender`, which rejects it and
-///   **exits the calling process** (`gen_statem:call` crash). Worth an upstream
-///   report.
-/// - **DREAM** returns a clean `{error, not_supported}` (rustls
-///   `refresh_traffic_keys` refuses a pre-1.3 KeyUpdate) and leaves the
-///   connection fully usable -- the post-"rekey" payload still round-trips.
-///
-/// The test asserts DREAM's graceful contract, and documents (does not require)
-/// OTP's crash.
+/// OTP 29.0.5 does not version-guard the call (its docs call it a "TLS-1.3 Only
+/// API", but the code matches `connection_cb = tls_gen_connection`, which
+/// TLS-1.2 also uses). On a TLS-1.2 socket it forwards
+/// `{key_update, update_not_requested}` to `tls_sender`, which rejects it and
+/// exits the calling process. DREAM runs the same `ssl` code, so the caller
+/// must crash the same way: no `update` line, and the same `tls_sender`
+/// termination report. (Reported upstream; see `docs/process/upstream-issues.md`.)
 #[test]
 #[ignore = "OTP-oracle subprocesses + cross-impl TLS handshake; run via `cargo test -- --ignored`"]
-fn update_keys_tls12_dream_declines_gracefully_where_otp_crashes() {
+fn update_keys_tls12_crashes_the_caller_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!(
-            "skip: update_keys_tls12_dream_declines_gracefully_where_otp_crashes requires mise OTP 29.0.5"
-        );
+        eprintln!("skip: update_keys_tls12_crashes_the_caller_like_otp requires the pinned OTP");
         return;
     };
     let (cert, key) = mint_self_signed();
     let script = script();
+    const REJECTED_EVENT: &str = "{post_handshake_data,{key_update,update_not_requested}}";
 
-    // DREAM client (calls update_keys) against an OTP echo server. DREAM must
-    // decline the pre-1.3 KeyUpdate with a typed error -- never crash -- and the
-    // connection must stay usable.
-    let dream = run_rekey(
-        &otp_root,
-        &script,
-        &cert,
-        &key,
-        Vm::Otp,
-        Vm::Dream,
-        "tlsv1.2",
-        "write",
-    );
-    assert!(
-        dream.update.contains("not_supported"),
-        "DREAM ssl:update_keys on TLS-1.2 must return a typed {{error, not_supported}}, \
-         not crash the caller\n  update={}",
-        dream.update
-    );
-    assert_eq!(
-        dream.flow, "ok",
-        "the TLS-1.2 connection must stay usable after DREAM declines update_keys"
-    );
+    for (label, client_vm) in [("OTP", Vm::Otp), ("DREAM", Vm::Dream)] {
+        let (stdout, stderr) = run_exchange(
+            &otp_root,
+            &script,
+            &cert,
+            &key,
+            Vm::Otp,
+            client_vm,
+            "tlsv1.2",
+            "write",
+        );
+        assert!(
+            line(&stdout, "update").is_none(),
+            "{label} ssl:update_keys on TLS-1.2 must crash the caller before it can report a \
+             result\nstdout:\n{stdout}"
+        );
+        assert!(
+            stderr.contains(REJECTED_EVENT),
+            "{label} must terminate tls_sender on the rejected KeyUpdate request \
+             ({REJECTED_EVENT})\nstderr:\n{stderr}"
+        );
+    }
 }

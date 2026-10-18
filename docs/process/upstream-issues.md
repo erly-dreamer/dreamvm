@@ -323,10 +323,9 @@ that is invalid for TLS-1.2 and crashes the calling process via a `gen_statem`
 exit rather than returning an error. A documented-unsupported operation should
 fail with a typed error, not take down the caller. The likely fix is an early
 version guard returning `{error, not_supported}` (or similar) for TLS-1.2
-sockets. DREAM deviates deliberately here (resilience over bug-for-bug): it
-returns a clean `{error, not_supported}` and keeps the connection usable. Pinned
-by the differential
-`ssl_update_keys_diff::update_keys_tls12_dream_declines_gracefully_where_otp_crashes`.
+sockets. DREAM runs OTP's `ssl` application and crashes the caller the same
+way; it does not deviate. Pinned by the differential
+`ssl_update_keys_diff::update_keys_tls12_crashes_the_caller_like_otp`.
 
 ### `socket:ioctl/4` with an unencodable `sifflags` map segfaults the emulator
 
