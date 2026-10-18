@@ -1166,8 +1166,17 @@ must identify the actual build profile and workload.
   precede it. Identify the stalled phase before changing wake custody or
   deadlines; neither the rerun nor the source audit establishes a fix.
 
-- **One test still declares more sequential budget than its cap allows, and it
-  wants a look rather than a number.** `session_cookie_round_trip_returns_200`
+- **Distribution bulk-send deadline ordering.**
+  `dream_streams_large_messages_to_an_otp_sink_without_a_wait_per_message` in
+  `dream_dist_round_trip_latency_diff.rs` declares
+  `scaled(Duration::from_secs(120))`, or 1200 seconds in the workspace test
+  profile, against the default 180-second nextest cap.
+  `check-test-deadlines` fails on this ordering. This records a static budget
+  mismatch; measurement and corrected sizing belong to the owning CLI
+  performance work, preserving its original workload and oracle.
+
+- **Acceptance test deadline ordering.**
+  `session_cookie_round_trip_returns_200`
   does not run: it needs `acceptance/phoenix_app/_build/prod/lib`, which only
   `just acceptance-fixtures` produces, so under the workspace nextest sweep it
   prints its skip and returns in 0.4s. (`just acceptance-fixtures` currently
