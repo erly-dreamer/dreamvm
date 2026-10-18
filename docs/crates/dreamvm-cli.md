@@ -324,6 +324,33 @@ modules. The probe captures its initial common-module sample before printing
 its first output, then compares that sample and the later loaded-module trace
 behavior with pinned OTP.
 
+Where the code lives, under `src/daemon_cmd/` (`src/daemon_cmd.rs` keeps the
+module doc, the launcher statics and logging macros, `DaemonArgs`, the tool and
+daemon entry points, `DaemonError`, `run_inner` and `run_node`):
+
+- `erlexec.rs`: the `erlexec` launcher grammar: args files, mode flags and
+  compat-flag support.
+- `config.rs`: release layout, configuration resolution, logging levels and
+  `vm.args`.
+- `cookie.rs`: cookies, the banner, EPMD and static or remote-shell
+  distribution start.
+- `resources.rs`: scheduler counts, async threads, atom table and the
+  `+S/+A/+t` VM flags.
+- `sys_config.rs`: `sys.config`, `-configfd` and environment-tuple ingestion.
+- `code_path.rs`: code path assembly and OTP source discovery.
+- `init_args.rs`: boot flags, host qualification, deferred remote shells and
+  init arguments.
+- `shim.rs`: the `-s/-run/-S/-eval` shim and dynamic-distribution worker lane.
+- `boot.rs`: environment seeding, the boot executor, boot scripts and start
+  apps.
+- `kernel_io.rs`: kernel I/O processes and custom `-user` starts.
+- `hosts.rs`: native file, io, code, global and net_kernel host installs.
+- `serve.rs`: the serve loops, signal-driven drain and halt settlement.
+- `on_demand.rs`: on-demand `net_kernel:start` distribution.
+- `signals.rs`: shutdown signals, the break menu, OOM and crash dumps, and
+  `sd_notify`.
+- `tests.rs`: the module's unit tests.
+
 The daemon path is the executable's long-lived composition root. In broad
 order it:
 

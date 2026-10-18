@@ -93,8 +93,8 @@ the target, evaluate an expression, and recall it from shell history.
 - `crates/dreamvm-sched/sources/dreamvm_user_io.erl` implements no-TTY I/O.
 - `crates/dreamvm-interp/src/lib.rs` exposes the selected user process through
   OTP's `init` argument interface.
-- `crates/dreamvm-cli/src/daemon_cmd.rs` coordinates interactive boot and the
-  deferred remote-shell handoff.
+- `crates/dreamvm-cli/src/daemon_cmd.rs` and `daemon_cmd/init_args.rs`
+  coordinate interactive boot and the deferred remote-shell handoff.
 - `crates/dreamvm-cli/tests/dream_remsh_target_pty.rs` covers both Erlang
   remote-shell roles.
 - `crates/dreamvm-cli/tests/dream_iex_remsh_pty.rs` compares DREAM and IEx as

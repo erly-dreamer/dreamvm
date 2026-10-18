@@ -1605,9 +1605,10 @@ per-PID authority; the non-PID owner remains separate.
   `crates/dreamvm-host-runtime/src/native_embed.rs`:
   `Vm::{stop, stop_blocking}` and its implicit `SchedulerRuntime` field drop;
   `crates/dreamvm-host-runtime/src/blocking.rs`: `run` at the synchronous stop
-  boundary; `crates/dreamvm-cli/src/daemon_cmd.rs`:
-  `drive_scheduler_until_signal`, `drain_on_signal_shutdown`,
-  `run_until_signal`, and `ShimSiblings::shutdown`.
+  boundary; `crates/dreamvm-cli/src/daemon_cmd/serve.rs`:
+  `drive_scheduler_until_signal`, `drain_on_signal_shutdown`, and
+  `run_until_signal`; `crates/dreamvm-cli/src/daemon_cmd/shim.rs`:
+  `ShimSiblings::shutdown`.
 - **Current authority:** halt state is VM-shared, while each scheduler drains
   local process, host, distribution, timer, port, resource, and fence work.
   `SchedulerRuntime` separately implements a host-ingress quiescence fence,

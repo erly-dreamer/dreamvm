@@ -166,7 +166,7 @@ bisectable commits:
 - KA-4a: flip the device front door to native; make `file:open` route to
   the native device on every path; retire OTP's `kernel_sup` `file_server`
   double-register (make `install_native_file_server_2`,
-  `daemon_cmd.rs:5747`, unconditional and suppress/precede the beam
+  `daemon_cmd/hosts.rs`, unconditional and suppress/precede the beam
   `file_server` child). No-collide guard: a boot-readiness anchor
   asserting post-boot `whereis(file_server_2)` is the native supervisor
   pid and opened-file pids resolve to native device pids.
@@ -211,7 +211,7 @@ perf before/after on read_file/write_file tight loops at the v0.6 bar.
   schedulers; both the `'$file_io_apply_result'` and io_reply sends ride
   the closed chunk-5d `route_send` seam. The `+S 4` consult run is in the
   gate.
-- `daemon_cmd.rs` chokepoint: sequence KA-4 edits serially vs other
+- `daemon_cmd/` chokepoint: sequence KA-4 edits serially vs other
   keystone lanes; do not parallelize with C-lane host installs.
 
 ## Dispatch sequence
@@ -224,12 +224,12 @@ perf before/after on read_file/write_file tight loops at the v0.6 bar.
    proof on the explicitly-installed native host. Low blast radius (real
    beam still default front door).
 3. Lane D2 (dreamvm), KA-4a, after D1. Flip device front door to native;
-   boot-readiness anchor; FULL gate. SOLO on daemon_cmd.rs.
+   boot-readiness anchor; FULL gate. SOLO on the `daemon_cmd/` tree.
 4. Lane D3 (dreamvm), KA-4b, after D2 green. Retire (or narrow)
    `dispatch_file_bif`; FULL gate + perf before/after. SOLO.
 
 D2/D3 are single-lane, sequential, non-parallel (boot path + shared
-daemon_cmd.rs chokepoint). KA-3 (E1 -> D1) may run parallel to unrelated
+`daemon_cmd/` chokepoint). KA-3 (E1 -> D1) may run parallel to unrelated
 K-A residuals / K-C C-lane installs; KA-4 may not. If D1's trampoline is
 not repeatably green under +S N, fall back to the partial front door
 explicitly (keep `file:open` on the real `file_io_server.beam` for

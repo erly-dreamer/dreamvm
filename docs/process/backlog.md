@@ -787,7 +787,7 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
 
 - **`dreamvm-cli` flag-source and AOT-leg consolidation.**
   (a) The effective flag source (`vm.args` plus inline `erl_flags`) is re-read
-  and re-parsed at eleven `daemon_cmd.rs` sites (`read_vm_args` then
+  and re-parsed at eleven `daemon_cmd/` sites (`read_vm_args` then
   `erl_flags_to_vm_args`). They are not interchangeable: eight propagate a read
   failure (`resolve_config` epmd args, `effective_otp_logger_level`,
   `projected_vm_args`, `collect_daemon_env_tuples`, `configure_code_path`,

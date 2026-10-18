@@ -112,7 +112,7 @@ CHURNS="${CHURNS:-30}"
 # SCHEDULERS -- `+S N` for BOTH VMs, so the comparison is at a MATCHED scheduler
 # (BEAM-scheduler) count. Unset (the default) lets each VM use its OWN default,
 # which is APPLES-TO-ORANGES: OTP `erl` defaults `+S` to the logical-core count
-# (32 on this host) while the DREAM daemon defaults to 1 (daemon_cmd.rs). That
+# (32 on this host) while the DREAM daemon defaults to 1 (daemon_cmd/resources.rs). That
 # default mismatch was a confound in the first saturation run -- DREAM on 1
 # scheduler vs C BEAM on 32. For a FAIR throughput comparison set SCHEDULERS:
 #   SCHEDULERS=32 ... # both at full default-parallelism (the honest gate)
@@ -401,7 +401,7 @@ DREAM_TOML="$TMP/dream.toml"
 note "booting DREAM daemon on HTTPS port $DREAM_PORT ..."
 # `+S N` (after `--`) sets the DREAM BEAM-scheduler thread count; parses into
 # vm_flags.schedulers -> config.scheduler.scheduler_count -> the N-thread
-# SchedulerSet (daemon_cmd.rs). Omitted -> the daemon default (1 scheduler).
+# SchedulerSet (daemon_cmd/serve.rs). Omitted -> the daemon default (1 scheduler).
 DREAM_S_ARGS=()
 [ -n "$SCHEDULERS" ] && DREAM_S_ARGS=( -- +S "$SCHEDULERS" )
 if [ -n "$RUNTIME_OBSERVATION_JSON" ]; then
