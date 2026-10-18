@@ -143,7 +143,7 @@ impl ResidentPersistentTermEraseFailure {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidentPersistentTermPutNewOutcome {
-    /// The key was absent and a new version was prepared.
+    /// An insertion or replacement prepared a new version.
     Inserted,
     /// The key already held an exactly equal value.
     AlreadyPresentSame,
@@ -166,7 +166,7 @@ impl ResidentPersistentTermMutation {
         self.outcome
     }
 
-    /// Consume an inserting mutation into its unpublished Store version.
+    /// Consume a changing mutation into its unpublished Store version.
     #[must_use]
     pub fn into_version(self) -> Option<ResidentPersistentTermStoreVersion> {
         self.version
@@ -603,7 +603,10 @@ impl ResidentPersistentTermStoreVersion {
         }
     }
 
-    /// Prepare one last-wins point update without publishing it.
+    /// Prepare one point update, retaining the original exactly equal value.
+    ///
+    /// An exactly equal candidate returns no replacement version, matching
+    /// OTP's persistent-term EQ check before literal-area replacement.
     ///
     /// # Errors
     ///
@@ -614,15 +617,7 @@ impl ResidentPersistentTermStoreVersion {
         key: OwnedTerm,
         value: OwnedTerm,
     ) -> Result<ResidentPersistentTermMutation, ResidentPersistentTermMutationFailure> {
-        let key = owned_into_root(key);
-        let value = owned_into_root(value);
-        match self.store.persistent_term_put(key, value) {
-            Ok((store, _changed)) => Ok(ResidentPersistentTermMutation {
-                version: Some(Self { store }),
-                outcome: ResidentPersistentTermPutNewOutcome::Inserted,
-            }),
-            Err(failure) => Err(mutation_failure(failure)),
-        }
+        self.put_if_changed(key, value)
     }
 
     /// Prepare one last-wins point update from an exact key-value cohort.
@@ -630,7 +625,8 @@ impl ResidentPersistentTermStoreVersion {
     /// The cohort must contain exactly two ordered roles: key, then value. Its
     /// roots may share one qualified Fragment backing because the caller
     /// promises that both roles remain one persistent-term lifetime unit. The
-    /// returned mutation remains unpublished.
+    /// returned mutation remains unpublished. An exactly equal value keeps
+    /// the original entry and returns no replacement version.
     ///
     /// # Errors
     ///
@@ -644,12 +640,22 @@ impl ResidentPersistentTermStoreVersion {
         let (key, value, storage) = persistent_term_cohort_pair(cohort)?;
         let key = owned_into_root(key);
         let value = owned_into_root(value);
-        match self.store.persistent_term_put_cohort(key, value) {
-            Ok((store, _changed)) => Ok(ResidentPersistentTermMutation {
-                version: Some(Self { store }),
-                outcome: ResidentPersistentTermPutNewOutcome::Inserted,
-            }),
-            Err(failure) => Err(cohort_mutation_failure(failure, storage)),
+        match self.store.persistent_term_cohort_value_equals(&key, &value) {
+            Ok(Some(true)) => {
+                drop((key, value));
+                Ok(ResidentPersistentTermMutation {
+                    version: None,
+                    outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
+                })
+            }
+            Ok(Some(false) | None) => match self.store.persistent_term_put_cohort(key, value) {
+                Ok((store, _changed)) => Ok(ResidentPersistentTermMutation {
+                    version: Some(Self { store }),
+                    outcome: ResidentPersistentTermPutNewOutcome::Inserted,
+                }),
+                Err(failure) => Err(cohort_mutation_failure(failure, storage)),
+            },
+            Err(rejection) => Err(cohort_roots_failure(key, value, storage, rejection)),
         }
     }
 

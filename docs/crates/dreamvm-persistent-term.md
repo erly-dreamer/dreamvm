@@ -16,8 +16,10 @@ compares the candidate, prepares the replacement version, and publishes it.
 Publication is an infallible final assignment. `put_new/2` therefore makes its
 exact-equality and insertion decision in one transaction. A failed
 preparation returns the original owned key and value without changing the
-current version. Rust bootstrap `put_if_changed` uses the same transaction and
-skips an exactly equal replacement.
+current version. Ordinary puts preserve the original immutable entry when the
+candidate value is exactly equal, matching OTP's persistent-term EQ check.
+Rust bootstrap `put_if_changed` uses the same transaction and also reports
+whether it published a replacement.
 
 `put/2` and `put_new/2` receive one ordered two-role cohort, key then value.
 The roles may share one Fragment backing because they enter and retire as a

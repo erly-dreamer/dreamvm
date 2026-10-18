@@ -80,58 +80,47 @@ impl PersistentTermTable {
         self.read().lookup(key)
     }
 
-    /// Atomically install one last-wins key-value pair.
+    /// Atomically install one key-value pair unless the value is exactly equal.
+    ///
+    /// An exactly equal candidate preserves the original immutable entry.
     ///
     /// # Errors
     ///
     /// Returns the original key and value if replacement preparation fails.
     /// The current version remains unchanged.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a successful put has no replacement version, violating the
-    /// Store mutation invariant.
     pub fn put(
         &self,
         key: OwnedTerm,
         value: OwnedTerm,
     ) -> Result<(), ResidentPersistentTermMutationFailure> {
         let mut current = self.write();
-        let mutation = current.put(key, value)?;
-        let replacement = mutation
-            .into_version()
-            .expect("persistent-term put always prepares one Store version");
-        *current = replacement;
+        if let Some(replacement) = current.put(key, value)?.into_version() {
+            *current = replacement;
+        }
         Ok(())
     }
 
-    /// Atomically install one last-wins key-value cohort.
+    /// Atomically install one key-value cohort unless the value is exactly equal.
     ///
     /// The cohort must contain exactly two ordered roles: key, then value. The
     /// roles may share one qualified Fragment backing because this
     /// persistent-term entry retains them as one lifetime unit. This does not
-    /// relax the independent-owner contract of ordinary Store mutation.
+    /// relax the independent-owner contract of ordinary Store mutation. An
+    /// exactly equal candidate preserves the original immutable entry.
     ///
     /// # Errors
     ///
     /// Returns [`ResidentPersistentTermCohortMutationFailure`] with the exact
     /// cohort when validation, semantic work, or replacement preparation
     /// fails. The current Store version remains unchanged.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a successful mutation has no replacement version, violating
-    /// the Store mutation invariant.
     pub fn put_cohort(
         &self,
         cohort: OwnedTermCohort,
     ) -> Result<(), ResidentPersistentTermCohortMutationFailure> {
         let mut current = self.write();
-        let mutation = current.put_cohort(cohort)?;
-        let replacement = mutation
-            .into_version()
-            .expect("persistent-term cohort put always prepares one Store version");
-        *current = replacement;
+        if let Some(replacement) = current.put_cohort(cohort)?.into_version() {
+            *current = replacement;
+        }
         Ok(())
     }
 
