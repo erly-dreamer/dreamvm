@@ -219,7 +219,13 @@ ok
 dream_reason = """
 failed:{{1,errors},[{ct_doctest,run_module_docs,3,[{file,"ct_doctest.erl"},{line,505}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ct_doctest,run_module_docs,505},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{t ...
 """
-classification = "ADDRESS"
+classification = "OUT-OF-DOMAIN"
 note = """
-One documentation example in sofs fails to reproduce OTP's result. This case only became visible once re:run honoured dupnames -- before that every doc block was skipped as unrunnable, so the failure was hidden rather than absent. Not yet isolated to a call.
+Only family_to_digraph/2's exact topsort sequence differs: OTP returns
+[1,a,b,2,c,3,d], DREAM [2,c,3,1,a,b,d]. Both contain every vertex once and
+respect every edge. OTP 29.0.5 digraph_utils:topsort/1 promises a topological
+ordering; its traversal starts from digraph:vertices/1, whose ETS set order
+is explicitly unspecified. Reproducing that order is an existing permanent
+non-goal. dream_digraph_sofs_diff validates the structural topology contract.
+The original doctest verdict and reason remain unchanged.
 """

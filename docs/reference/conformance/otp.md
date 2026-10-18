@@ -12068,7 +12068,13 @@ visible.
 
 `lib/stdlib/test/sofs_SUITE.erl`
 
-- **`doctests`** — ADDRESS. One documentation example in sofs fails to reproduce OTP's result. This case only became visible once re:run honoured dupnames — before that every doc block was skipped as unrunnable, so the failure was hidden rather than absent. Not yet isolated to a call.
+- **`doctests`** — OUT-OF-DOMAIN. Only family_to_digraph/2's exact topsort sequence differs: OTP returns
+[1,a,b,2,c,3,d], DREAM [2,c,3,1,a,b,d]. Both contain every vertex once and
+respect every edge. OTP 29.0.5 digraph_utils:topsort/1 promises a topological
+ordering; its traversal starts from digraph:vertices/1, whose ETS set order
+is explicitly unspecified. Reproducing that order is an existing permanent
+non-goal. dream_digraph_sofs_diff validates the structural topology contract.
+The original doctest verdict and reason remain unchanged.
 
 ### `supervisor_SUITE.erl`
 

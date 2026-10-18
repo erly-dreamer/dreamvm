@@ -9,6 +9,26 @@ even when upstream behavior is intentional or cannot change yet.
 Keep this list selective. Add behavior that would plausibly mislead another
 implementer, and include the audit question, mechanism, mitigation, and test.
 
+## Graph traversal order
+
+- **Audit:** does a graph example require one exact topological sequence when
+  its API permits several valid orderings?
+- **Mechanism:** OTP 29.0.5's `sofs:family_to_digraph/2` documentation example
+  prints `[1,a,b,2,c,3,d]` from `digraph_utils:topsort/1`; DREAM prints
+  `[2,c,3,1,a,b,d]`. Both include every vertex once and respect every edge.
+  `topsort/1` promises a topological ordering, and its `revpostorder/1`
+  traversal starts from `digraph:vertices/1`. That function uses `ets:select`
+  and explicitly documents its order as unspecified.
+- **Mitigation:** validate vertices and edge precedence in graph
+  differentials. Preserve the upstream doctest's original recorded verdict
+  and oracle, but classify this exact-sequence dependency under the existing
+  undefined map and ETS order boundary.
+- **Authority:** pinned `lib/stdlib/src/sofs.erl`'s `family_to_digraph/2`
+  example, `digraph_utils.erl`'s `topsort/1` and `revpostorder/1`, and
+  `digraph.erl`'s `vertices/1`.
+- **Test:** `dream_digraph_sofs_diff` checks topology structurally instead of
+  requiring OTP's ETS traversal sequence.
+
 ## Native-record atom order
 
 - **Audit:** are native-record hashes or printed fields assumed to be
