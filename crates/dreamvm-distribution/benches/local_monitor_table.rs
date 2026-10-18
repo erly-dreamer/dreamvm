@@ -25,7 +25,7 @@ use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, VmIdentityDomain};
 use erly_erldist_tokio::MonitorTarget;
 
 const ROUNDS: usize = 4096;
-const POPULATIONS: [usize; 5] = [0, 1, 8, 64, 1024];
+const POPULATIONS: [usize; 7] = [0, 1, 7, 8, 9, 64, 1024];
 const HYBRID_CONTROL_BASE: u32 = 500_001;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
