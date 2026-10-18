@@ -60,7 +60,7 @@ impl<'owner> RegionSetTermReadLoan<'owner> {
             return Ok(None);
         }
         if self.source.get().is_none() {
-            let source = LiveB5Source::open_region_set_detach(self.owner)
+            let source = LiveB5Source::open_detach_in(self.owner, self.geometry.as_ref())
                 .map_err(map_root_storage_rejection)
                 .map_err(RegionSetTermRefRejection::Root)?;
             let _ = self.source.set(source);
@@ -147,8 +147,17 @@ impl RegionSetOwner {
         &self,
         visit: impl for<'loan> FnOnce(&RegionSetTermReadLoan<'loan>) -> R,
     ) -> R {
+        self.with_owner_term_read_loan_in(None, visit)
+    }
+
+    pub(super) fn with_owner_term_read_loan_in<R>(
+        &self,
+        geometry: Option<&SegmentGeometry>,
+        visit: impl for<'loan> FnOnce(&RegionSetTermReadLoan<'loan>) -> R,
+    ) -> R {
         let loan = RegionSetTermReadLoan {
             owner: self,
+            geometry: geometry.copied(),
             source: std::cell::OnceCell::new(),
             _thread_bound: PhantomData,
         };

@@ -6827,3 +6827,220 @@ fn collect_resident_portable_hash_for_test(
         expected_roots
     );
 }
+
+/// What a term reads as, as far as a segment can observe it: class, tuple
+/// arity and the class of each tuple element, or the rejection it earns.
+fn describe_term(term: RegionSetTermRef<'_>) -> String {
+    let class = term.class();
+    let arity = term.tuple_arity();
+    let elements: Vec<String> = match &arity {
+        Ok(Some(arity)) => (0..*arity)
+            .map(|index| format!("{:?}", term.with_tuple_element(index, |e| e.class())))
+            .collect(),
+        _ => Vec::new(),
+    };
+    format!("{class:?}/{arity:?}/{elements:?}")
+}
+
+fn describe_with_owner(owner: &RegionSetOwner, word: ExecutionWord) -> String {
+    match owner.with_owner_term_ref(word, describe_term) {
+        Ok(description) => description,
+        Err(rejection) => format!("rejected {rejection:?}"),
+    }
+}
+
+fn describe_with_segment(segment: &RegionSetSegment<'_>, word: ExecutionWord) -> String {
+    match segment.with_term_ref(word, describe_term) {
+        Ok(description) => description,
+        Err(rejection) => format!("rejected {rejection:?}"),
+    }
+}
+
+#[derive(Clone, Debug)]
+enum SegmentStep {
+    Install(Vec<i64>),
+    Collect(bool),
+    Read,
+}
+
+fn segment_step() -> impl Strategy<Value = SegmentStep> {
+    prop_oneof![
+        3 => proptest::collection::vec(-8i64..8, 0..5).prop_map(SegmentStep::Install),
+        2 => any::<bool>().prop_map(SegmentStep::Collect),
+        3 => Just(SegmentStep::Read),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// Reads through a segment agree with reads that qualify the owner afresh,
+    /// for every live root and every word a movement left stale, across
+    /// installs and collections made through the segment's mutation guard.
+    #[test]
+    fn a_segment_reads_what_a_fresh_open_reads(
+        steps in proptest::collection::vec(segment_step(), 1..14)
+    ) {
+        let domain = Domain::new();
+        let hamt = HamtFragmentDomain::new(&domain.vm);
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let mut state = RegionSetSegmentState::default();
+        let mut segment = owner.open_segment(&mut state);
+        let mut roots: Vec<ExecutionWord> = Vec::new();
+        let mut stale: Vec<ExecutionWord> = Vec::new();
+        for step in steps {
+            match step {
+                SegmentStep::Install(values) => {
+                    let (fragment, _) = hamt.sealed_tuple(&values);
+                    let commit = segment
+                        .owner_mut()
+                        .install_fragment_root_batch(
+                            &domain.lease,
+                            roots.clone().into_boxed_slice(),
+                            fragment,
+                            1,
+                            RegionSetFragmentInstallVHeapBase::default(),
+                        )
+                        .unwrap();
+                    stale.extend(roots.iter().copied());
+                    roots = commit.rewritten_existing_roots.into_vec();
+                    roots.extend(commit.exported_roots.iter().copied());
+                }
+                SegmentStep::Collect(full) => {
+                    let kind = if full {
+                        RegionSetCollectionKind::Full
+                    } else {
+                        RegionSetCollectionKind::Minor
+                    };
+                    stale.extend(roots.iter().copied());
+                    segment
+                        .owner_mut()
+                        .compact_stopped_roots(&domain.lease, kind, &mut roots)
+                        .unwrap();
+                }
+                SegmentStep::Read => {}
+            }
+            for word in roots.iter().chain(stale.iter()).copied() {
+                let fresh = describe_with_owner(segment.owner(), word);
+                prop_assert_eq!(
+                    describe_with_segment(&segment, word),
+                    fresh,
+                    "word {:?} after {} roots, {} stale",
+                    word,
+                    roots.len(),
+                    stale.len()
+                );
+            }
+            let loan = segment.with_term_read_loan(|loan| {
+                roots
+                    .iter()
+                    .map(|word| loan.with_term_ref(*word, describe_term).map_err(|_| ()))
+                    .collect::<Vec<_>>()
+            });
+            let fresh: Vec<_> = roots
+                .iter()
+                .map(|word| segment.owner().with_owner_term_ref(*word, describe_term).map_err(|_| ()))
+                .collect();
+            prop_assert_eq!(loan, fresh);
+        }
+    }
+}
+
+/// The segment kernel under Miri: open, read, install and collect through the
+/// mutation guard, then read both live and stale words. A word a collection
+/// moved must be rejected or read as the fresh open reads it, never followed
+/// through the geometry the move invalidated.
+#[test]
+fn b5_miri_segment_opens_reads_requalifies_and_rejects_a_stale_word() {
+    let domain = Domain::new();
+    let hamt = HamtFragmentDomain::new(&domain.vm);
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+
+    let (fragment, _) = hamt.sealed_tuple(&[1, 2, 3]);
+    let commit = segment
+        .owner_mut()
+        .install_fragment_root_batch(
+            &domain.lease,
+            Box::new([]),
+            fragment,
+            1,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let mut roots = commit.exported_roots.into_vec();
+    let before = roots[0];
+    let described = describe_with_segment(&segment, before);
+    assert_eq!(described, describe_with_owner(segment.owner(), before));
+    assert!(described.contains("Tuple"), "{described}");
+
+    for kind in [
+        RegionSetCollectionKind::Minor,
+        RegionSetCollectionKind::Full,
+    ] {
+        segment
+            .owner_mut()
+            .compact_stopped_roots(&domain.lease, kind, &mut roots)
+            .unwrap();
+        let live = describe_with_segment(&segment, roots[0]);
+        assert_eq!(live, describe_with_owner(segment.owner(), roots[0]));
+        assert_eq!(live, described);
+        // The pre-collection word is whatever a fresh open says it is.
+        assert_eq!(
+            describe_with_segment(&segment, before),
+            describe_with_owner(segment.owner(), before)
+        );
+    }
+
+    {
+        let nested = segment.reborrow();
+        assert_eq!(
+            describe_with_segment(&nested, roots[0]),
+            describe_with_owner(nested.owner(), roots[0])
+        );
+    }
+    assert_eq!(
+        describe_with_segment(&segment, roots[0]),
+        describe_with_owner(segment.owner(), roots[0])
+    );
+}
+
+/// A panic in a read callback, or while a mutation guard is held, leaves the
+/// segment readable: the guard discards its geometry as it unwinds, and the
+/// next read qualifies the owner again.
+#[test]
+fn a_panic_under_a_segment_guard_leaves_the_segment_readable() {
+    let domain = Domain::new();
+    let hamt = HamtFragmentDomain::new(&domain.vm);
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+    let (fragment, _) = hamt.sealed_tuple(&[4, 5]);
+    let roots = segment
+        .owner_mut()
+        .install_fragment_root_batch(
+            &domain.lease,
+            Box::new([]),
+            fragment,
+            1,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots;
+    let root = roots[0];
+    let expected = describe_with_owner(segment.owner(), root);
+
+    let in_read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = segment.with_term_ref(root, |_| panic!("callback panic"));
+    }));
+    assert!(in_read.is_err());
+    assert_eq!(describe_with_segment(&segment, root), expected);
+
+    let in_guard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = segment.owner_mut();
+        panic!("panic while the owner is exclusively held");
+    }));
+    assert!(in_guard.is_err());
+    assert_eq!(describe_with_segment(&segment, root), expected);
+}

@@ -10,7 +10,7 @@ impl ProcessTermScope<'_> {
         &mut self,
         visit: impl for<'loan> FnOnce(&mut dreamvm_term::RegionSetSemanticPairLoan<'loan>) -> R,
     ) -> R {
-        self.heap.region_set.with_yielding_semantic_pair_loan(visit)
+        self.region.owner().with_yielding_semantic_pair_loan(visit)
     }
 
     /// Start or resume one operand-local semantic comparison.
@@ -31,7 +31,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedLexicalSemanticWorkspaceProgress,
         dreamvm_term::PreparedLexicalSemanticWorkspaceFailure,
     > {
-        self.heap.region_set.start_or_resume_lexical_semantic_pair(
+        self.region.owner().start_or_resume_lexical_semantic_pair(
             workspace,
             capability,
             purpose,
@@ -53,7 +53,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedLexicalSemanticWorkspaceProgress,
         dreamvm_term::PreparedLexicalSemanticWorkspaceFailure,
     > {
-        self.heap.region_set.start_or_resume_lexical_semantic_hash(
+        self.region.owner().start_or_resume_lexical_semantic_hash(
             workspace,
             capability,
             operand,
@@ -73,8 +73,8 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
         dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
     > {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .prepare_map_update_semantic_plan_receipt(lease, source, update_generation, source_role)
     }
 
@@ -88,7 +88,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedMapUpdateSourceKind,
         dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
     > {
-        self.heap.region_set.map_update_source_kind(lease, source)
+        self.region.owner().map_update_source_kind(lease, source)
     }
 
     /// Return one current resident Flat map's exact pair count.
@@ -98,8 +98,8 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         source: ExecutionWord,
     ) -> Result<usize, dreamvm_term::PreparedMapUpdateSemanticPlanRejection> {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .map_update_flat_pair_count(lease, source)
     }
 
@@ -117,7 +117,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
         dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
     > {
-        self.heap.region_set.prepare_map_update_flat_key_root_need(
+        self.region.owner().prepare_map_update_flat_key_root_need(
             lease,
             update_generation,
             source_role,
@@ -148,7 +148,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
         dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
     > {
-        self.heap.region_set.prepare_map_update_flat_key_order(
+        self.region.owner().prepare_map_update_flat_key_order(
             lease,
             update_generation,
             source_role,
@@ -172,7 +172,7 @@ impl ProcessTermScope<'_> {
         source_role: usize,
         hash: u64,
     ) -> Result<usize, dreamvm_term::PreparedMapUpdateSemanticPlanRejection> {
-        self.heap.region_set.map_update_candidate_count(
+        self.region.owner().map_update_candidate_count(
             lease,
             receipt,
             source,
@@ -196,7 +196,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedMapUpdateCandidateRouteReport,
         dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
     > {
-        self.heap.region_set.map_update_candidate_route_report(
+        self.region.owner().map_update_candidate_route_report(
             lease,
             receipt,
             source,
@@ -222,8 +222,8 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
         dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
     > {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .prepare_map_update_resident_semantic_root_need(
                 lease,
                 receipt,
@@ -259,8 +259,8 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
         dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
     > {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .start_or_resume_map_update_candidate_equality(
                 lease,
                 receipt,
@@ -299,7 +299,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
         dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
     > {
-        self.heap.region_set.start_or_resume_map_update_rooted_hash(
+        self.region.owner().start_or_resume_map_update_rooted_hash(
             lease,
             update_generation,
             root_role,
@@ -321,8 +321,8 @@ impl ProcessTermScope<'_> {
         dreamvm_term::RegionSetPortableHashSession,
         dreamvm_term::RegionSetPortableHashRejection,
     > {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .start_portable_hash_session(lease, source, algorithm)
     }
 
@@ -333,8 +333,8 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         session: &mut dreamvm_term::RegionSetPortableHashSession,
     ) -> Result<usize, dreamvm_term::RegionSetPortableHashRejection> {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .refresh_portable_hash_session_after_collection(lease, session)
     }
 
@@ -350,8 +350,8 @@ impl ProcessTermScope<'_> {
         frame: usize,
         need: &PreparedMapUpdateResidentSemanticRootNeed,
     ) -> Result<(), dreamvm_term::RegionSetPortableHashRejection> {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .fulfill_portable_hash_resident_semantic_root(lease, session, frame, need)
     }
 
@@ -366,8 +366,8 @@ impl ProcessTermScope<'_> {
         dreamvm_term::RegionSetPortableHashProgress,
         dreamvm_term::RegionSetPortableHashRejection,
     > {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .advance_portable_hash_session(lease, session, work_budget)
     }
 
@@ -393,8 +393,8 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
         dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
     > {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .start_or_resume_map_update_semantic_pair(
                 lease,
                 update_generation,
@@ -434,8 +434,8 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
         dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
     > {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .start_or_resume_yielding_map_update_semantic_pair(
                 lease,
                 update_generation,
@@ -473,7 +473,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedResidentMapSnapshotProgress,
         dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
     > {
-        self.heap.region_set.start_or_resume_resident_map_snapshot(
+        self.region.owner().start_or_resume_resident_map_snapshot(
             lease,
             snapshot_generation,
             workspace,
@@ -505,8 +505,8 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedGetMapElementsSelectionBatch,
         dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
     > {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .finish_map_update_get_map_elements_selection(
                 lease,
                 update_generation,
@@ -538,8 +538,8 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
         dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
     > {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .start_or_resume_map_update_activated_hash(
                 lease,
                 update_generation,
@@ -572,12 +572,12 @@ impl ProcessTermScope<'_> {
         >,
     ) -> Result<Retained, ProcessRegionMapUpdateSemanticRootFailure<InventoryError>> {
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionMapUpdateSemanticRootFailure::TermDomain)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let (mut roots, retained, source_ordinal, target_ordinal) =
             build(&mut admission).map_err(ProcessRegionMapUpdateSemanticRootFailure::Inventory)?;
         drop(admission);
@@ -590,8 +590,8 @@ impl ProcessTermScope<'_> {
         let target = roots
             .slot_mut(target_ordinal)
             .ok_or(ProcessRegionMapUpdateSemanticRootFailure::RootOrdinal)?;
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .fulfill_map_update_resident_semantic_root(
                 lease,
                 source,
@@ -622,8 +622,8 @@ impl ProcessTermScope<'_> {
         need: &PreparedMapUpdateResidentSemanticRootNeed,
         target: &mut ExecutionWord,
     ) -> Result<(), ProcessRegionMapUpdateSemanticRootFailure<core::convert::Infallible>> {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .fulfill_map_update_resident_semantic_root(
                 lease,
                 source,
@@ -656,8 +656,8 @@ impl ProcessTermScope<'_> {
         need: &PreparedMapUpdateResidentSemanticRootNeed,
         target: &mut ExecutionWord,
     ) -> Result<(), ProcessRegionMapUpdateSemanticRootFailure<core::convert::Infallible>> {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .fulfill_lexical_map_update_resident_semantic_root(
                 lease,
                 capability,
@@ -688,12 +688,12 @@ impl ProcessTermScope<'_> {
         >,
     ) -> Result<Retained, ProcessRegionMapUpdateSemanticRootFailure<InventoryError>> {
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionMapUpdateSemanticRootFailure::TermDomain)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let (mut roots, retained, source_ordinal, target_ordinal) =
             build(&mut admission).map_err(ProcessRegionMapUpdateSemanticRootFailure::Inventory)?;
         drop(admission);
@@ -706,8 +706,8 @@ impl ProcessTermScope<'_> {
         let target = roots
             .slot_mut(target_ordinal)
             .ok_or(ProcessRegionMapUpdateSemanticRootFailure::RootOrdinal)?;
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .fulfill_lexical_map_update_resident_semantic_root(
                 lease,
                 capability,
@@ -826,7 +826,7 @@ impl ProcessTermScope<'_> {
         ProcessRegionMapUpdatePointAttempt,
         ProcessRegionMapUpdatePointFailure<core::convert::Infallible>,
     > {
-        let identity = match self.heap.region_set.root_scan_identity(lease) {
+        let identity = match self.region.owner().root_scan_identity(lease) {
             Ok(identity) => identity,
             Err(rejection) => {
                 return Err(ProcessRegionMapUpdatePointFailure::TermDomain {
@@ -844,7 +844,7 @@ impl ProcessTermScope<'_> {
             );
         }
         local_roots.extend_from_slice(roots);
-        let receipt = match prepare_receipt(&self.heap.region_set) {
+        let receipt = match prepare_receipt(self.region.owner()) {
             Ok(receipt) => receipt,
             Err(rejection) => {
                 return Err(ProcessRegionMapUpdatePointFailure::Prepare {
@@ -853,10 +853,10 @@ impl ProcessTermScope<'_> {
                 });
             }
         };
-        let baseline = self.heap.region_set_binary_vheap_base();
+        let baseline = self.policy.region_set_binary_vheap_base();
         let commit = match self
-            .heap
-            .region_set
+            .region
+            .owner_mut()
             .try_install_prepared_nonmoving_map_update_point(
                 lease,
                 update_generation,
@@ -904,7 +904,7 @@ impl ProcessTermScope<'_> {
         );
         *current_map = rewritten[0];
         if let Some((young, old)) = totals {
-            self.heap.settle_region_set_binary_usage(young, old);
+            self.policy.settle_region_set_binary_usage(young, old);
         }
         Ok(ProcessRegionMapUpdatePointAttempt::Committed(
             ProcessRegionMapUpdatePointCommit {
@@ -935,7 +935,7 @@ impl ProcessTermScope<'_> {
         ProcessRegionMapUpdatePointFailure<InventoryError>,
     > {
         let promotion = pending.receipt.take_flat_promotion();
-        let identity = match self.heap.region_set.root_scan_identity(lease) {
+        let identity = match self.region.owner().root_scan_identity(lease) {
             Ok(identity) => identity,
             Err(rejection) => {
                 return Err(ProcessRegionMapUpdatePointFailure::TermDomain {
@@ -951,7 +951,7 @@ impl ProcessTermScope<'_> {
             });
         }
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let (mut roots, retained, current_map_ordinal, key_ordinal, value_ordinal) =
             match build(&mut admission) {
                 Ok(parts) => parts,
@@ -997,10 +997,10 @@ impl ProcessTermScope<'_> {
         drop(pending.local_roots);
         let receipt = pending.receipt;
         let update_generation = pending.update_generation;
-        let binary_baseline = self.heap.region_set_binary_vheap_base();
+        let binary_baseline = self.policy.region_set_binary_vheap_base();
         let commit = self
-            .heap
-            .region_set
+            .region
+            .owner_mut()
             .install_prepared_map_update_point_with_binary_baseline(
                 lease,
                 update_generation,
@@ -1028,9 +1028,9 @@ impl ProcessTermScope<'_> {
                 retirement_incident,
             ),
         };
-        roots.publish_rewritten(&self.heap.region_set, lease, &rewritten_existing_roots);
+        roots.publish_rewritten(self.region.owner(), lease, &rewritten_existing_roots);
         if let Some((young, old)) = totals {
-            self.heap.settle_region_set_binary_usage(young, old);
+            self.policy.settle_region_set_binary_usage(young, old);
         }
         drop(roots);
         Ok((
@@ -1054,8 +1054,8 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedGetMapElementsSelectionBatch,
         dreamvm_term::PreparedLexicalSemanticWorkspaceRejection,
     > {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .finish_get_map_elements_selection(workspace, capability, map)
     }
 
@@ -1097,22 +1097,22 @@ impl ProcessTermScope<'_> {
         ProcessRegionPersistentMapPairFailure<InventoryError, ResolveError>,
     > {
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionPersistentMapPairFailure::TermDomain)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let mut roots =
             build(&mut admission).map_err(ProcessRegionPersistentMapPairFailure::Inventory)?;
         drop(admission);
         let root_words = exact_root_scratch(roots.len(), roots.iter())
             .ok_or(ProcessRegionPersistentMapPairFailure::RootScratchAllocationFailure)?;
 
-        let base = self.heap.region_set_binary_vheap_base();
+        let base = self.policy.region_set_binary_vheap_base();
         let step = self
-            .heap
-            .region_set
+            .region
+            .owner_mut()
             .install_persistent_map_snapshot_step(
                 lease,
                 root_words.into_boxed_slice(),
@@ -1137,9 +1137,9 @@ impl ProcessTermScope<'_> {
             return Ok(ProcessRegionPersistentMapSnapshotStep::End);
         };
         if let Some(rewritten) = &commit.rewritten_existing_roots {
-            roots.publish_rewritten(&self.heap.region_set, lease, rewritten);
+            roots.publish_rewritten(self.region.owner(), lease, rewritten);
         }
-        self.heap.settle_region_set_binary_usage(
+        self.policy.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,
         );
@@ -1180,21 +1180,21 @@ impl ProcessTermScope<'_> {
         ProcessRegionResidentMapSnapshotFailure<InventoryError>,
     > {
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionResidentMapSnapshotFailure::TermDomain)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let (mut roots, post_rewrite) =
             build(&mut admission).map_err(ProcessRegionResidentMapSnapshotFailure::Inventory)?;
         drop(admission);
         let root_words = exact_root_scratch(roots.len(), roots.iter())
             .ok_or(ProcessRegionResidentMapSnapshotFailure::RootScratchAllocationFailure)?;
-        let base = self.heap.region_set_binary_vheap_base();
+        let base = self.policy.region_set_binary_vheap_base();
         let Some(committed) = self
-            .heap
-            .region_set
+            .region
+            .owner_mut()
             .install_scalar_overlay_snapshot_batch(
                 lease,
                 root_words.into_boxed_slice(),
@@ -1209,10 +1209,10 @@ impl ProcessTermScope<'_> {
         };
         let commit = committed.commit;
         if let Some(rewritten) = &commit.rewritten_existing_roots {
-            roots.publish_rewritten(&self.heap.region_set, lease, rewritten);
-            post_rewrite.run(&self.heap.region_set, lease, Some(capability), rewritten);
+            roots.publish_rewritten(self.region.owner(), lease, rewritten);
+            post_rewrite.run(self.region.owner(), lease, Some(capability), rewritten);
         }
-        self.heap.settle_region_set_binary_usage(
+        self.policy.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,
         );
@@ -1257,8 +1257,8 @@ impl ProcessTermScope<'_> {
                 },
             ));
         }
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .try_install_resident_get_map_elements_selection(lease, selection)
             .map(|result| {
                 result.map(|words| ProcessBuiltTermCohort {
@@ -1306,21 +1306,21 @@ impl ProcessTermScope<'_> {
             ));
         }
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionPersistentMapPairFailure::TermDomain)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let mut roots =
             build(&mut admission).map_err(ProcessRegionPersistentMapPairFailure::Inventory)?;
         drop(admission);
         let complete_root_count = roots.len();
 
-        let base = self.heap.region_set_binary_vheap_base();
+        let base = self.policy.region_set_binary_vheap_base();
         let commit = self
-            .heap
-            .region_set
+            .region
+            .owner_mut()
             .install_get_map_elements_selection(
                 lease,
                 complete_root_count,
@@ -1332,9 +1332,9 @@ impl ProcessTermScope<'_> {
             .map_err(ProcessRegionPersistentMapPairFailure::Install)?;
         if let Some(rewritten) = &commit.rewritten_existing_roots {
             debug_assert!(rewritten.len() >= complete_root_count);
-            roots.publish_rewritten(&self.heap.region_set, lease, rewritten);
+            roots.publish_rewritten(self.region.owner(), lease, rewritten);
         }
-        self.heap.settle_region_set_install_report(&commit.report);
+        self.policy.settle_region_set_install_report(&commit.report);
         Ok(ProcessBuiltTermCohort {
             words: commit.exported_roots,
             _thread_bound: core::marker::PhantomData,
@@ -1434,8 +1434,8 @@ impl PreparedProcessRegionMapUpdatePoint {
         lease: &SchedulerTermLease,
     ) -> bool {
         scope
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .is_ok_and(|identity| identity.same_publication(&self.identity))
     }

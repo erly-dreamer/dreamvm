@@ -53,7 +53,10 @@ mod owner_map_semantic;
 mod owner_read;
 mod owner_term_build;
 mod portable_hash;
+mod segment;
 mod semantic_pair;
+use segment::SegmentGeometry;
+pub use segment::{RegionSetSegment, RegionSetSegmentMut, RegionSetSegmentState};
 mod semantic_source;
 mod term_build_plan;
 mod term_ref;
@@ -5714,6 +5717,8 @@ enum LexicalMapKey<'key> {
 #[doc(hidden)]
 pub struct RegionSetTermReadLoan<'owner> {
     owner: &'owner RegionSetOwner,
+    // The segment's qualified geometry, when the loan runs under one.
+    geometry: Option<SegmentGeometry>,
     source: std::cell::OnceCell<LiveB5Source<'owner>>,
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
@@ -7436,6 +7441,47 @@ impl<'owner> LiveB5Source<'owner> {
             literal_origins: &owner.live_header()?.literal_origins,
             _owner: PhantomData,
         })
+    }
+
+    /// The qualified geometry of this source, for a segment to keep.
+    fn geometry(&self) -> SegmentGeometry {
+        SegmentGeometry {
+            allocation: self.allocation,
+            descriptor: self.descriptor,
+            direct: self.direct,
+        }
+    }
+
+    /// Rebuild a detach source from geometry the owner's segment qualified.
+    ///
+    /// Re-derives the base and the literal-origin slice from the live handle;
+    /// the geometry is current because the segment re-qualifies it whenever
+    /// the owner could have changed.
+    fn from_geometry(
+        owner: &'owner RegionSetOwner,
+        geometry: &SegmentGeometry,
+    ) -> Result<Self, B5RelocationRejection> {
+        let handle = owner.handle.ok_or(B5ProjectionRejection::Closed)?;
+        Ok(Self {
+            base: handle.0.cast::<u8>(),
+            allocation: geometry.allocation,
+            descriptor: geometry.descriptor,
+            direct: geometry.direct,
+            records: None,
+            literal_origins: &owner.live_header()?.literal_origins,
+            _owner: PhantomData,
+        })
+    }
+
+    /// A detach source, from a segment's geometry when it has one.
+    fn open_detach_in(
+        owner: &'owner RegionSetOwner,
+        geometry: Option<&SegmentGeometry>,
+    ) -> Result<Self, B5RelocationRejection> {
+        match geometry {
+            Some(geometry) => Self::from_geometry(owner, geometry),
+            None => Self::open_region_set_detach(owner),
+        }
     }
 
     fn open_region_set_detach(
@@ -10180,7 +10226,14 @@ impl RegionSetOwner {
     #[doc(hidden)]
     #[must_use]
     pub fn heap_word_observation(&self) -> RegionSetHeapWordObservation {
-        let source = LiveB5Source::open_region_set_detach(self)
+        self.heap_word_observation_in(None)
+    }
+
+    fn heap_word_observation_in(
+        &self,
+        geometry: Option<&SegmentGeometry>,
+    ) -> RegionSetHeapWordObservation {
+        let source = LiveB5Source::open_detach_in(self, geometry)
             .expect("a published RegionSet retains checked physical storage");
         let mut words = RegionSetHeapWordObservation {
             young_words: source.descriptor.young_len,
@@ -10253,7 +10306,11 @@ impl RegionSetOwner {
     #[doc(hidden)]
     #[must_use]
     pub fn occupied_cold_record_words(&self) -> usize {
-        let source = LiveB5Source::open_region_set_detach(self)
+        self.occupied_cold_record_words_in(None)
+    }
+
+    fn occupied_cold_record_words_in(&self, geometry: Option<&SegmentGeometry>) -> usize {
+        let source = LiveB5Source::open_detach_in(self, geometry)
             .expect("a published RegionSet retains checked physical storage");
         if source.descriptor.cold_len == 0 {
             return 0;

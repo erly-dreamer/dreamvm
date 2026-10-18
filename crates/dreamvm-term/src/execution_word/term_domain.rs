@@ -1252,6 +1252,12 @@ pub(super) struct PublicationTargetMarker {
     _not_sync: PhantomData<std::cell::Cell<()>>,
 }
 
+/// A strong edge to a term domain. While one exists the domain cannot
+/// terminalize, so a read under it needs no liveness proof of its own.
+pub(super) struct DomainPin(
+    #[allow(dead_code, reason = "held for its strong count")] Arc<TermDomainState>,
+);
+
 /// Move-only, thread-bound identity of one exact B5 heap-copy destination.
 ///
 /// This stamp grants no allocation, root, or publication authority. It binds
@@ -1337,6 +1343,15 @@ impl PublicationTargetMarker {
             .upgrade()
             .ok_or(TermDomainClockRejection::Terminal)?;
         Ok(())
+    }
+
+    /// Take one strong edge to the term domain, for a scope that reads under
+    /// it without proving liveness again.
+    pub(super) fn pin_domain(&self) -> Result<DomainPin, TermDomainClockRejection> {
+        self.domain
+            .upgrade()
+            .map(DomainPin)
+            .ok_or(TermDomainClockRejection::Terminal)
     }
 
     pub(super) fn current_vm_wire_identity(

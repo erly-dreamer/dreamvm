@@ -185,7 +185,7 @@ fn preparation_retains_tail_and_install_failure_returns_it_before_retry() {
         commit.into_parts().0.publish_into(&mut source);
     });
     assert_eq!(
-        heap.binary_vheap_policy.bin_vheap,
+        heap.policy.binary_vheap_policy.bin_vheap,
         64 / core::mem::size_of::<usize>()
     );
 
@@ -217,8 +217,8 @@ fn preparation_retains_tail_and_install_failure_returns_it_before_retry() {
     );
 
     let source_before = source;
-    heap.binary_vheap_policy = heap.binary_vheap_policy.with_imported_usage(0, 0);
-    let policy_before_failure = heap.binary_vheap_policy;
+    heap.policy.binary_vheap_policy = heap.policy.binary_vheap_policy.with_imported_usage(0, 0);
+    let policy_before_failure = heap.policy.binary_vheap_policy;
     let failure = heap.with_term_scope(|mut scope| {
         scope
             .prepare_active_writable_append(
@@ -238,14 +238,15 @@ fn preparation_retains_tail_and_install_failure_returns_it_before_retry() {
             .unwrap_err()
     });
     assert_eq!(source, source_before);
-    assert_eq!(heap.binary_vheap_policy, policy_before_failure);
+    assert_eq!(heap.policy.binary_vheap_policy, policy_before_failure);
     assert!(matches!(
         failure.rejection,
         RegionSetWritableAppendRejection::Build(RegionSetTermBuildRejection::Capacity)
     ));
     tail = Some(failure.tail);
 
-    heap.binary_vheap_policy = heap
+    heap.policy.binary_vheap_policy = heap
+        .policy
         .binary_vheap_policy
         .with_imported_usage(64 / core::mem::size_of::<usize>(), 0);
     let commit = heap.with_term_scope(|mut scope| {

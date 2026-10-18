@@ -301,12 +301,12 @@ impl ProcessTermScope<'_> {
         ProcessRegionWritableAppendPreparationFailure<InventoryError>,
     > {
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionWritableAppendPreparationFailure::TermDomain)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionWritableAppendPreparationFailure::Inventory)?;
         drop(admission);
@@ -319,7 +319,7 @@ impl ProcessTermScope<'_> {
             .take()
             .ok_or(ProcessRegionWritableAppendPreparationFailure::MissingPayload)?;
         Ok(ProcessRegionWritableAppendInstaller {
-            heap: self.heap,
+            heap: self.reborrow(),
             lease,
             roots,
             root_words: root_words.into_boxed_slice(),
@@ -353,7 +353,7 @@ impl ProcessTermScope<'_> {
         ProcessRegionWritableAppendFailure,
     > {
         let reject = |tail, rejection| ProcessRegionWritableAppendFailure { tail, rejection };
-        let identity = match self.heap.region_set.root_scan_identity(lease) {
+        let identity = match self.region.owner().root_scan_identity(lease) {
             Ok(identity) => identity,
             Err(error) => {
                 return Err(reject(
@@ -364,7 +364,7 @@ impl ProcessTermScope<'_> {
                 ));
             }
         };
-        let roots = match self.heap.region_set.combine_complete_roots_and_pin(
+        let roots = match self.region.owner().combine_complete_roots_and_pin(
             &identity,
             0,
             core::iter::empty(),
@@ -383,10 +383,10 @@ impl ProcessTermScope<'_> {
                 ));
             }
         };
-        let base = self.heap.region_set_binary_vheap_base();
+        let base = self.policy.region_set_binary_vheap_base();
         let commit = match self
-            .heap
-            .region_set
+            .region
+            .owner_mut()
             .try_install_nonmoving_active_writable_append(lease, roots, 0, tail, mode, base)
         {
             Ok(Ok(commit)) => commit,
@@ -394,7 +394,7 @@ impl ProcessTermScope<'_> {
             Err(failure) => return Err(reject(failure.tail, failure.rejection)),
         };
         assert!(commit.rewritten_existing_roots.is_none());
-        self.heap.settle_region_set_binary_usage(
+        self.policy.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,
         );
@@ -427,8 +427,8 @@ impl ProcessTermScope<'_> {
         ProcessRegionWritableAppendInstaller<'heap, 'roots>,
         ProcessRegionWritableAppendPreparationFailure<core::convert::Infallible>,
     > {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionWritableAppendPreparationFailure::TermDomain)?;
         if source_root_ordinal >= roots.len() {
@@ -440,7 +440,7 @@ impl ProcessTermScope<'_> {
             .take()
             .ok_or(ProcessRegionWritableAppendPreparationFailure::MissingPayload)?;
         Ok(ProcessRegionWritableAppendInstaller {
-            heap: self.heap,
+            heap: self.reborrow(),
             lease,
             roots,
             root_words: root_words.into_boxed_slice(),
@@ -464,8 +464,8 @@ impl ProcessTermScope<'_> {
         tail_start: u64,
         tail: OwnedBitstringBytes,
     ) -> Result<(), RegionSetWritableTailFinishRejection> {
-        self.heap
-            .region_set
+        self.region
+            .owner_mut()
             .finish_active_writable_tail(writer, tail_start, tail)
     }
 
@@ -475,7 +475,9 @@ impl ProcessTermScope<'_> {
         &mut self,
         writer: ExecutionWord,
     ) -> Result<(), RegionSetWritableTailFinishRejection> {
-        self.heap.region_set.finalize_fresh_writable_binary(writer)
+        self.region
+            .owner_mut()
+            .finalize_fresh_writable_binary(writer)
     }
 
     /// Prepare the complete destination inventory for one direct term build.
@@ -504,15 +506,15 @@ impl ProcessTermScope<'_> {
         ProcessRegionTermBuildPreparationFailure<InventoryError, ResolveError>,
     > {
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionTermBuildPreparationFailure::TermDomain)?;
         let prepared = plan
             .prepare_same_vm_process_term_build(resolve_atom, root_map)
             .map_err(ProcessRegionTermBuildPreparationFailure::Plan)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let roots =
             build(&mut admission).map_err(ProcessRegionTermBuildPreparationFailure::Inventory)?;
         drop(admission);
@@ -520,7 +522,7 @@ impl ProcessTermScope<'_> {
         let root_words = exact_root_scratch(roots.len(), roots.iter())
             .ok_or(ProcessRegionTermBuildPreparationFailure::RootScratchAllocationFailure)?;
         Ok(ProcessRegionTermBuilder {
-            heap: self.heap,
+            heap: self.reborrow(),
             lease,
             roots,
             root_words: root_words.into_boxed_slice(),
@@ -550,17 +552,17 @@ impl ProcessTermScope<'_> {
             ));
         }
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(Failure::TermDomain)?;
         let prepared = plan
             .prepare_same_vm_process_term_build_with_transient_pins(resolve_atom, 0, 0)
             .map_err(Failure::Plan)?;
-        let base = self.heap.region_set_binary_vheap_base();
+        let base = self.policy.region_set_binary_vheap_base();
         match self
-            .heap
-            .region_set
+            .region
+            .owner_mut()
             .try_install_prepared_rootless_pid_build(lease, prepared, base)
         {
             Ok(Ok(commit)) => {
@@ -570,8 +572,9 @@ impl ProcessTermScope<'_> {
                     base.young_binary_words
                 );
                 debug_assert_eq!(commit.replacement_old_binary_words, base.old_binary_words);
-                self.heap.account_constructed_words(commit.allocation_words);
-                self.heap.settle_region_set_binary_usage(
+                self.policy
+                    .account_constructed_words(commit.allocation_words);
+                self.policy.settle_region_set_binary_usage(
                     commit.replacement_young_binary_words,
                     commit.replacement_old_binary_words,
                 );
@@ -608,8 +611,8 @@ impl ProcessTermScope<'_> {
     > {
         use ProcessRegionTermBuildPreparationFailure as Failure;
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(Failure::TermDomain)?;
         if !identity.same_publication(&pending.identity) {
@@ -617,15 +620,13 @@ impl ProcessTermScope<'_> {
                 RegionSetTermBuildRejection::InvalidBuiltTerm,
             ));
         }
-        let mut admission = ProcessRegionRootAdmission::new(
-            self.heap.region_set.root_admission_view(),
-            identity.clone(),
-        );
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity.clone());
         let roots = build(&mut admission).map_err(Failure::Inventory)?;
         drop(admission);
         let root_words = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .combine_complete_roots_and_pins(
                 &identity,
                 roots.len(),
@@ -634,7 +635,7 @@ impl ProcessTermScope<'_> {
             )
             .map_err(Failure::Pins)?;
         Ok(ProcessRegionTermBuilder {
-            heap: self.heap,
+            heap: self.reborrow(),
             lease,
             roots,
             root_words,
@@ -654,18 +655,19 @@ impl ProcessTermScope<'_> {
             &mut dreamvm_term::RegionSetConsBuildLoan<'_>,
         ) -> Result<[ExecutionWord; 2], E>,
     ) -> Result<Result<Option<ProcessBuiltTerm>, E>, RegionSetTermBuildRejection> {
-        let base = self.heap.region_set_binary_vheap_base();
+        let base = self.policy.region_set_binary_vheap_base();
         let commit = match self
-            .heap
-            .region_set
+            .region
+            .owner_mut()
             .try_rooted_cons_build(lease, base, prepare)?
         {
             Ok(Some(commit)) => commit,
             Ok(None) => return Ok(Ok(None)),
             Err(error) => return Ok(Err(error)),
         };
-        self.heap.account_constructed_words(commit.allocation_words);
-        self.heap.settle_region_set_binary_usage(
+        self.policy
+            .account_constructed_words(commit.allocation_words);
+        self.policy.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,
         );
@@ -690,15 +692,14 @@ impl ProcessTermScope<'_> {
         incoming_message_allocation: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
         callback: impl for<'loan> FnOnce(Option<ProcessGraphCopyCommitLoan<'loan>>) -> R,
     ) -> Result<R, RegionSetTermBuildRejection> {
-        let base = self.heap.region_set_binary_vheap_base();
-        let ProcessHeap {
-            region_set,
+        let base = self.policy.region_set_binary_vheap_base();
+        let ProcessHeapPolicy {
             committed_allocation_words,
             binary_vheap_policy,
             ..
-        } = self.heap;
-        region_set.with_prepared_resident_message_copy(
-            &source.heap.region_set,
+        } = &mut *self.policy;
+        self.region.owner_mut().with_prepared_resident_message_copy(
+            source.region.owner(),
             lease,
             roots,
             base,
@@ -722,18 +723,19 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         prepare: impl FnOnce(&mut dreamvm_term::RegionSetTupleBuildLoan<'_>) -> Result<(), E>,
     ) -> Result<Result<Option<ProcessBuiltTerm>, E>, RegionSetTermBuildRejection> {
-        let base = self.heap.region_set_binary_vheap_base();
+        let base = self.policy.region_set_binary_vheap_base();
         let commit = match self
-            .heap
-            .region_set
+            .region
+            .owner_mut()
             .try_rooted_tuple_build(lease, base, prepare)?
         {
             Ok(Some(commit)) => commit,
             Ok(None) => return Ok(Ok(None)),
             Err(error) => return Ok(Err(error)),
         };
-        self.heap.account_constructed_words(commit.allocation_words);
-        self.heap.settle_region_set_binary_usage(
+        self.policy
+            .account_constructed_words(commit.allocation_words);
+        self.policy.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,
         );
@@ -764,8 +766,8 @@ impl ProcessTermScope<'_> {
         use ProcessRegionConsBuildFailure::{Build, Preparation};
         use ProcessRegionTermBuildPreparationFailure as Failure;
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(|error| Preparation(Failure::TermDomain(error)))?;
         let pin_count = pins.len();
@@ -773,21 +775,22 @@ impl ProcessTermScope<'_> {
             .prepare_same_vm_process_term_build_with_transient_pins(resolve_atom, 0, pin_count)
             .map_err(|error| Preparation(Failure::Plan(error)))?;
         let local_roots = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .combine_complete_roots_and_pins(&identity, 0, core::iter::empty(), pins)
             .map_err(|error| Preparation(Failure::Pins(error)))?;
-        let base = self.heap.region_set_binary_vheap_base();
+        let base = self.policy.region_set_binary_vheap_base();
         match self
-            .heap
-            .region_set
+            .region
+            .owner_mut()
             .try_install_prepared_cons_build(lease, &local_roots, &prepared, base)
             .map_err(Build)?
         {
             Some(commit) => {
                 debug_assert!(commit.rewritten_existing_roots.is_none());
-                self.heap.account_constructed_words(commit.allocation_words);
-                self.heap.settle_region_set_binary_usage(
+                self.policy
+                    .account_constructed_words(commit.allocation_words);
+                self.policy.settle_region_set_binary_usage(
                     commit.replacement_young_binary_words,
                     commit.replacement_old_binary_words,
                 );
@@ -835,15 +838,15 @@ impl ProcessTermScope<'_> {
     {
         use ProcessRegionConsGrowthFailure::{Allocation, Build, Inventory};
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(|error| Build(RegionSetTermBuildRejection::TermDomain(error)))?;
         if !identity.same_publication(&pending.identity) {
             return Err(Build(RegionSetTermBuildRejection::InvalidBuiltTerm));
         }
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let (mut roots, refresh) = build(&mut admission).map_err(Inventory)?;
         drop(admission);
         let complete_count = roots.len();
@@ -860,10 +863,10 @@ impl ProcessTermScope<'_> {
             .plan
             .prepend_existing_root_prefix(complete_count)
             .map_err(Build)?;
-        let base = self.heap.region_set_binary_vheap_base();
+        let base = self.policy.region_set_binary_vheap_base();
         let (commit, work) = self
-            .heap
-            .region_set
+            .region
+            .owner_mut()
             .install_prepared_cons_build_growing(
                 lease,
                 words.into_boxed_slice(),
@@ -875,15 +878,16 @@ impl ProcessTermScope<'_> {
             .rewritten_existing_roots
             .as_ref()
             .expect("cons growth returns its complete rewritten root prefix");
-        roots.publish_rewritten(&self.heap.region_set, lease, &rewritten[..complete_count]);
+        roots.publish_rewritten(self.region.owner(), lease, &rewritten[..complete_count]);
         refresh.run(
-            &self.heap.region_set,
+            self.region.owner(),
             lease,
             capability,
             &rewritten[..complete_count],
         );
-        self.heap.account_constructed_words(commit.allocation_words);
-        self.heap.settle_region_set_binary_usage(
+        self.policy
+            .account_constructed_words(commit.allocation_words);
+        self.policy.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,
         );
@@ -917,7 +921,7 @@ impl ProcessTermScope<'_> {
     ) -> Result<ProcessRegionTermTailBuildAttempt, ProcessRegionTermTailBuildFailure<ResolveError>>
     {
         use ProcessRegionTermBuildPreparationFailure as Failure;
-        let identity = match self.heap.region_set.root_scan_identity(lease) {
+        let identity = match self.region.owner().root_scan_identity(lease) {
             Ok(identity) => identity,
             Err(error) => {
                 return Err(ProcessRegionTermTailBuildFailure::Unprepared {
@@ -931,7 +935,7 @@ impl ProcessTermScope<'_> {
                 Ok(Some(word)) => {
                     // Atom resolution can close the domain through its callback.
                     // Match the ordinary installer's post-resolution admission.
-                    if let Err(error) = self.heap.region_set.validate_term_publication(lease) {
+                    if let Err(error) = self.region.owner().validate_term_publication(lease) {
                         return Err(ProcessRegionTermTailBuildFailure::Unprepared {
                             plan,
                             failure: Failure::TermDomain(error),
@@ -956,8 +960,8 @@ impl ProcessTermScope<'_> {
         }
         let pin_count = pins.len();
         let local_roots = match self
-            .heap
-            .region_set
+            .region
+            .owner()
             .combine_complete_roots_and_pins_retained(&identity, 0, core::iter::empty(), pins)
         {
             Ok(roots) => roots,
@@ -981,17 +985,17 @@ impl ProcessTermScope<'_> {
                 });
             }
         };
-        let base = self.heap.region_set_binary_vheap_base();
-        match self.heap.region_set.try_install_prepared_term_tail_build(
-            lease,
-            &local_roots,
-            plan,
-            base,
-        ) {
+        let base = self.policy.region_set_binary_vheap_base();
+        match self
+            .region
+            .owner_mut()
+            .try_install_prepared_term_tail_build(lease, &local_roots, plan, base)
+        {
             Ok(Ok(commit)) => {
                 debug_assert!(commit.rewritten_existing_roots.is_none());
-                self.heap.account_constructed_words(commit.allocation_words);
-                self.heap.settle_region_set_binary_usage(
+                self.policy
+                    .account_constructed_words(commit.allocation_words);
+                self.policy.settle_region_set_binary_usage(
                     commit.replacement_young_binary_words,
                     commit.replacement_old_binary_words,
                 );
@@ -1048,8 +1052,8 @@ impl ProcessTermScope<'_> {
         use ProcessRegionTermBuildPreparationFailure as Failure;
         let preparation = (|| {
             let identity = self
-                .heap
-                .region_set
+                .region
+                .owner()
                 .root_scan_identity(lease)
                 .map_err(Failure::TermDomain)?;
             if !identity.same_publication(&pending.identity) {
@@ -1057,10 +1061,8 @@ impl ProcessTermScope<'_> {
                     RegionSetTermBuildRejection::InvalidBuiltTerm,
                 ));
             }
-            let mut admission = ProcessRegionRootAdmission::new(
-                self.heap.region_set.root_admission_view(),
-                identity,
-            );
+            let mut admission =
+                ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
             let roots = build(&mut admission).map_err(Failure::Inventory)?;
             drop(admission);
             let count = roots
@@ -1081,7 +1083,7 @@ impl ProcessTermScope<'_> {
         })();
         match preparation {
             Ok((roots, root_words)) => Ok(ProcessRegionTermBuilder {
-                heap: self.heap,
+                heap: self.reborrow(),
                 lease,
                 roots,
                 root_words,
@@ -1116,14 +1118,12 @@ impl ProcessTermScope<'_> {
         ProcessRegionTermBuildPreparationFailure<InventoryError, ResolveError>,
     > {
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionTermBuildPreparationFailure::TermDomain)?;
-        let mut admission = ProcessRegionRootAdmission::new(
-            self.heap.region_set.root_admission_view(),
-            identity.clone(),
-        );
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity.clone());
         let roots =
             build(&mut admission).map_err(ProcessRegionTermBuildPreparationFailure::Inventory)?;
         drop(admission);
@@ -1138,8 +1138,8 @@ impl ProcessTermScope<'_> {
             )
             .map_err(ProcessRegionTermBuildPreparationFailure::Plan)?;
         let root_words = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .combine_complete_roots_and_pins(
                 &identity,
                 complete_root_count,
@@ -1148,7 +1148,7 @@ impl ProcessTermScope<'_> {
             )
             .map_err(ProcessRegionTermBuildPreparationFailure::Pins)?;
         Ok(ProcessRegionTermBuilder {
-            heap: self.heap,
+            heap: self.reborrow(),
             lease,
             roots,
             root_words,
@@ -1187,14 +1187,12 @@ impl ProcessTermScope<'_> {
         ProcessRegionRootlessTermBuildPreparationFailure<InventoryError, ResolveError>,
     > {
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionRootlessTermBuildPreparationFailure::TermDomain)?;
-        let mut admission = ProcessRegionRootAdmission::new(
-            self.heap.region_set.root_admission_view(),
-            identity.clone(),
-        );
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity.clone());
         let roots = match build(&mut admission) {
             Ok(roots) => roots,
             Err(rejection) => {
@@ -1214,8 +1212,8 @@ impl ProcessTermScope<'_> {
             )
             .map_err(ProcessRegionRootlessTermBuildPreparationFailure::Plan)?;
         let root_words = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .combine_complete_roots_and_pins(
                 &identity,
                 complete_root_count,
@@ -1224,7 +1222,7 @@ impl ProcessTermScope<'_> {
             )
             .map_err(ProcessRegionRootlessTermBuildPreparationFailure::Roots)?;
         Ok(ProcessRegionTermBuilder {
-            heap: self.heap,
+            heap: self.reborrow(),
             lease,
             roots,
             root_words,
@@ -1264,15 +1262,15 @@ impl ProcessTermScope<'_> {
         ProcessRegionModuleLiteralTermBuildPreparationFailure<InventoryError, ResolveError>,
     > {
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionModuleLiteralTermBuildPreparationFailure::TermDomain)?;
         let prepared = plan
             .prepare_same_vm_module_literal_term_build(imported, resolve_atom)
             .map_err(ProcessRegionModuleLiteralTermBuildPreparationFailure::Build)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionModuleLiteralTermBuildPreparationFailure::Inventory)?;
         drop(admission);
@@ -1281,7 +1279,7 @@ impl ProcessTermScope<'_> {
             ProcessRegionModuleLiteralTermBuildPreparationFailure::RootScratchAllocationFailure,
         )?;
         Ok(ProcessRegionModuleLiteralTermBuildInstaller {
-            heap: self.heap,
+            heap: self.reborrow(),
             lease,
             roots,
             root_words: root_words.into_boxed_slice(),
@@ -1311,14 +1309,14 @@ impl ProcessTermScope<'_> {
     {
         let qualification = (|| {
             let identity = self
-                .heap
-                .region_set
+                .region
+                .owner()
                 .root_scan_identity(lease)
                 .map_err(ProcessRegionRecordBuildFailure::TermDomain)?;
             let count = pins.len();
             let local_roots = self
-                .heap
-                .region_set
+                .region
+                .owner()
                 .combine_complete_roots_and_pins(&identity, 0, core::iter::empty(), pins)
                 .map_err(ProcessRegionRecordBuildFailure::Pins)?;
             let mut ordinals = Vec::new();
@@ -1351,8 +1349,8 @@ impl ProcessTermScope<'_> {
         let prepared = plan
             .prepare_same_vm_native_record_term_build(imported, resolve_atom, map)
             .map_err(ProcessRegionRecordBuildFailure::Build)?;
-        let base = self.heap.region_set_binary_vheap_base();
-        match self.heap.region_set.try_install_prepared_record_build(
+        let base = self.policy.region_set_binary_vheap_base();
+        match self.region.owner_mut().try_install_prepared_record_build(
             lease,
             &local_roots,
             prepared,
@@ -1360,7 +1358,7 @@ impl ProcessTermScope<'_> {
             charge,
         ) {
             Ok(Ok(commit)) => {
-                self.heap.settle_region_set_binary_usage(
+                self.policy.settle_region_set_binary_usage(
                     commit.replacement_young_binary_words,
                     commit.replacement_old_binary_words,
                 );
@@ -1416,8 +1414,8 @@ impl ProcessTermScope<'_> {
     > {
         let preparation = (|| {
             let identity = self
-                .heap
-                .region_set
+                .region
+                .owner()
                 .root_scan_identity(lease)
                 .map_err(ProcessRegionTermBuildPreparationFailure::TermDomain)?;
             if !identity.same_publication(&pending.identity) {
@@ -1425,10 +1423,8 @@ impl ProcessTermScope<'_> {
                     RegionSetTermBuildRejection::InvalidBuiltTerm,
                 ));
             }
-            let mut admission = ProcessRegionRootAdmission::new(
-                self.heap.region_set.root_admission_view(),
-                identity,
-            );
+            let mut admission =
+                ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
             let roots = build(&mut admission)
                 .map_err(ProcessRegionTermBuildPreparationFailure::Inventory)?;
             drop(admission);
@@ -1450,7 +1446,7 @@ impl ProcessTermScope<'_> {
         })();
         match preparation {
             Ok((roots, root_words)) => Ok(ProcessRegionModuleLiteralTermBuildInstaller {
-                heap: self.heap,
+                heap: self.reborrow(),
                 lease,
                 roots,
                 root_words,
@@ -1478,15 +1474,15 @@ impl ProcessTermScope<'_> {
         ProcessRegionModuleLiteralTermBuildPreparationFailure<InventoryError, ResolveError>,
     > {
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionModuleLiteralTermBuildPreparationFailure::TermDomain)?;
         let prepared = plan
             .prepare_same_vm_native_record_term_build(imported, resolve_atom, root_map)
             .map_err(ProcessRegionModuleLiteralTermBuildPreparationFailure::Build)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionModuleLiteralTermBuildPreparationFailure::Inventory)?;
         drop(admission);
@@ -1495,7 +1491,7 @@ impl ProcessTermScope<'_> {
             ProcessRegionModuleLiteralTermBuildPreparationFailure::RootScratchAllocationFailure,
         )?;
         Ok(ProcessRegionModuleLiteralTermBuildInstaller {
-            heap: self.heap,
+            heap: self.reborrow(),
             lease,
             roots,
             root_words: root_words.into_boxed_slice(),
@@ -1539,15 +1535,15 @@ impl ProcessTermScope<'_> {
         Resolve: AtomResolver<Error = ResolveError>,
     {
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionOwnedTermTermBuildPreparationFailure::TermDomain)?;
         let prepared = plan
             .prepare_same_vm_owned_term_term_build(owned, resolve_atom)
             .map_err(ProcessRegionOwnedTermTermBuildPreparationFailure::Build)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionOwnedTermTermBuildPreparationFailure::Inventory)?;
         drop(admission);
@@ -1556,7 +1552,7 @@ impl ProcessTermScope<'_> {
             ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure,
         )?;
         Ok(ProcessRegionOwnedTermTermBuildInstaller {
-            heap: self.heap,
+            heap: self.reborrow(),
             lease,
             roots,
             root_words: root_words.into_boxed_slice(),
@@ -1597,12 +1593,12 @@ impl ProcessTermScope<'_> {
         Resolve: AtomResolver<Error = ResolveError>,
     {
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionOwnedTermTermBuildPreparationFailure::TermDomain)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionOwnedTermTermBuildPreparationFailure::Inventory)?;
         drop(admission);
@@ -1637,7 +1633,7 @@ impl ProcessTermScope<'_> {
         };
         let (prepared, retry_owned, retry_plan) = recoverable.into_parts();
         Ok(ProcessRegionRecoverableOwnedTermTermBuildInstaller {
-            heap: self.heap,
+            heap: self.reborrow(),
             lease,
             roots,
             root_words: root_words.into_boxed_slice(),
@@ -1746,7 +1742,7 @@ pub struct ProcessRegionMapUpdatePointCommit {
 /// Prepared one-shot direct construction under a complete process inventory.
 #[doc(hidden)]
 pub struct ProcessRegionTermBuilder<'heap, 'roots> {
-    heap: &'heap mut ProcessHeap,
+    heap: ProcessTermScope<'heap>,
     lease: &'heap SchedulerTermLease,
     roots: Rootset<'roots>,
     root_words: Box<[ExecutionWord]>,
@@ -1954,13 +1950,13 @@ impl ProcessTermScope<'_> {
     ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         use dreamvm_term::RegionSetSemanticWorkspaceTransferRejection as Refusal;
         let observed = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(Refusal::TermDomain)?;
         for word in roots.iter().copied().chain(core::iter::once(self.nil())) {
-            self.heap
-                .region_set
+            self.region
+                .owner()
                 .shallow_validate_root_word(original, word)
                 .map_err(Refusal::Root)?;
         }
@@ -2073,7 +2069,7 @@ pub enum ProcessRegionConsGrowthFailure<InventoryError> {
 /// Prepared fused literal import and enclosing build under one root inventory.
 #[doc(hidden)]
 pub struct ProcessRegionModuleLiteralTermBuildInstaller<'heap, 'roots> {
-    heap: &'heap mut ProcessHeap,
+    heap: ProcessTermScope<'heap>,
     lease: &'heap SchedulerTermLease,
     roots: Rootset<'roots>,
     root_words: Box<[ExecutionWord]>,
@@ -2084,7 +2080,7 @@ pub struct ProcessRegionModuleLiteralTermBuildInstaller<'heap, 'roots> {
 /// Prepared fused OwnedTerm import and build under one root inventory.
 #[doc(hidden)]
 pub struct ProcessRegionOwnedTermTermBuildInstaller<'heap, 'roots> {
-    heap: &'heap mut ProcessHeap,
+    heap: ProcessTermScope<'heap>,
     lease: &'heap SchedulerTermLease,
     roots: Rootset<'roots>,
     root_words: Box<[ExecutionWord]>,
@@ -2095,7 +2091,7 @@ pub struct ProcessRegionOwnedTermTermBuildInstaller<'heap, 'roots> {
 /// Recoverable prepared owned-role build under one complete root inventory.
 #[doc(hidden)]
 pub struct ProcessRegionRecoverableOwnedTermTermBuildInstaller<'heap, 'roots> {
-    heap: &'heap mut ProcessHeap,
+    heap: ProcessTermScope<'heap>,
     lease: &'heap SchedulerTermLease,
     roots: Rootset<'roots>,
     root_words: Box<[ExecutionWord]>,
@@ -2351,7 +2347,7 @@ impl ProcessRegionWritableAppendInstaller<'_, '_> {
         self,
     ) -> Result<ProcessRegionWritableAppendCommit, ProcessRegionWritableAppendFailure> {
         let Self {
-            heap,
+            mut heap,
             lease,
             mut roots,
             root_words,
@@ -2360,9 +2356,10 @@ impl ProcessRegionWritableAppendInstaller<'_, '_> {
             mode,
             _thread_bound: _,
         } = self;
-        let base = heap.region_set_binary_vheap_base();
+        let base = heap.policy.region_set_binary_vheap_base();
         let commit = heap
-            .region_set
+            .region
+            .owner_mut()
             .install_active_writable_append(
                 lease,
                 root_words,
@@ -2377,9 +2374,9 @@ impl ProcessRegionWritableAppendInstaller<'_, '_> {
             })?;
         if let Some(rewritten) = &commit.rewritten_existing_roots {
             debug_assert_eq!(rewritten.len(), roots.len());
-            roots.publish_rewritten(&heap.region_set, lease, rewritten);
+            roots.publish_rewritten(heap.region.owner(), lease, rewritten);
         }
-        heap.settle_region_set_binary_usage(
+        heap.policy.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,
         );
@@ -2405,7 +2402,7 @@ pub struct ProcessRegionOwnedTermInstaller<'heap, 'roots> {
 /// Prepared complete-root writable append under one process heap borrow.
 #[doc(hidden)]
 pub struct ProcessRegionWritableAppendInstaller<'heap, 'roots> {
-    heap: &'heap mut ProcessHeap,
+    heap: ProcessTermScope<'heap>,
     lease: &'heap SchedulerTermLease,
     roots: Rootset<'roots>,
     root_words: Box<[ExecutionWord]>,
@@ -2496,32 +2493,34 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
         )>,
     ) -> Result<ProcessRegionTermBuildCommit, RegionSetTermBuildRejection> {
         let Self {
-            heap,
+            mut heap,
             lease,
             mut roots,
             root_words,
             prepared,
             _thread_bound: _,
         } = self;
-        let base = heap.region_set_binary_vheap_base();
+        let base = heap.policy.region_set_binary_vheap_base();
         let commit = heap
-            .region_set
+            .region
+            .owner_mut()
             .install_prepared_term_build(lease, root_words, base, prepared)?;
         if let Some(rewritten) = &commit.rewritten_existing_roots {
             let complete_root_count = roots.len();
             debug_assert!(rewritten.len() >= complete_root_count);
-            roots.publish_rewritten(&heap.region_set, lease, rewritten);
+            roots.publish_rewritten(heap.region.owner(), lease, rewritten);
             if let Some((post_rewrite, capability)) = post_rewrite {
                 post_rewrite.run(
-                    &heap.region_set,
+                    heap.region.owner(),
                     lease,
                     Some(capability),
                     &rewritten[..complete_root_count],
                 );
             }
         }
-        heap.account_constructed_words(commit.allocation_words);
-        heap.settle_region_set_binary_usage(
+        heap.policy
+            .account_constructed_words(commit.allocation_words);
+        heap.policy.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,
         );
@@ -2559,30 +2558,33 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
         self,
     ) -> Result<(DetachedTerm, usize, usize, bool), ProcessDetachedTermBuildFailure> {
         let Self {
-            heap,
+            mut heap,
             lease,
             mut roots,
             root_words,
             prepared,
             _thread_bound: _,
         } = self;
-        let base = heap.region_set_binary_vheap_base();
+        let base = heap.policy.region_set_binary_vheap_base();
         let commit = heap
-            .region_set
+            .region
+            .owner_mut()
             .install_prepared_term_build(lease, root_words, base, prepared)
             .map_err(ProcessDetachedTermBuildFailure::Build)?;
         if let Some(rewritten) = &commit.rewritten_existing_roots {
             let complete_root_count = roots.len();
             debug_assert!(rewritten.len() >= complete_root_count);
-            roots.publish_rewritten(&heap.region_set, lease, rewritten);
+            roots.publish_rewritten(heap.region.owner(), lease, rewritten);
         }
-        heap.account_constructed_words(commit.allocation_words);
-        heap.settle_region_set_binary_usage(
+        heap.policy
+            .account_constructed_words(commit.allocation_words);
+        heap.policy.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,
         );
         let detached = heap
-            .region_set
+            .region
+            .owner_mut()
             .detach_term(lease, commit.exported_root)
             .map_err(ProcessDetachedTermBuildFailure::Detach)?;
         Ok((
@@ -2609,14 +2611,14 @@ impl ProcessRegionModuleLiteralTermBuildInstaller<'_, '_> {
         self,
     ) -> Result<ProcessRegionModuleLiteralTermBuildCommit, RegionSetFragmentInstallFailure> {
         let Self {
-            heap,
+            mut heap,
             lease,
             mut roots,
             root_words,
             prepared,
             _thread_bound: _,
         } = self;
-        let base = heap.region_set_binary_vheap_base();
+        let base = heap.policy.region_set_binary_vheap_base();
         let RegionSetImportedTermBuildCommit {
             rewritten_existing_roots,
             exported_root,
@@ -2626,13 +2628,14 @@ impl ProcessRegionModuleLiteralTermBuildInstaller<'_, '_> {
             allocation_words,
             retirement_incident,
         } = heap
-            .region_set
+            .region
+            .owner_mut()
             .install_prepared_same_vm_module_literal_term_build(
                 lease, root_words, prepared, base,
             )?;
-        roots.publish_rewritten(&heap.region_set, lease, &rewritten_existing_roots);
-        heap.account_constructed_words(allocation_words);
-        heap.settle_region_set_install_report(&report);
+        roots.publish_rewritten(heap.region.owner(), lease, &rewritten_existing_roots);
+        heap.policy.account_constructed_words(allocation_words);
+        heap.policy.settle_region_set_install_report(&report);
         Ok(ProcessRegionModuleLiteralTermBuildCommit {
             built_result: ProcessBuiltTerm {
                 cohort_outputs: None,
@@ -2671,14 +2674,14 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
     /// root and all five policy words remain unchanged.
     pub fn install(self) -> Result<ProcessRegionTermBuildCommit, RegionSetFragmentInstallFailure> {
         let Self {
-            heap,
+            mut heap,
             lease,
             mut roots,
             root_words,
             prepared,
             _thread_bound: _,
         } = self;
-        let base = heap.region_set_binary_vheap_base();
+        let base = heap.policy.region_set_binary_vheap_base();
         let RegionSetImportedTermBuildCommit {
             rewritten_existing_roots,
             exported_root,
@@ -2688,11 +2691,12 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
             allocation_words,
             retirement_incident,
         } = heap
-            .region_set
+            .region
+            .owner_mut()
             .install_prepared_same_vm_owned_term_term_build(lease, root_words, prepared, base)?;
-        roots.publish_rewritten(&heap.region_set, lease, &rewritten_existing_roots);
-        heap.account_constructed_words(allocation_words);
-        heap.settle_region_set_install_report(&report);
+        roots.publish_rewritten(heap.region.owner(), lease, &rewritten_existing_roots);
+        heap.policy.account_constructed_words(allocation_words);
+        heap.policy.settle_region_set_install_report(&report);
         Ok(ProcessRegionTermBuildCommit {
             built_result: ProcessBuiltTerm {
                 cohort_outputs: None,
@@ -2755,7 +2759,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
         ProcessRecoverableOwnedTermInstallFailure,
     > {
         let Self {
-            heap,
+            mut heap,
             lease,
             mut roots,
             root_words,
@@ -2764,7 +2768,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
             retry_plan,
             _thread_bound: _,
         } = self;
-        let base = heap.region_set_binary_vheap_base();
+        let base = heap.policy.region_set_binary_vheap_base();
         let RegionSetImportedTermBuildCommit {
             rewritten_existing_roots,
             exported_root,
@@ -2774,7 +2778,8 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
             allocation_words,
             retirement_incident,
         } = match heap
-            .region_set
+            .region
+            .owner_mut()
             .install_prepared_same_vm_owned_term_term_build(lease, root_words, prepared, base)
         {
             Ok(commit) => commit,
@@ -2786,9 +2791,9 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
                 });
             }
         };
-        roots.publish_rewritten(&heap.region_set, lease, &rewritten_existing_roots);
-        heap.account_constructed_words(allocation_words);
-        heap.settle_region_set_install_report(&report);
+        roots.publish_rewritten(heap.region.owner(), lease, &rewritten_existing_roots);
+        heap.policy.account_constructed_words(allocation_words);
+        heap.policy.settle_region_set_install_report(&report);
         Ok((
             ProcessRegionTermBuildCommit {
                 built_result: ProcessBuiltTerm {
@@ -2826,7 +2831,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
         self,
     ) -> Result<(OwnedTerm, usize, usize, bool), ProcessRecoverableOwnedTermBuildFailure> {
         let Self {
-            heap,
+            mut heap,
             lease,
             mut roots,
             root_words,
@@ -2835,7 +2840,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
             retry_plan,
             _thread_bound: _,
         } = self;
-        let base = heap.region_set_binary_vheap_base();
+        let base = heap.policy.region_set_binary_vheap_base();
         let RegionSetImportedTermBuildCommit {
             rewritten_existing_roots,
             exported_root,
@@ -2845,7 +2850,8 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
             allocation_words,
             retirement_incident,
         } = match heap
-            .region_set
+            .region
+            .owner_mut()
             .install_prepared_same_vm_owned_term_term_build(lease, root_words, prepared, base)
         {
             Ok(commit) => commit,
@@ -2857,12 +2863,13 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
                 });
             }
         };
-        roots.publish_rewritten(&heap.region_set, lease, &rewritten_existing_roots);
-        heap.account_constructed_words(allocation_words);
-        heap.settle_region_set_install_report(&report);
+        roots.publish_rewritten(heap.region.owner(), lease, &rewritten_existing_roots);
+        heap.policy.account_constructed_words(allocation_words);
+        heap.policy.settle_region_set_install_report(&report);
         drop((retry_owned, retry_plan));
         let detached = heap
-            .region_set
+            .region
+            .owner_mut()
             .detach_term(lease, exported_root)
             .map_err(|failure| ProcessRecoverableOwnedTermBuildFailure::Detach {
                 failure,
@@ -2974,10 +2981,10 @@ impl ProcessTermScope<'_> {
         Result<Option<ProcessRegionTermTailBuildAttempt>, E>,
         dreamvm_term::RegionSetTermBuildRejection,
     > {
-        let base = self.heap.region_set_binary_vheap_base();
+        let base = self.policy.region_set_binary_vheap_base();
         match self
-            .heap
-            .region_set
+            .region
+            .owner_mut()
             .try_binary_match_source_tail_build(lease, word, base, prepare)?
         {
             Err(error) => Ok(Err(error)),
@@ -2992,8 +2999,9 @@ impl ProcessTermScope<'_> {
                 ))))
             }
             Ok(Some(Ok(commit))) => {
-                self.heap.account_constructed_words(commit.allocation_words);
-                self.heap.settle_region_set_binary_usage(
+                self.policy
+                    .account_constructed_words(commit.allocation_words);
+                self.policy.settle_region_set_binary_usage(
                     commit.replacement_young_binary_words,
                     commit.replacement_old_binary_words,
                 );

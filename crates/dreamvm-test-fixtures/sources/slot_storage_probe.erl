@@ -4,10 +4,11 @@
 %%
 %%   hop(N)   a token crosses between two processes N times (ring hop)
 %%   call(N)  N request and reply round trips with a server (gen_server call)
-%%   selp(N)  a selective receive past N queued junk messages
+%%   junk(N)  N messages sent to self and left queued
+%%   selp(N)  junk(N), then a selective receive past all of them
 %%   cons(N)  a list of N cells built by recursion
 -module(slot_storage_probe).
--export([hop/1, call/1, selp/1, cons/1]).
+-export([hop/1, call/1, junk/1, selp/1, cons/1]).
 
 hop(N) ->
     Peer = spawn(fun peer/0),
@@ -53,6 +54,10 @@ server() ->
         stop ->
             ok
     end.
+
+junk(N) ->
+    send_junk(N),
+    ok.
 
 selp(N) ->
     send_junk(N),

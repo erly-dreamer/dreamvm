@@ -238,19 +238,19 @@ impl ProcessTermScope<'_> {
             ProcessRegionCollectionFailure<InventoryError>,
         ),
     > {
-        let identity = match self.heap.region_set.root_scan_identity(lease) {
+        let identity = match self.region.owner().root_scan_identity(lease) {
             Ok(identity) => identity,
             Err(error) => return Err((phase, ProcessRegionCollectionFailure::TermDomain(error))),
         };
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let (mut roots, post_collection, excluded_roots) = match build(&mut admission) {
             Ok(parts) => parts,
             Err(error) => return Err((phase, ProcessRegionCollectionFailure::Inventory(error))),
         };
         drop(admission);
-        self.heap
-            .collect_region_set_roots_admitted(
+        self.with_parts(|heap| {
+            heap.collect_region_set_roots_admitted(
                 lease,
                 phase,
                 &mut roots,
@@ -258,7 +258,8 @@ impl ProcessTermScope<'_> {
                 excluded_roots,
                 Some(capability),
             )
-            .map_err(|(phase, error)| (phase, ProcessRegionCollectionFailure::Collection(error)))
+        })
+        .map_err(|(phase, error)| (phase, ProcessRegionCollectionFailure::Collection(error)))
     }
 
     /// Collect this process through one complete scheduler-admitted root set.
@@ -274,13 +275,14 @@ impl ProcessTermScope<'_> {
             InventoryError,
         >,
     ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
-        self.heap
-            .collect_with_region_root_inventory_and_min_heap_size(
+        self.with_parts(|heap| {
+            heap.collect_with_region_root_inventory_and_min_heap_size(
                 lease,
                 kind,
                 INITIAL_HEAP_SIZE,
                 build,
             )
+        })
     }
 
     /// Collect with the current process-local ordinary-GC heap floor.
@@ -302,8 +304,14 @@ impl ProcessTermScope<'_> {
             InventoryError,
         >,
     ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
-        self.heap
-            .collect_with_region_root_inventory_and_min_heap_size(lease, kind, min_heap_size, build)
+        self.with_parts(|heap| {
+            heap.collect_with_region_root_inventory_and_min_heap_size(
+                lease,
+                kind,
+                min_heap_size,
+                build,
+            )
+        })
     }
 
     /// Collect while preserving the BEAM-semantic capacity history that
@@ -326,14 +334,15 @@ impl ProcessTermScope<'_> {
             InventoryError,
         >,
     ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
-        self.heap
-            .collect_with_region_root_inventory_and_max_heap_semantics(
+        self.with_parts(|heap| {
+            heap.collect_with_region_root_inventory_and_max_heap_semantics(
                 lease,
                 kind,
                 min_heap_size,
                 capacity,
                 build,
             )
+        })
     }
 
     /// Collect a running process while retaining current lexical authority
@@ -360,8 +369,8 @@ impl ProcessTermScope<'_> {
             InventoryError,
         >,
     ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
-        self.heap
-            .collect_with_region_root_inventory_and_max_heap_semantics_lexical(
+        self.with_parts(|heap| {
+            heap.collect_with_region_root_inventory_and_max_heap_semantics_lexical(
                 lease,
                 capability,
                 kind,
@@ -369,6 +378,7 @@ impl ProcessTermScope<'_> {
                 capacity,
                 build,
             )
+        })
     }
 }
 
@@ -987,7 +997,7 @@ pub enum ProcessRegionCollectionFailure<InventoryError> {
     Collection(RegionSetCollectionRejection),
 }
 
-impl ProcessHeap {
+impl HeapParts<'_> {
     /// Compact the selected RegionSet from one complete mutable root view.
     ///
     /// This is the stopped collector boundary used while the holder inventory
@@ -1021,10 +1031,13 @@ impl ProcessHeap {
             dreamvm_term::collection_allocation_observation::CollectionAllocationPhase::Begin,
         );
         let started = Instant::now();
-        let before_observation = self.observation();
+        let before_observation = self.policy.observation(
+            self.region_set,
+            self.region_set.occupied_cold_record_words(),
+        );
         let (young_before, old_before) = self.region_set.generation_word_lens();
         let heap_before = self.region_set.heap_word_observation();
-        let binary_young_before = self.binary_vheap_policy.bin_vheap;
+        let binary_young_before = self.policy.binary_vheap_policy.bin_vheap;
         let mut words = Vec::<ExecutionWord>::new();
         words
             .try_reserve_exact(roots.len())
@@ -1099,10 +1112,10 @@ impl ProcessHeap {
         commit: dreamvm_term::RegionSetCollectionCommit,
         admission: ProcessRegionMaxHeapAdmission,
     ) -> Result<RegionSetGcCommit, RegionSetCollectionRejection> {
-        self.cold_collection_baseline_words = self.region_set.occupied_cold_record_words();
-        self.has_collected = true;
-        roots.publish_rewritten(&self.region_set, lease, words);
-        post_collection.run(&self.region_set, lease, yielding_map_capability, words);
+        self.policy.cold_collection_baseline_words = self.region_set.occupied_cold_record_words();
+        self.policy.has_collected = true;
+        roots.publish_rewritten(self.region_set, lease, words);
+        post_collection.run(self.region_set, lease, yielding_map_capability, words);
         let report = commit.report;
         let semantic_young_before = heap_before
             .young_words
@@ -1122,21 +1135,22 @@ impl ProcessHeap {
             RegionSetCollectionKind::Minor => {
                 size_limits_after_minor(
                     young_before,
-                    &mut self.young_limit,
-                    &mut self.old_limit,
+                    &mut self.policy.young_limit,
+                    &mut self.policy.old_limit,
                     report.reachable_young_words,
                     old_before,
                     old_after,
                     min_heap_size,
                 );
-                self.binary_vheap_policy = self
+                self.policy.binary_vheap_policy = self
+                    .policy
                     .binary_vheap_policy
                     .after_minor(report.young_binary_words, report.old_binary_words);
-                self.minor_gc_count = self.minor_gc_count.saturating_add(1);
+                self.policy.minor_gc_count = self.policy.minor_gc_count.saturating_add(1);
             }
             RegionSetCollectionKind::Full | RegionSetCollectionKind::Hibernate => {
-                self.old_limit = 0;
-                self.young_limit = if kind == RegionSetCollectionKind::Hibernate {
+                self.policy.old_limit = 0;
+                self.policy.young_limit = if kind == RegionSetCollectionKind::Hibernate {
                     hibernate_region_set_young_limit(young_after)
                 } else {
                     full_collection_young_limit(
@@ -1147,10 +1161,11 @@ impl ProcessHeap {
                         capacity,
                     )
                 };
-                self.binary_vheap_policy = self
+                self.policy.binary_vheap_policy = self
+                    .policy
                     .binary_vheap_policy
                     .after_full_sweep(binary_young_before, report.young_binary_words);
-                self.minor_gc_count = 0;
+                self.policy.minor_gc_count = 0;
             }
         }
         let semantic_mature_before = heap_before
@@ -1158,7 +1173,7 @@ impl ProcessHeap {
             .checked_sub(report.excluded.young_survivor_words_before)
             .expect("exclusive survivors are a subset of the original mature prefix");
         size_max_heap_limits_after_region_collection(
-            &mut self.max_heap_limits,
+            &mut self.policy.max_heap_limits,
             MaxHeapCollectionSizing {
                 kind,
                 young_before: semantic_young_before,
@@ -1170,8 +1185,8 @@ impl ProcessHeap {
             },
         );
         let physical_required = young_after.saturating_add(capacity.reserved_young_words);
-        if physical_required > self.young_limit {
-            self.young_limit = grow_to_fit(self.young_limit, physical_required);
+        if physical_required > self.policy.young_limit {
+            self.policy.young_limit = grow_to_fit(self.policy.young_limit, physical_required);
         }
         let (old_kept, old_dropped) = if kind == RegionSetCollectionKind::Minor {
             (0, 0)
@@ -1236,7 +1251,10 @@ impl ProcessHeap {
         let before = match &phase {
             ProcessRegionCollectionAdmission::Prepare(request) => ProcessRegionCollectionBefore {
                 request: *request,
-                observation: self.observation(),
+                observation: self.policy.observation(
+                    self.region_set,
+                    self.region_set.occupied_cold_record_words(),
+                ),
                 words: self.region_set.heap_word_observation(),
                 excluded_roots,
                 started: Instant::now(),
@@ -1244,7 +1262,11 @@ impl ProcessHeap {
             ProcessRegionCollectionAdmission::Resume(deferred) => deferred.before,
         };
         if matches!(&phase, ProcessRegionCollectionAdmission::Resume(_))
-            && (before.observation != self.observation()
+            && (before.observation
+                != self.policy.observation(
+                    self.region_set,
+                    self.region_set.occupied_cold_record_words(),
+                )
                 || before.words != self.region_set.heap_word_observation()
                 || before.excluded_roots != excluded_roots)
         {
@@ -1375,40 +1397,6 @@ impl ProcessHeap {
             )
             .expect("committed collection settlement is infallible");
         Ok(ProcessRegionCollectionOutcome::Completed(completed))
-    }
-
-    /// Validate, seal, and collect one complete process root inventory.
-    ///
-    /// The builder runs while the exact RegionSet owner is borrowed only for
-    /// shallow root admission. Returning the finished rootset ends that borrow
-    /// before collection begins. The private scheduler sink is the sole caller
-    /// and couples each admission to one category placement. The collector
-    /// independently revalidates every returned slot before publication. No
-    /// caller can obtain the owner, root-scan identity, or collector
-    /// independently.
-    ///
-    /// # Errors
-    ///
-    /// Returns a term-domain failure, the caller's typed inventory failure, or
-    /// the exact prepublication collection rejection.
-    #[doc(hidden)]
-    pub fn collect_with_region_root_inventory<'roots, InventoryError>(
-        &mut self,
-        lease: &SchedulerTermLease,
-        kind: RegionSetCollectionKind,
-        build: impl for<'scan> FnOnce(
-            &mut ProcessRegionRootAdmission<'scan>,
-        ) -> Result<
-            (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
-            InventoryError,
-        >,
-    ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
-        self.collect_with_region_root_inventory_and_min_heap_size(
-            lease,
-            kind,
-            INITIAL_HEAP_SIZE,
-            build,
-        )
     }
 
     #[doc(hidden)]
@@ -1550,5 +1538,25 @@ impl ProcessHeap {
             yielding_map_capability,
         )
         .map_err(ProcessRegionCollectionFailure::Collection)
+    }
+}
+
+impl ProcessHeap {
+    /// Collect this process through one complete scheduler-admitted root set.
+    #[doc(hidden)]
+    pub fn collect_with_region_root_inventory<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
+            InventoryError,
+        >,
+    ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        self.with_term_scope(|mut scope| {
+            scope.collect_with_region_root_inventory(lease, kind, build)
+        })
     }
 }

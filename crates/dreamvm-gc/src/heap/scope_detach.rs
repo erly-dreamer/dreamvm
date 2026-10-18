@@ -481,7 +481,7 @@ impl ProcessTermScope<'_> {
         live_label: Option<ExecutionWord>,
         io_reply_tag: &AtomIndex,
     ) -> Result<ProcessDetachedMessageRootBatch, RegionSetFragmentDetachRejection> {
-        let commit = self.heap.region_set.detach_process_message_root_batch(
+        let commit = self.region.owner_mut().detach_process_message_root_batch(
             lease,
             payload,
             live_label,
@@ -508,9 +508,8 @@ impl ProcessTermScope<'_> {
         root: ExecutionWord,
     ) -> Result<OwnedTerm, ProcessOwnedTermDetachFailure> {
         let projection = self
-            .heap
-            .region_set
-            .with_owner_term_ref(root, |term| {
+            .region
+            .with_term_ref(root, |term| {
                 if let Some(value) = term.as_small() {
                     return Ok(ProcessOwnedTermProjection::Inline(
                         OwnedTerm::portable_small(value),
@@ -536,8 +535,8 @@ impl ProcessTermScope<'_> {
             }
             ProcessOwnedTermProjection::Compound => {
                 let detached = self
-                    .heap
-                    .region_set
+                    .region
+                    .owner_mut()
                     .detach_fragment_root_batch(lease, &[root])
                     .map_err(ProcessOwnedTermDetachFailure::Fragment)?;
                 let roots = detached
@@ -571,8 +570,8 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         root: ExecutionWord,
     ) -> Result<DetachedTerm, ProcessDetachedTermDetachFailure> {
-        self.heap
-            .region_set
+        self.region
+            .owner_mut()
             .detach_term(lease, root)
             .map_err(ProcessDetachedTermDetachFailure::Detach)
     }
@@ -627,9 +626,8 @@ impl ProcessTermScope<'_> {
             .map_err(ProcessOwnedTermCohortDetachFailure::Cohort)?;
         for (index, root) in roots.iter().copied().enumerate() {
             let projection = self
-                .heap
-                .region_set
-                .with_owner_term_ref(root, |term| {
+                .region
+                .with_term_ref(root, |term| {
                     if let Some(value) = term.as_small() {
                         return OwnedTerm::portable_small(value)
                             .map(ProcessOwnedTermCohortProjection::Inline)
@@ -687,8 +685,8 @@ impl ProcessTermScope<'_> {
             None
         } else {
             Some(
-                self.heap
-                    .region_set
+                self.region
+                    .owner()
                     .start_fragment_root_batch_detach(lease, compound_roots)
                     .map_err(ProcessOwnedTermCohortDetachFailure::Fragment)?,
             )
@@ -711,8 +709,8 @@ impl ProcessTermScope<'_> {
         let Some(detach) = &mut session.detach else {
             return Ok(ProcessOwnedTermCohortDetachProgress::Ready { work_charged: 0 });
         };
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .advance_fragment_root_batch_detach(lease, detach)
             .map(|progress| match progress {
                 RegionSetFragmentDetachProgress::Pending { work_charged } => {
@@ -754,8 +752,8 @@ impl ProcessTermScope<'_> {
                 .ok_or(ProcessOwnedTermCohortDetachFailure::Fragment(
                     RegionSetFragmentDetachRejection::OwnerStorageInvariant,
                 ))?;
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .try_reserve_fragment_root_batch_detach_capacity(detach, need)
             .map_err(ProcessOwnedTermCohortDetachFailure::Fragment)
     }
@@ -774,8 +772,8 @@ impl ProcessTermScope<'_> {
                 .ok_or(ProcessOwnedTermCohortDetachFailure::Fragment(
                     RegionSetFragmentDetachRejection::OwnerStorageInvariant,
                 ))?;
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .prepare_fragment_root_batch_detach_semantic_root(detach, need)
             .map_err(ProcessOwnedTermCohortDetachFailure::Fragment)
     }
@@ -795,8 +793,8 @@ impl ProcessTermScope<'_> {
                 .ok_or(ProcessOwnedTermCohortDetachFailure::Fragment(
                     RegionSetFragmentDetachRejection::OwnerStorageInvariant,
                 ))?;
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .fulfill_fragment_root_batch_detach_semantic_root(lease, detach, need)
             .map_err(ProcessOwnedTermCohortDetachFailure::Fragment)
     }
@@ -811,8 +809,8 @@ impl ProcessTermScope<'_> {
         let Some(detach) = &mut session.detach else {
             return Ok(0);
         };
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .refresh_fragment_root_batch_detach_after_collection(lease, detach)
             .map_err(ProcessOwnedTermCohortDetachFailure::Fragment)
     }
@@ -840,8 +838,8 @@ impl ProcessTermScope<'_> {
             }
             Some(detach) => {
                 let detached = self
-                    .heap
-                    .region_set
+                    .region
+                    .owner_mut()
                     .finish_fragment_root_batch_detach(lease, detach)
                     .map_err(ProcessOwnedTermCohortDetachFailure::Fragment)?;
                 let group = detached
@@ -911,8 +909,8 @@ impl ProcessTermScope<'_> {
             None
         } else {
             let detached = self
-                .heap
-                .region_set
+                .region
+                .owner_mut()
                 .detach_fragment_root_batch(lease, &compound_roots)
                 .map_err(ProcessOwnedTermCohortDetachFailure::Fragment)?;
             let group = detached

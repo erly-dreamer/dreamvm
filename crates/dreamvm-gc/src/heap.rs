@@ -313,8 +313,55 @@ impl std::iter::FusedIterator for OwnedTermFanoutIntoIter {}
 /// heap or its RegionSet owner.
 #[doc(hidden)]
 pub struct ProcessTermScope<'scope> {
-    heap: &'scope mut ProcessHeap,
+    /// The heap's owner, opened once for this scope.
+    region: dreamvm_term::RegionSetSegment<'scope>,
+    policy: &'scope mut ProcessHeapPolicy,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// A heap's owner and policy as two separate exclusive borrows.
+///
+/// The collection and install kernels need both at once. A scope lends them
+/// for one call, and the owner guard re-qualifies the scope's storage segment
+/// when the call ends.
+pub(super) struct HeapParts<'a> {
+    pub(super) region_set: &'a mut RegionSetOwner,
+    pub(super) policy: &'a mut ProcessHeapPolicy,
+}
+
+impl ProcessHeap {
+    /// Both halves of this heap, exclusively.
+    #[cfg(test)]
+    pub(super) fn parts(&mut self) -> HeapParts<'_> {
+        HeapParts {
+            region_set: &mut self.region_set,
+            policy: &mut self.policy,
+        }
+    }
+}
+
+impl ProcessTermScope<'_> {
+    /// Run one operation that needs the owner and the policy together.
+    pub(super) fn with_parts<R>(&mut self, run: impl FnOnce(&mut HeapParts<'_>) -> R) -> R {
+        let mut owner = self.region.owner_mut();
+        let mut parts = HeapParts {
+            region_set: &mut owner,
+            policy: &mut *self.policy,
+        };
+        run(&mut parts)
+    }
+
+    /// A scope over the same heap for one nested transaction.
+    ///
+    /// The nested scope ends before this one is used again and shares this
+    /// scope's storage qualification.
+    pub(super) fn reborrow(&mut self) -> ProcessTermScope<'_> {
+        ProcessTermScope {
+            region: self.region.reborrow(),
+            policy: &mut *self.policy,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
 }
 
 /// One move-only payload plus optional live-label Fragment transit.
@@ -355,6 +402,12 @@ impl ExactSizeIterator for ProcessBuiltTermCohortIter {}
 pub struct ProcessHeap {
     /// Sole owner of both direct generations and every cold descriptor.
     region_set: RegionSetOwner,
+    policy: ProcessHeapPolicy,
+}
+
+/// Everything about a heap except its storage: the sizing and collection
+/// policy a scope updates beside the owner it holds as a segment.
+pub(crate) struct ProcessHeapPolicy {
     /// Capacity limit for the young generation before triggering GC.
     young_limit: usize,
     /// Capacity limit for the old generation before triggering a major GC.
@@ -513,8 +566,8 @@ impl ProcessHeapOwnerInstallReceipt {
         lease: &SchedulerTermLease,
     ) -> Result<(), ProcessHeapOwnerTransferFailure<core::convert::Infallible>> {
         let identity = scope
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessHeapOwnerTransferFailure::TermDomain)?;
         if !self.identity.same_publication(&identity) {
@@ -524,10 +577,9 @@ impl ProcessHeapOwnerInstallReceipt {
     }
 }
 
-impl ProcessHeap {
+impl ProcessHeapPolicy {
     /// Cumulative committed construction words, excluding collection relocation.
-    #[must_use]
-    pub fn committed_allocation_words(&self) -> u64 {
+    fn committed_allocation_words(&self) -> u64 {
         self.committed_allocation_words
     }
 
@@ -535,6 +587,244 @@ impl ProcessHeap {
         self.committed_allocation_words = self
             .committed_allocation_words
             .saturating_add(u64::try_from(words).unwrap_or(u64::MAX));
+    }
+
+    /// Project the two physical RegionSet usage totals from the whole process
+    /// policy. The term layer neither owns nor reconstructs the three limit
+    /// words.
+    fn region_set_binary_vheap_base(&self) -> RegionSetFragmentInstallVHeapBase {
+        RegionSetFragmentInstallVHeapBase {
+            young_binary_words: self.binary_vheap_policy.bin_vheap,
+            old_binary_words: self.binary_vheap_policy.bin_old_vheap,
+        }
+    }
+
+    /// Publish one RegionSet replacement's physical usage into the complete
+    /// process policy while preserving its limits and floor.
+    fn settle_region_set_binary_usage(&mut self, young: usize, old: usize) {
+        self.binary_vheap_policy = self.binary_vheap_policy.with_imported_usage(young, old);
+    }
+
+    fn settle_region_set_install_report(&mut self, report: &RegionSetFragmentInstallReport) {
+        self.account_constructed_words(report.imported_allocation_words);
+        self.settle_region_set_binary_usage(
+            report.replacement_young_binary_words,
+            report.replacement_old_binary_words,
+        );
+    }
+
+    fn set_max_minor_gcs(&mut self, n: u16) {
+        self.max_minor_gcs = n;
+    }
+
+    fn binary_old_vheap_full(&self) -> bool {
+        old_binary_vheap_is_full(
+            self.bin_old_vheap(),
+            self.binary_vheap_policy.bin_old_vheap_sz,
+        )
+    }
+
+    fn bin_vheap(&self) -> usize {
+        self.binary_vheap_policy.bin_vheap
+    }
+
+    fn bin_vheap_size(&self) -> usize {
+        self.binary_vheap_policy.bin_vheap_sz
+    }
+
+    fn bin_old_vheap(&self) -> usize {
+        self.binary_vheap_policy.bin_old_vheap
+    }
+
+    fn bin_old_vheap_size(&self) -> usize {
+        self.binary_vheap_policy.bin_old_vheap_sz
+    }
+
+    fn set_min_bin_vheap_size(&mut self, words: usize) -> usize {
+        let prior = self.binary_vheap_policy.min_bin_vheap_size;
+        self.binary_vheap_policy = self.binary_vheap_policy.with_minimum(words);
+        prior
+    }
+
+    fn old_full(&self, region: &RegionSetOwner) -> bool {
+        self.old_limit != 0 && region.old_word_len() >= self.old_limit
+    }
+
+    fn minor_escalates_to_major(&self, region: &RegionSetOwner) -> bool {
+        self.minor_gc_count >= self.max_minor_gcs
+            || self.old_full(region)
+            || self.binary_old_vheap_full()
+    }
+
+    fn observation(&self, region: &RegionSetOwner, cold_words: usize) -> ProcessHeapObservation {
+        let (young_len, old_len) = region.generation_word_lens();
+        let cold_allocation_words = cold_words.saturating_sub(self.cold_collection_baseline_words);
+        ProcessHeapObservation {
+            allocated_backing_bytes: region.published_backing_requested_bytes(),
+            young_limit: self.young_limit,
+            cold_allocation_words,
+            cold_allocation_pressure: cold_allocation_words > self.young_limit,
+            old_limit: self.old_limit,
+            young_len,
+            young_survivor_len: region.young_survivor_word_len(),
+            young_contiguous_len: region.young_heap_word_len(),
+            old_len,
+            bin_vheap: self.bin_vheap(),
+            bin_vheap_size: self.bin_vheap_size(),
+            bin_old_vheap: self.bin_old_vheap(),
+            bin_old_vheap_size: self.bin_old_vheap_size(),
+            min_bin_vheap_size: self.binary_vheap_policy.min_bin_vheap_size,
+            minor_gcs: self.minor_gc_count,
+            max_minor_gcs: self.max_minor_gcs,
+            minor_escalates: self.minor_escalates_to_major(region),
+            has_collected: self.has_collected,
+            max_heap_young_limit: self.max_heap_limits.young,
+            max_heap_old_limit: self.max_heap_limits.old,
+        }
+    }
+}
+
+impl ProcessHeap {
+    /// Cumulative committed construction words, excluding collection relocation.
+    #[must_use]
+    pub fn committed_allocation_words(&self) -> u64 {
+        self.policy.committed_allocation_words()
+    }
+
+    /// Override the maximum minor GC count before a forced major GC.
+    ///
+    /// Useful in tests or to replicate specific OTP spawn options
+    /// (`{fullsweep_after, N}`). Normal callers leave this at the
+    /// BEAM default (`u16::MAX`).
+    ///
+    /// Setting `max_minor_gcs = 0` makes every `gc_minor` call escalate to a
+    /// full major sweep -- equivalent to "always full-sweep" mode.
+    pub fn set_max_minor_gcs(&mut self, n: u16) {
+        self.policy.set_max_minor_gcs(n);
+    }
+
+    /// Whether promoted binary payload has reached its limit, forcing the next
+    /// collection to be major rather than minor.
+    ///
+    /// OTP expresses this as the `bin_old_vheap_sz > bin_old_vheap` term of its
+    /// minor-collection condition; a minor cannot reclaim promoted payload, so
+    /// once the old virtual heap is full only a fullsweep frees it.
+    pub fn binary_old_vheap_full(&self) -> bool {
+        self.policy.binary_old_vheap_full()
+    }
+
+    /// Accumulated young off-heap binary payload, in words (`bin_vheap_size`).
+    ///
+    /// The process-owned binary virtual-heap policy carries this counter.
+    pub fn bin_vheap(&self) -> usize {
+        self.policy.bin_vheap()
+    }
+
+    /// Young binary virtual-heap limit, in words (`bin_vheap_block_size`).
+    pub fn bin_vheap_size(&self) -> usize {
+        self.policy.bin_vheap_size()
+    }
+
+    /// Promoted off-heap binary payload, in words (`bin_old_vheap_size`).
+    ///
+    /// See [`bin_vheap`][Self::bin_vheap] for the process-owned policy.
+    pub fn bin_old_vheap(&self) -> usize {
+        self.policy.bin_old_vheap()
+    }
+
+    /// Promoted binary virtual-heap limit, in words
+    /// (`bin_old_vheap_block_size`).
+    pub fn bin_old_vheap_size(&self) -> usize {
+        self.policy.bin_old_vheap_size()
+    }
+
+    /// Apply the process's `min_bin_vheap_size` floor.
+    ///
+    /// This changes only the floor used by later collection transitions.
+    /// `process_flag(min_bin_vheap_size, N)` has already rounded `N` through
+    /// [`next_bin_vheap_size_with_floor`]. OTP does not rewrite either live limit in the
+    /// flag BIF; the next minor or full sweep applies the new floor while
+    /// resizing the corresponding limit. Returns the prior process-owned floor.
+    ///
+    /// OTP 29.0.5 source: `erts/emulator/beam/bif.c`, the
+    /// `am_min_bin_vheap_size` arm of `process_flag_2`.
+    pub fn set_min_bin_vheap_size(&mut self, words: usize) -> usize {
+        self.policy.set_min_bin_vheap_size(words)
+    }
+
+    /// Whether the old generation has reached its current size limit.
+    ///
+    /// When true, the next collection should be a major GC regardless of
+    /// the minor-GC counter.
+    ///
+    /// `old_limit == 0` means the old heap is unallocated (OTP's `OLD_HEAP ==
+    /// NULL` at spawn, before any tenuring); an unallocated old gen is never
+    /// "full" -- the first minor GC allocates and sizes it. Without this guard
+    /// a fresh heap with no old generation would read `0 >= 0` as full
+    /// and wrongly escalate the very first collection to a major.
+    pub fn old_full(&self) -> bool {
+        self.policy.old_full(&self.region_set)
+    }
+
+    /// Whether a requested minor collection would run a full sweep.
+    ///
+    /// Decidable from heap state alone, before any collection begins, and
+    /// published as [`ProcessHeapObservation::minor_escalates`]. The scheduler
+    /// names the collection kind from that field both for the trace tag and for
+    /// the sweep it runs, so the two cannot disagree. That is what lets a caller
+    /// commit to the collection KIND up front -- OTP tests
+    /// `GEN_GCS(p) < MAX_GEN_GCS(p) && !(FLAGS(p) & F_NEED_FULLSWEEP)` before it
+    /// emits `am_gc_minor_start` / `am_gc_major_start` (`erl_gc.c:800`), so a
+    /// trace consumer never sees a start event whose tag the sweep then
+    /// contradicts.
+    ///
+    /// The binary term mirrors OTP's `bin_old_vheap_sz > bin_old_vheap` minor
+    /// precondition: a minor pass cannot reclaim promoted payload, so once the
+    /// promoted virtual heap is full only a fullsweep releases it.
+    pub fn minor_escalates_to_major(&self) -> bool {
+        self.policy.minor_escalates_to_major(&self.region_set)
+    }
+
+    /// Number of minor GCs performed since the last major GC.
+    ///
+    /// Exposed for `process_info(Pid, garbage_collection)` which returns
+    /// `[{minor_gcs, N}, ...]`. Resets to zero after every major (full-sweep)
+    /// collection, matching OTP's `GEN_GCS` counter.
+    pub fn minor_gc_count(&self) -> u16 {
+        self.policy.minor_gc_count
+    }
+
+    /// The maximum number of minor GCs before a forced major sweep.
+    ///
+    /// Exposed for `process_info(Pid, garbage_collection)` `fullsweep_after`
+    /// key. Matches the value written by `set_max_minor_gcs` / the
+    /// `fullsweep_after` process flag. Default is `u16::MAX`.
+    pub fn max_minor_gcs(&self) -> u16 {
+        self.policy.max_minor_gcs
+    }
+
+    /// The current young-generation capacity limit in BEAM heap words.
+    ///
+    /// Closest analogue to OTP's `HEAP_SIZE(rp)` = `rp->hend - rp->heap`:
+    /// the allocated capacity of the young heap. Exposed for
+    /// `process_info(Pid, heap_size)`.
+    pub fn young_limit(&self) -> usize {
+        self.policy.young_limit
+    }
+
+    /// The current old-generation capacity limit in BEAM heap words.
+    ///
+    /// Together with `young_limit`, gives `total_heap_size` for
+    /// `process_info(Pid, total_heap_size)`.
+    pub fn old_limit(&self) -> usize {
+        self.policy.old_limit
+    }
+
+    fn observe_fields(&self) -> ProcessHeapObservation {
+        self.policy.observation(
+            &self.region_set,
+            self.region_set.occupied_cold_record_words(),
+        )
     }
 
     /// Build one owned-role semantic plan through a private zero-root owner.
@@ -734,58 +1024,6 @@ impl ProcessHeap {
         Self::observe_fields(self)
     }
 
-    fn observe_fields(&self) -> ProcessHeapObservation {
-        let (young_len, old_len) = self.region_set.generation_word_lens();
-        let cold_words = self.region_set.occupied_cold_record_words();
-        let cold_allocation_words = cold_words.saturating_sub(self.cold_collection_baseline_words);
-        ProcessHeapObservation {
-            allocated_backing_bytes: self.region_set.published_backing_requested_bytes(),
-            young_limit: self.young_limit(),
-            cold_allocation_words,
-            cold_allocation_pressure: cold_allocation_words > self.young_limit(),
-            old_limit: self.old_limit(),
-            young_len,
-            young_survivor_len: self.region_set.young_survivor_word_len(),
-            young_contiguous_len: self.region_set.young_heap_word_len(),
-            old_len,
-            bin_vheap: self.bin_vheap(),
-            bin_vheap_size: self.bin_vheap_size(),
-            bin_old_vheap: self.bin_old_vheap(),
-            bin_old_vheap_size: self.bin_old_vheap_size(),
-            min_bin_vheap_size: self.binary_vheap_policy.min_bin_vheap_size,
-            minor_gcs: self.minor_gc_count(),
-            max_minor_gcs: self.max_minor_gcs(),
-            minor_escalates: self.minor_escalates_to_major(),
-            has_collected: self.has_collected,
-            max_heap_young_limit: self.max_heap_limits.young,
-            max_heap_old_limit: self.max_heap_limits.old,
-        }
-    }
-
-    /// Project the two physical RegionSet usage totals from the whole process
-    /// policy. The term layer neither owns nor reconstructs the three limit
-    /// words.
-    fn region_set_binary_vheap_base(&self) -> RegionSetFragmentInstallVHeapBase {
-        RegionSetFragmentInstallVHeapBase {
-            young_binary_words: self.binary_vheap_policy.bin_vheap,
-            old_binary_words: self.binary_vheap_policy.bin_old_vheap,
-        }
-    }
-
-    /// Publish one RegionSet replacement's physical usage into the complete
-    /// process policy while preserving its limits and floor.
-    fn settle_region_set_binary_usage(&mut self, young: usize, old: usize) {
-        self.binary_vheap_policy = self.binary_vheap_policy.with_imported_usage(young, old);
-    }
-
-    fn settle_region_set_install_report(&mut self, report: &RegionSetFragmentInstallReport) {
-        self.account_constructed_words(report.imported_allocation_words);
-        self.settle_region_set_binary_usage(
-            report.replacement_young_binary_words,
-            report.replacement_old_binary_words,
-        );
-    }
-
     /// Create the sole process heap inside one scheduler term domain.
     ///
     /// # Errors
@@ -832,18 +1070,20 @@ impl ProcessHeap {
             next_bin_vheap_size_with_floor(requested_min_bin_vheap_size, vm_min_bin_vheap_size);
         Ok(Self {
             region_set: RegionSetOwner::new_empty(lease)?,
-            young_limit: initial_young,
-            old_limit: 0,
-            max_heap_limits: MaxHeapSizeLimits {
-                young: initial_young,
-                old: 0,
+            policy: ProcessHeapPolicy {
+                young_limit: initial_young,
+                old_limit: 0,
+                max_heap_limits: MaxHeapSizeLimits {
+                    young: initial_young,
+                    old: 0,
+                },
+                binary_vheap_policy: ProcessBinaryVHeapPolicy::new(min_bin_vheap_size),
+                minor_gc_count: 0,
+                max_minor_gcs: DEFAULT_MAX_MINOR_GCS,
+                has_collected: false,
+                committed_allocation_words: 0,
+                cold_collection_baseline_words: 0,
             },
-            binary_vheap_policy: ProcessBinaryVHeapPolicy::new(min_bin_vheap_size),
-            minor_gc_count: 0,
-            max_minor_gcs: DEFAULT_MAX_MINOR_GCS,
-            has_collected: false,
-            committed_allocation_words: 0,
-            cold_collection_baseline_words: 0,
         })
     }
 
@@ -895,109 +1135,13 @@ impl ProcessHeap {
         &mut self,
         run: impl for<'scope> FnOnce(ProcessTermScope<'scope>) -> R,
     ) -> R {
+        let Self { region_set, policy } = self;
+        let mut state = dreamvm_term::RegionSetSegmentState::default();
         run(ProcessTermScope {
-            heap: self,
+            region: region_set.open_segment(&mut state),
+            policy,
             _thread_bound: core::marker::PhantomData,
         })
-    }
-
-    /// Override the maximum minor GC count before a forced major GC.
-    ///
-    /// Useful in tests or to replicate specific OTP spawn options
-    /// (`{fullsweep_after, N}`). Normal callers leave this at the
-    /// BEAM default (`u16::MAX`).
-    ///
-    /// Setting `max_minor_gcs = 0` makes every `gc_minor` call escalate to a
-    /// full major sweep -- equivalent to "always full-sweep" mode.
-    pub fn set_max_minor_gcs(&mut self, n: u16) {
-        self.max_minor_gcs = n;
-    }
-
-    /// Whether promoted binary payload has reached its limit, forcing the next
-    /// collection to be major rather than minor.
-    ///
-    /// OTP expresses this as the `bin_old_vheap_sz > bin_old_vheap` term of its
-    /// minor-collection condition; a minor cannot reclaim promoted payload, so
-    /// once the old virtual heap is full only a fullsweep frees it.
-    pub fn binary_old_vheap_full(&self) -> bool {
-        old_binary_vheap_is_full(
-            self.bin_old_vheap(),
-            self.binary_vheap_policy.bin_old_vheap_sz,
-        )
-    }
-
-    /// Accumulated young off-heap binary payload, in words (`bin_vheap_size`).
-    ///
-    /// The process-owned binary virtual-heap policy carries this counter.
-    pub fn bin_vheap(&self) -> usize {
-        self.binary_vheap_policy.bin_vheap
-    }
-
-    /// Young binary virtual-heap limit, in words (`bin_vheap_block_size`).
-    pub fn bin_vheap_size(&self) -> usize {
-        self.binary_vheap_policy.bin_vheap_sz
-    }
-
-    /// Promoted off-heap binary payload, in words (`bin_old_vheap_size`).
-    ///
-    /// See [`bin_vheap`][Self::bin_vheap] for the process-owned policy.
-    pub fn bin_old_vheap(&self) -> usize {
-        self.binary_vheap_policy.bin_old_vheap
-    }
-
-    /// Promoted binary virtual-heap limit, in words
-    /// (`bin_old_vheap_block_size`).
-    pub fn bin_old_vheap_size(&self) -> usize {
-        self.binary_vheap_policy.bin_old_vheap_sz
-    }
-
-    /// Apply the process's `min_bin_vheap_size` floor.
-    ///
-    /// This changes only the floor used by later collection transitions.
-    /// `process_flag(min_bin_vheap_size, N)` has already rounded `N` through
-    /// [`next_bin_vheap_size_with_floor`]. OTP does not rewrite either live limit in the
-    /// flag BIF; the next minor or full sweep applies the new floor while
-    /// resizing the corresponding limit. Returns the prior process-owned floor.
-    ///
-    /// OTP 29.0.5 source: `erts/emulator/beam/bif.c`, the
-    /// `am_min_bin_vheap_size` arm of `process_flag_2`.
-    pub fn set_min_bin_vheap_size(&mut self, words: usize) -> usize {
-        let prior = self.binary_vheap_policy.min_bin_vheap_size;
-        self.binary_vheap_policy = self.binary_vheap_policy.with_minimum(words);
-        prior
-    }
-
-    /// Whether the old generation has reached its current size limit.
-    ///
-    /// When true, the next collection should be a major GC regardless of
-    /// the minor-GC counter.
-    ///
-    /// `old_limit == 0` means the old heap is unallocated (OTP's `OLD_HEAP ==
-    /// NULL` at spawn, before any tenuring); an unallocated old gen is never
-    /// "full" -- the first minor GC allocates and sizes it. Without this guard
-    /// a fresh heap with no old generation would read `0 >= 0` as full
-    /// and wrongly escalate the very first collection to a major.
-    pub fn old_full(&self) -> bool {
-        self.old_limit != 0 && self.region_set.old_word_len() >= self.old_limit
-    }
-
-    /// Whether a requested minor collection would run a full sweep.
-    ///
-    /// Decidable from heap state alone, before any collection begins, and
-    /// published as [`ProcessHeapObservation::minor_escalates`]. The scheduler
-    /// names the collection kind from that field both for the trace tag and for
-    /// the sweep it runs, so the two cannot disagree. That is what lets a caller
-    /// commit to the collection KIND up front -- OTP tests
-    /// `GEN_GCS(p) < MAX_GEN_GCS(p) && !(FLAGS(p) & F_NEED_FULLSWEEP)` before it
-    /// emits `am_gc_minor_start` / `am_gc_major_start` (`erl_gc.c:800`), so a
-    /// trace consumer never sees a start event whose tag the sweep then
-    /// contradicts.
-    ///
-    /// The binary term mirrors OTP's `bin_old_vheap_sz > bin_old_vheap` minor
-    /// precondition: a minor pass cannot reclaim promoted payload, so once the
-    /// promoted virtual heap is full only a fullsweep releases it.
-    pub fn minor_escalates_to_major(&self) -> bool {
-        self.minor_gc_count >= self.max_minor_gcs || self.old_full() || self.binary_old_vheap_full()
     }
 
     /// Current young-generation occupancy.
@@ -1010,40 +1154,5 @@ impl ProcessHeap {
     /// Current old-generation occupancy; see [`young_len`](Self::young_len).
     pub fn old_len(&self) -> usize {
         self.region_set.old_word_len()
-    }
-
-    /// Number of minor GCs performed since the last major GC.
-    ///
-    /// Exposed for `process_info(Pid, garbage_collection)` which returns
-    /// `[{minor_gcs, N}, ...]`. Resets to zero after every major (full-sweep)
-    /// collection, matching OTP's `GEN_GCS` counter.
-    pub fn minor_gc_count(&self) -> u16 {
-        self.minor_gc_count
-    }
-
-    /// The maximum number of minor GCs before a forced major sweep.
-    ///
-    /// Exposed for `process_info(Pid, garbage_collection)` `fullsweep_after`
-    /// key. Matches the value written by `set_max_minor_gcs` / the
-    /// `fullsweep_after` process flag. Default is `u16::MAX`.
-    pub fn max_minor_gcs(&self) -> u16 {
-        self.max_minor_gcs
-    }
-
-    /// The current young-generation capacity limit in BEAM heap words.
-    ///
-    /// Closest analogue to OTP's `HEAP_SIZE(rp)` = `rp->hend - rp->heap`:
-    /// the allocated capacity of the young heap. Exposed for
-    /// `process_info(Pid, heap_size)`.
-    pub fn young_limit(&self) -> usize {
-        self.young_limit
-    }
-
-    /// The current old-generation capacity limit in BEAM heap words.
-    ///
-    /// Together with `young_limit`, gives `total_heap_size` for
-    /// `process_info(Pid, total_heap_size)`.
-    pub fn old_limit(&self) -> usize {
-        self.old_limit
     }
 }

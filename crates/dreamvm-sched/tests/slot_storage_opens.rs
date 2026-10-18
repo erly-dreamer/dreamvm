@@ -103,10 +103,9 @@ fn per_unit(function: &str, short: i32, long: i32) -> [f64; 5] {
 }
 
 /// Ceilings per unit: `[openings, upgrades, wire reads, build admissions]`.
-/// They are the cost at the start of the series, rounded up; each commit that
+/// They are the cost the series has reached, rounded up; each commit that
 /// removes work tightens its row.
-fn assert_within(function: &str, short: i32, long: i32, ceilings: [f64; 4]) {
-    let cost = per_unit(function, short, long);
+fn assert_within(function: &str, cost: [f64; 5], ceilings: [f64; 4]) {
     eprintln!("{function}: per unit {cost:?} (openings, upgrades, wire, admissions, instructions)");
     let names = [
         "source openings",
@@ -124,20 +123,28 @@ fn assert_within(function: &str, short: i32, long: i32, ceilings: [f64; 4]) {
 
 #[test]
 fn a_ring_hop_stays_within_its_storage_bounds() {
-    assert_within("hop", 50, 150, [64.0, 8.0, 4.0, 0.0]);
+    assert_within("hop", per_unit("hop", 50, 150), [48.0, 8.0, 4.0, 0.0]);
 }
 
 #[test]
 fn a_call_round_trip_stays_within_its_storage_bounds() {
-    assert_within("call", 50, 150, [68.0, 9.0, 4.0, 0.0]);
+    assert_within("call", per_unit("call", 50, 150), [49.0, 9.0, 4.0, 0.0]);
 }
 
+/// The receive side of a selective receive: the cost of `selp` over the cost
+/// of sending the same junk messages, per skipped message.
 #[test]
 fn a_skipped_message_stays_within_its_storage_bounds() {
-    assert_within("selp", 100, 300, [21.0, 1.0, 1.0, 0.0]);
+    let received = per_unit("selp", 100, 300);
+    let sent = per_unit("junk", 100, 300);
+    let mut skipped = [0.0; 5];
+    for (slot, (received, sent)) in skipped.iter_mut().zip(received.into_iter().zip(sent)) {
+        *slot = received - sent;
+    }
+    assert_within("selp - junk", skipped, [0.0, 1.0, 1.0, 0.0]);
 }
 
 #[test]
 fn a_cons_cell_stays_within_its_storage_bounds() {
-    assert_within("cons", 1000, 3000, [3.1, 0.0, 0.0, 2.1]);
+    assert_within("cons", per_unit("cons", 1000, 3000), [3.1, 0.0, 0.0, 2.1]);
 }

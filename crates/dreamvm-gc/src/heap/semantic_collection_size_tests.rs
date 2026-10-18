@@ -299,9 +299,9 @@ fn full_collection_sizes_running_capacity_from_the_original_generations() {
     assert_eq!((heap.young_len(), heap.old_len()), (0, 504));
     // These valid original block capacities reproduce the matched real churn
     // frontier. Actual B5 backing remains independently reserved and owned.
-    heap.young_limit = 376;
-    heap.old_limit = 610;
-    heap.max_heap_limits = MaxHeapSizeLimits {
+    heap.policy.young_limit = 376;
+    heap.policy.old_limit = 610;
+    heap.policy.max_heap_limits = MaxHeapSizeLimits {
         young: 376,
         old: 610,
     };
@@ -563,6 +563,7 @@ fn admitted_collection_refuses_without_changing_original_heap_or_roots() {
     let mut roots = Rootset::with_capacity(1);
     roots.push(&mut root);
     let outcome = heap
+        .parts()
         .collect_region_set_roots_admitted(
             &lease,
             ProcessRegionCollectionAdmission::Prepare(request),
@@ -615,6 +616,7 @@ fn admitted_collection_resumes_once_after_original_policy_and_source_validation(
     let mut roots = Rootset::with_capacity(1);
     roots.push(&mut root);
     let outcome = heap
+        .parts()
         .collect_region_set_roots_admitted(
             &lease,
             ProcessRegionCollectionAdmission::Prepare(request),
@@ -636,6 +638,7 @@ fn admitted_collection_resumes_once_after_original_policy_and_source_validation(
     let mut roots = Rootset::with_capacity(1);
     roots.push(&mut root);
     let (phase, error) = heap
+        .parts()
         .collect_region_set_roots_admitted(
             &lease,
             ProcessRegionCollectionAdmission::Resume(deferred),
@@ -652,6 +655,7 @@ fn admitted_collection_resumes_once_after_original_policy_and_source_validation(
     let mut roots = Rootset::with_capacity(1);
     roots.push(&mut root);
     let completed = heap
+        .parts()
         .collect_region_set_roots_admitted(
             &lease,
             phase,
@@ -708,6 +712,7 @@ fn preliminary_minor_admission_keeps_its_own_blocks_before_full() {
     let mut roots = Rootset::with_capacity(1);
     roots.push(&mut root);
     let first = heap
+        .parts()
         .collect_region_set_roots_admitted(
             &lease,
             ProcessRegionCollectionAdmission::Prepare(request),
@@ -735,6 +740,7 @@ fn preliminary_minor_admission_keeps_its_own_blocks_before_full() {
     let mut roots = Rootset::with_capacity(1);
     roots.push(&mut root);
     let next = heap
+        .parts()
         .collect_region_set_roots_admitted(
             &lease,
             ProcessRegionCollectionAdmission::Resume(minor),

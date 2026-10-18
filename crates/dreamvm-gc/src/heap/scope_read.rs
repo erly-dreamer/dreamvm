@@ -198,13 +198,13 @@ impl ProcessTermScope<'_> {
         &mut self,
         visit: impl for<'loan> FnOnce(&dreamvm_term::RegionSetTermReadLoan<'loan>) -> R,
     ) -> R {
-        self.heap.region_set.with_owner_term_read_loan(visit)
+        self.region.with_term_read_loan(visit)
     }
 
     /// Construct the nil immediate in this process scope.
     #[must_use]
-    pub const fn nil(&self) -> ExecutionWord {
-        self.heap.region_set.nil_word()
+    pub fn nil(&self) -> ExecutionWord {
+        self.region.owner().nil_word()
     }
 
     /// Construct the interpreter-private non-value sentinel in this process
@@ -213,8 +213,8 @@ impl ProcessTermScope<'_> {
     /// The sentinel is for interpreter control slots such as X0 during catch
     /// transfer. It remains invalid as a BEAM term.
     #[must_use]
-    pub const fn non_value(&self) -> ExecutionWord {
-        self.heap.region_set.non_value_word()
+    pub fn non_value(&self) -> ExecutionWord {
+        self.region.owner().non_value_word()
     }
 
     /// Observe whether one exact owner-local control slot holds non-value.
@@ -226,7 +226,7 @@ impl ProcessTermScope<'_> {
     ///
     /// Returns the exact malformed, stale, or foreign root rejection.
     pub fn is_non_value(&self, word: ExecutionWord) -> Result<bool, RegionSetTermRefRejection> {
-        self.heap.region_set.is_owner_non_value(word)
+        self.region.is_owner_non_value(word)
     }
 
     /// Construct one signed small immediate in this process scope.
@@ -235,7 +235,7 @@ impl ProcessTermScope<'_> {
     ///
     /// Rejects values outside the signed i60 immediate range.
     pub fn small(&self, value: i64) -> Result<ExecutionWord, ExecutionWordError> {
-        self.heap.region_set.small_word(value)
+        self.region.owner().small_word(value)
     }
 
     /// The copy an earlier move of this activated literal left in this process,
@@ -249,7 +249,7 @@ impl ProcessTermScope<'_> {
         &self,
         selection: &dreamvm_term::ActivatedModuleLiteralSelection<'_>,
     ) -> Option<ExecutionWord> {
-        self.heap.region_set.reused_module_literal_word(selection)
+        self.region.owner().reused_module_literal_word(selection)
     }
 
     /// Construct one canonical atom immediate in this process scope.
@@ -258,7 +258,7 @@ impl ProcessTermScope<'_> {
     ///
     /// Rejects an atom index outside the execution-word payload.
     pub fn atom(&self, atom: &AtomIndex) -> Result<ExecutionWord, ExecutionWordError> {
-        self.heap.region_set.atom_word(atom)
+        self.region.owner().atom_word(atom)
     }
 
     /// Lend one exact owner-joined term to a lexical read callback.
@@ -275,7 +275,7 @@ impl ProcessTermScope<'_> {
         word: ExecutionWord,
         read: impl for<'view> FnOnce(RegionSetTermRef<'view>) -> R,
     ) -> Result<R, RegionSetTermRefRejection> {
-        self.heap.region_set.with_owner_term_ref(word, read)
+        self.region.with_term_ref(word, read)
     }
 
     /// Project the existing scalar lexical class decision without lending a
@@ -288,7 +288,7 @@ impl ProcessTermScope<'_> {
         Result<dreamvm_term::LexicalTermClass, dreamvm_term::RegionSetTermProjectionRejection>,
         RegionSetTermRefRejection,
     > {
-        self.heap.region_set.owner_lexical_class(word)
+        self.region.owner_lexical_class(word)
     }
 
     /// Project the existing resident Small ordering guard result.
@@ -297,7 +297,7 @@ impl ProcessTermScope<'_> {
         &mut self,
         word: ExecutionWord,
     ) -> Result<Option<i64>, RegionSetTermRefRejection> {
-        self.heap.region_set.owner_lexical_small(word)
+        self.region.owner_lexical_small(word)
     }
 
     /// Complete the existing resident exact-equality scalar probe.
@@ -309,7 +309,7 @@ impl ProcessTermScope<'_> {
         Result<dreamvm_term::RegionSetExactProbe, dreamvm_term::RegionSetTermProjectionRejection>,
         RegionSetTermRefRejection,
     > {
-        self.heap.region_set.owner_lexical_exact_probe(word)
+        self.region.owner_lexical_exact_probe(word)
     }
 
     /// Lend two sibling holder words through this exact heap scope.
@@ -327,9 +327,7 @@ impl ProcessTermScope<'_> {
         right: ExecutionWord,
         read: impl for<'view> FnOnce(RegionSetTermRef<'view>, RegionSetTermRef<'view>) -> R,
     ) -> Result<R, RegionSetTermRefRejection> {
-        self.heap
-            .region_set
-            .with_owner_term_ref_pair(left, right, read)
+        self.region.with_term_ref_pair(left, right, read)
     }
 
     /// Lend one retained build pin beside one current-process word.
@@ -348,8 +346,8 @@ impl ProcessTermScope<'_> {
         sibling: ExecutionWord,
         read: impl for<'view> FnOnce(RegionSetTermRef<'view>, RegionSetTermRef<'view>) -> R,
     ) -> Result<R, RegionSetTermRefRejection> {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .with_owner_pinned_term_ref_pair(pinned, sibling, read)
     }
 
@@ -423,8 +421,8 @@ impl ProcessTermScope<'_> {
         source_slot: &mut ExecutionWord,
         head_slot: &mut ExecutionWord,
     ) -> Result<RegionSetResidentListCell, RegionSetTermProjectionRejection> {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .project_owner_list_cell_into(source_slot, head_slot)
     }
 
@@ -443,8 +441,8 @@ impl ProcessTermScope<'_> {
         index: usize,
         output_slot: &mut ExecutionWord,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .project_owner_tuple_element_into(tuple, index, output_slot)
     }
 
@@ -462,8 +460,8 @@ impl ProcessTermScope<'_> {
         fun: ExecutionWord,
         output_slots: &mut [ExecutionWord],
     ) -> Result<bool, RegionSetTermProjectionRejection> {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .project_owner_fun_environment_into(fun, output_slots)
     }
 
@@ -485,8 +483,8 @@ impl ProcessTermScope<'_> {
         index: usize,
         output_slot: &mut ExecutionWord,
     ) -> Result<bool, RegionSetFunEnvironmentProjectionRejection> {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .project_owner_fun_environment_element_into(fun, index, output_slot)
     }
 
@@ -505,8 +503,8 @@ impl ProcessTermScope<'_> {
         fields: &[AtomIndex],
         output_slots: &mut [ExecutionWord],
     ) -> Result<bool, RegionSetTermProjectionRejection> {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .project_owner_native_record_fields_into(record, fields, output_slots)
     }
 
@@ -522,8 +520,8 @@ impl ProcessTermScope<'_> {
         index: usize,
         output_slot: &mut ExecutionWord,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .project_owner_native_record_value_into(record, index, output_slot)
     }
 
@@ -540,7 +538,7 @@ impl ProcessTermScope<'_> {
         output_slot: &mut ExecutionWord,
     ) -> Result<dreamvm_term::RegionSetNativeRecordFieldProjection, RegionSetTermProjectionRejection>
     {
-        self.heap.region_set.project_owner_native_record_field_into(
+        self.region.owner().project_owner_native_record_field_into(
             record,
             identity,
             field,
@@ -569,9 +567,8 @@ impl ProcessTermScope<'_> {
             return Err(ProcessBuiltTupleProjectionRejection::NotTuple);
         }
         let mut scratch = [self.nil(); N];
-        self.heap
-            .region_set
-            .with_owner_term_ref(built.word, |term| {
+        self.region
+            .with_term_ref(built.word, |term| {
                 let arity = term
                     .tuple_arity()
                     .map_err(ProcessBuiltTupleProjectionRejection::Projection)?
@@ -637,9 +634,8 @@ impl ProcessTermScope<'_> {
         if built.cohort_outputs.is_some() {
             return Err(ProcessBuiltTupleProjectionRejection::NotTuple);
         }
-        self.heap
-            .region_set
-            .with_owner_term_ref(built.word, |term| {
+        self.region
+            .with_term_ref(built.word, |term| {
                 let arity = term
                     .tuple_arity()
                     .map_err(ProcessBuiltTupleProjectionRejection::Projection)?
@@ -666,7 +662,7 @@ impl ProcessTermScope<'_> {
     /// Read the sole heap's cumulative committed construction quantity.
     #[must_use]
     pub fn committed_allocation_words(&self) -> u64 {
-        self.heap.committed_allocation_words()
+        self.policy.committed_allocation_words()
     }
 
     /// Read the current young limit and occupied words for slot admission.
@@ -681,8 +677,8 @@ impl ProcessTermScope<'_> {
     #[must_use]
     pub fn young_allocation_pressure_base(&self) -> (usize, usize) {
         (
-            self.heap.young_limit(),
-            self.heap.region_set.young_heap_word_len(),
+            self.policy.young_limit,
+            self.region.owner().young_heap_word_len(),
         )
     }
 
@@ -698,12 +694,8 @@ impl ProcessTermScope<'_> {
         stack_words: usize,
     ) -> Option<dreamvm_term::RegionSetIncomingMessageAllocation> {
         on_heap.then(|| {
-            let occupied = self
-                .heap
-                .region_set
-                .heap_word_observation()
-                .contiguous_young_words();
-            let free = self.heap.young_limit().saturating_sub(
+            let occupied = self.region.heap_word_observation().contiguous_young_words();
+            let free = self.policy.young_limit.saturating_sub(
                 occupied
                     .saturating_add(stack_words)
                     .saturating_add(crate::MESSAGE_HEAP_REDZONE_WORDS),
@@ -718,7 +710,10 @@ impl ProcessTermScope<'_> {
     /// Panics if the published B5 allocation header cannot be qualified.
     #[must_use]
     pub fn observation(&self) -> ProcessHeapObservation {
-        self.heap.observation()
+        self.policy.observation(
+            self.region.owner(),
+            self.region.occupied_cold_record_words(),
+        )
     }
 
     /// Capture GC-info counters with the original qualified word quantities.
@@ -747,18 +742,18 @@ impl ProcessTermScope<'_> {
     #[doc(hidden)]
     #[must_use]
     pub fn collection_heap_words(&self) -> dreamvm_term::RegionSetHeapWordObservation {
-        self.heap.region_set.heap_word_observation()
+        self.region.heap_word_observation()
     }
 
     /// Replace the full-sweep threshold on this exact heap.
     pub fn set_max_minor_gcs(&mut self, value: u16) {
-        self.heap.set_max_minor_gcs(value);
+        self.policy.set_max_minor_gcs(value);
     }
 
     /// Replace the binary virtual-heap floor on this exact heap.
     ///
     /// Returns the prior process-owned floor.
     pub fn set_min_bin_vheap_size(&mut self, value: usize) -> usize {
-        self.heap.set_min_bin_vheap_size(value)
+        self.policy.set_min_bin_vheap_size(value)
     }
 }

@@ -634,6 +634,7 @@ impl RegionSetOwner {
         };
         let reader = RegionSetTermReadLoan {
             owner: source_owner,
+            geometry: None,
             source: std::cell::OnceCell::from(source),
             _thread_bound: PhantomData,
         };

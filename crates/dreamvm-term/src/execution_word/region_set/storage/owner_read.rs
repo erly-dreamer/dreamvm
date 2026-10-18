@@ -140,10 +140,19 @@ impl RegionSetOwner {
         word: ExecutionWord,
         read: impl for<'view> FnOnce(RegionSetTermRef<'view>) -> R,
     ) -> Result<R, RegionSetTermRefRejection> {
+        self.with_owner_term_ref_in(None, word, read)
+    }
+
+    pub(super) fn with_owner_term_ref_in<R>(
+        &self,
+        geometry: Option<&SegmentGeometry>,
+        word: ExecutionWord,
+        read: impl for<'view> FnOnce(RegionSetTermRef<'view>) -> R,
+    ) -> Result<R, RegionSetTermRefRejection> {
         let decoded = word.decode().map_err(|error| {
             RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
         })?;
-        self.with_owner_decoded_term_ref(word, decoded, read)
+        self.with_owner_decoded_term_ref(geometry, word, decoded, read)
     }
 
     /// Classify one exact resident lexical operand without returning a term
@@ -159,6 +168,15 @@ impl RegionSetOwner {
         word: ExecutionWord,
     ) -> Result<Result<LexicalTermClass, RegionSetTermProjectionRejection>, RegionSetTermRefRejection>
     {
+        self.owner_lexical_class_in(None, word)
+    }
+
+    pub(super) fn owner_lexical_class_in(
+        &self,
+        geometry: Option<&SegmentGeometry>,
+        word: ExecutionWord,
+    ) -> Result<Result<LexicalTermClass, RegionSetTermProjectionRejection>, RegionSetTermRefRejection>
+    {
         let decoded = word.decode().map_err(|error| {
             RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
         })?;
@@ -166,15 +184,19 @@ impl RegionSetOwner {
             DecodedExecutionWord::NonValue => Err(RegionSetTermRefRejection::NonValue),
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
-            | DecodedExecutionWord::Nil => Ok(
-                match qualified_decoded_immediate_term_class(self, decoded, None) {
-                    Ok(Some(class)) => Ok(class),
-                    Ok(None) => Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
-                    Err(rejection) => Err(map_live_semantic_rejection(rejection)),
-                },
-            ),
+            | DecodedExecutionWord::Nil => {
+                let source =
+                    geometry.and_then(|geometry| LiveB5Source::from_geometry(self, geometry).ok());
+                Ok(
+                    match qualified_decoded_immediate_term_class(self, decoded, source.as_ref()) {
+                        Ok(Some(class)) => Ok(class),
+                        Ok(None) => Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
+                        Err(rejection) => Err(map_live_semantic_rejection(rejection)),
+                    },
+                )
+            }
             DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => {
-                self.with_owner_decoded_term_ref(word, decoded, |term| term.class())
+                self.with_owner_decoded_term_ref(geometry, word, decoded, |term| term.class())
             }
         }
     }
@@ -189,6 +211,14 @@ impl RegionSetOwner {
         &self,
         word: ExecutionWord,
     ) -> Result<Option<i64>, RegionSetTermRefRejection> {
+        self.owner_lexical_small_in(None, word)
+    }
+
+    pub(super) fn owner_lexical_small_in(
+        &self,
+        geometry: Option<&SegmentGeometry>,
+        word: ExecutionWord,
+    ) -> Result<Option<i64>, RegionSetTermRefRejection> {
         let decoded = word.decode().map_err(|error| {
             RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
         })?;
@@ -197,7 +227,7 @@ impl RegionSetOwner {
             DecodedExecutionWord::Small(value) => Ok(Some(value)),
             DecodedExecutionWord::Atom(_) | DecodedExecutionWord::Nil => Ok(None),
             DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => {
-                let source = LiveB5Source::open_region_set_detach(self)
+                let source = LiveB5Source::open_detach_in(self, geometry)
                     .map_err(map_root_storage_rejection)
                     .map_err(RegionSetTermRefRejection::Root)?;
                 self.validate_decoded_owner_term_in_source(decoded, Some(&source))?;
@@ -214,6 +244,17 @@ impl RegionSetOwner {
     #[doc(hidden)]
     pub fn owner_lexical_exact_probe(
         &self,
+        word: ExecutionWord,
+    ) -> Result<
+        Result<RegionSetExactProbe, RegionSetTermProjectionRejection>,
+        RegionSetTermRefRejection,
+    > {
+        self.owner_lexical_exact_probe_in(None, word)
+    }
+
+    pub(super) fn owner_lexical_exact_probe_in(
+        &self,
+        geometry: Option<&SegmentGeometry>,
         word: ExecutionWord,
     ) -> Result<
         Result<RegionSetExactProbe, RegionSetTermProjectionRejection>,
@@ -238,7 +279,7 @@ impl RegionSetOwner {
                 RegionSetExactImmediate::Nil,
             ))),
             DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => self
-                .with_owner_decoded_term_ref(word, decoded, |term| {
+                .with_owner_decoded_term_ref(geometry, word, decoded, |term| {
                     term.class().map(RegionSetExactProbe::OtherClass)
                 }),
         }
@@ -246,6 +287,7 @@ impl RegionSetOwner {
 
     fn with_owner_decoded_term_ref<R>(
         &self,
+        geometry: Option<&SegmentGeometry>,
         word: ExecutionWord,
         decoded: DecodedExecutionWord,
         read: impl for<'view> FnOnce(RegionSetTermRef<'view>) -> R,
@@ -255,7 +297,7 @@ impl RegionSetOwner {
             DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_)
         ) {
             Some(
-                LiveB5Source::open_region_set_detach(self)
+                LiveB5Source::open_detach_in(self, geometry)
                     .map_err(map_root_storage_rejection)
                     .map_err(RegionSetTermRefRejection::Root)?,
             )
@@ -291,13 +333,29 @@ impl RegionSetOwner {
         &self,
         word: ExecutionWord,
     ) -> Result<bool, RegionSetTermRefRejection> {
+        self.is_owner_non_value_in(None, word)
+    }
+
+    pub(super) fn is_owner_non_value_in(
+        &self,
+        geometry: Option<&SegmentGeometry>,
+        word: ExecutionWord,
+    ) -> Result<bool, RegionSetTermRefRejection> {
         let decoded = word.decode().map_err(|error| {
             RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
         })?;
         if matches!(decoded, DecodedExecutionWord::NonValue) {
             return Ok(true);
         }
-        self.validate_owner_term_word(word)?;
+        let source = match decoded {
+            DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => Some(
+                LiveB5Source::open_detach_in(self, geometry)
+                    .map_err(map_root_storage_rejection)
+                    .map_err(RegionSetTermRefRejection::Root)?,
+            ),
+            _ => None,
+        };
+        self.validate_decoded_owner_term_in_source(decoded, source.as_ref())?;
         Ok(false)
     }
 
@@ -309,6 +367,16 @@ impl RegionSetOwner {
     #[doc(hidden)]
     pub fn with_owner_term_ref_pair<R>(
         &self,
+        left: ExecutionWord,
+        right: ExecutionWord,
+        read: impl for<'view> FnOnce(RegionSetTermRef<'view>, RegionSetTermRef<'view>) -> R,
+    ) -> Result<R, RegionSetTermRefRejection> {
+        self.with_owner_term_ref_pair_in(None, left, right, read)
+    }
+
+    pub(super) fn with_owner_term_ref_pair_in<R>(
+        &self,
+        geometry: Option<&SegmentGeometry>,
         left: ExecutionWord,
         right: ExecutionWord,
         read: impl for<'view> FnOnce(RegionSetTermRef<'view>, RegionSetTermRef<'view>) -> R,
@@ -325,7 +393,7 @@ impl RegionSetOwner {
                 )
             {
                 source = Some(
-                    LiveB5Source::open_region_set_detach(self)
+                    LiveB5Source::open_detach_in(self, geometry)
                         .map_err(map_root_storage_rejection)
                         .map_err(RegionSetTermRefRejection::Root)?,
                 );

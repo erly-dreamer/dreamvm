@@ -16,7 +16,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedLexicalSemanticWorkspaceOwnerTransferStorage,
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        source.prepare_owner_transfer_storage(&self.heap.region_set, lease)
+        source.prepare_owner_transfer_storage(self.region.owner(), lease)
     }
 
     /// Preadmit exact custody storage while the whole original state stays intact.
@@ -32,7 +32,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedLexicalSemanticWorkspaceOwnerRestoreStorage,
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        source.prepare_owner_restore_storage(&self.heap.region_set, lease)
+        source.prepare_owner_restore_storage(self.region.owner(), lease)
     }
 
     /// Preadmit exact custody storage while the whole original state stays intact.
@@ -48,7 +48,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage,
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        source.prepare_owner_transfer_storage(&self.heap.region_set, lease)
+        source.prepare_owner_transfer_storage(self.region.owner(), lease)
     }
 
     /// Preadmit exact custody storage while the whole original state stays intact.
@@ -64,7 +64,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        source.prepare_owner_restore_storage(&self.heap.region_set, lease)
+        source.prepare_owner_restore_storage(self.region.owner(), lease)
     }
 
     /// Qualify exact custody against this original heap without consuming it.
@@ -80,7 +80,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedLexicalSemanticWorkspaceOwnerRestoreStorage,
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        source.prepare_owner_rollback_storage(&self.heap.region_set, lease)
+        source.prepare_owner_rollback_storage(self.region.owner(), lease)
     }
 
     /// Qualify exact custody against this original heap without consuming it.
@@ -93,7 +93,7 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         source: &dreamvm_term::PreparedLexicalSemanticWorkspaceTransfer,
     ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        source.validate_owner_restore(&self.heap.region_set, lease)
+        source.validate_owner_restore(self.region.owner(), lease)
     }
 
     /// Qualify exact custody against this original heap without consuming it.
@@ -109,7 +109,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        source.prepare_owner_rollback_storage(&self.heap.region_set, lease)
+        source.prepare_owner_rollback_storage(self.region.owner(), lease)
     }
 
     /// Qualify exact custody against this original heap without consuming it.
@@ -122,7 +122,7 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         source: &dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceTransfer,
     ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        source.validate_owner_restore(&self.heap.region_set, lease)
+        source.validate_owner_restore(self.region.owner(), lease)
     }
 
     /// Qualify exact custody before consuming the complete original state.
@@ -138,7 +138,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::RegionSetPortableHashSessionOwnerTransferStorage,
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        source.prepare_owner_transfer_storage(&self.heap.region_set, lease)
+        source.prepare_owner_transfer_storage(self.region.owner(), lease)
     }
 
     /// Qualify exact custody before consuming the complete original state.
@@ -154,7 +154,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::RegionSetPortableHashSessionOwnerRestoreStorage,
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        source.prepare_owner_restore_storage(&self.heap.region_set, lease)
+        source.prepare_owner_restore_storage(self.region.owner(), lease)
     }
 
     /// Qualify exact custody before consuming the complete original state.
@@ -170,7 +170,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::RegionSetPortableHashSessionOwnerRestoreStorage,
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        source.prepare_owner_rollback_storage(&self.heap.region_set, lease)
+        source.prepare_owner_rollback_storage(self.region.owner(), lease)
     }
 
     /// Qualify exact custody before consuming the complete original state.
@@ -183,7 +183,7 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         source: &dreamvm_term::RegionSetPortableHashSessionTransfer,
     ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        source.validate_owner_restore(&self.heap.region_set, lease)
+        source.validate_owner_restore(self.region.owner(), lease)
     }
 
     /// Qualify exact custody before consuming the complete original state.
@@ -199,7 +199,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::RegionSetFragmentDetachSessionOwnerTransferStorage,
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        source.prepare_owner_transfer_storage(&self.heap.region_set, lease)
+        source.prepare_owner_transfer_storage(self.region.owner(), lease)
     }
 
     /// Qualify exact custody before consuming the complete original state.
@@ -215,7 +215,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::RegionSetFragmentDetachSessionOwnerRestoreStorage,
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        source.prepare_owner_restore_storage(&self.heap.region_set, lease)
+        source.prepare_owner_restore_storage(self.region.owner(), lease)
     }
 
     /// Qualify exact custody before consuming the complete original state.
@@ -231,7 +231,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::RegionSetFragmentDetachSessionOwnerRestoreStorage,
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        source.prepare_owner_rollback_storage(&self.heap.region_set, lease)
+        source.prepare_owner_rollback_storage(self.region.owner(), lease)
     }
 
     /// Qualify exact custody before consuming the complete original state.
@@ -244,7 +244,7 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         source: &dreamvm_term::RegionSetFragmentDetachSessionTransfer,
     ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        source.validate_owner_restore(&self.heap.region_set, lease)
+        source.validate_owner_restore(self.region.owner(), lease)
     }
 
     /// Qualify exact custody before consuming the complete original state.
@@ -260,7 +260,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedGetMapElementsSelectionBatchOwnerTransferStorage,
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        source.prepare_owner_transfer_storage(&self.heap.region_set, lease)
+        source.prepare_owner_transfer_storage(self.region.owner(), lease)
     }
 
     /// Qualify exact custody before consuming the complete original state.
@@ -276,7 +276,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        source.prepare_owner_restore_storage(&self.heap.region_set, lease)
+        source.prepare_owner_restore_storage(self.region.owner(), lease)
     }
 
     /// Qualify exact custody before consuming the complete original state.
@@ -292,7 +292,7 @@ impl ProcessTermScope<'_> {
         dreamvm_term::PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        source.prepare_owner_rollback_storage(&self.heap.region_set, lease)
+        source.prepare_owner_rollback_storage(self.region.owner(), lease)
     }
 
     /// Qualify exact custody before consuming the complete original state.
@@ -305,7 +305,7 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         source: &dreamvm_term::PreparedGetMapElementsSelectionBatchTransfer,
     ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        source.validate_owner_restore(&self.heap.region_set, lease)
+        source.validate_owner_restore(self.region.owner(), lease)
     }
 }
 
@@ -484,8 +484,8 @@ impl ProcessTermScope<'_> {
         ),
         dreamvm_term::RegionSetPinnedTermTransferRejection,
     > {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .prepare_pinned_term_owner_transfer_storage(lease, pin)
     }
 
@@ -502,8 +502,8 @@ impl ProcessTermScope<'_> {
         dreamvm_term::RegionSetPinnedTermOwnerRestoreStorage,
         dreamvm_term::RegionSetPinnedTermTransferRejection,
     > {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .prepare_pinned_term_owner_restore_storage(lease, flight)
     }
 
@@ -517,8 +517,8 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         flight: &dreamvm_term::RegionSetPinnedTermTransfer,
     ) -> Result<(), dreamvm_term::RegionSetPinnedTermTransferRejection> {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .validate_pinned_term_owner_restore(lease, flight)
     }
 }

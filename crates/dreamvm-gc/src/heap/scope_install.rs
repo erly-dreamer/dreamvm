@@ -25,12 +25,12 @@ impl ProcessTermScope<'_> {
         ProcessRegionFragmentInstallPreparationFailure<InventoryError>,
     > {
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionFragmentInstallPreparationFailure::TermDomain)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionFragmentInstallPreparationFailure::Inventory)?;
         drop(admission);
@@ -38,7 +38,7 @@ impl ProcessTermScope<'_> {
         let root_words = exact_root_scratch(roots.len(), roots.iter())
             .ok_or(ProcessRegionFragmentInstallPreparationFailure::RootScratchAllocationFailure)?;
         Ok(ProcessRegionFragmentInstaller {
-            heap: self.heap,
+            heap: self.reborrow(),
             lease,
             roots,
             root_words: root_words.into_boxed_slice(),
@@ -70,15 +70,15 @@ impl ProcessTermScope<'_> {
         ProcessRegionOwnedTermInstallPreparationFailure<InventoryError, ResolveError>,
     > {
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionOwnedTermInstallPreparationFailure::TermDomain)?;
         let prepared = owned
             .prepare_same_vm_process_install(resolve_atom)
             .map_err(ProcessRegionOwnedTermInstallPreparationFailure::OwnedTerm)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionOwnedTermInstallPreparationFailure::Inventory)?;
         drop(admission);
@@ -87,7 +87,7 @@ impl ProcessTermScope<'_> {
             .ok_or(ProcessRegionOwnedTermInstallPreparationFailure::RootScratchAllocationFailure)?;
         Ok(ProcessRegionOwnedTermInstaller {
             inner: ProcessRegionFragmentInstaller {
-                heap: self.heap,
+                heap: self.reborrow(),
                 lease,
                 roots,
                 root_words: root_words.into_boxed_slice(),
@@ -122,8 +122,8 @@ impl ProcessTermScope<'_> {
             RegionSetFragmentInstallFailure,
         ),
     > {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .try_install_prepared_inline_module_literal_batch(lease, prepared)
             .map(|result| {
                 result.map(|words| ProcessBuiltTermCohort {
@@ -152,8 +152,8 @@ impl ProcessTermScope<'_> {
         >,
         charge: impl FnMut(usize),
     ) -> Result<Option<ProcessBuiltTermCohort>, RegionSetFragmentInstallFailure> {
-        self.heap
-            .region_set
+        self.region
+            .owner()
             .try_reuse_activated_module_literals(lease, count, select, charge)
             .map(|words| {
                 words.map(|words| ProcessBuiltTermCohort {
@@ -186,15 +186,15 @@ impl ProcessTermScope<'_> {
             RegionSetFragmentInstallFailure,
         ),
     > {
-        let base = self.heap.region_set_binary_vheap_base();
+        let base = self.policy.region_set_binary_vheap_base();
         let commit = self
-            .heap
-            .region_set
+            .region
+            .owner_mut()
             .try_install_prepared_direct_module_literal_batch(lease, prepared, base, charge)?;
         match commit {
             Ok(commit) => {
                 debug_assert!(commit.rewritten_existing_roots.is_none());
-                self.heap.settle_region_set_install_report(&commit.report);
+                self.policy.settle_region_set_install_report(&commit.report);
                 Ok(Ok(ProcessBuiltTermCohort {
                     words: commit.exported_roots,
                     _thread_bound: core::marker::PhantomData,
@@ -228,12 +228,12 @@ impl ProcessTermScope<'_> {
         ProcessRegionModuleLiteralBatchInstallPreparationFailure<InventoryError>,
     > {
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionModuleLiteralBatchInstallPreparationFailure::TermDomain)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionModuleLiteralBatchInstallPreparationFailure::Inventory)?;
         drop(admission);
@@ -243,7 +243,7 @@ impl ProcessTermScope<'_> {
         )?;
         Ok(ProcessRegionModuleLiteralBatchInstaller {
             inner: ProcessRegionFragmentInstaller {
-                heap: self.heap,
+                heap: self.reborrow(),
                 lease,
                 roots,
                 root_words: root_words.into_boxed_slice(),
@@ -292,15 +292,15 @@ impl ProcessTermScope<'_> {
             );
         }
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionOwnedTermCohortInstallPreparationFailure::TermDomain)?;
         let prepared = owned
             .prepare_same_vm_process_cohort_install(resolve_atom)
             .map_err(ProcessRegionOwnedTermCohortInstallPreparationFailure::OwnedTerm)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionOwnedTermCohortInstallPreparationFailure::Inventory)?;
         drop(admission);
@@ -310,7 +310,7 @@ impl ProcessTermScope<'_> {
         )?;
         Ok(ProcessRegionOwnedTermCohortInstaller {
             inner: ProcessRegionFragmentInstaller {
-                heap: self.heap,
+                heap: self.reborrow(),
                 lease,
                 roots,
                 root_words: root_words.into_boxed_slice(),
@@ -359,12 +359,12 @@ impl ProcessTermScope<'_> {
             );
         }
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionOwnedTermCohortInstallPreparationFailure::TermDomain)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionOwnedTermCohortInstallPreparationFailure::Inventory)?;
         drop(admission);
@@ -386,7 +386,7 @@ impl ProcessTermScope<'_> {
             .map_err(ProcessRegionOwnedTermCohortInstallPreparationFailure::OwnedTerm)?;
         Ok(ProcessRegionOwnedTermCohortInstaller {
             inner: ProcessRegionFragmentInstaller {
-                heap: self.heap,
+                heap: self.reborrow(),
                 lease,
                 roots,
                 root_words: root_words.into_boxed_slice(),
@@ -427,15 +427,15 @@ impl ProcessTermScope<'_> {
         if owned.as_ref().map_or(0, Vec::len) != output_slots.len() {
             return Ok(Ok(None));
         }
-        let base = self.heap.region_set_binary_vheap_base();
+        let base = self.policy.region_set_binary_vheap_base();
         match self
-            .heap
-            .region_set
+            .region
+            .owner_mut()
             .try_install_same_vm_owned_term_import_batch(lease, owned, resolve_atom, base)?
         {
             Ok(Some(commit)) => {
                 debug_assert!(commit.rewritten_existing_roots.is_none());
-                self.heap.settle_region_set_install_report(&commit.report);
+                self.policy.settle_region_set_install_report(&commit.report);
                 output_slots.copy_from_slice(&commit.exported_roots);
                 Ok(Ok(Some(ProcessRegionOwnedTermCohortInstallCommit {
                     report: commit.report,
@@ -479,10 +479,10 @@ impl ProcessTermScope<'_> {
         if owned.as_ref().map_or(0, Vec::len) != output_slots.len() {
             return Ok(Ok(None));
         }
-        let base = self.heap.region_set_binary_vheap_base();
+        let base = self.policy.region_set_binary_vheap_base();
         match self
-            .heap
-            .region_set
+            .region
+            .owner_mut()
             .try_install_same_vm_incoming_message_batch(
                 lease,
                 owned,
@@ -492,7 +492,7 @@ impl ProcessTermScope<'_> {
             )? {
             Ok(Some(commit)) => {
                 debug_assert!(commit.rewritten_existing_roots.is_none());
-                self.heap.settle_region_set_install_report(&commit.report);
+                self.policy.settle_region_set_install_report(&commit.report);
                 output_slots.copy_from_slice(&commit.exported_roots);
                 Ok(Ok(Some(ProcessRegionOwnedTermCohortInstallCommit {
                     report: commit.report,
@@ -541,12 +541,12 @@ impl ProcessTermScope<'_> {
             );
         }
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::TermDomain)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::Inventory)?;
         drop(admission);
@@ -568,7 +568,7 @@ impl ProcessTermScope<'_> {
         .map_err(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::OwnedTerm)?;
         Ok(ProcessRegionOwnedTermImportBatchInstaller {
             inner: ProcessRegionFragmentInstaller {
-                heap: self.heap,
+                heap: self.reborrow(),
                 lease,
                 roots,
                 root_words: root_words.into_boxed_slice(),
@@ -595,12 +595,12 @@ impl ProcessTermScope<'_> {
     ) -> Result<Rootset<'roots>, ProcessRegionFragmentInstallPreparationFailure<InventoryError>>
     {
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionFragmentInstallPreparationFailure::TermDomain)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         build(&mut admission).map_err(ProcessRegionFragmentInstallPreparationFailure::Inventory)
     }
 
@@ -643,14 +643,14 @@ impl ProcessTermScope<'_> {
             );
         }
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::TermDomain)?;
         let prepared = OwnedTerm::prepare_same_vm_process_import_batch(owned, resolve_atom)
             .map_err(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::OwnedTerm)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let roots = build(&mut admission)
             .map_err(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::Inventory)?;
         drop(admission);
@@ -658,7 +658,7 @@ impl ProcessTermScope<'_> {
         let root_words = exact_root_scratch(roots.len(), roots.iter()).ok_or(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::RootScratchAllocationFailure)?;
         Ok(ProcessRegionOwnedTermImportBatchInstaller {
             inner: ProcessRegionFragmentInstaller {
-                heap: self.heap,
+                heap: self.reborrow(),
                 lease,
                 roots,
                 root_words: root_words.into_boxed_slice(),
@@ -750,7 +750,7 @@ pub struct ProcessRegionFragmentInstallCommit {
 /// Prepared sole-owner transaction for one complete process root inventory.
 #[doc(hidden)]
 pub struct ProcessRegionFragmentInstaller<'heap, 'roots> {
-    heap: &'heap mut ProcessHeap,
+    heap: ProcessTermScope<'heap>,
     lease: &'heap SchedulerTermLease,
     roots: Rootset<'roots>,
     root_words: Box<[ExecutionWord]>,
@@ -800,19 +800,21 @@ impl ProcessRegionOwnedTermInstaller<'_, '_> {
             mut inner,
             prepared,
         } = self;
-        let base = inner.heap.region_set_binary_vheap_base();
-        let commit = inner.heap.region_set.install_prepared_same_vm_owned_term(
-            inner.lease,
-            inner.root_words,
-            prepared,
-            base,
-        )?;
+        let base = inner.heap.policy.region_set_binary_vheap_base();
+        let commit = inner
+            .heap
+            .region
+            .owner_mut()
+            .install_prepared_same_vm_owned_term(inner.lease, inner.root_words, prepared, base)?;
         if let Some(rewritten) = &commit.rewritten_existing_roots {
             inner
                 .roots
-                .publish_rewritten(&inner.heap.region_set, inner.lease, rewritten);
+                .publish_rewritten(inner.heap.region.owner(), inner.lease, rewritten);
         }
-        inner.heap.settle_region_set_install_report(&commit.report);
+        inner
+            .heap
+            .policy
+            .settle_region_set_install_report(&commit.report);
         *exported_slot = commit.exported_root;
         Ok(ProcessRegionFragmentInstallCommit {
             report: commit.report,
@@ -839,10 +841,11 @@ impl ProcessRegionModuleLiteralBatchInstaller<'_, '_> {
             mut inner,
             prepared,
         } = self;
-        let base = inner.heap.region_set_binary_vheap_base();
+        let base = inner.heap.policy.region_set_binary_vheap_base();
         let commit = inner
             .heap
-            .region_set
+            .region
+            .owner_mut()
             .install_prepared_same_vm_module_literal_batch(
                 inner.lease,
                 inner.root_words,
@@ -852,9 +855,12 @@ impl ProcessRegionModuleLiteralBatchInstaller<'_, '_> {
         if let Some(rewritten) = &commit.rewritten_existing_roots {
             inner
                 .roots
-                .publish_rewritten(&inner.heap.region_set, inner.lease, rewritten);
+                .publish_rewritten(inner.heap.region.owner(), inner.lease, rewritten);
         }
-        inner.heap.settle_region_set_install_report(&commit.report);
+        inner
+            .heap
+            .policy
+            .settle_region_set_install_report(&commit.report);
         Ok(ProcessRegionModuleLiteralBatchInstallCommit {
             built_results: ProcessBuiltTermCohort {
                 words: commit.exported_roots,
@@ -881,10 +887,11 @@ impl ProcessRegionOwnedTermCohortInstaller<'_, '_, '_> {
             prepared,
             output_slots,
         } = self;
-        let base = inner.heap.region_set_binary_vheap_base();
+        let base = inner.heap.policy.region_set_binary_vheap_base();
         let commit = inner
             .heap
-            .region_set
+            .region
+            .owner_mut()
             .install_prepared_same_vm_owned_term_cohort(
                 inner.lease,
                 inner.root_words,
@@ -894,9 +901,12 @@ impl ProcessRegionOwnedTermCohortInstaller<'_, '_, '_> {
         if let Some(rewritten) = &commit.rewritten_existing_roots {
             inner
                 .roots
-                .publish_rewritten(&inner.heap.region_set, inner.lease, rewritten);
+                .publish_rewritten(inner.heap.region.owner(), inner.lease, rewritten);
         }
-        inner.heap.settle_region_set_install_report(&commit.report);
+        inner
+            .heap
+            .policy
+            .settle_region_set_install_report(&commit.report);
         debug_assert_eq!(output_slots.len(), commit.exported_roots.len());
         output_slots.copy_from_slice(&commit.exported_roots);
         Ok(ProcessRegionOwnedTermCohortInstallCommit {
@@ -932,10 +942,11 @@ impl ProcessRegionOwnedTermImportBatchInstaller<'_, '_, '_> {
             prepared,
             output_slots,
         } = self;
-        let base = inner.heap.region_set_binary_vheap_base();
+        let base = inner.heap.policy.region_set_binary_vheap_base();
         let commit = inner
             .heap
-            .region_set
+            .region
+            .owner_mut()
             .install_prepared_same_vm_owned_term_import_batch(
                 inner.lease,
                 inner.root_words,
@@ -945,9 +956,12 @@ impl ProcessRegionOwnedTermImportBatchInstaller<'_, '_, '_> {
         if let Some(rewritten) = &commit.rewritten_existing_roots {
             inner
                 .roots
-                .publish_rewritten(&inner.heap.region_set, inner.lease, rewritten);
+                .publish_rewritten(inner.heap.region.owner(), inner.lease, rewritten);
         }
-        inner.heap.settle_region_set_install_report(&commit.report);
+        inner
+            .heap
+            .policy
+            .settle_region_set_install_report(&commit.report);
         debug_assert_eq!(output_slots.len(), commit.exported_roots.len());
         output_slots.copy_from_slice(&commit.exported_roots);
         Ok(ProcessRegionOwnedTermCohortInstallCommit {
@@ -985,30 +999,38 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
             live_label_slot.is_some(),
             "a prepared mailbox publication reserves the exact typed role slots"
         );
-        let base = self.heap.region_set_binary_vheap_base();
+        let base = self.heap.policy.region_set_binary_vheap_base();
         let occupied = self
             .heap
-            .region_set
+            .region
+            .owner()
             .heap_word_observation()
             .contiguous_young_words();
         let allocation = dreamvm_term::RegionSetIncomingMessageAllocation::new(
             self.heap
-                .young_limit()
+                .policy
+                .young_limit
                 .saturating_sub(occupied)
                 .saturating_sub(crate::MESSAGE_HEAP_REDZONE_WORDS),
         );
-        let commit = self.heap.region_set.install_detached_mailbox_cohort(
-            self.lease,
-            self.root_words,
-            cohort,
-            allocation,
-            base,
-        )?;
+        let commit = self
+            .heap
+            .region
+            .owner_mut()
+            .install_detached_mailbox_cohort(
+                self.lease,
+                self.root_words,
+                cohort,
+                allocation,
+                base,
+            )?;
         if let Some(rewritten) = &commit.rewritten_existing_roots {
             self.roots
-                .publish_rewritten(&self.heap.region_set, self.lease, rewritten);
+                .publish_rewritten(self.heap.region.owner(), self.lease, rewritten);
         }
-        self.heap.settle_region_set_install_report(&commit.report);
+        self.heap
+            .policy
+            .settle_region_set_install_report(&commit.report);
         *payload_slot = commit.payload_root;
         if let Some(slot) = live_label_slot.as_mut() {
             **slot = commit
@@ -1038,8 +1060,8 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
         detached: DetachedTerm,
         exported_slot: &mut ExecutionWord,
     ) -> Result<ProcessRegionFragmentInstallCommit, RegionSetFragmentInstallFailure> {
-        let base = self.heap.region_set_binary_vheap_base();
-        let commit = self.heap.region_set.install_detached_term(
+        let base = self.heap.policy.region_set_binary_vheap_base();
+        let commit = self.heap.region.owner_mut().install_detached_term(
             self.lease,
             self.root_words,
             detached,
@@ -1047,9 +1069,11 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
         )?;
         if let Some(rewritten) = &commit.rewritten_existing_roots {
             self.roots
-                .publish_rewritten(&self.heap.region_set, self.lease, rewritten);
+                .publish_rewritten(self.heap.region.owner(), self.lease, rewritten);
         }
-        self.heap.settle_region_set_install_report(&commit.report);
+        self.heap
+            .policy
+            .settle_region_set_install_report(&commit.report);
         *exported_slot = commit.exported_root;
         Ok(ProcessRegionFragmentInstallCommit {
             report: commit.report,
@@ -1073,8 +1097,8 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
         (ProcessBuiltTerm, ProcessRegionFragmentInstallCommit),
         RegionSetFragmentInstallFailure,
     > {
-        let base = self.heap.region_set_binary_vheap_base();
-        let commit = self.heap.region_set.install_detached_term(
+        let base = self.heap.policy.region_set_binary_vheap_base();
+        let commit = self.heap.region.owner_mut().install_detached_term(
             self.lease,
             self.root_words,
             detached,
@@ -1082,9 +1106,11 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
         )?;
         if let Some(rewritten) = &commit.rewritten_existing_roots {
             self.roots
-                .publish_rewritten(&self.heap.region_set, self.lease, rewritten);
+                .publish_rewritten(self.heap.region.owner(), self.lease, rewritten);
         }
-        self.heap.settle_region_set_install_report(&commit.report);
+        self.heap
+            .policy
+            .settle_region_set_install_report(&commit.report);
         Ok((
             ProcessBuiltTerm {
                 cohort_outputs: None,
@@ -1120,8 +1146,8 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
         fragment: SealedUniqueFragment,
         exported_slots: &mut [ExecutionWord],
     ) -> Result<ProcessRegionFragmentInstallCommit, RegionSetFragmentInstallFailure> {
-        let base = self.heap.region_set_binary_vheap_base();
-        let commit = self.heap.region_set.install_fragment_root_batch(
+        let base = self.heap.policy.region_set_binary_vheap_base();
+        let commit = self.heap.region.owner_mut().install_fragment_root_batch(
             self.lease,
             self.root_words,
             fragment,
@@ -1134,11 +1160,13 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
             "the RegionSet planner validates the reserved export arity before publication"
         );
         self.roots.publish_rewritten(
-            &self.heap.region_set,
+            self.heap.region.owner(),
             self.lease,
             &commit.rewritten_existing_roots,
         );
-        self.heap.settle_region_set_install_report(&commit.report);
+        self.heap
+            .policy
+            .settle_region_set_install_report(&commit.report);
         exported_slots.copy_from_slice(&commit.exported_roots);
         Ok(ProcessRegionFragmentInstallCommit {
             report: commit.report,
