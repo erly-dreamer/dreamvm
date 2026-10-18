@@ -1336,7 +1336,7 @@ async fn reverse_exit_fanout_preserves_link_then_monitor_wire_order() {
     let unrelated_watcher = ErlPid::new("server@127.0.0.1".parse().unwrap(), 90, 0, 2);
     peer.dist_monitors.insert(
         unrelated_ref.clone(),
-        unrelated,
+        unrelated.clone(),
         unrelated_watcher,
     );
 
