@@ -219,6 +219,11 @@ watermarks. A busy append with zero send timeout reports `{error, timeout}`;
 A blocked ordinary command survives a trapped exit and retries its original
 bytes when output drains. Killing its caller retires the unsent command.
 
+A finite busy-send alarm survives descriptor replacement and a later CONNECT
+with an infinite timeout. If it expires while the Port is Connecting, the
+original CONNECT reference receives `{error, timeout}`, the wrapper queue is
+cleared, and the former send reply stays pending. Borrowed donors remain open.
+
 A retained old writable event can complete CONNECT against the current
 FDOPEN descriptor. This can report `ok` even when `peername` still reports
 `enotconn`, matching OTP. Closing the wrapper discards its remaining queued

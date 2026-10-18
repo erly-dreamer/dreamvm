@@ -165,11 +165,17 @@ impl PreparedClassicSocketSend {
     }
 
     pub(crate) fn publish_callback_effects(&mut self) {
+        // Non-busy admission has no timer. Release its unused storage/notice
+        // here, outside Home loans, rather than retaining it behind payload IO.
+        let unused_timer = self.timer.take();
         let admission = self.admitted.as_mut().expect("same admitted callback");
         if std::mem::take(&mut admission.wake_terminal) {
             admission.drain.terminal = Some(Arc::clone(&self.inner.shutdown));
         }
-        std::mem::take(&mut admission.drain).finish();
+        let drain = std::mem::take(&mut admission.drain);
+        let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(unused_timer)));
+        let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drain.finish()));
+        retain_output_incidents(retired, published);
     }
 
     pub(crate) fn settle_current_reply(&self, result: Result<(), erly_symbols::Atom>) {
@@ -387,6 +393,13 @@ mod tests {
         let second_timer = inner.tcp_callback.multi_timer(later);
         let held = inner.write_half.lock().await;
         let mut first = PreparedClassicSocketSend::prepare(inner.clone(), b"one".to_vec(), false);
+        let unused = registry
+            .prepare_driver_failure_notice(owner.clone(), port.clone(), 0)
+            .unwrap();
+        first.prepare_timer(Some((
+            inner.tcp_callback.prepare_send_timer(unused).unwrap(),
+            1,
+        )));
         first.admit_caller(&mut Some(caller_notice(
             &registry,
             owner.clone(),
@@ -394,6 +407,10 @@ mod tests {
             1,
         )));
         first.publish_callback_effects();
+        assert!(
+            first.timer.is_none(),
+            "unused preparation retires before blocked payload IO"
+        );
         assert_eq!(registry.drain().len(), 1);
         {
             let mut options = inner.soft_opts.lock().unwrap();

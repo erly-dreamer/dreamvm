@@ -1164,7 +1164,10 @@ entry into the same list, and low water removes that entry. The original output
 worker retains payload and writer position without a second clock. The bank
 selects the actual popped request identity or send callback through its current
 role; current caller replacement is serialized by the original output history.
-The committed inherited-send-alarm differential awaits its actual after result.
+The original inherited-send-alarm differential qualifies current Connecting
+expiry after FDOPEN and infinity, retaining the original CONNECT reference,
+old send reply, queue-clear disposition and donor cleanup. Other shared-alarm
+combinations and timeout-close cohort revocation remain unqualified.
 
 Finite canonical requests now retain a move-only receipt to their actual
 callback-owned deadline entry. Multi entries are ordered independently of

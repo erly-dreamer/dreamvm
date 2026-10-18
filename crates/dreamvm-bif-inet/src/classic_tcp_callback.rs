@@ -65,7 +65,7 @@ impl PreparedClassicSendTimer {
     pub(crate) fn commit(mut self, milliseconds: u64) -> Option<Waker> {
         let deadline =
             Arc::new(tokio::time::Instant::now() + std::time::Duration::from_millis(milliseconds));
-        let wake = {
+        {
             let mut state = self
                 .callback
                 .state
@@ -86,8 +86,7 @@ impl PreparedClassicSendTimer {
                 reset_alarm(&mut state, Some(*deadline));
             }
             state.wake.clone()
-        };
-        wake
+        }
     }
 }
 

@@ -2325,5 +2325,10 @@ storage reservation until callback admission, so intervening request insertion
 cannot consume its slot. Low water removes the original send timer; its worker
 no longer owns an independent timeout. The bank pops one original entry before
 invoking its current-role callback, with current caller and timeout-close
-options. The committed inherited-alarm differential still requires its actual
-after result; FORCE, sendfile and owned descriptor retirement remain open.
+options. The original inherited-alarm differential qualifies a finite busy
+alarm reaching the same pending CONNECT after FDOPEN and infinity, with its
+exact original reference, pending old send reply, empty wrapper queue and
+complete donor cleanup. Timeout-close cohort revocation, other alarm/role
+combinations, FORCE, sendfile and owned descriptor retirement remain open.
+Unused timer preparation retires at the original offloan publication frontier,
+without retaining capacity or notice credits behind blocked payload IO.

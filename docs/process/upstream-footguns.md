@@ -164,20 +164,27 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   checks SO_ERROR on the current descriptor without comparing the event's
   descriptor or requiring peername to succeed. An old writable event can
   therefore complete the original CONNECT token with `ok` while peername on
-  the current descriptor still returns `enotconn`.
+  the current descriptor still returns `enotconn`. The same current-role
+  dispatch applies to the one driver alarm. CONNECT infinity leaves an earlier
+  finite busy-send alarm intact; its expiry in Connecting completes the
+  CONNECT reference with timeout instead of replying to the old send caller.
 - **Mitigation:** retain actual selected events across replacement and dispatch
   their callbacks through the current driver state. Do not reinterpret a
   successful callback by adding a peername check. A queued TCP write alone is
   not a stable unready witness: acknowledgements can make it writable before
   the remote application reads.
 - **Authority:** pinned OTP 29.0.5 `inet_drv.c`, `inet_ctl_fdopen`,
-  `tcp_inet_output`'s Connecting branch, and `tcp_inet_timeout`.
+  `tcp_inet_output`'s Connecting branch, `TCP_REQ_CONNECT`,
+  `tcp_inet_timeout`, and `add_multi_timer`.
 - **Test:** `classic_descriptor_lifecycle:connect_output/0` uses a bounded Unix
   stream write and varies only whether its peer drains it. A fresh IPv4
   CONNECT on the same Port times out with the old event unready, but returns
   `ok` with peername still `enotconn` when that old event becomes writable.
   Cleanup restores the donor before retiring the Port and checks donor
-  survival independently of queued-output flushing.
+  survival independently of queued-output flushing. The same fixture's
+  `connect_inherited_alarm/0` establishes a real busy-send alarm before FDOPEN
+  and infinite CONNECT, then checks the exact CONNECT ref, pending former
+  send ref, cleared queue and donor survival through teardown.
 
 ## Modern socket counters
 
