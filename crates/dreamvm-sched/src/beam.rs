@@ -759,6 +759,10 @@ pub type SchedulerRunValue = dreamvm_term::OwnedTerm;
 /// Runtime integrations may return its requested status to their host without
 /// terminating the embedding Rust process.
 #[derive(Debug, thiserror::Error)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "retain the original move-only interpreter error without allocating at the entry boundary"
+)]
 pub enum SchedulerEntryError {
     /// The entry or scheduler failed, retaining the original interpreter cause.
     #[error(transparent)]
