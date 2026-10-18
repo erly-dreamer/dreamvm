@@ -760,6 +760,12 @@ enum PreparedFramePhase {
 #[derive(Debug)]
 pub(crate) struct PreparedFrameOwner;
 
+struct PreparedTraceControl {
+    offset: usize,
+    plain_opcode: u8,
+    altact: bool,
+}
+
 /// A complete length-prefixed distribution frame held as retained segments.
 ///
 /// The control prefix is small and owned by this value. The preencoded token
@@ -772,6 +778,7 @@ pub struct PreparedDistFrame {
     prefix: Vec<u8>,
     control_tail: Option<PreencodedEtfTerm>,
     trace_token: Option<PreencodedEtfTerm>,
+    trace_control: Option<PreparedTraceControl>,
     payload_version: bool,
     message: Option<PreencodedEtfTerm>,
     phase: PreparedFramePhase,
@@ -801,6 +808,42 @@ impl fmt::Debug for PreparedDistFrame {
 impl PreparedDistFrame {
     pub(crate) fn belongs_to(&self, owner: &Arc<PreparedFrameOwner>) -> bool {
         Arc::ptr_eq(&self.owner, owner)
+    }
+
+    /// Remove an obsolete sequence token before any frame bytes are written.
+    ///
+    /// The original encoded control tail and payload remain in this frame.
+    /// No encoding or caller publication hook is repeated. The returned token
+    /// retains its original encoded byte owners for caller-controlled retirement.
+    /// Returns `None` without mutation when the frame has no token or writing
+    /// has already consumed any prefix byte.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the private frame factory's control shape or validated frame
+    /// width is inconsistent. Callers cannot construct either invariant.
+    pub fn take_trace_token_before_write(&mut self) -> Option<PreencodedEtfTerm> {
+        if self.phase != PreparedFramePhase::Prefix
+            || self.chunk_offset != 0
+            || self.chunk_index != 0
+        {
+            return None;
+        }
+        let token = self.trace_token.take()?;
+        let control = self
+            .trace_control
+            .take()
+            .expect("a traced frame retains its factory control shape");
+        self.prefix[control.offset + 1] -= 1;
+        self.prefix[control.offset + 3] = control.plain_opcode;
+        if control.altact {
+            self.prefix[control.offset + 5] &= !0x02;
+        }
+        self.remaining -= token.len();
+        let body_len = u32::try_from(self.remaining - 4)
+            .expect("removing a term preserves the validated frame width");
+        self.prefix[..4].copy_from_slice(&body_len.to_be_bytes());
+        Some(token)
     }
 
     /// Total bytes that have not yet been written.
@@ -1113,7 +1156,7 @@ pub(crate) fn prepare_dist_send(
     } else {
         prefix.extend_from_slice(&[TAG_PASSTHROUGH, ETF_VERSION]);
     }
-    write_control_prefix(flags, &send, &mut prefix);
+    let control = write_control_prefix(flags, &send, &mut prefix);
     debug_assert_eq!(prefix.len(), prefix_len);
 
     let remaining = 4 + body_len as usize;
@@ -1121,6 +1164,7 @@ pub(crate) fn prepare_dist_send(
         owner,
         prefix,
         control_tail: None,
+        trace_control: send.trace_token.as_ref().map(|_| control),
         trace_token: send.trace_token,
         payload_version: !has_dist_header,
         message: Some(send.message),
@@ -1192,6 +1236,11 @@ pub(crate) fn prepare_dist_spawn_request(
         owner,
         prefix,
         control_tail: Some(request.options),
+        trace_control: request.trace_token.as_ref().map(|_| PreparedTraceControl {
+            offset: 4 + dist_prefix_len,
+            plain_opcode: 29,
+            altact: false,
+        }),
         trace_token: request.trace_token,
         payload_version: !has_dist_header,
         message: Some(request.arguments),
@@ -1252,6 +1301,11 @@ pub(crate) fn prepare_dist_spawn_reply(
         owner,
         prefix,
         control_tail: None,
+        trace_control: reply.trace_token.as_ref().map(|_| PreparedTraceControl {
+            offset: 4 + dist_prefix_len,
+            plain_opcode: 31,
+            altact: false,
+        }),
         trace_token: reply.trace_token,
         payload_version: false,
         message: None,
@@ -1383,7 +1437,12 @@ fn control_prefix_len_parts(
     }
 }
 
-fn write_control_prefix(flags: DFlags, send: &PreparedDistSend, out: &mut Vec<u8>) {
+fn write_control_prefix(
+    flags: DFlags,
+    send: &PreparedDistSend,
+    out: &mut Vec<u8>,
+) -> PreparedTraceControl {
+    let offset = out.len();
     let traced = send.trace_token.is_some();
     let uses_altact = flags.contains(DFlag::AltactSig)
         && match &send.target {
@@ -1399,7 +1458,7 @@ fn write_control_prefix(flags: DFlags, send: &PreparedDistSend, out: &mut Vec<u8
         (_, false, false) => 3,
     };
     out.extend_from_slice(&[TAG_SMALL_TUPLE_EXT, arity, TAG_SMALL_INTEGER_EXT]);
-    match &send.target {
+    let plain_opcode = match &send.target {
         PreparedDistSendTarget::Pid {
             pid: to,
             priority: true,
@@ -1409,6 +1468,7 @@ fn write_control_prefix(flags: DFlags, send: &PreparedDistSend, out: &mut Vec<u8
             out.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, signal_flags]);
             write_pid(&send.from, out);
             write_pid(to, out);
+            37
         }
         PreparedDistSendTarget::RegName {
             name,
@@ -1419,6 +1479,7 @@ fn write_control_prefix(flags: DFlags, send: &PreparedDistSend, out: &mut Vec<u8
             out.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, signal_flags]);
             write_pid(&send.from, out);
             write_atom(name, out);
+            37
         }
         PreparedDistSendTarget::Pid {
             pid: to,
@@ -1427,6 +1488,7 @@ fn write_control_prefix(flags: DFlags, send: &PreparedDistSend, out: &mut Vec<u8
             out.push(if traced { 23 } else { 22 });
             write_pid(&send.from, out);
             write_pid(to, out);
+            22
         }
         PreparedDistSendTarget::Pid {
             pid: to,
@@ -1435,12 +1497,14 @@ fn write_control_prefix(flags: DFlags, send: &PreparedDistSend, out: &mut Vec<u8
             out.push(if traced { 12 } else { 2 });
             out.extend_from_slice(&[TAG_SMALL_ATOM_UTF8_EXT, 0]);
             write_pid(to, out);
+            2
         }
         PreparedDistSendTarget::RegName { name, priority: _ } => {
             out.push(if traced { 16 } else { 6 });
             write_pid(&send.from, out);
             out.extend_from_slice(&[TAG_SMALL_ATOM_UTF8_EXT, 0]);
             write_atom(name, out);
+            6
         }
         PreparedDistSendTarget::Alias { alias, priority } if flags.contains(DFlag::AltactSig) => {
             out.push(37);
@@ -1454,12 +1518,19 @@ fn write_control_prefix(flags: DFlags, send: &PreparedDistSend, out: &mut Vec<u8
             out.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, signal_flags]);
             write_pid(&send.from, out);
             write_ref(alias, out);
+            37
         }
         PreparedDistSendTarget::Alias { alias, .. } => {
             out.push(if traced { 34 } else { 33 });
             write_pid(&send.from, out);
             write_ref(alias, out);
+            33
         }
+    };
+    PreparedTraceControl {
+        offset,
+        plain_opcode,
+        altact: uses_altact,
     }
 }
 

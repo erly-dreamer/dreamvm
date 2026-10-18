@@ -63,6 +63,10 @@ public surface and the OTP-source-cited subset each item maps to.
   paths.
 - Prepared framing for runtimes that already own bounded ETF output.
   `PreencodedEtfTerm` retains version-free chunks.
+  Before any byte is written, the prepared frame can return an obsolete
+  sequence-token segment and patch its factory-owned plain control shape.
+  Original encoded options and payload segments stay in place, so callers
+  retain their exact residual publication-hook debt without re-encoding.
   Its selected immutable-segment constructor can retain a caller-owned byte
   window through a protocol-local erased source, without a term dependency or
   byte copy. Source-seat admission is fallible before ownership transfer;

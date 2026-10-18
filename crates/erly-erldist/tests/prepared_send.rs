@@ -872,3 +872,147 @@ fn borrowed_spawn_options_preserve_order_unknown_graphs_and_improper_heads() {
         Term::Atom(Atom::known("not_a_list"))
     );
 }
+
+#[test]
+fn removing_unwritten_trace_token_preserves_exact_plain_frames_and_segments() {
+    let node = Atom::known("sender@host");
+    let from = pid(&node, 7);
+    let child = pid(&node, 9);
+    let reference = Ref::new(node, 1, &[41, 42]).expect("request ref");
+    let token = Term::Tuple(vec![Term::SmallInteger(3), Term::SmallInteger(37)]);
+    let payload = Term::Binary(vec![0xab; 4097]);
+    let options = Term::List {
+        elements: vec![Term::Atom(Atom::known("link"))],
+        tail: Box::new(Term::Nil),
+    };
+    for header in [false, true] {
+        for sender_flag in [false, true] {
+            for altact in [false, true] {
+                let mut flags = DFlags::default()
+                    .set(DFlag::Spawn)
+                    .set(DFlag::Alias)
+                    .clear(DFlag::DistHdrAtomCache)
+                    .clear(DFlag::Fragments)
+                    .clear(DFlag::SendSender)
+                    .clear(DFlag::AltactSig);
+                if header {
+                    flags = flags.set(DFlag::DistHdrAtomCache);
+                }
+                if sender_flag {
+                    flags = flags.set(DFlag::SendSender);
+                }
+                if altact {
+                    flags = flags.set(DFlag::AltactSig);
+                }
+                let connection = Connection::establish(flags, 1, 1);
+                let mut pairs = Vec::new();
+                for priority in [false, true] {
+                    for target in [
+                        PreparedDistSendTarget::Pid {
+                            pid: child.clone(),
+                            priority,
+                        },
+                        PreparedDistSendTarget::RegName {
+                            name: Atom::known("server"),
+                            priority,
+                        },
+                        PreparedDistSendTarget::Alias {
+                            alias: reference.clone(),
+                            priority,
+                        },
+                    ] {
+                        let frame = |traced: bool| {
+                            connection
+                                .prepare_preencoded_send(PreparedDistSend::new(
+                                    from.clone(),
+                                    target.clone(),
+                                    traced.then(|| preencoded(&token, Some(2))),
+                                    preencoded(&payload, Some(17)),
+                                ))
+                                .expect("original prepared send")
+                        };
+                        pairs.push((frame(false), frame(true)));
+                    }
+                }
+                let request = |traced: bool| {
+                    let request = PreparedDistSpawnRequest::new(
+                        reference.clone(),
+                        from.clone(),
+                        from.clone(),
+                        Atom::known("worker"),
+                        Atom::known("start"),
+                        1,
+                        preencoded(&options, Some(3)),
+                        preencoded(&payload, Some(17)),
+                    );
+                    connection
+                        .prepare_preencoded_spawn_request(if traced {
+                            request.with_trace_token(preencoded(&token, Some(2)))
+                        } else {
+                            request
+                        })
+                        .expect("original request")
+                };
+                pairs.push((request(false), request(true)));
+                let reply = |traced: bool| {
+                    let reply = PreparedDistSpawnReply::new(
+                        reference.clone(),
+                        from.clone(),
+                        SpawnReplyFlags::from_raw(3),
+                        SpawnResult::Spawned(child.clone()),
+                    );
+                    connection
+                        .prepare_preencoded_spawn_reply(if traced {
+                            reply.with_trace_token(preencoded(&token, Some(2)))
+                        } else {
+                            reply
+                        })
+                        .expect("original reply")
+                };
+                pairs.push((reply(false), reply(true)));
+                for (plain, mut traced) in pairs {
+                    let originals = traced
+                        .chunks()
+                        .map(|part| (part.as_ptr(), part.len()))
+                        .collect::<Vec<_>>();
+                    let removed = traced
+                        .take_trace_token_before_write()
+                        .expect("the original unwritten token is returned");
+                    assert_eq!(frame_bytes(&traced), frame_bytes(&plain));
+                    for part in traced.chunks() {
+                        assert!(
+                            originals.contains(&(part.as_ptr(), part.len())),
+                            "non-token segments keep their exact original byte owners"
+                        );
+                    }
+                    assert!(traced.take_trace_token_before_write().is_none());
+                    drop(removed);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn trace_token_removal_refuses_after_any_prefix_byte_is_written() {
+    let node = Atom::known("sender@host");
+    let from = pid(&node, 7);
+    let connection = Connection::establish(DFlags::default(), 1, 1);
+    let mut frame = connection
+        .prepare_preencoded_send(PreparedDistSend::new(
+            from.clone(),
+            PreparedDistSendTarget::Pid {
+                pid: from,
+                priority: false,
+            },
+            Some(preencoded(&Term::SmallInteger(37), None)),
+            preencoded(&Term::Nil, None),
+        ))
+        .expect("original traced send");
+    frame.advance_front(1);
+    let original = frame_bytes(&frame);
+    let remaining = frame.remaining_len();
+    assert!(frame.take_trace_token_before_write().is_none());
+    assert_eq!(frame_bytes(&frame), original);
+    assert_eq!(frame.remaining_len(), remaining);
+}
