@@ -613,6 +613,22 @@ fn activate_disk_module(
         .expect("activate exact module owner")
 }
 
+/// Load the pinned `erlang` wrapper, as every booted VM has it.
+///
+/// A dynamic `apply(erlang, apply, [Fun, Args])`, which a nested apply/3 flattens
+/// to, enters the real wrapper rather than an interpreter intercept, so a bare
+/// scheduler running one needs the module present.
+fn activate_pinned_erlang_wrapper(sched: &mut Scheduler) {
+    let repr = dreamvm_loader::parse_beam(
+        dreamvm_test_fixtures::otp_fixture_bytes("erlang").expect("pinned erlang wrapper"),
+    )
+    .expect("parse the pinned erlang wrapper");
+    let wrapper: DreamModule = lower(&repr, &fixture_bif_table()).expect("lower the wrapper");
+    sched
+        .activate_portable_module(std::sync::Arc::new(wrapper))
+        .expect("activate the pinned erlang wrapper");
+}
+
 fn assert_apply2_route(
     owner: &dreamvm_code_server::ActivatedExecutionModule,
     tail: bool,
@@ -1238,6 +1254,7 @@ fn nested_apply_3_callable_purge_restores_all_outer_inputs_on_beam_stack() {
 
     let mut sched =
         Scheduler::new(AtomTable::default(), fixture_bif_table()).expect("qualified test VM clock");
+    activate_pinned_erlang_wrapper(&mut sched);
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     let old = activate_disk_module(&mut sched, &dir, "d1b_apply3_purge_source");
     let make = sched.atom_table().intern("make").expect("intern make");
