@@ -202,6 +202,9 @@ depend on an application crate above it.
 and atom-table failures. Unknown module and function errors retain the supplied
 name and arity. `SchedulerError` is reserved for failures in the low-level
 run-to-completion scheduler path that are not BEAM exceptions.
+`HaltRequested(i32)` preserves an actual node halt through the scoped execution
+thread as a typed result. It does not exit the embedding Rust host, and numeric
+process-exit or node-termination reasons are not interpreted as halt statuses.
 
 User-supplied module and function names may fail with an atom-table error when
 the VM limit is reached or a name exceeds the BEAM atom length limit. These are

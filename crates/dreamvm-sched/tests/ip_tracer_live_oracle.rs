@@ -148,9 +148,7 @@ fn send_trace_streams_to_ip_tracer_client() {
         match scheduler.run_one() {
             RunResult::Exception(pid, error) if pid == worker => {
                 let detail = match &error {
-                    dreamvm_sched::SchedulerEntryError::Interpreter(
-                        dreamvm_interp::InterpError::OwnedUncaughtException(exception),
-                    ) => format!(
+                    dreamvm_interp::InterpError::OwnedUncaughtException(exception) => format!(
                         "reason={} stack={}",
                         owned_shape(exception.reason()),
                         owned_shape(exception.stacktrace())

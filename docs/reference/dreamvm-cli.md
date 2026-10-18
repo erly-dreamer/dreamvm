@@ -99,8 +99,14 @@ $ dreamvm run --pa _build/prod/lib/my_app/ebin my_app main/0
 `run` is intended for a bounded call. Use `daemon` when the application needs
 a persistent node or OTP application lifecycle.
 
+If the called function calls `erlang:halt/0` or `erlang:halt/1`, `run` exits
+with the requested status instead of printing a return value. For example,
+`halt(0)` exits successfully and `halt(17)` exits with status 17. Output written
+before the halt is preserved.
+
 If the called function raises an exception, `run` prints its class, Erlang
-reason, and stacktrace to stderr and exits with status 1.
+reason, and stacktrace to stderr and exits with status 1. An ordinary
+`exit(17)` is an exception, not a request to exit the host with status 17.
 
 ## Start a node
 

@@ -260,7 +260,8 @@ pub enum VmError {
 }
 
 // Only detached terminal values cross the scoped execution-thread boundary.
-// Interpreter control requests remain on their owning worker.
+// Interpreter control requests remain on their owning worker; a completed
+// node halt crosses only as its requested scalar status.
 enum EntryThreadError {
     Load(dreamvm_loader::LoaderError),
     Ir(dreamvm_ir::IrError),
@@ -959,6 +960,8 @@ impl Vm {
     /// - [`VmError::UnknownFunction`]: module exists but exports no function
     ///   matching `(function, args.len())`.
     /// - [`VmError::CallError`]: uncaught exception or interpreter fault.
+    /// - [`VmError::HaltRequested`]: the node requested termination; the
+    ///   embedding Rust host remains alive.
     /// - [`VmError::DirectSpawn`]: an argument could not be imported into the
     ///   unpublished entry process.
     ///
@@ -982,6 +985,8 @@ impl Vm {
     /// - [`VmError::UnknownModule`]: no module with the given name loaded.
     /// - [`VmError::UnknownFunction`]: module exists but no matching export.
     /// - [`VmError::CallError`]: uncaught exception in the entry process.
+    /// - [`VmError::HaltRequested`]: the node requested termination; the
+    ///   embedding Rust host remains alive.
     /// - [`VmError::DirectSpawn`]: argument storage or direct admission failed
     ///   before the entry process became visible.
     /// - [`VmError::SchedulerError`]: the pool drained without the entry
@@ -1037,7 +1042,9 @@ impl Vm {
     ///
     /// Returns [`VmError::UnknownModule`] or [`VmError::UnknownFunction`] for
     /// an absent entry, [`VmError::DirectSpawn`] for invalid or oversized input
-    /// and failed admission, or [`VmError::CallError`] for an uncaught exception.
+    /// and failed admission, [`VmError::CallError`] for an uncaught exception,
+    /// or [`VmError::HaltRequested`] with the requested node termination status.
+    /// The embedding Rust host remains alive.
     pub fn run_scheduled_etf(
         &self,
         module: &str,

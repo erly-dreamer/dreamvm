@@ -53,6 +53,7 @@ macro_rules! fixture_table {
 static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "port_driver_callbacks_probe",
     "classic_descriptor_lifecycle",
+    "standalone_entry_status",
     "bif0_dispatch_perf",
     // Back-to-back remote signals in one slice, for the outbound-order tests.
     // Source: sources/dist_signal_order.erl.

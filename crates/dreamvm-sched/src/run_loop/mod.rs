@@ -12502,7 +12502,7 @@ impl Scheduler {
     /// Returns [`crate::SchedulerEntryError::Interpreter`] with the original
     /// `InterpError` when `entry_pid` itself
     /// raises an uncaught exception (`RunResult::Exception` for `entry_pid`).
-    /// Returns `InterpError::Exception` wrapping an exit-class
+    /// Returns a wrapped `InterpError::OwnedExit` carrying the
     /// `{application_terminated, App, Reason}` term when the node goes down
     /// (a permanent/transient application's master died) while this call is
     /// still driving. Returns [`crate::SchedulerEntryError::HaltRequested`]

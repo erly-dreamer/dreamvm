@@ -1085,6 +1085,12 @@ list arity, original heap limits, complete parked-parent roots, bridge argument
 projection and independent source-role retirement remain one consumer. A
 prepared request contains no borrowed Rust value or execution permission.
 
+A scheduled entry returns its original value or `SchedulerEntryError`.
+`Interpreter` retains the actual interpreter error, including node-termination
+reasons. `HaltRequested(i32)` preserves the node's requested status without
+turning it into a process-exit term or exiting the Rust host. There is one
+entry drive loop; runtime integrations choose how to expose that status.
+
 ## Ownership boundaries
 
 One `Scheduler` owns mutable state that may only be touched by its scheduler

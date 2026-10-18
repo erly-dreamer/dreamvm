@@ -129,6 +129,11 @@ surface; the command-line guide explains ordinary use, and the
 [`dream.toml` reference](../reference/dream-toml-schema.md) documents persistent
 configuration.
 
+A standalone `run` entry preserves an explicit node halt status through the
+facade's scoped execution thread and uses the same OS-status mapping as the
+`erl` launcher. It emits no returned value or scheduler-fault diagnostic for a
+halt. Ordinary numeric process exits remain exceptions, not requested statuses.
+
 ## Ownership boundaries
 
 This crate owns:
