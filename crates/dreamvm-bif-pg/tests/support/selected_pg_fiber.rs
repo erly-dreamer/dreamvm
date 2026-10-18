@@ -93,8 +93,34 @@ pub fn run(batch_size: usize, cycles: usize) -> Summary {
     // the host task to finish registering its initial scope. Complete a real
     // read first so Fiber::pg_monitor cannot race that asynchronous startup.
     let ready_group = Atom::known("tail_cursor_host_ready");
+    let ready_host = pg_host.clone();
+    let ready_read = runtime.spawn(async move {
+        ready_host
+            .get_members(erly_etf::Term::Atom(ready_group))
+            .await
+    });
+    for _ in 0..MAX_SCHEDULER_SLOTS {
+        if ready_read.is_finished() {
+            break;
+        }
+        match scheduler.run_one() {
+            RunResult::NodeTerminated(reason) => {
+                panic!("PG consumer VM terminated during host startup: {reason:?}");
+            }
+            RunResult::HaltRequested(code) => {
+                panic!("PG consumer VM halted during host startup: {code}");
+            }
+            _ => {}
+        }
+        runtime.block_on(tokio::task::yield_now());
+    }
+    assert!(
+        ready_read.is_finished(),
+        "the real PG host readiness read completes within the bounded scheduler loop",
+    );
     assert!(runtime
-        .block_on(pg_host.get_members(erly_etf::Term::Atom(ready_group)))
+        .block_on(ready_read)
+        .expect("the PG host readiness task completes")
         .expect("the PG host accepts its readiness read")
         .is_empty());
 
