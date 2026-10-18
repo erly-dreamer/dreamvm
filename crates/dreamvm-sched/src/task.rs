@@ -1919,7 +1919,7 @@ impl PendingResidentSend {
         Self::NativeUnprepared {
             target: PendingResidentSendTarget::RemoteRegistered {
                 name: dreamvm_term::AtomIndex::pack(name, 0, 0),
-                node: dreamvm_term::AtomIndex::pack(node.as_atom().clone(), 0, 0),
+                node: dreamvm_term::AtomIndex::pack(node.into(), 0, 0),
                 reply_ref: None,
             },
             source: PendingNativeResidentSendSource::Encode(recipe),
