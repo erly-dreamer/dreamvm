@@ -1095,7 +1095,7 @@ impl RegionSetOwner {
         existing_roots: Box<[ExecutionWord]>,
         transits: Vec<FragmentHeapCopyTransit>,
         expected_exported_roots: usize,
-        incoming_message_allocation: Option<RegionSetIncomingMessageAllocation>,
+        incoming_message_copy: Option<IncomingOwnedMessageCopy>,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         import_faults: &OwnedTermImportBatchFaultSelector,
     ) -> Result<MultiFragmentHeapCopySuccess, MultiFragmentHeapCopyFailure> {
@@ -1105,7 +1105,7 @@ impl RegionSetOwner {
             transits,
             MultiFragmentOutputPlan::ExportSelectedRoots {
                 expected: expected_exported_roots,
-                incoming_message_allocation,
+                incoming_message_copy,
             },
             binary_vheap_base,
             import_faults,
@@ -1999,10 +1999,12 @@ impl RegionSetOwner {
                 {
                     return Err(FragmentHeapCopyRejection::InvalidReference);
                 }
-                for field in fields.iter().copied() {
-                    words.push(ObjectStorageWord::execution(fragment_term_word(
+                for (field_index, field) in fields.iter().copied().enumerate() {
+                    words.push(ObjectStorageWord::execution(fragment_message_field_word(
                         fragment,
                         plan,
+                        object_ordinal,
+                        field_index,
                         field,
                         source.base,
                         &source.direct,
@@ -2020,12 +2022,7 @@ impl RegionSetOwner {
                     .objects()
                     .get(*index)
                     .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
-                exported_roots.push(fragment_root_word(
-                    plan,
-                    object.root,
-                    source.base,
-                    &source.direct,
-                )?);
+                exported_roots.push(fragment_object_word(object, source.base, &source.direct)?);
                 copy_faults.check(FragmentHeapCopyFaultPoint::AfterExportedRoot(
                     exported_roots.len(),
                 ))?;
@@ -2141,8 +2138,16 @@ impl RegionSetOwner {
         let mut next_direct = source.descriptor.young_len;
         let mut next_descriptor = source.descriptor.cold_len;
         let mut exported_root_count = 0usize;
+        let incoming_message_copy = match output_plan {
+            MultiFragmentOutputPlan::ExportSelectedRoots {
+                incoming_message_copy,
+                ..
+            } => *incoming_message_copy,
+            _ => None,
+        };
+        let mut message_copy_complete = true;
         for (source_index, fragment) in fragments.iter().enumerate() {
-            let plan = FragmentCopyPlan::prepare_qualified(
+            let mut plan = FragmentCopyPlan::prepare_qualified(
                 fragment,
                 next_direct,
                 next_descriptor,
@@ -2152,6 +2157,13 @@ impl RegionSetOwner {
                 fragment.module_literal_hamt_states().is_some(),
                 Some((&fragments[..source_index], &plans)),
             )?;
+            if let Some(message) = incoming_message_copy {
+                let payload_root = message
+                    .payload
+                    .and_then(|(source, root)| (source == source_index).then_some(root));
+                message_copy_complete &=
+                    plan.expand_direct_message_occurrences(fragment, next_direct, payload_root)?;
+            }
             imported_allocation_words = imported_allocation_words
                 .checked_add(plan.imported_allocation_words)
                 .ok_or(FragmentHeapCopyRejection::Capacity)?;
@@ -2230,9 +2242,9 @@ impl RegionSetOwner {
         };
         let incoming_message_allocation = match output_plan {
             MultiFragmentOutputPlan::ExportSelectedRoots {
-                incoming_message_allocation,
+                incoming_message_copy,
                 ..
-            } => *incoming_message_allocation,
+            } => incoming_message_copy.and_then(|message| message.allocation),
             MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } => {
                 plan.incoming_message_allocation
             }
@@ -2240,9 +2252,13 @@ impl RegionSetOwner {
         };
         let new_placement =
             incoming_message_allocation.map_or(HeapObjectPlacement::Heap, |allocation| {
-                let imported = plans.iter().try_fold(0_usize, |words, plan| {
-                    words.checked_add(plan.direct_message_copy_words()?)
-                });
+                let imported = message_copy_complete
+                    .then(|| {
+                        plans.iter().try_fold(0_usize, |words, plan| {
+                            words.checked_add(plan.direct_message_copy_words()?)
+                        })
+                    })
+                    .flatten();
                 let complete = match output_plan {
                     MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } => imported
                         .and_then(|words| words.checked_add(plan.direct_message_copy_words()?)),
@@ -2349,7 +2365,7 @@ impl RegionSetOwner {
                             .get(*root)
                             .and_then(|index| imported.objects().get(*index))
                             .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
-                        fragment_root_word(imported, object.root, source.base, &source.direct)?
+                        fragment_object_word(object, source.base, &source.direct)?
                     }
                 };
                 imported_roots.push(word);
@@ -2717,12 +2733,7 @@ impl RegionSetOwner {
                 // is unchanged; the added object has no children or leases.
                 for index in plans[0].exported() {
                     let object = &plans[0].objects()[*index];
-                    exported_roots.push(fragment_root_word(
-                        &plans[0],
-                        object.root,
-                        source.base,
-                        &source.direct,
-                    )?);
+                    exported_roots.push(fragment_object_word(object, source.base, &source.direct)?);
                     copy_faults.check(FragmentHeapCopyFaultPoint::AfterExportedRoot(
                         exported_roots.len(),
                     ))?;
@@ -2889,7 +2900,7 @@ impl RegionSetOwner {
                                 .get(*root)
                                 .and_then(|object| plan.objects().get(*object))
                                 .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
-                            fragment_root_word(plan, object.root, draft.base(), &direct)
+                            fragment_object_word(object, draft.base(), &direct)
                         }
                     }?;
                     literal_roots.push(word);

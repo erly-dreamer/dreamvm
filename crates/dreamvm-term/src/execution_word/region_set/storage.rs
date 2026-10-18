@@ -151,7 +151,7 @@ use super::{
 use self::fragment_copy::{
     FragmentCopyPlacement, FragmentCopyPlan, FragmentHeapCopyFaultPoint,
     FragmentHeapCopyFaultSelector, FragmentHeapCopyRejection, LiteralResidentCoordinate,
-    PreparedFragmentDescriptor, PreparedFragmentFlatMap,
+    PlannedFragmentObject, PreparedFragmentDescriptor, PreparedFragmentFlatMap,
 };
 #[cfg(test)]
 use self::fragment_copy::{FragmentCopyPlanningReport, ModuleLiteralHamtPlanningReport};
@@ -160,13 +160,14 @@ use super::super::fragment_lifecycle::{
     DetachedInlineTerm, DetachedModuleLiteralOrigin, DetachedTerm, DetachedTermStorage,
     FragmentHeapCopyAdmissionFailure, FragmentHeapCopyAdmissionRejection, FragmentHeapCopySource,
     FragmentHeapCopyTransferFailure, FragmentHeapCopyTransferRejection, FragmentHeapCopyTransit,
-    ModuleLiteralSourceOrigin, OwnedTerm, OwnedTermImportBatchPreparationRejection,
-    OwnedTermStorage, PreparedOwnedTerm, PreparedOwnedTermCohort, PreparedOwnedTermCohortRole,
-    PreparedOwnedTermImportBatch, PreparedOwnedTermImportRole, PreparedOwnedTermStorage,
-    PreparedSharedModuleLiteralImport, PreparedSharedOwnedTermCohort,
-    PreparedSharedOwnedTermImport, RegionSetDetachBinaryManifestEntry, SealedUniqueFragment,
-    SelectedUniqueFragmentRoot, SelectedUniqueFragmentRootBatch, SharedFragmentRoot,
-    SharedRootPublicationRejection, UniqueFragmentTransferRejection,
+    IncomingOwnedMessageCopy, ModuleLiteralSourceOrigin, OwnedTerm,
+    OwnedTermImportBatchPreparationRejection, OwnedTermStorage, PreparedOwnedTerm,
+    PreparedOwnedTermCohort, PreparedOwnedTermCohortRole, PreparedOwnedTermImportBatch,
+    PreparedOwnedTermImportRole, PreparedOwnedTermStorage, PreparedSharedModuleLiteralImport,
+    PreparedSharedOwnedTermCohort, PreparedSharedOwnedTermImport,
+    RegionSetDetachBinaryManifestEntry, SealedUniqueFragment, SelectedUniqueFragmentRoot,
+    SelectedUniqueFragmentRootBatch, SharedFragmentRoot, SharedRootPublicationRejection,
+    UniqueFragmentTransferRejection,
 };
 #[cfg(test)]
 use super::super::fragment_lifecycle::{
@@ -6485,7 +6486,7 @@ struct MultiFragmentHeapCopyFailure {
 enum MultiFragmentOutputPlan {
     ExportSelectedRoots {
         expected: usize,
-        incoming_message_allocation: Option<RegionSetIncomingMessageAllocation>,
+        incoming_message_copy: Option<IncomingOwnedMessageCopy>,
     },
     ImportedTermBuild {
         roles: Box<[PreparedImportedTermBuildRole]>,
@@ -7667,7 +7668,7 @@ impl<'owner> LiveB5Source<'owner> {
                     ResidentLiteralOrigin {
                         origin: origin.clone(),
                         source_root,
-                        word: fragment_root_word(plan, object.root, destination_base, destination)?,
+                        word: fragment_object_word(object, destination_base, destination)?,
                     },
                 );
             }
@@ -7718,7 +7719,7 @@ impl<'owner> LiveB5Source<'owner> {
                 }
                 rows.try_reserve(1)
                     .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                let word = fragment_root_word(plan, object.root, self.base, &self.direct)?;
+                let word = fragment_object_word(object, self.base, &self.direct)?;
                 let insertion = rows.partition_point(|(_, entry)| {
                     charge(128);
                     entry
@@ -18259,9 +18260,11 @@ fn initialize_fragment_copy_objects(
                                 .ok_or(FragmentHeapCopyRejection::Capacity)?,
                         ))?;
                         for (offset, field) in fields.iter().enumerate() {
-                            let word = fragment_term_word(
+                            let word = fragment_message_field_word(
                                 fragment,
                                 plan,
+                                object_index,
+                                offset,
                                 *field,
                                 draft.base(),
                                 destination,
@@ -18285,9 +18288,11 @@ fn initialize_fragment_copy_objects(
                     }
                     DirectKind::Cons => {
                         for (offset, field) in fields.iter().enumerate() {
-                            let word = fragment_term_word(
+                            let word = fragment_message_field_word(
                                 fragment,
                                 plan,
+                                object_index,
+                                offset,
                                 *field,
                                 draft.base(),
                                 destination,
@@ -18587,6 +18592,27 @@ fn initialize_multi_fragment_starts(
     Ok(())
 }
 
+fn fragment_message_field_word(
+    fragment: &FragmentHeapCopySource,
+    plan: &FragmentCopyPlan,
+    object: usize,
+    field_index: usize,
+    field: FragmentStorageWord,
+    destination_base: NonNull<u8>,
+    destination: &DirectLayout,
+) -> Result<ExecutionWord, FragmentHeapCopyRejection> {
+    if let Some(child) = plan.message_child(object, field_index)? {
+        return fragment_object_word(
+            plan.objects()
+                .get(child)
+                .ok_or(FragmentHeapCopyRejection::InvalidReference)?,
+            destination_base,
+            destination,
+        );
+    }
+    fragment_term_word(fragment, plan, field, destination_base, destination)
+}
+
 fn fragment_term_word(
     fragment: &FragmentHeapCopySource,
     plan: &FragmentCopyPlan,
@@ -18619,7 +18645,34 @@ fn fragment_root_word(
     destination_base: NonNull<u8>,
     destination: &DirectLayout,
 ) -> Result<ExecutionWord, FragmentHeapCopyRejection> {
-    if let Some(coordinate) = plan.reused_coordinate(root)? {
+    fragment_placed_word(
+        plan.reused_coordinate(root)?,
+        plan.placement(root)?,
+        destination_base,
+        destination,
+    )
+}
+
+fn fragment_object_word(
+    object: &PlannedFragmentObject,
+    destination_base: NonNull<u8>,
+    destination: &DirectLayout,
+) -> Result<ExecutionWord, FragmentHeapCopyRejection> {
+    fragment_placed_word(
+        object.reused,
+        object.placement,
+        destination_base,
+        destination,
+    )
+}
+
+fn fragment_placed_word(
+    reused: Option<LiteralResidentCoordinate>,
+    placement: FragmentCopyPlacement,
+    destination_base: NonNull<u8>,
+    destination: &DirectLayout,
+) -> Result<ExecutionWord, FragmentHeapCopyRejection> {
+    if let Some(coordinate) = reused {
         return match coordinate {
             LiteralResidentCoordinate::Direct { space, index, kind } => {
                 let pointer =
@@ -18634,7 +18687,7 @@ fn fragment_root_word(
             }
         };
     }
-    match plan.placement(root)? {
+    match placement {
         FragmentCopyPlacement::Direct { index, kind } => {
             let pointer = destination_direct_pointer(
                 destination_base,
@@ -18689,12 +18742,7 @@ fn append_fragment_copy_roots(
             .objects()
             .get(*index)
             .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
-        roots.push(fragment_root_word(
-            plan,
-            object.root,
-            draft.base(),
-            destination,
-        )?);
+        roots.push(fragment_object_word(object, draft.base(), destination)?);
         copy_faults.check(FragmentHeapCopyFaultPoint::AfterExportedRoot(roots.len()))?;
     }
     Ok(())
@@ -18718,7 +18766,7 @@ fn persistent_map_pair_build_root_word(
                 .get(*root)
                 .and_then(|object| plan.objects().get(*object))
                 .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
-            fragment_root_word(plan, object.root, draft.base(), destination)
+            fragment_object_word(object, draft.base(), destination)
         }
         PersistentMapPairBuildRoot::NestedStore { descriptor } => {
             let zero_based = first_nested_descriptor

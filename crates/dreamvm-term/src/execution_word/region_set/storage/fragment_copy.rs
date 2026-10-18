@@ -619,10 +619,45 @@ impl PreparedFragmentDescriptor {
     }
 }
 
+struct FragmentMessageOccurrences {
+    first_fields: PlanBox<usize>,
+    children: PlanBox<Option<usize>>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FragmentMessageExtent {
+    objects: usize,
+    fields: usize,
+    words: usize,
+}
+
+impl FragmentMessageExtent {
+    fn checked_add(self, other: Self) -> Result<Self, FragmentHeapCopyRejection> {
+        Ok(Self {
+            objects: self
+                .objects
+                .checked_add(other.objects)
+                .ok_or(FragmentHeapCopyRejection::Capacity)?,
+            fields: self
+                .fields
+                .checked_add(other.fields)
+                .ok_or(FragmentHeapCopyRejection::Capacity)?,
+            words: self
+                .words
+                .checked_add(other.words)
+                .filter(|words| {
+                    u64::try_from(*words).is_ok_and(|words| words <= MAX_PROCESS_HEAP_WORDS)
+                })
+                .ok_or(FragmentHeapCopyRejection::Capacity)?,
+        })
+    }
+}
+
 pub(super) struct FragmentCopyPlan {
     objects: PlanBox<PlannedFragmentObject>,
     by_locus: PlanMap<FragmentLocus, usize>,
     exported: PlanBox<usize>,
+    message_occurrences: Option<FragmentMessageOccurrences>,
     pub(super) direct_words: usize,
     pub(super) imported_allocation_words: usize,
     pub(super) direct_starts: PlanBox<DirectStartShape>,
@@ -2455,6 +2490,7 @@ impl FragmentCopyPlan {
             by_locus,
             exported: finish_exact_plan_box(exported, root_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
+            message_occurrences: None,
             direct_words,
             imported_allocation_words,
             direct_starts: finish_exact_plan_box(direct_starts, direct_words)
@@ -2466,6 +2502,344 @@ impl FragmentCopyPlan {
             #[cfg(test)]
             planning_report,
         }))
+    }
+
+    fn source_child_index(
+        &self,
+        source: &FragmentHeapCopySource,
+        field: FragmentStorageWord,
+    ) -> Result<Option<usize>, FragmentHeapCopyRejection> {
+        match field
+            .decode()
+            .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+        {
+            DecodedFragmentStorageWord::Local(reference) => {
+                let root = source
+                    .storage()
+                    .resolve_reference(reference)
+                    .map_err(FragmentHeapCopyRejection::Projection)?;
+                self.by_locus
+                    .get(&FragmentLocus::from(root))
+                    .copied()
+                    .map(Some)
+                    .ok_or(FragmentHeapCopyRejection::InvalidReference)
+            }
+            DecodedFragmentStorageWord::Header(_) => Err(FragmentHeapCopyRejection::NonTermField),
+            DecodedFragmentStorageWord::Small(_)
+            | DecodedFragmentStorageWord::Atom(_)
+            | DecodedFragmentStorageWord::Nil => Ok(None),
+        }
+    }
+
+    /// Bind every actual incoming edge in this original unpublished plan.
+    /// Generic imports retain their locus-based aliasing. The initial message
+    /// join covers nonempty tuples and cons cells; other families retain the
+    /// original planner until their copied shell and literal purposes join.
+    pub(super) fn expand_direct_message_occurrences(
+        &mut self,
+        source: &FragmentHeapCopySource,
+        first_direct: usize,
+        payload_root: Option<usize>,
+    ) -> Result<bool, FragmentHeapCopyRejection> {
+        for object in self.objects.iter().filter(|object| object.reused.is_none()) {
+            if !matches!(
+                object.root.shape(),
+                FragmentObjectShape::Tuple | FragmentObjectShape::Cons
+            ) {
+                return Ok(false);
+            }
+            if object.root.shape() == FragmentObjectShape::Tuple
+                && source
+                    .storage()
+                    .object_fields(object.root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?
+                    .is_empty()
+            {
+                return Ok(false);
+            }
+        }
+        // A trace label uses ordinary copy_struct rather than the payload's
+        // literal-skipping purpose. A pruned literal plan cannot establish
+        // that copy yet, so preserve the original source policy here.
+        if self.objects.iter().any(|object| object.reused.is_some())
+            && self
+                .exported
+                .iter()
+                .enumerate()
+                .any(|(index, _)| Some(index) != payload_root)
+        {
+            return Ok(false);
+        }
+        let allocator = AllocBox::allocator(&self.objects).clone();
+        let mut extents = PlanVec::new_in(allocator.clone());
+        extents
+            .try_reserve_exact(self.objects.len())
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        extents.resize(self.objects.len(), None::<FragmentMessageExtent>);
+        let mut traversal = PlanVec::new_in(allocator.clone());
+        traversal
+            .try_reserve(self.objects.len())
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let mut total = FragmentMessageExtent::default();
+        for selected in self.exported.iter().copied() {
+            traversal
+                .try_reserve(1)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            traversal.push((selected, false));
+            while let Some((index, exit)) = traversal.pop() {
+                if extents.get(index).is_some_and(Option::is_some) {
+                    continue;
+                }
+                let object = self
+                    .objects
+                    .get(index)
+                    .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
+                if object.reused.is_some() {
+                    extents[index] = Some(FragmentMessageExtent {
+                        objects: 1,
+                        ..Default::default()
+                    });
+                    continue;
+                }
+                let fields = source
+                    .storage()
+                    .object_fields(object.root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?;
+                if !exit {
+                    traversal
+                        .try_reserve(
+                            fields
+                                .len()
+                                .checked_add(1)
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                        )
+                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                    traversal.push((index, true));
+                    for field in fields.iter().rev().copied() {
+                        if let Some(child) = self.source_child_index(source, field)? {
+                            traversal.push((child, false));
+                        }
+                    }
+                    continue;
+                }
+                let mut extent = FragmentMessageExtent {
+                    objects: 1,
+                    fields: fields.len(),
+                    words: fields
+                        .len()
+                        .checked_add(usize::from(
+                            object.root.shape() == FragmentObjectShape::Tuple,
+                        ))
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                };
+                for field in fields.iter().copied() {
+                    if let Some(child) = self.source_child_index(source, field)? {
+                        extent = extent.checked_add(
+                            extents
+                                .get(child)
+                                .copied()
+                                .flatten()
+                                .ok_or(FragmentHeapCopyRejection::InvalidReference)?,
+                        )?;
+                    }
+                }
+                extents[index] = Some(extent);
+            }
+            total = total.checked_add(
+                extents
+                    .get(selected)
+                    .copied()
+                    .flatten()
+                    .ok_or(FragmentHeapCopyRejection::InvalidRoot)?,
+            )?;
+        }
+        first_direct
+            .checked_add(total.words)
+            .filter(|words| {
+                u64::try_from(*words).is_ok_and(|words| words <= MAX_PROCESS_HEAP_WORDS)
+            })
+            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+
+        // Exact expanded extents are admitted before any occurrence is staged.
+        // A compact DAG can overflow without allocating its flattened graph.
+        let mut objects = PlanVec::new_in(allocator.clone());
+        objects
+            .try_reserve_exact(total.objects)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let mut children = PlanVec::new_in(allocator.clone());
+        children
+            .try_reserve_exact(total.fields)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let mut first_fields = PlanVec::new_in(allocator.clone());
+        let offsets_len = total
+            .objects
+            .checked_add(1)
+            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+        first_fields
+            .try_reserve_exact(offsets_len)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let mut starts = PlanVec::new_in(allocator.clone());
+        starts
+            .try_reserve_exact(total.words)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let mut exported = PlanVec::new_in(allocator.clone());
+        exported
+            .try_reserve_exact(self.exported.len())
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        exported.resize(self.exported.len(), usize::MAX);
+        let mut work = PlanVec::new_in(allocator.clone());
+        work.try_reserve_exact(total.objects)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        // The parent is an original selected-root position or one child field
+        // of an actual occurrence. Neither denotes a second source graph.
+        for (root, selected) in self.exported.iter().copied().enumerate().rev() {
+            work.push((selected, true, root));
+        }
+        let mut by_locus = plan_map(&allocator);
+        by_locus
+            .try_reserve(self.by_locus.len())
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        while let Some((original, root_parent, parent)) = work.pop() {
+            let mut object = *self
+                .objects
+                .get(original)
+                .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
+            let index = objects.len();
+            if root_parent {
+                *exported
+                    .get_mut(parent)
+                    .ok_or(FragmentHeapCopyRejection::InvalidRoot)? = index;
+            } else {
+                *children
+                    .get_mut(parent)
+                    .ok_or(FragmentHeapCopyRejection::InvalidReference)? = Some(index);
+            }
+            first_fields.push(children.len());
+            if object.reused.is_none() {
+                let fields = source
+                    .storage()
+                    .object_fields(object.root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?;
+                let kind = if object.root.shape() == FragmentObjectShape::Cons {
+                    DirectKind::Cons
+                } else {
+                    DirectKind::Boxed
+                };
+                object.placement = FragmentCopyPlacement::Direct {
+                    index: first_direct
+                        .checked_add(starts.len())
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                    kind,
+                };
+                let width = fields
+                    .len()
+                    .checked_add(usize::from(kind == DirectKind::Boxed))
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                let start = starts.len();
+                starts.resize(
+                    start
+                        .checked_add(width)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                    DirectStartShape::Interior,
+                );
+                starts[start] = if kind == DirectKind::Cons {
+                    DirectStartShape::Cons
+                } else {
+                    DirectStartShape::Boxed
+                };
+                let first = children.len();
+                children.resize(
+                    first
+                        .checked_add(fields.len())
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                    None,
+                );
+                for (field, value) in fields.iter().copied().enumerate().rev() {
+                    if let Some(child) = self.source_child_index(source, value)? {
+                        work.push((
+                            child,
+                            false,
+                            first
+                                .checked_add(field)
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                        ));
+                    }
+                }
+            }
+            by_locus
+                .entry(FragmentLocus::from(object.root))
+                .or_insert(index);
+            objects.push(object);
+        }
+        first_fields.push(children.len());
+        if objects.len() != total.objects
+            || children.len() != total.fields
+            || starts.len() != total.words
+            || exported.iter().any(|index| *index == usize::MAX)
+        {
+            return Err(FragmentHeapCopyRejection::InvalidReference);
+        }
+        let mut binary_inputs = PlanVec::new_in(allocator);
+        binary_inputs
+            .try_reserve_exact(total.objects)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        binary_inputs.resize_with(total.objects, || None);
+        let objects = finish_exact_plan_box(objects, total.objects)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let children = finish_exact_plan_box(children, total.fields)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let first_fields = finish_exact_plan_box(first_fields, offsets_len)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let starts = finish_exact_plan_box(starts, total.words)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let exported_len = exported.len();
+        let exported = finish_exact_plan_box(exported, exported_len)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let binary_inputs = finish_exact_plan_box(binary_inputs, total.objects)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        self.objects = objects;
+        self.by_locus = by_locus;
+        self.exported = exported;
+        self.direct_starts = starts;
+        self.binary_inputs = binary_inputs;
+        self.direct_words = total.words;
+        self.imported_allocation_words = total.words;
+        self.message_occurrences = Some(FragmentMessageOccurrences {
+            first_fields,
+            children,
+        });
+        Ok(true)
+    }
+
+    pub(super) fn message_child(
+        &self,
+        object: usize,
+        field: usize,
+    ) -> Result<Option<usize>, FragmentHeapCopyRejection> {
+        let Some(occurrences) = &self.message_occurrences else {
+            return Ok(None);
+        };
+        let first = *occurrences
+            .first_fields
+            .get(object)
+            .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+        let end = *occurrences
+            .first_fields
+            .get(
+                object
+                    .checked_add(1)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
+            )
+            .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+        let index = first
+            .checked_add(field)
+            .filter(|index| *index < end)
+            .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+        occurrences
+            .children
+            .get(index)
+            .copied()
+            .ok_or(FragmentHeapCopyRejection::InvalidReference)
     }
 
     pub(super) fn direct_message_copy_words(&self) -> Option<usize> {

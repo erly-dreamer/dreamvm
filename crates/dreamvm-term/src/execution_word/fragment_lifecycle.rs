@@ -3425,9 +3425,16 @@ pub(super) struct PreparedSharedOwnedTermImport {
 #[doc(hidden)]
 #[must_use = "a prepared owned-term import batch must install or retire"]
 pub struct PreparedOwnedTermImportBatch {
-    pub(super) incoming_message_allocation: Option<super::RegionSetIncomingMessageAllocation>,
+    pub(super) incoming_message_copy: Option<IncomingOwnedMessageCopy>,
     roles: Box<[PreparedOwnedTermImportRole]>,
     shared: Box<[PreparedSharedOwnedTermImport]>,
+}
+
+/// The original message's copy purpose, independent of its optional on-heap fit.
+#[derive(Clone, Copy)]
+pub(super) struct IncomingOwnedMessageCopy {
+    pub(super) allocation: Option<super::RegionSetIncomingMessageAllocation>,
+    pub(super) payload: Option<(usize, usize)>,
 }
 
 /// Qualified origin of copied activated-literal objects, without callable code ownership.
@@ -4057,7 +4064,7 @@ impl OwnedTerm {
             });
         }
         Ok(PreparedOwnedTermImportBatch {
-            incoming_message_allocation: None,
+            incoming_message_copy: None,
             roles: roles.into_boxed_slice(),
             shared: exact_shared.into_boxed_slice(),
         })
@@ -4159,14 +4166,26 @@ impl PreparedOwnedTermCohort {
 }
 
 impl PreparedOwnedTermImportBatch {
-    /// Retain one receiver-authored incoming copy admission through installation.
+    /// Select message copying and retain its original receiver-authored fit.
+    /// `None` keeps message purpose for an off-heap queue. The first original
+    /// role is the payload; a later live trace-label role has ordinary copy
+    /// purpose, including its literal words.
     #[doc(hidden)]
     #[must_use]
     pub fn with_incoming_message_allocation(
         mut self,
         allocation: Option<super::RegionSetIncomingMessageAllocation>,
     ) -> Self {
-        self.incoming_message_allocation = allocation;
+        let payload = match self.roles.first() {
+            Some(PreparedOwnedTermImportRole::SharedRoot { source, root }) => {
+                Some((*source, *root))
+            }
+            Some(PreparedOwnedTermImportRole::Inline(_)) | None => None,
+        };
+        self.incoming_message_copy = Some(IncomingOwnedMessageCopy {
+            allocation,
+            payload,
+        });
         self
     }
 

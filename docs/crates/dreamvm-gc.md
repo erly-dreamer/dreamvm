@@ -896,9 +896,13 @@ free-space admission independently of the physical B5 tail. The original
 unread-list mailbox control agrees with
 pinned OTP without subtracting current mailbox membership from contiguous
 capacity. Direct nonliteral cons and nonempty-tuple messages publish repeated
-objects rather than merely charging a flattened quantity. Complete imported
-message-purpose copying, cold and literal fit, off-heap lifetime and the
-physical cold-pressure gate remain unfinished.
+objects rather than merely charging a flattened quantity. Prepared Owned
+imports retain message purpose independently of an on-heap fit and bind each
+selected nonliteral cons or nonempty-tuple occurrence in the original Fragment
+plan. Both existing writers consume those bindings; generic imports preserve
+aliases. Complete BuildOwned message purpose, cold and literal fit, trace-label
+literal copying, off-heap lifetime and the physical cold-pressure gate remain
+unfinished.
 Max-heap refusal currently
 follows completed collection; OTP instead rejects the first over-limit phase
 before completing it, emits no GC-end trace and does not count a completed

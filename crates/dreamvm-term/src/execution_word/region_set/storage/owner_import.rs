@@ -3427,7 +3427,7 @@ impl RegionSetOwner {
             }
         }
 
-        let incoming_message_allocation = prepared.incoming_message_allocation;
+        let incoming_message_copy = prepared.incoming_message_copy;
         let (roles, shared) = prepared.into_import_parts();
         let mut shared = Some(shared);
         if let Err(rejection) = faults.check(OwnedTermImportBatchFaultPoint::BeforeOutputScratch) {
@@ -3611,7 +3611,7 @@ impl RegionSetOwner {
             existing_roots,
             transits,
             compound_count,
-            incoming_message_allocation,
+            incoming_message_copy,
             binary_vheap_base,
             &faults,
         ) {
