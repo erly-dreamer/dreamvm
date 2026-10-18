@@ -201,7 +201,6 @@ fn running_minor_max_heap_kill_preserves_the_first_refused_phase() {
 }
 
 #[test]
-#[ignore = "known parity gap in docs/reference/otp-parity-gaps.md: max_heap_size collection geometry"]
 fn running_minor_old_space_fallback_matches_otp() {
     compare_entry(
         "running_minor_fallback_phase",

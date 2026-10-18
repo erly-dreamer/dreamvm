@@ -455,9 +455,9 @@ and retains every adjacent Sequence boundary row. Its compiled target trims
 to one Y slot before the call; the pinned `seq_loop/3` has no frame and checks
 each original four-, two- or one-cell group. The explicit baseline Full reports
 stack size five in OTP and three in DREAM, a separate existing wrapper-frame
-observation. Neither that baseline nor these allocation boundaries establish
-the cause of the retained-list Minor fallback mismatch. Purpose-specific
-reserve and message-fit controls are independent of that unresolved history.
+observation. Neither that baseline nor these allocation boundaries establishes complete
+collection geometry. The purpose-specific reserve and message-fit controls
+qualify their original admission consumers independently.
 
 The first suspended-message probe also witnesses an independent observation
 side effect: DREAM's initial `garbage_collection_info` reply leaves its
@@ -963,9 +963,10 @@ driver still advances retained work; direct kill discards marks before the
 original terminal mutates the source. Captured trace routes and accepted
 headers retire through the existing postlease owner. Geometry, off-heap
 lifetime and complete allocation quantities remain separately unqualified.
-The explicit Minor control under an 8192-word limit still completes Minor in
-DREAM where OTP falls back to refused Full; its original oracle remains an
-executable known gap.
+The explicit Minor control with a retained 3000-word list under an 8192-word
+limit agrees with the original pinned fallback/refusal oracle. It remains
+active beside the first-Minor refusal and ordinary Full controls; these
+bounded cases do not establish complete geometry or cadence parity.
 
 Process heap observation carries the exact requested layout extent of the
 sole published B5 allocation. It includes the coallocated header and reserved
