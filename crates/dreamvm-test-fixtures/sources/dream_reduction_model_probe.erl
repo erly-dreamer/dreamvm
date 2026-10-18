@@ -17,6 +17,11 @@
          osclock/2, osclockfun/2, osclkapply/2,
          apply_fun_loop/3, apply_mfa_loop/4]).
 
+-export([nested_apply_main/0, nested_apply_saved_main/0,
+         nestaf/2, nestam/2, nestafput/2, nestamput/2,
+         expaf/2, expam/2, expafput/2, expamput/2,
+         wrapper_fun2_loop/4, wrapper_fun3_loop/5]).
+
 %% Marginal reductions for N further loop bodies. The scaffolding cost is
 %% identical in both arms and cancels.
 slope(Probe, N) ->
@@ -296,3 +301,41 @@ osclock(0, Acc) -> Acc;
 osclock(N, _Acc) -> osclock(N - 1, os:timestamp()).
 osclockfun(N, _Acc) -> fixedfun_loop(N, fun os:timestamp/0, 0).
 osclkapply(N, _Acc) -> apply_mfa_loop(N, os, timestamp, []).
+
+%% The wrapper itself is now the runtime target, rather than a static apply
+%% export. Keep both fun entry and nested argument-list expansion observable.
+
+nested_apply_main() ->
+    [report(P, 1000) || P <- [nestaf, nestam, nestafput, nestamput,
+                            expaf, expam, expafput, expamput]],
+    halt(0).
+
+nested_apply_saved_main() ->
+    [report_saved(P, 1000) || P <- [nestaf, nestam, nestafput, nestamput,
+                                  expaf, expam, expafput, expamput]],
+    halt(0).
+
+nestaf(N, _Acc) ->
+    apply_fun_loop(N, fun erlang:apply/2, [fun erlang:monotonic_time/0, []]).
+nestam(N, _Acc) ->
+    apply_mfa_loop(N, erlang, apply, [erlang, monotonic_time, []]).
+nestafput(N, _Acc) ->
+    apply_fun_loop(N, fun erlang:apply/2, [fun erlang:put/2, [nested_key, 42]]).
+nestamput(N, _Acc) ->
+    apply_mfa_loop(N, erlang, apply, [erlang, put, [nested_key, 42]]).
+expaf(N, _Acc) ->
+    wrapper_fun2_loop(N, fun erlang:apply/2, fun erlang:monotonic_time/0, []).
+expam(N, _Acc) ->
+    wrapper_fun3_loop(N, fun erlang:apply/3, erlang, monotonic_time, []).
+expafput(N, _Acc) ->
+    wrapper_fun2_loop(N, fun erlang:apply/2, fun erlang:put/2, [nested_key, 42]).
+expamput(N, _Acc) ->
+    wrapper_fun3_loop(N, fun erlang:apply/3, erlang, put, [nested_key, 42]).
+
+wrapper_fun2_loop(0, _Fun, _A, _B) -> ok;
+wrapper_fun2_loop(N, Fun, A, B) ->
+    Fun(A, B), wrapper_fun2_loop(N - 1, Fun, A, B).
+
+wrapper_fun3_loop(0, _Fun, _A, _B, _C) -> ok;
+wrapper_fun3_loop(N, Fun, A, B, C) ->
+    Fun(A, B, C), wrapper_fun3_loop(N - 1, Fun, A, B, C).

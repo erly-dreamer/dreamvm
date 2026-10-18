@@ -456,3 +456,63 @@ fn explicit_apply_wrappers_and_os_clock_costs_match_otp() {
 fn explicit_apply_wrappers_and_os_clock_saved_costs_match_otp() {
     check_explicit_apply_and_os_clock_costs(true);
 }
+
+fn check_nested_apply_costs(recording: bool) {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = tempdir("nested-apply-reductions");
+    std::fs::write(
+        dir.join("dream_reduction_model_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("dream_reduction_model_probe"),
+    )
+    .expect("write committed nested apply accounting fixture");
+    let entry = if recording {
+        "nested_apply_saved_main"
+    } else {
+        "nested_apply_main"
+    };
+    let oracle = run_entry(otp_root.join("bin/erl"), false, &otp_root, &dir, entry);
+    let dream = run_entry(support::dream_bin(), true, &otp_root, &dir, entry);
+    let oracle_rows = support::verdicts(&oracle, "->");
+    let dream_rows = support::verdicts(&dream, "->");
+    let expected = [
+        ("nestaf", 2 * N),
+        ("nestam", N),
+        ("nestafput", 2 * N),
+        ("nestamput", N),
+        ("expaf", 2 * N),
+        ("expam", 2 * N),
+        ("expafput", 2 * N),
+        ("expamput", 2 * N),
+    ];
+    assert_eq!(rows(&oracle_rows).len(), expected.len(), "{oracle}");
+    assert_eq!(rows(&dream_rows).len(), expected.len(), "{dream}");
+    let tolerance = i64::from(N / 50);
+    let mut wrong = Vec::new();
+    for (label, expected) in expected {
+        let stock = read_slope(&oracle_rows, label);
+        assert!(
+            (stock - i64::from(expected)).abs() <= tolerance,
+            "pinned nested apply oracle moved for {label}: expected {expected}, got {stock}\n{oracle}"
+        );
+        let actual = read_slope(&dream_rows, label);
+        if (actual - stock).abs() > tolerance {
+            wrong.push(format!("{label}: OTP {stock}, DREAM {actual}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "nested apply differences: {wrong:#?}\nDREAM:\n{dream}\nOTP:\n{oracle}"
+    );
+}
+
+#[test]
+fn nested_apply_wrappers_match_otp() {
+    check_nested_apply_costs(false);
+}
+
+#[test]
+fn nested_apply_saved_wrappers_match_otp() {
+    check_nested_apply_costs(true);
+}
