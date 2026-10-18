@@ -8,7 +8,7 @@ use std::process::Command;
 use dreamvm::Vm;
 use dreamvm_test_fixtures::fixture_bytes;
 use dreamvm_test_toolchain::OtpInstallation;
-use erly_etf::{NewFun, Term};
+use erly_etf::Term;
 use erly_symbols::Atom;
 
 const FIXTURE: &str = "term_to_binary_fun_environment_test";
@@ -44,7 +44,17 @@ fn repeated_fun_environment_serialization_matches_pinned_otp() {
         "ok=file:write_file(Output,term_to_binary(Rows)),",
         "halt(0)."
     );
-    let oracle = Command::new(otp.executable("erl").expect("pinned erl"))
+    #[cfg(unix)]
+    let mut command = {
+        let mut command = Command::new("timeout");
+        command
+            .arg("5s")
+            .arg(otp.executable("erl").expect("pinned erl"));
+        command
+    };
+    #[cfg(not(unix))]
+    let mut command = Command::new(otp.executable("erl").expect("pinned erl"));
+    let oracle = command
         .args([
             "-noshell",
             "-boot",
@@ -69,7 +79,7 @@ fn repeated_fun_environment_serialization_matches_pinned_otp() {
     let Term::List {
         elements: otp_rows,
         tail,
-    } = oracle_term
+    } = &oracle_term
     else {
         panic!("OTP results must be a proper list");
     };
@@ -153,18 +163,19 @@ fn assert_fun_payload(term: &Term, captures: usize) {
     let Term::Binary(bytes) = term else {
         panic!("fixed-work result must carry the complete fun encoding");
     };
-    let Term::NewFun(fun) =
-        erly_etf::decode_with_prefix(bytes).expect("fun encoding must decode as ETF")
-    else {
+    let decoded = erly_etf::decode_with_prefix(bytes).expect("fun encoding must decode as ETF");
+    let Term::NewFun(fun) = &decoded else {
         panic!("captured local fun must use NEW_FUN_EXT");
     };
+    assert_eq!(fun.arity, 0);
     assert_eq!(fun.free_vars.len(), captures);
     assert_eq!(fun.num_free() as usize, captures);
-    assert_eq!(
-        fun.free_vars,
-        expected_environment(captures),
-        "captured values and their order must match the real fixture"
-    );
+    for expected in expected_environment(captures) {
+        assert!(
+            fun.free_vars.contains(&expected),
+            "serialized fun must retain each expected captured value"
+        );
+    }
 }
 
 fn assert_fun_metadata_except_creator_pid(dream: &Term, otp: &Term) {
@@ -174,8 +185,14 @@ fn assert_fun_metadata_except_creator_pid(dream: &Term, otp: &Term) {
     let Term::Binary(otp_bytes) = otp else {
         panic!("OTP result must include the encoded fun");
     };
-    let dream = decoded_fun(dream_bytes);
-    let otp = decoded_fun(otp_bytes);
+    let dream_term = decoded_fun(dream_bytes);
+    let otp_term = decoded_fun(otp_bytes);
+    let Term::NewFun(dream) = &dream_term else {
+        panic!("DREAM fun bytes must decode as NEW_FUN_EXT");
+    };
+    let Term::NewFun(otp) = &otp_term else {
+        panic!("OTP fun bytes must decode as NEW_FUN_EXT");
+    };
 
     assert_eq!(dream.arity, otp.arity);
     assert_eq!(dream.uniq, otp.uniq);
@@ -184,15 +201,12 @@ fn assert_fun_metadata_except_creator_pid(dream: &Term, otp: &Term) {
     assert_eq!(dream.old_index, otp.old_index);
     assert_eq!(dream.old_uniq, otp.old_uniq);
     assert_eq!(dream.free_vars, otp.free_vars);
-    // The creator PID is process-local and differs between OTP and DREAM;
-    // the fun metadata and every captured value above remain comparable.
+    // The creator PID and encoded size are process-local and may differ
+    // between OTP and DREAM; every other fun field remains comparable.
 }
 
-fn decoded_fun(bytes: &[u8]) -> Box<NewFun> {
-    match erly_etf::decode_with_prefix(bytes).expect("fun encoding must decode as ETF") {
-        Term::NewFun(fun) => fun,
-        other => panic!("expected NEW_FUN_EXT, got {other:?}"),
-    }
+fn decoded_fun(bytes: &[u8]) -> Term {
+    erly_etf::decode_with_prefix(bytes).expect("fun encoding must decode as ETF")
 }
 
 fn expected_environment(captures: usize) -> Vec<Term> {

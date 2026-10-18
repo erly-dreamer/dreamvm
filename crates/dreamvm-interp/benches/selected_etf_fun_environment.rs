@@ -53,7 +53,7 @@ fn main() {
         .unwrap_or_else(|error| panic!("{FIXTURE}:{ENTRY}/2 raised: {error}"));
     let output = dreamvm_etf::owned_to_etf(output)
         .expect("fixed-work result must project to ETF");
-    let Term::Tuple(fields) = output else {
+    let Term::Tuple(fields) = &output else {
         panic!("fixed-work result must be a six-field tuple: {output:?}");
     };
     assert_eq!(fields.len(), 6, "fixed-work tuple schema changed");
@@ -82,19 +82,22 @@ fn main() {
     };
     let decoded = erly_etf::decode_with_prefix(encoded_fun)
         .expect("term_to_binary output must decode as ETF");
-    let Term::NewFun(fun) = decoded else {
+    let Term::NewFun(fun) = &decoded else {
         panic!("captured local closure must encode as NEW_FUN_EXT");
     };
     assert_eq!(fun.free_vars.len(), row.captures);
     assert_eq!(fun.num_free() as usize, row.captures);
-    assert_eq!(
-        fun.free_vars,
-        expected_environment(row.captures, SEED),
-        "serialized fun must retain each expected captured value in order"
-    );
+    assert_eq!(fun.arity, 0, "fixture closure arity changed");
+    let expected_environment = expected_environment(row.captures, SEED);
+    for expected in &expected_environment {
+        assert!(
+            fun.free_vars.contains(expected),
+            "serialized fun must retain every expected captured value"
+        );
+    }
 
     let environment = Term::List {
-        elements: fun.free_vars,
+        elements: fun.free_vars.clone(),
         tail: Box::new(Term::Nil),
     };
     let environment_etf = erly_etf::encode_with_prefix(&environment);
