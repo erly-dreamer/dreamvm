@@ -561,11 +561,53 @@ pub(crate) enum SelectedBindingError {
 const INTEGER_COLD_OBSERVATIONS: u8 = 8;
 #[cfg(feature = "execution-word-jit")]
 const COLD_ENTRY_RECLAIM_BATCH: usize = 32;
+/// Whether the cold directory records a refusal of this entry that nothing
+/// later changes: its policy row is settled, or the whole source has no
+/// definitions to compile. A row still observing or waiting on a build is not.
+#[cfg(feature = "execution-word-jit")]
+fn cold_refusal_is_final(
+    state: &StoreState,
+    callable: &dreamvm_code_server::CallableGenerationLease,
+    source: RawBeamSha256,
+    entry_ip: usize,
+    arity: u32,
+    product: dreamvm_native_code::NativeExecutionProduct,
+) -> bool {
+    let range = cold_product_range(&state.cold_entries, source, entry_ip, arity, product);
+    let settled = state.cold_entries[range].iter().flatten().any(|row| {
+        row.generation.matches(callable)
+            && matches!(
+                row.policy,
+                ColdEntryPolicy::InterpreterOnly
+                    | ColdEntryPolicy::NoDefinitions
+                    | ColdEntryPolicy::UnsupportedHead
+            )
+    });
+    if settled {
+        return true;
+    }
+    let start = state
+        .cold_entries
+        .partition_point(|slot| slot.as_ref().is_some_and(|row| row.source < source));
+    let end = start
+        + state.cold_entries[start..]
+            .partition_point(|slot| slot.as_ref().is_some_and(|row| row.source == source));
+    state.cold_entries[start..end].iter().flatten().any(|row| {
+        row.product() == product
+            && matches!(row.policy, ColdEntryPolicy::NoDefinitions)
+            && row.generation.matches(callable)
+    })
+}
+
 #[cfg(feature = "execution-word-jit")]
 enum IntegerEntryProbe {
     Ready,
     Request,
+    /// Not eligible now; a later call may be (still observing, or building).
     Declined,
+    /// Never eligible for this callable generation: its refusal is recorded
+    /// and its text cannot change, so the caller may stop asking.
+    DeclinedForGeneration,
 }
 
 #[cfg(feature = "execution-word-jit")]
@@ -2960,7 +3002,7 @@ impl NativeCodeService {
     ) -> IntegerEntryProbe {
         let module = callable.module().module();
         let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
-            return IntegerEntryProbe::Declined;
+            return IntegerEntryProbe::DeclinedForGeneration;
         };
         let mut state = lock(&self.inner.state);
         if state.lifecycle != ServiceLifecycle::Open {
@@ -2972,7 +3014,7 @@ impl NativeCodeService {
             matches!(row.policy, ColdEntryPolicy::UnsupportedHead)
                 && row.generation.matches(callable)
         }) {
-            return IntegerEntryProbe::Declined;
+            return IntegerEntryProbe::DeclinedForGeneration;
         }
         if self.integer_entry_ready_locked(&state, module, source, entry_ip, arity) {
             return IntegerEntryProbe::Ready;
@@ -2981,6 +3023,8 @@ impl NativeCodeService {
             &mut state, callable, source, entry_ip, arity, product,
         ) {
             IntegerEntryProbe::Request
+        } else if cold_refusal_is_final(&state, callable, source, entry_ip, arity, product) {
+            IntegerEntryProbe::DeclinedForGeneration
         } else {
             IntegerEntryProbe::Declined
         }
@@ -7856,6 +7900,56 @@ mod tests {
             );
         }
         service.close();
+    }
+
+    /// Only a refusal that nothing later changes may stop the interpreter from
+    /// asking: a head still being observed keeps asking, a source with no
+    /// definitions is final for its exact generation, and a replacement
+    /// generation starts over.
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn integer_probe_reports_only_settled_refusals_as_final() {
+        let bifs = BifTable::new();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("jit_ytuple", &bifs);
+        let mut harness = real_binding_harness(&plan);
+        let service = harness.provider.upgrade().expect("original paired owner");
+        publish_real_binding_module(&mut harness, Arc::clone(&module));
+        let callable = harness
+            .server
+            .admit_current_module(module.module_name())
+            .expect("original callable");
+        let first = module
+            .resolve_function(&erly_symbols::Atom::known("firstsum"), 1)
+            .expect("first real head");
+        let other = module
+            .resolve_function(&erly_symbols::Atom::known("pairbuild"), 1)
+            .expect("other real head");
+        for _ in 0..7 {
+            assert!(matches!(
+                service.probe_integer_entry(&callable, first, 1),
+                IntegerEntryProbe::Declined
+            ));
+        }
+        assert!(matches!(
+            service.probe_integer_entry(&callable, first, 1),
+            IntegerEntryProbe::Request
+        ));
+        let request = service.request_module(&module, &bifs, declaration(plan.limits()));
+        service.observe_cold_request_result(&callable, first, 1, &request);
+        assert!(matches!(
+            service.probe_integer_entry(&callable, other, 1),
+            IntegerEntryProbe::DeclinedForGeneration
+        ));
+        publish_real_binding_module(&mut harness, Arc::clone(&module));
+        let fresh = harness
+            .server
+            .admit_current_module(module.module_name())
+            .expect("fresh exact generation");
+        assert!(matches!(
+            service.probe_integer_entry(&fresh, other, 1),
+            IntegerEntryProbe::Declined
+        ));
     }
 
     #[cfg(feature = "execution-word-jit")]

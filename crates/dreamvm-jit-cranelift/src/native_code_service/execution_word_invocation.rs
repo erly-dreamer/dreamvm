@@ -195,6 +195,13 @@ impl NativeLocalCallEntryProbe for Executor {
         match service.probe_integer_entry(callable, entry_ip, arity) {
             IntegerEntryProbe::Ready => return true,
             IntegerEntryProbe::Declined => return false,
+            IntegerEntryProbe::DeclinedForGeneration => {
+                // The decline is recorded for this callable generation, so the
+                // interpreter stops asking the service at this entry. A newly
+                // loaded generation is a new module with a fresh bitmap.
+                callable.module().module().jit_skip_mark(entry_ip);
+                return false;
+            }
             IntegerEntryProbe::Request => {}
         }
         let declaration = service
