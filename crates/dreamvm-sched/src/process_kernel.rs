@@ -3244,6 +3244,113 @@ struct PreparedSelectedSpawnSeqTrace {
 }
 
 #[cfg(feature = "beam")]
+#[allow(clippy::too_many_arguments)] // Original request identities and detached source roles.
+fn prepare_selected_dist_spawn_send_trace(
+    state: &mut ProcessState,
+    vm: &dreamvm_bif_erlang::VmRegistries,
+    parent: DreamPid,
+    group_leader: DreamPid,
+    reference: DreamRef,
+    module: erly_symbols::Atom,
+    function: erly_symbols::Atom,
+    arity: u32,
+    destination: erly_symbols::Atom,
+    arguments: &OwnedTerm,
+    options: &OwnedTerm,
+    label: &OwnedTerm,
+    metadata: dreamvm_process::inbox::ResidentSeqTraceMetadata,
+) -> Result<PreparedSelectedRelationshipTrace, dreamvm_interp::ResidentStatelessBifFailure> {
+    use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+    let mut prepared =
+        PreparedSelectedRelationshipTrace::try_empty().map_err(|_| Failure::HolderAllocation)?;
+    prepared
+        .events
+        .try_reserve_exact(2)
+        .map_err(|_| Failure::HolderAllocation)?;
+    let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
+        let tag = builder.atom(erly_symbols::Atom::known("spawn_request"))?;
+        let reference = builder.reference(reference)?;
+        let parent = builder.pid(parent)?;
+        let leader = builder.pid(group_leader)?;
+        let module = builder.atom(module)?;
+        let function = builder.atom(function)?;
+        let arity = builder.unsigned_integer(u64::from(arity))?;
+        let mfa = builder.tuple(&[module, function, arity])?;
+        let options = builder.existing(
+            roots
+                .first()
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+        )?;
+        let request = builder.tuple(&[tag, reference, parent, leader, mfa, options])?;
+        builder.select_result(request)
+    })
+    .map_err(|_| Failure::TerminalInstall)?;
+    let mut roots = Vec::new();
+    roots
+        .try_reserve_exact(1)
+        .map_err(|_| Failure::HolderAllocation)?;
+    roots.push(options.clone());
+    let atoms = state.arc_atom_table();
+    let request = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+        state.term_domain_lease(),
+        roots,
+        plan,
+        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+    ) {
+        Ok((built, false)) => built,
+        Ok((built, true)) => {
+            if let Some(incident) = retire_selected_send_values(built) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return Err(Failure::TerminalInstall);
+        }
+        Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+            if let Some(incident) = retire_selected_send_values((owned, plan)) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return Err(Failure::HolderAllocation);
+        }
+        Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
+            retirement_incident,
+        }) => {
+            report_running_resident_stateless_build_retirement(
+                retirement_incident,
+                "distributed spawn header",
+            );
+            return Err(Failure::TerminalInstall);
+        }
+    };
+    for (message, metadata) in [
+        (request, metadata.selected_dist_spawn_header()),
+        (arguments.clone(), metadata),
+    ] {
+        if let Some((tracer, recipe)) = dreamvm_bif_erlang::seq_trace::prepare_selected_send_event(
+            vm,
+            dreamvm_process::ResidentSeqTraceSendReceiver::Node(destination.clone()),
+            message,
+            metadata.with_owned_label(label.clone()),
+        )
+        .map_err(|source| {
+            if let Some(incident) = retire_selected_send_values(source) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            Failure::TerminalInstall
+        })? && let Some(route) = state
+            .prepare_resident_delivery_route(&tracer)
+            .map_err(|_| Failure::HolderAllocation)?
+        {
+            let event = route
+                .prepare_seq_trace_send(recipe)
+                .map_err(|_| Failure::HolderAllocation)?;
+            prepared
+                .events
+                .push(PreparedSelectedRelationshipTraceEvent::Process(event));
+        }
+    }
+    Ok(prepared)
+}
+
+#[cfg(feature = "beam")]
 #[allow(
     clippy::too_many_arguments,
     reason = "the exact local spawn request joins its authored graph and canonical identities before publication"
@@ -19269,6 +19376,53 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             );
         }
 
+        let seq_trace =
+            if let Some(prepared) = self.process().prepare_selected_dist_spawn_seq_trace() {
+                let label = match self.process().detach_selected_seq_trace_spawn_label(
+                    &prepared,
+                    heap_scope,
+                    self.context.state.term_domain_lease(),
+                ) {
+                    Ok(label) => label,
+                    Err(_) => {
+                        return RunningResidentMaterialization::Retry(
+                            crate::task::PendingResidentDistSpawn::new(publication),
+                        );
+                    }
+                };
+                let events = if let Some(vm) = self.vm_registries {
+                    let (arguments, options) = publication.ready.roles.trace_roles();
+                    match prepare_selected_dist_spawn_send_trace(
+                        self.context.state,
+                        vm,
+                        publication.from.clone(),
+                        publication.group_leader.clone(),
+                        publication.request_ref.clone(),
+                        publication.module.clone(),
+                        publication.function.clone(),
+                        publication.ready.arity,
+                        publication.target_node.as_atom().clone(),
+                        arguments,
+                        options,
+                        &label,
+                        prepared.selected_metadata(),
+                    ) {
+                        Ok(events) => Some(events),
+                        Err(ResidentStatelessBifFailure::HolderAllocation) => {
+                            return RunningResidentMaterialization::Retry(
+                                crate::task::PendingResidentDistSpawn::new(publication),
+                            );
+                        }
+                        Err(error) => return RunningResidentMaterialization::Fatal(error),
+                    }
+                } else {
+                    None
+                };
+                Some((prepared, label, events))
+            } else {
+                None
+            };
+
         let dreamvm_process::SelectedDistSpawnPublication {
             target_node,
             from,
@@ -19328,6 +19482,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             args,
             request_ref: request_ref.clone(),
             options,
+            trace_token: seq_trace.as_ref().map(|(prepared, label, _)| {
+                prepared.selected_metadata().with_owned_label(label.clone())
+            }),
         };
         let replaced = self
             .process_mut()
@@ -19338,6 +19495,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             replaced.is_none(),
             "a selected dist-spawn reference is unique in its requester"
         );
+        if let Some((prepared, label, events)) = seq_trace {
+            self.process_mut().commit_selected_seq_trace_spawn(prepared);
+            if let Some(events) = events {
+                if let Err(incident) =
+                    publish_selected_relationship_trace(&mut self.context, None, events)
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    return RunningResidentMaterialization::Fatal(
+                        ResidentStatelessBifFailure::TerminalInstall,
+                    );
+                }
+            }
+            if let Some(incident) = retire_selected_send_values(label) {
+                crate::host_attachment::retire_panic_contained(incident);
+                return RunningResidentMaterialization::Fatal(
+                    ResidentStatelessBifFailure::TerminalInstall,
+                );
+            }
+        }
         self.context.state.queue_dist_spawn_request(request);
         RunningResidentMaterialization::Installed
     }

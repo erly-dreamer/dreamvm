@@ -1477,6 +1477,8 @@ pub struct PendingDistSpawnRequest {
 
     /// Move-only selected wire option list consumed beside the arguments.
     pub options: dreamvm_term::OwnedTerm,
+    /// Exact final argument-send token, with its original detached label.
+    pub trace_token: Option<crate::OwnedSeqTraceToken>,
 }
 
 impl PendingDistSpawnRequest {
@@ -1500,6 +1502,7 @@ impl PendingDistSpawnRequest {
             args,
             request_ref,
             options,
+            trace_token,
         } = self;
         let _: &NodeName = target_node;
         let _: &Option<dreamvm_term::VmNodeConnectionEpoch> = connection_epoch;
@@ -1513,6 +1516,7 @@ impl PendingDistSpawnRequest {
         let _: &DreamRef = request_ref;
 
         let _: &dreamvm_term::OwnedTerm = options;
+        let _: &Option<crate::OwnedSeqTraceToken> = trace_token;
     }
 }
 
@@ -17171,6 +17175,7 @@ mod selected_tests {
             args: dreamvm_term::OwnedTerm::portable_atom(Atom::known(marker)),
             request_ref,
             options: dreamvm_term::OwnedTerm::portable_atom(Atom::known("options")),
+            trace_token: None,
         }
     }
 

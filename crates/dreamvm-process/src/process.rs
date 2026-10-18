@@ -6226,6 +6226,19 @@ impl Process {
     pub(crate) fn prepare_resident_seq_trace_for_bounded_send(
         &self,
     ) -> Option<PreparedResidentSeqTraceSend> {
+        self.prepare_resident_seq_trace_send_hops(1)
+    }
+
+    /// Prepare the distributed request header and argument-list send hops.
+    #[doc(hidden)]
+    pub fn prepare_selected_dist_spawn_seq_trace(&self) -> Option<PreparedResidentSeqTraceSend> {
+        self.prepare_resident_seq_trace_send_hops(2)
+    }
+
+    fn prepare_resident_seq_trace_send_hops(
+        &self,
+        hops: u64,
+    ) -> Option<PreparedResidentSeqTraceSend> {
         let token = self
             .flags
             .seq_trace_token
@@ -6235,7 +6248,7 @@ impl Process {
         let (prior_clock, lastcnt) = self.rare_opt().map_or((0, 0), |rare| {
             (rare.seq_trace_clock, rare.seq_trace_lastcnt)
         });
-        let clock = prior_clock.wrapping_add(1);
+        let clock = prior_clock.wrapping_add(hops);
         Some(PreparedResidentSeqTraceSend {
             token: token.prepared_for_send(sender, clock, lastcnt),
             clock,

@@ -225,6 +225,8 @@ struct SelectedDistSpawnWireIdentity {
 struct SelectedDistSpawnRetainedSources {
     options: OwnedTerm,
     arguments: OwnedTerm,
+    token_label: Option<OwnedTerm>,
+    token_saves: std::vec::IntoIter<DeferredMagicReferenceSave>,
     option_saves: std::vec::IntoIter<DeferredMagicReferenceSave>,
     argument_saves: std::vec::IntoIter<DeferredMagicReferenceSave>,
     retirement_incident: bool,
@@ -236,19 +238,31 @@ enum SelectedDistSpawnStage {
         options: OwnedTerm,
         arguments: OwnedTerm,
     },
+    EncodingToken {
+        identity: SelectedDistSpawnWireIdentity,
+        term_budget: usize,
+        options: OwnedTerm,
+        arguments: OwnedTerm,
+        prefix: Box<[u8]>,
+        suffix: Box<[u8]>,
+        session: SelectedOwnedEtfEncodeSession,
+    },
     EncodingOptions {
         identity: SelectedDistSpawnWireIdentity,
+        token: Option<SelectedEncodedSeqToken>,
         term_budget: usize,
         arguments: OwnedTerm,
         session: SelectedOwnedEtfEncodeSession,
     },
     EncodingArguments {
         identity: SelectedDistSpawnWireIdentity,
+        token: Option<SelectedEncodedSeqToken>,
         options: SelectedEncodedOwnedSource,
         session: SelectedOwnedEtfEncodeSession,
     },
     Encoded {
         identity: SelectedDistSpawnWireIdentity,
+        token: Option<SelectedEncodedSeqToken>,
         options: SelectedEncodedOwnedSource,
         arguments: SelectedEncodedOwnedSource,
     },
@@ -276,6 +290,7 @@ pub(crate) struct SelectedDistSpawnHead {
         tokio::sync::oneshot::Receiver<dreamvm_node_substrate::SelectedDistSpawnConnectionBinding>,
     >,
     stage: Option<SelectedDistSpawnStage>,
+    trace_token: Option<SelectedSeqTokenParts>,
 }
 
 /// A claimed outbox signal, its send and spawn-link payloads detached.
@@ -1120,7 +1135,18 @@ impl SelectedDistSpawnHead {
             args,
             request_ref,
             options,
+            trace_token,
         } = request;
+        let trace_token = trace_token.filter(|token| token.is_current()).map(|token| {
+            let (label, flags, serial, sender, last_count) = token.into_wire_parts(from.clone());
+            SelectedSeqTokenParts {
+                label,
+                flags,
+                serial,
+                sender,
+                last_count,
+            }
+        });
         let identity = SelectedDistSpawnWireIdentity {
             peer: target_node,
             request_id: request_ref.to_erly(),
@@ -1132,6 +1158,7 @@ impl SelectedDistSpawnHead {
         };
         Self {
             connection_epoch,
+            trace_token,
             requester: from,
             request_ref,
             binding: None,
@@ -1151,6 +1178,7 @@ impl SelectedDistSpawnHead {
         if !matches!(stage_ref, SelectedDistSpawnStage::Installed { .. }) {
             let peer = match stage_ref {
                 SelectedDistSpawnStage::Initial { identity, .. }
+                | SelectedDistSpawnStage::EncodingToken { identity, .. }
                 | SelectedDistSpawnStage::EncodingOptions { identity, .. }
                 | SelectedDistSpawnStage::EncodingArguments { identity, .. }
                 | SelectedDistSpawnStage::Encoded { identity, .. } => &identity.peer,
@@ -1258,18 +1286,148 @@ impl SelectedDistSpawnHead {
                         return self.fail_noconnection(scheduler);
                     }
                 };
-                SelectedDistSpawnStage::EncodingOptions {
-                    identity,
-                    term_budget,
-                    arguments,
-                    session: SelectedOwnedEtfEncodeSession::new_with_wire_limit(
-                        options,
+                if let Some(token) = self.trace_token.take() {
+                    match selected_dist_token_envelope(token) {
+                        Ok(token) => {
+                            let wrapper_len = token.prefix.len().checked_add(token.suffix.len());
+                            let Some(label_budget) =
+                                wrapper_len.and_then(|len| term_budget.checked_sub(len))
+                            else {
+                                retire_selected_dist_spawn_initial(options, arguments);
+                                retire_selected_owned(token.label);
+                                return self.fail_noconnection(scheduler);
+                            };
+                            SelectedDistSpawnStage::EncodingToken {
+                                identity,
+                                term_budget,
+                                options,
+                                arguments,
+                                prefix: token.prefix,
+                                suffix: token.suffix,
+                                session: SelectedOwnedEtfEncodeSession::new_with_wire_limit(
+                                    token.label,
+                                    label_budget,
+                                ),
+                            }
+                        }
+                        Err(token) => {
+                            self.trace_token = Some(token);
+                            SelectedDistSpawnStage::Initial {
+                                identity,
+                                options,
+                                arguments,
+                            }
+                        }
+                    }
+                } else {
+                    SelectedDistSpawnStage::EncodingOptions {
+                        identity,
+                        token: None,
                         term_budget,
-                    ),
+                        arguments,
+                        session: SelectedOwnedEtfEncodeSession::new_with_wire_limit(
+                            options,
+                            term_budget,
+                        ),
+                    }
                 }
             }
+            SelectedDistSpawnStage::EncodingToken {
+                identity,
+                term_budget,
+                options,
+                arguments,
+                prefix,
+                suffix,
+                session,
+            } => match session.resume(SELECTED_DIST_ETF_WORK_BUDGET) {
+                SelectedOwnedEtfEncodeProgress::Pending {
+                    session,
+                    work_charged,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    SelectedDistSpawnStage::EncodingToken {
+                        identity,
+                        term_budget,
+                        options,
+                        arguments,
+                        prefix,
+                        suffix,
+                        session,
+                    }
+                }
+                SelectedOwnedEtfEncodeProgress::NeedCapacity {
+                    mut session,
+                    work_charged,
+                    required,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    if session.reserve_work_capacity(required).is_err() {
+                        retire_selected_owned(session.into_source());
+                        retire_selected_dist_spawn_initial(options, arguments);
+                        return self.fail_noconnection(scheduler);
+                    }
+                    SelectedDistSpawnStage::EncodingToken {
+                        identity,
+                        term_budget,
+                        options,
+                        arguments,
+                        prefix,
+                        suffix,
+                        session,
+                    }
+                }
+                SelectedOwnedEtfEncodeProgress::Ready {
+                    encoded,
+                    work_charged,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    let token_len = encoded
+                        .wire_len()
+                        .checked_add(prefix.len())
+                        .and_then(|len| len.checked_add(suffix.len()));
+                    let Some(remaining) = token_len.and_then(|len| term_budget.checked_sub(len))
+                    else {
+                        let (source, ..) = encoded.into_parts();
+                        retire_selected_owned(source);
+                        retire_selected_dist_spawn_initial(options, arguments);
+                        return self.fail_noconnection(scheduler);
+                    };
+                    let (source, chunks, saves) = encoded.into_parts();
+                    let token = Some(SelectedEncodedSeqToken {
+                        label: SelectedEncodedOwnedSource {
+                            source,
+                            chunks,
+                            saves,
+                        },
+                        prefix,
+                        suffix,
+                    });
+                    SelectedDistSpawnStage::EncodingOptions {
+                        identity,
+                        token,
+                        term_budget: remaining,
+                        arguments,
+                        session: SelectedOwnedEtfEncodeSession::new_with_wire_limit(
+                            options, remaining,
+                        ),
+                    }
+                }
+                SelectedOwnedEtfEncodeProgress::Failed {
+                    source,
+                    error,
+                    work_charged,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    tracing::trace!(target: "dreamvm_distribution::dist_spawn_request", %error, "selected spawn token encoding rejected");
+                    retire_selected_owned(source);
+                    retire_selected_dist_spawn_initial(options, arguments);
+                    return self.fail_noconnection(scheduler);
+                }
+            },
             SelectedDistSpawnStage::EncodingOptions {
                 identity,
+                token,
                 term_budget,
                 arguments,
                 session,
@@ -1281,6 +1439,7 @@ impl SelectedDistSpawnHead {
                     debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
                     SelectedDistSpawnStage::EncodingOptions {
                         identity,
+                        token,
                         term_budget,
                         arguments,
                         session,
@@ -1294,10 +1453,12 @@ impl SelectedDistSpawnHead {
                     debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
                     if session.reserve_work_capacity(required).is_err() {
                         retire_selected_dist_spawn_initial(session.into_source(), arguments);
+                        retire_selected_spawn_encoded_token(token);
                         return self.fail_noconnection(scheduler);
                     }
                     SelectedDistSpawnStage::EncodingOptions {
                         identity,
+                        token,
                         term_budget,
                         arguments,
                         session,
@@ -1318,10 +1479,12 @@ impl SelectedDistSpawnHead {
                     let Some(argument_budget) = term_budget.checked_sub(option_wire_len) else {
                         retire_selected_dist_encoded(options);
                         retire_selected_owned(arguments);
+                        retire_selected_spawn_encoded_token(token);
                         return self.fail_noconnection(scheduler);
                     };
                     SelectedDistSpawnStage::EncodingArguments {
                         identity,
+                        token,
                         options,
                         session: SelectedOwnedEtfEncodeSession::new_with_wire_limit(
                             arguments,
@@ -1341,11 +1504,13 @@ impl SelectedDistSpawnHead {
                         "selected distribution spawn options rejected",
                     );
                     retire_selected_dist_spawn_initial(source, arguments);
+                    retire_selected_spawn_encoded_token(token);
                     return self.fail_noconnection(scheduler);
                 }
             },
             SelectedDistSpawnStage::EncodingArguments {
                 identity,
+                token,
                 options,
                 session,
             } => match session.resume(SELECTED_DIST_ETF_WORK_BUDGET) {
@@ -1356,6 +1521,7 @@ impl SelectedDistSpawnHead {
                     debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
                     SelectedDistSpawnStage::EncodingArguments {
                         identity,
+                        token,
                         options,
                         session,
                     }
@@ -1369,10 +1535,12 @@ impl SelectedDistSpawnHead {
                     if session.reserve_work_capacity(required).is_err() {
                         retire_selected_dist_encoded(options);
                         retire_selected_owned(session.into_source());
+                        retire_selected_spawn_encoded_token(token);
                         return self.fail_noconnection(scheduler);
                     }
                     SelectedDistSpawnStage::EncodingArguments {
                         identity,
+                        token,
                         options,
                         session,
                     }
@@ -1385,6 +1553,7 @@ impl SelectedDistSpawnHead {
                     let (source, chunks, saves) = encoded.into_parts();
                     SelectedDistSpawnStage::Encoded {
                         identity,
+                        token,
                         options,
                         arguments: SelectedEncodedOwnedSource {
                             source,
@@ -1406,11 +1575,13 @@ impl SelectedDistSpawnHead {
                     );
                     retire_selected_dist_encoded(options);
                     retire_selected_owned(source);
+                    retire_selected_spawn_encoded_token(token);
                     return self.fail_noconnection(scheduler);
                 }
             },
             SelectedDistSpawnStage::Encoded {
                 identity,
+                token,
                 options,
                 arguments,
             } => {
@@ -1426,6 +1597,7 @@ impl SelectedDistSpawnHead {
                         drop(chunks);
                         retire_selected_owned(option_source);
                         retire_selected_dist_encoded(arguments);
+                        retire_selected_spawn_encoded_token(token);
                         return self.fail_noconnection(scheduler);
                     }
                 };
@@ -1441,6 +1613,7 @@ impl SelectedDistSpawnHead {
                         drop((options, chunks));
                         retire_selected_owned(option_source);
                         retire_selected_owned(argument_source);
+                        retire_selected_spawn_encoded_token(token);
                         return self.fail_noconnection(scheduler);
                     }
                 };
@@ -1453,6 +1626,31 @@ impl SelectedDistSpawnHead {
                     function,
                     arity,
                 } = identity;
+                let (trace_token, token_label, token_saves) = match token {
+                    Some(token) => {
+                        let SelectedEncodedOwnedSource {
+                            source,
+                            chunks,
+                            saves,
+                        } = token.label;
+                        match PreencodedEtfTerm::try_from_wrapped_segments(
+                            token.prefix,
+                            chunks,
+                            token.suffix,
+                        ) {
+                            Ok(token) => (Some(token), Some(source), saves),
+                            Err(error) => {
+                                let (_, prefix, chunks, suffix) = error.into_parts();
+                                drop((options, arguments, prefix, chunks, suffix));
+                                retire_selected_owned(option_source);
+                                retire_selected_owned(argument_source);
+                                retire_selected_owned(source);
+                                return self.fail_noconnection(scheduler);
+                            }
+                        }
+                    }
+                    None => (None, None, Vec::new()),
+                };
                 let request = PreparedDistSpawnRequest::new(
                     request_id,
                     from,
@@ -1463,12 +1661,19 @@ impl SelectedDistSpawnHead {
                     options,
                     arguments,
                 );
+                let request = if let Some(token) = trace_token {
+                    request.with_trace_token(token)
+                } else {
+                    request
+                };
                 SelectedDistSpawnStage::FrameSource {
                     peer,
                     request,
                     retained: SelectedDistSpawnRetainedSources {
                         options: option_source,
                         arguments: argument_source,
+                        token_label,
+                        token_saves: token_saves.into_iter(),
                         option_saves: option_saves.into_iter(),
                         argument_saves: argument_saves.into_iter(),
                         retirement_incident: false,
@@ -1655,6 +1860,11 @@ impl SelectedDistSpawnHead {
 
 impl Drop for SelectedDistSpawnHead {
     fn drop(&mut self) {
+        if let Some(token) = self.trace_token.take() {
+            if retire_selected_owned(token.label) {
+                tracing::error!(target: "dreamvm_distribution::dist_spawn_request", "contained spawn token retirement panic");
+            }
+        }
         let Some(stage) = self.stage.take() else {
             return;
         };
@@ -1662,18 +1872,41 @@ impl Drop for SelectedDistSpawnHead {
             SelectedDistSpawnStage::Initial {
                 options, arguments, ..
             } => retire_selected_dist_spawn_initial(options, arguments),
-            SelectedDistSpawnStage::EncodingOptions {
-                arguments, session, ..
-            } => retire_selected_dist_spawn_initial(session.into_source(), arguments),
-            SelectedDistSpawnStage::EncodingArguments {
-                options, session, ..
+            SelectedDistSpawnStage::EncodingToken {
+                options,
+                arguments,
+                session,
+                ..
             } => {
+                retire_selected_dist_spawn_initial(options, arguments);
+                retire_selected_owned(session.into_source());
+            }
+            SelectedDistSpawnStage::EncodingOptions {
+                arguments,
+                session,
+                token,
+                ..
+            } => {
+                retire_selected_spawn_encoded_token(token);
+                retire_selected_dist_spawn_initial(session.into_source(), arguments);
+            }
+            SelectedDistSpawnStage::EncodingArguments {
+                options,
+                session,
+                token,
+                ..
+            } => {
+                retire_selected_spawn_encoded_token(token);
                 retire_selected_dist_encoded(options);
                 retire_selected_owned(session.into_source());
             }
             SelectedDistSpawnStage::Encoded {
-                options, arguments, ..
+                options,
+                arguments,
+                token,
+                ..
             } => {
+                retire_selected_spawn_encoded_token(token);
                 retire_selected_dist_encoded(options);
                 retire_selected_dist_encoded(arguments);
             }
@@ -1943,11 +2176,20 @@ impl SelectedDistRetainedSources {
 
 impl SelectedDistSpawnRetainedSources {
     fn publish_one_magic_reference(&mut self) -> Result<(), SelectedDistPublicationFailure> {
-        match publish_one_deferred(
-            &mut self.option_saves,
-            &mut self.argument_saves,
-            DeferredMagicReferenceSave::publish,
-        ) {
+        let step = if self.option_saves.len() != 0 {
+            publish_one_deferred(
+                &mut self.option_saves,
+                &mut self.token_saves,
+                DeferredMagicReferenceSave::publish,
+            )
+        } else {
+            publish_one_deferred(
+                &mut self.token_saves,
+                &mut self.argument_saves,
+                DeferredMagicReferenceSave::publish,
+            )
+        };
+        match step {
             DeferredPublicationStep::Complete => Ok(()),
             DeferredPublicationStep::More => Err(SelectedDistPublicationFailure::More),
             DeferredPublicationStep::Rejected(_) => {
@@ -1962,12 +2204,19 @@ impl SelectedDistSpawnRetainedSources {
     fn retire(self) {
         let option_incident = retire_selected_owned(self.options);
         let argument_incident = retire_selected_owned(self.arguments);
-        if self.retirement_incident || option_incident || argument_incident {
+        let token_incident = self.token_label.is_some_and(retire_selected_owned);
+        if self.retirement_incident || option_incident || argument_incident || token_incident {
             tracing::error!(
                 target: "dreamvm_distribution::dist_spawn_request",
                 "contained selected distribution spawn source retirement incident",
             );
         }
+    }
+}
+
+fn retire_selected_spawn_encoded_token(token: Option<SelectedEncodedSeqToken>) {
+    if let Some(token) = token {
+        retire_selected_dist_encoded(token.label);
     }
 }
 
@@ -2027,7 +2276,14 @@ fn retire_selected_dist_spawn_request(request: PendingDistSpawnRequest) {
         args,
         request_ref,
         options,
+        trace_token,
     } = request;
+    if let Some(token) = trace_token {
+        let (label, ..) = token.into_wire_parts(from.clone());
+        if retire_selected_owned(label) {
+            tracing::error!(target: "dreamvm_distribution::dist_spawn_request", "contained unclaimed spawn token retirement panic");
+        }
+    }
     retire_selected_dist_spawn_initial(options, args);
     drop((
         connection_epoch,
@@ -3890,6 +4146,7 @@ mod selected_tests {
                 arity: 0,
                 args: OwnedTerm::portable_nil(),
                 options: OwnedTerm::portable_nil(),
+                trace_token: None,
                 request_ref,
             });
         }

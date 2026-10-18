@@ -348,9 +348,22 @@ impl ResidentSeqTraceMetadata {
         (self.serial_prev, self.serial_curr)
     }
 
+    /// Reconstruct the header receive hop before the wire's argument-list serial.
+    #[doc(hidden)]
+    pub fn selected_dist_spawn_header(&self) -> Self {
+        let mut header = self.clone();
+        header.serial_curr = seq_trace_serial_from_counter(
+            seq_trace_counter_from_serial(self.serial_curr).wrapping_sub(1),
+        );
+        header
+    }
+
     /// Prepare the local child's synthetic reply hop from its inherited serial.
     #[doc(hidden)]
-    pub fn selected_spawn_reply(&self, child: dreamvm_term::Pid) -> Self {
+    pub fn selected_spawn_reply(
+        &self,
+        child: impl Into<dreamvm_resources::SeqTraceSender>,
+    ) -> Self {
         let mut reply = self.clone();
         reply.serial_prev = self.serial_curr;
         reply.serial_curr = seq_trace_serial_from_counter(

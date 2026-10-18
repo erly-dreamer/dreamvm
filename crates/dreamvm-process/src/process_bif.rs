@@ -182,6 +182,19 @@ impl SelectedDistSpawnOwnedRoles {
         }
     }
 
+    /// Borrow the exact detached graphs while preparing trace-event admission.
+    #[doc(hidden)]
+    pub fn trace_roles(&self) -> (&dreamvm_term::OwnedTerm, &dreamvm_term::OwnedTerm) {
+        (
+            self.args
+                .as_ref()
+                .expect("completed spawn retains its arguments"),
+            self.wire_options
+                .as_ref()
+                .expect("completed spawn retains its wire options"),
+        )
+    }
+
     #[doc(hidden)]
     pub fn into_parts(
         mut self,

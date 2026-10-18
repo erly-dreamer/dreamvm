@@ -918,6 +918,14 @@ and peer teardown continue. Worker collection publishes replies before explicit
 exits; the existing worker FIFO stops at staged replies and preserves later
 terminal sources until the same admission settles or the peer is lost.
 
+Selected distributed spawn requests retain the caller's detached trace label
+beside their original arguments and wire options. The caller prepares the
+header and argument send hops before committing either its clock or FIFO
+source. The existing selected encoder retains the token's scalar wrappers and
+label chunks, deducts them from the combined frame allowance, and publishes
+its deferred references through the original frame admission. Cancellation
+and refusal retire the same source owners.
+
 Selected distributed spawn requests bind once to the exact VM connection epoch
 before encoding. Preparation and final frame admission recheck that original
 controller; a replacement cannot adopt its pending work. Every physical peer
