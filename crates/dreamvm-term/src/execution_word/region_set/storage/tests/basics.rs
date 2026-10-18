@@ -402,7 +402,7 @@ fn small_binary_match_extraction_preserves_unaligned_bounds_and_fallback() {
         bit_end: 72,
     };
     for position in [0, 3, 8] {
-        for bits in [0, 1, 7, 8, 16, 24, 32, 40, 48, 56, 60] {
+        for bits in [0, 1, 7, 8, 16, 24, 32, 40, 48, 56, 59] {
             let mut source = make_source();
             assert!(source.set_bit_position(position));
             let expected = source.unsigned_at(position, bits, ResidentBinaryMatchFlags::default());
@@ -417,6 +417,7 @@ fn small_binary_match_extraction_preserves_unaligned_bounds_and_fallback() {
     }
     for position in [0, 3, 8] {
         for (bits, flags) in [
+            (60, ResidentBinaryMatchFlags::default()),
             (61, ResidentBinaryMatchFlags::default()),
             (
                 32,
