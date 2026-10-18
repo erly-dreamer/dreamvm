@@ -527,7 +527,20 @@ impl PreparedClassicOperationWork {
         {
             return None;
         }
-        Some(self.operations.operations.remove(index))
+        let cancelled = self.operations.operations.remove(index);
+        let runtime = cancelled.runtime.clone();
+        let _runtime = runtime.enter();
+        if let Some(input) = self.operations.tcp_input.as_mut() {
+            let remaining_multi = self.operations.operations.iter().any(|operation| {
+                operation.queue == ClassicAcceptQueue::Multi && operation.ready().is_none()
+            });
+            input.finish_accept(remaining_multi);
+        }
+        ClassicPortOperations::rearm_tcp_alarm(
+            &self.operations.operations,
+            &mut self.operations.tcp_alarm,
+        );
+        Some(cancelled)
     }
 
     /// Poll one nominated original source outside table and resident loans.
@@ -605,6 +618,14 @@ impl PreparedClassicOperationWork {
                 self.operations.operations[index].state = ClassicAsyncAcceptState::Ready(Err(
                     ClassicBirthFailure::Error(dreamvm_bif_inet::classic_error_atom(&error)),
                 ));
+                let remaining_multi = self.operations.operations.iter().any(|operation| {
+                    operation.queue == ClassicAcceptQueue::Multi && operation.ready().is_none()
+                });
+                input.finish_accept(remaining_multi);
+                ClassicPortOperations::rearm_tcp_alarm(
+                    &self.operations.operations,
+                    &mut self.operations.tcp_alarm,
+                );
                 return true;
             }
             Some(event @ ClassicTcpInputEvent::Bytes(_)) => {

@@ -351,6 +351,18 @@ fn installed_accept_count_preserves_refused_preparation_and_caller_cancellation(
     canceled.rollback(&mut f.table).unwrap();
     canceled.retire().unwrap();
     assert!(f.table.restore_classic_operation_cohort(cohort).is_ok());
+    let key = f.listener.local_parts(f.table.identity_domain()).unwrap();
+    let ClassicPortSeat::Live {
+        accepts: Some(bank),
+        ..
+    } = f.table.classic_ports.get(&key).unwrap()
+    else {
+        panic!("original live bank is restored");
+    };
+    assert_eq!(
+        bank.tcp_input.as_ref().unwrap().current_role(),
+        dreamvm_bif_inet::TcpRole::MultiAccepting
+    );
     count(&f.table, 1);
     assert!(f.table.has_pending_messages());
     let mut cohort = f.table.take_nominated_classic_operation_cohort().unwrap();
@@ -358,6 +370,18 @@ fn installed_accept_count_preserves_refused_preparation_and_caller_cancellation(
     canceled.rollback(&mut f.table).unwrap();
     canceled.retire().unwrap();
     assert!(f.table.restore_classic_operation_cohort(cohort).is_ok());
+    let ClassicPortSeat::Live {
+        accepts: Some(bank),
+        ..
+    } = f.table.classic_ports.get(&key).unwrap()
+    else {
+        panic!("original live bank is restored");
+    };
+    assert_eq!(
+        bank.tcp_input.as_ref().unwrap().current_role(),
+        dreamvm_bif_inet::TcpRole::Listening
+    );
+    assert!(bank.tcp_alarm.is_none());
     count(&f.table, 0);
     assert!(!f.table.has_pending_messages());
     f.close();
