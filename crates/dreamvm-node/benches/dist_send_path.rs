@@ -15,6 +15,8 @@
 //! - `flood`: small one-way messages from A to a counting sink on B;
 //! - `mixed`: messages with an `exit/2` to a trapping receiver every 64
 //!   sends, which exercises the cross-category merge.
+//! - `layout`: print the selected distribution type sizes without starting
+//!   EPMD or either DREAM node.
 //!
 //! An optional second argument sets the iteration count. The defaults finish in
 //! about a minute: each message takes about ten drive cycles of both nodes
@@ -133,9 +135,18 @@ fn default_iterations(workload: &str) -> u32 {
 async fn main() {
     let mut args = std::env::args().skip(1).filter(|arg| !arg.starts_with('-'));
     let workload = args.next().unwrap_or_else(|| "pingpong".to_owned());
+    if workload == "layout" {
+        println!(
+            "layout peer_connection_bytes={} option_dist_event_bytes={} dist_event_bytes={}",
+            std::mem::size_of::<dreamvm_distribution::PeerConnection>(),
+            std::mem::size_of::<Option<dreamvm_resources::DistEvent>>(),
+            std::mem::size_of::<dreamvm_resources::DistEvent>(),
+        );
+        return;
+    }
     assert!(
         ["pingpong", "flood", "mixed"].contains(&workload.as_str()),
-        "workload must be pingpong, flood or mixed"
+        "workload must be pingpong, flood, mixed or layout"
     );
     let iterations = args
         .next()
