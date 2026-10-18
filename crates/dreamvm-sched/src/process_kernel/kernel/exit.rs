@@ -1899,7 +1899,7 @@ impl ProcessKernel {
         let pg_services = self
             .vm_registries
             .as_ref()
-            .map(|registries| Arc::clone(&registries.services));
+            .map(|registries| &registries.services);
         let Self {
             state,
             residents,
@@ -3714,7 +3714,7 @@ impl ProcessKernel {
         let pg_services = self
             .vm_registries
             .as_ref()
-            .map(|registries| Arc::clone(&registries.services));
+            .map(|registries| &registries.services);
         let Self {
             state,
             residents,
@@ -3827,7 +3827,7 @@ impl ProcessKernel {
         let pg_services = self
             .vm_registries
             .as_ref()
-            .map(|registries| Arc::clone(&registries.services));
+            .map(|registries| &registries.services);
         let Self {
             state,
             residents,
