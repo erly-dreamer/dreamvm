@@ -466,3 +466,257 @@ impl PreparedGetMapElementsSelectionBatchTransfer {
         self.into_custody(storage)
     }
 }
+
+impl<C: PinCustody> PreparedMapUpdateHybridScheduleIn<C> {
+    pub(super) fn into_custody(
+        self,
+        storage: PreparedLexicalSemanticWorkspaceStorage<C::Other>,
+    ) -> PreparedMapUpdateHybridScheduleIn<C::Other> {
+        let Self {
+            parent_role,
+            requester,
+            version,
+            entries,
+            state,
+            mode,
+            bindings,
+            order_semantic,
+        } = self;
+        let order_semantic = order_semantic.into_custody(storage);
+        PreparedMapUpdateHybridScheduleIn {
+            parent_role,
+            requester,
+            version,
+            entries,
+            state,
+            mode,
+            bindings,
+            order_semantic,
+        }
+    }
+}
+
+impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
+    pub(super) fn validate_custody(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        validate_semantic_transfer_identity(owner, lease, self.resident_publication.as_ref())?;
+        self.semantic.validate_custody(owner, lease)?;
+        for schedule in &self.hybrid_schedules {
+            schedule.order_semantic.validate_custody(owner, lease)?;
+        }
+        Ok(())
+    }
+
+    /// Validate, then admit empty storage for the destination side `D`.
+    ///
+    /// Selected values and Hybrid-order values reserve by capacity or length
+    /// exactly as the converted source will fill them: canonical capacity is
+    /// what lets a rollback reuse its preadmitted buffers.
+    pub(super) fn custody_storage<D: PinCustody>(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        PreparedMapUpdateCandidateSemanticWorkspaceStorage<D>,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        validate_semantic_transfer_identity(owner, lease, self.resident_publication.as_ref())?;
+        let semantic = self.semantic.custody_storage::<D>(owner, lease)?;
+        let mut hybrid_semantics = Vec::new();
+        let mut hybrid_schedules = Vec::new();
+        hybrid_semantics
+            .try_reserve_exact(self.hybrid_schedules.len())
+            .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
+        hybrid_schedules
+            .try_reserve_exact(self.hybrid_schedules.capacity())
+            .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
+        for schedule in &self.hybrid_schedules {
+            hybrid_semantics.push(schedule.order_semantic.custody_storage::<D>(owner, lease)?);
+        }
+        Ok(PreparedMapUpdateCandidateSemanticWorkspaceStorage {
+            semantic,
+            hybrid_semantics,
+            hybrid_schedules,
+        })
+    }
+
+    pub(super) fn into_custody(
+        self,
+        storage: PreparedMapUpdateCandidateSemanticWorkspaceStorage<C::Other>,
+    ) -> PreparedMapUpdateCandidateSemanticWorkspaceIn<C::Other> {
+        let PreparedMapUpdateCandidateSemanticWorkspaceStorage {
+            semantic: semantic_storage,
+            hybrid_semantics,
+            hybrid_schedules: mut schedules,
+        } = storage;
+        assert_eq!(hybrid_semantics.len(), self.hybrid_schedules.len());
+        assert!(schedules.is_empty());
+        assert!(schedules.capacity() >= self.hybrid_schedules.len());
+        let Self {
+            receipt_update_generation,
+            routed_lookup,
+            receipt_source,
+            receipt_pair,
+            receipt_plan,
+            receipt_store,
+            route_hash,
+            route_base_candidate_count,
+            route_base_depth,
+            route_overlay_candidate_count,
+            route_overlay_depth,
+            candidate,
+            pending_resident_root,
+            pending_resident_role,
+            pending_resident_root_after_pair,
+            pending_resident_role_after_pair,
+            resident_publication,
+            resident_identities,
+            resident_roles,
+            pending_resident_identity_capacity,
+            flat_snapshot_entry,
+            hybrid_schedules,
+            cancellation_bindings,
+            hybrid_schedule_indices,
+            pending_hybrid_schedule,
+            pending_binding_parent_role,
+            pending_binding_task_target,
+            pending_root_binding,
+            pending_binding_need,
+            bindings,
+            semantic,
+        } = self;
+        let semantic = semantic.into_custody(semantic_storage);
+        for (schedule, values) in hybrid_schedules.into_iter().zip(hybrid_semantics) {
+            schedules.push(schedule.into_custody(values));
+        }
+        let hybrid_schedules = schedules;
+        PreparedMapUpdateCandidateSemanticWorkspaceIn {
+            receipt_update_generation,
+            routed_lookup,
+            receipt_source,
+            receipt_pair,
+            receipt_plan,
+            receipt_store,
+            route_hash,
+            route_base_candidate_count,
+            route_base_depth,
+            route_overlay_candidate_count,
+            route_overlay_depth,
+            candidate,
+            pending_resident_root,
+            pending_resident_role,
+            pending_resident_root_after_pair,
+            pending_resident_role_after_pair,
+            resident_publication,
+            resident_identities,
+            resident_roles,
+            pending_resident_identity_capacity,
+            flat_snapshot_entry,
+            hybrid_schedules,
+            cancellation_bindings,
+            hybrid_schedule_indices,
+            pending_hybrid_schedule,
+            pending_binding_parent_role,
+            pending_binding_task_target,
+            pending_root_binding,
+            pending_binding_need,
+            bindings,
+            semantic,
+        }
+    }
+}
+
+impl PreparedMapUpdateCandidateSemanticWorkspace {
+    /// Admit all storage while the complete original interpreter stays intact.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_transfer_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.custody_storage(owner, lease)
+    }
+
+    /// Admit empty inverse buffers before withdrawing this unchanged source.
+    /// The storage stays on the source worker and owns no roots or owner receipt.
+    ///
+    /// # Errors
+    /// Returns allocation, publication, lease or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_rollback_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.custody_storage(owner, lease)
+    }
+
+    /// Consume the unchanged source with its preadmitted storage.
+    /// This recovers no root or destination authority.
+    ///
+    /// # Panics
+    /// Panics if the supplied storage cannot hold this unchanged source.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_transfer(
+        self,
+        storage: PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage,
+    ) -> PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
+        self.into_custody(storage)
+    }
+}
+
+impl PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
+    /// Admit all storage while the complete original interpreter stays intact.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_restore_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.custody_storage(owner, lease)
+    }
+
+    /// Revalidate exact custody without allocating inverse buffers.
+    ///
+    /// # Errors
+    /// Returns publication, lease or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn validate_owner_restore(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        self.validate_custody(owner, lease)
+    }
+
+    /// Consume the unchanged source with its preadmitted storage.
+    /// This recovers no root or destination authority.
+    ///
+    /// # Panics
+    /// Panics if the supplied storage cannot hold this unchanged source.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_restore(
+        self,
+        storage: PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
+    ) -> PreparedMapUpdateCandidateSemanticWorkspace {
+        self.into_custody(storage)
+    }
+}

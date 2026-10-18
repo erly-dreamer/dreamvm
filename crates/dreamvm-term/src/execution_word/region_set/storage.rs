@@ -4227,91 +4227,18 @@ pub type PreparedLexicalSemanticWorkspaceOwnerRestoreStorage =
 /// This buffer grants no projection, publication or owner identity authority.
 #[doc(hidden)]
 #[must_use = "prepared custody storage must convert its unchanged source or retire"]
-pub struct PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage(
-    CandidateSemanticTransferScratch<Detached, PreparedMapUpdateHybridScheduleTransfer>,
-);
-
-impl PreparedMapUpdateCandidateSemanticWorkspace {
-    /// Admit all storage while the complete original interpreter stays intact.
-    ///
-    /// # Errors
-    /// Returns allocation, lease, publication or pin refusal without consumption.
-    #[doc(hidden)]
-    pub fn prepare_owner_transfer_storage(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage,
-        RegionSetSemanticWorkspaceTransferRejection,
-    > {
-        self.transfer_storage(owner, lease)
-            .map(PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage)
-    }
-
-    /// Consume the unchanged source with its preadmitted storage.
-    /// This recovers no root or destination authority.
-    ///
-    /// # Panics
-    /// Panics if the supplied storage cannot hold this unchanged source.
-    #[doc(hidden)]
-    pub fn into_prepared_owner_transfer(
-        self,
-        storage: PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage,
-    ) -> PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
-        assert_eq!(
-            storage.0.hybrid_semantics.len(),
-            self.hybrid_schedules.len()
-        );
-        assert!(storage.0.hybrid_schedules.capacity() >= self.hybrid_schedules.len());
-        self.into_prepared_transfer(storage.0)
-    }
+pub struct PreparedMapUpdateCandidateSemanticWorkspaceStorage<D: PinCustody> {
+    semantic: PreparedLexicalSemanticWorkspaceStorage<D>,
+    hybrid_semantics: Vec<PreparedLexicalSemanticWorkspaceStorage<D>>,
+    hybrid_schedules: Vec<PreparedMapUpdateHybridScheduleIn<D>>,
 }
 
-/// Allocation-only scratch for complete interpreter custody conversion.
-/// This buffer grants no projection, publication or owner identity authority.
 #[doc(hidden)]
-#[must_use = "prepared custody storage must convert its unchanged source or retire"]
-pub struct PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage(
-    CandidateSemanticTransferScratch<Seated, PreparedMapUpdateHybridSchedule>,
-);
-
-impl PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
-    /// Admit all storage while the complete original interpreter stays intact.
-    ///
-    /// # Errors
-    /// Returns allocation, lease, publication or pin refusal without consumption.
-    #[doc(hidden)]
-    pub fn prepare_owner_restore_storage(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
-        RegionSetSemanticWorkspaceTransferRejection,
-    > {
-        self.transfer_storage(owner, lease)
-            .map(PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage)
-    }
-
-    /// Consume the unchanged source with its preadmitted storage.
-    /// This recovers no root or destination authority.
-    ///
-    /// # Panics
-    /// Panics if the supplied storage cannot hold this unchanged source.
-    #[doc(hidden)]
-    pub fn into_prepared_owner_restore(
-        self,
-        storage: PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
-    ) -> PreparedMapUpdateCandidateSemanticWorkspace {
-        assert_eq!(
-            storage.0.hybrid_semantics.len(),
-            self.hybrid_schedules.len()
-        );
-        assert!(storage.0.hybrid_schedules.capacity() >= self.hybrid_schedules.len());
-        self.into_prepared_transfer(storage.0)
-    }
-}
+pub type PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage =
+    PreparedMapUpdateCandidateSemanticWorkspaceStorage<Detached>;
+#[doc(hidden)]
+pub type PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage =
+    PreparedMapUpdateCandidateSemanticWorkspaceStorage<Seated>;
 
 /// Inert custody of exact lexical semantic progress and selected value pins.
 /// Moving this carrier grants no root projection or destination authority.
@@ -4762,7 +4689,8 @@ pub enum RegionSetMapUpdatePointCommit {
 /// immutable plan and Store, and logical routes requalify exactly. It clears
 /// on a changed logical route or candidate and before terminal retirement.
 #[doc(hidden)]
-pub struct PreparedMapUpdateCandidateSemanticWorkspace {
+#[must_use = "a resumable session must resume, transfer, or retire"]
+pub struct PreparedMapUpdateCandidateSemanticWorkspaceIn<C: PinCustody> {
     receipt_update_generation: Option<u64>,
     routed_lookup: Option<PreparedRoutedMapLookup>,
     receipt_source: Option<PreparedMapUpdateSemanticReceiptSource>,
@@ -4787,7 +4715,7 @@ pub struct PreparedMapUpdateCandidateSemanticWorkspace {
     resident_roles: Vec<usize>,
     pending_resident_identity_capacity: bool,
     flat_snapshot_entry: Option<PreparedMapUpdateFlatSnapshotEntry>,
-    hybrid_schedules: Vec<PreparedMapUpdateHybridSchedule>,
+    hybrid_schedules: Vec<PreparedMapUpdateHybridScheduleIn<C>>,
     cancellation_bindings: Vec<PersistentSemanticPlanBindingSession>,
     hybrid_schedule_indices: HashMap<usize, usize>,
     pending_hybrid_schedule: Option<PreparedMapUpdatePendingHybridSchedule>,
@@ -4796,337 +4724,23 @@ pub struct PreparedMapUpdateCandidateSemanticWorkspace {
     pending_root_binding: Option<ReachableSemanticBindingFamily>,
     pending_binding_need: Option<ReachableSemanticBindingNeed>,
     bindings: PersistentSemanticPlanBindingSession,
-    semantic: PreparedLexicalSemanticWorkspace,
+    semantic: PreparedLexicalSemanticWorkspaceIn<C>,
 }
+
+#[doc(hidden)]
+pub type PreparedMapUpdateCandidateSemanticWorkspace =
+    PreparedMapUpdateCandidateSemanticWorkspaceIn<Seated>;
 
 /// Inert custody of the unchanged candidate routes, bindings and semantic work.
 /// All resident role ordinals and weak publication receipts remain exact.
 #[doc(hidden)]
-#[must_use = "candidate semantic custody must restore or retire"]
-pub struct PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
-    receipt_update_generation: Option<u64>,
-    routed_lookup: Option<PreparedRoutedMapLookup>,
-    receipt_source: Option<PreparedMapUpdateSemanticReceiptSource>,
-    receipt_pair: Option<(
-        PreparedMapUpdateSemanticReceiptSource,
-        PreparedMapUpdateSemanticReceiptSource,
-    )>,
-    receipt_plan: Weak<PersistentSemanticPlan>,
-    receipt_store: Weak<PersistentMapStore>,
-    route_hash: Option<MapKeyHash64>,
-    route_base_candidate_count: Option<usize>,
-    route_base_depth: Option<usize>,
-    route_overlay_candidate_count: Option<usize>,
-    route_overlay_depth: Option<usize>,
-    candidate: Option<usize>,
-    pending_resident_root: Option<PreparedMapUpdateResidentSemanticRootNeed>,
-    pending_resident_role: Option<usize>,
-    pending_resident_root_after_pair: Option<PreparedMapUpdateResidentSemanticRootNeed>,
-    pending_resident_role_after_pair: Option<usize>,
-    resident_publication: Option<RegionRootScanIdentity>,
-    resident_identities: HashMap<LiveSemanticObject, usize>,
-    resident_roles: Vec<usize>,
-    pending_resident_identity_capacity: bool,
-    flat_snapshot_entry: Option<PreparedMapUpdateFlatSnapshotEntry>,
-    hybrid_schedules: Vec<PreparedMapUpdateHybridScheduleTransfer>,
-    cancellation_bindings: Vec<PersistentSemanticPlanBindingSession>,
-    hybrid_schedule_indices: HashMap<usize, usize>,
-    pending_hybrid_schedule: Option<PreparedMapUpdatePendingHybridSchedule>,
-    pending_binding_parent_role: Option<usize>,
-    pending_binding_task_target: Option<PreparedMapUpdateSemanticTaskTarget>,
-    pending_root_binding: Option<ReachableSemanticBindingFamily>,
-    pending_binding_need: Option<ReachableSemanticBindingNeed>,
-    bindings: PersistentSemanticPlanBindingSession,
-    semantic: PreparedLexicalSemanticWorkspaceTransfer,
-}
+pub type PreparedMapUpdateCandidateSemanticWorkspaceTransfer =
+    PreparedMapUpdateCandidateSemanticWorkspaceIn<Detached>;
 
 const _: () = {
     const fn assert_send<T: Send>() {}
     assert_send::<PreparedMapUpdateCandidateSemanticWorkspaceTransfer>();
 };
-
-struct CandidateSemanticTransferScratch<D: PinCustody, S> {
-    semantic: PreparedLexicalSemanticWorkspaceStorage<D>,
-    hybrid_semantics: Vec<PreparedLexicalSemanticWorkspaceStorage<D>>,
-    hybrid_schedules: Vec<S>,
-}
-
-impl PreparedMapUpdateCandidateSemanticWorkspace {
-    fn transfer_storage(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        CandidateSemanticTransferScratch<Detached, PreparedMapUpdateHybridScheduleTransfer>,
-        RegionSetSemanticWorkspaceTransferRejection,
-    > {
-        self.transfer_storage_for(owner, lease)
-    }
-
-    fn transfer_storage_for<D: PinCustody, S>(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<CandidateSemanticTransferScratch<D, S>, RegionSetSemanticWorkspaceTransferRejection>
-    {
-        validate_semantic_transfer_identity(owner, lease, self.resident_publication.as_ref())?;
-        let semantic = self.semantic.custody_storage::<D>(owner, lease)?;
-        let mut hybrid_semantics = Vec::new();
-        let mut hybrid_schedules = Vec::new();
-        hybrid_semantics
-            .try_reserve_exact(self.hybrid_schedules.len())
-            .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
-        hybrid_schedules
-            .try_reserve_exact(self.hybrid_schedules.capacity())
-            .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
-        for schedule in &self.hybrid_schedules {
-            hybrid_semantics.push(schedule.order_semantic.custody_storage::<D>(owner, lease)?);
-        }
-        Ok(CandidateSemanticTransferScratch {
-            semantic,
-            hybrid_semantics,
-            hybrid_schedules,
-        })
-    }
-
-    fn validate_custody(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
-        validate_semantic_transfer_identity(owner, lease, self.resident_publication.as_ref())?;
-        self.semantic.validate_custody(owner, lease)?;
-        for schedule in &self.hybrid_schedules {
-            schedule.order_semantic.validate_custody(owner, lease)?;
-        }
-        Ok(())
-    }
-
-    fn into_prepared_transfer(
-        self,
-        scratch: CandidateSemanticTransferScratch<
-            Detached,
-            PreparedMapUpdateHybridScheduleTransfer,
-        >,
-    ) -> PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
-        assert_eq!(scratch.hybrid_semantics.len(), self.hybrid_schedules.len());
-        assert!(scratch.hybrid_schedules.is_empty());
-        assert!(scratch.hybrid_schedules.capacity() >= self.hybrid_schedules.len());
-        let Self {
-            receipt_update_generation,
-            routed_lookup,
-            receipt_source,
-            receipt_pair,
-            receipt_plan,
-            receipt_store,
-            route_hash,
-            route_base_candidate_count,
-            route_base_depth,
-            route_overlay_candidate_count,
-            route_overlay_depth,
-            candidate,
-            pending_resident_root,
-            pending_resident_role,
-            pending_resident_root_after_pair,
-            pending_resident_role_after_pair,
-            resident_publication,
-            resident_identities,
-            resident_roles,
-            pending_resident_identity_capacity,
-            flat_snapshot_entry,
-            hybrid_schedules,
-            cancellation_bindings,
-            hybrid_schedule_indices,
-            pending_hybrid_schedule,
-            pending_binding_parent_role,
-            pending_binding_task_target,
-            pending_root_binding,
-            pending_binding_need,
-            bindings,
-            semantic,
-        } = self;
-        let CandidateSemanticTransferScratch {
-            semantic: values,
-            hybrid_semantics,
-            hybrid_schedules: mut schedules,
-        } = scratch;
-        let semantic = semantic.into_custody(values);
-        for (schedule, values) in hybrid_schedules.into_iter().zip(hybrid_semantics) {
-            schedules.push(schedule.into_prepared_transfer(values));
-        }
-        let hybrid_schedules = schedules;
-        PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
-            receipt_update_generation,
-            routed_lookup,
-            receipt_source,
-            receipt_pair,
-            receipt_plan,
-            receipt_store,
-            route_hash,
-            route_base_candidate_count,
-            route_base_depth,
-            route_overlay_candidate_count,
-            route_overlay_depth,
-            candidate,
-            pending_resident_root,
-            pending_resident_role,
-            pending_resident_root_after_pair,
-            pending_resident_role_after_pair,
-            resident_publication,
-            resident_identities,
-            resident_roles,
-            pending_resident_identity_capacity,
-            flat_snapshot_entry,
-            hybrid_schedules,
-            cancellation_bindings,
-            hybrid_schedule_indices,
-            pending_hybrid_schedule,
-            pending_binding_parent_role,
-            pending_binding_task_target,
-            pending_root_binding,
-            pending_binding_need,
-            bindings,
-            semantic,
-        }
-    }
-}
-
-impl PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
-    fn transfer_storage(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        CandidateSemanticTransferScratch<Seated, PreparedMapUpdateHybridSchedule>,
-        RegionSetSemanticWorkspaceTransferRejection,
-    > {
-        self.transfer_storage_for(owner, lease)
-    }
-
-    fn transfer_storage_for<D: PinCustody, S>(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<CandidateSemanticTransferScratch<D, S>, RegionSetSemanticWorkspaceTransferRejection>
-    {
-        validate_semantic_transfer_identity(owner, lease, self.resident_publication.as_ref())?;
-        let semantic = self.semantic.custody_storage::<D>(owner, lease)?;
-        let mut hybrid_semantics = Vec::new();
-        let mut hybrid_schedules = Vec::new();
-        hybrid_semantics
-            .try_reserve_exact(self.hybrid_schedules.len())
-            .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
-        hybrid_schedules
-            .try_reserve_exact(self.hybrid_schedules.capacity())
-            .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
-        for schedule in &self.hybrid_schedules {
-            hybrid_semantics.push(schedule.order_semantic.custody_storage::<D>(owner, lease)?);
-        }
-        Ok(CandidateSemanticTransferScratch {
-            semantic,
-            hybrid_semantics,
-            hybrid_schedules,
-        })
-    }
-
-    fn validate_custody(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
-        validate_semantic_transfer_identity(owner, lease, self.resident_publication.as_ref())?;
-        self.semantic.validate_custody(owner, lease)?;
-        for schedule in &self.hybrid_schedules {
-            schedule.order_semantic.validate_custody(owner, lease)?;
-        }
-        Ok(())
-    }
-
-    fn into_prepared_transfer(
-        self,
-        scratch: CandidateSemanticTransferScratch<Seated, PreparedMapUpdateHybridSchedule>,
-    ) -> PreparedMapUpdateCandidateSemanticWorkspace {
-        assert_eq!(scratch.hybrid_semantics.len(), self.hybrid_schedules.len());
-        assert!(scratch.hybrid_schedules.is_empty());
-        assert!(scratch.hybrid_schedules.capacity() >= self.hybrid_schedules.len());
-        let Self {
-            receipt_update_generation,
-            routed_lookup,
-            receipt_source,
-            receipt_pair,
-            receipt_plan,
-            receipt_store,
-            route_hash,
-            route_base_candidate_count,
-            route_base_depth,
-            route_overlay_candidate_count,
-            route_overlay_depth,
-            candidate,
-            pending_resident_root,
-            pending_resident_role,
-            pending_resident_root_after_pair,
-            pending_resident_role_after_pair,
-            resident_publication,
-            resident_identities,
-            resident_roles,
-            pending_resident_identity_capacity,
-            flat_snapshot_entry,
-            hybrid_schedules,
-            cancellation_bindings,
-            hybrid_schedule_indices,
-            pending_hybrid_schedule,
-            pending_binding_parent_role,
-            pending_binding_task_target,
-            pending_root_binding,
-            pending_binding_need,
-            bindings,
-            semantic,
-        } = self;
-        let CandidateSemanticTransferScratch {
-            semantic: values,
-            hybrid_semantics,
-            hybrid_schedules: mut schedules,
-        } = scratch;
-        let semantic = semantic.into_custody(values);
-        for (schedule, values) in hybrid_schedules.into_iter().zip(hybrid_semantics) {
-            schedules.push(schedule.into_prepared_transfer(values));
-        }
-        let hybrid_schedules = schedules;
-        PreparedMapUpdateCandidateSemanticWorkspace {
-            receipt_update_generation,
-            routed_lookup,
-            receipt_source,
-            receipt_pair,
-            receipt_plan,
-            receipt_store,
-            route_hash,
-            route_base_candidate_count,
-            route_base_depth,
-            route_overlay_candidate_count,
-            route_overlay_depth,
-            candidate,
-            pending_resident_root,
-            pending_resident_role,
-            pending_resident_root_after_pair,
-            pending_resident_role_after_pair,
-            resident_publication,
-            resident_identities,
-            resident_roles,
-            pending_resident_identity_capacity,
-            flat_snapshot_entry,
-            hybrid_schedules,
-            cancellation_bindings,
-            hybrid_schedule_indices,
-            pending_hybrid_schedule,
-            pending_binding_parent_role,
-            pending_binding_task_target,
-            pending_root_binding,
-            pending_binding_need,
-            bindings,
-            semantic,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreparedMapUpdateSemanticReceiptSource {
@@ -5814,7 +5428,7 @@ enum PreparedMapUpdateHybridScheduleMode {
     UnorderedHash,
 }
 
-struct PreparedMapUpdateHybridSchedule {
+struct PreparedMapUpdateHybridScheduleIn<C: PinCustody> {
     parent_role: usize,
     requester: PreparedMapUpdateSemanticTaskTarget,
     version: PreparedMapUpdateHybridVersion,
@@ -5822,77 +5436,11 @@ struct PreparedMapUpdateHybridSchedule {
     state: PreparedMapUpdateHybridScheduleState,
     mode: PreparedMapUpdateHybridScheduleMode,
     bindings: PersistentSemanticPlanBindingSession,
-    order_semantic: PreparedLexicalSemanticWorkspace,
+    order_semantic: PreparedLexicalSemanticWorkspaceIn<C>,
 }
 
-struct PreparedMapUpdateHybridScheduleTransfer {
-    parent_role: usize,
-    requester: PreparedMapUpdateSemanticTaskTarget,
-    version: PreparedMapUpdateHybridVersion,
-    entries: Vec<PreparedMapUpdateHybridScheduleEntry>,
-    state: PreparedMapUpdateHybridScheduleState,
-    mode: PreparedMapUpdateHybridScheduleMode,
-    bindings: PersistentSemanticPlanBindingSession,
-    order_semantic: PreparedLexicalSemanticWorkspaceTransfer,
-}
-
-impl PreparedMapUpdateHybridSchedule {
-    fn into_prepared_transfer(
-        self,
-        values: PreparedLexicalSemanticWorkspaceStorage<Detached>,
-    ) -> PreparedMapUpdateHybridScheduleTransfer {
-        let Self {
-            parent_role,
-            requester,
-            version,
-            entries,
-            state,
-            mode,
-            bindings,
-            order_semantic,
-        } = self;
-        let order_semantic = order_semantic.into_custody(values);
-        PreparedMapUpdateHybridScheduleTransfer {
-            parent_role,
-            requester,
-            version,
-            entries,
-            state,
-            mode,
-            bindings,
-            order_semantic,
-        }
-    }
-}
-
-impl PreparedMapUpdateHybridScheduleTransfer {
-    fn into_prepared_transfer(
-        self,
-        values: PreparedLexicalSemanticWorkspaceStorage<Seated>,
-    ) -> PreparedMapUpdateHybridSchedule {
-        let Self {
-            parent_role,
-            requester,
-            version,
-            entries,
-            state,
-            mode,
-            bindings,
-            order_semantic,
-        } = self;
-        let order_semantic = order_semantic.into_custody(values);
-        PreparedMapUpdateHybridSchedule {
-            parent_role,
-            requester,
-            version,
-            entries,
-            state,
-            mode,
-            bindings,
-            order_semantic,
-        }
-    }
-}
+type PreparedMapUpdateHybridSchedule = PreparedMapUpdateHybridScheduleIn<Seated>;
+type PreparedMapUpdateHybridScheduleTransfer = PreparedMapUpdateHybridScheduleIn<Detached>;
 
 #[derive(Clone)]
 struct PreparedMapUpdatePendingHybridSchedule {
@@ -6215,7 +5763,6 @@ enum PreparedHybridScheduleStep {
 
 impl PreparedMapUpdateCandidateSemanticWorkspace {
     /// Create empty candidate semantic authority without allocating.
-    #[must_use]
     pub fn new() -> Self {
         Self {
             receipt_update_generation: None,
@@ -58595,41 +58142,6 @@ impl B5RetirementGuard {
 impl Drop for B5RetirementGuard {
     fn drop(&mut self) {
         self.drain();
-    }
-}
-
-impl PreparedMapUpdateCandidateSemanticWorkspace {
-    /// Admit empty inverse buffers before withdrawing this unchanged source.
-    /// The storage stays on the source worker and owns no roots or owner receipt.
-    ///
-    /// # Errors
-    /// Returns allocation, publication, lease or pin refusal without consumption.
-    #[doc(hidden)]
-    pub fn prepare_owner_rollback_storage(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
-        RegionSetSemanticWorkspaceTransferRejection,
-    > {
-        self.transfer_storage_for(owner, lease)
-            .map(PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage)
-    }
-}
-
-impl PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
-    /// Revalidate exact custody without allocating inverse buffers.
-    ///
-    /// # Errors
-    /// Returns publication, lease or pin refusal without consumption.
-    #[doc(hidden)]
-    pub fn validate_owner_restore(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
-        self.validate_custody(owner, lease)
     }
 }
 

@@ -29375,24 +29375,18 @@ fn selection_values_pointer(workspace: &PreparedLexicalSemanticWorkspace) -> *co
     )
 }
 
-fn candidate_scratch_buffers<D: PinCustody, S>(
-    scratch: &CandidateSemanticTransferScratch<D, S>,
+fn candidate_storage_buffers<D: PinCustody>(
+    storage: &PreparedMapUpdateCandidateSemanticWorkspaceStorage<D>,
 ) -> CandidateBuffers {
     (
-        scratch.semantic.0.as_ptr().cast(),
-        scratch
+        storage.semantic.0.as_ptr().cast(),
+        storage
             .hybrid_semantics
             .iter()
             .map(|values| values.0.as_ptr().cast())
             .collect(),
-        scratch.hybrid_schedules.as_ptr().cast(),
+        storage.hybrid_schedules.as_ptr().cast(),
     )
-}
-
-fn candidate_storage_buffers(
-    storage: &PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
-) -> CandidateBuffers {
-    candidate_scratch_buffers(&storage.0)
 }
 
 fn candidate_workspace_buffers(
@@ -29431,7 +29425,7 @@ fn portable_hash_storage_buffers(
         storage
             .workspaces_for_test()
             .iter()
-            .map(candidate_scratch_buffers)
+            .map(candidate_storage_buffers)
             .collect(),
     )
 }

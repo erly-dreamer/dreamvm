@@ -130,10 +130,7 @@ struct RegionSetPortableHashMapFrameTransfer {
 impl RegionSetPortableHashMapFrame {
     fn into_prepared_transfer(
         self,
-        scratch: CandidateSemanticTransferScratch<
-            Detached,
-            PreparedMapUpdateHybridScheduleTransfer,
-        >,
+        storage: PreparedMapUpdateCandidateSemanticWorkspaceStorage<Detached>,
     ) -> RegionSetPortableHashMapFrameTransfer {
         let Self {
             source,
@@ -145,7 +142,7 @@ impl RegionSetPortableHashMapFrame {
             pending_need,
             ready,
         } = self;
-        let workspace = workspace.into_prepared_transfer(scratch);
+        let workspace = workspace.into_custody(storage);
         RegionSetPortableHashMapFrameTransfer {
             source,
             position,
@@ -162,7 +159,7 @@ impl RegionSetPortableHashMapFrame {
 impl RegionSetPortableHashMapFrameTransfer {
     fn into_prepared_transfer(
         self,
-        scratch: CandidateSemanticTransferScratch<Seated, PreparedMapUpdateHybridSchedule>,
+        storage: PreparedMapUpdateCandidateSemanticWorkspaceStorage<Seated>,
     ) -> RegionSetPortableHashMapFrame {
         let Self {
             source,
@@ -174,7 +171,7 @@ impl RegionSetPortableHashMapFrameTransfer {
             pending_need,
             ready,
         } = self;
-        let workspace = workspace.into_prepared_transfer(scratch);
+        let workspace = workspace.into_custody(storage);
         RegionSetPortableHashMapFrame {
             source,
             position,
@@ -2215,29 +2212,21 @@ impl RegionSetOwner {
     }
 }
 
-struct PortableHashTransferStorage<F, D: PinCustody, S> {
+struct PortableHashTransferStorage<F, D: PinCustody> {
     frames: Vec<F>,
-    workspaces: Vec<CandidateSemanticTransferScratch<D, S>>,
+    workspaces: Vec<PreparedMapUpdateCandidateSemanticWorkspaceStorage<D>>,
 }
 
 /// Empty conversion buffers. This grants no root or heap authority.
 #[doc(hidden)]
 pub struct RegionSetPortableHashSessionOwnerTransferStorage(
-    PortableHashTransferStorage<
-        RegionSetPortableHashMapFrameTransfer,
-        Detached,
-        PreparedMapUpdateHybridScheduleTransfer,
-    >,
+    PortableHashTransferStorage<RegionSetPortableHashMapFrameTransfer, Detached>,
 );
 
 /// Empty source-local inverse buffers. This grants no root or heap authority.
 #[doc(hidden)]
 pub struct RegionSetPortableHashSessionOwnerRestoreStorage(
-    PortableHashTransferStorage<
-        RegionSetPortableHashMapFrame,
-        Seated,
-        PreparedMapUpdateHybridSchedule,
-    >,
+    PortableHashTransferStorage<RegionSetPortableHashMapFrame, Seated>,
 );
 
 #[cfg(test)]
@@ -2248,17 +2237,17 @@ impl RegionSetPortableHashSessionOwnerRestoreStorage {
 
     pub(super) fn workspaces_for_test(
         &self,
-    ) -> &[CandidateSemanticTransferScratch<Seated, PreparedMapUpdateHybridSchedule>] {
+    ) -> &[PreparedMapUpdateCandidateSemanticWorkspaceStorage<Seated>] {
         &self.0.workspaces
     }
 }
 
 impl RegionSetPortableHashSession {
-    fn prepare_hash_storage<F, D: PinCustody, S>(
+    fn prepare_hash_storage<F, D: PinCustody>(
         &self,
         owner: &RegionSetOwner,
         lease: &SchedulerTermLease,
-    ) -> Result<PortableHashTransferStorage<F, D, S>, RegionSetSemanticWorkspaceTransferRejection>
+    ) -> Result<PortableHashTransferStorage<F, D>, RegionSetSemanticWorkspaceTransferRejection>
     {
         validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
         let mut frames = Vec::new();
@@ -2270,7 +2259,7 @@ impl RegionSetPortableHashSession {
             .try_reserve_exact(self.maps.len())
             .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
         for frame in &self.maps {
-            workspaces.push(frame.workspace.transfer_storage_for(owner, lease)?);
+            workspaces.push(frame.workspace.custody_storage::<D>(owner, lease)?);
         }
         Ok(PortableHashTransferStorage { frames, workspaces })
     }
@@ -2335,11 +2324,11 @@ impl RegionSetPortableHashSession {
 }
 
 impl RegionSetPortableHashSessionTransfer {
-    fn prepare_hash_storage<F, D: PinCustody, S>(
+    fn prepare_hash_storage<F, D: PinCustody>(
         &self,
         owner: &RegionSetOwner,
         lease: &SchedulerTermLease,
-    ) -> Result<PortableHashTransferStorage<F, D, S>, RegionSetSemanticWorkspaceTransferRejection>
+    ) -> Result<PortableHashTransferStorage<F, D>, RegionSetSemanticWorkspaceTransferRejection>
     {
         validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
         let mut frames = Vec::new();
@@ -2351,7 +2340,7 @@ impl RegionSetPortableHashSessionTransfer {
             .try_reserve_exact(self.maps.len())
             .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
         for frame in &self.maps {
-            workspaces.push(frame.workspace.transfer_storage_for(owner, lease)?);
+            workspaces.push(frame.workspace.custody_storage::<D>(owner, lease)?);
         }
         Ok(PortableHashTransferStorage { frames, workspaces })
     }
