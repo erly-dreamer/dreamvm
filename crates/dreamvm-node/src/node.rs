@@ -521,6 +521,9 @@ pub struct DreamNode {
     /// reply), retained across bounded encoder and transport drive calls. While
     /// present, no later distribution operation may pass it.
     pub(crate) selected_dist_head: Option<crate::driver::SelectedDistHead>,
+    /// Outbound heads retired so far. A serve loop reads it to tell a stream of
+    /// heads that each finish from one head that is stuck.
+    pub(crate) selected_dist_heads_retired: u64,
     /// The dialer used for outbound `connect`.
     ///
     /// A single `DistClient` carrying the local identity + EPMD address;
@@ -1139,6 +1142,7 @@ impl DreamNode {
             #[cfg(test)]
             reverse_exit_admission_refusals: std::sync::atomic::AtomicU32::new(0),
             selected_dist_head: None,
+            selected_dist_heads_retired: 0,
             dialer,
             acceptor: None,
             net_ticktime: std::time::Duration::from_secs(60),

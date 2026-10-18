@@ -3439,6 +3439,13 @@ impl DreamNode {
                 .is_some_and(|ingress| !ingress.is_empty())
     }
 
+    /// How many outbound heads have been retired since the node was built.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_dist_heads_retired(&self) -> u64 {
+        self.selected_dist_heads_retired
+    }
+
     /// Take a claimed outbox as the durable, production-ordered ingress.
     ///
     /// A later claim cannot pass signals already waiting, so the caller
@@ -3628,7 +3635,7 @@ impl DreamNode {
         let Some(head) = self.selected_dist_head.take() else {
             return;
         };
-        self.selected_dist_head = match head {
+        let next = match head {
             SelectedDistHead::Send(head) => self.drive_selected_dist_send_head(head, scheduler),
             SelectedDistHead::GroupLeader(control) => self
                 .drive_selected_dist_group_leader_once(control, scheduler)
@@ -3644,6 +3651,10 @@ impl DreamNode {
                 SelectedDistSpawnReplyDrive::Complete => None,
             },
         };
+        if next.is_none() {
+            self.selected_dist_heads_retired += 1;
+        }
+        self.selected_dist_head = next;
     }
 
     /// Take consecutive turns of a send head while each one advances it.

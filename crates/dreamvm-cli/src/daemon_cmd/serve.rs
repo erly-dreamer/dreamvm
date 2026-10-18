@@ -264,6 +264,7 @@ pub(super) async fn drive_scheduler_until_signal(
         let mut teardown_started = false;
         let mut dynamic_dist_cadence = DynamicDistPrimaryCadence::new();
         let mut head_spins = 0u32;
+        let mut last_heads_retired = 0u64;
 
         // On-demand distribution. `None` until a BEAM `net_kernel:start`
         // brings it up; `Some` thereafter for the process lifetime. While
@@ -429,12 +430,16 @@ pub(super) async fn drive_scheduler_until_signal(
                         let head_pending = on_demand.as_ref().is_some_and(|dist| {
                             dist.runtime.node().selected_dist_outbound_pending()
                         });
+                        let heads_retired = on_demand
+                            .as_ref()
+                            .map_or(0, |dist| dist.runtime.node().selected_dist_heads_retired());
+                        if !head_pending || heads_retired != last_heads_retired {
+                            head_spins = 0;
+                            last_heads_retired = heads_retired;
+                        }
                         if head_pending && head_spins < HEAD_SPIN_LIMIT {
                             head_spins += 1;
                             break;
-                        }
-                        if !head_pending {
-                            head_spins = 0;
                         }
                         let max_wait_ms = if scheduler.has_runnable_work() { 1 } else { 10 };
                         scheduler.park_for_io_public(on_demand_tick_wait(
@@ -1056,6 +1061,7 @@ pub(super) async fn run_until_signal(
     }
     let mut next_reconnect = Instant::now() + reconnect_interval;
     let mut head_spins = 0u32;
+    let mut last_heads_retired = 0u64;
 
     while forced_exit_code.is_none() {
         distribution.service_configured_net_kernel(scheduler).await;
@@ -1249,8 +1255,10 @@ pub(super) async fn run_until_signal(
             && !scheduler.has_runnable_work()
             && !scheduler.has_pollable_traps()
             && distribution.node().selected_dist_outbound_pending();
-        if !head_only {
+        let heads_retired = distribution.node().selected_dist_heads_retired();
+        if !head_only || heads_retired != last_heads_retired {
             head_spins = 0;
+            last_heads_retired = heads_retired;
         }
         if busy && head_only && head_spins < HEAD_SPIN_LIMIT {
             head_spins += 1;
