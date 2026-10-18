@@ -189,6 +189,18 @@ pub(super) fn run_boot_script(
     use dreamvm_code_server::parse_boot_script;
 
     let Some(raw) = &args.boot else {
+        // Without a boot script OTP's `erl` still runs the default `start`
+        // script, so `init:script_id/0` names it; `release_handler:init/1`
+        // matches on that tuple and sasl cannot start on `[]`.
+        let release = dreamvm_interp::pinned_otp_version();
+        let major = release.split('.').next().unwrap_or(release);
+        let init_args = Arc::clone(&*scheduler.init_args());
+        scheduler.set_init_args(
+            init_args
+                .as_ref()
+                .clone()
+                .with_script_id("Erlang/OTP".to_owned(), major.to_owned()),
+        );
         daemon_enote!(
             "dreamvm daemon: no --boot supplied; \
              continuing with lazy-load-only flow (apps must be started over the wire)"
