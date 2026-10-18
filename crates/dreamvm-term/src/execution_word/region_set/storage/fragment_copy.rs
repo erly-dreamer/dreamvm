@@ -205,6 +205,7 @@ fn module_literal_persistent_root(
     }
 }
 
+#[cfg_attr(test, expect(dead_code, reason = "used only by non-test builds"))]
 struct PreparedModuleLiteralHamtStores {
     stores: HashMap<usize, Arc<PersistentMapStore>>,
     #[cfg(test)]
@@ -671,6 +672,10 @@ fn planning_allocation(capacity: usize) -> u64 {
 }
 
 impl FragmentCopyPlan {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "exercised only by the dreamvm-term tests")
+    )]
     pub(super) fn prepare(
         source: &FragmentHeapCopySource,
         first_direct_index: usize,
@@ -690,6 +695,10 @@ impl FragmentCopyPlan {
         .ok_or(FragmentHeapCopyRejection::InvalidReference)
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "exercised only by the dreamvm-term tests")
+    )]
     pub(super) fn prepare_module_literal(
         source: &FragmentHeapCopySource,
         first_direct_index: usize,
@@ -2583,6 +2592,10 @@ pub(super) enum FragmentHeapCopyRejection {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "exercised only by the dreamvm-term tests")
+)]
 pub(super) enum FragmentHeapCopyFaultPoint {
     Existing(RelocationFaultPoint),
     BeforePlanning,

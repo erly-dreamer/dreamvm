@@ -799,28 +799,6 @@ impl RegionSetOwner {
         Ok(selected.into_heap_copy_transit(binding))
     }
 
-    fn prepare_shared_module_literal_heap_copy_transit(
-        &self,
-        lease: &SchedulerTermLease,
-        selected: SharedFragmentRoot,
-        hamt_state: Option<usize>,
-        hamts: Option<Arc<ActivatedModuleLiteralHamtCohort>>,
-    ) -> Result<FragmentHeapCopyTransit, FragmentHeapCopyTransitFailure> {
-        let (_, binding) = match self.begin_fragment_heap_copy(lease) {
-            Ok(pair) => pair,
-            Err(rejection) => {
-                let terminal = selected.reject_heap_copy_destination(rejection);
-                return Err(FragmentHeapCopyTransitFailure {
-                    rejection: FragmentHeapCopyRejection::TermDomain(rejection),
-                    retirement_incident: terminal
-                        .retirement_panicked
-                        .then_some(B5RetirementIncident::FragmentSource),
-                });
-            }
-        };
-        Ok(selected.into_module_literal_heap_copy_transit(binding, hamt_state, hamts))
-    }
-
     pub(super) fn prepare_shared_owned_cohort_heap_copy_transit(
         &self,
         lease: &SchedulerTermLease,
@@ -888,6 +866,10 @@ impl RegionSetOwner {
     #[allow(
         clippy::result_large_err,
         reason = "typed failure returns the exact B5 owner and root cohort without boxing"
+    )]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "exercised only by the dreamvm-term tests")
     )]
     pub(super) fn install_fragment_copy(
         self,

@@ -23,10 +23,6 @@ impl<'roots> PreparedMapUpdateResidentRootSet<'roots> {
         let semantic = role.checked_sub(self.roots.len())?;
         self.semantic_roots.get(semantic).copied()
     }
-
-    fn len(&self) -> Option<usize> {
-        self.roots.len().checked_add(self.semantic_roots.len())
-    }
 }
 
 impl PreparedLexicalSemanticRelation {
@@ -923,29 +919,6 @@ impl PreparedLexicalSemanticSource<'_> {
             Self::Activated(source) => source.loader_root_atom_registry_index(),
             Self::Candidate(_) => None,
         }
-    }
-
-    fn same_portable_word(&self, stored: &PersistentRoot) -> Result<bool, PersistentMapRejection> {
-        let Some(stored) = stored.as_inline() else {
-            return Ok(false);
-        };
-        Ok(
-            match (
-                stored.as_small(),
-                stored.as_atom(),
-                stored.is_nil(),
-                self.root_value()?,
-            ) {
-                (Some(left), None, false, SemanticValue::Scalar(SemanticScalar::Small(right))) => {
-                    left == right.value()
-                }
-                (None, Some(left), false, SemanticValue::Scalar(SemanticScalar::Atom(right))) => {
-                    left.as_str() == right
-                }
-                (None, None, true, SemanticValue::Scalar(SemanticScalar::Nil)) => true,
-                _ => false,
-            },
-        )
     }
 
     fn wrap_resident_value(

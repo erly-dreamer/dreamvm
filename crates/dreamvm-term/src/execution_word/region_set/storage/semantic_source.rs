@@ -201,38 +201,6 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
 }
 
 impl<'source> LiveRegionSemanticSource<'source> {
-    fn push_children(
-        stack: &mut Vec<ExecutionWord>,
-        children: &[ExecutionWord],
-        scratch: &mut SemanticWorkspaceScratchBudget<'_>,
-    ) -> Result<(), PersistentMapRejection> {
-        scratch.reserve_vec(
-            stack,
-            children.len(),
-            false,
-            "live semantic resident children",
-        )?;
-        stack.extend_from_slice(children);
-        Ok(())
-    }
-
-    fn push_stored_execution(
-        source: &LiveB5Source<'_>,
-        stack: &mut Vec<ExecutionWord>,
-        space: DirectSpace,
-        index: usize,
-        scratch: &mut SemanticWorkspaceScratchBudget<'_>,
-    ) -> Result<(), PersistentMapRejection> {
-        let word = source
-            .word(space, index)
-            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
-            .decode_execution()
-            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?;
-        scratch.reserve_vec(stack, 1, false, "live semantic resident child")?;
-        stack.push(word);
-        Ok(())
-    }
-
     pub(super) fn direct_header(
         source: &LiveB5Source<'_>,
         space: DirectSpace,

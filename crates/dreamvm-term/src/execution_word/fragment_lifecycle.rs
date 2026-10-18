@@ -5276,28 +5276,6 @@ impl SharedFragmentRoot {
         }
     }
 
-    pub(super) fn into_module_literal_heap_copy_transit(
-        self,
-        destination: FragmentHeapCopyBinding,
-        hamt_state: Option<usize>,
-        hamts: Option<Arc<ActivatedModuleLiteralHamtCohort>>,
-    ) -> FragmentHeapCopyTransit {
-        let root = self
-            .resolve()
-            .expect("an activated literal retains one checked public root");
-        let Self { fragment, root: _ } = self;
-        FragmentHeapCopyTransit {
-            backing: Some(FragmentHeapCopyBacking::Shared(fragment)),
-            destination,
-            roots: FragmentHeapCopyRootSelection::ModuleLiteralCohort {
-                roots: Box::new([root]),
-                hamt_states: Box::new([hamt_state]),
-                hamts,
-                origin: None,
-            },
-        }
-    }
-
     pub(super) fn projection(
         &self,
     ) -> Result<(&FragmentBackingV1, ResolvedFragmentRoot), RootResolutionRejection> {

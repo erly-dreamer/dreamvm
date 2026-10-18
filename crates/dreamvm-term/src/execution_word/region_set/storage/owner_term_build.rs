@@ -2703,7 +2703,6 @@ impl RegionSetOwner {
                     .map_or(0, |outputs| outputs.values.len()),
                 direct_words: plan.direct_words,
                 cold_descriptors: plan.cold_descriptors,
-                young_binary_words: plan.young_binary_words,
             },
             charge,
         )
@@ -2967,7 +2966,6 @@ impl RegionSetOwner {
                     .map_or(0, |outputs| outputs.values.len()),
                 direct_words: plan.direct_words,
                 cold_descriptors: plan.cold_descriptors,
-                young_binary_words: plan.young_binary_words,
             },
             charge,
         )

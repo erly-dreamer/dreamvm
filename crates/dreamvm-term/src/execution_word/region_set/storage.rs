@@ -20,11 +20,6 @@
 //! the supplied roots before replacing the allocation. Refusal preserves the
 //! original owner, and retirement releases each retained payload once.
 
-#![allow(
-    dead_code,
-    reason = "private typed operations retain focused family, fault, and lifecycle evidence"
-)]
-
 mod binary_match;
 #[cfg(test)]
 #[path = "storage/binary_match_range_evidence.rs"]
@@ -191,16 +186,15 @@ use super::super::persistent_map_store::{
     ReachableSemanticBindingFamily, ReachableSemanticBindingNeed, SemanticBinary,
     SemanticBinarySource, SemanticCanonicalIdentity, SemanticEquality, SemanticLocalIdentity,
     SemanticObjectHeader, SemanticResourceIdentity, SemanticScalar, SemanticValue, SemanticWork,
-    SemanticWorkspaceScratchBudget, SocketPersistentObject, compare_scalars, hash_scalar,
-    lexical_atom_map_scalar, lexical_binary_bit_len, lexical_bounded_map_field,
-    lexical_bounded_persistent_root, lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64,
-    lexical_function_arity_argument, lexical_is_tagged_tuple, lexical_otp_utf_sizing_role,
-    lexical_project_iodata, lexical_project_persistent_iodata, lexical_socket_address,
-    lexical_socket_controls, lexical_socket_iov_prefix, lexical_visit_persistent_list,
-    lexical_visit_projected_list, scalar_equal_with, scalar_rank,
-    semantic_compare_prepared_operation, semantic_equal_prepared_operation,
-    semantic_hash_prepared_operation, socket_persistent_field, socket_persistent_header,
-    socket_persistent_native_field, socket_persistent_root_value,
+    SocketPersistentObject, compare_scalars, hash_scalar, lexical_atom_map_scalar,
+    lexical_binary_bit_len, lexical_bounded_map_field, lexical_bounded_persistent_root,
+    lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64, lexical_function_arity_argument,
+    lexical_is_tagged_tuple, lexical_otp_utf_sizing_role, lexical_project_iodata,
+    lexical_project_persistent_iodata, lexical_socket_address, lexical_socket_controls,
+    lexical_socket_iov_prefix, lexical_visit_persistent_list, lexical_visit_projected_list,
+    scalar_equal_with, scalar_rank, semantic_compare_prepared_operation,
+    semantic_equal_prepared_operation, semantic_hash_prepared_operation, socket_persistent_field,
+    socket_persistent_header, socket_persistent_native_field, socket_persistent_root_value,
 };
 #[cfg(test)]
 use super::super::persistent_map_store::{
@@ -222,10 +216,10 @@ use super::super::structural_fragment::{
 #[cfg(test)]
 use super::super::term_domain::FragmentHeapCopyBindingRejection;
 use super::super::term_domain::{
-    ActivatedModuleLiteralHamtCohort, ActivatedModuleLiteralInline, ActivatedModuleLiteralTermRef,
-    FragmentHeapCopyDestination, ModuleLiteralValueBatchPreparationRejection,
-    PreparedModuleLiteralValueBatch, PreparedModuleLiteralValueBatchRole, PublicationTargetMarker,
-    PublicationTargetReceipt, SchedulerTermLease, TermDomainClockRejection,
+    ActivatedModuleLiteralInline, ActivatedModuleLiteralTermRef, FragmentHeapCopyDestination,
+    ModuleLiteralValueBatchPreparationRejection, PreparedModuleLiteralValueBatch,
+    PreparedModuleLiteralValueBatchRole, PublicationTargetMarker, PublicationTargetReceipt,
+    SchedulerTermLease, TermDomainClockRejection,
 };
 use super::super::{
     BINARY_WINDOW_ACTIVE_WRITABLE, BINARY_WINDOW_ALIAS, BINARY_WINDOW_INLINE, BINARY_WINDOW_LEASED,
@@ -811,6 +805,10 @@ impl ResidentBinaryLeaseDescriptor {
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "exercised only by the dreamvm-term tests")
+)]
 struct ResidentBinaryLeaseInputFailure {
     storage: BinaryStorage,
     rejection: BinaryOwnerLeaseRejection,
@@ -856,6 +854,10 @@ impl ResidentMatchContextDescriptor {
 /// Physical order retained by a resident flat map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "exercised only by the dreamvm-term tests")
+)]
 enum FlatMapPhysicalOrder {
     CanonicalAtBuild = 1,
     RetainedLifecycleOrder = 2,
@@ -1087,12 +1089,6 @@ impl ResidentMapOriginOverlay {
 
     const fn is_empty(&self) -> bool {
         self.map.is_empty()
-    }
-
-    fn allocation_identities(&self) -> impl Iterator<Item = OtpHamtAllocationIdentity> + '_ {
-        self.map
-            .physical_events()
-            .filter_map(|event| event.allocation_identity())
     }
 
     fn entries(
@@ -1426,6 +1422,10 @@ impl HamtDescriptor {
         }
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "exercised only by the dreamvm-term tests")
+    )]
     fn observe(&self) -> Result<HamtDescriptorObservation, PersistentMapRejection> {
         let census = self.store.external_lease_census()?;
         let (
@@ -2015,6 +2015,10 @@ const _: () = {
     }
 };
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "exercised only by the dreamvm-term tests")
+)]
 struct B5RelocationSuccess {
     owner: RegionSetOwner,
     roots: Box<[ExecutionWord]>,
@@ -2022,6 +2026,10 @@ struct B5RelocationSuccess {
     retirement_incident: Option<B5RetirementIncident>,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "exercised only by the dreamvm-term tests")
+)]
 struct B5RelocationFailure {
     owner: RegionSetOwner,
     roots: Box<[ExecutionWord]>,
@@ -2039,6 +2047,10 @@ struct FragmentHeapCopySuccess {
     imported_allocation_words: usize,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "exercised only by the dreamvm-term tests")
+)]
 struct FragmentHeapCopyFailure {
     owner: RegionSetOwner,
     existing_roots: Box<[ExecutionWord]>,
@@ -2059,6 +2071,10 @@ struct B5CollectionSuccess {
     retirement_incident: Option<B5RetirementIncident>,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "exercised only by the dreamvm-term tests")
+)]
 struct B5CollectionFailure {
     owner: RegionSetOwner,
     roots: Box<[ExecutionWord]>,
@@ -3444,7 +3460,6 @@ struct TermBuildChargeView<'plan> {
     outputs_len: usize,
     direct_words: usize,
     cold_descriptors: usize,
-    young_binary_words: usize,
 }
 
 /// Destination-resolved direct build consumed only by RegionSet installation.
@@ -5966,6 +5981,10 @@ impl RegionSetDetachedMessageCommit {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "exercised only by the dreamvm-term tests")
+)]
 enum RegionSetFragmentDetachFaultPoint {
     TraversalWorkAllocation,
     ReachableNodeAllocation,
@@ -6012,6 +6031,10 @@ impl RegionSetFragmentDetachFaultSelector {
         }
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "exercised only by the dreamvm-term tests")
+    )]
     fn matches(self, point: RegionSetFragmentDetachFaultPoint) -> bool {
         self.selected == Some(point)
     }
@@ -6214,6 +6237,10 @@ enum GetMapElementsBuildRoot {
     Imported(PersistentMapPairBuildRoot),
 }
 
+#[expect(
+    dead_code,
+    reason = "payload is shown through Debug diagnostics and never read by code"
+)]
 enum PendingGetMapElementsBuildRoot {
     Resident { pin_ordinal: usize },
     Imported(PendingPersistentMapPairRoot),
@@ -6268,6 +6295,10 @@ impl PersistentMapSnapshotBuildPlan {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "exercised only by the dreamvm-term tests")
+)]
 enum OwnedTermImportBatchFaultPoint {
     BeforeOutputScratch,
     BeforeSourceTransitScratch,
@@ -7115,15 +7146,6 @@ impl<'owner> LiveB5Source<'owner> {
             _ => return Err(FragmentHeapCopyRejection::InvalidReference),
         }
         Ok(Some(entry.word))
-    }
-
-    fn lookup_literal_origin(
-        &self,
-        vm: &crate::vm_identity::VmIdentityDomain,
-        fragment: &FragmentHeapCopySource,
-        root: ResolvedFragmentRoot,
-    ) -> Result<Option<LiteralResidentCoordinate>, FragmentHeapCopyRejection> {
-        self.lookup_literal_origin_charging(vm, fragment, root, |_| {})
     }
 
     fn lookup_literal_origin_charging(
@@ -8617,7 +8639,6 @@ enum DescriptorInputRejection {
     BigInt(BigIntPayloadRejection),
     Float(FloatPayloadRejection),
     FlatMapChildCount { pair_count: usize, children: usize },
-    BinaryLease(BinaryOwnerLeaseRejection),
     MatchContext(MatchContextPayloadRejection),
     NativeRecordChildCount { field_names: usize, children: usize },
 }
@@ -8693,6 +8714,10 @@ enum LayoutControlRejection {
 }
 
 #[derive(Debug)]
+#[expect(
+    dead_code,
+    reason = "payload is shown through Debug diagnostics and never read by code"
+)]
 enum B5BuildRejection {
     TermDomain(TermDomainClockRejection),
     DirectStartCount {
@@ -8816,6 +8841,10 @@ enum RelocationWordLocation {
 }
 
 #[derive(Debug)]
+#[expect(
+    dead_code,
+    reason = "payload is shown through Debug diagnostics and never read by code"
+)]
 enum B5RelocationRejection {
     Source(B5ProjectionRejection),
     Build(B5BuildRejection),
@@ -12560,6 +12589,10 @@ impl RegionSetOwner {
         })
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "exercised only by the dreamvm-term tests")
+    )]
     fn project_direct(
         &self,
         space: DirectSpace,
@@ -12798,6 +12831,10 @@ impl RegionSetOwner {
         }
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "exercised only by the dreamvm-term tests")
+    )]
     fn project_fun_descriptor(
         &self,
         reference: DescriptorReference,
@@ -13021,10 +13058,18 @@ impl RegionSetOwner {
         unreachable!("the validated nonempty slot prefix returns its target")
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "exercised only by the dreamvm-term tests")
+    )]
     fn close(mut self) {
         self.retire(TerminalReason::Close);
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "exercised only by the dreamvm-term tests")
+    )]
     fn terminalize_exhausted(mut self) {
         self.retire(TerminalReason::Exhaustion);
     }

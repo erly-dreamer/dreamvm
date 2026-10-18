@@ -1361,6 +1361,10 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         })
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "exercised only by the dreamvm-term tests")
+    )]
     pub(super) fn step_hybrid_schedule(
         &mut self,
         owner: &RegionSetOwner,
