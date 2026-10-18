@@ -6323,8 +6323,9 @@ impl Process {
         metadata: crate::inbox::ResidentSeqTraceMetadata,
         owner_nil: ExecutionWord,
     ) {
-        // The local synthetic reply already advances the child's token once.
-        // Its LastCnt remains the inherited request Serial, as in OTP.
+        // Import the authored child token with its visible inherited serials.
+        // Local spawn already includes its synthetic reply hop. Distributed
+        // activation separately commits the consumed argument receive counters.
         self.commit_selected_seq_trace_token(label, metadata, owner_nil, true);
     }
 

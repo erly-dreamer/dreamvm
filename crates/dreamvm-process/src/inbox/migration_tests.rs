@@ -844,7 +844,7 @@ fn selected_receive_trace_structure_change_rejects_stale_credit_and_retries_exac
                 OwnedTerm::portable_atom(erly_symbols::Atom::known("changed_label")),
                 37,
                 38,
-                Some(sender.clone()),
+                Some(sender.clone().into()),
                 receiver.clone(),
                 TraceTimestampSnapshot::Monotonic(9),
             ),
@@ -900,10 +900,10 @@ fn selected_receive_trace_structure_change_rejects_stale_credit_and_retries_exac
     );
     assert_eq!(last_count, 37);
     assert_eq!(serial, 38);
-    assert_eq!(observed_sender, Some(sender));
+    assert_eq!(observed_sender, Some(sender.into()));
     assert_eq!(
         observed_receiver,
-        ResidentSeqTraceEventTarget::Receive(receiver)
+        ResidentSeqTraceEventTarget::Receive(receiver.into())
     );
     assert_eq!(timestamp, TraceTimestampSnapshot::Monotonic(9));
 }
