@@ -405,7 +405,6 @@ impl EnvelopeProbe {
             .ok_or(EnvelopeProbeNext::Header(path))
     }
 
-
     #[cfg(feature = "selected-envelope-role-scratch-reuse")]
     fn get(
         headers: &[(OwnedTermRolePath, EnvelopeHeader)],
@@ -456,7 +455,6 @@ impl EnvelopeProbe {
         }
         self.get(path)
     }
-
 
     #[cfg(feature = "selected-envelope-role-scratch-reuse")]
     fn get_reference(
@@ -600,10 +598,14 @@ impl EnvelopeProbe {
         let kind = match (arity, tag.as_str()) {
             (3, "$gen_call" | "system") => {
                 let from_path = root.tuple_field(1).map_err(storage)?;
-                if !matches!(Self::get(headers, from_path.clone())?, EnvelopeHeader::Tuple(2)) {
+                if !matches!(
+                    Self::get(headers, from_path.clone())?,
+                    EnvelopeHeader::Tuple(2)
+                ) {
                     return Ok(OpenGenServerDeliveryDraft::info());
                 }
-                let from_pid = match Self::get(headers, from_path.tuple_field(0).map_err(storage)?)? {
+                let from_pid = match Self::get(headers, from_path.tuple_field(0).map_err(storage)?)?
+                {
                     EnvelopeHeader::Pid(pid) => pid,
                     _ => return Ok(OpenGenServerDeliveryDraft::info()),
                 };
@@ -1257,29 +1259,31 @@ impl EnvelopeProbe {
             let object = match Self::get(headers, object_path.clone())? {
                 EnvelopeHeader::Pid(pid) => DownObject::Pid(pid),
                 EnvelopeHeader::Tuple(2) => {
-                    let name = match Self::get(headers, object_path.tuple_field(0).map_err(storage)?)? {
-                        EnvelopeHeader::Atom(atom) => atom,
-                        _ => {
-                            return Ok(SelectedEnvelopePlan::Ready(
-                                SelectedDeliveryDraft::foreign(),
-                            ));
-                        }
-                    };
-                    let node = match Self::get(headers, object_path.tuple_field(1).map_err(storage)?)? {
-                        EnvelopeHeader::Atom(atom) => match NodeName::parse(atom.as_str()) {
-                            Ok(node) => node,
-                            Err(_) => {
+                    let name =
+                        match Self::get(headers, object_path.tuple_field(0).map_err(storage)?)? {
+                            EnvelopeHeader::Atom(atom) => atom,
+                            _ => {
                                 return Ok(SelectedEnvelopePlan::Ready(
                                     SelectedDeliveryDraft::foreign(),
                                 ));
                             }
-                        },
-                        _ => {
-                            return Ok(SelectedEnvelopePlan::Ready(
-                                SelectedDeliveryDraft::foreign(),
-                            ));
-                        }
-                    };
+                        };
+                    let node =
+                        match Self::get(headers, object_path.tuple_field(1).map_err(storage)?)? {
+                            EnvelopeHeader::Atom(atom) => match NodeName::parse(atom.as_str()) {
+                                Ok(node) => node,
+                                Err(_) => {
+                                    return Ok(SelectedEnvelopePlan::Ready(
+                                        SelectedDeliveryDraft::foreign(),
+                                    ));
+                                }
+                            },
+                            _ => {
+                                return Ok(SelectedEnvelopePlan::Ready(
+                                    SelectedDeliveryDraft::foreign(),
+                                ));
+                            }
+                        };
                     DownObject::NameOnNode { name, node }
                 }
                 _ => return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::foreign())),
@@ -1349,7 +1353,8 @@ impl EnvelopeProbe {
         }
         if arity == 2
             && tag.as_ref().is_some_and(|tag| tag.as_str() == "notify")
-            && let EnvelopeHeader::Atom(atom) = Self::get(headers, root.tuple_field(1).map_err(storage)?)?
+            && let EnvelopeHeader::Atom(atom) =
+                Self::get(headers, root.tuple_field(1).map_err(storage)?)?
             && let Some(signal) = Sig::from_atom_name(atom.as_str())
         {
             return Ok(if mask.contains(KernelMask::SIGNALS) {
@@ -1402,7 +1407,8 @@ impl EnvelopeProbe {
                 }
             };
             return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::kernel(
-                Vec::new(), kind,
+                Vec::new(),
+                kind,
             )));
         }
 
@@ -2709,10 +2715,7 @@ mod tests {
             let SelectedDeliveryPhase::Probe { probe, .. } = &pending.phase else {
                 return;
             };
-            let payload_recorded = probe
-                .headers
-                .iter()
-                .any(|(path, _)| path == &payload_path);
+            let payload_recorded = probe.headers.iter().any(|(path, _)| path == &payload_path);
             if SAVES.load(Ordering::SeqCst) == 1 && !payload_recorded {
                 saw_published_ref_before_payload = true;
             }

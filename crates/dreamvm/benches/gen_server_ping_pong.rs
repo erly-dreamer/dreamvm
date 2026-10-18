@@ -105,11 +105,7 @@ impl TypedGenServer for NativeCounter {
         TypedAction::Continue
     }
 
-    fn terminate(
-        self,
-        _: NifOwnedTerm,
-        _: &mut dreamvm_host_runtime::ServiceContext<'_>,
-    ) {
+    fn terminate(self, _: NifOwnedTerm, _: &mut dreamvm_host_runtime::ServiceContext<'_>) {
         let _ = self.terminated_tx.send(());
     }
 }
@@ -324,9 +320,7 @@ fn bench_native_typed_gen_server(c: &mut Criterion) {
     let runtime = NativeRuntime::start();
     let mut group = c.benchmark_group("native_typed_gen_server");
 
-    group.bench_function("call", |b| {
-        b.iter(|| black_box(runtime.call(black_box(1))))
-    });
+    group.bench_function("call", |b| b.iter(|| black_box(runtime.call(black_box(1)))));
 
     group.bench_function("cast-64-and-flush", |b| {
         b.iter(|| {
@@ -434,16 +428,18 @@ fn atom(name: &str) -> Atom {
     Atom::from_utf8(name.as_bytes()).expect("benchmark atom is valid")
 }
 
-criterion_group!(benches, bench_gen_server_ping_pong, bench_native_typed_gen_server);
+criterion_group!(
+    benches,
+    bench_gen_server_ping_pong,
+    bench_native_typed_gen_server
+);
 
 fn main() {
     match std::env::var("DREAM_GEN_SERVER_ROW") {
         Ok(row) => run_fixed_native_row(&row),
         Err(std::env::VarError::NotPresent) => {
             benches();
-            Criterion::default()
-                .configure_from_args()
-                .final_summary();
+            Criterion::default().configure_from_args().final_summary();
         }
         Err(std::env::VarError::NotUnicode(_)) => {
             panic!("DREAM_GEN_SERVER_ROW must be valid UTF-8")
