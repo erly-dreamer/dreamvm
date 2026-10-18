@@ -678,12 +678,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.cur_module.activated_module(),
                 terms,
                 |term| {
-                    Ok(term
+                    let is_true = term
                         .atom_name_is("true")
-                        .map_err(|_| InterpError::MalformedLexicalOperand)?
-                        || term
-                            .atom_name_is("false")
-                            .map_err(|_| InterpError::MalformedLexicalOperand)?)
+                        .map_err(|_| InterpError::MalformedLexicalOperand)?;
+                    let is_false = term
+                        .atom_name_is("false")
+                        .map_err(|_| InterpError::MalformedLexicalOperand)?;
+                    Ok(is_true || is_false)
                 },
             )?;
             if passed {
