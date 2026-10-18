@@ -8,6 +8,12 @@ description = "Runtime coordination and process routing for Erlang distribution"
 
 [features]
 test-observability = ["dreamvm-process/test-observability"]
+# Private real-Fiber consumer for the scheduler callback-ancestry comparison.
+callback-ancestry-consumer = []
+callback-ancestry-consumer-walk = [
+    "callback-ancestry-consumer",
+    "dreamvm-sched/callback-ancestry-walk",
+]
 
 [dependencies]
 dreamvm-alloc = { path = "../dreamvm-alloc" }
@@ -92,6 +98,11 @@ tempfile = { workspace = true }
 [[bench]]
 name = "dist_send_path"
 harness = false
+
+[[bench]]
+name = "callback_ancestry_cookie"
+harness = false
+required-features = ["callback-ancestry-consumer"]
 
 [lints]
 workspace = true
