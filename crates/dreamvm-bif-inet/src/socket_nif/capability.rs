@@ -20,23 +20,23 @@ pub(super) fn host_protocols() -> &'static [ProtocolEntry] {
     static TABLE: OnceLock<Vec<ProtocolEntry>> = OnceLock::new();
     TABLE.get_or_init(|| {
         let text = std::fs::read_to_string("/etc/protocols").unwrap_or_default();
-        const IPPROTO_MPTCP: i32 = 262;
-        let defaults = [
-            ("ip", libc::IPPROTO_IP),
-            ("ipv6", libc::IPPROTO_IPV6),
-            ("tcp", libc::IPPROTO_TCP),
-            ("udp", libc::IPPROTO_UDP),
-            ("sctp", IPPROTO_SCTP),
-            ("igmp", libc::IPPROTO_IGMP),
-            ("mptcp", IPPROTO_MPTCP),
-        ];
-        protocol_table(
-            &text,
-            defaults
-                .into_iter()
-                .filter(|(name, _)| *name != "sctp" || host_supports_sctp()),
-        )
+        protocol_table(&text, protocol_defaults())
     })
+}
+
+fn protocol_defaults() -> impl Iterator<Item = (&'static str, i32)> {
+    [
+        ("ip", libc::IPPROTO_IP),
+        ("ipv6", libc::IPPROTO_IPV6),
+        ("tcp", libc::IPPROTO_TCP),
+        ("udp", libc::IPPROTO_UDP),
+        ("sctp", IPPROTO_SCTP),
+        ("igmp", libc::IPPROTO_IGMP),
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "hurd"))]
+        ("mptcp", libc::IPPROTO_MPTCP),
+    ]
+    .into_iter()
+    .filter(|(name, _)| *name != "sctp" || host_supports_sctp())
 }
 
 fn protocol_table(
@@ -898,6 +898,26 @@ pub fn bif_ps_info_0_selected<'call>(
 #[cfg(test)]
 mod protocol_order_tests {
     use super::*;
+
+    #[test]
+    fn missing_database_keeps_builtin_protocol_numbers() {
+        let table = protocol_table("", protocol_defaults());
+        for (name, number) in [
+            ("ip", 0),
+            ("ipv6", 41),
+            ("tcp", 6),
+            ("udp", 17),
+            ("igmp", 2),
+        ] {
+            assert!(
+                table
+                    .iter()
+                    .any(|(names, actual)| names == &[name] && *actual == number)
+            );
+        }
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "hurd"))]
+        assert_eq!(table.first(), Some(&(vec!["mptcp".to_owned()], 262)));
+    }
 
     #[test]
     fn defaults_and_duplicate_host_aliases_keep_otp_merge_order() {
