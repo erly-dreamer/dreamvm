@@ -1,7 +1,7 @@
 %% Per-operation probe: each Kind runs a tight loop of one operation N times.
 %% Driven by op-cost-instructions.py, which reports instructions:u per iteration.
 -module(op_cost_probe).
--export([run/2, id/1]).
+-export([run/2, id/1, noop2/2]).
 id(X) -> X.
 run(K, N) -> go(K, N).
 go(add,N) -> add(N,0);
@@ -17,6 +17,9 @@ go(trav_none,N) -> trav(N,none);
 go(trav_local,N) -> trav(N,loc);
 go(trav_remote,N) -> trav(N,self_);
 go(trav_peer,N) -> trav(N,peer);
+go(lit_atom,N) -> la(N,0);
+go(lit_tuple,N) -> lt(N,0);
+go(lit_list,N) -> ll(N,0);
 go(par_remote,N) -> par(N,8,self_);
 go(par_local,N) -> par(N,8,loc);
 go(is_key_int,N) -> ik(N,#{1=>a,2=>b,3=>c},0);
@@ -95,3 +98,10 @@ gr(0,_,_,A)->A; gr(N,K,H,_)->gr(N-1,K,H,maps:get(K,H)).
 mr(0,_,_,A)->A; mr(N,K,H,_)->mr(N-1,K,H,case H of #{K:=V}->V end).
 eqc(0,_,_,A)->A; eqc(N,X,Y,_)->eqc(N-1,X,Y,X=:=Y).
 se2(0,_,_,A)->A; se2(N,K,S,_)->se2(N-1,K,S,sets:is_element(K,S)).
+%% A call whose first argument is an atom, a compound module literal, or a
+%% 100-element literal list. The literal is a tagged pointer in OTP; its cost in
+%% DREAM is the move that publishes it.
+noop2(_, _) -> ok.
+la(0,A) -> A; la(N,_) -> la(N-1,noop2(x,y)).
+lt(0,A) -> A; lt(N,_) -> lt(N-1,noop2({v,{3,a}},y)).
+ll(0,A) -> A; ll(N,_) -> ll(N-1,noop2([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50],y)).

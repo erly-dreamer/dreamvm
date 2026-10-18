@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Literal operand move without leaving the instruction, 2026-10-18](literal-operand-move-2026-10-18.md)
+
 - [Remote call cache and plain-site shortcuts, 2026-10-18](remote-call-cache-2026-10-18.md)
 - [Inline map queries and compound exact equality, 2026-10-18](inline-map-query-2026-10-18.md)
 
