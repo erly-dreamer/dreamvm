@@ -155,6 +155,12 @@ pub(super) fn forced_scheduler_stop_requested(
     requested
 }
 
+/// Consecutive passes of a serve loop that go round again, instead of waiting,
+/// while only an outbound distribution head needs its next turn. A head that is
+/// still pending after this many passes is waiting on its peer, so the loop
+/// falls back to its timed wait.
+const HEAD_SPIN_LIMIT: u32 = 64;
+
 pub(super) async fn drive_scheduler_until_signal(
     scheduler: Scheduler,
     scheduler_counts: SchedulerCounts,
@@ -257,6 +263,7 @@ pub(super) async fn drive_scheduler_until_signal(
         // call `begin_shutdown_drain` exactly once.
         let mut teardown_started = false;
         let mut dynamic_dist_cadence = DynamicDistPrimaryCadence::new();
+        let mut head_spins = 0u32;
 
         // On-demand distribution. `None` until a BEAM `net_kernel:start`
         // brings it up; `Some` thereafter for the process lifetime. While
@@ -415,6 +422,20 @@ pub(super) async fn drive_scheduler_until_signal(
                         // idle work still parks for up to 10 ms, with socket
                         // deliveries waking it promptly. The cap also bounds
                         // stop checks and receive-timer firing.
+                        // An outbound distribution head that needs its next
+                        // turn is CPU work, not something to wait for: go
+                        // round again at once. A head that stays stuck (a peer
+                        // that stopped reading) falls back to the park below.
+                        let head_pending = on_demand.as_ref().is_some_and(|dist| {
+                            dist.runtime.node().selected_dist_outbound_pending()
+                        });
+                        if head_pending && head_spins < HEAD_SPIN_LIMIT {
+                            head_spins += 1;
+                            break;
+                        }
+                        if !head_pending {
+                            head_spins = 0;
+                        }
                         let max_wait_ms = if scheduler.has_runnable_work() { 1 } else { 10 };
                         scheduler.park_for_io_public(on_demand_tick_wait(
                             on_demand.as_ref(),
@@ -1034,6 +1055,7 @@ pub(super) async fn run_until_signal(
         }
     }
     let mut next_reconnect = Instant::now() + reconnect_interval;
+    let mut head_spins = 0u32;
 
     while forced_exit_code.is_none() {
         distribution.service_configured_net_kernel(scheduler).await;
@@ -1216,7 +1238,29 @@ pub(super) async fn run_until_signal(
             || scheduler.has_runnable_work()
             || scheduler.has_pollable_traps()
             || distribution.node().selected_dist_outbound_pending();
-        if busy {
+        // An outbound distribution head advances one bounded turn per drive
+        // call. When that is the only reason to loop again, the next turn is
+        // pure CPU work and a timer wait only delays it: a tokio `sleep(1ms)`
+        // costs about two milliseconds, and a message needs several turns.
+        // Yield to the runtime instead, so the transport tasks still run, and
+        // fall back to the timer once the head has failed to finish for a
+        // while (a peer that stopped reading, say) so the loop cannot spin.
+        let head_only = drained
+            && !scheduler.has_runnable_work()
+            && !scheduler.has_pollable_traps()
+            && distribution.node().selected_dist_outbound_pending();
+        if !head_only {
+            head_spins = 0;
+        }
+        if busy && head_only && head_spins < HEAD_SPIN_LIMIT {
+            head_spins += 1;
+            tokio::select! {
+                biased;
+                _ = shutdown_signals.recv() => break,
+                _ = distribution.wait_listener_ready(), if distribution.listener_is_running() => {}
+                () = tokio::task::yield_now() => {}
+            }
+        } else if busy {
             // 1ms sleep: gives the tokio IO driver a real wakeup
             // window so spawned trap futures get polled and mio
             // readiness fires before the next reduction batch.
