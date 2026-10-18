@@ -273,6 +273,69 @@ fn interp_oracle_passes() {
     );
 }
 
+
+fn fixture_function_instructions<'a>(
+    module: &'a dreamvm_ir::DreamModule,
+    name: &str,
+    arity: u32,
+) -> (&'a dreamvm_ir::FunctionIr, &'a [dreamvm_ir::Instruction]) {
+    let function = module
+        .functions
+        .iter()
+        .find(|function| {
+            function.arity == arity
+                && module
+                    .atom(function.name)
+                    .is_some_and(|atom| atom.as_str() == name)
+        })
+        .unwrap_or_else(|| panic!("guards.beam must contain {name}/{arity}"));
+    let start = *module
+        .label_offsets
+        .get(&function.entry)
+        .expect("fixture function entry must resolve to an instruction offset");
+    let end = module
+        .functions
+        .iter()
+        .filter_map(|function| module.label_offsets.get(&function.entry).copied())
+        .filter(|offset| *offset > start)
+        .min()
+        .unwrap_or(module.instructions.len());
+    (function, &module.instructions[start..end])
+}
+
+/// Pin the generated guard fixture's actual opcode and local call edge before
+/// using it as the boolean-guard workload.
+#[test]
+fn guards_fixture_ir_reaches_boolean_guard() {
+    let parsed = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("guards"))
+        .expect("the committed guards.beam must parse");
+    let module = dreamvm_ir::lower(&parsed, &dreamvm_bif_erlang::BifTable::new())
+        .expect("the committed guards.beam must lower");
+    let (guard, guard_instructions) = fixture_function_instructions(&module, "boolean_guard", 1);
+    assert!(
+        guard_instructions.iter().any(|instruction| matches!(
+            instruction,
+            dreamvm_ir::Instruction::IsBoolean {
+                src: dreamvm_ir::Operand::Register(dreamvm_ir::Register::X(0)),
+                ..
+            }
+        )),
+        "boolean_guard/1 must test its runtime argument with IsBoolean"
+    );
+
+    let (_, loop_instructions) =
+        fixture_function_instructions(&module, "boolean_guard_repeat_loop", 4);
+    assert!(
+        loop_instructions.iter().any(|instruction| match instruction {
+            dreamvm_ir::Instruction::Call { label, .. }
+            | dreamvm_ir::Instruction::CallOnly { label, .. } => *label == guard.entry,
+            dreamvm_ir::Instruction::IsBoolean { .. } => true,
+            _ => false,
+        }),
+        "boolean_guard_repeat_loop/4 must call boolean_guard/1 or inline IsBoolean"
+    );
+}
+
 /// Pin the selected match-spec And/Or evaluator's error and arity boundaries
 /// through the real fixture and owning VM Harness. The fixture checks the
 /// complete result list before returning `ok`.

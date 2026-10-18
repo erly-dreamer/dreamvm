@@ -33,6 +33,7 @@
     is_reference_true/0,
     is_reference_false/0,
     boolean_guard/1,
+    boolean_guard_repeat/2,
     is_boolean_true/0,
     is_boolean_false_atom/0,
     is_boolean_false/0,
@@ -87,6 +88,23 @@ boolean_guard(_) -> false.
 is_boolean_true() -> boolean_guard(true).
 is_boolean_false_atom() -> boolean_guard(false).
 is_boolean_false() -> boolean_guard(x).
+
+%% Fixed-work consumer for the real is_boolean guard opcode. Values come from
+%% the runtime caller so the compiler cannot fold the tested value. The values
+%% list cycles while one BEAM process performs exactly Repeats guard calls.
+boolean_guard_repeat([_|_]=Values, Repeats)
+  when is_integer(Repeats), Repeats >= 0 ->
+    boolean_guard_repeat_loop(Values, Values, Repeats, 0).
+
+boolean_guard_repeat_loop(_Remaining, _Values, 0, TrueCount) -> TrueCount;
+boolean_guard_repeat_loop([], Values, Repeats, TrueCount) ->
+    boolean_guard_repeat_loop(Values, Values, Repeats, TrueCount);
+boolean_guard_repeat_loop([Value|Rest], Values, Repeats, TrueCount) ->
+    NextTrueCount = case boolean_guard(Value) of
+                        true -> TrueCount + 1;
+                        false -> TrueCount
+                    end,
+    boolean_guard_repeat_loop(Rest, Values, Repeats - 1, NextTrueCount).
 
 is_map_true() -> is_map(#{a => 1}).
 is_map_false() -> is_map(x).

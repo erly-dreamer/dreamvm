@@ -678,13 +678,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.cur_module.activated_module(),
                 terms,
                 |term| {
-                    let is_true = term
-                        .atom_name_is("true")
-                        .map_err(|_| InterpError::MalformedLexicalOperand)?;
-                    let is_false = term
-                        .atom_name_is("false")
-                        .map_err(|_| InterpError::MalformedLexicalOperand)?;
-                    Ok(is_true || is_false)
+                    #[cfg(feature = "boolean-guard-short-circuit")]
+                    let passed = {
+                        term.atom_name_is("true")
+                            .map_err(|_| InterpError::MalformedLexicalOperand)?
+                            || term
+                                .atom_name_is("false")
+                                .map_err(|_| InterpError::MalformedLexicalOperand)?
+                    };
+                    #[cfg(not(feature = "boolean-guard-short-circuit"))]
+                    let passed = {
+                        let is_true = term
+                            .atom_name_is("true")
+                            .map_err(|_| InterpError::MalformedLexicalOperand)?;
+                        let is_false = term
+                            .atom_name_is("false")
+                            .map_err(|_| InterpError::MalformedLexicalOperand)?;
+                        is_true || is_false
+                    };
+                    Ok(passed)
                 },
             )?;
             if passed {

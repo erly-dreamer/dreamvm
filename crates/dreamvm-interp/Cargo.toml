@@ -11,6 +11,11 @@ description = "DREAM's BEAM bytecode interpreter and scheduler handoff layer"
 binary-match-admission-consumer = []
 # Fixed real-BEAM map-update consumer, independent of the measured candidate.
 map-update-effective-operands-consumer = []
+# Private fixed-work real-BEAM workload for the boolean-guard short-circuit.
+# This consumer is independent of the candidate toggle.
+boolean-guard-short-circuit-consumer = []
+# Measured direct-Interp candidate: skip the false-name probe after a true match.
+boolean-guard-short-circuit = []
 # Private fixed-work real-ETS consumer for selected match-spec And/Or evaluation.
 selected-call-trace-and-or-bench = []
 # Private owning-Harness consumer for the stacktrace-cap comparison.
@@ -211,6 +216,11 @@ required-features = ["resident-stacktrace-capture-bench"]
 name = "selected_etf_fun_environment"
 harness = false
 required-features = ["selected-etf-fun-env-index-consumer"]
+
+[[bench]]
+name = "boolean_guard_short_circuit"
+harness = false
+required-features = ["boolean-guard-short-circuit-consumer"]
 
 [lints.rust]
 # dreamvm-interp is safe Rust. The ADR 0009 unsafe deviation (the
