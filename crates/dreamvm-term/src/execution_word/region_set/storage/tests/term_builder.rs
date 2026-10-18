@@ -1561,6 +1561,22 @@ fn selected_fun_environment_projection_validates_only_the_selected_child() {
         Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
     );
     assert_eq!(bulk_output, [untouched; 2]);
+
+    // External references are owner-relative words: they carry a slot, not
+    // the original owner's generation. The empty current owner must reject
+    // the now-absent slot without publishing anything to the caller.
+    let mut empty_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let mut foreign_output = untouched;
+    assert_eq!(
+        empty_owner.project_owner_fun_environment_element_into(
+            commit.exported_root,
+            0,
+            &mut foreign_output,
+        ),
+        Err(RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)
+    );
+    assert_eq!(foreign_output, untouched);
+    empty_owner.close();
     owner.close();
 }
 
