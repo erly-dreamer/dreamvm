@@ -8,17 +8,20 @@ use std::sync::Arc;
 /// The same dormant worker latch as selected OS port commands. Dropping an
 /// unpublished latch leaves the worker to retire original sources offlease.
 pub(crate) struct PreparedClassicDatagramCallback {
-    start: Option<tokio::sync::oneshot::Sender<()>>,
+    start: Option<tokio::sync::oneshot::Sender<dreamvm_bif_inet::PreparedClassicDriverCommand>>,
+    command: Option<dreamvm_bif_inet::PreparedClassicDriverCommand>,
 }
 
 impl PreparedClassicDatagramCallback {
     /// Open only after original result/IP and preceding trace publication.
     pub(crate) fn commit(mut self) {
+        let mut command = self.command.take().expect("one original callback source");
+        command.admit_callback();
         let _ = self
             .start
             .take()
             .expect("one original callback latch")
-            .send(());
+            .send(command);
     }
 }
 
@@ -38,10 +41,8 @@ pub(crate) fn prepare_classic_datagram_callback(
         publish,
         "the original valid tag has its admitted notice"
     );
-    let future = command
-        .start_after_caller_admission()
-        .unwrap_or_else(|_| panic!("original payload preparation precedes worker admission"));
-    let (start, ready) = tokio::sync::oneshot::channel();
+    let (start, ready) =
+        tokio::sync::oneshot::channel::<dreamvm_bif_inet::PreparedClassicDriverCommand>();
     runtime.spawn(async move {
         use futures_util::FutureExt;
         let mut incident = None;
@@ -61,9 +62,10 @@ pub(crate) fn prepare_classic_datagram_callback(
                 }
             };
         }
-        if ready.await.is_err() {
-            contained!(drop(future));
-        } else {
+        if let Ok(command) = ready.await {
+            let future = command.start_after_caller_admission().unwrap_or_else(|_| {
+                panic!("original payload preparation precedes worker admission")
+            });
             contained!({
                 let _ = activity.activate();
             });
@@ -85,6 +87,24 @@ pub(crate) fn prepare_classic_datagram_callback(
                                 closed_receipt: None,
                             }
                         ));
+                    }
+                }
+                Ok(dreamvm_bif_inet::ClassicDriverCommandDisposition::ReplyAndContinue {
+                    result,
+                    continuation,
+                }) => {
+                    if let Some(notice) = notice.take() {
+                        contained!(notice.commit_inet_reply(result));
+                    }
+                    if let Err(payload) = std::panic::AssertUnwindSafe(continuation.finish())
+                        .catch_unwind()
+                        .await
+                    {
+                        if incident.is_none() {
+                            incident = Some(payload);
+                        } else {
+                            contained!(drop(payload));
+                        }
                     }
                 }
                 Ok(dreamvm_bif_inet::ClassicDriverCommandDisposition::Fatal) => {
@@ -117,7 +137,10 @@ pub(crate) fn prepare_classic_datagram_callback(
             std::panic::resume_unwind(payload);
         }
     });
-    PreparedClassicDatagramCallback { start: Some(start) }
+    PreparedClassicDatagramCallback {
+        start: Some(start),
+        command: Some(command),
+    }
 }
 
 /// One original CommandOwned request in the task's existing materialization

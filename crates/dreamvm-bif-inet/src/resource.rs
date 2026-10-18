@@ -29,6 +29,7 @@ use dreamvm_term::Pid;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket, UnixDatagram, UnixListener, UnixStream};
 use tokio::sync::Mutex as TokioMutex;
+mod classic_output;
 mod datagram;
 mod framing;
 mod halves;
@@ -41,6 +42,7 @@ mod setters;
 mod state;
 mod stats;
 mod terminal;
+pub(crate) use classic_output::PreparedClassicSocketSend;
 pub(crate) use datagram::DatagramSocket;
 use framing::FrameError;
 #[cfg(test)]
@@ -182,6 +184,8 @@ pub enum TcpRole {
 /// they are immutable for a connected socket's lifetime.
 #[derive(Clone)]
 pub(crate) struct SocketInner {
+    // The same option authority is lent to canonical queue admission/drain.
+    soft_opts: Arc<std::sync::Mutex<SoftOpts>>,
     // Lock order: option_callback (when used), role, descriptor selection.
     // The same role guards FDOPEN and synchronous input polls; no guard awaits.
     pub(crate) role: Arc<std::sync::Mutex<TcpRole>>,
@@ -502,25 +506,85 @@ struct PendingSocketSend {
     socket: Option<Arc<SocketDescriptor>>,
     remaining: u64,
     cohort: Arc<SocketOutputCohort>,
+    wait_for_low: bool,
 }
+
+#[derive(Default)]
+struct PendingOutputDrain {
+    retired: Option<crate::socket_descriptor::QueuedWriteRetirement>,
+    deferred: Option<PreparedDeferredShutdown>,
+    first: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+    batches: Option<Vec<stats::OutputSubscriptionBatch>>,
+}
+
+impl PendingOutputDrain {
+    fn finish(mut self) {
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        // Clear all custody before effects: finish may unwind, and Drop must
+        // not repeat a notice or run another effect during that unwind.
+        let retired = self.retired.take();
+        let deferred = self.deferred.take();
+        let first = self.first.take();
+        let batches = self.batches.take();
+        let incident =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retired))).err();
+        let later = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            publish_output_drain(deferred, first, batches);
+        }))
+        .err();
+        match (incident, later) {
+            (Some(incident), Some(later)) => {
+                if let Err(secondary) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(later)))
+                {
+                    std::mem::forget(secondary);
+                }
+                std::panic::resume_unwind(incident);
+            }
+            (Some(incident), None) | (None, Some(incident)) => std::panic::resume_unwind(incident),
+            (None, None) => {}
+        }
+    }
+}
+
+impl Drop for PendingOutputDrain {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 impl PendingSocketSend {
     fn admit(inner: &SocketInner, bytes: usize) -> Result<Self, std::io::Error> {
         Self::admit_from_stats(
             Arc::clone(&inner.stats),
             Some(Arc::clone(&inner.socket_fd)),
             bytes,
+            None,
+        )
+    }
+
+    fn admit_classic(inner: &SocketInner, bytes: usize) -> Result<Self, std::io::Error> {
+        Self::admit_from_stats(
+            Arc::clone(&inner.stats),
+            Some(Arc::clone(&inner.socket_fd)),
+            bytes,
+            Some(&inner.soft_opts),
         )
     }
 
     #[cfg(test)]
     fn admit_accounting(stats: Arc<SocketStats>, bytes: usize) -> Result<Self, std::io::Error> {
-        Self::admit_from_stats(stats, None, bytes)
+        Self::admit_from_stats(stats, None, bytes, None)
     }
 
     fn admit_from_stats(
         stats: Arc<SocketStats>,
         socket: Option<Arc<SocketDescriptor>>,
         bytes: usize,
+        options: Option<&std::sync::Mutex<SoftOpts>>,
     ) -> Result<Self, std::io::Error> {
         let bytes =
             u64::try_from(bytes).map_err(|_| std::io::Error::other("send backlog overflow"))?;
@@ -528,7 +592,7 @@ impl PendingSocketSend {
             .history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        stats
+        let previous = stats
             .pending_send
             .fetch_update(
                 std::sync::atomic::Ordering::SeqCst,
@@ -539,6 +603,11 @@ impl PendingSocketSend {
         // inet_output_count precedes the queue/write attempt, including framed
         // header bytes and accepted zero-length output.
         stats.record_send_locked(&mut history, bytes as usize);
+        let wait_for_low = previous != 0
+            && options.is_some_and(|options| {
+                let options = options.lock().expect("soft options mutex poisoned");
+                previous + bytes >= u64::from(options.high_watermark)
+            });
         let cohort = history.output_cohort.clone();
         drop(history);
         Ok(Self {
@@ -546,9 +615,18 @@ impl PendingSocketSend {
             socket,
             remaining: bytes,
             cohort,
+            wait_for_low,
         })
     }
     fn written(&mut self, bytes: usize) -> bool {
+        let (current, drain) = self.written_deferred(bytes);
+        drain.finish();
+        current
+    }
+
+    // Home's typed first attempt captures effects without invoking notices,
+    // shutdown continuations or waker retirement on that admission lease.
+    fn written_deferred(&mut self, bytes: usize) -> (bool, PendingOutputDrain) {
         let bytes = bytes as u64;
         assert!(
             bytes <= self.remaining,
@@ -561,7 +639,7 @@ impl PendingSocketSend {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !Arc::ptr_eq(&history.output_cohort, &self.cohort) {
             self.remaining = 0;
-            return false;
+            return (false, PendingOutputDrain::default());
         }
         let mut retired = None;
         self.remaining -= bytes;
@@ -582,9 +660,15 @@ impl PendingSocketSend {
             (None, None, None)
         };
         drop(history);
-        drop(retired);
-        publish_output_drain(notices.0, notices.1, notices.2);
-        true
+        (
+            true,
+            PendingOutputDrain {
+                retired,
+                deferred: notices.0,
+                first: notices.1,
+                batches: notices.2,
+            },
+        )
     }
     fn preflight(&self, inner: &SocketInner) -> Result<bool, std::io::Error> {
         let history = self

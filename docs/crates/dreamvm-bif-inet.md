@@ -2131,6 +2131,21 @@ are preserved. Native sendfile does not contribute to this ordinary queue.
 This follows OTP inet_drv.c's TCP_REQ_SHUTDOWN, tcp_shutdown_async and
 tcp_shutdown_error paths; the deferred path does not remap EPIPE to reset.
 
+Canonical TCP command admission now moves the original owned command through
+its existing dormant worker latch. The Home callback admits the original
+writer-mutex position and at most one nonblocking write, retaining the same
+payload, pending-send identity and mutex receipt for continuation. An empty
+driver queue can acknowledge acceptance before physical drain. A later busy
+reply can leave the same worker at the low watermark without releasing its
+serialization position. Native Resource sends retain physical-completion
+semantics. Deferred empty-output effects retire independently of selected
+waker destruction under the existing first-incident containment discipline.
+
+This remains an incomplete consumer checkpoint: classic Port busy admission,
+explicit zero-timeout disposition and the complete CONNECT differential are
+not qualified by the focused real-socket admission laws. The original full
+role/token/timer/output boundary remains open.
+
 Ordinary output cancellation can revoke the current cohort under the same
 SocketStats history that admits its pending-byte total. A prepared clear
 retains the exact original cohort and refuses a later replacement before

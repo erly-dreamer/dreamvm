@@ -298,7 +298,7 @@ pub struct SocketState {
     /// values through `getopts`.
     ///
     /// See [`SoftOpts`] for per-field OTP citations.
-    pub(crate) soft_opts: std::sync::Mutex<SoftOpts>,
+    pub(crate) soft_opts: Arc<std::sync::Mutex<SoftOpts>>,
     // NOTE: `exit_on_close` lives in `SocketInner` (an `Arc<AtomicI32>`)
     // because `spawn_socket_reader` and `socket_recv` only receive a
     // `SocketInner` clone and need to check it at EOF time without a
@@ -392,8 +392,10 @@ impl SocketState {
             closed: closed.clone(),
         };
         let socket_fd = stream;
+        let soft_opts = Arc::new(std::sync::Mutex::new(SoftOpts::default()));
         Self {
             inner: SocketInner {
+                soft_opts: Arc::clone(&soft_opts),
                 role,
                 passive_receive: Default::default(),
                 option_callback: Arc::new(std::sync::Mutex::new(())),
@@ -439,7 +441,7 @@ impl SocketState {
             )),
             send_timeout_ms: std::sync::Mutex::new(None),
             send_timeout_close: std::sync::Mutex::new(0),
-            soft_opts: std::sync::Mutex::new(SoftOpts::default()),
+            soft_opts,
         }
     }
 

@@ -1,7 +1,7 @@
 //! Original classic driver command source, dormant until Home admission.
 
 use crate::resource::{
-    FrameMode, PacketMode, SocketInner, socket_close_discarding, socket_send_port_command,
+    FrameMode, PacketMode, PreparedClassicSocketSend, SocketInner, socket_close_discarding,
 };
 use dreamvm_resources::port_profile::PortActivitySource;
 use dreamvm_term::ResourceRef;
@@ -18,8 +18,25 @@ pub enum ClassicDriverCommandDisposition {
         /// Deliver tcp_closed to the current controlling process at its Home.
         emit_closed: bool,
     },
+    /// Publish the original reply while its same worker retains accepted output.
+    ReplyAndContinue {
+        /// Original accepted callback reply.
+        result: Result<(), erly_symbols::Atom>,
+        /// Same serialized write position and remaining payload.
+        continuation: ClassicTcpCommandContinuation,
+    },
     /// Truncated caller framing fails the Port with einval and sends no reply.
     Fatal,
+}
+
+/// Accepted canonical output after its original inet reply.
+#[doc(hidden)]
+pub struct ClassicTcpCommandContinuation(PreparedClassicSocketSend);
+impl ClassicTcpCommandContinuation {
+    /// Drain the accepted payload without rebuilding its serialization position.
+    pub async fn finish(self) {
+        let _ = self.0.finish().await;
+    }
 }
 
 /// The same original raw driver source for UDP and TCP.
@@ -91,6 +108,16 @@ impl PreparedClassicDriverCommand {
             Self::Tcp(command) => command.prepare_payload(),
         }
     }
+    /// Perform only original bounded TCP admission before transferring to its worker.
+    pub fn admit_callback(&mut self) {
+        if let Self::Tcp(command) = self {
+            command.activity.record_driver_output(command.command.len());
+            if let Some(sending) = command.sending.as_mut() {
+                sending.admit();
+            }
+        }
+    }
+
     /// Transfer the original admitted source to its sole dormant callback.
     ///
     /// # Errors
@@ -157,7 +184,7 @@ pub struct PreparedClassicTcpCommand {
     command: Vec<u8>,
     outputv_windows: Vec<dreamvm_term::RetainedBinaryRange>,
     caller_tag_end: Option<usize>,
-    payload: Option<Vec<u8>>,
+    sending: Option<PreparedClassicSocketSend>,
 }
 
 impl PreparedClassicTcpCommand {
@@ -165,13 +192,13 @@ impl PreparedClassicTcpCommand {
         self.caller_tag_end.and_then(|end| self.command.get(2..end))
     }
     fn prepare_payload(&mut self) -> Result<(), ()> {
-        if self.payload.is_some() {
+        if self.sending.is_some() {
             return Ok(());
         }
         let Some(start) = self.caller_tag_end else {
             return Ok(());
         };
-        let TcpCommandBacking::Connected { packet, .. } = &self.backing else {
+        let TcpCommandBacking::Connected { inner, packet, .. } = &self.backing else {
             return Ok(());
         };
         let body = &self.command[start..];
@@ -188,40 +215,32 @@ impl PreparedClassicTcpCommand {
             payload.extend_from_slice(&length[length.len() - header..]);
         }
         payload.extend_from_slice(body);
-        self.payload = Some(payload);
+        self.sending = Some(PreparedClassicSocketSend::prepare(inner.clone(), payload));
         Ok(())
     }
     async fn run(self) -> ClassicDriverCommandDisposition {
         use ClassicDriverCommandDisposition as Disposition;
-        let command_bytes = self.command.len();
         if self.caller_tag_end.is_none() {
-            // io.c accepts the original vector before init_caller fails EINVAL.
-            self.activity.record_driver_output(command_bytes);
             return Disposition::Fatal;
         }
         let result = match self.backing {
-            TcpCommandBacking::Listener => {
-                self.activity.record_driver_output(command_bytes);
-                Err(erly_symbols::Atom::known("enotconn"))
-            }
+            TcpCommandBacking::Listener => Err(erly_symbols::Atom::known("enotconn")),
             TcpCommandBacking::Connected {
                 inner,
                 timeout_ms,
                 timeout_close,
                 ..
             } => {
-                let sending = socket_send_port_command(
-                    &inner,
-                    self.payload.expect("original TCP payload was admitted"),
-                    command_bytes,
-                );
-                match timeout_ms {
+                let mut sending = self.sending.expect("original TCP payload was admitted");
+                let reply = match timeout_ms {
                     Some(ms) => {
-                        match tokio::time::timeout(std::time::Duration::from_millis(ms), sending)
-                            .await
+                        match tokio::time::timeout(
+                            std::time::Duration::from_millis(ms),
+                            sending.until_reply(),
+                        )
+                        .await
                         {
-                            Ok(result) => result
-                                .map_err(|error| crate::classic_error::classic_error_atom(&error)),
+                            Ok(reply) => reply,
                             Err(_) => {
                                 if timeout_close {
                                     let active = inner
@@ -240,14 +259,24 @@ impl PreparedClassicTcpCommand {
                                         emit_closed: active,
                                     };
                                 }
-                                Err(erly_symbols::Atom::known("timeout"))
+                                return Disposition::ReplyAndContinue {
+                                    result: Err(erly_symbols::Atom::known("timeout")),
+                                    continuation: ClassicTcpCommandContinuation(sending),
+                                };
                             }
                         }
                     }
-                    None => sending
-                        .await
-                        .map_err(|error| crate::classic_error::classic_error_atom(&error)),
+                    None => sending.until_reply().await,
+                };
+                let result =
+                    reply.map_err(|error| crate::classic_error::classic_error_atom(&error));
+                if sending.has_continuation() {
+                    return Disposition::ReplyAndContinue {
+                        result,
+                        continuation: ClassicTcpCommandContinuation(sending),
+                    };
                 }
+                result
             }
         };
         Disposition::Reply {
@@ -329,6 +358,6 @@ pub fn prepare_classic_tcp_command(
         command,
         outputv_windows,
         caller_tag_end,
-        payload: None,
+        sending: None,
     })
 }
