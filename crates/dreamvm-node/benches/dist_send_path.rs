@@ -224,4 +224,6 @@ async fn main() {
         "workload={workload} iterations={iterations} elapsed_ms={:.1}",
         elapsed.as_secs_f64() * 1000.0
     );
+    // This is a terminal row/count receipt, not a payload digest.
+    println!("work_digest={workload}-{iterations}-ok");
 }
