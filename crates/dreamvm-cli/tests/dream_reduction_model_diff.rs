@@ -553,3 +553,64 @@ fn nested_apply_error_frames_match_otp() {
     assert_eq!(oracle_rows.matches("{error,badarg,").count(), 4, "{oracle}");
     assert_eq!(dream_rows, oracle_rows, "DREAM:\n{dream}\nOTP:\n{oracle}");
 }
+
+fn check_conversion_body_costs(recording: bool) {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = tempdir("conversion-body-reductions");
+    std::fs::write(
+        dir.join("dream_reduction_model_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("dream_reduction_model_probe"),
+    )
+    .expect("write committed conversion body accounting fixture");
+    let entry = if recording {
+        "conversion_body_saved_main"
+    } else {
+        "conversion_body_main"
+    };
+    let oracle = run_entry(otp_root.join("bin/erl"), false, &otp_root, &dir, entry);
+    let dream = run_entry(support::dream_bin(), true, &otp_root, &dir, entry);
+    let oracle_rows = support::verdicts(&oracle, "->");
+    let dream_rows = support::verdicts(&dream, "->");
+    let wrapper = if recording { 3 * N } else { 4 * N };
+    let expected = [
+        ("bta1call", wrapper),
+        ("bta1fun", wrapper),
+        ("bta1apply", wrapper),
+        ("btea1call", wrapper),
+        ("btea1fun", wrapper),
+        ("btea1apply", wrapper),
+        ("bta2call", if recording { N } else { 2 * N }),
+        ("bta2apply", N),
+    ];
+    assert_eq!(rows(&oracle_rows).len(), expected.len(), "{oracle}");
+    assert_eq!(rows(&dream_rows).len(), expected.len(), "{dream}");
+    let tolerance = i64::from(N / 50);
+    let mut wrong = Vec::new();
+    for (label, expected) in expected {
+        let stock = read_slope(&oracle_rows, label);
+        assert!(
+            (stock - i64::from(expected)).abs() <= tolerance,
+            "pinned conversion oracle moved for {label}: expected {expected}, got {stock}\n{oracle}"
+        );
+        let actual = read_slope(&dream_rows, label);
+        if (actual - stock).abs() > tolerance {
+            wrong.push(format!("{label}: OTP {stock}, DREAM {actual}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "conversion body differences: {wrong:#?}\nDREAM:\n{dream}\nOTP:\n{oracle}"
+    );
+}
+
+#[test]
+fn conversion_wrapper_and_leaf_costs_match_otp() {
+    check_conversion_body_costs(false);
+}
+
+#[test]
+fn conversion_wrapper_and_leaf_saved_costs_match_otp() {
+    check_conversion_body_costs(true);
+}

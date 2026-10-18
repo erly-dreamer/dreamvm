@@ -22,6 +22,12 @@
          expaf/2, expam/2, expafput/2, expamput/2,
          wrapper_fun2_loop/4, wrapper_fun3_loop/5]).
 
+-export([conversion_body_main/0, conversion_body_saved_main/0,
+         bta1call/2, bta1fun/2, bta1apply/2,
+         btea1call/2, btea1fun/2, btea1apply/2,
+         bta2call/2, bta2apply/2,
+         bta1_loop/2, btea1_loop/2, bta2_loop/2, body_fun1_loop/3]).
+
 %% Marginal reductions for N further loop bodies. The scaffolding cost is
 %% identical in both arms and cancels.
 slope(Probe, N) ->
@@ -372,3 +378,41 @@ nested_apply_errors_main() ->
         end}],
     [io:format("~s -> ~0p~n", [Label, apply_error(Fun)]) || {Label, Fun} <- Cases],
     halt(0).
+
+%% The one-argument exports are real Erlang wrappers around the two-argument
+%% emulator operation. Retain runtime binaries and callable identities so the
+%% compiler cannot substitute the observed atom or remove argument checking.
+conversion_body_main() ->
+    [report(P, 1000) || P <- [bta1call, bta1fun, bta1apply,
+                            btea1call, btea1fun, btea1apply, bta2call, bta2apply]],
+    halt(0).
+
+conversion_body_saved_main() ->
+    [report_saved(P, 1000) || P <- [bta1call, bta1fun, bta1apply,
+                                  btea1call, btea1fun, btea1apply, bta2call, bta2apply]],
+    halt(0).
+
+bta1call(N, _Acc) -> bta1_loop(N, <<"erlang">>).
+bta1fun(N, _Acc) -> body_fun1_loop(N, fun erlang:binary_to_atom/1, <<"erlang">>).
+bta1apply(N, _Acc) -> apply_mfa_loop(N, erlang, binary_to_atom, [<<"erlang">>]).
+btea1call(N, _Acc) -> btea1_loop(N, <<"erlang">>).
+btea1fun(N, _Acc) -> body_fun1_loop(N, fun erlang:binary_to_existing_atom/1, <<"erlang">>).
+btea1apply(N, _Acc) -> apply_mfa_loop(N, erlang, binary_to_existing_atom, [<<"erlang">>]).
+bta2call(N, _Acc) -> bta2_loop(N, <<"erlang">>).
+bta2apply(N, _Acc) -> apply_mfa_loop(N, erlang, binary_to_atom, [<<"erlang">>, utf8]).
+
+bta1_loop(0, _Bin) -> ok;
+bta1_loop(N, Bin) ->
+    _ = binary_to_atom(Bin), bta1_loop(N - 1, Bin).
+
+btea1_loop(0, _Bin) -> ok;
+btea1_loop(N, Bin) ->
+    binary_to_existing_atom(Bin), btea1_loop(N - 1, Bin).
+
+bta2_loop(0, _Bin) -> ok;
+bta2_loop(N, Bin) ->
+    _ = binary_to_atom(Bin, utf8), bta2_loop(N - 1, Bin).
+
+body_fun1_loop(0, _Fun, _Arg) -> ok;
+body_fun1_loop(N, Fun, Arg) ->
+    Fun(Arg), body_fun1_loop(N - 1, Fun, Arg).
