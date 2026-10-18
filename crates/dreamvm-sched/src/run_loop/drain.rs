@@ -2591,7 +2591,6 @@ impl Scheduler {
         self.kernel
             .state_mut()
             .clear_pending_distribution_incarnation();
-        let _ = self.take_pending_dist_replies();
     }
 
     /// Serve owner-thread work for a process with no interpreter task.
@@ -8564,10 +8563,7 @@ impl Scheduler {
                         monitor_setup: false,
                     },
                 };
-                self.kernel
-                    .state_mut()
-                    .pending_dist_spawn_req_replies
-                    .push(reply);
+                self.kernel.state_mut().queue_dist_spawn_reply(reply);
             }
 
             // Native file-device get_until VM-apply trampoline (KA-3): spawn a
@@ -11223,8 +11219,7 @@ impl Scheduler {
         });
         self.kernel
             .state_mut()
-            .pending_dist_links
-            .push(PendingDistLink {
+            .queue_dist_link(PendingDistLink {
                 target_node: NodeName::parse(to.node_atom().as_str())
                     .map_err(|_| ProcessEffectError::RemoteUnsupported)?,
                 local: from.clone(),
@@ -11449,8 +11444,7 @@ impl Scheduler {
         });
         self.kernel
             .state_mut()
-            .pending_dist_unlinks
-            .push(PendingDistUnlink {
+            .queue_dist_unlink(PendingDistUnlink {
                 target_node: NodeName::parse(to.node_atom().as_str())
                     .map_err(|_| ProcessEffectError::RemoteUnsupported)?,
                 id,
@@ -12976,7 +12970,7 @@ impl Scheduler {
 
         let state = self.kernel.state();
         let pending_spawn_monitor_count = state
-            .pending_dist_spawn_monitors
+            .pending_dist_spawn_monitors()
             .iter()
             .filter(|entry| {
                 entry.peer_node == node
@@ -12990,14 +12984,14 @@ impl Scheduler {
             .map_err(|_| ())?;
         pending_spawn_monitors.extend(
             state
-                .pending_dist_spawn_monitors
+                .pending_dist_spawn_monitors()
                 .iter()
                 .filter(|entry| {
                     entry.peer_node == node
                         && connection_epoch.is_some()
                         && entry.connection_epoch.as_ref() == connection_epoch
                 })
-                .cloned(),
+                .map(|entry| dreamvm_process::PendingDistSpawnMonitor::clone(entry)),
         );
         let route_end = if primary && self.kernel.state().scheduler_home() == Some(0) {
             self.io

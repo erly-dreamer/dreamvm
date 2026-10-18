@@ -6,7 +6,6 @@
 //! - `port_table`: the port ownership registry.
 //! - `dist_inbox_tx` / `dist_inbox_rx`: the dist-to-scheduler event channel.
 //! - `dist_inbox_notify`: the wake signal for the daemon's idle select.
-//! - `pending_dist_replies`: pending `DOP_MONITOR_P_EXIT(noproc)` wire replies.
 //! - `pending_halt`: pending halt code from `init:stop/{0,1}` or `init:reboot/0`.
 //! - `pending_node_termination`: node-down surfaced by auxiliary exit cleanup.
 //! - `module_load_intents`: exact host and spawn continuations parked on autoload.
@@ -42,7 +41,6 @@ use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, VmIdentityDomain};
 
-use crate::NoprocReply;
 use crate::autoload::{AutoloadCompletion, AutoloadPrepared, ModuleLoadIntentId};
 use crate::code_service::CodeOperationPrepared;
 
@@ -768,20 +766,6 @@ pub struct SchedulerIo {
     /// registry holds only a type-erased `Fn()`.
     pub socket_delivery_notify: Arc<tokio::sync::Notify>,
 
-    /// Pending `DOP_MONITOR_P_EXIT(noproc)` replies.
-    ///
-    /// Accumulated by `Scheduler::apply_dist_events` when a
-    /// `DistEvent::MonitorP` arrives for a non-existent local pid. OTP
-    /// requires an immediate noproc reply so the remote `erlang:monitor/2`
-    /// resolves to `{'DOWN', Ref, process, Pid, noproc}` instead of hanging.
-    ///
-    /// The scheduler cannot write to the wire (it holds no socket handle);
-    /// its distribution service drains this queue once per loop iteration via
-    /// `Scheduler::take_pending_dist_replies` and routes each entry through
-    /// `DreamNode::send_monitor_p_exit_noproc`. Worker services publish the
-    /// same batch to the primary connection owner.
-    pub pending_dist_replies: Vec<NoprocReply>,
-
     /// Pending halt code from `init:stop/{0,1}` or `init:reboot/0`.
     ///
     /// Set by the `dispatch_init` intercept (via `ProcessBifCtx::halt_request`)
@@ -1219,7 +1203,6 @@ impl SchedulerIo {
 
             pending_inet_control_quiescence: None,
             socket_delivery_notify: Arc::new(tokio::sync::Notify::new()),
-            pending_dist_replies: Vec::new(),
             pending_halt: None,
             pending_node_termination: None,
             halt_drain: None,

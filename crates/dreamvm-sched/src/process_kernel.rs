@@ -19251,13 +19251,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }) {
             return RunningResidentMaterialization::Fatal(ResidentStatelessBifFailure::Dispatch);
         }
-        if self
-            .context
-            .state
-            .pending_dist_spawn_requests
-            .try_reserve(1)
-            .is_err()
-        {
+        if self.context.state.reserve_dist_spawn_request().is_err() {
             return RunningResidentMaterialization::Retry(
                 crate::task::PendingResidentDistSpawn::new(publication),
             );
@@ -19341,7 +19335,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             replaced.is_none(),
             "a selected dist-spawn reference is unique in its requester"
         );
-        self.context.state.pending_dist_spawn_requests.push(request);
+        self.context.state.queue_dist_spawn_request(request);
         RunningResidentMaterialization::Installed
     }
 
@@ -71102,16 +71096,7 @@ impl ProcessKernel {
         use SelectedDistSpawnConnectionBinding as Binding;
         if self
             .state
-            .pending_dist_spawn_requests
-            .iter()
-            .any(|request| {
-                &request.from == requester
-                    && &request.request_ref == request_ref
-                    && request
-                        .connection_epoch
-                        .as_ref()
-                        .is_some_and(|original| original != epoch)
-            })
+            .dist_spawn_request_bound_elsewhere(requester, request_ref, epoch)
         {
             return Binding::Changed;
         }
@@ -71134,14 +71119,8 @@ impl ProcessKernel {
             })
             .unwrap_or(Binding::Retired);
         if binding == Binding::Bound {
-            for request in &mut self.state.pending_dist_spawn_requests {
-                if &request.from == requester
-                    && &request.request_ref == request_ref
-                    && request.connection_epoch.is_none()
-                {
-                    request.connection_epoch = Some(epoch.clone());
-                }
-            }
+            self.state
+                .bind_dist_spawn_request_epoch(requester, request_ref, epoch);
         }
         binding
     }
@@ -71234,8 +71213,7 @@ impl ProcessKernel {
                         .expect("requester-exit cleanup retains its exact reason")
                 };
                 self.state
-                    .pending_dist_spawn_links
-                    .push(dreamvm_process::PendingDistSpawnLink {
+                    .queue_dist_spawn_link(dreamvm_process::PendingDistSpawnLink {
                         peer_node,
                         connection_epoch,
                         requester: requester.clone(),
@@ -71256,16 +71234,10 @@ impl ProcessKernel {
             dreamvm_process::DistSpawnReplyResult::Refused(_) => snapshot.no_emsg,
         };
 
-        if install_link && self.state.pending_dist_spawn_links.try_reserve(1).is_err() {
+        if install_link && self.state.reserve_dist_spawn_link().is_err() {
             return SelectedDistSpawnReplyPublication::Retry;
         }
-        if install_monitor
-            && self
-                .state
-                .pending_dist_spawn_monitors
-                .try_reserve(1)
-                .is_err()
-        {
+        if install_monitor && self.state.reserve_dist_spawn_monitor().is_err() {
             return SelectedDistSpawnReplyPublication::Retry;
         }
         let relationship_ready = self.with_resident_mut(requester, |process| {
@@ -71390,26 +71362,24 @@ impl ProcessKernel {
                     }
                 });
                 if install_link {
-                    self.state.pending_dist_spawn_links.push(
-                        dreamvm_process::PendingDistSpawnLink {
+                    self.state
+                        .queue_dist_spawn_link(dreamvm_process::PendingDistSpawnLink {
                             peer_node: peer_node.clone(),
                             connection_epoch: connection_epoch.clone(),
                             requester: requester.clone(),
                             child: child.clone(),
                             outcome: DistSpawnLinkOutcome::Bind,
-                        },
-                    );
+                        });
                 }
                 if install_monitor {
-                    self.state.pending_dist_spawn_monitors.push(
-                        dreamvm_process::PendingDistSpawnMonitor {
+                    self.state
+                        .queue_dist_spawn_monitor(dreamvm_process::PendingDistSpawnMonitor {
                             peer_node,
                             connection_epoch,
                             watcher: requester.clone(),
                             child: child.clone(),
                             ref_: request_ref.clone(),
-                        },
-                    );
+                        });
                 }
             }
             let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -71767,10 +71737,10 @@ impl ProcessKernel {
                     };
                 }
                 if let Some(link) = link {
-                    state.pending_dist_spawn_links.push(link);
+                    state.queue_dist_spawn_link(link);
                 }
                 if let Some(monitor) = monitor {
-                    state.pending_dist_spawn_monitors.push(monitor);
+                    state.queue_dist_spawn_monitor(monitor);
                 }
                 let incident =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(unused_tag)))

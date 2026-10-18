@@ -10480,6 +10480,80 @@ impl ProcessState {
         self.pending_dist_unlinks.push(unlink);
     }
 
+    /// Reserve one queue seat so a later spawn-request publication cannot
+    /// allocate.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation retry"
+    )]
+    pub fn reserve_dist_spawn_request(&mut self) -> Result<(), ()> {
+        self.pending_dist_spawn_requests
+            .try_reserve(1)
+            .map_err(|_| ())
+    }
+
+    /// Reserve one queue seat for a distributed-spawn link outcome.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation retry"
+    )]
+    pub fn reserve_dist_spawn_link(&mut self) -> Result<(), ()> {
+        self.pending_dist_spawn_links.try_reserve(1).map_err(|_| ())
+    }
+
+    /// Reserve one queue seat for a distributed-spawn monitor outcome.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps opaque preparation refusal to its selected operation retry"
+    )]
+    pub fn reserve_dist_spawn_monitor(&mut self) -> Result<(), ()> {
+        self.pending_dist_spawn_monitors
+            .try_reserve(1)
+            .map_err(|_| ())
+    }
+
+    /// Whether an unsent spawn request already chose a different connection
+    /// than `epoch`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn dist_spawn_request_bound_elsewhere(
+        &self,
+        requester: &Pid,
+        request_ref: &DreamRef,
+        epoch: &dreamvm_term::VmNodeConnectionEpoch,
+    ) -> bool {
+        self.pending_dist_spawn_requests.iter().any(|request| {
+            &request.from == requester
+                && &request.request_ref == request_ref
+                && request
+                    .connection_epoch
+                    .as_ref()
+                    .is_some_and(|original| original != epoch)
+        })
+    }
+
+    /// Bind every still-cold unsent spawn request of `requester` for
+    /// `request_ref` to the connection that carried its first frame.
+    #[doc(hidden)]
+    pub fn bind_dist_spawn_request_epoch(
+        &mut self,
+        requester: &Pid,
+        request_ref: &DreamRef,
+        epoch: &dreamvm_term::VmNodeConnectionEpoch,
+    ) {
+        for request in &mut self.pending_dist_spawn_requests {
+            if &request.from == requester
+                && &request.request_ref == request_ref
+                && request.connection_epoch.is_none()
+            {
+                request.connection_epoch = Some(epoch.clone());
+            }
+        }
+    }
+
     #[doc(hidden)]
     pub fn queue_dist_spawn_request(&mut self, request: PendingDistSpawnRequest) {
         let request = self.stamped(request);
@@ -10684,6 +10758,12 @@ impl ProcessState {
         &self.pending_dist_unlinks
     }
 
+    /// Observe distributed-spawn monitor outcomes awaiting transport.
+    #[doc(hidden)]
+    pub fn pending_dist_spawn_monitors(&self) -> &[Stamped<PendingDistSpawnMonitor>] {
+        &self.pending_dist_spawn_monitors
+    }
+
     /// Observe distributed-spawn link outcomes awaiting transport.
     #[doc(hidden)]
     pub fn pending_dist_spawn_links(&self) -> &[Stamped<PendingDistSpawnLink>] {
@@ -10765,6 +10845,53 @@ impl ProcessState {
         )
     }
 
+    /// Park the unrouted remainder of a claim back on its queues, stamps intact.
+    ///
+    /// Only the test-support category takers use this, in the same exclusive
+    /// turn as the claim, so no producer can have committed in between.
+    #[doc(hidden)]
+    pub fn restore_dist_outbox(
+        &mut self,
+        claim: DistOutboxClaim<PendingOwnedDistSend, PendingDistSpawnLink>,
+    ) {
+        let DistOutboxClaim {
+            mask: _,
+            sends,
+            monitors,
+            demonitors,
+            links,
+            unlinks,
+            group_leaders,
+            exits,
+            link_exits,
+            relationship_noprocs,
+            spawn_requests,
+            spawn_replies,
+            spawn_links,
+            spawn_monitors,
+            off_vm_monitors,
+            off_vm_demonitors,
+        } = claim;
+        self.pending_owned_dist_sends.extend(sends);
+        self.pending_dist_monitors.extend(monitors);
+        demonitors.for_each(|entry| self.pending_dist_demonitors.push(entry));
+        self.pending_dist_links.extend(links);
+        self.pending_dist_unlinks.extend(unlinks);
+        self.pending_dist_group_leaders.extend(group_leaders);
+        self.pending_dist_exits.extend(exits);
+        link_exits.for_each(|entry| self.pending_dist_link_exits.push(entry));
+        relationship_noprocs.for_each(|entry| self.pending_dist_relationship_noprocs.push(entry));
+        self.pending_dist_spawn_requests.extend(spawn_requests);
+        spawn_replies.for_each(|entry| self.pending_dist_spawn_req_replies.push(entry));
+        self.pending_dist_spawn_links.extend(spawn_links);
+        self.pending_dist_spawn_monitors.extend(spawn_monitors);
+        self.pending_off_vm_remote_channel_monitors
+            .extend(off_vm_monitors);
+        self.pending_off_vm_remote_channel_demonitors
+            .extend(off_vm_demonitors);
+    }
+
+    /// Drain resolved inbound registered-name monitor bindings for the daemon.
     pub fn take_pending_dist_name_monitor_binds(&mut self) -> Vec<PendingDistNameMonitorBind> {
         let pending = std::mem::take(&mut self.pending_dist_name_monitor_binds);
         let monitors = self
@@ -10781,16 +10908,6 @@ impl ProcessState {
             .collect()
     }
 
-    /// Restore an unattempted reverse link-exit claim to the empty FIFO.
-    ///
-    /// The node driver uses this only when failed-peer batch admission rejects
-    /// before the first connection is touched. A concurrent publication makes
-    /// restoration fail closed and returns the exact drain unchanged.
-    #[doc(hidden)]
-    #[allow(
-        clippy::result_large_err,
-        reason = "rollback returns the unchanged prepared distribution batch without another allocation"
-    )]
     /// Drain peers whose next unretained cleanup requires connection teardown.
     ///
     /// The quarantine itself remains armed until node-down cleanup calls

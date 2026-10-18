@@ -161,7 +161,7 @@ use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_port::PortTable;
 
 use dreamvm_process::PendingOwnedDistSend;
-use dreamvm_process::{DistMonitorTarget, ExitReason, NameRegError, ProcessStatus, RegName};
+use dreamvm_process::{ExitReason, NameRegError, ProcessStatus, RegName};
 use dreamvm_resources::DistInboxSender;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 
@@ -1189,37 +1189,6 @@ impl ProcessCapacityWait {
     pub const fn epoch(self) -> u64 {
         self.epoch
     }
-}
-
-/// A pending `DOP_MONITOR_P_EXIT` reply with reason `noproc`.
-///
-/// Produced while draining an inbound distribution monitor event targeting
-/// an absent local pid. OTP replies immediately with
-/// `DOP_MONITOR_P_EXIT reason=noproc` (`dist.c:2379-2412`).  The scheduler
-/// cannot reach the wire directly (no socket handle at layer 7); instead it
-/// parks the reply here and the distribution runtime drains it via
-/// [`Scheduler::take_pending_dist_replies`] once per loop iteration.
-///
-/// # OTP citation
-///
-/// `dist.c:2379-2412` (`erts_process_alive_or_exiting` check):
-/// if the target is dead/missing, `erts_dsig_send_m_exit(ctx, from_watcher,
-/// to_watched, ref, am_noproc)` fires immediately.
-/// The control tuple is `{DOP_MONITOR_P_EXIT, watched, watcher, ref, noproc}`:
-/// `from = watched` (the non-existent local pid), `to = watcher` (the remote).
-#[derive(Debug, Clone)]
-pub struct NoprocReply {
-    /// The node name to route the reply to.
-    pub peer_node: erly_symbols::NodeName,
-    /// The remote watcher pid (the `to` in `DOP_MONITOR_P_EXIT`).
-    pub watcher: DreamPid,
-    /// The absent pid or registered name placed in the watched slot.
-    ///
-    /// Keeping the wire alternatives typed avoids fabricating a pid for a
-    /// name-targeted monitor.
-    pub watched: DistMonitorTarget,
-    /// The monitor reference.
-    pub ref_: dreamvm_term::Ref,
 }
 
 // ---------------------------------------------------------------------------
@@ -5645,19 +5614,6 @@ impl Scheduler {
         self.env.resident_ets_registry.max_tables()
     }
 
-    /// Drain pending `DOP_MONITOR_P_EXIT(noproc)` replies.
-    ///
-    /// The scheduler's distribution service calls this after each BEAM batch,
-    /// then routes each [`NoprocReply`] through
-    /// `DreamNode::send_monitor_p_exit_noproc` to send the wire-level reply
-    /// back to the peer.
-    ///
-    /// Returns an empty `Vec` between iterations. A worker publishes the batch
-    /// to the primary connection owner through its ordered distribution FIFO.
-    pub fn take_pending_dist_replies(&mut self) -> Vec<NoprocReply> {
-        std::mem::take(&mut self.io.pending_dist_replies)
-    }
-
     /// Borrow this scheduler's outbound distribution outbox.
     ///
     /// A node driver claims parked outbound signals through this seam once per
@@ -5670,7 +5626,7 @@ impl Scheduler {
     }
 
     /// Observe selected canonical owned distribution sends before claim.
-    pub fn pending_dist_sends(&self) -> &[PendingOwnedDistSend] {
+    pub fn pending_dist_sends(&self) -> &[dreamvm_process::Stamped<PendingOwnedDistSend>] {
         self.kernel.state().pending_owned_dist_sends()
     }
 

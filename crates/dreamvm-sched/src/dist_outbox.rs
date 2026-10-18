@@ -9,15 +9,14 @@
 //! [`DistOutbox`] is that claim surface.
 
 use dreamvm_process::{
-    PendingDistDemonitor, PendingDistExit, PendingDistLink, PendingDistLinkExitDrain,
-    PendingDistMonitor, PendingDistNameMonitorBind, PendingDistRelationshipNoproc,
-    PendingDistSpawnLink, PendingDistSpawnMonitor, PendingDistSpawnReply, PendingDistSpawnRequest,
-    PendingDistUnlink, PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor,
+    DistOutboxClaim, PendingDistDemonitor, PendingDistExit, PendingDistLink, PendingDistMonitor,
+    PendingDistNameMonitorBind, PendingDistRelationshipNoproc, PendingDistSpawnLink,
+    PendingDistSpawnReply, PendingDistUnlink, PendingOffVmRemoteChannelDemonitor,
+    PendingOffVmRemoteChannelMonitor, PreparedOwnedDistSendAdmission, ResidentOwnedSendPayload,
+    Stamped,
 };
 
-use dreamvm_process::{
-    PendingOwnedDistSend, PreparedOwnedDistSendAdmission, ResidentOwnedSendPayload,
-};
+use dreamvm_process::PendingOwnedDistSend;
 
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::Ref as DreamRef;
@@ -27,36 +26,12 @@ use crate::ProcessKernel;
 /// One scheduler's outbound distribution work, as a node driver claims it.
 ///
 /// Obtained from [`Scheduler::dist_outbox`](crate::Scheduler::dist_outbox) and
-/// held only for the claim. Each `take_*` empties one category and hands the
-/// records to the caller, which then owns them: a claimed batch that is never
-/// routed is a batch of dropped signals.
-///
-/// # Why the categories are claimed separately
-///
-/// A single "take the whole outbox" call would be a smaller surface, and it
-/// does not fit either consumer.
-///
-/// - **The two consumers claim different subsets in different orders.** The
-///   single-scheduler driver claims all fifteen categories in wire order --
-///   "a link must reach the wire before a same-batch send or RPC reply" -- and
-///   interleaves the off-VM channel steps between them. The multi-worker
-///   runtime publishes twelve of them to its coordinator, in another order,
-///   and never claims the registered-name monitor binds or either off-VM
-///   channel category. A whole-outbox claim would have to pick one order and
-///   would start draining categories the worker path does not route.
-/// - **The worker path stops mid-claim.** It publishes each category onto a
-///   bounded channel and abandons the rest of the turn when that channel is
-///   full, leaving the unclaimed categories parked for the next turn. A
-///   whole-outbox claim moves every category out first, so the unpublished
-///   remainder would need putting back -- a second copy of the queue outside
-///   the owner that holds it.
-/// - **The claim is not cancellation-safe**, and the window is per category.
-///   A driver turn awaits the transport between claims; a dropped future loses
-///   what it had already claimed. Claiming everything up front widens that
-///   loss from one category to fifteen.
-///
-/// So the outbox is one seam with one entry point, and the categories inside
-/// it stay separable because the routing genuinely is.
+/// held only for the claim. [`Self::claim`] empties every category at once and
+/// hands the records to the caller as one [`DistOutboxClaim`], already merged
+/// into the order this scheduler's processes produced them. The caller then
+/// owns them: a claimed batch that is never routed is a batch of dropped
+/// signals, so the node driver parks the claim on itself before its first
+/// await rather than holding it across one.
 ///
 /// # Post-cut shape
 ///
@@ -82,98 +57,91 @@ impl DistOutbox<'_> {
             || !self.kernel.state().pending_dist_unlinks().is_empty()
     }
 
-    /// Claim selected canonical owned distribution sends.
-    pub fn take_sends(&mut self) -> Vec<PendingOwnedDistSend> {
-        self.kernel.state_mut().take_pending_owned_dist_sends()
+    /// Claim every parked outbound signal, merged into production order.
+    pub fn claim(&mut self) -> DistOutboxClaim<PendingOwnedDistSend, PendingDistSpawnLink> {
+        self.kernel.state_mut().take_dist_outbox()
     }
 
-    /// Claim monitor requests parked by `erlang:monitor/2,3` against a remote
-    /// target.
-    pub fn take_monitors(&mut self) -> Vec<PendingDistMonitor> {
-        self.kernel.state_mut().take_pending_dist_monitors()
-    }
-
-    /// Claim demonitor requests parked by `erlang:demonitor/1,2`.
-    pub fn take_demonitors(&mut self) -> Vec<PendingDistDemonitor> {
-        self.kernel.state_mut().take_pending_dist_demonitors()
-    }
-
-    /// Claim link setups parked by `erlang:link/1` against a remote target.
-    pub fn take_links(&mut self) -> Vec<PendingDistLink> {
-        self.kernel.state_mut().take_pending_dist_links()
-    }
-
-    /// Claim link teardowns parked by `erlang:unlink/1`.
-    pub fn take_unlinks(&mut self) -> Vec<PendingDistUnlink> {
-        self.kernel.state_mut().take_pending_dist_unlinks()
-    }
-
-    /// Claim identity-only remote group-leader controls.
-    pub fn take_group_leaders(&mut self) -> Vec<dreamvm_process::PendingDistGroupLeader> {
-        self.kernel.state_mut().take_pending_dist_group_leaders()
-    }
-
-    /// Claim exit signals parked by `erlang:exit/2` against a remote target.
-    pub fn take_exits(&mut self) -> Vec<PendingDistExit> {
-        self.kernel.state_mut().take_pending_dist_exits()
-    }
-
-    /// Claim the reverse link-death signals a local exit owes its remote
-    /// linkers.
-    pub fn take_link_exits(&mut self) -> PendingDistLinkExitDrain {
-        self.kernel.state_mut().take_pending_dist_link_exits()
-    }
-
-    /// Restore one unattempted reverse link-exit claim after preflight refusal.
+    /// Claim one category and park the rest again.
     ///
-    /// This succeeds only while no later producer has published into the
-    /// emptied queue. The scheduler drive calls it in the same exclusive turn
-    /// as the claim, before allowing another process slice to run.
+    /// Test support: it ignores production order on purpose, so a test can
+    /// inspect one kind of parked signal without consuming the others.
+    fn take_category<T>(
+        &mut self,
+        take: impl FnOnce(
+            &mut DistOutboxClaim<PendingOwnedDistSend, PendingDistSpawnLink>,
+        ) -> Vec<Stamped<T>>,
+    ) -> Vec<T> {
+        let mut claim = self.kernel.state_mut().take_dist_outbox();
+        let taken = take(&mut claim);
+        self.kernel.state_mut().restore_dist_outbox(claim);
+        taken.into_iter().map(Stamped::into_entry).collect()
+    }
+
+    /// Test support: claim only the sends.
     #[doc(hidden)]
-    // Refusal retains the original claimed queue without allocating.
-    #[allow(clippy::result_large_err)]
-    pub fn restore_link_exits(
-        &mut self,
-        pending: PendingDistLinkExitDrain,
-    ) -> Result<(), PendingDistLinkExitDrain> {
-        self.kernel
-            .state_mut()
-            .restore_pending_dist_link_exits(pending)
+    pub fn take_sends(&mut self) -> Vec<PendingOwnedDistSend> {
+        self.take_category(DistOutboxClaim::take_sends)
     }
 
-    /// Claim the exact `noproc` responses an inbound relationship request owes
-    /// before the ordinary local-exit fan-out.
+    /// Test support: claim only the monitors.
+    #[doc(hidden)]
+    pub fn take_monitors(&mut self) -> Vec<PendingDistMonitor> {
+        self.take_category(DistOutboxClaim::take_monitors)
+    }
+
+    /// Test support: claim only the demonitors.
+    #[doc(hidden)]
+    pub fn take_demonitors(&mut self) -> Vec<PendingDistDemonitor> {
+        self.take_category(DistOutboxClaim::take_demonitors)
+    }
+
+    /// Test support: claim only the links.
+    #[doc(hidden)]
+    pub fn take_links(&mut self) -> Vec<PendingDistLink> {
+        self.take_category(DistOutboxClaim::take_links)
+    }
+
+    /// Test support: claim only the unlinks.
+    #[doc(hidden)]
+    pub fn take_unlinks(&mut self) -> Vec<PendingDistUnlink> {
+        self.take_category(DistOutboxClaim::take_unlinks)
+    }
+
+    /// Test support: claim only the exits.
+    #[doc(hidden)]
+    pub fn take_exits(&mut self) -> Vec<PendingDistExit> {
+        self.take_category(DistOutboxClaim::take_exits)
+    }
+
+    /// Test support: claim only the relationship noprocs.
+    #[doc(hidden)]
     pub fn take_relationship_noprocs(&mut self) -> Vec<PendingDistRelationshipNoproc> {
-        self.kernel
-            .state_mut()
-            .take_pending_dist_relationship_noprocs()
+        self.take_category(DistOutboxClaim::take_relationship_noprocs)
     }
 
-    /// Claim distributed-spawn requests parked by
-    /// `erts_internal:dist_spawn_request/4`.
-    pub fn take_spawn_requests(&mut self) -> Vec<PendingDistSpawnRequest> {
-        self.kernel.state_mut().take_pending_dist_spawn_requests()
+    /// Test support: claim only the spawn replies.
+    #[doc(hidden)]
+    pub fn take_spawn_replies(&mut self) -> Vec<PendingDistSpawnReply> {
+        self.take_category(DistOutboxClaim::take_spawn_replies)
     }
 
-    /// Claim the selected reply FIFO without copying or rebuilding its entries.
-    pub fn take_spawn_replies(
-        &mut self,
-    ) -> dreamvm_resources::OwnedBatchDrain<PendingDistSpawnReply> {
-        self.kernel
-            .state_mut()
-            .take_pending_dist_spawn_req_replies()
-    }
-
-    /// Claim successful distributed-spawn link outcomes awaiting connection
-    /// bookkeeping or abandoned-link cleanup.
+    /// Test support: claim only the spawn links.
+    #[doc(hidden)]
     pub fn take_spawn_links(&mut self) -> Vec<PendingDistSpawnLink> {
-        self.kernel.state_mut().take_pending_dist_spawn_links()
+        self.take_category(DistOutboxClaim::take_spawn_links)
     }
 
-    /// Claim successful distributed-spawn monitors awaiting the connection
-    /// record that node-down teardown reads.
-    pub fn take_spawn_monitors(&mut self) -> Vec<PendingDistSpawnMonitor> {
-        self.kernel.state_mut().take_pending_dist_spawn_monitors()
+    /// Test support: claim only the off-VM channel monitors.
+    #[doc(hidden)]
+    pub fn take_off_vm_channel_monitors(&mut self) -> Vec<PendingOffVmRemoteChannelMonitor> {
+        self.take_category(DistOutboxClaim::take_off_vm_monitors)
+    }
+
+    /// Test support: claim only the off-VM channel demonitors.
+    #[doc(hidden)]
+    pub fn take_off_vm_channel_demonitors(&mut self) -> Vec<PendingOffVmRemoteChannelDemonitor> {
+        self.take_category(DistOutboxClaim::take_off_vm_demonitors)
     }
 
     /// Claim resolved inbound registered-name monitor bindings.
@@ -184,21 +152,6 @@ impl DistOutbox<'_> {
         self.kernel
             .state_mut()
             .take_pending_dist_name_monitor_binds()
-    }
-
-    /// Claim off-VM channel monitors awaiting establishment on a connection.
-    pub fn take_off_vm_channel_monitors(&mut self) -> Vec<PendingOffVmRemoteChannelMonitor> {
-        self.kernel
-            .state_mut()
-            .take_pending_off_vm_remote_channel_monitors()
-    }
-
-    /// Claim established channel monitors whose alias was consumed locally and
-    /// whose connection entry is now stale.
-    pub fn take_off_vm_channel_demonitors(&mut self) -> Vec<PendingOffVmRemoteChannelDemonitor> {
-        self.kernel
-            .state_mut()
-            .take_pending_off_vm_remote_channel_demonitors()
     }
 
     /// Record that a claimed off-VM channel monitor reached its connection.

@@ -865,10 +865,10 @@ impl PeerConnection {
     ///   inbox path has no resident authority with which to check pid liveness.
     ///   The `DistEvent::MonitorP` is pushed to the scheduler as normal;
     ///   `apply_dist_events` checks pid liveness and, when the target is absent,
-    ///   parks a reply on `pending_dist_replies`. The daemon drains this queue
-    ///   via `flush_pending_dist_noproc_replies`, which ultimately calls
-    ///   `PeerConnection::send_monitor_p_exit_noproc` to send the wire frame and
-    ///   remove the optimistic `dist_monitors` entry.
+    ///   parks a relationship `noproc` response on the scheduler's outbound
+    ///   distribution queue. The node driver claims it with the rest of the
+    ///   outbox and calls `PeerConnection::send_queued_monitor_noproc` to send
+    ///   the wire frame and remove the optimistic `dist_monitors` entry.
     ///
     /// # Connection-level recording
     ///

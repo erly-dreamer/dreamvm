@@ -92,7 +92,7 @@ impl<T> std::ops::DerefMut for Stamped<T> {
 /// Declare the claim, its signal enum, and the stamp-ordered merge from one
 /// table, so a category cannot be added to one and forgotten in another.
 macro_rules! dist_outbox_categories {
-    ($( $bit:literal $field:ident $variant:ident : $iter:ty => $item:ty ),+ $(,)?) => {
+    ($( $bit:literal $field:ident $take:ident $variant:ident : $iter:ty => $item:ty ),+ $(,)?) => {
         /// One scheduler's outbound distribution work, merged back into the
         /// order its processes produced it.
         ///
@@ -151,26 +151,39 @@ macro_rules! dist_outbox_categories {
                 $( if $field.len() != 0 { mask |= 1 << $bit; } )+
                 Self { mask, $( $field: $field.peekable(), )+ }
             }
+
+            $(
+                /// Drain one category from the claim, leaving the others.
+                ///
+                /// Test support: production routes the merged
+                /// [`Self::next_signal`] order and never one category alone.
+                #[doc(hidden)]
+                pub fn $take(&mut self) -> Vec<Stamped<$item>> {
+                    let taken = self.$field.by_ref().collect();
+                    self.mask &= !(1 << $bit);
+                    taken
+                }
+            )+
         }
     };
 }
 
 dist_outbox_categories! {
-    0 sends Send : std::vec::IntoIter<Stamped<S>> => S,
-    1 monitors Monitor : std::vec::IntoIter<Stamped<PendingDistMonitor>> => PendingDistMonitor,
-    2 demonitors Demonitor : OwnedBatchDrain<Stamped<PendingDistDemonitor>> => PendingDistDemonitor,
-    3 links Link : std::vec::IntoIter<Stamped<PendingDistLink>> => PendingDistLink,
-    4 unlinks Unlink : std::vec::IntoIter<Stamped<PendingDistUnlink>> => PendingDistUnlink,
-    5 group_leaders GroupLeader : std::vec::IntoIter<Stamped<PendingDistGroupLeader>> => PendingDistGroupLeader,
-    6 exits Exit : std::vec::IntoIter<Stamped<PendingDistExit>> => PendingDistExit,
-    7 link_exits LinkExit : OwnedBatchDrain<Stamped<PendingDistLinkExit>> => PendingDistLinkExit,
-    8 relationship_noprocs RelationshipNoproc : OwnedBatchDrain<Stamped<PendingDistRelationshipNoproc>> => PendingDistRelationshipNoproc,
-    9 spawn_requests SpawnRequest : std::vec::IntoIter<Stamped<PendingDistSpawnRequest>> => PendingDistSpawnRequest,
-    10 spawn_replies SpawnReply : OwnedBatchDrain<Stamped<PendingDistSpawnReply>> => PendingDistSpawnReply,
-    11 spawn_links SpawnLink : std::vec::IntoIter<Stamped<L>> => L,
-    12 spawn_monitors SpawnMonitor : std::vec::IntoIter<Stamped<PendingDistSpawnMonitor>> => PendingDistSpawnMonitor,
-    13 off_vm_monitors OffVmMonitor : std::vec::IntoIter<Stamped<PendingOffVmRemoteChannelMonitor>> => PendingOffVmRemoteChannelMonitor,
-    14 off_vm_demonitors OffVmDemonitor : std::vec::IntoIter<Stamped<PendingOffVmRemoteChannelDemonitor>> => PendingOffVmRemoteChannelDemonitor,
+    0 sends take_sends Send : std::vec::IntoIter<Stamped<S>> => S,
+    1 monitors take_monitors Monitor : std::vec::IntoIter<Stamped<PendingDistMonitor>> => PendingDistMonitor,
+    2 demonitors take_demonitors Demonitor : OwnedBatchDrain<Stamped<PendingDistDemonitor>> => PendingDistDemonitor,
+    3 links take_links Link : std::vec::IntoIter<Stamped<PendingDistLink>> => PendingDistLink,
+    4 unlinks take_unlinks Unlink : std::vec::IntoIter<Stamped<PendingDistUnlink>> => PendingDistUnlink,
+    5 group_leaders take_group_leaders GroupLeader : std::vec::IntoIter<Stamped<PendingDistGroupLeader>> => PendingDistGroupLeader,
+    6 exits take_exits Exit : std::vec::IntoIter<Stamped<PendingDistExit>> => PendingDistExit,
+    7 link_exits take_link_exits LinkExit : OwnedBatchDrain<Stamped<PendingDistLinkExit>> => PendingDistLinkExit,
+    8 relationship_noprocs take_relationship_noprocs RelationshipNoproc : OwnedBatchDrain<Stamped<PendingDistRelationshipNoproc>> => PendingDistRelationshipNoproc,
+    9 spawn_requests take_spawn_requests SpawnRequest : std::vec::IntoIter<Stamped<PendingDistSpawnRequest>> => PendingDistSpawnRequest,
+    10 spawn_replies take_spawn_replies SpawnReply : OwnedBatchDrain<Stamped<PendingDistSpawnReply>> => PendingDistSpawnReply,
+    11 spawn_links take_spawn_links SpawnLink : std::vec::IntoIter<Stamped<L>> => L,
+    12 spawn_monitors take_spawn_monitors SpawnMonitor : std::vec::IntoIter<Stamped<PendingDistSpawnMonitor>> => PendingDistSpawnMonitor,
+    13 off_vm_monitors take_off_vm_monitors OffVmMonitor : std::vec::IntoIter<Stamped<PendingOffVmRemoteChannelMonitor>> => PendingOffVmRemoteChannelMonitor,
+    14 off_vm_demonitors take_off_vm_demonitors OffVmDemonitor : std::vec::IntoIter<Stamped<PendingOffVmRemoteChannelDemonitor>> => PendingOffVmRemoteChannelDemonitor,
 }
 
 impl<S, L> DistOutboxClaim<S, L> {
