@@ -908,6 +908,25 @@ fn linked_prim_inet_connect_uses_original_ready_output_and_current_role() {
     );
 }
 
+/// Infinity preserves the busy-send alarm, whose expiry dispatches through
+/// the current Connecting role and the original CONNECT token.
+#[cfg(target_os = "linux")]
+#[test]
+fn classic_tcp_connect_inherits_the_original_busy_send_alarm() {
+    let stock = verdict(&run_descriptor_fixture("connect_inherited_alarm", false));
+    assert_eq!(
+        stock,
+        concat!(
+            "INHERITED_BUSY_ALARM={ok,{error,timeout},pending,{queue_size,0},{error,enotconn},true}\n",
+            "INHERITED_BUSY_DONOR=true",
+        )
+    );
+    assert_eq!(
+        verdict(&run_descriptor_fixture("connect_inherited_alarm", true)),
+        stock
+    );
+}
+
 /// A first empty driver queue acknowledges EAGAIN; a later busy append waits
 /// for the original low watermark while preserving the accepted byte order.
 #[cfg(target_os = "linux")]

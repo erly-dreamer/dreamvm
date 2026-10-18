@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, output_reply/0, output_command_trapped/0, output_command_killed/0, wrapper_backend/0, wrapper_udp_backend/0, accept/2, recv/2, recv/3, invoke_accept/3, invoke_recv/4, invoke_recv2/3]).
+-export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, connect_inherited_alarm/0, output_reply/0, output_command_trapped/0, output_command_killed/0, wrapper_backend/0, wrapper_udp_backend/0, accept/2, recv/2, recv/3, invoke_accept/3, invoke_recv/4, invoke_recv2/3]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -531,6 +531,59 @@ connect_output_alive(A,Acc,Limit) ->
             true=(byte_size(Acc)+byte_size(B)=<Limit),
             connect_output_alive(A,<<Acc/binary,B/binary>>,Limit)
     end.
+
+%% CONNECT infinity preserves the existing driver alarm. A busy-send timer
+%% therefore enters tcp_inet_timeout through the current Connecting role,
+%% not through its original connected send callback.
+connect_inherited_alarm() ->
+    Total=1048576,
+    Path=filename:join(filename:dirname(code:which(?MODULE)),
+        "busy-alarm-"++integer_to_list(erlang:unique_integer([positive]))),
+    {ok,L}=gen_tcp:listen(0,[binary,{active,false},{buffer,Total},{ifaddr,{local,Path}}]),
+    {ok,C}=gen_tcp:connect({local,Path},0,[binary,{active,false}],3000),
+    {ok,A}=gen_tcp:accept(L,3000),{ok,F}=prim_inet:getfd(C),Parent=self(),
+    {Pid,M}=spawn_monitor(fun() ->
+        {ok,W}=prim_inet:fdopen(tcp,local,stream,F),
+        ok=prim_inet:setopts(W,[{mode,binary},{active,false},{sndbuf,1024}]),
+        {ok,S}=prim_inet:open(tcp,inet,stream,[binary,{active,false}]),
+        {ok,F0}=prim_inet:getfd(S),
+        {ok,Full}=gen_tcp:listen(0,[binary,{active,false},{backlog,0}]),
+        {ok,FP}=inet:port(Full),
+        {ok,_Occupied}=gen_tcp:connect({127,0,0,1},FP,[binary,{active,false}],3000),
+        FirstRef=make_ref(),FirstTag=term_to_binary(FirstRef,[local]),
+        true=erlang:port_command(W,[<<(byte_size(FirstTag)):16,FirstTag/binary>>,
+            binary:copy(<<113>>,Total)],[nosuspend]),
+        First=receive {inet_reply,W,V1,FirstRef}->V1 after 3000->missing end,
+        ok=First,
+        {queue_size,Q}=erlang:port_info(W,queue_size),true=(Q>0 andalso Q<Total),
+        ok=prim_inet:setopts(W,[{high_watermark,1},{low_watermark,0},{send_timeout,1000}]),
+        SendRef=make_ref(),SendTag=term_to_binary(SendRef,[local]),
+        true=erlang:port_command(W,[<<(byte_size(SendTag)):16,SendTag/binary>>,<<"qqqq">>],[nosuspend]),
+        false=erlang:port_command(W,<<>>,[nosuspend]),
+        [1]=erlang:port_control(W,16#03f1a30d,<<1,1,F0:32,1:32>>),
+        [1,H,Lo]=erlang:port_control(W,16#03f1a303,<<16#ffffffff:32,1,FP:16,127,0,0,1>>),
+        Ref=(H bsl 8) bor Lo,Parent!{alarm_armed,self(),W},
+        Outcome=receive {inet_async,W,Ref,V2}->V2 after 3000->missing end,
+        SendReply=receive {inet_reply,W,V3,SendRef}->V3 after 0->pending end,
+        Queue=erlang:port_info(W,queue_size),Peer=prim_inet:peername(W),
+        TcpDonor=prim_inet:getfd(S) =:= {ok,F0},
+        [1]=erlang:port_control(W,16#03f1a30d,<<5,1,F:32,1:32>>),
+        Parent!{alarm_result,self(),{First,Outcome,SendReply,Queue,Peer,TcpDonor}},
+        receive alarm_stop->ok end
+    end),
+    receive {alarm_armed,Pid,W} ->
+        PM=monitor(port,W),
+        Result=receive {alarm_result,Pid,Value}->Value
+            after 5000->error(alarm_result_timeout) end,
+        io:format("INHERITED_BUSY_ALARM=~0p~n",[Result]),
+        exit(Pid,kill),
+        receive {'DOWN',M,process,Pid,killed}->ok after 3000->error(alarm_owner_timeout) end,
+        receive {'DOWN',PM,port,W,_}->ok after 3000->error(alarm_port_timeout) end,
+        {ok,F}=prim_inet:getfd(C),ok=gen_tcp:send(C,<<"alive">>),
+        ok=connect_output_alive(A,<<>>,Total+4+5),
+        io:format("INHERITED_BUSY_DONOR=~0p~n",[true])
+    after 5000->error(alarm_armed_timeout) end,
+    gen_tcp:close(C),gen_tcp:close(A),gen_tcp:close(L),ok=file:delete(Path).
 
 %% A retired wrapper leaves its real Unix donor's kernel queue full. The
 %% donor's own driver queue is still empty when its first command is admitted.
