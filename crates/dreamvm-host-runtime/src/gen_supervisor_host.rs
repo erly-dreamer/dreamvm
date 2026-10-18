@@ -1028,10 +1028,11 @@ async fn start_initial_child(
     if let Some(control) = nested_exit {
         tx.register_controlled_exit(pid.to_erly(), control);
     }
-    starters.insert(spec.id.clone(), factory);
-    if let Err(error) = sup.register_started_child(tx, spec.clone(), pid.to_erly()) {
+    let cleanup_id = spec.id.clone();
+    starters.insert(cleanup_id.clone(), factory);
+    if let Err(error) = sup.register_started_child(tx, spec, pid.to_erly()) {
         tx.unregister_controlled_exit(&pid.to_erly());
-        starters.remove(&spec.id);
+        starters.remove(&cleanup_id);
         tx.terminate_local(&pid.to_erly());
         return Err(error);
     }
