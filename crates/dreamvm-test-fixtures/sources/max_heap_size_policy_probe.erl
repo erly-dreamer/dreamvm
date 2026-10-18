@@ -17,7 +17,8 @@
          heap_reservation_boundaries/0, heap_reservation_target/2,
          message_fit_boundaries/0, message_fit_target/2,
          heap_reservation_edges/0, message_fit_send_first_boundaries/0,
-         message_fit_strict_boundaries/0, message_fit_strict_target/2]).
+         message_fit_strict_boundaries/0, message_fit_strict_target/2,
+         introspection_reply_limit/0, introspection_reply_target/1]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -743,3 +744,42 @@ message_fit_strict_target(Parent, Count) ->
     receive Payload when is_tuple(Payload) ->
         Parent ! {message_fit_data, self(), Data, Payload}
     after 5000 -> error(message_fit_payload_timeout) end.
+
+
+%% A live 180-word list and the original flag result fit the 233-word floor.
+%% A remote GC-info reply belongs to its requester, so it must not create
+%% target pressure before an otherwise allocation-free acknowledgement.
+introspection_reply_limit() ->
+    process_flag(min_heap_size, 100000),
+    true = erlang:garbage_collect(),
+    Parent = self(),
+    {Pid, Monitor} = spawn_opt(?MODULE, introspection_reply_target, [Parent],
+                               [monitor, {min_heap_size, 233}]),
+    Pid ! go,
+    receive ready -> ok after 5000 -> error(query_limit_ready_timeout) end,
+    true = erlang:suspend_process(Pid),
+    {garbage_collection_info, Info} = process_info(Pid, garbage_collection_info),
+    {heap_block_size, 233} = lists:keyfind(heap_block_size, 1, Info),
+    {heap_size, Occupied} = lists:keyfind(heap_size, 1, Info),
+    {stack_size, Stack} = lists:keyfind(stack_size, 1, Info),
+    true = Occupied >= 180,
+    true = Occupied + Stack + 4 =< 233,
+    true = Occupied + Stack + 4 + 58 > 233,
+    true = erlang:resume_process(Pid),
+    Pid ! inspect,
+    receive
+        Data when is_list(Data) ->
+            Data = lists:seq(1, 90),
+            receive {'DOWN', Monitor, process, Pid, normal} -> complete
+            after 5000 -> error(query_limit_down_timeout) end;
+        {'DOWN', Monitor, process, Pid, Reason} -> {target_down, Reason}
+    after 5000 -> error(query_limit_reply_timeout) end.
+
+introspection_reply_target(Parent) ->
+    receive go -> ok after 5000 -> error(query_limit_go_timeout) end,
+    true = erlang:garbage_collect(),
+    Data = lists:seq(1, 90),
+    process_flag(max_heap_size, 233),
+    Parent ! ready,
+    receive inspect -> Parent ! Data
+    after 5000 -> error(query_limit_inspect_timeout) end.
