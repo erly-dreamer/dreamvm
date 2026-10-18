@@ -2548,7 +2548,7 @@ impl Scheduler {
             return;
         }
         let mut containment =
-            crate::process_kernel::contain_failed_resident_staged_front(retired, None);
+            crate::process_kernel::contain_failed_resident_staged_front(&target, retired, None);
         if let Err(incident) = self.kernel.with_resident_owner(|owner| {
             crate::process_kernel::commit_contained_staged_failures(owner, &mut containment)
         }) {

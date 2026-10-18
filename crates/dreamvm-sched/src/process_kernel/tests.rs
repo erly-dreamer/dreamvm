@@ -2985,6 +2985,65 @@ fn selected_peer_down_consumes_custom_tag_once() {
     }
 }
 
+/// A fatal containment of a live resident retires the staged arrivals behind
+/// the failing front. A monitor among them still owes its observer a DOWN:
+/// OTP answers every signal queued at exit with `noproc`.
+#[cfg(feature = "beam")]
+#[test]
+fn fatal_containment_answers_a_staged_monitor_with_noproc() {
+    let mut kernel = claimed_kernel();
+    let target = kernel.spawn_resident(SpawnOpts::default());
+    let observer = kernel.spawn_resident(SpawnOpts::default());
+    let reference = kernel.state.mint_ref();
+    kernel
+        .with_resident_mut(&observer, |process| {
+            process.rare_mut().monitors_out.insert(
+                reference.clone(),
+                OutgoingMonitorTarget::Pid(target.clone()),
+            );
+        })
+        .unwrap();
+    let entry = StagedEntry::identity_signal(Signal::Monitor {
+        ref_id: reference.clone(),
+        by: observer.clone(),
+        registered_name: None,
+    });
+    let mut containment = contain_failed_resident_staged_front(&target, vec![entry], None);
+    kernel
+        .with_resident_owner(|owner| commit_contained_staged_failures(owner, &mut containment))
+        .expect("the containment commits without an incident");
+
+    assert!(matches!(
+        kernel.drain_selected_resident_staging(&observer, None),
+        ResidentStagedDrainOutcome::SignalBoundary {
+            retirement_incident: false
+        }
+    ));
+    for _ in 0..64 {
+        if kernel
+            .with_resident(&observer, |process| {
+                process.inbox.signal_len() == 0 && process.resident_signal_fold_request().is_none()
+            })
+            .unwrap()
+        {
+            break;
+        }
+        kernel.drain_native_process_signals(&observer);
+    }
+    kernel.drain_selected_resident_staging(&observer, None);
+    let message = kernel
+        .test_take_mailbox_message(&observer)
+        .unwrap()
+        .expect("the observer receives its DOWN");
+    let erly_etf::Term::Tuple(ref fields) = dreamvm_etf::owned_to_etf(message).unwrap() else {
+        panic!("DOWN is a tuple");
+    };
+    assert_eq!(
+        fields[4],
+        erly_etf::Term::Atom(erly_symbols::Atom::known("noproc"))
+    );
+}
+
 /// Exercise the original exit-release and direct signal consumer together.
 /// This constructed owner boundary complements the paired real BEAM laws.
 #[cfg(feature = "beam")]

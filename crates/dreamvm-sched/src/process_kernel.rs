@@ -117,10 +117,6 @@ pub(crate) use lease::{
     ResidentDeliveryWake, finish_selected_lease_disposition, finish_selected_staged_action_lease,
 };
 #[cfg(feature = "beam")]
-pub(crate) use mailbox_publication::ResidentStagedProducerClosed;
-#[cfg(feature = "beam")]
-pub(crate) use mailbox_publication::ResidentStagedSourceRetired;
-#[cfg(feature = "beam")]
 pub(crate) use mailbox_publication::commit_retired_system_task_request;
 #[cfg(not(feature = "beam"))]
 pub(crate) use mailbox_publication::install_native_selected_resident_inbox_publication;
@@ -151,7 +147,8 @@ pub(crate) use mailbox_publication::{
     ResidentRootlessStagedFatalContainment, ResidentStagedDrainIntent, ResidentStagedDrainOutcome,
     SelectedInboundExitPublication, SelectedInboundMonitorExitPublication,
     commit_contained_staged_failures, contain_failed_resident_staged_front,
-    recover_running_resident_inbox_front, retire_obsolete_system_task_failure,
+    contain_unstaged_resident_failure, recover_running_resident_inbox_front,
+    retire_obsolete_system_task_failure,
 };
 #[cfg(test)]
 pub(crate) use native_fiber::NativeFiber;
@@ -1960,10 +1957,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             Err(incident) => {
                 crate::host_attachment::retire_panic_contained(incident);
-                return ActiveSelectedStagingDrain::Fatal(contain_failed_resident_staged_front(
-                    Vec::new(),
-                    None,
-                ));
+                return ActiveSelectedStagingDrain::Fatal(contain_unstaged_resident_failure());
             }
         }
         let Self {
@@ -2050,7 +2044,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 dreamvm_process::ResidentStagedFrontPreparation::Fatal(front) => {
                     let retired = front.seal_admission_and_retire();
-                    let mut containment = contain_failed_resident_staged_front(retired, None);
+                    let mut containment = contain_failed_resident_staged_front(
+                        &resident.process().pid,
+                        retired,
+                        None,
+                    );
                     containment.preclose_panic = preclose_panic;
                     if resident.has_current_pending_action() {
                         resident.complete_current_pending_action();
@@ -2135,8 +2133,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                         Err(()) => {
                             let retired = transaction.seal_admission_after_source_transit();
-                            let mut containment =
-                                contain_failed_resident_staged_front(retired, system_task_failure);
+                            let mut containment = contain_failed_resident_staged_front(
+                                &resident.process().pid,
+                                retired,
+                                system_task_failure,
+                            );
                             containment.preclose_panic = preclose_panic;
                             if resident.has_current_pending_action() {
                                 resident.complete_current_pending_action();

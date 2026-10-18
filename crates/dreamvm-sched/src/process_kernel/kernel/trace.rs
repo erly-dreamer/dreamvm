@@ -308,7 +308,7 @@ impl ProcessKernel {
                     return SelectedReceiveTraceService::Pending;
                 }
                 Ok(SelectedReceiveTracePreparation::Fatal) => {
-                    let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+                    let mut fatal = contain_unstaged_resident_failure();
                     if let Some(batch) = captured {
                         fatal.preclose_panic = batch.retire().err();
                     }
@@ -318,7 +318,7 @@ impl ProcessKernel {
             if let Some(original) = captured
                 && let Err(payload) = original.retire()
             {
-                let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+                let mut fatal = contain_unstaged_resident_failure();
                 fatal.preclose_panic = Some(payload);
                 let _ = batch.retire();
                 return SelectedReceiveTraceService::Fatal(fatal);
@@ -361,7 +361,7 @@ impl ProcessKernel {
             if let Some(batch) = self.pending_selected_receive_traces.remove(target)
                 && let Err(incident) = batch.retire()
             {
-                let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+                let mut fatal = contain_unstaged_resident_failure();
                 fatal.preclose_panic = Some(incident);
                 return SelectedReceiveTraceService::Fatal(fatal);
             }
@@ -406,7 +406,7 @@ impl ProcessKernel {
                     .pending_selected_receive_traces
                     .remove(target)
                     .and_then(|batch| batch.retire().err());
-                let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+                let mut fatal = contain_unstaged_resident_failure();
                 fatal.preclose_panic = first;
                 return SelectedReceiveTraceService::Fatal(fatal);
             }
@@ -474,7 +474,7 @@ impl ProcessKernel {
                             .pending_selected_receive_traces
                             .remove(target)
                             .and_then(|batch| batch.retire().err());
-                        let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+                        let mut fatal = contain_unstaged_resident_failure();
                         fatal.preclose_panic = first;
                         SelectedReceiveTraceService::Fatal(fatal)
                     };
@@ -509,7 +509,7 @@ impl ProcessKernel {
                 .pending_selected_receive_traces
                 .remove(target)
                 .and_then(|batch| batch.retire().err());
-            let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+            let mut fatal = contain_unstaged_resident_failure();
             fatal.preclose_panic = first;
             return SelectedReceiveTraceService::Fatal(fatal);
         }
@@ -554,7 +554,7 @@ impl ProcessKernel {
                     outcome => {
                         let mut first = outcome.err();
                         retain_first_panic(batch.retire(), &mut first);
-                        let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+                        let mut fatal = contain_unstaged_resident_failure();
                         fatal.preclose_panic = first;
                         return SelectedReceiveTraceService::Fatal(fatal);
                     }
@@ -607,7 +607,7 @@ impl ProcessKernel {
             if let Err(incident) = result {
                 let mut first = Some(incident);
                 retain_first_panic(batch.retire(), &mut first);
-                let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+                let mut fatal = contain_unstaged_resident_failure();
                 fatal.preclose_panic = first;
                 return SelectedReceiveTraceService::Fatal(fatal);
             }
@@ -622,7 +622,7 @@ impl ProcessKernel {
                 {
                     let mut first = Some(incident);
                     retain_first_panic(batch.retire(), &mut first);
-                    let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+                    let mut fatal = contain_unstaged_resident_failure();
                     fatal.preclose_panic = first;
                     return SelectedReceiveTraceService::Fatal(fatal);
                 }
@@ -631,16 +631,14 @@ impl ProcessKernel {
                 self.with_resident_mut(target, |process| {
                     process.restore_selected_receive_trace_holder(holder)
                 });
-                let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+                let mut fatal = contain_unstaged_resident_failure();
                 fatal.preclose_panic = batch.retire().err();
                 return SelectedReceiveTraceService::Fatal(fatal);
             }
             Ok(Some(None)) | Ok(None) => {
                 if let Err(incident) = batch.retire() {
                     crate::host_attachment::retire_panic_contained(incident);
-                    return SelectedReceiveTraceService::Fatal(
-                        contain_failed_resident_staged_front(Vec::new(), None),
-                    );
+                    return SelectedReceiveTraceService::Fatal(contain_unstaged_resident_failure());
                 }
                 return SelectedReceiveTraceService::Completed;
             }
@@ -654,7 +652,7 @@ impl ProcessKernel {
             }
         }
         if let Err(incident) = batch.retire() {
-            let mut fatal = contain_failed_resident_staged_front(Vec::new(), None);
+            let mut fatal = contain_unstaged_resident_failure();
             fatal.preclose_panic = Some(incident);
             return SelectedReceiveTraceService::Fatal(fatal);
         }

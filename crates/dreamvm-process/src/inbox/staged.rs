@@ -232,6 +232,14 @@ impl SelectedQueuedExitSystemTask {
 }
 
 impl StagedEntry {
+    /// Stage one term-free relationship signal as an entry, as a producer
+    /// would, so a caller can exercise how retirement answers it.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn identity_signal(signal: Signal) -> Self {
+        StagedEntry::Signal(Box::new(StagedSignal::from_identity_signal(signal)))
+    }
+
     /// Classify a retired entry that is a queued relationship signal.
     ///
     /// Link, unlink, monitor, and demonitor signals carry a sender that is owed

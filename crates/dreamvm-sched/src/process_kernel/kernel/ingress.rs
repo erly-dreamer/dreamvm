@@ -136,7 +136,7 @@ impl ProcessKernel {
                                 action.complete();
                             }
                             return Step::Terminal(ResidentStagedDrainOutcome::Fatal(
-                                contain_failed_resident_staged_front(retired, None),
+                                contain_failed_resident_staged_front(&pid, retired, None),
                             ));
                         }
                     };
@@ -184,6 +184,7 @@ impl ProcessKernel {
                                     }
                                     Step::Terminal(ResidentStagedDrainOutcome::Fatal(
                                         contain_failed_resident_staged_front(
+                                            &pid,
                                             retired,
                                             system_task_failure,
                                         ),
@@ -442,7 +443,7 @@ impl ProcessKernel {
                                             resident.complete_current_pending_action();
                                         }
                                         break ResidentStagedDrainTransaction::Fatal(
-                                            contain_failed_resident_staged_front(retired, None),
+                                            contain_failed_resident_staged_front(target, retired, None),
                                         );
                                     }
                                 };
@@ -544,7 +545,7 @@ impl ProcessKernel {
                                                 }
                                                 break ResidentStagedDrainTransaction::Fatal(
                                                     contain_failed_resident_staged_front(
-                                                        retired,
+                                                        target, retired,
                                                         system_task_failure,
                                                     ),
                                                 );
@@ -640,7 +641,7 @@ impl ProcessKernel {
                                             return ResidentRootedStagedDrainStep::Terminal(
                                                 ResidentStagedDrainTransaction::Fatal(
                                                     contain_failed_resident_staged_front(
-                                                        retired, None,
+                                                        target, retired, None,
                                                     ),
                                                 ),
                                             );
@@ -729,7 +730,7 @@ impl ProcessKernel {
                                                     ResidentRootedStagedDrainStep::Terminal(
                                                         ResidentStagedDrainTransaction::Fatal(
                                                             contain_failed_resident_staged_front(
-                                                                retired,
+                                                                target, retired,
                                                                 system_task_failure,
                                                             ),
                                                         ),
@@ -909,7 +910,7 @@ impl ProcessKernel {
                                             return ResidentRootedStagedDrainStep::Terminal(
                                                 ResidentStagedDrainTransaction::Fatal(
                                                     contain_failed_resident_staged_front(
-                                                        retired, None,
+                                                        target, retired, None,
                                                     ),
                                                 ),
                                             );
@@ -1000,7 +1001,7 @@ impl ProcessKernel {
                                                     ResidentRootedStagedDrainStep::Terminal(
                                                         ResidentStagedDrainTransaction::Fatal(
                                                             contain_failed_resident_staged_front(
-                                                                retired,
+                                                                target, retired,
                                                                 system_task_failure,
                                                             ),
                                                         ),
@@ -1119,7 +1120,7 @@ impl ProcessKernel {
                                     resident.complete_current_pending_action();
                                 }
                                 break ResidentStagedDrainTransaction::Fatal(
-                                    contain_failed_resident_staged_front(retired, None),
+                                    contain_failed_resident_staged_front(target, retired, None),
                                 );
                             }
                         };
@@ -1134,7 +1135,7 @@ impl ProcessKernel {
                                     resident.complete_current_pending_action();
                                 }
                                 break ResidentStagedDrainTransaction::Fatal(
-                                    contain_failed_resident_staged_front(retired, None),
+                                    contain_failed_resident_staged_front(target, retired, None),
                                 );
                             }
                         };
@@ -1179,16 +1180,11 @@ impl ProcessKernel {
                     }) {
                         Ok(()) => continue,
                         Err(incident) => {
-                            return ResidentStagedDrainOutcome::Fatal(
-                                ResidentRootlessStagedFatalContainment {
-                                    _producer_closed: ResidentStagedProducerClosed,
-                                    _source_retired: ResidentStagedSourceRetired,
-                                    retired: Vec::new(),
-                                    current_system_task_failure: None,
-                                    preclose_panic: Some(incident),
-                                    reason: ExitReason::SystemLimit,
-                                },
-                            );
+                            return ResidentStagedDrainOutcome::Fatal({
+                                let mut containment = contain_unstaged_resident_failure();
+                                containment.preclose_panic = Some(incident);
+                                containment
+                            });
                         }
                     }
                 }

@@ -1922,7 +1922,7 @@ impl ProcessKernel {
         );
         let mut arrival_containment = lease.process_mut().take_arrival_owner_claim().map(|owner| {
             let drain = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
-            contain_failed_resident_staged_front(drain.seal_and_take_staged(), None)
+            contain_failed_resident_staged_front(&pid, drain.seal_and_take_staged(), None)
         });
         retain_first_panic(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

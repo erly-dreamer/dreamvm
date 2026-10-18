@@ -508,6 +508,9 @@ pub(crate) struct ResidentStagedProducerClosed;
 pub(crate) struct ResidentStagedSourceRetired;
 
 pub(crate) struct ResidentRootlessStagedFatalContainment {
+    /// The resident whose staged arrivals were retired; relationship senders
+    /// among them are answered on its behalf before the rest is dropped.
+    pub(crate) target: Option<DreamPid>,
     pub(crate) _producer_closed: ResidentStagedProducerClosed,
     pub(crate) _source_retired: ResidentStagedSourceRetired,
     pub(crate) retired: Vec<StagedEntry>,
@@ -701,14 +704,30 @@ pub(crate) fn selected_receive_trace_after_install(
 }
 
 pub(crate) fn contain_failed_resident_staged_front(
+    target: &DreamPid,
     retired: Vec<StagedEntry>,
     current_system_task_failure: Option<dreamvm_process::PreparedResidentSignalDelivery>,
 ) -> ResidentRootlessStagedFatalContainment {
     ResidentRootlessStagedFatalContainment {
+        target: Some(target.clone()),
         _producer_closed: ResidentStagedProducerClosed,
         _source_retired: ResidentStagedSourceRetired,
         retired,
         current_system_task_failure,
+        preclose_panic: None,
+        reason: ExitReason::SystemLimit,
+    }
+}
+
+/// A fatal containment that retires no staged arrival, so no sender is owed
+/// an answer.
+pub(crate) fn contain_unstaged_resident_failure() -> ResidentRootlessStagedFatalContainment {
+    ResidentRootlessStagedFatalContainment {
+        target: None,
+        _producer_closed: ResidentStagedProducerClosed,
+        _source_retired: ResidentStagedSourceRetired,
+        retired: Vec::new(),
+        current_system_task_failure: None,
         preclose_panic: None,
         reason: ExitReason::SystemLimit,
     }
@@ -724,7 +743,17 @@ pub(crate) fn commit_contained_staged_failures(
             dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery).map(|_| ());
         retain_first_panic(result, &mut first);
     }
-    for entry in std::mem::take(&mut containment.retired) {
+    let retired = std::mem::take(&mut containment.retired);
+    let retired = match containment.target.as_ref() {
+        Some(target) => {
+            let (rest, result) =
+                dreamvm_process::settle_retired_staged_relationships(owner, target, retired);
+            retain_first_panic(result, &mut first);
+            rest
+        }
+        None => retired,
+    };
+    for entry in retired {
         let entry = match entry.retire_selected_process_suspension_request() {
             Ok((tag, reply)) => {
                 if let Some(tag) = tag {
