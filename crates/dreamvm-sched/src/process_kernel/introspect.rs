@@ -479,6 +479,7 @@ pub(crate) fn prepare_selected_process_display_plan(
     .map_err(|_| ())
 }
 
+#[cfg(feature = "beam")]
 pub(crate) fn selected_process_info_fields(
     parsed: &dreamvm_interp::SelectedIntrospectParsedRequest,
 ) -> dreamvm_process::SelectedProcessInfoFields {
