@@ -14,8 +14,13 @@ pub(super) async fn observe_entry(sleep: tokio::time::Sleep, wait_ms: u64) {
     // Its publisher runs only after that point and acknowledges publication
     // before this arm returns Pending, so no sleep-based ordering is inferred.
     if let Some((entered, published)) = ENTRY.with_borrow_mut(Option::take) {
-        assert!(wait_ms >= 1_000, "original timer park only waits {wait_ms}ms");
-        entered.send(()).expect("publisher observes actual park entry");
+        assert!(
+            wait_ms >= 1_000,
+            "original timer park only waits {wait_ms}ms"
+        );
+        entered
+            .send(())
+            .expect("publisher observes actual park entry");
         published
             .recv_timeout(Duration::from_secs(2))
             .expect("publisher commits its original source after park entry");
@@ -28,10 +33,10 @@ mod tests {
     use super::*;
     use crate::{NativeCallbackReceiver, NativeCallbackTryRecvError, Scheduler};
     use erly_etf::Term;
-    use std::future::Future;
-    use std::task::Context;
     use erly_symbols::Atom;
+    use std::future::Future;
     use std::sync::Arc;
+    use std::task::Context;
     use std::time::Instant;
 
     fn receive(scheduler: &mut Scheduler, mut receiver: NativeCallbackReceiver) -> Term {
@@ -59,31 +64,34 @@ mod tests {
                 runtime.block_on(async move {
                     let mut bifs = dreamvm_bif_erlang::BifTable::new();
                     bifs.extend_process_bif_resolver();
-                    let mut scheduler = Scheduler::new(
-                        dreamvm_atom_table::AtomTable::default(),
-                        bifs,
-                    ).unwrap();
+                    let mut scheduler =
+                        Scheduler::new(dreamvm_atom_table::AtomTable::default(), bifs).unwrap();
                     let mut timer_module = None;
                     for fixture in ["arith", "selected_inbox_timer_authority"] {
                         let beam = dreamvm_loader::parse_beam(
                             dreamvm_test_fixtures::fixture_bytes(fixture),
-                        ).unwrap();
+                        )
+                        .unwrap();
                         let module = dreamvm_ir::lower(
                             &beam,
                             scheduler.arc_environment().bifs.bif_table.as_ref(),
-                        ).unwrap();
-                        let module = scheduler.activate_portable_module(Arc::new(module)).unwrap();
+                        )
+                        .unwrap();
+                        let module = scheduler
+                            .activate_portable_module(Arc::new(module))
+                            .unwrap();
                         if fixture == "selected_inbox_timer_authority" {
                             timer_module = Some(module);
                         }
                     }
                     let function = scheduler.atom_table().intern("arm").unwrap();
-                    let entry = scheduler.prepare_selected_direct_entry(
-                        function,
-                        &[Term::Integer(2_000)],
-                    ).unwrap();
+                    let entry = scheduler
+                        .prepare_selected_direct_entry(function, &[Term::Integer(2_000)])
+                        .unwrap();
                     let timer_owner = scheduler.spawn_activated_module(
-                        timer_module.unwrap(), entry, dreamvm_process::SpawnOpts::default(),
+                        timer_module.unwrap(),
+                        entry,
+                        dreamvm_process::SpawnOpts::default(),
                     );
                     let mut timer = None;
                     for _ in 0..10_000 {
@@ -113,12 +121,15 @@ mod tests {
                     let mut context = Context::from_waker(std::task::Waker::noop());
                     let port_notify = scheduler.io.port_table.data_notify();
                     for notify in [
-                        &port_notify,
+                        port_notify,
                         &scheduler.io.sched_inbox_notify,
                         &scheduler.io.socket_delivery_notify,
                         scheduler.kernel.external_ingress_notify(),
                     ] {
-                        while std::pin::pin!(notify.notified()).poll(&mut context).is_ready() {}
+                        while std::pin::pin!(notify.notified())
+                            .poll(&mut context)
+                            .is_ready()
+                        {}
                     }
 
                     let lifecycle = Arc::clone(&scheduler.env.trace_lifecycle);
@@ -133,11 +144,13 @@ mod tests {
                             producer_lifecycle.flush_wake_after_restore();
                             (None, Some(reservation))
                         } else {
-                            let callback = handle.request(
-                                Atom::known("arith"),
-                                Atom::known("add"),
-                                vec![Term::SmallInteger(1), Term::SmallInteger(2)],
-                            ).unwrap();
+                            let callback = handle
+                                .request(
+                                    Atom::known("arith"),
+                                    Atom::known("add"),
+                                    vec![Term::SmallInteger(1), Term::SmallInteger(2)],
+                                )
+                                .unwrap();
                             (Some(callback), None)
                         };
                         published_tx.send(()).unwrap();
@@ -148,15 +161,20 @@ mod tests {
                     let elapsed = started.elapsed();
                     let (callback, reservation) = producer.join().unwrap();
                     if let Some(callback) = callback {
-                        assert!(matches!(receive(&mut scheduler, callback), Term::SmallInteger(3)));
+                        assert!(matches!(
+                            receive(&mut scheduler, callback),
+                            Term::SmallInteger(3)
+                        ));
                     } else {
                         assert!(lifecycle.request().is_some());
                         drop(reservation);
                         lifecycle.flush_wake_after_restore();
                         assert!(lifecycle.request().is_none());
                     }
-                    assert!(elapsed < Duration::from_millis(1_000),
-                        "late publication waited for unrelated timer: {elapsed:?}");
+                    assert!(
+                        elapsed < Duration::from_millis(1_000),
+                        "late publication waited for unrelated timer: {elapsed:?}"
+                    );
                 });
             })
             .unwrap()
