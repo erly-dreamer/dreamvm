@@ -57678,9 +57678,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .process()
             .prepare_selected_pending_system_gc()
             .map_err(|_| ())?;
-        let results = vec![true; pending.len()];
         let deliveries = self
-            .prepare_running_selected_system_task_replies(task, heap_scope, &pending, &results)?;
+            .prepare_running_selected_system_task_replies(
+                task,
+                heap_scope,
+                &pending,
+                std::iter::repeat_n(true, pending.len()),
+            )?;
         self.process_mut()
             .commit_selected_pending_system_gc(&pending);
         self.commit_running_selected_system_task_replies(deliveries);
@@ -57744,7 +57748,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             reductions = reductions.saturating_add(cost);
         }
         let deliveries = self
-            .prepare_running_selected_system_task_replies(task, heap_scope, &pending, &results)?;
+            .prepare_running_selected_system_task_replies(
+                task,
+                heap_scope,
+                &pending,
+                results.iter().copied(),
+            )?;
         let internal = self
             .process_mut()
             .drain_pending_internal_system_code_checks();
@@ -57808,7 +57817,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         pending: &[dreamvm_process::SelectedPendingSystemTask],
-        results: &[bool],
+        results: impl ExactSizeIterator<Item = bool>,
     ) -> Result<Vec<Option<dreamvm_process::PreparedResidentSignalDelivery>>, ()> {
         if pending.len() != results.len() {
             return Err(());
@@ -57865,7 +57874,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             deliveries.push(
                 route
                     .map(|route| {
-                        route.prepare_system_task_reply(request_id, &request.kind, *result)
+                        route.prepare_system_task_reply(request_id, &request.kind, result)
                     })
                     .transpose()
                     .map_err(|_| ())?,
