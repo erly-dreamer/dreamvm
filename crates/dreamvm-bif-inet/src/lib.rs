@@ -89,6 +89,8 @@ mod classic_tcp_input;
 #[doc(hidden)]
 pub use classic_descriptor_control::PreparedClassicDescriptorControl;
 pub use classic_tcp_input::{ClassicTcpInput, ClassicTcpInputEvent};
+#[doc(hidden)]
+pub use resource::TcpRole;
 mod classic_error;
 mod classic_port;
 mod classic_shutdown;
@@ -101,8 +103,8 @@ mod classic_command;
 #[doc(hidden)]
 pub use classic_birth::{
     ClassicBirthContext, ClassicBirthFailure, ClassicBirthPlan, ClassicBirthRegistry,
-    ClassicLocatorAdmissionFailure, ClassicTcpFamily, PreparedClassicBirth,
-    PreparedClassicLocatorPublication,
+    ClassicLocatorAdmissionFailure, ClassicTcpAcceptRequest, ClassicTcpFamily,
+    PreparedClassicBirth, PreparedClassicLocatorPublication,
 };
 #[doc(hidden)]
 pub use classic_command::{

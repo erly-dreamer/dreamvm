@@ -571,11 +571,6 @@ pub(crate) struct ClassicTcpBirthPlan(ClassicTcpBirthKind);
 )]
 enum ClassicTcpBirthKind {
     Listen(SelectedTcpListenOptions),
-    Accept {
-        listener: Resource<ListenerState>,
-        meta: SelectedTcpAcceptMeta,
-        timeout: Option<u64>,
-    },
     Connect {
         target: SelectedTcpConnectTarget,
         options: SelectedTcpListenOptions,
@@ -586,7 +581,6 @@ enum ClassicTcpBirthKind {
 
 pub(crate) struct ClassicTcpBirthReady(ClassicTcpBirthResult);
 enum ClassicTcpBirthResult {
-    Listener(PreparedSelectedTcpListen),
     Connected(PreparedSelectedTcpAccept),
     Error(erly_symbols::Atom),
     Raise(ExceptionSpec),
@@ -595,14 +589,12 @@ enum ClassicTcpBirthResult {
 impl ClassicTcpBirthReady {
     pub(crate) fn resource(&self) -> Option<&dreamvm_term::ResourceRef> {
         match &self.0 {
-            ClassicTcpBirthResult::Listener(value) => Some(&value.socket),
             ClassicTcpBirthResult::Connected(value) => Some(&value.socket),
             _ => None,
         }
     }
-    pub(crate) fn activate(self, deliveries: &socket_delivery::SocketDeliveryRegistry) {
+    pub(crate) fn activate(self) {
         match self.0 {
-            ClassicTcpBirthResult::Listener(value) => value.activate(deliveries),
             ClassicTcpBirthResult::Connected(value) => value.activate(),
             _ => {}
         }
@@ -621,88 +613,20 @@ impl ClassicTcpBirthReady {
 }
 
 impl ClassicTcpBirthPlan {
-    pub(crate) fn take_accept_timeout(&mut self) -> Option<Option<u64>> {
-        match &mut self.0 {
-            ClassicTcpBirthKind::Accept { timeout, .. } => Some(timeout.take()),
-            _ => None,
-        }
-    }
-
     pub(crate) async fn complete(
         self,
         context: crate::classic_birth::ClassicBirthContext,
+        registry: Arc<TcpRegistry>,
     ) -> ClassicTcpBirthReady {
         match self.0 {
             ClassicTcpBirthKind::Listen(options) => {
-                match prepare_classic_tcp_listen(
-                    options,
-                    context.owner,
-                    context.accounting,
-                    context.identity,
-                    context.activity,
-                ) {
-                    SelectedTcpListenResult::Ready(value) => {
-                        ClassicTcpBirthReady(ClassicTcpBirthResult::Listener(value))
+                match prepare_canonical_tcp_listener(options, context, registry) {
+                    Ok(ready) => ready,
+                    Err(crate::ClassicBirthFailure::Error(reason)) => {
+                        ClassicTcpBirthReady(ClassicTcpBirthResult::Error(reason))
                     }
-                    SelectedTcpListenResult::Error(value) => {
-                        ClassicTcpBirthReady(ClassicTcpBirthResult::Error(value))
-                    }
-                    SelectedTcpListenResult::Raise(value) => {
-                        ClassicTcpBirthReady(ClassicTcpBirthResult::Raise(value))
-                    }
-                }
-            }
-            ClassicTcpBirthKind::Accept {
-                listener,
-                mut meta,
-                timeout,
-            } => {
-                meta.identity = context.identity;
-                meta.activity = context.activity;
-                let cell = match listener.with_value(ListenerState::clone_inner) {
-                    Ok(cell) => cell,
-                    Err(_) => {
-                        return ClassicTcpBirthReady(ClassicTcpBirthResult::Error(atom_closed()));
-                    }
-                };
-                let operation = listener_accept(&cell);
-                let io = match timeout {
-                    None => operation.await,
-                    Some(ms) => {
-                        match tokio::time::timeout(std::time::Duration::from_millis(ms), operation)
-                            .await
-                        {
-                            Ok(io) => io,
-                            Err(_) => {
-                                // inet_drv tcp_inet_timeout reports its operation
-                                // deadline as timeout, independently of host errno.
-                                return ClassicTcpBirthReady(ClassicTcpBirthResult::Error(
-                                    atom_timeout(),
-                                ));
-                            }
-                        }
-                    }
-                };
-                if io.is_ok() {
-                    // inet_drv tcp_inet_copy reads the current listener options
-                    // at successful input, not when TCP_REQ_ACCEPT is admitted.
-                    // The raw child is passive; loaded prim_inet accept_opts
-                    // subsequently applies its requested active setting.
-                    meta.soft = match listener.with_value(ListenerState::soft_opts) {
-                        Ok(soft) => soft,
-                        Err(_) => {
-                            return ClassicTcpBirthReady(ClassicTcpBirthResult::Error(
-                                atom_closed(),
-                            ));
-                        }
-                    };
-                }
-                match selected_tcp_accept_completion(meta, io) {
-                    SelectedTcpAcceptCompletion::Ready(value) => {
-                        ClassicTcpBirthReady(ClassicTcpBirthResult::Connected(value))
-                    }
-                    SelectedTcpAcceptCompletion::Error(value) => {
-                        ClassicTcpBirthReady(ClassicTcpBirthResult::Error(value))
+                    Err(crate::ClassicBirthFailure::Raise(reason)) => {
+                        ClassicTcpBirthReady(ClassicTcpBirthResult::Raise(reason))
                     }
                 }
             }
@@ -768,51 +692,6 @@ pub(crate) fn classic_tcp_listen_plan(
     options.family = Some(family);
     options.bind_address()?;
     Ok(ClassicTcpBirthPlan(ClassicTcpBirthKind::Listen(options)))
-}
-
-pub(crate) fn classic_tcp_accept_plan(
-    listener: &dreamvm_term::ResourceRef,
-    timeout: Option<u64>,
-    context: crate::classic_birth::ClassicBirthContext,
-) -> Result<
-    (
-        ClassicTcpBirthPlan,
-        crate::classic_birth::ClassicBirthContext,
-    ),
-    crate::classic_birth::ClassicBirthFailure,
-> {
-    // The upper consumer qualifies Port membership and supplies this exact backing.
-    // inet_drv's TCP_REQ_ACCEPT rejects a connected driver with EINVAL.
-    if Resource::<SocketState>::from_resource_ref(listener).is_ok() {
-        return Err(crate::classic_birth::ClassicBirthFailure::Error(
-            erly_symbols::Atom::known("einval"),
-        ));
-    }
-    let resource = Resource::<ListenerState>::from_resource_ref(listener)
-        .map_err(|_| crate::classic_birth::ClassicBirthFailure::Raise(ExceptionSpec::Badarg))?;
-    let accounting = resource
-        .with_value(ListenerState::io_accounting)
-        .map_err(|_| crate::classic_birth::ClassicBirthFailure::Error(atom_closed()))?;
-    let meta = SelectedTcpAcceptMeta {
-        activity: None,
-        identity: None,
-        deliveries: context.deliveries.clone(),
-        registry: None,
-        owner: context.owner.clone(),
-        soft: crate::resource::SoftOpts::default(),
-        active: ActiveMode::Passive,
-        notify_passive: false,
-        accounting,
-        handle: context.handle.clone(),
-    };
-    Ok((
-        ClassicTcpBirthPlan(ClassicTcpBirthKind::Accept {
-            listener: resource,
-            meta,
-            timeout,
-        }),
-        context,
-    ))
 }
 
 pub(crate) fn classic_tcp_connect_plan(
@@ -1972,6 +1851,31 @@ fn open_selected_tcp_listener(
     opened.map_err(|error| SelectedTcpListenOpenFailure::Error(classic_error_atom(&error)))
 }
 
+fn prepare_canonical_tcp_listener(
+    config: SelectedTcpListenOptions,
+    context: crate::ClassicBirthContext,
+    registry: Arc<TcpRegistry>,
+) -> Result<ClassicTcpBirthReady, crate::ClassicBirthFailure> {
+    let (socket, _) = open_selected_tcp_listener(&config).map_err(|failure| match failure {
+        SelectedTcpListenOpenFailure::Error(reason) => crate::ClassicBirthFailure::Error(reason),
+        SelectedTcpListenOpenFailure::Raise(reason) => crate::ClassicBirthFailure::Raise(reason),
+    })?;
+    let descriptor = crate::socket_descriptor::ClassicSocket::owned(socket)
+        .map_err(|error| crate::ClassicBirthFailure::Error(classic_error_atom(&error)))?;
+    let mut ready = prepare_linked_stream(
+        AcceptedStream::External(descriptor),
+        context,
+        registry,
+        config.soft,
+        config.active,
+        crate::resource::TcpRole::Listening,
+    )?;
+    if let ClassicTcpBirthResult::Connected(prepared) = &mut ready.0 {
+        prepared.notify_passive = config.notify_passive;
+    }
+    Ok(ready)
+}
+
 fn prepare_classic_tcp_listen(
     config: SelectedTcpListenOptions,
     owner: Option<dreamvm_term::Pid>,
@@ -2196,38 +2100,6 @@ fn selected_tcp_accept_completion(
         notify_passive: meta.notify_passive,
         handle: meta.handle,
     })
-}
-
-pub(crate) fn prepare_linked_listener(
-    io: ListenerKind,
-    context: crate::ClassicBirthContext,
-    soft: crate::resource::SoftOpts,
-    active: ActiveMode,
-) -> Result<ClassicTcpBirthReady, crate::ClassicBirthFailure> {
-    let local = io
-        .local_addr()
-        .ok()
-        .and_then(crate::resource::socket2_endpoint)
-        .ok_or(crate::ClassicBirthFailure::Error(atom_einval()))?;
-    let state = ListenerState::new(io, local, context.owner.clone(), soft, context.accounting);
-    let state = match context.activity {
-        Some(source) => state.with_classic_activity(source),
-        None => state,
-    };
-    state.set_listen_active(active);
-    let resource = Resource::new_unregistered(state);
-    let socket = resource.as_resource_ref();
-    Ok(ClassicTcpBirthReady(ClassicTcpBirthResult::Listener(
-        PreparedSelectedTcpListen {
-            identity: context
-                .identity
-                .expect("linked listener retains original Port identity"),
-            resource: Some(resource),
-            socket,
-            owner: context.owner,
-            notify_passive: false,
-        },
-    )))
 }
 
 pub(crate) fn prepare_linked_stream(

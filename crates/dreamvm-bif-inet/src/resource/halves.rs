@@ -100,9 +100,12 @@ impl OwnedReadHalf {
         // FDOPEN and input use the same role -> selection lock order.
         self.socket.poll_selected_input(
             cx,
-            matches!(role, TcpRole::Listening | TcpRole::Connected),
+            matches!(
+                role,
+                TcpRole::Accepting | TcpRole::MultiAccepting | TcpRole::Connected
+            ),
             |descriptor| match role {
-                TcpRole::Listening => descriptor
+                TcpRole::Accepting | TcpRole::MultiAccepting => descriptor
                     .accept()
                     .map(|socket| crate::ClassicTcpInputEvent::Accepted(socket.into())),
                 TcpRole::Connected => {
@@ -110,7 +113,9 @@ impl OwnedReadHalf {
                         .map(crate::ClassicTcpInputEvent::Bytes)
                         .map_err(|error| std::io::Error::from_raw_os_error(error as i32))
                 }
-                TcpRole::Open | TcpRole::Connecting => Err(std::io::ErrorKind::WouldBlock.into()),
+                TcpRole::Open | TcpRole::Listening | TcpRole::Connecting => {
+                    Err(std::io::ErrorKind::WouldBlock.into())
+                }
             },
         )
     }

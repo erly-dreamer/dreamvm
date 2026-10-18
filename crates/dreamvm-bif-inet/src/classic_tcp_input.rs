@@ -54,7 +54,7 @@ pub struct ClassicTcpInput {
 }
 
 impl ClassicTcpInput {
-    fn prepare(inner: SocketInner) -> Result<Self, ()> {
+    pub(crate) fn prepare(inner: SocketInner) -> Result<Self, ()> {
         let mut buffer = Vec::new();
         buffer.try_reserve_exact(4096).map_err(|_| ())?;
         buffer.resize(4096, 0);

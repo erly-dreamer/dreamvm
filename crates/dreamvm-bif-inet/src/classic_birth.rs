@@ -1,7 +1,9 @@
 //! Original canonical classic socket birth and prepared provider publication.
 
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec};
-use dreamvm_resources::{io_accounting::IoAccounting, socket_delivery::SocketDeliveryRegistry};
+use dreamvm_resources::{
+    Resource, io_accounting::IoAccounting, socket_delivery::SocketDeliveryRegistry,
+};
 use dreamvm_term::{Pid, Port, ResourceRef};
 use std::sync::Arc;
 
@@ -191,6 +193,108 @@ pub struct ClassicBirthPlan {
     backend_override: Option<ClassicTcpFamily>,
 }
 
+/// Original raw ACCEPT arguments and routes retained by its Port bank.
+/// Input readiness and deadlines belong to that bank, not to this request.
+#[doc(hidden)]
+pub struct ClassicTcpAcceptRequest {
+    listener: Resource<crate::resource::SocketState>,
+    context: ClassicBirthContext,
+    registry: ClassicBirthRegistry,
+    timeout: Option<u64>,
+    family: ClassicTcpFamily,
+}
+
+impl ClassicTcpAcceptRequest {
+    pub(crate) fn prepare(
+        listener: Resource<crate::resource::SocketState>,
+        timeout: Option<u64>,
+        context: ClassicBirthContext,
+        registry: Arc<crate::TcpRegistry>,
+        family: ClassicTcpFamily,
+    ) -> Self {
+        Self {
+            listener,
+            context,
+            registry: ClassicBirthRegistry::Tcp(registry),
+            timeout,
+            family,
+        }
+    }
+
+    /// Borrow the exact original caller and host routes before admission.
+    #[must_use]
+    pub fn context(&self) -> &ClassicBirthContext {
+        &self.context
+    }
+
+    /// Borrow the original weak publication route for the unpublished child.
+    #[must_use]
+    pub fn registry(&self) -> &ClassicBirthRegistry {
+        &self.registry
+    }
+
+    /// Move the request's deadline into its original operation record.
+    #[must_use]
+    pub fn take_timeout(&mut self) -> Option<u64> {
+        self.timeout.take()
+    }
+
+    /// Prepare the same read-half lender for the original current-role bank.
+    ///
+    /// # Errors
+    /// Returns the original backing or allocation refusal before host input.
+    pub fn prepare_input(&self) -> Result<crate::ClassicTcpInput, ClassicBirthFailure> {
+        let inner = self
+            .listener
+            .with_value(crate::resource::SocketState::clone_inner)
+            .map_err(|_| ClassicBirthFailure::Error(erly_symbols::Atom::known("closed")))?;
+        crate::ClassicTcpInput::prepare(inner)
+            .map_err(|()| ClassicBirthFailure::Raise(ExceptionSpec::SystemLimit))
+    }
+
+    /// Build the original accepted child after current-role input succeeds.
+    /// Current parent soft options are read at this successful input boundary.
+    ///
+    /// # Errors
+    /// Returns the existing post-accept backing preparation error.
+    ///
+    /// # Panics
+    /// Panics if an internal TCP request has lost its original TCP registry.
+    pub fn complete(
+        self,
+        socket: socket2::Socket,
+        port: Port,
+        activity: dreamvm_resources::port_profile::PortActivitySource,
+    ) -> Result<PreparedClassicBirth, ClassicBirthFailure> {
+        let soft = self
+            .listener
+            .with_value(crate::resource::SocketState::soft_opts)
+            .map_err(|_| ClassicBirthFailure::Error(erly_symbols::Atom::known("closed")))?;
+        let mut context = self.context;
+        context.identity = Some(dreamvm_resources::socket_delivery::SocketIdentity::Port(
+            port,
+        ));
+        context.activity = Some(activity);
+        let ClassicBirthRegistry::Tcp(registry) = self.registry else {
+            unreachable!("an original TCP ACCEPT retains its TCP registry");
+        };
+        let descriptor =
+            crate::socket_descriptor::ClassicSocket::owned(socket).map_err(|error| {
+                ClassicBirthFailure::Error(crate::classic_error::classic_error_atom(&error))
+            })?;
+        let mut prepared = PreparedClassicBirth::linked_stream(
+            crate::resource::AcceptedStream::External(descriptor),
+            context,
+            registry,
+            soft,
+            dreamvm_resources::socket_delivery::ActiveMode::Passive,
+            crate::resource::TcpRole::Connected,
+        )?;
+        prepared.backend_override = Some(self.family);
+        Ok(prepared)
+    }
+}
+
 enum PreparedBirth {
     Tcp(crate::tcp::ClassicTcpBirthReady),
     Udp(crate::udp::ClassicUdpBirthReady),
@@ -200,7 +304,6 @@ enum PreparedBirth {
 #[doc(hidden)]
 pub struct PreparedClassicBirth {
     prepared: PreparedBirth,
-    deliveries: Arc<SocketDeliveryRegistry>,
     backend_override: Option<ClassicTcpFamily>,
 }
 impl std::fmt::Debug for PreparedClassicBirth {
@@ -220,26 +323,9 @@ impl PreparedClassicBirth {
         active: dreamvm_resources::socket_delivery::ActiveMode,
         role: crate::resource::TcpRole,
     ) -> Result<Self, ClassicBirthFailure> {
-        let deliveries = Arc::clone(&context.deliveries);
         let ready = crate::tcp::prepare_linked_stream(io, context, registry, soft, active, role)?;
         Ok(Self {
             prepared: PreparedBirth::Tcp(ready),
-            deliveries,
-            backend_override: None,
-        })
-    }
-
-    pub(crate) fn linked_listener(
-        io: crate::resource::ListenerKind,
-        context: ClassicBirthContext,
-        soft: crate::resource::SoftOpts,
-        active: dreamvm_resources::socket_delivery::ActiveMode,
-    ) -> Result<Self, ClassicBirthFailure> {
-        let deliveries = Arc::clone(&context.deliveries);
-        let ready = crate::tcp::prepare_linked_listener(io, context, soft, active)?;
-        Ok(Self {
-            prepared: PreparedBirth::Tcp(ready),
-            deliveries,
             backend_override: None,
         })
     }
@@ -250,11 +336,9 @@ impl PreparedClassicBirth {
         soft: crate::resource::SoftOpts,
         active: dreamvm_resources::socket_delivery::ActiveMode,
     ) -> Result<Self, ClassicBirthFailure> {
-        let deliveries = Arc::clone(&context.deliveries);
         let ready = crate::udp::ClassicUdpBirthReady::from_linked(io, context, soft, active)?;
         Ok(Self {
             prepared: PreparedBirth::Udp(ready),
-            deliveries,
             backend_override: None,
         })
     }
@@ -282,7 +366,7 @@ impl PreparedClassicBirth {
     /// Cancellation before this step drops only the unpublished candidate.
     pub fn activate(self) {
         match self.prepared {
-            PreparedBirth::Tcp(value) => value.activate(&self.deliveries),
+            PreparedBirth::Tcp(value) => value.activate(),
             PreparedBirth::Udp(value) => value.activate(),
         }
     }
@@ -324,38 +408,6 @@ impl ClassicBirthPlan {
             backend_override: None,
         }))
     }
-    /// Prepare accept from the upper consumer's exact qualified listener backing.
-    /// The caller validates timeout and captures the original attributed VM
-    /// context and TCP registry before its lexical lender ends.
-    ///
-    /// # Errors
-    /// Returns the existing selected provider validation or host-context failure.
-    pub fn tcp_accept(
-        listener: &ResourceRef,
-        timeout: Option<u64>,
-        context: ClassicBirthContext,
-        registry: Arc<crate::tcp::TcpRegistry>,
-        backend_override: Option<ClassicTcpFamily>,
-    ) -> Result<Self, ClassicBirthFailure> {
-        let (plan, context) = crate::tcp::classic_tcp_accept_plan(listener, timeout, context)?;
-        Ok(Self {
-            plan: BirthPlan::Tcp(plan),
-            registry: ClassicBirthRegistry::Tcp(registry),
-            context,
-            backend_override,
-        })
-    }
-    /// Move the original ACCEPT deadline into its existing Port operation bank.
-    /// The remaining host plan performs acceptance without a second timer.
-    /// `None` identifies a plan that is not an ACCEPT operation.
-    #[doc(hidden)]
-    pub fn take_accept_timeout(&mut self) -> Option<Option<u64>> {
-        match &mut self.plan {
-            BirthPlan::Tcp(plan) => plan.take_accept_timeout(),
-            BirthPlan::Udp(_) => None,
-        }
-    }
-
     /// Parse `gen_udp` or `inet_udp` open arguments without opening the socket.
     ///
     /// # Errors
@@ -411,16 +463,17 @@ impl ClassicBirthPlan {
     }
 
     async fn complete(self) -> Result<PreparedClassicBirth, ClassicBirthFailure> {
-        let deliveries = self.context.deliveries.clone();
         let prepared = match self.plan {
             BirthPlan::Tcp(plan) => {
-                PreparedBirth::Tcp(plan.complete(self.context).await.into_result()?)
+                let ClassicBirthRegistry::Tcp(registry) = self.registry else {
+                    unreachable!("an original TCP birth retains its TCP registry");
+                };
+                PreparedBirth::Tcp(plan.complete(self.context, registry).await.into_result()?)
             }
             BirthPlan::Udp(plan) => PreparedBirth::Udp(plan.complete(self.context)?),
         };
         Ok(PreparedClassicBirth {
             prepared,
-            deliveries,
             backend_override: self.backend_override,
         })
     }

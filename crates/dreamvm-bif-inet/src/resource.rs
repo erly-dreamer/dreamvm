@@ -126,11 +126,20 @@ use terminal::normalized_terminal;
 use terminal::{IoDirection, IoErrorDelivery, IoTerminal, PeerEofDelivery, TerminalReason};
 
 /// Current input role of the original stream, independent of active intent.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TcpRole {
+pub enum TcpRole {
+    /// An opened or bound descriptor, without a selected connection role.
     Open,
+    /// A listening descriptor with no current ACCEPT selection.
     Listening,
+    /// A listener serving its original single ACCEPT slot.
+    Accepting,
+    /// A listener serving its original multi-accept list.
+    MultiAccepting,
+    /// A connection awaiting its original output completion.
     Connecting,
+    /// A connected stream serving current-role byte input and output.
     Connected,
 }
 

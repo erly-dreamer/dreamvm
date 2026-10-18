@@ -1549,11 +1549,7 @@ impl PortTable {
                 let _runtime = operation.runtime.enter();
                 match &operation.registry {
                     dreamvm_bif_inet::ClassicBirthRegistry::Tcp(registry) => {
-                        if matches!(operation.outcome, Some(ClassicIoOutcome::ListenerBound)) {
-                            driver.prepare_listener_backing(context)
-                        } else {
-                            driver.prepare_stream_backing(context, Arc::clone(registry))
-                        }
+                        driver.prepare_stream_backing(context, Arc::clone(registry))
                     }
                     dreamvm_bif_inet::ClassicBirthRegistry::Udp(_) => {
                         driver.prepare_bound_datagram_backing(context)

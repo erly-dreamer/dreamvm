@@ -365,6 +365,10 @@ impl Drop for SocketStats {
 }
 
 impl SocketStats {
+    pub(super) fn io_accounting(&self) -> Arc<dreamvm_resources::io_accounting::IoAccounting> {
+        Arc::clone(&self.io_accounting)
+    }
+
     pub(crate) fn new(io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>) -> Self {
         Self {
             history: std::sync::Mutex::new(SocketStatsHistory::default()),

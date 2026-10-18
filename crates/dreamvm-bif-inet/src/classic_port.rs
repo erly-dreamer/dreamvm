@@ -319,7 +319,7 @@ impl ClassicPortResource {
         handle: tokio::runtime::Handle,
     ) -> Result<
         (
-            crate::ClassicBirthPlan,
+            crate::ClassicTcpAcceptRequest,
             std::sync::Arc<crate::monitor::InetMonitorRegistry>,
         ),
         crate::ClassicBirthFailure,
@@ -329,7 +329,7 @@ impl ClassicPortResource {
                 dreamvm_bif_traits::ExceptionSpec::Badarg,
             ));
         }
-        let ClassicResource::Listener(resource) = &self.resource else {
+        let ClassicResource::Connected(resource) = &self.resource else {
             return Err(crate::ClassicBirthFailure::Error(
                 erly_symbols::Atom::known("einval"),
             ));
@@ -337,9 +337,26 @@ impl ClassicPortResource {
         let crate::ClassicBirthRegistry::Tcp(registry) = &self.route else {
             unreachable!("a TCP listener retains its original TCP route");
         };
-        let accounting = resource
-            .with_value(|state| state.io_accounting())
+        let (accounting, accepting) = resource
+            .with_value(|state| {
+                let inner = state.inner();
+                (
+                    state.io_accounting(),
+                    !inner.closed.load(std::sync::atomic::Ordering::Acquire)
+                        && matches!(
+                            *inner.role.lock().expect("TCP role mutex poisoned"),
+                            crate::resource::TcpRole::Listening
+                                | crate::resource::TcpRole::Accepting
+                                | crate::resource::TcpRole::MultiAccepting
+                        ),
+                )
+            })
             .map_err(|_| crate::ClassicBirthFailure::Error(erly_symbols::Atom::known("closed")))?;
+        if !accepting {
+            return Err(crate::ClassicBirthFailure::Error(
+                erly_symbols::Atom::known("einval"),
+            ));
+        }
         let family = match self.backend_module() {
             Some("inet6_tcp") => crate::ClassicTcpFamily::Inet6,
             Some("local_tcp") => crate::ClassicTcpFamily::Local,
@@ -353,13 +370,13 @@ impl ClassicPortResource {
             deliveries: std::sync::Arc::clone(&self.deliveries),
             handle,
         };
-        let plan = crate::ClassicBirthPlan::tcp_accept(
-            &self.as_resource_ref(),
+        let plan = crate::ClassicTcpAcceptRequest::prepare(
+            resource.clone(),
             timeout,
             context,
             std::sync::Arc::clone(registry),
-            Some(family),
-        )?;
+            family,
+        );
         Ok((plan, std::sync::Arc::clone(&self.monitors)))
     }
 
@@ -774,6 +791,8 @@ impl ClassicPortResource {
                         match *state.inner().role.lock().expect("TCP role mutex poisoned") {
                             crate::resource::TcpRole::Open => 1,
                             crate::resource::TcpRole::Listening => 1 | 8,
+                            crate::resource::TcpRole::Accepting => 1 | 8 | 32,
+                            crate::resource::TcpRole::MultiAccepting => 1 | 8 | 32 | 256,
                             crate::resource::TcpRole::Connecting => 1 | 16,
                             crate::resource::TcpRole::Connected => 1 | 4,
                         }

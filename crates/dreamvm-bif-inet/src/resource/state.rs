@@ -472,6 +472,10 @@ impl SocketState {
     /// Clone the inner socket handles so the caller can drive async operations
     /// outside a `Resource::with_value` closure boundary. The clone shares the
     /// same underlying halves (clones the inner `Arc`s).
+    pub(crate) fn io_accounting(&self) -> Arc<dreamvm_resources::io_accounting::IoAccounting> {
+        self.inner.stats.io_accounting()
+    }
+
     pub(crate) fn clone_inner(&self) -> SocketInner {
         self.inner.clone()
     }
