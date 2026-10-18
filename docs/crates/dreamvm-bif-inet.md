@@ -324,6 +324,26 @@ VM identity or socket ownership.
 
 ### Classic TCP and UDP
 
+Where the code lives, under `src/resource/` (`src/resource.rs` keeps the
+module doc, `SocketInner`, send, receive, close and shutdown, and the module
+index):
+
+- `halves.rs`: socket descriptors, read and write halves, accepted streams and
+  endpoints.
+- `datagram.rs`: datagram sockets and ordinal datagram receive.
+- `sctp.rs`: the SCTP descriptor and its pending-connect registry.
+- `listener.rs`: listener cells, accept membership and listener state.
+- `terminal.rs`: the directional I/O terminal state machine.
+- `stats.rs`: socket statistics, deferred shutdown and output subscriptions.
+- `state.rs`: packet mode, soft options and per-port socket state.
+- `reader.rs`: the active-mode reader task and active-frame draining.
+- `framing.rs`: OTP packet framing for line, length-prefixed, asn1, sunrm, cdr,
+  fcgi and tpkt.
+- `setters.rs`: kernel socket-option setters.
+- `kernel_opts.rs`: kernel option snapshots and requested-kernel option reads.
+- `sendfile.rs`: classic `sendfile` over a socket descriptor.
+- `tests.rs` and `transient_io_tests.rs`: the module's unit tests.
+
 `gen_tcp:listen/2` takes its bind address and bind port from the option list as
 well as from its positional argument. `inet_tcp:listen/2` folds
 `[{port, Port} | Opts]`, so the positional port is the first entry of a
