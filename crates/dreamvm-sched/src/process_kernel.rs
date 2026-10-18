@@ -62963,8 +62963,9 @@ impl PreparedSelectedPortCloseTrace {
         table: &dreamvm_port::PortTable,
         sessions: &dreamvm_trace::registry::SessionMap,
         port: &dreamvm_term::Port,
-        #[cfg(feature = "port-read-no-message-receive-snapshot")]
-        class: Option<dreamvm_trace::registry::SelectedPortTraceClass>,
+        #[cfg(feature = "port-read-no-message-receive-snapshot")] class: Option<
+            dreamvm_trace::registry::SelectedPortTraceClass,
+        >,
         #[cfg(not(feature = "port-read-no-message-receive-snapshot"))]
         class: dreamvm_trace::registry::SelectedPortTraceClass,
     ) -> Result<Self, Option<Self>> {
