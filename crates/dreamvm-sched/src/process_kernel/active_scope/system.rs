@@ -1315,23 +1315,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         waits
             .try_reserve_exact(count)
             .map_err(|_| Failure::HolderAllocation)?;
-        let requester = request.requester.clone();
+        let requester = &request.requester;
         for home in 0..count {
             let global = home == router.home;
-            let request = request.clone();
+            let names = &request.names;
+            let len = request.len;
+            let sizes = request.sizes;
+            let reference = request.reference.clone();
             let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
                 if !roots.is_empty() {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                 }
                 let mut rows = builder.nil()?;
                 if global {
-                    for index in request.names[..usize::from(request.len)].iter().rev() {
+                    for index in names[..usize::from(len)].iter().rev() {
                         let name = dreamvm_process::process_bif::SELECTED_ALLOCATOR_NAMES
                             [usize::from(*index)];
                         let name_term = builder.atom(erly_symbols::Atom::known(name))?;
                         let row = if name == "sys_alloc" {
                             let mut info = builder.nil()?;
-                            if !request.sizes {
+                            if !sizes {
                                 let key = builder.atom(erly_symbols::Atom::known("m"))?;
                                 let value =
                                     builder.atom(erly_symbols::Atom::known("rust_global"))?;
@@ -1356,7 +1359,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
                 // Internal mode observes the same absent allocator mechanisms.
-                let reference = builder.reference(request.reference)?;
+                let reference = builder.reference(reference)?;
                 let home = builder.unsigned_integer((home + 1) as u64)?;
                 let result = builder.tuple(&[reference, home, rows])?;
                 builder.select_result(result)
@@ -1400,7 +1403,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let route = self
                 .context
                 .state
-                .prepare_transferable_resident_delivery_route(&requester)
+                .prepare_transferable_resident_delivery_route(requester)
                 .map_err(|_| Failure::HolderAllocation)?
                 .ok_or(Failure::Dispatch)?;
             let delivery = route
