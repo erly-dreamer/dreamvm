@@ -44,13 +44,21 @@ mod support;
 use support::{otp_root, tempdir};
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 /// Generous next to the ~1s the whole battery needs on either engine, and far
 /// under nextest's slow-timeout, so the livelock reports as a test failure
 /// naming the variant rather than as an aborted run.
-const WALL: Duration = Duration::from_secs(120);
+/// Wall bound for the pinned OTP leg. Flat: DREAM's build profile does not
+/// touch it. Measured about 0.2 s in a debug build on an idle host.
+const ORACLE_WALL: Duration = Duration::from_secs(10);
+
+/// Base wall bound for the DREAM leg, scaled by [`support::scaled`]. Measured
+/// about 1.7 s in a debug build on an idle host; the scaled bound keeps a 120 s
+/// debug-build budget, and the two legs together stay under nextest's 180 s
+/// default cap, so a hang reports as a failure naming the leg.
+const DREAM_WALL_BASE: Duration = Duration::from_secs(12);
 
 /// The probe. `main/0` walks every miss shape and prints one line each.
 ///
@@ -136,43 +144,6 @@ const HANDLER_SRC: &str = r#"-module(dream_extfun_handler).
 '$handle_undefined_function'(F, Args) -> {handled, F, Args}.
 "#;
 
-struct Run {
-    text: String,
-    timed_out: bool,
-    elapsed: Duration,
-}
-
-fn run_bounded(mut command: Command) -> Run {
-    let started = Instant::now();
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn probe");
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll probe") {
-            Some(_) => break,
-            None if started.elapsed() >= WALL => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(100)),
-        }
-    }
-    let out = child.wait_with_output().expect("collect probe");
-    Run {
-        text: format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ),
-        timed_out,
-        elapsed: started.elapsed(),
-    }
-}
-
 /// Keep only the probe's own verdict lines, so incidental banner or logging
 /// differences between the two engines cannot fail the comparison.
 fn verdicts(text: &str) -> String {
@@ -220,22 +191,21 @@ fn dream_external_fun_misses_match_otp() {
     compile(&erlc, &dir, "dream_extfun_probe", PROBE_SRC);
     compile(&erlc, &dir, "dream_extfun_handler", HANDLER_SRC);
 
-    let oracle = run_bounded(erl_command(
-        otp_root.join("bin").join("erl"),
-        false,
-        &otp_root,
-        &dir,
-    ));
+    let oracle = support::run_bounded(
+        erl_command(otp_root.join("bin").join("erl"), false, &otp_root, &dir),
+        ORACLE_WALL,
+    );
     assert!(
         !oracle.timed_out,
         "the OTP oracle must not hang (took {:?}):\n{}",
-        oracle.elapsed, oracle.text
+        oracle.elapsed,
+        oracle.combined()
     );
 
     // State the oracle's claim explicitly. If a future OTP stopped reporting
     // these as `undef`, the comparison below would still pass while silently
     // testing something else.
-    let oracle_verdicts = verdicts(&oracle.text);
+    let oracle_verdicts = verdicts(&oracle.combined());
     for expected in [
         "fun_to_list_external -> fun erlang:abs/1",
         "fun_to_list_quoted -> fun 'a-esc':'b-esc'/1",
@@ -259,19 +229,24 @@ fn dream_external_fun_misses_match_otp() {
         "OTP did not print the local fun from the probe module: {oracle_verdicts}"
     );
 
-    let dream = run_bounded(erl_command(support::dream_bin(), true, &otp_root, &dir));
+    let dream_wall = support::scaled(DREAM_WALL_BASE);
+    let dream = support::run_bounded(
+        erl_command(support::dream_bin(), true, &otp_root, &dir),
+        dream_wall,
+    );
     assert!(
         !dream.timed_out,
         "DREAM hung calling an unresolvable `fun M:F/A` -- the autoload retry \
-         livelock is back (ran {:?} before the {WALL:?} bound). Output so far:\n{}",
-        dream.elapsed, dream.text
+         livelock is back (ran {:?} before it was killed). Output so far:\n{}",
+        dream.elapsed,
+        dream.combined()
     );
     assert_eq!(
-        verdicts(&dream.text),
+        verdicts(&dream.combined()),
         oracle_verdicts,
         "every `fun M:F/A` miss must answer exactly as OTP does\n\
          === DREAM ===\n{}\n=== ORACLE ===\n{}",
-        dream.text,
-        oracle.text
+        dream.combined(),
+        oracle.combined()
     );
 }
