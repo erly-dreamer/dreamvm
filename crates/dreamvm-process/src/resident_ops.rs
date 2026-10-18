@@ -14,8 +14,10 @@
 //! returns a resident, table, collection, queue, route, or home handle, and no
 //! borrowed resident state may escape a call. Those constraints let the
 //! scheduler change the physical owner to an executing resident lease without
-//! changing process-aware BIF signatures. Backend dispatch is one borrowed
-//! private vtable with no selector, allocation, or retained backend state.
+//! changing process-aware BIF signatures. Dispatch crosses three borrowed
+//! private vtables with no selector, allocation, or retained backend state:
+//! the resident backend, and two single-implementor traits that erase the
+//! lifetime of the heap scope so the `for<'scope>` facade stays sound.
 //!
 //! Mailbox and signal publication joins the exact process term scope and
 //! complete root inventory around each purpose-specific prepare, install,

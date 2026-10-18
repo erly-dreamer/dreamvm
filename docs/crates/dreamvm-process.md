@@ -1778,6 +1778,26 @@ root-visiting methods. Its other concerns live in children of `inbox`:
 Every moved public item keeps its `dreamvm_process::inbox::` path through a
 re-export in `inbox.rs`.
 
+### Where resident-ops code lives
+
+`src/resident_ops.rs` holds the callback type aliases, the `ResidentOps`
+struct with its binding, identity and naming methods, and a few shared types.
+Its other concerns live in children of `resident_ops`:
+
+- `resident_ops/backend.rs`: the resident callback backend and the
+  `ProcessTable` backend.
+- `resident_ops/heap_backend.rs`: the lifetime-erasing heap traits
+  `CurrentProcessHeapBackend` and `ProcessTermLender`.
+- `resident_ops/term_context.rs`: `ProcessTermContext` term operations.
+- `resident_ops/mailbox.rs`: mailbox receive, removal, fiber receive and
+  send-source mechanics.
+- `resident_ops/custody.rs`: owner-transfer storage for send-source and
+  native-mailbox detach sessions.
+- `resident_ops/ops_*.rs`: the `ResidentOps` facade by concern
+  (introspection, process flags, relationships, signals, trace, mailbox).
+- `resident_ops/*_tests.rs` and `resident_ops/tests.rs`: the former inline
+  test modules.
+
 ## Lifecycle and wakeups
 
 `ProcessStatus` describes whether a process is new, runnable, running, waiting,

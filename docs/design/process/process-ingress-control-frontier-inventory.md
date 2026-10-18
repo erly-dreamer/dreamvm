@@ -1241,7 +1241,7 @@ per-PID authority; the non-PID owner remains separate.
   `crates/dreamvm-sched/src/host_attachment.rs`:
   `HostAttachmentStore`, `HostAttachmentKey`, and
   `PreparedHostAttachment`;
-  `crates/dreamvm-process/src/resident_ops.rs`:
+  `crates/dreamvm-process/src/resident_ops/ops_mailbox.rs`:
   `ResidentOps::take_native_mailbox_message`;
   `crates/dreamvm-interp/src/lib.rs`: `ProcessBifCtx::resident_ops`;
   `crates/dreamvm-rust-process/src/host.rs`:
