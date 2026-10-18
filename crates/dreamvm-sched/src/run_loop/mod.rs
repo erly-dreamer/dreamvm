@@ -12155,12 +12155,17 @@ impl Scheduler {
             // source) published immediately after a momentary "no pending
             // work" observation. The timer deadline stays in the select, so a
             // timer is never delayed past its own deadline.
+            // Trusted host requests and trace control can also arrive after
+            // the empty-work observation. Use the same original wake sources
+            // as the no-timer park rather than waiting for an unrelated timer.
             if let Ok(handle) = tokio::runtime::Handle::try_current()
                 && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
             {
                 let port_notify = self.io.port_table.data_notify();
                 let inbox_notify = &self.io.sched_inbox_notify;
                 let socket_notify = &self.io.socket_delivery_notify;
+                let ingress_notify = self.kernel.external_ingress_notify();
+                let lifecycle = &self.env.trace_lifecycle;
                 tokio::task::block_in_place(|| {
                     handle.block_on(async move {
                         let sleep = tokio::time::sleep(std::time::Duration::from_millis(wait_ms));
@@ -12168,10 +12173,12 @@ impl Scheduler {
                         let sleep = timer_park_wake_tests::observe_entry(sleep, wait_ms);
                         tokio::pin!(sleep);
                         tokio::select! {
-                            _ = port_notify.notified() => { #[cfg(test)] eprintln!("timer park port wake"); }
-                            _ = inbox_notify.notified() => { #[cfg(test)] eprintln!("timer park inbox wake"); }
-                            _ = socket_notify.notified() => { #[cfg(test)] eprintln!("timer park socket wake"); }
-                            _ = &mut sleep => { #[cfg(test)] eprintln!("timer park deadline wake"); }
+                            _ = port_notify.notified() => {}
+                            _ = inbox_notify.notified() => {}
+                            _ = socket_notify.notified() => {}
+                            _ = ingress_notify.notified() => {}
+                            _ = lifecycle.wake().notified() => {}
+                            _ = &mut sleep => {}
                         }
                     });
                 });

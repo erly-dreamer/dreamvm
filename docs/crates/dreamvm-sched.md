@@ -331,6 +331,10 @@ retirement happen after both clock and cohort guards are released. Periodic
 correction uses the same prepared source and publication protocol. Idle timer
 queries include the original correction deadline for live BEAM work or clock
 monitors. Empty VMs still drain, and frozen virtual time excludes host correction.
+Timer and no-timer parks both listen to the original external host ingress and
+trace-lifecycle notifications alongside port, socket and sibling-home wakes.
+A publication after park entry therefore resumes the owning service without
+waiting for an unrelated timer; its existing deadline remains in the select.
 
 Scheduler construction qualifies one paired VM clock before publishing its
 runtime state and returns the original clock error on failure. Siblings share

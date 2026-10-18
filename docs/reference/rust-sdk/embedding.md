@@ -447,6 +447,9 @@ The lent runtime must outlive every VM using it. DREAM never shuts it down.
 Multiple VMs may borrow the same handle; stopping one leaves the runtime and
 the other VMs running.
 
+A scheduler waiting for a BEAM timer still wakes for new host calls and trace
+control work. Those requests do not wait for that unrelated timer to expire.
+
 The checked [Tokio-host example](../../../examples/tokio-host) adds a typed
 service and awaited call to this lifecycle against a native-only VM. The
 [embedded Elixir example](../../../examples/embedded-elixir) checks the same
