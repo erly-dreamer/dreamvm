@@ -194,7 +194,7 @@ impl CodeOperationQueue {
     fn claim(
         &mut self,
         owner: SchedulerId,
-        owner_notify: Arc<tokio::sync::Notify>,
+        owner_notify: &Arc<tokio::sync::Notify>,
     ) -> Option<ClaimedCodeOperation> {
         if self.active.is_some() {
             return None;
@@ -234,7 +234,7 @@ impl CodeOperationQueue {
                     id: operation.id,
                     caller: operation.caller.clone(),
                     owner,
-                    owner_notify,
+                    owner_notify: Arc::clone(owner_notify),
                     cancelled: false,
                 });
                 Some(ClaimedCodeOperation::New(operation))
@@ -2919,7 +2919,7 @@ impl Scheduler {
                 .code_operations
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let queued = queue.claim(self.id, Arc::clone(&self.io.sched_inbox_notify));
+            let queued = queue.claim(self.id, &self.io.sched_inbox_notify);
             // Another scheduler can own the active operation. Keep the VM-wide
             // pending bit set in that case so the owner continues draining its
             // preparation channel and can finish the operation.
@@ -5523,7 +5523,7 @@ mod tests {
                 .code_operations
                 .lock()
                 .unwrap()
-                .claim(scheduler.id, Arc::clone(&scheduler.io.sched_inbox_notify))
+                .claim(scheduler.id, &scheduler.io.sched_inbox_notify)
                 .expect("previous transaction has released the loading lane");
             let ClaimedCodeOperation::New(queued) = queued else {
                 panic!("test submits a new finish-loading operation")
@@ -5600,7 +5600,7 @@ mod tests {
                 .code_operations
                 .lock()
                 .unwrap()
-                .claim(scheduler.id, Arc::clone(&scheduler.io.sched_inbox_notify))
+                .claim(scheduler.id, &scheduler.io.sched_inbox_notify)
                 .is_none()
         );
         scheduler.apply_prepared_code_operation(prepared);
@@ -5649,7 +5649,7 @@ mod tests {
                 .code_operations
                 .lock()
                 .unwrap()
-                .claim(scheduler.id, Arc::clone(&scheduler.io.sched_inbox_notify))
+                .claim(scheduler.id, &scheduler.io.sched_inbox_notify)
                 .is_none()
         );
         scheduler.io.code_operation_tx.send(CodeOperationPrepared {
@@ -5699,7 +5699,10 @@ mod tests {
             queue
                 .lock()
                 .unwrap()
-                .claim(SchedulerId::FIRST, Arc::new(tokio::sync::Notify::new()))
+                .claim(
+                    SchedulerId::FIRST,
+                    &Arc::new(tokio::sync::Notify::new()),
+                )
                 .is_none(),
             "a closed queued receiver is removed before claim"
         );
