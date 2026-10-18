@@ -535,6 +535,10 @@ pub(super) fn drain_on_demand_stop_requests(
     true
 }
 
+/// Extra drive steps one boot-hook pump takes while an outbound head still has
+/// turns left.
+const BOOT_HEAD_TURNS_PER_PUMP: u32 = 16;
+
 /// Pump on-demand `net_kernel:start` work from the SYNCHRONOUS boot pump
 /// ([`dreamvm_sched::BootExecutor`]'s drain hook), used by the non-daemon
 /// `dreamvm erl` path so a `net_kernel:start/1,2` issued from a boot-eval
@@ -606,6 +610,18 @@ pub(super) fn pump_on_demand_dist_boot(
             let mut moved = handle.block_on(service_inbound_listener(&mut dist.runtime));
             moved |= handle.block_on(drain_on_demand_dist_workers(dist, scheduler));
             moved |= handle.block_on(drive_on_demand_dist_boot_step(dist, scheduler));
+            // An outbound head advances one bounded turn per step and each
+            // return to the boot executor costs a nap. The remaining turns are
+            // CPU work, so take them here. Only routed events count as
+            // progress: a head stuck on its peer must not read as the node
+            // moving, or the executor would never report it wedged.
+            let mut turns = 0;
+            while turns < BOOT_HEAD_TURNS_PER_PUMP
+                && dist.runtime.node().selected_dist_outbound_pending()
+            {
+                turns += 1;
+                moved |= handle.block_on(drive_on_demand_dist_boot_step(dist, scheduler));
+            }
             moved |= handle.block_on(service_inbound_listener(&mut dist.runtime));
             moved
         });
