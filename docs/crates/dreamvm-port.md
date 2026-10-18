@@ -1155,3 +1155,10 @@ Distribution node admission can consume a nonwrapping numeric ID from the
 original shared PortIdGenerator without fabricating a driver or Live row.
 Consumed IDs are never recycled. This supplies identity uniqueness only, not
 a physical controller resource or committed Port membership.
+
+The canonical TCP bank lends its actual driver alarm through the same callback
+owner as its descriptor. A raw setup descriptor retains that owner through
+stream backing promotion; FDOPEN does not create another timer. The bank
+remains the only alarm poller. Busy-send timer and current caller publication
+have not yet moved from the original output workers, so the committed
+inherited-send-alarm differential remains red at that consumer join.

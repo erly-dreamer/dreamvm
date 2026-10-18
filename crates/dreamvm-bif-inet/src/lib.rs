@@ -85,9 +85,12 @@ mod address;
 mod classic_birth;
 mod classic_control;
 mod classic_descriptor_control;
+mod classic_tcp_callback;
 mod classic_tcp_input;
 #[doc(hidden)]
 pub use classic_descriptor_control::PreparedClassicDescriptorControl;
+#[doc(hidden)]
+pub use classic_tcp_callback::ClassicTcpCallback;
 pub use classic_tcp_input::{
     ClassicTcpConnectRequest, ClassicTcpInput, ClassicTcpInputEvent, ClassicTcpOutputCompletion,
     ClassicTcpOutputEvent,

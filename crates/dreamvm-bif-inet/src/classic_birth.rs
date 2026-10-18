@@ -35,6 +35,7 @@ impl ClassicTcpFamily {
 #[doc(hidden)]
 pub struct ClassicBirthContext {
     pub(crate) owner: Option<Pid>,
+    pub(crate) tcp_callback: Arc<crate::ClassicTcpCallback>,
     pub(crate) activity: Option<dreamvm_resources::port_profile::PortActivitySource>,
     pub(crate) identity: Option<dreamvm_resources::socket_delivery::SocketIdentity>,
     pub(crate) accounting: Arc<IoAccounting>,
@@ -50,6 +51,7 @@ impl ClassicBirthContext {
         let handle = tokio::runtime::Handle::try_current().map_err(|_| ExceptionSpec::NoRuntime)?;
         Ok(Self {
             owner: dreamvm_resources::async_bif::owning_pid_attribution(),
+            tcp_callback: crate::ClassicTcpCallback::new(),
             identity: None,
             activity: None,
             accounting: dreamvm_resources::io_accounting::current_or_standalone(),
@@ -70,6 +72,7 @@ impl ClassicBirthContext {
     ) -> Self {
         Self {
             owner: Some(owner),
+            tcp_callback: crate::ClassicTcpCallback::new(),
             identity: Some(dreamvm_resources::socket_delivery::SocketIdentity::Port(
                 port,
             )),
@@ -511,6 +514,7 @@ mod input_refusal_tests {
         .unwrap();
         let source = Resource::new_unregistered(state);
         let context = ClassicBirthContext {
+            tcp_callback: crate::ClassicTcpCallback::new(),
             owner: None,
             activity: None,
             identity: None,

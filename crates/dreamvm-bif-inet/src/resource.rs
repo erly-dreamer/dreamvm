@@ -184,6 +184,7 @@ pub enum TcpRole {
 /// they are immutable for a connected socket's lifetime.
 #[derive(Clone)]
 pub(crate) struct SocketInner {
+    pub(crate) tcp_callback: Arc<crate::ClassicTcpCallback>,
     // The same option authority is lent to canonical queue admission/drain.
     soft_opts: Arc<std::sync::Mutex<SoftOpts>>,
     // Lock order: option_callback (when used), role, descriptor selection.

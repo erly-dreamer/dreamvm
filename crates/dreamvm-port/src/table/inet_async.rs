@@ -552,7 +552,7 @@ impl PreparedLinkedInetControl {
                         // A finite CONNECT replaces the one driver alarm.
                         // Infinity leaves any already-armed multi alarm alone.
                         if alarm.is_some() {
-                            bank.tcp_alarm = alarm;
+                            bank.tcp_callback.set_alarm(alarm);
                         }
                         bank.next_reference = bank.next_reference.wrapping_add(1);
                         bank.io
@@ -1835,6 +1835,10 @@ impl PortTable {
                         return;
                     }
                 };
+            let tcp_callback = tcp_input
+                .as_ref()
+                .map(|input| input.callback())
+                .unwrap_or_default();
             let tcp_wake = tcp_input.as_ref().map(|_| {
                 Arc::new(ClassicAsyncAcceptWake {
                     nominated: std::sync::atomic::AtomicBool::new(true),
@@ -1852,6 +1856,7 @@ impl PortTable {
                     accepts: Some(ClassicPortOperations {
                         next_reference,
                         tcp_input,
+                        tcp_callback,
                         tcp_wake,
                         ..Default::default()
                     }),

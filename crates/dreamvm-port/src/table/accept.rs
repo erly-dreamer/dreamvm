@@ -464,7 +464,7 @@ pub(super) struct ClassicPortOperations {
     pub(super) reserved: Arc<AtomicUsize>,
     pub(super) tcp_input: Option<dreamvm_bif_inet::ClassicTcpInput>,
     pub(super) tcp_wake: Option<Arc<ClassicAsyncAcceptWake>>,
-    pub(super) tcp_alarm: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    pub(super) tcp_callback: Arc<dreamvm_bif_inet::ClassicTcpCallback>,
     // A completed input stays here until the same bank selects its original
     // active delivery or passive token. It must never be read a second time.
     pub(super) tcp_input_event: Option<dreamvm_bif_inet::ClassicTcpInputEvent>,
@@ -497,7 +497,7 @@ impl ClassicPortOperations {
     fn rearm_tcp_alarm(
         operations: &[PendingClassicAsyncAccept],
         io: &[PendingClassicAsyncIo],
-        alarm: &mut Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+        callback: &dreamvm_bif_inet::ClassicTcpCallback,
     ) {
         let next = operations
             .iter()
@@ -509,11 +509,7 @@ impl ClassicPortOperations {
                     .and_then(|(_, deadline)| deadline.instant())
             }))
             .min();
-        match (alarm.as_mut(), next) {
-            (Some(alarm), Some(next)) => alarm.as_mut().reset(next),
-            (None, Some(next)) => *alarm = Some(Box::pin(tokio::time::sleep_until(next))),
-            (_, None) => *alarm = None,
-        }
+        callback.reset_alarm(next);
         if let Some(pending) = operations
             .iter()
             .find(|operation| operation.ready().is_none())
@@ -570,7 +566,7 @@ impl PreparedClassicOperationWork {
         ClassicPortOperations::rearm_tcp_alarm(
             &self.operations.operations,
             &self.operations.io,
-            &mut self.operations.tcp_alarm,
+            &self.operations.tcp_callback,
         );
         if self.operations.tcp_setopts.is_some()
             && let Some(wake) = self.operations.tcp_wake.as_ref()
@@ -587,7 +583,6 @@ impl PreparedClassicOperationWork {
     #[doc(hidden)]
     pub fn poll_host(&mut self) -> bool {
         use dreamvm_bif_inet::{ClassicBirthFailure, ClassicTcpInputEvent, TcpRole};
-        use std::future::Future;
         use std::task::Poll;
 
         let selected = self
@@ -635,7 +630,7 @@ impl PreparedClassicOperationWork {
         {
             // tcp_inet_output cancels the actual driver alarm, including an
             // inherited multi alarm. It does not reconstruct pending deadlines.
-            self.operations.tcp_alarm = None;
+            self.operations.tcp_callback.set_alarm(None);
             if let Some(operation) = self
                 .operations
                 .io
@@ -697,7 +692,7 @@ impl PreparedClassicOperationWork {
                             ClassicPortOperations::rearm_tcp_alarm(
                                 &self.operations.operations,
                                 &self.operations.io,
-                                &mut self.operations.tcp_alarm,
+                                &self.operations.tcp_callback,
                             );
                             return true;
                         }
@@ -769,7 +764,7 @@ impl PreparedClassicOperationWork {
                 ClassicPortOperations::rearm_tcp_alarm(
                     &self.operations.operations,
                     &self.operations.io,
-                    &mut self.operations.tcp_alarm,
+                    &self.operations.tcp_callback,
                 );
                 return true;
             }
@@ -785,7 +780,7 @@ impl PreparedClassicOperationWork {
                     ClassicPortOperations::rearm_tcp_alarm(
                         &self.operations.operations,
                         &self.operations.io,
-                        &mut self.operations.tcp_alarm,
+                        &self.operations.tcp_callback,
                     );
                     return true;
                 }
@@ -802,7 +797,7 @@ impl PreparedClassicOperationWork {
                 ClassicPortOperations::rearm_tcp_alarm(
                     &self.operations.operations,
                     &self.operations.io,
-                    &mut self.operations.tcp_alarm,
+                    &self.operations.tcp_callback,
                 );
                 return true;
             }
@@ -840,7 +835,7 @@ impl PreparedClassicOperationWork {
                         ClassicPortOperations::rearm_tcp_alarm(
                             &self.operations.operations,
                             &self.operations.io,
-                            &mut self.operations.tcp_alarm,
+                            &self.operations.tcp_callback,
                         );
                         return true;
                     }
@@ -881,7 +876,7 @@ impl PreparedClassicOperationWork {
                 ClassicPortOperations::rearm_tcp_alarm(
                     &self.operations.operations,
                     &self.operations.io,
-                    &mut self.operations.tcp_alarm,
+                    &self.operations.tcp_callback,
                 );
             }
         }
@@ -893,14 +888,14 @@ impl PreparedClassicOperationWork {
             ClassicPortOperations::rearm_tcp_alarm(
                 &self.operations.operations,
                 &self.operations.io,
-                &mut self.operations.tcp_alarm,
+                &self.operations.tcp_callback,
             );
         }
         let expired = self
             .operations
-            .tcp_alarm
-            .as_mut()
-            .is_some_and(|alarm| alarm.as_mut().poll(&mut context).is_ready());
+            .tcp_callback
+            .poll_alarm(&mut context)
+            .is_ready();
         if !expired {
             return false;
         }
@@ -910,7 +905,7 @@ impl PreparedClassicOperationWork {
                 Poll::Pending | Poll::Ready(false) => return false,
                 Poll::Ready(true) => {}
             }
-            self.operations.tcp_alarm = None;
+            self.operations.tcp_callback.set_alarm(None);
             self.operations.tcp_input_event = None;
             if let Some(operation) = self
                 .operations
@@ -923,7 +918,7 @@ impl PreparedClassicOperationWork {
             }
             return false;
         }
-        self.operations.tcp_alarm = None;
+        self.operations.tcp_callback.set_alarm(None);
         let now = tokio::time::Instant::now();
         let expired_request = self
             .operations
@@ -976,7 +971,7 @@ impl PreparedClassicOperationWork {
             ClassicPortOperations::rearm_tcp_alarm(
                 &self.operations.operations,
                 &self.operations.io,
-                &mut self.operations.tcp_alarm,
+                &self.operations.tcp_callback,
             );
             return true;
         }
@@ -998,7 +993,7 @@ impl PreparedClassicOperationWork {
         ClassicPortOperations::rearm_tcp_alarm(
             &self.operations.operations,
             &self.operations.io,
-            &mut self.operations.tcp_alarm,
+            &self.operations.tcp_callback,
         );
         true
     }
@@ -1045,7 +1040,7 @@ impl PreparedClassicOperationWork {
                 drop(self.operations.tcp_input.take())
             })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop(self.operations.tcp_alarm.take())
+                self.operations.tcp_callback.set_alarm(None)
             })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(self.operations.tcp_input_event.take())
@@ -1498,6 +1493,7 @@ impl PortTable {
                 operations.tcp_input.is_none(),
                 "one original input before publication"
             );
+            operations.tcp_callback = input.callback();
             operations.tcp_input = Some(input);
             operations.tcp_wake = Some(Arc::new(ClassicAsyncAcceptWake {
                 nominated: std::sync::atomic::AtomicBool::new(true),
@@ -2114,6 +2110,7 @@ impl PortTable {
             };
             if let Some(input) = operation.prepared_input.take() {
                 assert!(accepts.tcp_input.is_none(), "one original input lender");
+                accepts.tcp_callback = input.callback();
                 accepts.tcp_input = Some(input);
             }
             if let Some(wake) = &accepts.tcp_wake {
@@ -2150,7 +2147,7 @@ impl PortTable {
             ClassicPortOperations::rearm_tcp_alarm(
                 &accepts.operations,
                 &accepts.io,
-                &mut accepts.tcp_alarm,
+                &accepts.tcp_callback,
             );
         }
         {

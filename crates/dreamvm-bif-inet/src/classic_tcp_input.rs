@@ -192,6 +192,12 @@ pub struct ClassicTcpInput {
 }
 
 impl ClassicTcpInput {
+    /// Retain the same descriptor callback owner in the original operation bank.
+    #[must_use]
+    pub fn callback(&self) -> std::sync::Arc<crate::ClassicTcpCallback> {
+        std::sync::Arc::clone(&self.inner.tcp_callback)
+    }
+
     pub(crate) fn prepare(
         resource: dreamvm_resources::Resource<crate::resource::SocketState>,
         runtime: tokio::runtime::Handle,

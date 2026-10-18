@@ -382,7 +382,7 @@ fn installed_accept_count_preserves_refused_preparation_and_caller_cancellation(
         bank.tcp_input.as_ref().unwrap().current_role(),
         dreamvm_bif_inet::TcpRole::Listening
     );
-    assert!(bank.tcp_alarm.is_none());
+    assert!(bank.tcp_callback.alarm_deadline().is_none());
     count(&f.table, 0);
     assert!(!f.table.has_pending_messages());
     f.close();

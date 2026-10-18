@@ -2137,7 +2137,8 @@ pub(crate) fn prepare_linked_stream(
     role: crate::resource::TcpRole,
 ) -> Result<ClassicTcpBirthReady, crate::ClassicBirthFailure> {
     let state = SocketState::new_with_role(io, context.owner.clone(), context.accounting, role)
-        .map_err(|error| crate::ClassicBirthFailure::Error(classic_error_atom(&error)))?;
+        .map_err(|error| crate::ClassicBirthFailure::Error(classic_error_atom(&error)))?
+        .with_tcp_callback(context.tcp_callback);
     let state = match context.activity {
         Some(source) => state.with_classic_activity(source),
         None => state,

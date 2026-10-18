@@ -25,6 +25,7 @@ pub struct InetDriverPort {
     /// Shared runnable-task count for immediate controls on this descriptor.
     profile_active_workers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     activity: Option<dreamvm_resources::port_profile::PortActivitySource>,
+    tcp_callback: std::sync::Arc<crate::ClassicTcpCallback>,
     protocol: InetDriverProtocol,
     name: String,
     binary_mode: bool,
@@ -473,6 +474,7 @@ impl InetDriverPort {
         Self {
             profile_active_workers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             activity: None,
+            tcp_callback: crate::ClassicTcpCallback::new(),
             protocol,
             name,
             binary_mode,
@@ -1017,10 +1019,11 @@ impl InetDriverPort {
     #[doc(hidden)]
     pub fn prepare_stream_backing(
         &mut self,
-        context: crate::ClassicBirthContext,
+        mut context: crate::ClassicBirthContext,
         registry: std::sync::Arc<crate::TcpRegistry>,
     ) -> Result<crate::PreparedClassicBirth, crate::ClassicBirthFailure> {
         use std::sync::Arc;
+        context.tcp_callback = Arc::clone(&self.tcp_callback);
         let role = match self.state {
             InetDriverState::Open => crate::resource::TcpRole::Open,
             InetDriverState::Listening => crate::resource::TcpRole::Listening,

@@ -314,6 +314,11 @@ impl SocketState {
         }
     }
 
+    pub(crate) fn with_tcp_callback(mut self, callback: Arc<crate::ClassicTcpCallback>) -> Self {
+        self.inner.tcp_callback = callback;
+        self
+    }
+
     pub(crate) fn with_classic_activity(
         mut self,
         source: dreamvm_resources::port_profile::PortActivitySource,
@@ -393,6 +398,7 @@ impl SocketState {
         let soft_opts = Arc::new(std::sync::Mutex::new(SoftOpts::default()));
         Self {
             inner: SocketInner {
+                tcp_callback: crate::ClassicTcpCallback::new(),
                 soft_opts: Arc::clone(&soft_opts),
                 role,
                 passive_receive: Default::default(),

@@ -467,6 +467,7 @@ impl ClassicPortResource {
             _ => crate::ClassicTcpFamily::Inet,
         };
         let context = crate::ClassicBirthContext {
+            tcp_callback: crate::ClassicTcpCallback::new(),
             owner: Some(caller.clone()),
             activity: None,
             identity: None,
