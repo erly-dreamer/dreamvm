@@ -66,7 +66,15 @@ private implementation comparison for reusing envelope role-path storage
 across incomplete header probes. It preserves the original header request and
 reference-publication order; candidate storage is admitted before a reference
 probe that can publish recovery edges. It does not change message vocabulary
-or source-retirement behavior and is not forwarded by a facade.
+or source-retirement behavior and is not forwarded by a facade. The maintained
+consumer is the native typed-service section of `dreamvm`'s
+`gen_server_ping_pong` benchmark: `Node::call_blocking` sends typed requests
+through the live alias gen-call envelope, while `cast_blocking` and
+`send_blocking` cover typed casts and foreign cast/info fallback. Its fixed-work
+rows include one fresh-service call, steady call batches, a typed-cast batch
+followed by a reply barrier, and foreign-message controls. Each row checks the
+final service counters and a drained runtime shutdown; the measurement includes
+runtime/service setup and teardown rather than timing envelope parsing alone.
 
 ## OTP wire and reply routing
 

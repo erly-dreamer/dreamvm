@@ -68,6 +68,9 @@ dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 # Test-only object inspection backend. This dev dependency supplies no
 # production runtime edge from the VM facade to Cranelift.
 dreamvm-jit-cranelift = { path = "../dreamvm-jit-cranelift" }
+# Typed gen_server consumer in the maintained gen_server ping-pong benchmark.
+dreamvm-messaging = { path = "../dreamvm-messaging" }
+dreamvm-nif = { path = "../dreamvm-nif" }
 # dreamvm-code-server is now in [dependencies] (needed for Vm::configure_code_path
 # and the CodePath type in the public API). Tests use it via the [dependencies] entry.
 # Chain A #36 OTP-AC kernelProcess probe needs `RegName` from dreamvm-process
