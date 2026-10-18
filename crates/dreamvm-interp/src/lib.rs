@@ -15826,7 +15826,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         {
                             return Some(Err(self
                                 .process
-                                .request_system_limit_materialization()
+                                .request_bif_atom_materialization(
+                                    "system_limit",
+                                    15,
+                                    "erlang",
+                                    "hibernate",
+                                    3,
+                                )
                                 .unwrap_or_else(
                                     InterpError::ResidentExceptionMaterializationFailed,
                                 )));
@@ -15851,12 +15857,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
                     HibernateSetup::Badarg => Err(self
                         .process
-                        .request_error_atom_materialization("badarg")
+                        .request_bif_badarg_materialization("erlang", "hibernate", 3)
                         .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)),
 
                     HibernateSetup::SystemLimit => Err(self
                         .process
-                        .request_system_limit_materialization()
+                        .request_bif_atom_materialization(
+                            "system_limit",
+                            15,
+                            "erlang",
+                            "hibernate",
+                            3,
+                        )
                         .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)),
 
                     HibernateSetup::Undef => Err(self

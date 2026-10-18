@@ -4464,6 +4464,7 @@ enum SelectedTraceInfoTarget {
 
 fn selected_trace_info_target(
     value: TermRef<'_>,
+    legacy: bool,
 ) -> Result<SelectedTraceInfoTarget, ExceptionSpec> {
     if let Some(pid) = value
         .with_pid(Clone::clone)
@@ -4475,10 +4476,20 @@ fn selected_trace_info_target(
         return Ok(SelectedTraceInfoTarget::Port(port));
     }
     if let Some(atom) = value.as_atom().map_err(selected_monitor_projection)? {
+        if legacy
+            && !matches!(
+                atom.as_str(),
+                "new" | "new_processes" | "new_ports" | "on_load" | "send" | "receive" | "system"
+            )
+        {
+            return Err(ExceptionSpec::BadOption);
+        }
         return Ok(SelectedTraceInfoTarget::Atom(atom));
     }
-    if value.tuple_arity().map_err(selected_monitor_projection)? != Some(3) {
-        return Err(ExceptionSpec::Badarg);
+    match value.tuple_arity().map_err(selected_monitor_projection)? {
+        Some(3) => {}
+        None if legacy => return Err(ExceptionSpec::BadOption),
+        _ => return Err(ExceptionSpec::Badarg),
     }
     let module = value
         .with_tuple_element(0, |child| child.as_atom())
@@ -4517,18 +4528,32 @@ fn selected_trace_info_query<'call>(
     scoped: bool,
 ) -> NativeOutcome<'call> {
     let offset = usize::from(scoped);
+    let read_target = || {
+        args.with_term_ref(offset, |value| selected_trace_info_target(value, !scoped))
+            .map_err(|_| ExceptionSpec::RustPanic)
+            .and_then(|target| target)
+    };
+    // OTP trace_info selects its tracee before inspecting the requested item.
+    // The scoped entry retains its separate session-validation path below.
+    let legacy_target = if scoped {
+        None
+    } else {
+        match read_target() {
+            Ok(target) => Some(target),
+            Err(error) => return selected_monitor_raise(call, error),
+        }
+    };
     let item = match args.with_term_ref(offset + 1, |value| value.as_atom()) {
         Ok(Ok(Some(item))) => item,
         Ok(Ok(None)) => return selected_monitor_raise(call, ExceptionSpec::Badarg),
         _ => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
     };
-    let target = match args
-        .with_term_ref(offset, selected_trace_info_target)
-        .map_err(|_| ExceptionSpec::RustPanic)
-        .and_then(|target| target)
-    {
-        Ok(target) => target,
-        Err(error) => return selected_monitor_raise(call, error),
+    let target = match legacy_target {
+        Some(target) => target,
+        None => match read_target() {
+            Ok(target) => target,
+            Err(error) => return selected_monitor_raise(call, error),
+        },
     };
     let session = if scoped {
         let session = args
@@ -4862,6 +4887,7 @@ fn selected_trace_info_query<'call>(
 }
 
 /// Read one exact legacy trace state through the selected destination builder.
+/// Invalid tracees and invalid items retain their distinct OTP diagnostics.
 
 #[dreamvm_bif_macro::bif(
     module = "erlang",

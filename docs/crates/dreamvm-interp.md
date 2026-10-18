@@ -1951,6 +1951,10 @@ arity, installs its arguments in the live X prefix, and discards every part of
 the old continuation, including the paired higher-order-BIF and caller-module
 stacks.
 
+Argument validation rejects through the existing BIF exception materializer
+before that discard. Both `badarg` and argument-limit `system_limit` retain
+the original `hibernate/3` frame and complete argument list.
+
 A scalar parked lifecycle distinguishes the retained caller from the
 replacement MFA until actual code resumes. Control-only signal service keeps
 both forms parked without retaining another value or code owner. Only the MFA

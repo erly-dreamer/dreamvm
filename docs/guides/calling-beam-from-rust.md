@@ -140,6 +140,8 @@ entry follows the same rule: `erlang:error(boom)` exits with `{boom, []}`,
 while an invalid `hd/1` call retains its genuine failing-BIF frame and argument
 list. Internal entry code does not add another caller frame. BEAM callbacks
 retain their own call frames through yields, collection, return and exceptions.
+Invalid `hibernate/3` arguments fail before the stack is discarded, preserving
+the faulting BIF frame and its original arguments in the exception.
 
 After OTP bring-up, `erlang:fun_info(Fun, pid)` reports the VM's original init
 process for a local fun, even if another process created the fun. Its ETF

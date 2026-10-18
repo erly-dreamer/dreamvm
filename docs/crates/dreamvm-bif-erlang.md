@@ -618,8 +618,11 @@ reconstruct the authored list.
 
 Selected `erlang:spawn_opt/4` validates the module and function atoms, proper
 argument list, and OTP's local spawn-option grammar through lexical term
-projections. The row retains only canonical atom identities, scalar process
-options, and the path to any custom monitor tag. Its `LocalSpawn` effect names
+projections. Its pure option parse does not require an already valid MFA;
+invalid options retain the `badopt` cause when an MFA argument is also invalid.
+No child effect is selected until both validations succeed. The row retains
+only canonical atom identities, scalar process options, and the path to any
+custom monitor tag. Its `LocalSpawn` effect names
 the still-rooted argument list. Scheduler settlement detaches the arguments
 under the caller's complete root inventory, prepares the child seat and
 link/monitor relationships, replaces the private result with `Pid` or
@@ -2554,8 +2557,9 @@ the program before deciding whether to publish the current event.
 Every public and internal `trace_pattern` entry point obtains the installed
 trace-dialect validator through `ResidentOps`. As in OTP, it validates options
 first and selects Call, Send, or Receive from the raw subject before validating
-that subject's MFA shape. Only the exact atoms `send` and `receive` select the
-event dialects. Their `pause` and `restart` sources raise `badarg` before
+that subject's MFA shape. Invalid options retain the `badopt` cause; invalid
+match-spec sources retain `match_spec`. Only the exact atoms `send` and
+`receive` select the event dialects. Their `pause` and `restart` sources raise `badarg` before
 publication, as in OTP `erl_bif_trace.c`; those operations remain valid for
 function profiling. Tuples containing module atoms named `$event$` or `$on_load$`
 remain ordinary MFA subjects. A typed subject then controls publication, so

@@ -1082,6 +1082,15 @@ enum SelectedSpawnParseFailure {
     Invariant,
 }
 
+#[derive(Default)]
+struct SelectedSpawnOptions {
+    opts: SpawnOpts,
+    scheduler: Option<usize>,
+    link: Option<dreamvm_process::SelectedLocalSpawnLink>,
+    monitor: Option<dreamvm_process::SelectedLocalSpawnMonitor>,
+    asynchronous: Option<dreamvm_process::SelectedLocalSpawnReply>,
+}
+
 fn selected_spawn_projection_failure(
     rejection: dreamvm_term::RegionSetTermProjectionRejection,
 ) -> SelectedSpawnParseFailure {
@@ -1238,7 +1247,7 @@ fn selected_spawn_monitor_options(
 fn selected_spawn_option(
     option: TermRef<'_>,
     option_index: usize,
-    request: &mut dreamvm_process::SelectedLocalSpawnRequest,
+    parsed: &mut SelectedSpawnOptions,
 ) -> Result<(), SelectedSpawnParseFailure> {
     use dreamvm_process::SelectedLocalSpawnLink;
 
@@ -1247,13 +1256,13 @@ fn selected_spawn_option(
             "link" => {
                 // OTP's bare `link` sets SPO_LINK without clearing the
                 // link_oflags installed by an earlier tuple-form option.
-                request
+                parsed
                     .link
                     .get_or_insert(SelectedLocalSpawnLink { priority: false });
                 Ok(())
             }
             "monitor" => {
-                request.monitor = Some(dreamvm_process::SelectedLocalSpawnMonitor {
+                parsed.monitor = Some(dreamvm_process::SelectedLocalSpawnMonitor {
                     priority: false,
                     alias: None,
                     tag_path: None,
@@ -1268,17 +1277,17 @@ fn selected_spawn_option(
         .with_tuple_element(1, |value| {
             match key.as_str() {
                 "link" => {
-                    request.link = Some(SelectedLocalSpawnLink {
+                    parsed.link = Some(SelectedLocalSpawnLink {
                         priority: selected_spawn_link_options(value)?,
                     });
                 }
                 "monitor" => {
-                    request.monitor = Some(selected_spawn_monitor_options(value, option_index)?);
+                    parsed.monitor = Some(selected_spawn_monitor_options(value, option_index)?);
                 }
                 "priority" => {
                     let priority =
                         selected_spawn_atom(value)?.ok_or(SelectedSpawnParseFailure::Badarg)?;
-                    request.opts.priority = Some(match priority.as_str() {
+                    parsed.opts.priority = Some(match priority.as_str() {
                         "max" => ProcessPriority::Max,
                         "high" => ProcessPriority::High,
                         "normal" => ProcessPriority::Normal,
@@ -1287,14 +1296,13 @@ fn selected_spawn_option(
                     });
                 }
                 "min_heap_size" => {
-                    request.opts.min_heap_size = Some(selected_spawn_small_nonnegative(value)?);
+                    parsed.opts.min_heap_size = Some(selected_spawn_small_nonnegative(value)?);
                 }
                 "min_bin_vheap_size" => {
-                    request.opts.min_bin_vheap_size =
-                        Some(selected_spawn_small_nonnegative(value)?);
+                    parsed.opts.min_bin_vheap_size = Some(selected_spawn_small_nonnegative(value)?);
                 }
                 "fullsweep_after" => {
-                    request.opts.fullsweep_after =
+                    parsed.opts.fullsweep_after =
                         Some((selected_spawn_small_nonnegative(value)? as u16) as u32);
                 }
                 "max_heap_size" => {
@@ -1319,21 +1327,21 @@ fn selected_spawn_option(
                     else {
                         unreachable!("the max-heap parser only returns max-heap plans")
                     };
-                    request.opts.max_heap_size = size;
-                    request.opts.max_heap_size_kill = kill;
-                    request.opts.max_heap_size_error_logger = error_logger;
-                    request.opts.max_heap_size_include_shared_binaries = include_shared_binaries;
+                    parsed.opts.max_heap_size = size;
+                    parsed.opts.max_heap_size_kill = kill;
+                    parsed.opts.max_heap_size_error_logger = error_logger;
+                    parsed.opts.max_heap_size_include_shared_binaries = include_shared_binaries;
                 }
                 "message_queue_data" => {
                     let atom =
                         selected_spawn_atom(value)?.ok_or(SelectedSpawnParseFailure::Badarg)?;
-                    request.opts.message_queue_data_off_heap = Some(match atom.as_str() {
+                    parsed.opts.message_queue_data_off_heap = Some(match atom.as_str() {
                         "off_heap" => true,
                         "on_heap" => false,
                         _ => return Err(SelectedSpawnParseFailure::Badarg),
                     });
                 }
-                "async_dist" => request.opts.async_dist = Some(selected_spawn_bool(value)?),
+                "async_dist" => parsed.opts.async_dist = Some(selected_spawn_bool(value)?),
                 "scheduler" => {
                     let scheduler = selected_spawn_small_nonnegative(value)?;
                     let total = crate::vm_registries::current_or_fallback()
@@ -1342,7 +1350,7 @@ fn selected_spawn_option(
                     if scheduler > total {
                         return Err(SelectedSpawnParseFailure::Badarg);
                     }
-                    request.scheduler = Some(scheduler);
+                    parsed.scheduler = Some(scheduler);
                 }
                 _ => return Err(SelectedSpawnParseFailure::Badarg),
             }
@@ -1415,6 +1423,8 @@ fn bif_spawn_system_process_3_selected<'call>(
 /// Select one local child admission while the lexical argument cohort still
 /// roots its exact MFA arguments and option terms. The scheduler replaces the
 /// private placeholder with the PID terminal before publishing the child.
+/// Invalid options retain OTP's `badopt` diagnostic cause, including calls
+/// whose module, function or argument list is also invalid.
 #[bif(
     module = "erlang",
     name = "spawn_opt",
@@ -1440,23 +1450,86 @@ fn selected_spawn_mfa<'call>(
     link: bool,
     system_process: bool,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if process.current_pid() != Some(caller) {
+        return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+    }
+    let mut parsed = SelectedSpawnOptions {
+        link: link.then_some(dreamvm_process::SelectedLocalSpawnLink { priority: false }),
+        ..Default::default()
+    };
+    // OTP bif.c::spawn_opt_4 parses options independently of the MFA. Bad
+    // argument types still take precedence, but retain the badopt cause when
+    // the same call also has invalid options.
+    let options = if let Some(options_argument) = options_argument {
+        (|| {
+            let mut option_failure = None;
+            let mut option_index = 0usize;
+            let end = args
+                .with_term_ref(options_argument, |options| {
+                    options.visit_list(usize::MAX, |item| match item {
+                        TermRefListItem::Element(option) => {
+                            if let Err(failure) =
+                                selected_spawn_option(option, option_index, &mut parsed)
+                            {
+                                option_failure = Some(failure);
+                            }
+                            option_index += 1;
+                            option_failure.is_none()
+                        }
+                        TermRefListItem::ImproperTail(_) => {
+                            option_failure = Some(SelectedSpawnParseFailure::Badarg);
+                            false
+                        }
+                    })
+                })
+                .map_err(|_| SelectedSpawnParseFailure::Invariant)?
+                .map_err(selected_spawn_projection_failure)?;
+            if let Some(failure) = option_failure {
+                return Err(failure);
+            }
+            selected_spawn_list_end(end).map(|_| ())
+        })()
+    } else {
+        Ok(())
+    };
+    let bad_options = match options {
+        Ok(()) => parsed.opts.max_heap_size.is_some_and(|maximum| {
+            maximum > 0
+                && maximum < process.effective_local_spawn_min_heap_size(parsed.opts.min_heap_size)
+        }),
+        Err(SelectedSpawnParseFailure::Badarg) => true,
+        Err(SelectedSpawnParseFailure::SystemLimit) => {
+            return selected_process_observation_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Err(SelectedSpawnParseFailure::Invariant) => {
+            return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+        }
+    };
     let reject = |failure| match failure {
+        SelectedSpawnParseFailure::Badarg if bad_options => ExceptionSpec::BadOption,
         SelectedSpawnParseFailure::Badarg => ExceptionSpec::Badarg,
         SelectedSpawnParseFailure::SystemLimit => ExceptionSpec::SystemLimit,
         SelectedSpawnParseFailure::Invariant => ExceptionSpec::RustPanic,
     };
-    if process.current_pid() != Some(caller) {
-        return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
-    }
     let module = match args.with_term_ref(0, selected_spawn_atom) {
         Ok(Ok(Some(module))) => module,
-        Ok(Ok(None)) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+        Ok(Ok(None)) => {
+            return selected_process_observation_raise(
+                call,
+                reject(SelectedSpawnParseFailure::Badarg),
+            );
+        }
         Ok(Err(failure)) => return selected_process_observation_raise(call, reject(failure)),
         Err(_) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
     };
     let function = match args.with_term_ref(1, selected_spawn_atom) {
         Ok(Ok(Some(function))) => function,
-        Ok(Ok(None)) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+        Ok(Ok(None)) => {
+            return selected_process_observation_raise(
+                call,
+                reject(SelectedSpawnParseFailure::Badarg),
+            );
+        }
         Ok(Err(failure)) => return selected_process_observation_raise(call, reject(failure)),
         Err(_) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
     };
@@ -1470,61 +1543,22 @@ fn selected_spawn_mfa<'call>(
         Ok(Err(failure)) => return selected_process_observation_raise(call, reject(failure)),
         Err(_) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
     };
-    let mut request = dreamvm_process::SelectedLocalSpawnRequest {
+    if bad_options {
+        return selected_process_observation_raise(call, ExceptionSpec::BadOption);
+    }
+    let request = dreamvm_process::SelectedLocalSpawnRequest {
         module,
         function,
         args_argument: 2,
         options_argument,
         arity,
         system_process,
-        opts: SpawnOpts::default(),
-        scheduler: None,
-        link: link.then_some(dreamvm_process::SelectedLocalSpawnLink { priority: false }),
-        monitor: None,
-        asynchronous: None,
+        opts: parsed.opts,
+        scheduler: parsed.scheduler,
+        link: parsed.link,
+        monitor: parsed.monitor,
+        asynchronous: parsed.asynchronous,
     };
-    if let Some(options_argument) = options_argument {
-        let mut option_failure = None;
-        let mut option_index = 0usize;
-        let options = args.with_term_ref(options_argument, |options| {
-            options.visit_list(usize::MAX, |item| match item {
-                TermRefListItem::Element(option) => {
-                    if let Err(failure) = selected_spawn_option(option, option_index, &mut request)
-                    {
-                        option_failure = Some(failure);
-                    }
-                    option_index += 1;
-                    option_failure.is_none()
-                }
-                TermRefListItem::ImproperTail(_) => {
-                    option_failure = Some(SelectedSpawnParseFailure::Badarg);
-                    false
-                }
-            })
-        });
-        let option_end = match options {
-            Ok(Ok(end)) => end,
-            Ok(Err(rejection)) => {
-                return selected_process_observation_raise(
-                    call,
-                    reject(selected_spawn_projection_failure(rejection)),
-                );
-            }
-            Err(_) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
-        };
-        if let Some(failure) = option_failure {
-            return selected_process_observation_raise(call, reject(failure));
-        }
-        if let Err(failure) = selected_spawn_list_end(option_end) {
-            return selected_process_observation_raise(call, reject(failure));
-        }
-    }
-    if request.opts.max_heap_size.is_some_and(|maximum| {
-        maximum > 0
-            && maximum < process.effective_local_spawn_min_heap_size(request.opts.min_heap_size)
-    }) {
-        return selected_process_observation_raise(call, ExceptionSpec::Badarg);
-    }
     let outcome = match call.return_atom(args, Atom::known("ok")) {
         Ok(outcome) => outcome,
         Err(failure) => return selected_process_observation_install_failure(call, failure),
@@ -1563,7 +1597,7 @@ fn selected_spawn_request_atom<'call>(
 fn selected_spawn_request_option(
     option: TermRef<'_>,
     option_index: usize,
-    request: &mut dreamvm_process::SelectedLocalSpawnRequest,
+    parsed: &mut SelectedSpawnOptions,
 ) -> Result<(), SelectedSpawnParseFailure> {
     let key = selected_spawn_tuple_key(option)?;
     if key
@@ -1572,7 +1606,7 @@ fn selected_spawn_request_option(
     {
         return option
             .with_tuple_element(1, |value| {
-                let reply = request.asynchronous.as_mut().expect("async policy");
+                let reply = parsed.asynchronous.as_mut().expect("async policy");
                 if key.as_ref().is_some_and(|key| key.as_str() == "reply_tag") {
                     reply.tag_option_index = Some(option_index);
                     return Ok(());
@@ -1590,7 +1624,7 @@ fn selected_spawn_request_option(
             .map_err(selected_spawn_projection_failure)?
             .ok_or(SelectedSpawnParseFailure::Invariant)?;
     }
-    selected_spawn_option(option, option_index, request)
+    selected_spawn_option(option, option_index, parsed)
 }
 
 fn selected_spawn_request_mfa<'call>(
@@ -1632,13 +1666,7 @@ fn selected_spawn_request_mfa<'call>(
         Ok(Err(failure)) => return selected_process_observation_raise(call, reject(failure)),
         Err(_) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
     };
-    let mut request = dreamvm_process::SelectedLocalSpawnRequest {
-        module,
-        function,
-        args_argument: 2,
-        options_argument: Some(3),
-        arity,
-        system_process: false,
+    let mut parsed = SelectedSpawnOptions {
         opts: SpawnOpts::default(),
         scheduler: None,
         link: None,
@@ -1659,10 +1687,10 @@ fn selected_spawn_request_mfa<'call>(
             options.visit_list(usize::MAX, |item| match item {
                 TermRefListItem::Element(option) => {
                     if let Err(failure) =
-                        selected_spawn_request_option(option, option_index, &mut request)
+                        selected_spawn_request_option(option, option_index, &mut parsed)
                     {
                         if matches!(failure, SelectedSpawnParseFailure::Badarg) {
-                            request
+                            parsed
                                 .asynchronous
                                 .as_mut()
                                 .expect("async policy")
@@ -1705,16 +1733,29 @@ fn selected_spawn_request_mfa<'call>(
             };
         }
     }
-    if request.opts.max_heap_size.is_some_and(|maximum| {
+    if parsed.opts.max_heap_size.is_some_and(|maximum| {
         maximum > 0
-            && maximum < process.effective_local_spawn_min_heap_size(request.opts.min_heap_size)
+            && maximum < process.effective_local_spawn_min_heap_size(parsed.opts.min_heap_size)
     }) {
-        request
+        parsed
             .asynchronous
             .as_mut()
             .expect("async policy")
             .bad_options = true;
     }
+    let request = dreamvm_process::SelectedLocalSpawnRequest {
+        module,
+        function,
+        args_argument: 2,
+        options_argument: Some(3),
+        arity,
+        system_process: false,
+        opts: parsed.opts,
+        scheduler: parsed.scheduler,
+        link: parsed.link,
+        monitor: parsed.monitor,
+        asynchronous: parsed.asynchronous,
+    };
     let outcome = match call.return_atom(args, Atom::known("ok")) {
         Ok(outcome) => outcome,
         Err(failure) => return selected_process_observation_install_failure(call, failure),

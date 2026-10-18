@@ -17,6 +17,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)
     }
 
+    fn selected_trace_pattern_cause(
+        &mut self,
+        module: &'static str,
+        arity: u32,
+        cause: &'static str,
+    ) -> InterpError {
+        self.process.clear_selected_trace_pattern_compile();
+        self.process
+            .request_bif_badarg_cause_materialization(
+                module,
+                "trace_pattern",
+                arity as usize,
+                cause,
+            )
+            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)
+    }
+
     fn selected_trace_pattern_session_error(&mut self) -> InterpError {
         self.process.clear_selected_trace_pattern_compile();
         self.process
@@ -206,7 +223,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             if holder.plan.meta_rejected {
                 self.process.clear_selected_trace_pattern_compile();
-                return Err(self.selected_trace_pattern_badarg(module, arity));
+                return Err(self.selected_trace_pattern_cause(module, arity, "badopt"));
             }
             if holder.plan.meta_module_pending.is_some() {
                 return Err(InterpError::SelectedTracePatternSourceRequested {
@@ -280,7 +297,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             if invalid {
                 self.process.clear_selected_trace_pattern_compile();
-                return Err(self.selected_trace_pattern_badarg(module, arity));
+                return Err(self.selected_trace_pattern_cause(module, arity, "badopt"));
             }
             if !complete || !*ready {
                 *ready = complete;
@@ -462,7 +479,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.x_regs[offset + 1],
             ) {
                 Ok(source) => source,
-                Err(()) => return Err(self.selected_trace_pattern_badarg(module, arity)),
+                Err(()) => {
+                    return Err(self.selected_trace_pattern_cause(module, arity, "match_spec"));
+                }
             };
             // OTP erl_bif_trace.c rejects profiling operations for event atoms.
             if matches!(&subject, SelectedTracePatternSubject::Message(_))
@@ -704,7 +723,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .request_system_limit_materialization()
                             .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
                     }
-                    return Err(self.selected_trace_pattern_badarg(module, arity));
+                    return Err(self.selected_trace_pattern_cause(module, arity, "match_spec"));
                 }
             }
         }
