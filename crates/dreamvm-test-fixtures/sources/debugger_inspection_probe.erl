@@ -1,5 +1,5 @@
 -module(debugger_inspection_probe).
--export([main/0, disabled/0, outer/1, inner/1, hibernate/0, finish/2, flat_sizes/0, flat_thresholds/0, hibernate_value/1, spinning_context/0, spinning_shape/0, spinning/1, spin/2, inspect_spinning/1, native_spin/2, inspect_native_spinning/1]).
+-export([main/0, disabled/0, outer/1, inner/1, hibernate/0, finish/2, flat_sizes/0, flat_thresholds/0, hibernate_value/1, spinning_context/0, spinning_shape/0, spinning/1, spin/2, inspect_spinning/1, native_spin/2, inspect_native_spinning/1, producer_context/1, producer_start/1, external_spin/2, fun_spin/3, apply_spin/4, external_shape/0, fun_shape/0, apply_shape/0]).
 -compile(nowarn_deprecated_catch).
 
 %% Ordinary suspension, not debugger registration or a breakpoint, grants
@@ -314,3 +314,77 @@ spinning_frames_shape([{1, Info, Top}, {0, Internal, Bottom}], Function) ->
 %% Keep the compound fallback in spin/2 as an independent interpreted control.
 %% This scalar-only entry exercises the existing integer native product.
 native_spin(Marker, Count) when is_integer(Marker), Marker < 0, is_integer(Count) -> native_spin(Marker, Count + 1); native_spin(Marker, _Count) -> Marker.
+
+%% Observe the original admitted call arguments at each dynamic call family.
+external_shape() -> producer_context(external, shape), halt().
+fun_shape() -> producer_context(fun_call, shape), halt().
+apply_shape() -> producer_context(variable_apply, shape), halt().
+
+producer_context(Kind) -> producer_context(Kind, raw).
+
+producer_context(Kind, Mode) ->
+    register(?MODULE, self()),
+    0 = process_flag(scheduler, 1),
+    1 = erlang:system_info(scheduler_id),
+    {Function, Arity} = case Kind of
+        external -> {external_spin, 2};
+        fun_call -> {fun_spin, 3};
+        variable_apply -> {apply_spin, 4}
+    end,
+    Pid = spawn_opt(?MODULE, producer_start, [Kind], [{scheduler, 2}]),
+    Ref = monitor(process, Pid),
+    receive {producer_ready, Pid, 2} -> ok after 5000 -> error(producer_ready_timeout) end,
+    wait_function(Pid, {?MODULE, Function, Arity}, erlang:monotonic_time(millisecond) + 5000),
+    true = erlang:suspend_process(Pid),
+    {status, suspended} = process_info(Pid, status),
+    Count = result(fun() -> erl_debugger:xregs_count(Pid) end),
+    Registers = case Count of
+        N when is_integer(N) -> [erl_debugger:peek_xreg(Pid, I, 100) || I <- lists:seq(0, N - 1)];
+        Other -> Other
+    end,
+    case Count of
+        Live when is_integer(Live) ->
+            Registers = [erl_debugger:peek_xreg(Pid, I, 100) || I <- lists:seq(0, Live - 1)];
+        _ -> ok
+    end,
+    Frames = result(fun() -> erl_debugger:stack_frames(Pid, 100) end),
+    Frames = result(fun() -> erl_debugger:stack_frames(Pid, 100) end),
+    case Mode of
+        raw -> io:format("producer_raw=~0tp~n", [{Kind, Count, Registers, Frames}]);
+        shape ->
+            Arity = Count,
+            [{1, #{function := {?MODULE, Function, Arity}}, #{slots := []}},
+             {0, '<terminate process normally>', #{slots := []}}] = Frames,
+            {Shaped, Counter} = producer_registers(Kind, Registers),
+            true = is_integer(Counter) andalso Counter >= 0,
+            io:format("producer=~0tp~n", [{Kind, Count, Shaped, frame_shape(Frames)}])
+    end,
+    exit(Pid, kill),
+    receive
+        {'DOWN', Ref, process, Pid, Reason} ->
+            io:format("producer_exit=~0tp~n", [Reason]),
+            killed = Reason
+    after 5000 -> error(producer_exit_timeout)
+    end,
+    true = unregister(?MODULE),
+    ok.
+
+producer_start(Kind) ->
+    ?MODULE ! {producer_ready, self(), erlang:system_info(scheduler_id)},
+    case Kind of
+        external -> external_spin(-7, 0);
+        fun_call -> fun_spin(fun ?MODULE:fun_spin/3, -7, 0);
+        variable_apply -> apply_spin(?MODULE, apply_spin, -7, 0)
+    end.
+
+external_spin(Marker, Count) -> ?MODULE:external_spin(Marker, Count + 1).
+fun_spin(Fun, Marker, Count) -> Fun(Fun, Marker, Count + 1).
+apply_spin(Module, Function, Marker, Count) -> apply(Module, Function, [Module, Function, Marker, Count + 1]).
+
+producer_registers(external, [{value, -7}, {value, Counter}]) ->
+    {[{value, -7}, {value, counter}], Counter};
+producer_registers(fun_call, [{value, Fun}, {value, -7}, {value, Counter}]) ->
+    true = Fun =:= fun ?MODULE:fun_spin/3,
+    {[{value, Fun}, {value, -7}, {value, counter}], Counter};
+producer_registers(variable_apply, [{value, ?MODULE}, {value, apply_spin}, {value, -7}, {value, Counter}]) ->
+    {[{value, ?MODULE}, {value, apply_spin}, {value, -7}, {value, counter}], Counter}.

@@ -26,7 +26,14 @@ fn compare(entry: &str, enabled: bool) {
         if enabled {
             command.arg("+D");
         }
-        let schedulers = if entry == "spinning_shape" { "2" } else { "1" };
+        let schedulers = if matches!(
+            entry,
+            "spinning_shape" | "external_shape" | "fun_shape" | "apply_shape"
+        ) {
+            "2"
+        } else {
+            "1"
+        };
         command
             .args(["+S", schedulers, "-noshell", "-pa"])
             .arg(&directory)
@@ -43,7 +50,32 @@ fn compare(entry: &str, enabled: bool) {
         stock.combined()
     );
     assert_eq!(stock.code(), 0, "pinned inspection: {}", stock.combined());
-    if entry == "spinning_shape" {
+    let pinned_producer = match entry {
+        "external_shape" => Some(
+            r#"producer={external,2,[{value,-7},{value,counter}],[{1,[{function,{debugger_inspection_probe,external_spin,2}},{line,380}],#{code => {opaque,1},slots => []}},{0,'<terminate process normally>',#{code => {opaque,0},slots => []}}]}
+producer_exit=killed
+"#,
+        ),
+        "fun_shape" => Some(
+            r#"producer={fun_call,3,[{value,fun debugger_inspection_probe:fun_spin/3},{value,-7},{value,counter}],[{1,[{function,{debugger_inspection_probe,fun_spin,3}},{line,381}],#{code => {opaque,1},slots => []}},{0,'<terminate process normally>',#{code => {opaque,0},slots => []}}]}
+producer_exit=killed
+"#,
+        ),
+        "apply_shape" => Some(
+            r#"producer={variable_apply,4,[{value,debugger_inspection_probe},{value,apply_spin},{value,-7},{value,counter}],[{1,[{function,{debugger_inspection_probe,apply_spin,4}},{line,382}],#{code => {opaque,1},slots => []}},{0,'<terminate process normally>',#{code => {opaque,0},slots => []}}]}
+producer_exit=killed
+"#,
+        ),
+        _ => None,
+    };
+    if let Some(expected) = pinned_producer {
+        assert_eq!(
+            stock.stdout,
+            expected,
+            "pinned producer: {}",
+            stock.combined()
+        );
+    } else if entry == "spinning_shape" {
         assert_eq!(stock.stdout.lines().count(), 2, "{}", stock.combined());
         assert!(
             stock
@@ -114,4 +146,19 @@ fn suspended_graph_caps_use_original_copied_geometry() {
 #[test]
 fn ordinary_cross_home_loop_retains_its_actual_register_context() {
     compare("spinning_shape", true);
+}
+
+#[test]
+fn external_call_context_matches_original_suspended_arguments() {
+    compare("external_shape", true);
+}
+
+#[test]
+fn fun_call_context_matches_original_suspended_arguments() {
+    compare("fun_shape", true);
+}
+
+#[test]
+fn variable_apply_context_matches_original_suspended_arguments() {
+    compare("apply_shape", true);
 }
