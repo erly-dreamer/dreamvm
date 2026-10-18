@@ -12,7 +12,7 @@
          integer_identity/0, rebuild_integer/1, shared_map_binary_age/0,
          copied_map_aliases/0, persistent_map_binary_origin/0, remote_kill_phase/0,
          persistent_snapshot_binary_origin/0,
-         persistent_retained_value_origin/0]).
+         persistent_retained_value_origin/0, running_kill_phase/0]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -440,3 +440,35 @@ persistent_retained_value(Mode) ->
 persistent_retained_map(Byte) ->
     maps:put(bin, binary:copy(<<Byte>>, 1024),
              maps:from_list([{I, I} || I <- lists:seq(1, 40)])).
+
+%% The same retained data and limit must refuse a self-requested collection
+%% before copying, without increasing completed-GC statistics or ending it.
+running_kill_phase() ->
+    process_flag(min_heap_size, 100000),
+    true = erlang:garbage_collect(),
+    Parent = self(),
+    Tracer = spawn_opt(fun() -> collect_kill_events([]) end,
+                       [{min_heap_size, 10000}]),
+    {Pid, Monitor} = spawn_monitor(fun() ->
+        Data = lists:seq(1, 1500),
+        process_flag(max_heap_size,
+                     #{size => 8192, kill => true, error_logger => false}),
+        Parent ! {ready, self()},
+        receive collect -> ok after 5000 -> error(collect_timeout) end,
+        true = erlang:garbage_collect(),
+        retain(Data)
+    end),
+    receive {ready, Pid} -> ok after 5000 -> error(ready_timeout) end,
+    1 = erlang:trace(Pid, true, [garbage_collection, {tracer, Tracer}]),
+    Before = erlang:statistics(garbage_collection),
+    Pid ! collect,
+    Reason = receive {'DOWN', Monitor, process, Pid, R} -> R
+             after 5000 -> error(down_timeout) end,
+    Barrier = erlang:trace_delivered(Pid),
+    receive {trace_delivered, Pid, Barrier} -> ok
+    after 5000 -> error(barrier_timeout) end,
+    After = erlang:statistics(garbage_collection),
+    Tracer ! {finish, Parent},
+    Events = receive {events, Tracer, E} -> E
+             after 5000 -> error(tracer_timeout) end,
+    {Reason, Before =:= After, kill_event_shape(Pid, Events)}.

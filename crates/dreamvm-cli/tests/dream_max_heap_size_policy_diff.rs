@@ -170,3 +170,11 @@ fn persistent_value_retains_identity_and_survives_binding_retirement() {
          {erase,{{true,true},{true,true},true,true,1024,41}}]",
     );
 }
+
+#[test]
+fn running_max_heap_kill_refuses_before_collection_completion() {
+    compare_entry(
+        "running_kill_phase",
+        "{killed,true,[gc_major_start,gc_max_heap_size]}",
+    );
+}
