@@ -54,6 +54,7 @@ main() ->
     literal_maps(),
     bound_keys(),
     gc_interleaved(),
+    literal_keys_in_hamt(),
     ok.
 
 %% ---------------------------------------------------------------- equality
@@ -224,6 +225,64 @@ gc_interleaved() ->
               end,
               receive {'DOWN', Ref, process, Pid, _} -> ok end
       end, [{puts, 33}, {puts, 64}, {from_list, 64}, {updates, 33}]).
+
+%% ------------------------------- literal keys against runtime-built HAMTs
+%%
+%% Each key below is written literally in the call, so the compiler makes it a
+%% module literal and the query hashes it from the literal forest. H holds
+%% more than 32 keys, so it is a HAMT, and contains every present key.
+
+lit_hamt_present() ->
+    Sub = binary:part(<<"xxabcxx">>, 2, 3),
+    [{{lit, 7}, 1}, {{1 bsl 70, <<"abc">>}, 2}, {{1, 2.0}, 3}, {2.5, 4},
+     {-0.0, 5}, {-(1 bsl 70), 6}, {{a, {b, {c, [d | e]}}}, 7}, {Sub, 8},
+     {{lit, <<"s">>, [1, 2.0]}, 9}].
+
+lit_hamts() ->
+    Fill = [{{fill, I}, I} || I <- lists:seq(1, 40)],
+    Present = lit_hamt_present(),
+    FromList = maps:from_list(Fill ++ Present),
+    Puts = lists:foldl(fun({K, V}, M) -> M#{K => V} end, #{}, Fill ++ Present),
+    Grown = lists:foldl(fun({K, V}, M) -> M#{K => V} end, FromList,
+                        [{{extra, I}, I} || I <- lists:seq(1, 20)]),
+    Shrunk = lists:foldl(fun(I, M) -> maps:remove({extra, I}, M) end, Grown,
+                         lists:seq(1, 20)),
+    [{from_list, FromList}, {puts, Puts}, {grown_then_shrunk, Shrunk}].
+
+literal_keys_in_hamt() ->
+    lists:foreach(
+      fun({Name, H}) ->
+              io:format("LH ~w size=~w present=~w~n",
+                        [Name, map_size(H), lit_present(H)]),
+              io:format("LH ~w absent=~w~n", [Name, lit_absent(H)])
+      end, lit_hamts()).
+
+lit_present(H) ->
+    Sub = binary:part(<<"xxabcxx">>, 2, 3),
+    [maps:is_key({lit, 7}, H),
+     maps:get({1 bsl 70, <<"abc">>}, H, d),
+     case H of #{{1, 2.0} := V1} -> V1; _ -> none end,
+     maps:get(2.5, H),
+     maps:is_key(-0.0, H),
+     maps:get(-(1 bsl 70), H, d),
+     erlang:map_get({a, {b, {c, [d | e]}}}, H),
+     maps:get(Sub, H, d),
+     maps:is_key({lit, <<"s">>, [1, 2.0]}, H),
+     case H of #{{lit, 7} := A, {1, 2.0} := B} -> {A, B}; _ -> none end,
+     case H of #{{lit, 7} := _, {lit, 8} := _} -> both; _ -> missing end].
+
+lit_absent(H) ->
+    [maps:is_key({lit, 8}, H),
+     maps:get({1 bsl 71, <<"abc">>}, H, d),
+     maps:is_key({1, 2}, H),
+     maps:is_key(2.5000001, H),
+     maps:is_key(0.0, H),
+     maps:is_key(2, H),
+     maps:is_key(-(1 bsl 71), H),
+     maps:is_key({a, {b, {c, [d | f]}}}, H),
+     maps:is_key({a, {b, {c, [d]}}}, H),
+     case H of #{{lit, 9} := _} -> yes; _ -> no end,
+     try maps:get({lit, 10}, H) catch error:{badkey, K} -> {badkey, K} end].
 
 %% ---------------------------------------- slot-exit and reduction loops
 
