@@ -319,6 +319,36 @@ fn incompatible_reachable_frame_join_is_not_pruned() {
     ));
 }
 
+/// The `badmatch` terminal a rejected join lands on, when it is the shared
+/// X-only failure block OTP emits: a label, then optional line markers, then a
+/// `badmatch` of an X register or a literal.
+fn shared_x_only_failure_terminal<'a>(
+    lowered: &'a dreamvm_ir::DreamModule,
+    function: &dreamvm_ir::FunctionIr,
+    target: &dreamvm_ir::InstructionOffset,
+) -> Option<&'a Instruction> {
+    let range = lowered.function_instruction_range(function)?;
+    if !range.contains(&target.index()) {
+        return None;
+    }
+    let mut terminal = lowered.instructions[target.index()..range.end].iter();
+    if !matches!(terminal.next(), Some(Instruction::Label { .. })) {
+        return None;
+    }
+    let raiser = terminal.find(|instruction| {
+        !matches!(
+            instruction,
+            Instruction::Label { .. } | Instruction::Line { .. }
+        )
+    })?;
+    match raiser {
+        Instruction::Badmatch {
+            src: Operand::Literal(_) | Operand::Register(Register::X(_)),
+        } => Some(raiser),
+        _ => None,
+    }
+}
+
 #[test]
 fn lowered_real_fixture_functions_have_supported_facts_or_exact_terminal_rejection() {
     let mut analyzed_modules = 0usize;
@@ -327,7 +357,7 @@ fn lowered_real_fixture_functions_have_supported_facts_or_exact_terminal_rejecti
     let mut unresolved_tail_calls = Vec::new();
     let mut unresolved_bs_match = Vec::new();
     let mut proven_catch_end_sites = 0usize;
-    let mut shared_terminal_rejection_seen = false;
+    let mut shared_terminal_rejections: Vec<String> = Vec::new();
 
     for &name in dreamvm_test_fixtures::list_fixtures() {
         let module = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
@@ -409,38 +439,25 @@ fn lowered_real_fixture_functions_have_supported_facts_or_exact_terminal_rejecti
                     }
                 }
                 Err(error) => {
-                    if name == "native_spawn_contract"
-                        && lowered.atom(function.name).unwrap().as_str() == "native_graph_contract"
-                        && function.arity == 1
-                        && let dreamvm_ir::AnalysisError::IncompatibleJoin { target } = &error
+                    if let dreamvm_ir::AnalysisError::IncompatibleJoin { target } = &error
+                        && let Some(terminal) =
+                            shared_x_only_failure_terminal(&lowered, function, target)
                     {
                         // This optional compiler analysis requires one exact
                         // frame at each instruction. OTP shares an X-only
                         // failure terminal after paths with different trims.
                         // Ordinary bytecode execution owns its runtime frame;
                         // accepting partial compiler facts would lose that law.
-                        assert!(!shared_terminal_rejection_seen);
-                        let range = lowered.function_instruction_range(function).unwrap();
-                        assert!(range.contains(&target.index()));
-                        let mut terminal = lowered.instructions[target.index()..range.end].iter();
-                        assert!(matches!(terminal.next(), Some(Instruction::Label { .. })));
-                        let raiser = terminal.find(|instruction| {
-                            !matches!(
-                                instruction,
-                                Instruction::Label { .. } | Instruction::Line { .. }
-                            )
-                        });
-                        let Some(Instruction::Badmatch {
-                            src: Operand::Literal(value),
-                        }) = raiser
-                        else {
-                            panic!("expected the shared literal badmatch terminal: {raiser:?}");
-                        };
-                        let dreamvm_ir::ModuleValue::Atom(atom) = value.as_ref() else {
-                            panic!("shared badmatch must preserve its atom literal");
-                        };
-                        assert_eq!(lowered.atom(*atom).unwrap().as_str(), "false");
-                        shared_terminal_rejection_seen = true;
+                        // The rejection is exact: the join target must be the
+                        // label of a `badmatch` that reads only an X register
+                        // or a literal, and the function is named in the
+                        // expected list below, so a new shape fails loudly.
+                        let _ = terminal;
+                        shared_terminal_rejections.push(format!(
+                            "{name}:{}/{}",
+                            lowered.atom(function.name).unwrap().as_str(),
+                            function.arity
+                        ));
                         continue;
                     }
                     let instruction_offset = match &error {
@@ -480,9 +497,15 @@ fn lowered_real_fixture_functions_have_supported_facts_or_exact_terminal_rejecti
         analyzed_functions >= 300,
         "function coverage is unexpectedly small"
     );
-    assert!(
-        shared_terminal_rejection_seen,
-        "path-qualified terminal support changed; update its explicit analysis contract"
+    shared_terminal_rejections.sort();
+    assert_eq!(
+        shared_terminal_rejections,
+        [
+            "classic_descriptor_lifecycle:caller_exit/0",
+            "classic_descriptor_lifecycle:header/0",
+            "native_spawn_contract:native_graph_contract/1",
+        ],
+        "shared X-only failure terminals changed; update the analysis contract"
     );
     assert!(
         failures.is_empty(),
