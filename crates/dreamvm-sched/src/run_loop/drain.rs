@@ -1830,6 +1830,9 @@ impl Scheduler {
     }
 
     fn service_selected_parked_system_tasks(&mut self, pid: &DreamPid) -> bool {
+        if self.kernel.with_beam_task(pid, |task| matches!(task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()), Some(crate::run_loop::PendingGc::PostDispatch(_)))).unwrap_or(false) {
+            return false;
+        }
         let pending_gc = self
             .kernel
             .with_resident(pid, dreamvm_process::Process::has_pending_system_gc)

@@ -2597,6 +2597,21 @@ impl ProcessKernel {
         port_table: &mut dreamvm_port::PortTable,
     ) -> Result<Option<ParkedBeamGcOutcome>, TasklessGcBlock> {
         use crate::run_loop::{PendingGc, PendingSystemTaskGc, PendingSystemTaskGcPhase as Phase};
+        if self
+            .with_beam_task(pid, |task| {
+                matches!(
+                    task.pending_post_dispatch_gc
+                        .as_ref()
+                        .and_then(|seat| seat[0].as_ref()),
+                    Some(PendingGc::PostDispatch(_))
+                )
+            })
+            .unwrap_or(false)
+        {
+            // The original running collector owns this purpose. A later remote
+            // request stays in its deferred Process cohort until it settles.
+            return Ok(None);
+        }
         let vm = self.vm_registries.clone();
         // Allocate the original continuation seat before admitting any edge.
         if !self
@@ -2725,23 +2740,39 @@ impl ProcessKernel {
                 })
                 .flatten();
             if let Some((reductions, kill, retired)) = terminal {
-                match self.complete_parked_selected_system_gc(pid)? {
+                let mut first = match self.complete_parked_selected_system_gc(pid)? {
                     SelectedSystemTaskService::Retry => return Ok(None),
-                    SelectedSystemTaskService::Contained(incident) => {
-                        return Ok(Some((reductions, kill, Some(incident))));
-                    }
-                    SelectedSystemTaskService::Completed => {}
+                    SelectedSystemTaskService::Contained(incident) => Some(incident),
+                    SelectedSystemTaskService::Completed => None,
+                };
+                // The move-only seat leaves the lexical BEAM loan before any
+                // frozen tracer State or callback source can retire.
+                let mut seat = self
+                    .with_beam_task_mut(pid, |task| task.pending_post_dispatch_gc.take())
+                    .flatten();
+                if let Some(trace) = seat
+                    .as_mut()
+                    .and_then(|seat| seat[0].as_mut())
+                    .and_then(PendingGc::trace_mut)
+                    .and_then(Option::take)
+                {
+                    retain_first_panic(trace.retire(), &mut first);
                 }
-                let _ = self.with_beam_task_mut(pid, |task| {
-                    task.pending_post_dispatch_gc.take();
-                });
-                let incident = retired.then(|| {
-                    std::panic::catch_unwind(|| {
-                        panic!("selected parked collection retired a contained destructor panic")
-                    })
-                    .unwrap_err()
-                });
-                return Ok(Some((reductions, kill, incident)));
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(seat))),
+                    &mut first,
+                );
+                if retired {
+                    retain_first_panic(
+                        std::panic::catch_unwind(|| {
+                            panic!(
+                                "selected parked collection retired a contained destructor panic"
+                            )
+                        }),
+                        &mut first,
+                    );
+                }
+                return Ok(Some((reductions, kill, first)));
             }
             let accounting = Arc::clone(&self.gc_accounting);
             let (state, residents, absence) = self.split_resident_gc_owner(pid)?;
@@ -2773,6 +2804,9 @@ impl ProcessKernel {
                         Phase::Max(deferred) if deferred.admission.kill => {
                             drop(deferred);
                             resident.process_mut().take_gc_request();
+                            resident.process_mut().transition_to_exiting(
+                                dreamvm_process::ExitStatusReason { is_normal: false },
+                            );
                             pending.phase = Some(Phase::Refused);
                             task.pending_post_dispatch_gc = Some(seat);
                             return Some(None);
