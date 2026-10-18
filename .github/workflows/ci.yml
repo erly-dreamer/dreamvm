@@ -219,8 +219,8 @@ jobs:
             execution_word::region_set::storage::tests::imported_build::fused_tuple_update_charges_only_new_binary_descriptors
             execution_word::region_set::storage::tests::imported_build::activated_empty_map_import_reuses_its_exact_literal_alias
             execution_word::region_set::storage::tests::imported_build::activated_direct_literal_graph_appends_without_relocating_retained_roots
-            execution_word::region_set::storage::tests::retained_binary_range_preserves_captured_backing_and_checked_copy_policy
-            execution_word::region_set::storage::tests::retained_binary_range_keeps_small_native_source_until_plan_retirement
+            execution_word::region_set::storage::tests::basics::retained_binary_range_preserves_captured_backing_and_checked_copy_policy
+            execution_word::region_set::storage::tests::basics::retained_binary_range_keeps_small_native_source_until_plan_retirement
             execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_binary_relocation_and_fault_rollback_preserve_lease_authority
             execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_native_resource_binary_rollback_commit_and_drop_are_exact
             execution_word::region_set::storage::tests::b5_families::b5_miri_resource_grow_collect_and_receiver_loss_preserve_exact_arc
