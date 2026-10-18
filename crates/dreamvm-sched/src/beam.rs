@@ -753,6 +753,21 @@ impl std::error::Error for DirectSpawnError {}
 #[doc(hidden)]
 pub type SchedulerRunValue = dreamvm_term::OwnedTerm;
 
+/// A terminal outcome that prevents a scheduled entry from returning a value.
+///
+/// A node halt is distinct from an entry exception or node-termination reason.
+/// Runtime integrations may return its requested status to their host without
+/// terminating the embedding Rust process.
+#[derive(Debug, thiserror::Error)]
+pub enum SchedulerEntryError {
+    /// The entry or scheduler failed, retaining the original interpreter cause.
+    #[error(transparent)]
+    Interpreter(#[from] InterpError),
+    /// The node requested termination with this status.
+    #[error("node halt requested with status {0}")]
+    HaltRequested(i32),
+}
+
 /// Heap-independent reason surfaced after one scheduler-owned process close.
 ///
 /// Process-internal [`ExitReason`] uses a resident root for arbitrary selected

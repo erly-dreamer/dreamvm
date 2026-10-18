@@ -730,7 +730,7 @@ pub(super) async fn drive_scheduler_until_signal(
 ///   `ExitCode::from(u8)` in the caller).
 /// - `-1` (reboot sentinel): exit with code 1 so heart / systemd restarts
 ///   the node.
-pub(super) fn halt_code_for_exit(code: i32) -> u8 {
+pub(crate) fn halt_code_for_exit(code: i32) -> u8 {
     if code < 0 {
         1 // reboot sentinel -> exit 1 (restart signal for heart/systemd)
     } else {

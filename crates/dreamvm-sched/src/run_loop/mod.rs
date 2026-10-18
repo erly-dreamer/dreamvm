@@ -12499,14 +12499,16 @@ impl Scheduler {
     ///
     /// # Errors
     ///
-    /// Returns the propagated `InterpError` unchanged when `entry_pid` itself
+    /// Returns [`crate::SchedulerEntryError::Interpreter`] with the original
+    /// `InterpError` when `entry_pid` itself
     /// raises an uncaught exception (`RunResult::Exception` for `entry_pid`).
     /// Returns `InterpError::Exception` wrapping an exit-class
     /// `{application_terminated, App, Reason}` term when the node goes down
     /// (a permanent/transient application's master died) while this call is
-    /// still driving. Returns `InterpError::Exception` wrapping the halt exit
-    /// code when `init:stop`/reboot is requested mid-drive
-    /// (`RunResult::HaltRequested`). Returns
+    /// still driving. Returns [`crate::SchedulerEntryError::HaltRequested`]
+    /// with the requested status when the node halts during the drive.
+    /// Node termination reasons remain interpreter exits, even when numeric.
+    /// Returns the wrapped
     /// `InterpError::UnsupportedInstruction { opcode: 0, name:
     /// "scheduler_drain_without_entry_exit" }` as a fail-fast sentinel if the
     /// run queue and pending timers both drain without `entry_pid` ever
@@ -12525,7 +12527,7 @@ impl Scheduler {
     pub fn run_entry(
         &mut self,
         entry_pid: &DreamPid,
-    ) -> Result<crate::SchedulerRunValue, InterpError> {
+    ) -> Result<crate::SchedulerRunValue, crate::SchedulerEntryError> {
         let _vm_global_guard = self.install_vm_globals();
         // A node-down verdict enqueues `exit(Master, shutdown)` to the remaining
         // masters. Keep draining so the teardown trees run, then
@@ -12564,7 +12566,7 @@ impl Scheduler {
                     // Node went down: surface it as an exit-class exception
                     // carrying the `{application_terminated, App, Reason}` term.
                     if let Some(reason) = node_termination {
-                        return Err(InterpError::OwnedExit { reason });
+                        return Err(InterpError::OwnedExit { reason }.into());
                     }
                     // The run queue and the timer wheel both drained without the
                     // entry ever exiting: a scheduler invariant violation. Fail
@@ -12572,7 +12574,8 @@ impl Scheduler {
                     return Err(InterpError::UnsupportedInstruction {
                         opcode: 0,
                         name: "scheduler_drain_without_entry_exit",
-                    });
+                    }
+                    .into());
                 }
                 RunResult::Exited(pid, crate::SchedulerExitReason::Normal, value)
                     if &pid == entry_pid =>
@@ -12614,7 +12617,7 @@ impl Scheduler {
                     continue;
                 }
                 RunResult::Exception(pid, err) if &pid == entry_pid => {
-                    return Err(err);
+                    return Err(err.into());
                 }
                 // Worker exception: silently consume and keep driving.
                 //
@@ -12665,10 +12668,7 @@ impl Scheduler {
                         self.begin_vm_shutdown();
                     }
 
-                    return Err(InterpError::OwnedExit {
-                        reason: OwnedTerm::portable_small(i64::from(code))
-                            .expect("an i32 halt code belongs to the portable small domain"),
-                    });
+                    return Err(crate::SchedulerEntryError::HaltRequested(code));
                 }
             }
         }

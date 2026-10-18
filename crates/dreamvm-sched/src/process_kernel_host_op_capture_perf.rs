@@ -137,7 +137,7 @@ fn run_fixture(
         );
     }
     let value = scheduler.run_entry(&pid).unwrap_or_else(|error| match error {
-        dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+        crate::SchedulerEntryError::Interpreter(dreamvm_interp::InterpError::OwnedUncaughtException(exception)) => {
             if diagnostic.enabled {
                 eprintln!("diagnostic owner={} fixture={module}:{function} round={round:?} failed snapshot={}",
                     diagnostic.owner, scheduler.render_process_snapshot());

@@ -2681,6 +2681,9 @@ fn cmd_run(
             eprintln!("error: runtime clock initialization failed: {error}");
             ExitCode::from(EXIT_INTERNAL)
         }
+        Err(dreamvm::VmError::HaltRequested(code)) => {
+            ExitCode::from(daemon_cmd::halt_code_for_exit(code))
+        }
         Err(dreamvm::VmError::SchedulerError(msg)) => {
             eprintln!("error: scheduler fault: {msg}");
             ExitCode::from(EXIT_INTERNAL)

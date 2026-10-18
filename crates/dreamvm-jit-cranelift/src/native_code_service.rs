@@ -5423,7 +5423,10 @@ mod tests {
             };
             assert_eq!(did_refuse, refused, "exact allocation boundary reached");
             let result = result.unwrap_or_else(|error| {
-                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error {
+                if let dreamvm_sched::SchedulerEntryError::Interpreter(
+                    dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                ) = error
+                {
                     let (_, _, reason, stack) = exception.into_parts();
                     panic!(
                         "{function_name}, native={native}: {:?}, {:?}",

@@ -132,7 +132,7 @@ fn compile_erl(erlc: &Path, dir: &Path, name: &str, src: &str) {
 /// `run_entry` driver (so `timer:sleep` / `receive ... after` park correctly).
 /// Returns `(value, node_terminated)`.
 ///
-/// Node termination is surfaced by `run_entry` as `InterpError::OwnedExit`.
+/// Node termination is surfaced by `run_entry` as a wrapped `InterpError::OwnedExit`.
 /// The selected terminal retains the actual reason owner. These probes use
 /// the terminal kind to distinguish node shutdown from an authored result;
 /// any other interpreter failure remains a probe failure.
@@ -142,7 +142,9 @@ fn drive_entry_node_aware(
 ) -> (dreamvm::VmRunValue, bool) {
     match sched.run_entry(entry) {
         Ok(value) => (value, false),
-        Err(InterpError::OwnedExit { .. }) => (dreamvm::OwnedTerm::portable_nil(), true),
+        Err(dreamvm_sched::SchedulerEntryError::Interpreter(InterpError::OwnedExit { .. })) => {
+            (dreamvm::OwnedTerm::portable_nil(), true)
+        }
         Err(other) => panic!("scheduler driver error: {other:?}"),
     }
 }

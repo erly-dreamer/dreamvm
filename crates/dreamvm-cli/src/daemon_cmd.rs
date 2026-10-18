@@ -172,10 +172,10 @@ use resources::{
     configured_atom_table, extract_atom_table_size, resolve_scheduler_counts,
     resolved_async_threads,
 };
+pub(crate) use serve::halt_code_for_exit;
 use serve::{
-    drive_scheduler_until_signal, forced_scheduler_stop_requested, halt_code_for_exit,
-    pump_scheduler_until_tracked, run_until_signal, service_inbound_listener,
-    settle_cli_observed_halt,
+    drive_scheduler_until_signal, forced_scheduler_stop_requested, pump_scheduler_until_tracked,
+    run_until_signal, service_inbound_listener, settle_cli_observed_halt,
 };
 #[cfg(test)]
 use shim::run_flag_to_mfa;

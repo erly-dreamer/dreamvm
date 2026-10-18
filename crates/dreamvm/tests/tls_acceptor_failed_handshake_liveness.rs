@@ -188,7 +188,9 @@ fn tls_acceptor_survives_failed_handshake() {
 
         let result = match sched.run_entry(&entry) {
             Ok(_value) => Ok(()),
-            Err(dreamvm_interp::InterpError::OwnedUncaughtException(exception)) => {
+            Err(dreamvm_sched::SchedulerEntryError::Interpreter(
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+            )) => {
                 let (class, _, reason, stacktrace) = exception.into_parts();
                 Err(format!(
                     "{class:?}: reason={:?}, stacktrace={:?}",

@@ -60,6 +60,21 @@ fn standalone_nonzero_halt_matches_otp() {
 
 #[test]
 fn standalone_integer_process_exit_is_not_a_halt_status() {
+    let otp = support::otp_root().expect("pinned OTP is required for exit status");
+    let fixture = dreamvm_test_fixtures::fixture_path("standalone_entry_status");
+    let code = support::tempdir("standalone-exit");
+    std::fs::copy(&fixture, code.join("standalone_entry_status.beam"))
+        .expect("stage only the original entry fixture");
+    let mut stock = Command::new(otp.join("bin/erl"));
+    stock
+        .args(["-noshell", "-pa"])
+        .arg(&*code)
+        .args(["-s", "standalone_entry_status", "integer_exit"])
+        .current_dir(&*code);
+    let stock = support::run_bounded(stock, Duration::from_secs(10));
+    assert!(!stock.timed_out, "{}", stock.combined());
+    assert_eq!(stock.code(), 1, "{}", stock.combined());
+
     let mut command = Command::new(env!("CARGO_BIN_EXE_dreamvm"));
     command
         .arg("run")
@@ -71,6 +86,10 @@ fn standalone_integer_process_exit_is_not_a_halt_status() {
         .env("RUST_LOG", "off");
     let result = support::run_bounded(command, Duration::from_secs(10));
     assert!(!result.timed_out, "{}", result.combined());
-    assert_eq!(result.code(), 1, "ordinary exit must remain an exception");
+    assert_eq!(
+        result.code(),
+        stock.code(),
+        "ordinary exit must remain an exception"
+    );
     assert!(!result.stderr.is_empty());
 }

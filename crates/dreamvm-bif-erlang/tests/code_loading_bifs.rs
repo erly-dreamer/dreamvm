@@ -92,7 +92,7 @@ fn persistent_owned_unary(
     scheduler: &mut dreamvm_sched::Scheduler,
     function: &str,
     value: dreamvm_term::OwnedTerm,
-) -> Result<dreamvm_term::OwnedTerm, dreamvm_sched::InterpError> {
+) -> Result<dreamvm_term::OwnedTerm, dreamvm_sched::SchedulerEntryError> {
     let apply = scheduler.atom_table().intern("apply_one").unwrap();
     let name = scheduler.atom_table().intern("fun_call_test").unwrap();
     let module = scheduler.acquire_current_dispatch_module(&name).unwrap();
@@ -238,8 +238,9 @@ fn has_prepared_code_on_load_badarg_on_a_non_reference() {
 fn has_prepared_code_on_load_badarg_on_an_unknown_reference() {
     let mut scheduler = persistent_scheduler();
     let reference = persistent_call(&mut scheduler, "make_ref", &[]);
-    let Err(dreamvm_sched::InterpError::OwnedUncaughtException(exception)) =
-        persistent_owned_unary(&mut scheduler, "has_prepared_code_on_load", reference)
+    let Err(dreamvm_sched::SchedulerEntryError::Interpreter(
+        dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+    )) = persistent_owned_unary(&mut scheduler, "has_prepared_code_on_load", reference)
     else {
         panic!("unknown same-VM reference must raise badarg");
     };

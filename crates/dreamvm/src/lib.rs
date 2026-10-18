@@ -235,6 +235,12 @@ pub enum VmError {
     #[error("scheduler error: {0}")]
     SchedulerError(String),
 
+    /// The running node requested termination with this status.
+    ///
+    /// The embedding host remains alive and decides how to handle the request.
+    #[error("node halt requested with status {0}")]
+    HaltRequested(i32),
+
     /// The atom table reached its configured limit or rejected an atom name.
     #[error("atom table error: {0}")]
     AtomTableError(#[from] dreamvm_atom_table::AtomTableError),
@@ -266,6 +272,7 @@ enum EntryThreadError {
         arity: u32,
     },
     Scheduler(String),
+    HaltRequested(i32),
     Atom(dreamvm_atom_table::AtomTableError),
     Activation(dreamvm_sched::PortableModuleBatchActivationError),
     Clock(dreamvm_bif_erlang::vm_registries::ClockError),
@@ -299,6 +306,7 @@ impl EntryThreadError {
                 arity,
             },
             VmError::SchedulerError(error) => Self::Scheduler(error),
+            VmError::HaltRequested(code) => Self::HaltRequested(code),
             VmError::AtomTableError(error) => Self::Atom(error),
             VmError::ModuleActivation(error) => Self::Activation(error),
             VmError::DirectSpawn(error) => Self::Spawn(error),
@@ -324,6 +332,7 @@ impl EntryThreadError {
                 arity,
             },
             Self::Scheduler(error) => VmError::SchedulerError(error),
+            Self::HaltRequested(code) => VmError::HaltRequested(code),
             Self::Atom(error) => VmError::AtomTableError(error),
             Self::Activation(error) => VmError::ModuleActivation(error),
             Self::Spawn(error) => VmError::DirectSpawn(error),
@@ -1241,16 +1250,25 @@ impl Vm {
             )?
         };
 
-        scheduler.run_entry(&entry_pid).map_err(|e| match e {
-            dreamvm_interp::InterpError::FunctionNotFound { .. } => VmError::UnknownFunction {
-                module: module.to_string(),
-                function: function.to_string(),
-                arity,
-            },
+        scheduler
+            .run_entry(&entry_pid)
+            .map_err(|error| match error {
+                dreamvm_sched::SchedulerEntryError::HaltRequested(code) => {
+                    VmError::HaltRequested(code)
+                }
+                dreamvm_sched::SchedulerEntryError::Interpreter(e) => match e {
+                    dreamvm_interp::InterpError::FunctionNotFound { .. } => {
+                        VmError::UnknownFunction {
+                            module: module.to_string(),
+                            function: function.to_string(),
+                            arity,
+                        }
+                    }
 
-            dreamvm_interp::InterpError::OwnedUncaughtException(_) => VmError::from(e),
-            other => VmError::SchedulerError(other.to_string()),
-        })
+                    dreamvm_interp::InterpError::OwnedUncaughtException(_) => VmError::from(e),
+                    other => VmError::SchedulerError(other.to_string()),
+                },
+            })
     }
 
     /// Build a scheduler seeded with this VM's boot state for persistent use.

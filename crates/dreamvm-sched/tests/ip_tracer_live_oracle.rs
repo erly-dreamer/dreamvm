@@ -102,7 +102,9 @@ fn send_trace_streams_to_ip_tracer_client() {
     let result = scheduler
         .run_entry(&opener)
         .unwrap_or_else(|error| match error {
-            dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+            dreamvm_sched::SchedulerEntryError::Interpreter(
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+            ) => {
                 let (class, _, reason, stacktrace) = exception.into_parts();
                 panic!(
                     "real open_port and owner transfer raises {class:?}: {}, stacktrace: {}",
@@ -146,7 +148,9 @@ fn send_trace_streams_to_ip_tracer_client() {
         match scheduler.run_one() {
             RunResult::Exception(pid, error) if pid == worker => {
                 let detail = match &error {
-                    dreamvm_interp::InterpError::OwnedUncaughtException(exception) => format!(
+                    dreamvm_sched::SchedulerEntryError::Interpreter(
+                        dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                    ) => format!(
                         "reason={} stack={}",
                         owned_shape(exception.reason()),
                         owned_shape(exception.stacktrace())
