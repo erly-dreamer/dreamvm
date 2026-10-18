@@ -24,6 +24,7 @@ dreamvm-native-code = { path = "../dreamvm-native-code" }
 dreamvm-native-statepoint = { path = "../dreamvm-native-statepoint" }
 dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-loader = { path = "../dreamvm-loader" }
+dreamvm-atom-table = { path = "../dreamvm-atom-table", optional = true }
 # CaughtDispatch guard around the JIT finalize catch_unwind (P6 contract: a
 # synchronous catch_unwind site -- the daemon panic hook stays quiet for a
 # panic the JIT is about to convert to a typed error + interpreter fall-back).
@@ -81,7 +82,7 @@ default = ["execution-word-jit"]
 # Default-candidate qualification remains pending under the owning ADR.
 execution-word-jit = []
 # Private complete-consumer workload for nested external native callers.
-nested-native-callers-consumer = ["execution-word-jit"]
+nested-native-callers-consumer = ["execution-word-jit", "dep:dreamvm-atom-table"]
 # ADR 0057: a source-derived scalar loop around one BIF-owned prepared effect.
 # This direct owning-crate experiment does not alter the default composition.
 prepared-effect-loop-jit = [

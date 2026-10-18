@@ -20,6 +20,8 @@ mod prepared_effect_loop;
 
 #[cfg(feature = "nested-native-callers-consumer")]
 mod nested_native_callers_consumer;
+#[cfg(feature = "nested-native-callers-consumer")]
+pub use nested_native_callers_consumer::run_nested_native_callers_benchmark as nested_native_callers_benchmark;
 #[cfg(test)]
 pub(super) mod deep_external_observation;
 

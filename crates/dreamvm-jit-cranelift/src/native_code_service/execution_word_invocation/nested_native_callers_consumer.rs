@@ -108,9 +108,14 @@ pub fn run_nested_native_callers_benchmark(
             }
         }
         assert!(finished, "nested fixture exceeded scheduler turn bound");
-        assert!(scheduler.kernel.resident_pid(&pid).is_none());
-        assert!(!scheduler.kernel.contains_resident(&pid));
+        assert!(!scheduler.has_task(&pid));
+        assert!(!scheduler.is_alive(&pid));
     }
+    assert_eq!(
+        scheduler.process_count(),
+        0,
+        "all nested driver tasks retired"
+    );
     let elapsed_ns = started.elapsed().as_nanos();
 
     let service = provider.upgrade().expect("original live service");
@@ -151,7 +156,7 @@ fn production_plan(bif_table: &BifTable) -> Arc<VmNativeTextPlan> {
         .abi_fingerprint()
         .expect("BIF inventory has a dense ABI");
     let runtime = RuntimeIdentity {
-        otp_release: "28".to_owned(),
+        otp_release: "29.0.5".to_owned(),
         runtime_profile: "p3-production-test".to_owned(),
         runtime_archives: BTreeMap::new(),
         features: BTreeSet::new(),
@@ -161,7 +166,7 @@ fn production_plan(bif_table: &BifTable) -> Arc<VmNativeTextPlan> {
     };
     Arc::new(
         VmNativeTextPlanExpectation::new(runtime.clone(), BTreeSet::new())
-            .bind_runtime("28", "p3-production-test", BTreeMap::new())
+            .bind_runtime("29.0.5", "p3-production-test", BTreeMap::new())
             .finalize(BTreeSet::new(), runtime.helper_abi, runtime.bif_abi)
             .expect("exact runtime produces the native-text plan"),
     )
