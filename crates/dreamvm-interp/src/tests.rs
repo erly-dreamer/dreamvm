@@ -3873,7 +3873,12 @@ fn stateless_prebody_keeps_the_original_packet_and_paid_entry() {
             process.fcalls = 0;
             process.park_stateless_bif_prebody(request).unwrap();
             assert_eq!(process.x_regs, bank);
-            let original_owner = process.dispatch_module.as_ref().unwrap().shared();
+            let original_owner = process
+                .dispatch_module
+                .as_ref()
+                .unwrap()
+                .catch_owner()
+                .execution_owner();
             let foreign = minimal_module(vec![Instruction::Return]);
             let foreign_owner = ExecutionModuleOwner::activated(foreign);
             assert!(process.take_stateless_bif_prebody(&foreign_owner).is_err());
