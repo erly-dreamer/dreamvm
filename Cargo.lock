@@ -2164,6 +2164,7 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-fiber",
+ "dreamvm-gc",
  "dreamvm-host-runtime",
  "dreamvm-ir",
  "dreamvm-loader",

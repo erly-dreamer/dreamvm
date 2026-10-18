@@ -24,8 +24,8 @@ use erly_erldist::AltactTarget;
 use erly_erldist::{
     PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure, PreparedDistSendFailureKind,
     PreparedDistSendTarget, PreparedDistSpawnReply, PreparedDistSpawnReplyFailure,
-    PreparedDistSpawnRequest, PreparedDistSpawnRequestFailure, PreparedDistSpawnRequestFailureKind,
-    PreparedFrameCommitFailure,
+    PreparedDistSpawnReplyFailureKind, PreparedDistSpawnRequest, PreparedDistSpawnRequestFailure,
+    PreparedDistSpawnRequestFailureKind, PreparedFrameCommitFailure,
 };
 use erly_erldist_tokio::{DFlag, DFlags, DistEvent, DistMessage, MonitorTarget};
 use erly_etf::Term as EtfTerm;
