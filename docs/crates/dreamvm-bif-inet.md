@@ -85,9 +85,11 @@ to their existing writer without inventing a CONNECT result. A writer which
 has not attempted I/O retains no descriptor snapshot merely because its role
 parked it. Real socket laws keep the writer half borrowed through CONNECT and
 replace an unattempted writer's donor before resuming it. These primitives
-are not yet nominated by canonical OPEN/CONNECT: original token admission,
-shared driver-alarm set/cancel and owned versus prebound timeout cleanup
-remain unfinished in the same bank.
+serve raw CONNECT on an installed canonical TCP backing. Canonical OPEN
+still uses its original setup owner; there is no inactive alternative OPEN
+promotion recipe. Shared driver-alarm set/cancel and owned versus prebound
+timeout cleanup remain incomplete in the same bank. The real old-output-ready
+CONNECT arm still times out instead of returning pinned OTP's logical ok.
 
 
 Canonical classic weak publication borrows the already reserved empty slot.
@@ -2175,8 +2177,12 @@ completion and Drop cannot debit a replacement cohort or retire its selection
 and notices. Post-mutex preflight uses that same loan, so an old waiter cannot
 consume the replacement cohort's delayed terminal error. Empty-output notices retire once; a deferred shutdown remains in
 its original history, as tcp_clear_output does not execute tcp_shutdown_async.
-This checkpoint prepares that disposition but does not yet join the original
-CONNECT timeout or result-publication activation frontier.
+The original CONNECT completion retains this disposition through its existing
+result FIFO. Callback-time withdrawal affects the then-current event; the
+parked writer returns only when original publication settles and contained
+retirement applies its disposition. The old-output-ready CONNECT differential
+remains red, so these custody joins do not qualify the complete timeout and
+current-role protocol.
 
 Successful raw TCP SETOPTS returns its original final callback trigger to the
 Home owner. Buffered delivery and a physical input attempt remain distinct;
