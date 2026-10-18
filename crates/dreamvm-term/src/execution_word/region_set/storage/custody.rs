@@ -1,0 +1,326 @@
+//! Pin custody shared by resumable sessions across a whole-owner thread move.
+//!
+//! Each session is one generic type over [`PinCustody`]. The seated form holds
+//! thread-bound resident pins and may run. The detached form holds the same
+//! pins as inert receipts and rejoins only its original owner publication.
+
+#![forbid(unsafe_code)]
+
+use super::*;
+
+/// Which side of a whole-owner thread move a resumable session is on.
+///
+/// `Seated` progress holds thread-bound resident pins and may run.
+/// `Detached` progress holds the same pins as inert receipts: it is `Send`,
+/// exposes no projection, and rejoins only its original owner publication.
+#[doc(hidden)]
+pub trait PinCustody: Sized {
+    /// The pin representation held on this side of the move.
+    type Pin;
+    /// The opposite side of the move.
+    type Other: PinCustody<Other = Self>;
+
+    /// Cross one pin to the opposite side without validating it.
+    fn cross_pin(pin: Self::Pin) -> <Self::Other as PinCustody>::Pin;
+
+    /// Revalidate one pin against its original owner publication.
+    fn validate_pin(
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+        pin: &Self::Pin,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection>;
+}
+
+/// Progress that holds thread-bound resident pins and may run.
+#[doc(hidden)]
+pub enum Seated {}
+
+/// Progress that holds inert pin receipts and may only be moved.
+#[doc(hidden)]
+pub enum Detached {}
+
+impl PinCustody for Seated {
+    type Pin = RegionSetPinnedTerm;
+    type Other = Detached;
+
+    fn cross_pin(pin: RegionSetPinnedTerm) -> RegionSetPinnedTermTransfer {
+        let RegionSetPinnedTerm {
+            stamp,
+            word,
+            _thread_bound: _,
+        } = pin;
+        RegionSetPinnedTermTransfer { stamp, word }
+    }
+
+    fn validate_pin(
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+        pin: &RegionSetPinnedTerm,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        owner
+            .validate_pin_transfer(lease, pin)
+            .map_err(RegionSetSemanticWorkspaceTransferRejection::Pin)
+    }
+}
+
+impl PinCustody for Detached {
+    type Pin = RegionSetPinnedTermTransfer;
+    type Other = Seated;
+
+    fn cross_pin(pin: RegionSetPinnedTermTransfer) -> RegionSetPinnedTerm {
+        let RegionSetPinnedTermTransfer { stamp, word } = pin;
+        RegionSetPinnedTerm {
+            stamp,
+            word,
+            _thread_bound: PhantomData,
+        }
+    }
+
+    fn validate_pin(
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+        pin: &RegionSetPinnedTermTransfer,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        let pin = RegionSetPinnedTerm {
+            stamp: pin.stamp.clone(),
+            word: pin.word,
+            _thread_bound: PhantomData,
+        };
+        owner
+            .validate_pin_transfer(lease, &pin)
+            .map_err(RegionSetSemanticWorkspaceTransferRejection::Pin)
+    }
+}
+
+impl<C: PinCustody> PreparedGetMapElementsValue<C> {
+    pub(super) fn validate_custody(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        match self {
+            Self::Resident(pin) => C::validate_pin(owner, lease, pin),
+            Self::Imported(_) => Ok(()),
+        }
+    }
+
+    pub(super) fn into_custody(self) -> PreparedGetMapElementsValue<C::Other> {
+        match self {
+            Self::Resident(pin) => PreparedGetMapElementsValue::Resident(C::cross_pin(pin)),
+            Self::Imported(root) => PreparedGetMapElementsValue::Imported(root),
+        }
+    }
+}
+
+impl<C: PinCustody> PreparedGetMapElementsSelection<C> {
+    fn validate_custody(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        for value in &self.values {
+            value.validate_custody(owner, lease)?;
+        }
+        Ok(())
+    }
+
+    fn into_custody(
+        self,
+        mut values: Vec<PreparedGetMapElementsValue<C::Other>>,
+    ) -> PreparedGetMapElementsSelection<C::Other> {
+        let Self {
+            expected,
+            identity,
+            qualification,
+            matches,
+            values: original_values,
+        } = self;
+        for value in original_values {
+            values.push(value.into_custody());
+        }
+        PreparedGetMapElementsSelection {
+            expected,
+            identity,
+            qualification,
+            matches,
+            values,
+        }
+    }
+}
+
+impl<C: PinCustody> PreparedLexicalSemanticWorkspaceIn<C> {
+    pub(super) fn validate_custody(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        validate_semantic_transfer_identity(
+            owner,
+            lease,
+            self.operation.as_ref().map(|operation| &operation.identity),
+        )?;
+        let selection = self.get_map_elements.as_ref();
+        validate_semantic_transfer_identity(
+            owner,
+            lease,
+            selection.and_then(|s| s.identity.as_ref()),
+        )?;
+        if let Some(selection) = selection {
+            selection.validate_custody(owner, lease)?;
+        }
+        Ok(())
+    }
+
+    /// Validate, then admit empty storage for the destination side `D`.
+    pub(super) fn custody_storage<D: PinCustody>(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        PreparedLexicalSemanticWorkspaceStorage<D>,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.validate_custody(owner, lease)?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(
+                self.get_map_elements
+                    .as_ref()
+                    .map_or(0, |s| s.values.capacity()),
+            )
+            .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
+        Ok(PreparedLexicalSemanticWorkspaceStorage(values))
+    }
+
+    pub(super) fn into_custody(
+        self,
+        storage: PreparedLexicalSemanticWorkspaceStorage<C::Other>,
+    ) -> PreparedLexicalSemanticWorkspaceIn<C::Other> {
+        let PreparedLexicalSemanticWorkspaceStorage(values) = storage;
+        assert!(values.is_empty());
+        assert!(values.capacity() >= self.get_map_elements.as_ref().map_or(0, |s| s.values.len()));
+        let Self {
+            instruction_barrier,
+            operand_sequence,
+            operation,
+            map_membership,
+            pair_tasks,
+            pair_seen,
+            hash_tasks,
+            hash_seen,
+            hash_returned,
+            scalar_cursor,
+            pending_pair_capacity,
+            pending_hash_capacity,
+            get_map_elements,
+        } = self;
+        let get_map_elements = get_map_elements.map(|selection| selection.into_custody(values));
+        PreparedLexicalSemanticWorkspaceIn {
+            instruction_barrier,
+            operand_sequence,
+            operation,
+            map_membership,
+            pair_tasks,
+            pair_seen,
+            hash_tasks,
+            hash_seen,
+            hash_returned,
+            scalar_cursor,
+            pending_pair_capacity,
+            pending_hash_capacity,
+            get_map_elements,
+        }
+    }
+}
+
+impl PreparedLexicalSemanticWorkspace {
+    /// Admit all storage while the complete original interpreter stays intact.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_transfer_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        PreparedLexicalSemanticWorkspaceOwnerTransferStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.custody_storage(owner, lease)
+    }
+
+    /// Admit empty inverse buffers before withdrawing this unchanged source.
+    /// The storage stays on the source worker and owns no roots or owner receipt.
+    ///
+    /// # Errors
+    /// Returns allocation, publication, lease or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_rollback_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        PreparedLexicalSemanticWorkspaceOwnerRestoreStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.custody_storage(owner, lease)
+    }
+
+    /// Consume the unchanged source with its preadmitted storage.
+    /// This recovers no root or destination authority.
+    ///
+    /// # Panics
+    /// Panics if the supplied storage cannot hold this unchanged source.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_transfer(
+        self,
+        storage: PreparedLexicalSemanticWorkspaceOwnerTransferStorage,
+    ) -> PreparedLexicalSemanticWorkspaceTransfer {
+        self.into_custody(storage)
+    }
+}
+
+impl PreparedLexicalSemanticWorkspaceTransfer {
+    /// Admit all storage while the complete original interpreter stays intact.
+    ///
+    /// # Errors
+    /// Returns allocation, lease, publication or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_restore_storage(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        PreparedLexicalSemanticWorkspaceOwnerRestoreStorage,
+        RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.custody_storage(owner, lease)
+    }
+
+    /// Revalidate exact custody without allocating inverse buffers.
+    ///
+    /// # Errors
+    /// Returns publication, lease or pin refusal without consumption.
+    #[doc(hidden)]
+    pub fn validate_owner_restore(
+        &self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
+        self.validate_custody(owner, lease)
+    }
+
+    /// Consume the unchanged source with its preadmitted storage.
+    /// This recovers no root or destination authority.
+    ///
+    /// # Panics
+    /// Panics if the supplied storage cannot hold this unchanged source.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_restore(
+        self,
+        storage: PreparedLexicalSemanticWorkspaceOwnerRestoreStorage,
+    ) -> PreparedLexicalSemanticWorkspace {
+        self.into_custody(storage)
+    }
+}

@@ -31,6 +31,8 @@ mod binary_match;
 mod binary_match_range_evidence;
 use binary_match::{BinaryMatchLease, PreparedResidentBinaryMatchBacking};
 pub use binary_match::{RegionSetScalarBinaryMatch, ResidentBinaryMatchSource};
+mod custody;
+use custody::{Detached, PinCustody, Seated};
 mod direct_copy;
 pub use direct_copy::RegionSetGraphCopyCommitLoan;
 mod fragment_copy;
@@ -4179,7 +4181,8 @@ pub enum RegionSetNativeRecordFieldProjection {
 /// coordinates and restarts from the original holder coordinates at the same
 /// instruction pointer.
 #[doc(hidden)]
-pub struct PreparedLexicalSemanticWorkspace {
+#[must_use = "a resumable session must resume, transfer, or retire"]
+pub struct PreparedLexicalSemanticWorkspaceIn<C: PinCustody> {
     instruction_barrier: Option<(usize, PreparedLexicalSemanticPurpose)>,
     operand_sequence: Option<PreparedLexicalSemanticOperandSequence>,
     operation: Option<PreparedLexicalSemanticOperation>,
@@ -4199,104 +4202,33 @@ pub struct PreparedLexicalSemanticWorkspace {
     scalar_cursor: Option<PreparedLexicalSemanticScalarCursor>,
     pending_pair_capacity: Option<(usize, usize)>,
     pending_hash_capacity: Option<(usize, usize)>,
-    get_map_elements: Option<PreparedGetMapElementsSelectionState>,
+    get_map_elements: Option<PreparedGetMapElementsSelection<C>>,
 }
+
+#[doc(hidden)]
+pub type PreparedLexicalSemanticWorkspace = PreparedLexicalSemanticWorkspaceIn<Seated>;
 
 /// Allocation-only scratch for complete interpreter custody conversion.
 /// This buffer grants no projection, publication or owner identity authority.
 #[doc(hidden)]
 #[must_use = "prepared custody storage must convert its unchanged source or retire"]
-pub struct PreparedLexicalSemanticWorkspaceOwnerTransferStorage(
-    Vec<PreparedGetMapElementsValueTransfer>,
+pub struct PreparedLexicalSemanticWorkspaceStorage<D: PinCustody>(
+    Vec<PreparedGetMapElementsValue<D>>,
 );
 
-impl PreparedLexicalSemanticWorkspace {
-    /// Admit all storage while the complete original interpreter stays intact.
-    ///
-    /// # Errors
-    /// Returns allocation, lease, publication or pin refusal without consumption.
-    #[doc(hidden)]
-    pub fn prepare_owner_transfer_storage(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        PreparedLexicalSemanticWorkspaceOwnerTransferStorage,
-        RegionSetSemanticWorkspaceTransferRejection,
-    > {
-        self.transfer_storage(owner, lease)
-            .map(PreparedLexicalSemanticWorkspaceOwnerTransferStorage)
-    }
-
-    /// Consume the unchanged source with its preadmitted storage.
-    /// This recovers no root or destination authority.
-    ///
-    /// # Panics
-    /// Panics if the supplied storage cannot hold this unchanged source.
-    #[doc(hidden)]
-    pub fn into_prepared_owner_transfer(
-        self,
-        storage: PreparedLexicalSemanticWorkspaceOwnerTransferStorage,
-    ) -> PreparedLexicalSemanticWorkspaceTransfer {
-        assert!(
-            storage.0.capacity() >= self.get_map_elements.as_ref().map_or(0, |s| s.values.len())
-        );
-        self.into_prepared_transfer(storage.0)
-    }
-}
-
-/// Allocation-only scratch for complete interpreter custody conversion.
-/// This buffer grants no projection, publication or owner identity authority.
 #[doc(hidden)]
-#[must_use = "prepared custody storage must convert its unchanged source or retire"]
-pub struct PreparedLexicalSemanticWorkspaceOwnerRestoreStorage(
-    Vec<PreparedGetMapElementsValueSelection>,
-);
-
-impl PreparedLexicalSemanticWorkspaceTransfer {
-    /// Admit all storage while the complete original interpreter stays intact.
-    ///
-    /// # Errors
-    /// Returns allocation, lease, publication or pin refusal without consumption.
-    #[doc(hidden)]
-    pub fn prepare_owner_restore_storage(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        PreparedLexicalSemanticWorkspaceOwnerRestoreStorage,
-        RegionSetSemanticWorkspaceTransferRejection,
-    > {
-        self.transfer_storage(owner, lease)
-            .map(PreparedLexicalSemanticWorkspaceOwnerRestoreStorage)
-    }
-
-    /// Consume the unchanged source with its preadmitted storage.
-    /// This recovers no root or destination authority.
-    ///
-    /// # Panics
-    /// Panics if the supplied storage cannot hold this unchanged source.
-    #[doc(hidden)]
-    pub fn into_prepared_owner_restore(
-        self,
-        storage: PreparedLexicalSemanticWorkspaceOwnerRestoreStorage,
-    ) -> PreparedLexicalSemanticWorkspace {
-        assert!(
-            storage.0.capacity() >= self.get_map_elements.as_ref().map_or(0, |s| s.values.len())
-        );
-        self.into_prepared_transfer(storage.0)
-    }
-}
+pub type PreparedLexicalSemanticWorkspaceOwnerTransferStorage =
+    PreparedLexicalSemanticWorkspaceStorage<Detached>;
+#[doc(hidden)]
+pub type PreparedLexicalSemanticWorkspaceOwnerRestoreStorage =
+    PreparedLexicalSemanticWorkspaceStorage<Seated>;
 
 /// Allocation-only scratch for complete interpreter custody conversion.
 /// This buffer grants no projection, publication or owner identity authority.
 #[doc(hidden)]
 #[must_use = "prepared custody storage must convert its unchanged source or retire"]
 pub struct PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage(
-    CandidateSemanticTransferScratch<
-        PreparedGetMapElementsValueTransfer,
-        PreparedMapUpdateHybridScheduleTransfer,
-    >,
+    CandidateSemanticTransferScratch<Detached, PreparedMapUpdateHybridScheduleTransfer>,
 );
 
 impl PreparedMapUpdateCandidateSemanticWorkspace {
@@ -4341,10 +4273,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
 #[doc(hidden)]
 #[must_use = "prepared custody storage must convert its unchanged source or retire"]
 pub struct PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage(
-    CandidateSemanticTransferScratch<
-        PreparedGetMapElementsValueSelection,
-        PreparedMapUpdateHybridSchedule,
-    >,
+    CandidateSemanticTransferScratch<Seated, PreparedMapUpdateHybridSchedule>,
 );
 
 impl PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
@@ -4388,29 +4317,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
 /// Moving this carrier grants no root projection or destination authority.
 /// Rejoining checks the original owner publication before recovering pins.
 #[doc(hidden)]
-#[must_use = "semantic custody must restore or retire"]
-pub struct PreparedLexicalSemanticWorkspaceTransfer {
-    instruction_barrier: Option<(usize, PreparedLexicalSemanticPurpose)>,
-    operand_sequence: Option<PreparedLexicalSemanticOperandSequence>,
-    operation: Option<PreparedLexicalSemanticOperation>,
-    map_membership: Option<PreparedLexicalSemanticMapMembership>,
-    pair_tasks: Vec<PreparedLexicalSemanticPairTask>,
-    pair_seen: HashMap<
-        (
-            PreparedLexicalSemanticObjectLocus,
-            PreparedLexicalSemanticObjectLocus,
-            PreparedLexicalSemanticRelation,
-        ),
-        PreparedLexicalSemanticPairVisit,
-    >,
-    hash_tasks: Vec<PreparedLexicalSemanticHashTask>,
-    hash_seen: HashMap<PreparedLexicalSemanticObjectLocus, PreparedLexicalSemanticHashVisit>,
-    hash_returned: Option<u64>,
-    scalar_cursor: Option<PreparedLexicalSemanticScalarCursor>,
-    pending_pair_capacity: Option<(usize, usize)>,
-    pending_hash_capacity: Option<(usize, usize)>,
-    get_map_elements: Option<PreparedGetMapElementsSelectionTransfer>,
-}
+pub type PreparedLexicalSemanticWorkspaceTransfer = PreparedLexicalSemanticWorkspaceIn<Detached>;
 
 /// Why exact semantic custody could not be prepared or restored.
 #[doc(hidden)]
@@ -4424,19 +4331,6 @@ pub enum RegionSetSemanticWorkspaceTransferRejection {
     Root(RegionRootValidationRejection),
     /// A selected pin no longer matches its original owner publication.
     Pin(RegionSetPinnedTermTransferRejection),
-}
-
-struct PreparedGetMapElementsSelectionTransfer {
-    expected: usize,
-    identity: Option<RegionRootScanIdentity>,
-    qualification: Option<Arc<()>>,
-    matches: Vec<PreparedGetMapElementsMatchedValue>,
-    values: Vec<PreparedGetMapElementsValueTransfer>,
-}
-
-enum PreparedGetMapElementsValueTransfer {
-    Resident(RegionSetPinnedTermTransfer),
-    Imported(PersistentMapPairRoot),
 }
 
 const _: () = {
@@ -4460,284 +4354,24 @@ fn validate_semantic_transfer_identity(
     Ok(())
 }
 
-impl PreparedLexicalSemanticWorkspace {
-    fn transfer_storage(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<Vec<PreparedGetMapElementsValueTransfer>, RegionSetSemanticWorkspaceTransferRejection>
-    {
-        self.transfer_storage_for(owner, lease)
-    }
-
-    fn transfer_storage_for<V>(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<Vec<V>, RegionSetSemanticWorkspaceTransferRejection> {
-        self.validate_custody(owner, lease)?;
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(
-                self.get_map_elements
-                    .as_ref()
-                    .map_or(0, |s| s.values.capacity()),
-            )
-            .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
-        Ok(values)
-    }
-
-    fn validate_custody(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
-        validate_semantic_transfer_identity(
-            owner,
-            lease,
-            self.operation.as_ref().map(|operation| &operation.identity),
-        )?;
-        let selection = self.get_map_elements.as_ref();
-        validate_semantic_transfer_identity(
-            owner,
-            lease,
-            selection.and_then(|s| s.identity.as_ref()),
-        )?;
-        if let Some(selection) = selection {
-            for value in &selection.values {
-                if let PreparedGetMapElementsValueSelection::Resident(pin) = value {
-                    owner
-                        .validate_pin_transfer(lease, pin)
-                        .map_err(RegionSetSemanticWorkspaceTransferRejection::Pin)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn into_prepared_transfer(
-        self,
-        mut transferred_values: Vec<PreparedGetMapElementsValueTransfer>,
-    ) -> PreparedLexicalSemanticWorkspaceTransfer {
-        assert!(transferred_values.is_empty());
-        assert!(
-            transferred_values.capacity()
-                >= self.get_map_elements.as_ref().map_or(0, |s| s.values.len())
-        );
-        let Self {
-            instruction_barrier,
-            operand_sequence,
-            operation,
-            map_membership,
-            pair_tasks,
-            pair_seen,
-            hash_tasks,
-            hash_seen,
-            hash_returned,
-            scalar_cursor,
-            pending_pair_capacity,
-            pending_hash_capacity,
-            get_map_elements,
-        } = self;
-        let get_map_elements = get_map_elements.map(|selection| {
-            let PreparedGetMapElementsSelectionState {
-                expected,
-                identity,
-                qualification,
-                matches,
-                values,
-            } = selection;
-            for value in values {
-                transferred_values.push(match value {
-                    PreparedGetMapElementsValueSelection::Resident(pin) => {
-                        let RegionSetPinnedTerm {
-                            stamp,
-                            word,
-                            _thread_bound: _,
-                        } = pin;
-                        PreparedGetMapElementsValueTransfer::Resident(RegionSetPinnedTermTransfer {
-                            stamp,
-                            word,
-                        })
-                    }
-                    PreparedGetMapElementsValueSelection::Imported(root) => {
-                        PreparedGetMapElementsValueTransfer::Imported(root)
-                    }
-                });
-            }
-            PreparedGetMapElementsSelectionTransfer {
-                expected,
-                identity,
-                qualification,
-                matches,
-                values: transferred_values,
-            }
-        });
-        PreparedLexicalSemanticWorkspaceTransfer {
-            instruction_barrier,
-            operand_sequence,
-            operation,
-            map_membership,
-            pair_tasks,
-            pair_seen,
-            hash_tasks,
-            hash_seen,
-            hash_returned,
-            scalar_cursor,
-            pending_pair_capacity,
-            pending_hash_capacity,
-            get_map_elements,
-        }
-    }
-}
-
-impl PreparedLexicalSemanticWorkspaceTransfer {
-    fn transfer_storage(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        Vec<PreparedGetMapElementsValueSelection>,
-        RegionSetSemanticWorkspaceTransferRejection,
-    > {
-        self.transfer_storage_for(owner, lease)
-    }
-
-    fn transfer_storage_for<V>(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<Vec<V>, RegionSetSemanticWorkspaceTransferRejection> {
-        self.validate_custody(owner, lease)?;
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(
-                self.get_map_elements
-                    .as_ref()
-                    .map_or(0, |s| s.values.capacity()),
-            )
-            .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
-        Ok(values)
-    }
-
-    fn validate_custody(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
-        validate_semantic_transfer_identity(
-            owner,
-            lease,
-            self.operation.as_ref().map(|operation| &operation.identity),
-        )?;
-        let selection = self.get_map_elements.as_ref();
-        validate_semantic_transfer_identity(
-            owner,
-            lease,
-            selection.and_then(|s| s.identity.as_ref()),
-        )?;
-        if let Some(selection) = selection {
-            for value in &selection.values {
-                if let PreparedGetMapElementsValueTransfer::Resident(transfer) = value {
-                    let pin = RegionSetPinnedTerm {
-                        stamp: transfer.stamp.clone(),
-                        word: transfer.word,
-                        _thread_bound: PhantomData,
-                    };
-                    owner
-                        .validate_pin_transfer(lease, &pin)
-                        .map_err(RegionSetSemanticWorkspaceTransferRejection::Pin)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn into_prepared_transfer(
-        self,
-        mut restored_values: Vec<PreparedGetMapElementsValueSelection>,
-    ) -> PreparedLexicalSemanticWorkspace {
-        assert!(restored_values.is_empty());
-        assert!(
-            restored_values.capacity()
-                >= self.get_map_elements.as_ref().map_or(0, |s| s.values.len())
-        );
-        let Self {
-            instruction_barrier,
-            operand_sequence,
-            operation,
-            map_membership,
-            pair_tasks,
-            pair_seen,
-            hash_tasks,
-            hash_seen,
-            hash_returned,
-            scalar_cursor,
-            pending_pair_capacity,
-            pending_hash_capacity,
-            get_map_elements,
-        } = self;
-        let get_map_elements = get_map_elements.map(|selection| {
-            let PreparedGetMapElementsSelectionTransfer {
-                expected,
-                identity,
-                qualification,
-                matches,
-                values,
-            } = selection;
-            for value in values {
-                restored_values.push(match value {
-                    PreparedGetMapElementsValueTransfer::Resident(transfer) => {
-                        let RegionSetPinnedTermTransfer { stamp, word } = transfer;
-                        PreparedGetMapElementsValueSelection::Resident(RegionSetPinnedTerm {
-                            stamp,
-                            word,
-                            _thread_bound: PhantomData,
-                        })
-                    }
-                    PreparedGetMapElementsValueTransfer::Imported(root) => {
-                        PreparedGetMapElementsValueSelection::Imported(root)
-                    }
-                });
-            }
-            PreparedGetMapElementsSelectionState {
-                expected,
-                identity,
-                qualification,
-                matches,
-                values: restored_values,
-            }
-        });
-        PreparedLexicalSemanticWorkspace {
-            instruction_barrier,
-            operand_sequence,
-            operation,
-            map_membership,
-            pair_tasks,
-            pair_seen,
-            hash_tasks,
-            hash_seen,
-            hash_returned,
-            scalar_cursor,
-            pending_pair_capacity,
-            pending_hash_capacity,
-            get_map_elements,
-        }
-    }
-}
-
-enum PreparedGetMapElementsValueSelection {
-    Resident(RegionSetPinnedTerm),
+enum PreparedGetMapElementsValue<C: PinCustody> {
+    Resident(C::Pin),
     Imported(PersistentMapPairRoot),
 }
 
-struct PreparedGetMapElementsSelectionState {
+type PreparedGetMapElementsValueSelection = PreparedGetMapElementsValue<Seated>;
+type PreparedGetMapElementsValueTransfer = PreparedGetMapElementsValue<Detached>;
+
+struct PreparedGetMapElementsSelection<C: PinCustody> {
     expected: usize,
     identity: Option<RegionRootScanIdentity>,
     qualification: Option<Arc<()>>,
     matches: Vec<PreparedGetMapElementsMatchedValue>,
-    values: Vec<PreparedGetMapElementsValueSelection>,
+    values: Vec<PreparedGetMapElementsValue<C>>,
 }
+
+type PreparedGetMapElementsSelectionState = PreparedGetMapElementsSelection<Seated>;
+type PreparedGetMapElementsSelectionTransfer = PreparedGetMapElementsSelection<Detached>;
 
 #[derive(Clone, Copy)]
 struct PreparedGetMapElementsMatchedValue {
@@ -5199,9 +4833,9 @@ const _: () = {
     assert_send::<PreparedMapUpdateCandidateSemanticWorkspaceTransfer>();
 };
 
-struct CandidateSemanticTransferScratch<V, S> {
-    semantic: Vec<V>,
-    hybrid_semantics: Vec<Vec<V>>,
+struct CandidateSemanticTransferScratch<D: PinCustody, S> {
+    semantic: PreparedLexicalSemanticWorkspaceStorage<D>,
+    hybrid_semantics: Vec<PreparedLexicalSemanticWorkspaceStorage<D>>,
     hybrid_schedules: Vec<S>,
 }
 
@@ -5211,23 +4845,20 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         owner: &RegionSetOwner,
         lease: &SchedulerTermLease,
     ) -> Result<
-        CandidateSemanticTransferScratch<
-            PreparedGetMapElementsValueTransfer,
-            PreparedMapUpdateHybridScheduleTransfer,
-        >,
+        CandidateSemanticTransferScratch<Detached, PreparedMapUpdateHybridScheduleTransfer>,
         RegionSetSemanticWorkspaceTransferRejection,
     > {
         self.transfer_storage_for(owner, lease)
     }
 
-    fn transfer_storage_for<V, S>(
+    fn transfer_storage_for<D: PinCustody, S>(
         &self,
         owner: &RegionSetOwner,
         lease: &SchedulerTermLease,
-    ) -> Result<CandidateSemanticTransferScratch<V, S>, RegionSetSemanticWorkspaceTransferRejection>
+    ) -> Result<CandidateSemanticTransferScratch<D, S>, RegionSetSemanticWorkspaceTransferRejection>
     {
         validate_semantic_transfer_identity(owner, lease, self.resident_publication.as_ref())?;
-        let semantic = self.semantic.transfer_storage_for(owner, lease)?;
+        let semantic = self.semantic.custody_storage::<D>(owner, lease)?;
         let mut hybrid_semantics = Vec::new();
         let mut hybrid_schedules = Vec::new();
         hybrid_semantics
@@ -5237,7 +4868,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             .try_reserve_exact(self.hybrid_schedules.capacity())
             .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
         for schedule in &self.hybrid_schedules {
-            hybrid_semantics.push(schedule.order_semantic.transfer_storage_for(owner, lease)?);
+            hybrid_semantics.push(schedule.order_semantic.custody_storage::<D>(owner, lease)?);
         }
         Ok(CandidateSemanticTransferScratch {
             semantic,
@@ -5262,7 +4893,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     fn into_prepared_transfer(
         self,
         scratch: CandidateSemanticTransferScratch<
-            PreparedGetMapElementsValueTransfer,
+            Detached,
             PreparedMapUpdateHybridScheduleTransfer,
         >,
     ) -> PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
@@ -5307,7 +4938,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             hybrid_semantics,
             hybrid_schedules: mut schedules,
         } = scratch;
-        let semantic = semantic.into_prepared_transfer(values);
+        let semantic = semantic.into_custody(values);
         for (schedule, values) in hybrid_schedules.into_iter().zip(hybrid_semantics) {
             schedules.push(schedule.into_prepared_transfer(values));
         }
@@ -5354,23 +4985,20 @@ impl PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
         owner: &RegionSetOwner,
         lease: &SchedulerTermLease,
     ) -> Result<
-        CandidateSemanticTransferScratch<
-            PreparedGetMapElementsValueSelection,
-            PreparedMapUpdateHybridSchedule,
-        >,
+        CandidateSemanticTransferScratch<Seated, PreparedMapUpdateHybridSchedule>,
         RegionSetSemanticWorkspaceTransferRejection,
     > {
         self.transfer_storage_for(owner, lease)
     }
 
-    fn transfer_storage_for<V, S>(
+    fn transfer_storage_for<D: PinCustody, S>(
         &self,
         owner: &RegionSetOwner,
         lease: &SchedulerTermLease,
-    ) -> Result<CandidateSemanticTransferScratch<V, S>, RegionSetSemanticWorkspaceTransferRejection>
+    ) -> Result<CandidateSemanticTransferScratch<D, S>, RegionSetSemanticWorkspaceTransferRejection>
     {
         validate_semantic_transfer_identity(owner, lease, self.resident_publication.as_ref())?;
-        let semantic = self.semantic.transfer_storage_for(owner, lease)?;
+        let semantic = self.semantic.custody_storage::<D>(owner, lease)?;
         let mut hybrid_semantics = Vec::new();
         let mut hybrid_schedules = Vec::new();
         hybrid_semantics
@@ -5380,7 +5008,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
             .try_reserve_exact(self.hybrid_schedules.capacity())
             .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
         for schedule in &self.hybrid_schedules {
-            hybrid_semantics.push(schedule.order_semantic.transfer_storage_for(owner, lease)?);
+            hybrid_semantics.push(schedule.order_semantic.custody_storage::<D>(owner, lease)?);
         }
         Ok(CandidateSemanticTransferScratch {
             semantic,
@@ -5404,10 +5032,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
 
     fn into_prepared_transfer(
         self,
-        scratch: CandidateSemanticTransferScratch<
-            PreparedGetMapElementsValueSelection,
-            PreparedMapUpdateHybridSchedule,
-        >,
+        scratch: CandidateSemanticTransferScratch<Seated, PreparedMapUpdateHybridSchedule>,
     ) -> PreparedMapUpdateCandidateSemanticWorkspace {
         assert_eq!(scratch.hybrid_semantics.len(), self.hybrid_schedules.len());
         assert!(scratch.hybrid_schedules.is_empty());
@@ -5450,7 +5075,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
             hybrid_semantics,
             hybrid_schedules: mut schedules,
         } = scratch;
-        let semantic = semantic.into_prepared_transfer(values);
+        let semantic = semantic.into_custody(values);
         for (schedule, values) in hybrid_schedules.into_iter().zip(hybrid_semantics) {
             schedules.push(schedule.into_prepared_transfer(values));
         }
@@ -6202,7 +5827,7 @@ struct PreparedMapUpdateHybridScheduleTransfer {
 impl PreparedMapUpdateHybridSchedule {
     fn into_prepared_transfer(
         self,
-        values: Vec<PreparedGetMapElementsValueTransfer>,
+        values: PreparedLexicalSemanticWorkspaceStorage<Detached>,
     ) -> PreparedMapUpdateHybridScheduleTransfer {
         let Self {
             parent_role,
@@ -6214,7 +5839,7 @@ impl PreparedMapUpdateHybridSchedule {
             bindings,
             order_semantic,
         } = self;
-        let order_semantic = order_semantic.into_prepared_transfer(values);
+        let order_semantic = order_semantic.into_custody(values);
         PreparedMapUpdateHybridScheduleTransfer {
             parent_role,
             requester,
@@ -6231,7 +5856,7 @@ impl PreparedMapUpdateHybridSchedule {
 impl PreparedMapUpdateHybridScheduleTransfer {
     fn into_prepared_transfer(
         self,
-        values: Vec<PreparedGetMapElementsValueSelection>,
+        values: PreparedLexicalSemanticWorkspaceStorage<Seated>,
     ) -> PreparedMapUpdateHybridSchedule {
         let Self {
             parent_role,
@@ -6243,7 +5868,7 @@ impl PreparedMapUpdateHybridScheduleTransfer {
             bindings,
             order_semantic,
         } = self;
-        let order_semantic = order_semantic.into_prepared_transfer(values);
+        let order_semantic = order_semantic.into_custody(values);
         PreparedMapUpdateHybridSchedule {
             parent_role,
             requester,
@@ -9852,7 +9477,6 @@ type PreparedHybridBaseChild = (
 
 impl PreparedLexicalSemanticWorkspace {
     /// Create empty reusable scratch without allocating.
-    #[must_use]
     pub fn new() -> Self {
         Self {
             instruction_barrier: None,
@@ -58959,41 +58583,6 @@ impl B5RetirementGuard {
 impl Drop for B5RetirementGuard {
     fn drop(&mut self) {
         self.drain();
-    }
-}
-
-impl PreparedLexicalSemanticWorkspace {
-    /// Admit empty inverse buffers before withdrawing this unchanged source.
-    /// The storage stays on the source worker and owns no roots or owner receipt.
-    ///
-    /// # Errors
-    /// Returns allocation, publication, lease or pin refusal without consumption.
-    #[doc(hidden)]
-    pub fn prepare_owner_rollback_storage(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<
-        PreparedLexicalSemanticWorkspaceOwnerRestoreStorage,
-        RegionSetSemanticWorkspaceTransferRejection,
-    > {
-        self.transfer_storage_for(owner, lease)
-            .map(PreparedLexicalSemanticWorkspaceOwnerRestoreStorage)
-    }
-}
-
-impl PreparedLexicalSemanticWorkspaceTransfer {
-    /// Revalidate exact custody without allocating inverse buffers.
-    ///
-    /// # Errors
-    /// Returns publication, lease or pin refusal without consumption.
-    #[doc(hidden)]
-    pub fn validate_owner_restore(
-        &self,
-        owner: &RegionSetOwner,
-        lease: &SchedulerTermLease,
-    ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
-        self.validate_custody(owner, lease)
     }
 }
 

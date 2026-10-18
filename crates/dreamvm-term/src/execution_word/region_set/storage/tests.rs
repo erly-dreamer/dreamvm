@@ -29375,15 +29375,15 @@ fn selection_values_pointer(workspace: &PreparedLexicalSemanticWorkspace) -> *co
     )
 }
 
-fn candidate_scratch_buffers<V, S>(
-    scratch: &CandidateSemanticTransferScratch<V, S>,
+fn candidate_scratch_buffers<D: PinCustody, S>(
+    scratch: &CandidateSemanticTransferScratch<D, S>,
 ) -> CandidateBuffers {
     (
-        scratch.semantic.as_ptr().cast(),
+        scratch.semantic.0.as_ptr().cast(),
         scratch
             .hybrid_semantics
             .iter()
-            .map(|values| values.as_ptr().cast())
+            .map(|values| values.0.as_ptr().cast())
             .collect(),
         scratch.hybrid_schedules.as_ptr().cast(),
     )
