@@ -3754,14 +3754,19 @@ pub(crate) async fn flush_dist_monitor(
         // A cold request chooses its first actual controller exactly once.
         entry.connection_epoch = current_epoch.clone();
     }
-    let result = if current_epoch.is_some() && entry.connection_epoch == current_epoch {
-        let peer_node = peer_node
-            .as_ref()
-            .expect("a selected connection epoch follows successful node-name parsing");
-        node.send_monitor_p_to_node(peer_node, &entry.watcher, &entry.target, entry.ref_.clone())
+    let result = match (peer_node.as_ref(), current_epoch.as_ref()) {
+        (Some(peer_node), Some(current_epoch))
+            if entry.connection_epoch.as_ref() == Some(current_epoch) =>
+        {
+            node.send_monitor_p_to_node(
+                peer_node,
+                &entry.watcher,
+                &entry.target,
+                entry.ref_.clone(),
+            )
             .await
-    } else {
-        Ok(false)
+        }
+        _ => Ok(false),
     };
     let delivered = match result {
         Ok(true) => true,
