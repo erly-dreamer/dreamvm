@@ -4474,6 +4474,22 @@ pub fn bif_append_op_selected<'call>(
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(AppendSeed))
 }
 
+/// Concatenate the left list with the right term, as with `erlang:'++'/2`.
+/// Invalid left operands retain the named `erlang:append/2` error frame.
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "append",
+    arity = 2,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_append_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    bif_append_op_selected(call, args)
+}
+
 pub(crate) fn append_identity_argument(args: BifArgs<'_>) -> Option<usize> {
     args.with_term_ref_pair(0, 1, |left, right| {
         if left.is_nil() {

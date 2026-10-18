@@ -34,6 +34,11 @@ code generation, call `erlang:check_process_code(self(), my_service)`. The
 module name must be an atom. Synchronous and asynchronous checks inspect the
 same retained execution frames; a module with no old generation returns `false`.
 
+The named `erlang:append/2` function has the same list semantics as `++`:
+`erlang:append([a, b], [c])` returns `[a, b, c]`. The left operand must be a
+proper list; the right operand may be an improper tail. Direct calls, external
+funs and dynamic apply retain that named function in an invalid-left error.
+
 ## Rust applications and ownership
 
 - **Native-only processes.** [Native counter](../../examples/native-counter),
