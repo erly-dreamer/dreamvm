@@ -12164,12 +12164,14 @@ impl Scheduler {
                 tokio::task::block_in_place(|| {
                     handle.block_on(async move {
                         let sleep = tokio::time::sleep(std::time::Duration::from_millis(wait_ms));
+                        #[cfg(test)]
+                        let sleep = timer_park_wake_tests::observe_entry(sleep, wait_ms);
                         tokio::pin!(sleep);
                         tokio::select! {
-                            _ = port_notify.notified() => {}
-                            _ = inbox_notify.notified() => {}
-                            _ = socket_notify.notified() => {}
-                            _ = &mut sleep => {}
+                            _ = port_notify.notified() => { #[cfg(test)] eprintln!("timer park port wake"); }
+                            _ = inbox_notify.notified() => { #[cfg(test)] eprintln!("timer park inbox wake"); }
+                            _ = socket_notify.notified() => { #[cfg(test)] eprintln!("timer park socket wake"); }
+                            _ = &mut sleep => { #[cfg(test)] eprintln!("timer park deadline wake"); }
                         }
                     });
                 });
@@ -13791,3 +13793,7 @@ mod suspended_signal_service_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "timer_park_wake_tests.rs"]
+mod timer_park_wake_tests;
