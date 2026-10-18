@@ -9,12 +9,12 @@
 //! trace token; monitor exits remain tokenless.
 //!
 //! The `monitor-bind-exit`, `monitor-noproc`, and
-//! `monitor-duplicate-noproc` modes exercise decoded inbound name-monitor
-//! admission through a real `PeerConnection`, then use the ordinary bind,
-//! noproc, or local-exit path and validate the terminal loopback frames. Their
-//! `population` argument is the complete number of inbound rows. The external
-//! command includes connection setup, decoded-event construction, inbox
-//! publication, frame validation, and peer teardown.
+//! `monitor-duplicate-noproc` modes send actual loopback `MONITOR_P` frames
+//! through a real `PeerConnection`, decode and admit them to the inbox, then
+//! use the ordinary bind, noproc, or local-exit path and validate terminal
+//! loopback frames. Their `population` argument is the complete number of
+//! inbound rows. The external command includes connection setup, frame sends,
+//! inbox publication, frame validation, and peer teardown.
 
 #![allow(missing_docs)]
 
@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::{DistClient, DistServer, PeerConnection};
+use dreamvm_process::DistMonitorTarget;
 use dreamvm_resources::{DistEvent as DreamDistEvent, DistInbox, DistInboxReceiver};
 use dreamvm_term::{NodeIdentityReservation, Pid as DreamPid, Ref as DreamRef, VmIdentityDomain};
 use erly_erldist_tokio::{DistEvent, DistMessage, MonitorTarget};
@@ -399,6 +400,7 @@ fn inbound_monitor_records(
 }
 
 async fn admit_inbound_name_monitors(
+    sender: &mut PeerConnection,
     receiver: &mut PeerConnection,
     ids: &PeerIds,
     population: usize,
@@ -422,22 +424,41 @@ async fn admit_inbound_name_monitors(
     let atom_table = Arc::new(AtomTable::new(1024));
     let records = inbound_monitor_records(ids, population, duplicates);
     let name = Atom::known("selected_inbound_worker");
-    let events = records
-        .iter()
-        .map(|(reference, watcher)| {
-            DistEvent::Message(Box::new(DistMessage::MonitorP {
-                from: watcher.clone(),
-                to: MonitorTarget::Name(name.clone()),
-                ref_: reference.clone(),
-            }))
-        })
-        .collect();
-    let outcome = receiver
-        .route_events_to_inbox(events, &inbox_sender, &atom_table)
-        .await
-        .expect("admit decoded inbound monitor relationships");
-    assert!(outcome.closed.is_none(), "inbound peer remains connected");
-    assert_eq!(outcome.routed, population, "exact name-monitor admission count");
+    let target = DistMonitorTarget::Name {
+        node: Atom::known("fanout_server@127.0.0.1"),
+        name: name.clone(),
+    };
+    for (reference, watcher) in &records {
+        sender
+            .send_monitor_p(
+                &DreamPid::external(watcher.clone()),
+                &target,
+                DreamRef::external(reference.clone()),
+            )
+            .await
+            .expect("send a real loopback MONITOR_P request");
+    }
+    flush_pending(sender, Instant::now() + WORKLOAD_DEADLINE).await;
+
+    let deadline = Instant::now() + WORKLOAD_DEADLINE;
+    let mut routed = 0;
+    while routed < population {
+        assert!(Instant::now() < deadline, "inbound monitor admission timed out");
+        let events = receiver
+            .poll_events(READ_WINDOW)
+            .await
+            .expect("decode inbound MONITOR_P frames from the loopback peer");
+        if events.is_empty() {
+            continue;
+        }
+        let outcome = receiver
+            .route_events_to_inbox(events, &inbox_sender, &atom_table)
+            .await
+            .expect("admit decoded inbound monitor relationships");
+        assert!(outcome.closed.is_none(), "inbound peer remains connected");
+        routed += outcome.routed;
+    }
+    assert_eq!(routed, population, "exact name-monitor admission count");
 
     let mut digest = 0xcbf2_9ce4_8422_2325;
     for (reference, watcher) in &records {
@@ -564,6 +585,7 @@ async fn run_inbound_monitor_workload(workload: InboundMonitorWorkload, populati
 
     let (mut sender, mut receiver, ids) = connected_peers().await;
     let fixture = admit_inbound_name_monitors(
+        &mut sender,
         &mut receiver,
         &ids,
         population,
