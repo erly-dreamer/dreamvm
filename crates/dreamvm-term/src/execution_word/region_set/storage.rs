@@ -10476,6 +10476,10 @@ impl RegionSetOwner {
     /// Returns the unchanged deferred plan on domain, changed-source,
     /// allocation or storage refusal. Caller roots remain unchanged.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the same move-only mark plan without another allocation"
+    )]
     pub fn resume_deferred_collection(
         &mut self,
         lease: &SchedulerTermLease,
