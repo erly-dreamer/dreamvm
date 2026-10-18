@@ -63,7 +63,8 @@ use dreamvm_bif_traits::{ExportLookup, LocalPidDomain, TraceCodeBarrier};
 use dreamvm_resources::cross_sched::Sender as CrossSchedSenderT;
 use dreamvm_resources::cross_sched::{CrossSchedSignal, CrossSchedulerActivity};
 
-use dreamvm_resources::{OwnedBatchDrain, OwnedBatchQueue, PreparedOwnedBatch};
+use crate::dist_signal::{DistOutboxClaim, DistSignalSeq, Stamped};
+use dreamvm_resources::{OwnedBatchQueue, PreparedOwnedBatch};
 
 /// A cross-scheduler inbox sender carrying [`CrossSchedSignal`] (multi-scheduler R2).
 type CrossSchedSender = CrossSchedSenderT<CrossSchedSignal>;
@@ -763,7 +764,9 @@ pub struct PreparedSelectedDistMonitorAdmission(PendingDistMonitor);
 /// Allocation-complete selected admission for one remote process demonitor.
 #[doc(hidden)]
 #[must_use = "a selected demonitor admission must commit or retire"]
-pub struct PreparedSelectedDistDemonitorAdmission(PreparedOwnedBatch<PendingDistDemonitor>);
+pub struct PreparedSelectedDistDemonitorAdmission(
+    PreparedOwnedBatch<Stamped<PendingDistDemonitor>>,
+);
 
 /// Allocation-complete selected admission for one remote process link.
 #[doc(hidden)]
@@ -1202,67 +1205,6 @@ pub struct PendingDistLinkExit {
     pub trace_token: Option<crate::OwnedSeqTraceToken>,
 }
 
-/// Allocation-preserving FIFO claim of pending reverse link-exit fanout.
-///
-/// The node driver may restore the current entry ahead of the untouched suffix
-/// when failed-peer bookkeeping cannot be reserved before the first wire
-/// attempt. The selected queue keeps its original owned segments; the default
-/// queue keeps the allocation from the claimed `Vec` in reverse/pop order.
-#[doc(hidden)]
-#[must_use = "a claimed reverse link-exit drain must be consumed or restored"]
-pub struct PendingDistLinkExitDrain {
-    entries: OwnedBatchDrain<PendingDistLinkExit>,
-}
-
-impl PendingDistLinkExitDrain {
-    fn from_owned(entries: OwnedBatchDrain<PendingDistLinkExit>) -> Self {
-        Self { entries }
-    }
-
-    /// Restore one unattempted entry ahead of the untouched FIFO suffix.
-    ///
-    /// This operation allocates and drops nothing.
-    ///
-    /// # Errors
-    ///
-    /// Returns `entry` unchanged if an earlier restored entry already occupies
-    /// the selected drain's front slot.
-    #[allow(
-        clippy::result_large_err,
-        reason = "a rejected front returns its exact retained entry for restoration"
-    )]
-    pub fn restore_front(&mut self, entry: PendingDistLinkExit) -> Result<(), PendingDistLinkExit> {
-        self.entries.restore_front(entry)
-    }
-
-    /// Number of unconsumed entries retained by this claim.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Whether this claim retains no unconsumed entry.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-}
-
-impl Iterator for PendingDistLinkExitDrain {
-    type Item = PendingDistLinkExit;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.entries.next()
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.len(), Some(self.len()))
-    }
-}
-
-impl std::iter::FusedIterator for PendingDistLinkExitDrain {}
-impl ExactSizeIterator for PendingDistLinkExitDrain {}
-
 impl PendingDistLinkExit {
     /// This pending link exit owns a detached reason and trace token, and has
     /// no process-GC roots.
@@ -1474,18 +1416,18 @@ impl PendingDistSpawnReply {
 /// joins it to the node-facing FIFO without allocating.
 #[doc(hidden)]
 #[must_use = "a selected spawn-reply seat must be filled or explicitly dropped"]
-pub struct SelectedDistSpawnReplyAdmission(PreparedOwnedBatch<PendingDistSpawnReply>);
+pub struct SelectedDistSpawnReplyAdmission(PreparedOwnedBatch<Stamped<PendingDistSpawnReply>>);
 
 /// One filled selected spawn reply ready for allocation-free FIFO commit.
 #[doc(hidden)]
 #[must_use = "a prepared selected spawn reply must be committed or explicitly dropped"]
-pub struct PreparedSelectedDistSpawnReply(PreparedOwnedBatch<PendingDistSpawnReply>);
+pub struct PreparedSelectedDistSpawnReply(PreparedOwnedBatch<Stamped<PendingDistSpawnReply>>);
 
 impl SelectedDistSpawnReplyAdmission {
     /// Fill the exact preallocated seat without touching the destination FIFO.
     #[doc(hidden)]
     pub fn fill(mut self, reply: PendingDistSpawnReply) -> PreparedSelectedDistSpawnReply {
-        self.0.push_prepared(reply);
+        self.0.push_prepared(Stamped::unstamped(reply));
         PreparedSelectedDistSpawnReply(self.0)
     }
 }
@@ -2682,7 +2624,7 @@ pub struct ProcessState {
     dist_port_suspends: PortRegistryMap<PidRegistrySet>,
 
     /// Selected outbound sends awaiting the node driver's owned ETF terminal.
-    pending_owned_dist_sends: Vec<PendingOwnedDistSend>,
+    pending_owned_dist_sends: Vec<Stamped<PendingOwnedDistSend>>,
 
     /// Pending outbound `DOP_MONITOR_P` requests accumulated by
     /// `bif_monitor_2` / `bif_monitor_3` when the target pid lives on a
@@ -2695,10 +2637,10 @@ pub struct ProcessState {
     /// `local_monitors` table). If `send_monitor_p` returns `Ok(false)`
     /// (peer not connected), the daemon delivers an immediate `DOWN`
     /// with reason `noconnection` to the watcher.
-    pub pending_dist_monitors: Vec<PendingDistMonitor>,
+    pending_dist_monitors: Vec<Stamped<PendingDistMonitor>>,
 
     /// Off-VM channel monitors awaiting distribution establishment.
-    pub pending_off_vm_remote_channel_monitors: Vec<PendingOffVmRemoteChannelMonitor>,
+    pending_off_vm_remote_channel_monitors: Vec<Stamped<PendingOffVmRemoteChannelMonitor>>,
 
     /// Off-VM channel monitors established on a live connection.
     established_off_vm_remote_channel_monitors:
@@ -2706,7 +2648,7 @@ pub struct ProcessState {
 
     /// Established off-VM channel monitors whose local alias was consumed and
     /// whose connection monitor must now be retired.
-    pub pending_off_vm_remote_channel_demonitors: Vec<PendingOffVmRemoteChannelDemonitor>,
+    pending_off_vm_remote_channel_demonitors: Vec<Stamped<PendingOffVmRemoteChannelDemonitor>>,
 
     /// Resolved inbound name monitors waiting to be bound into their peer
     /// connection records. Drained before local-exit fanout each daemon turn.
@@ -2721,50 +2663,55 @@ pub struct ProcessState {
     /// retire the same binding without sharing process records.
     inbound_dist_name_monitors: SharedInboundDistNameMonitors,
 
-    pub pending_dist_demonitors: OwnedBatchQueue<PendingDistDemonitor>,
+    pending_dist_demonitors: OwnedBatchQueue<Stamped<PendingDistDemonitor>>,
 
     /// Pending outbound `DOP_LINK` requests accumulated by `erlang:link/1,2`
     /// when the target pid lives on a remote node. The BIF has already added
     /// the local link half (`caller.links`); the daemon drains this via
     /// [`ProcessState::take_pending_dist_links`] and routes each via
     /// `DreamNode::send_link` (wire frame + connection `dist_links` insert).
-    pub pending_dist_links: Vec<PendingDistLink>,
+    pending_dist_links: Vec<Stamped<PendingDistLink>>,
 
     /// Pending outbound `DOP_EXIT2` requests accumulated by `erlang:exit/2`
     /// when the target pid lives on a remote node. Mirrors
     /// `pending_dist_links`; drained via
     /// [`ProcessTable::take_pending_dist_exits`].
-    pub pending_dist_exits: Vec<PendingDistExit>,
+    pending_dist_exits: Vec<Stamped<PendingDistExit>>,
     /// Identity-only group-leader controls awaiting the node driver.
-    pending_dist_group_leaders: Vec<PendingDistGroupLeader>,
+    pending_dist_group_leaders: Vec<Stamped<PendingDistGroupLeader>>,
 
-    pub pending_dist_link_exits: OwnedBatchQueue<PendingDistLinkExit>,
+    pending_dist_link_exits: OwnedBatchQueue<Stamped<PendingDistLinkExit>>,
 
-    pub pending_dist_relationship_noprocs: OwnedBatchQueue<PendingDistRelationshipNoproc>,
+    pending_dist_relationship_noprocs: OwnedBatchQueue<Stamped<PendingDistRelationshipNoproc>>,
 
     /// Pending outbound `DOP_UNLINK_ID` requests accumulated by
     /// `erlang:unlink/1` when the target pid lives on a remote node. The link
     /// stays in the caller's `links` set until the inbound `UNLINK_ID_ACK`
     /// arrives. Drained via [`ProcessState::take_pending_dist_unlinks`].
-    pub pending_dist_unlinks: Vec<PendingDistUnlink>,
+    pending_dist_unlinks: Vec<Stamped<PendingDistUnlink>>,
 
     /// Pending outbound `DOP_SPAWN_REQUEST` requests accumulated by
     /// `erts_internal:dist_spawn_request/4` when the target is a remote
     /// node. Mirrors the `pending_dist_monitors` queue pattern.
-    pub pending_dist_spawn_requests: Vec<PendingDistSpawnRequest>,
+    pending_dist_spawn_requests: Vec<Stamped<PendingDistSpawnRequest>>,
 
     /// Successful distributed-spawn links awaiting connection-side bind or an
     /// abandoned-link cleanup exit.
-    pub pending_dist_spawn_links: Vec<PendingDistSpawnLink>,
+    pending_dist_spawn_links: Vec<Stamped<PendingDistSpawnLink>>,
 
     /// Successful distributed-spawn monitors awaiting the connection-side
     /// record that makes them visible to the node-down fan-out.
-    pub pending_dist_spawn_monitors: Vec<PendingDistSpawnMonitor>,
+    pending_dist_spawn_monitors: Vec<Stamped<PendingDistSpawnMonitor>>,
 
     /// VM-shared post-requester cleanup for late distributed-spawn replies.
     dist_spawn_cleanup: Arc<DistSpawnCleanupRegistry>,
 
-    pub pending_dist_spawn_req_replies: OwnedBatchQueue<PendingDistSpawnReply>,
+    pending_dist_spawn_req_replies: OwnedBatchQueue<Stamped<PendingDistSpawnReply>>,
+
+    /// Source of [`DistSignalSeq`]: one non-atomic increment per committed
+    /// outbound distribution signal, so a claim can merge the category queues
+    /// back into the order this scheduler's processes produced them.
+    next_dist_signal_seq: u64,
 
     /// Node-global process alias table.
     ///
@@ -3087,7 +3034,9 @@ pub struct PreparedSelectedChannelMonitorDown {
 /// cannot reach a live local process.
 #[doc(hidden)]
 #[must_use = "a prepared relationship response must publish or retire"]
-pub struct PreparedDistRelationshipNoproc(PreparedOwnedBatch<PendingDistRelationshipNoproc>);
+pub struct PreparedDistRelationshipNoproc(
+    PreparedOwnedBatch<Stamped<PendingDistRelationshipNoproc>>,
+);
 
 /// Allocation-complete selected binding for one inbound registered-name monitor.
 #[doc(hidden)]
@@ -4876,9 +4825,9 @@ struct SelectedOwnerExitDetached {
     publications: Vec<SelectedOwnerExitPublication>,
     dist_link_exit: Option<PendingDistLinkExit>,
     off_vm_reasons: Vec<OwnedTerm>,
-    dist_relationship_noprocs: PreparedOwnedBatch<PendingDistRelationshipNoproc>,
-    dist_link_exit_batch: PreparedOwnedBatch<PendingDistLinkExit>,
-    dist_demonitors: PreparedOwnedBatch<PendingDistDemonitor>,
+    dist_relationship_noprocs: PreparedOwnedBatch<Stamped<PendingDistRelationshipNoproc>>,
+    dist_link_exit_batch: PreparedOwnedBatch<Stamped<PendingDistLinkExit>>,
+    dist_demonitors: PreparedOwnedBatch<Stamped<PendingDistDemonitor>>,
     dist_spawn_replies: Vec<SelectedOwnerExitDistSpawnReply>,
     queued_system_task_failures: Vec<Option<PreparedResidentSignalDelivery>>,
     system_task_failures: Vec<PreparedResidentSignalDelivery>,
@@ -5109,9 +5058,9 @@ pub struct PreparedSelectedOwnerExit {
     publications: Vec<SelectedOwnerExitPublication>,
     dist_link_exit: Option<PendingDistLinkExit>,
     off_vm_reasons: Vec<OwnedTerm>,
-    dist_relationship_noprocs: PreparedOwnedBatch<PendingDistRelationshipNoproc>,
-    dist_link_exit_batch: PreparedOwnedBatch<PendingDistLinkExit>,
-    dist_demonitors: PreparedOwnedBatch<PendingDistDemonitor>,
+    dist_relationship_noprocs: PreparedOwnedBatch<Stamped<PendingDistRelationshipNoproc>>,
+    dist_link_exit_batch: PreparedOwnedBatch<Stamped<PendingDistLinkExit>>,
+    dist_demonitors: PreparedOwnedBatch<Stamped<PendingDistDemonitor>>,
     dist_wire_identity: Option<VmWireIdentity>,
     monitors_out: Vec<(DreamRef, OutgoingMonitorTarget)>,
     mailbox_await_cleanup: Option<crate::SelectedMailboxAwaitCleanupSnapshot>,
@@ -6018,10 +5967,12 @@ pub fn prepare_selected_owner_exit<DetachError>(
                                 .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
                             ));
                         } else {
-                            dist_relationship_noprocs.push(PendingDistRelationshipNoproc::Link {
-                                local: exact_pid.clone(),
-                                remote: from.clone(),
-                            });
+                            dist_relationship_noprocs.push(Stamped::unstamped(
+                                PendingDistRelationshipNoproc::Link {
+                                    local: exact_pid.clone(),
+                                    remote: from.clone(),
+                                },
+                            ));
                         }
                     }
                     crate::inbox::SelectedQueuedExitRelationship::Unlink { from, id } => {
@@ -6072,13 +6023,13 @@ pub fn prepare_selected_owner_exit<DetachError>(
                                 .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
                             ));
                         } else {
-                            dist_relationship_noprocs.push(
+                            dist_relationship_noprocs.push(Stamped::unstamped(
                                 PendingDistRelationshipNoproc::Monitor {
                                     local: exact_pid.clone(),
                                     watcher: by.clone(),
                                     ref_: ref_id.clone(),
                                 },
-                            );
+                            ));
                         }
                     }
                     crate::inbox::SelectedQueuedExitRelationship::UnlinkAck
@@ -7097,7 +7048,8 @@ pub fn commit_selected_owner_exit(
             .state_mut()
             .commit_selected_owner_exit_dist_relationship_noprocs(dist_relationship_noprocs);
         if let Some(pending) = dist_link_exit
-            && let Err(pending) = dist_link_exit_batch.try_push_prepared(pending)
+            && let Err(pending) =
+                dist_link_exit_batch.try_push_prepared(Stamped::unstamped(pending))
         {
             drop(pending);
         }
@@ -7145,7 +7097,7 @@ fn cleanup_prepared_selected_owner_exit_metadata(
     suspend_releases: Vec<SelectedOwnerExitSuspendRelease>,
     dist_busy_ports: Vec<DreamPort>,
     fiber_apply_cancel: PreparedOwnedBatch<Pid>,
-    dist_demonitors: &mut PreparedOwnedBatch<PendingDistDemonitor>,
+    dist_demonitors: &mut PreparedOwnedBatch<Stamped<PendingDistDemonitor>>,
 ) -> std::thread::Result<()> {
     let moved_await_cancellation = mailbox_await_cleanup
         .as_ref()
@@ -7317,7 +7269,7 @@ fn cleanup_prepared_selected_owner_exit_metadata(
                 target,
                 ref_: reference.clone(),
             };
-            if let Err(pending) = dist_demonitors.try_push_prepared(pending) {
+            if let Err(pending) = dist_demonitors.try_push_prepared(Stamped::unstamped(pending)) {
                 drop(pending);
             }
         }
@@ -7547,15 +7499,17 @@ impl ProcessState {
             Ok(batch) => batch,
             Err(_) => return Err(pending),
         };
-        batch.push_prepared(pending);
+        batch.push_prepared(Stamped::unstamped(pending));
         Ok(PreparedDistRelationshipNoproc(batch))
     }
 
     /// Publish one allocation-complete relationship-noproc response.
     #[doc(hidden)]
     pub fn commit_dist_relationship_noproc(&mut self, pending: PreparedDistRelationshipNoproc) {
+        let mut batch = pending.0;
+        self.stamp_batch(&mut batch);
         self.pending_dist_relationship_noprocs
-            .commit_prepared(pending.0);
+            .commit_prepared(batch);
     }
 
     /// Reserve and install one rollback-safe registered-name monitor binding.
@@ -9569,6 +9523,7 @@ impl ProcessState {
             dist_spawn_cleanup: Arc::new(DistSpawnCleanupRegistry::default()),
 
             pending_dist_spawn_req_replies: OwnedBatchQueue::new(),
+            next_dist_signal_seq: DistSignalSeq::FIRST,
             clock_monitors: Arc::new(crate::clock_monitor::ClockMonitorRegistry::default()),
             alias_table: crate::alias_registry::new_shared(identity_domain),
             name_registry: crate::name_registry::new_shared(),
@@ -10303,6 +10258,25 @@ impl ProcessState {
         })
     }
 
+    /// Position the next committed outbound distribution signal.
+    fn stamp_dist_signal(&mut self) -> DistSignalSeq {
+        let seq = DistSignalSeq::from_counter(self.next_dist_signal_seq);
+        self.next_dist_signal_seq += 1;
+        seq
+    }
+
+    fn stamped<T>(&mut self, entry: T) -> Stamped<T> {
+        Stamped::new(self.stamp_dist_signal(), entry)
+    }
+
+    /// Stamp a prepared batch at its commit, entry by entry in batch order.
+    fn stamp_batch<T>(&mut self, batch: &mut PreparedOwnedBatch<Stamped<T>>) {
+        for entry in batch.iter_mut() {
+            let seq = self.stamp_dist_signal();
+            entry.restamp(seq);
+        }
+    }
+
     /// Publish one allocation-complete selected distribution send.
     #[doc(hidden)]
     pub fn commit_owned_dist_send(
@@ -10316,13 +10290,14 @@ impl ProcessState {
             from,
             purpose,
         } = admission;
-        self.pending_owned_dist_sends.push(PendingOwnedDistSend {
+        let send = self.stamped(PendingOwnedDistSend {
             target,
             original_connection_id,
             from,
             payload,
             purpose,
         });
+        self.pending_owned_dist_sends.push(send);
     }
 
     /// Reserve a rootless group-leader control before its scalar terminal.
@@ -10354,13 +10329,8 @@ impl ProcessState {
     /// Publish one admitted identity-only control without allocation.
     #[doc(hidden)]
     pub fn commit_dist_group_leader(&mut self, operation: PendingDistGroupLeader) {
+        let operation = self.stamped(operation);
         self.pending_dist_group_leaders.push(operation);
-    }
-
-    /// Claim the pending group-leader controls in their original order.
-    #[doc(hidden)]
-    pub fn take_pending_dist_group_leaders(&mut self) -> Vec<PendingDistGroupLeader> {
-        std::mem::take(&mut self.pending_dist_group_leaders)
     }
 
     /// Reserve one exact selected remote-exit queue slot before source build.
@@ -10399,7 +10369,7 @@ impl ProcessState {
             priority,
         } = admission;
         let (reason, trace_token) = payload.into_owned_parts();
-        self.pending_dist_exits.push(PendingDistExit {
+        let exit = self.stamped(PendingDistExit {
             target_node,
             from,
             to,
@@ -10407,6 +10377,7 @@ impl ProcessState {
             trace_token,
             priority,
         });
+        self.pending_dist_exits.push(exit);
     }
 
     /// Reserve one selected remote-monitor queue slot before publishing the
@@ -10437,7 +10408,8 @@ impl ProcessState {
         &mut self,
         admission: PreparedSelectedDistMonitorAdmission,
     ) {
-        self.pending_dist_monitors.push(admission.0);
+        let monitor = self.stamped(admission.0);
+        self.pending_dist_monitors.push(monitor);
     }
 
     /// Prepare one selected remote demonitor before removing the observer's
@@ -10451,7 +10423,9 @@ impl ProcessState {
             Ok(batch) => batch,
             Err(_) => return Err(pending),
         };
-        batch.try_push_prepared(pending)?;
+        batch
+            .try_push_prepared(Stamped::unstamped(pending))
+            .map_err(Stamped::into_entry)?;
         Ok(PreparedSelectedDistDemonitorAdmission(batch))
     }
 
@@ -10461,7 +10435,9 @@ impl ProcessState {
         &mut self,
         admission: PreparedSelectedDistDemonitorAdmission,
     ) {
-        self.pending_dist_demonitors.commit_prepared(admission.0);
+        let mut batch = admission.0;
+        self.stamp_batch(&mut batch);
+        self.pending_dist_demonitors.commit_prepared(batch);
     }
 
     /// Reserve one selected remote-link queue slot before publishing the
@@ -10480,7 +10456,8 @@ impl ProcessState {
     /// Publish one allocation-complete selected remote link.
     #[doc(hidden)]
     pub fn commit_selected_dist_link(&mut self, admission: PreparedSelectedDistLinkAdmission) {
-        self.pending_dist_links.push(admission.0);
+        let link = self.stamped(admission.0);
+        self.pending_dist_links.push(link);
     }
 
     /// Reserve one selected remote-unlink queue slot before publishing its
@@ -10499,11 +10476,13 @@ impl ProcessState {
     /// Publish one allocation-complete selected remote unlink.
     #[doc(hidden)]
     pub fn commit_selected_dist_unlink(&mut self, admission: PreparedSelectedDistUnlinkAdmission) {
-        self.pending_dist_unlinks.push(admission.0);
+        let unlink = self.stamped(admission.0);
+        self.pending_dist_unlinks.push(unlink);
     }
 
     #[doc(hidden)]
     pub fn queue_dist_spawn_request(&mut self, request: PendingDistSpawnRequest) {
+        let request = self.stamped(request);
         self.pending_dist_spawn_requests.push(request);
     }
 
@@ -10532,7 +10511,11 @@ impl ProcessState {
             .position(|request| {
                 request.from == *requester && request.request_ref == *request_ref
             })?;
-        Some(self.pending_dist_spawn_requests.remove(position))
+        Some(
+            self.pending_dist_spawn_requests
+                .remove(position)
+                .into_entry(),
+        )
     }
 
     #[doc(hidden)]
@@ -10542,71 +10525,83 @@ impl ProcessState {
                 .identity_domain
                 .connected_node_epoch(&pending.target.node_atom());
         }
+        let pending = self.stamped(pending);
         self.pending_dist_monitors.push(pending);
     }
 
     #[doc(hidden)]
     pub fn queue_dist_demonitor(&mut self, pending: PendingDistDemonitor) {
+        let pending = self.stamped(pending);
         self.pending_dist_demonitors.push(pending);
     }
 
     #[doc(hidden)]
     pub fn queue_dist_link(&mut self, pending: PendingDistLink) {
+        let pending = self.stamped(pending);
         self.pending_dist_links.push(pending);
     }
 
     #[doc(hidden)]
     pub fn queue_dist_unlink(&mut self, pending: PendingDistUnlink) {
+        let pending = self.stamped(pending);
         self.pending_dist_unlinks.push(pending);
     }
 
     #[doc(hidden)]
     pub fn queue_dist_exit(&mut self, pending: PendingDistExit) {
+        let pending = self.stamped(pending);
         self.pending_dist_exits.push(pending);
     }
 
     #[doc(hidden)]
     pub fn queue_dist_relationship_noproc(&mut self, pending: PendingDistRelationshipNoproc) {
+        let pending = self.stamped(pending);
         self.pending_dist_relationship_noprocs.push(pending);
     }
 
     /// Commit one allocation-complete owner-exit demonitor batch.
     fn commit_selected_owner_exit_dist_demonitors(
         &mut self,
-        pending: PreparedOwnedBatch<PendingDistDemonitor>,
+        mut pending: PreparedOwnedBatch<Stamped<PendingDistDemonitor>>,
     ) {
+        self.stamp_batch(&mut pending);
         self.pending_dist_demonitors.commit_prepared(pending);
     }
 
     /// Commit one allocation-complete owner-exit link-retirement batch.
     fn commit_selected_owner_exit_dist_link_exits(
         &mut self,
-        pending: PreparedOwnedBatch<PendingDistLinkExit>,
+        mut pending: PreparedOwnedBatch<Stamped<PendingDistLinkExit>>,
     ) {
+        self.stamp_batch(&mut pending);
         self.pending_dist_link_exits.commit_prepared(pending);
     }
 
     /// Commit one allocation-complete queued relationship response batch.
     fn commit_selected_owner_exit_dist_relationship_noprocs(
         &mut self,
-        pending: PreparedOwnedBatch<PendingDistRelationshipNoproc>,
+        mut pending: PreparedOwnedBatch<Stamped<PendingDistRelationshipNoproc>>,
     ) {
+        self.stamp_batch(&mut pending);
         self.pending_dist_relationship_noprocs
             .commit_prepared(pending);
     }
 
     #[doc(hidden)]
     pub fn queue_dist_spawn_link(&mut self, pending: PendingDistSpawnLink) {
+        let pending = self.stamped(pending);
         self.pending_dist_spawn_links.push(pending);
     }
 
     #[doc(hidden)]
     pub fn queue_dist_spawn_monitor(&mut self, pending: PendingDistSpawnMonitor) {
+        let pending = self.stamped(pending);
         self.pending_dist_spawn_monitors.push(pending);
     }
 
     #[doc(hidden)]
     pub fn queue_dist_spawn_reply(&mut self, pending: PendingDistSpawnReply) {
+        let pending = self.stamped(pending);
         self.pending_dist_spawn_req_replies.push(pending);
     }
 
@@ -10625,8 +10620,9 @@ impl ProcessState {
     /// Commit one filled selected reply to the durable node-facing FIFO.
     #[doc(hidden)]
     pub fn commit_selected_dist_spawn_reply(&mut self, prepared: PreparedSelectedDistSpawnReply) {
-        self.pending_dist_spawn_req_replies
-            .commit_prepared(prepared.0);
+        let mut batch = prepared.0;
+        self.stamp_batch(&mut batch);
+        self.pending_dist_spawn_req_replies.commit_prepared(batch);
     }
 
     #[doc(hidden)]
@@ -10664,13 +10660,13 @@ impl ProcessState {
     #[doc(hidden)]
     /// Observe selected distribution routes without borrowing their roots.
     #[doc(hidden)]
-    pub fn pending_owned_dist_sends(&self) -> &[PendingOwnedDistSend] {
+    pub fn pending_owned_dist_sends(&self) -> &[Stamped<PendingOwnedDistSend>] {
         &self.pending_owned_dist_sends
     }
 
     /// Observe monitor requests awaiting distribution transport.
     #[doc(hidden)]
-    pub fn pending_dist_monitors(&self) -> &[PendingDistMonitor] {
+    pub fn pending_dist_monitors(&self) -> &[Stamped<PendingDistMonitor>] {
         &self.pending_dist_monitors
     }
 
@@ -10678,60 +10674,20 @@ impl ProcessState {
     #[doc(hidden)]
     /// Observe link requests awaiting distribution transport.
     #[doc(hidden)]
-    pub fn pending_dist_links(&self) -> &[PendingDistLink] {
+    pub fn pending_dist_links(&self) -> &[Stamped<PendingDistLink>] {
         &self.pending_dist_links
     }
 
     /// Observe unlink requests awaiting distribution transport.
     #[doc(hidden)]
-    pub fn pending_dist_unlinks(&self) -> &[PendingDistUnlink] {
+    pub fn pending_dist_unlinks(&self) -> &[Stamped<PendingDistUnlink>] {
         &self.pending_dist_unlinks
     }
 
     /// Observe distributed-spawn link outcomes awaiting transport.
     #[doc(hidden)]
-    pub fn pending_dist_spawn_links(&self) -> &[PendingDistSpawnLink] {
+    pub fn pending_dist_spawn_links(&self) -> &[Stamped<PendingDistSpawnLink>] {
         &self.pending_dist_spawn_links
-    }
-
-    /// Drain outbound sends awaiting distribution transport.
-    #[doc(hidden)]
-    /// Drain selected owned sends awaiting distribution transport.
-    #[doc(hidden)]
-    pub fn take_pending_owned_dist_sends(&mut self) -> Vec<PendingOwnedDistSend> {
-        std::mem::take(&mut self.pending_owned_dist_sends)
-    }
-
-    /// Drain monitor requests awaiting distribution transport.
-    #[doc(hidden)]
-    pub fn take_pending_dist_monitors(&mut self) -> Vec<PendingDistMonitor> {
-        std::mem::take(&mut self.pending_dist_monitors)
-    }
-
-    /// Drain demonitor requests awaiting distribution transport.
-    #[doc(hidden)]
-    pub fn take_pending_dist_demonitors(&mut self) -> Vec<PendingDistDemonitor> {
-        self.pending_dist_demonitors.drain().collect()
-    }
-
-    /// Drain exit requests awaiting distribution transport.
-    #[doc(hidden)]
-    pub fn take_pending_dist_exits(&mut self) -> Vec<PendingDistExit> {
-        std::mem::take(&mut self.pending_dist_exits)
-    }
-
-    /// Drain off-VM channel monitors awaiting distribution establishment.
-    pub fn take_pending_off_vm_remote_channel_monitors(
-        &mut self,
-    ) -> Vec<PendingOffVmRemoteChannelMonitor> {
-        std::mem::take(&mut self.pending_off_vm_remote_channel_monitors)
-    }
-
-    /// Drain established channel monitors whose alias was consumed locally.
-    pub fn take_pending_off_vm_remote_channel_demonitors(
-        &mut self,
-    ) -> Vec<PendingOffVmRemoteChannelDemonitor> {
-        std::mem::take(&mut self.pending_off_vm_remote_channel_demonitors)
     }
 
     /// Whether the exact VM-local channel alias is still live.
@@ -10780,7 +10736,35 @@ impl ProcessState {
         }
     }
 
-    /// Drain resolved inbound registered-name monitor bindings for the daemon.
+    /// Claim every parked outbound distribution signal, merged into the order
+    /// this scheduler's processes committed them.
+    ///
+    /// The claim owns the records: one that is never routed is a batch of
+    /// dropped signals. Registered-name monitor binds carry no wire frame and
+    /// are claimed separately by [`Self::take_pending_dist_name_monitor_binds`].
+    #[doc(hidden)]
+    pub fn take_dist_outbox(
+        &mut self,
+    ) -> DistOutboxClaim<PendingOwnedDistSend, PendingDistSpawnLink> {
+        DistOutboxClaim::new(
+            std::mem::take(&mut self.pending_owned_dist_sends).into_iter(),
+            std::mem::take(&mut self.pending_dist_monitors).into_iter(),
+            self.pending_dist_demonitors.drain(),
+            std::mem::take(&mut self.pending_dist_links).into_iter(),
+            std::mem::take(&mut self.pending_dist_unlinks).into_iter(),
+            std::mem::take(&mut self.pending_dist_group_leaders).into_iter(),
+            std::mem::take(&mut self.pending_dist_exits).into_iter(),
+            self.pending_dist_link_exits.drain(),
+            self.pending_dist_relationship_noprocs.drain(),
+            std::mem::take(&mut self.pending_dist_spawn_requests).into_iter(),
+            self.pending_dist_spawn_req_replies.drain(),
+            std::mem::take(&mut self.pending_dist_spawn_links).into_iter(),
+            std::mem::take(&mut self.pending_dist_spawn_monitors).into_iter(),
+            std::mem::take(&mut self.pending_off_vm_remote_channel_monitors).into_iter(),
+            std::mem::take(&mut self.pending_off_vm_remote_channel_demonitors).into_iter(),
+        )
+    }
+
     pub fn take_pending_dist_name_monitor_binds(&mut self) -> Vec<PendingDistNameMonitorBind> {
         let pending = std::mem::take(&mut self.pending_dist_name_monitor_binds);
         let monitors = self
@@ -10797,33 +10781,6 @@ impl ProcessState {
             .collect()
     }
 
-    /// Drain accumulated `PendingDistLink` entries. Daemon-side counterpart to
-    /// `take_pending_dist_monitors`: each entry is routed through
-    /// `DreamNode::send_link` to emit `DOP_LINK` on the wire and record the
-    /// `(local, remote)` pair in the connection's `dist_links` table (driving
-    /// the reverse `DOP_EXIT` on local exit / `noconnection` on nodedown).
-    pub fn take_pending_dist_links(&mut self) -> Vec<PendingDistLink> {
-        std::mem::take(&mut self.pending_dist_links)
-    }
-
-    /// Drain accumulated `PendingDistUnlink` entries. Daemon-side counterpart:
-    /// each entry is routed through `DreamNode::send_unlink` to emit
-    /// `DOP_UNLINK_ID` on the wire and remove the `(local, remote)` pair from
-    /// the connection's `dist_links` table.
-    pub fn take_pending_dist_unlinks(&mut self) -> Vec<PendingDistUnlink> {
-        std::mem::take(&mut self.pending_dist_unlinks)
-    }
-
-    /// Drain accumulated `PendingDistLinkExit` entries. Daemon-side counterpart:
-    /// each entry is routed through `DreamNode::flush_local_link_exit`, which
-    /// walks every peer's `dist_links` for the dead pid and emits the reverse
-    /// `{DOP_EXIT, DeadPid, RemoteLinker, Reason}` (link-death op), then drops
-    /// the entries. The selected owner-exit walk has already torn down the
-    /// local link half.
-    pub fn take_pending_dist_link_exits(&mut self) -> PendingDistLinkExitDrain {
-        PendingDistLinkExitDrain::from_owned(self.pending_dist_link_exits.drain())
-    }
-
     /// Restore an unattempted reverse link-exit claim to the empty FIFO.
     ///
     /// The node driver uses this only when failed-peer batch admission rejects
@@ -10834,56 +10791,6 @@ impl ProcessState {
         clippy::result_large_err,
         reason = "rollback returns the unchanged prepared distribution batch without another allocation"
     )]
-    pub fn restore_pending_dist_link_exits(
-        &mut self,
-        mut pending: PendingDistLinkExitDrain,
-    ) -> Result<(), PendingDistLinkExitDrain> {
-        {
-            match self.pending_dist_link_exits.restore_front(pending.entries) {
-                Ok(()) => Ok(()),
-                Err(entries) => {
-                    pending.entries = entries;
-                    Err(pending)
-                }
-            }
-        }
-    }
-
-    /// Drain queued inbound distribution relationships that must receive an
-    /// exact `noproc` response before the ordinary local-exit fanout.
-    pub fn take_pending_dist_relationship_noprocs(&mut self) -> Vec<PendingDistRelationshipNoproc> {
-        self.pending_dist_relationship_noprocs.drain().collect()
-    }
-
-    /// Drain accumulated `PendingDistSpawnRequest` entries. Daemon-side
-    /// counterpart: each entry is routed through
-    /// `DreamNode::send_spawn_request` to emit `DOP_SPAWN_REQUEST` on
-    /// the wire. The calling process blocks on `receive` awaiting the
-    /// `{spawn_reply, Ref, ok, Pid}` / `{spawn_reply, Ref, error, Reason}`
-    /// reply delivered by the incoming `DOP_SPAWN_REPLY` handler.
-    pub fn take_pending_dist_spawn_requests(&mut self) -> Vec<PendingDistSpawnRequest> {
-        std::mem::take(&mut self.pending_dist_spawn_requests)
-    }
-
-    /// Drain successful distributed-spawn link outcomes awaiting daemon-side
-    /// connection bookkeeping or abandoned-link cleanup.
-    pub fn take_pending_dist_spawn_links(&mut self) -> Vec<PendingDistSpawnLink> {
-        std::mem::take(&mut self.pending_dist_spawn_links)
-    }
-
-    /// Drain successful distributed-spawn monitors awaiting the daemon-side
-    /// connection record the node-down fan-out reads.
-    pub fn take_pending_dist_spawn_monitors(&mut self) -> Vec<PendingDistSpawnMonitor> {
-        std::mem::take(&mut self.pending_dist_spawn_monitors)
-    }
-
-    /// Claim the selected spawn-reply FIFO as an allocation-free owned drain.
-    pub fn take_pending_dist_spawn_req_replies(
-        &mut self,
-    ) -> OwnedBatchDrain<PendingDistSpawnReply> {
-        self.pending_dist_spawn_req_replies.drain()
-    }
-
     /// Drain peers whose next unretained cleanup requires connection teardown.
     ///
     /// The quarantine itself remains armed until node-down cleanup calls
@@ -10985,13 +10892,18 @@ impl ProcessState {
         &self,
         epoch: Option<&dreamvm_term::VmNodeConnectionEpoch>,
     ) -> Result<Vec<PendingDistMonitor>, std::collections::TryReserveError> {
-        let matches = |entry: &&PendingDistMonitor| {
+        let matches = |entry: &&Stamped<PendingDistMonitor>| {
             epoch.is_some() && entry.connection_epoch.as_ref() == epoch
         };
         let count = self.pending_dist_monitors.iter().filter(matches).count();
         let mut selected = Vec::new();
         selected.try_reserve_exact(count)?;
-        selected.extend(self.pending_dist_monitors.iter().filter(matches).cloned());
+        selected.extend(
+            self.pending_dist_monitors
+                .iter()
+                .filter(matches)
+                .map(|entry| PendingDistMonitor::clone(entry)),
+        );
         Ok(selected)
     }
 
@@ -11080,7 +10992,11 @@ impl ProcessState {
             return None;
         };
         self.pending_dist_monitors.remove(monitor_index);
-        Some(self.pending_owned_dist_sends.remove(send_index))
+        Some(
+            self.pending_owned_dist_sends
+                .remove(send_index)
+                .into_entry(),
+        )
     }
 
     /// Cancel one selected mailbox-await request while its distinct monitor
@@ -11115,7 +11031,11 @@ impl ProcessState {
             return None;
         };
         self.pending_dist_monitors.remove(monitor_index);
-        Some(self.pending_owned_dist_sends.remove(send_index))
+        Some(
+            self.pending_owned_dist_sends
+                .remove(send_index)
+                .into_entry(),
+        )
     }
 
     /// Cancel one selected off-VM request while it remains unpublished in
@@ -11137,7 +11057,11 @@ impl ProcessState {
                 }) if send_ref == reply_ref
             )
         })?;
-        Some(self.pending_owned_dist_sends.remove(send_index))
+        Some(
+            self.pending_owned_dist_sends
+                .remove(send_index)
+                .into_entry(),
+        )
     }
 
     /// Retain a PID only when its provenance belongs to this VM.
@@ -11507,8 +11431,9 @@ impl ProcessState {
                     < self.pending_off_vm_remote_channel_demonitors.capacity(),
                 "selected reply preadmits its demonitor seat"
             );
+            let demonitor = self.stamped(established.into_demonitor());
             self.pending_off_vm_remote_channel_demonitors
-                .push(established.into_demonitor());
+                .push(demonitor);
         }
         (sender, request)
     }
@@ -11610,8 +11535,9 @@ impl ProcessState {
                 .exact_local_identity_key()
                 .and_then(|key| self.established_off_vm_remote_channel_monitors.remove(&key))
             {
+                let demonitor = self.stamped(established.into_demonitor());
                 self.pending_off_vm_remote_channel_demonitors
-                    .push(established.into_demonitor());
+                    .push(demonitor);
             }
         }
         sender
@@ -11699,6 +11625,7 @@ impl ProcessState {
         &mut self,
         monitor: PendingOffVmRemoteChannelMonitor,
     ) {
+        let monitor = self.stamped(monitor);
         self.pending_off_vm_remote_channel_monitors.push(monitor);
     }
 
@@ -14247,6 +14174,7 @@ impl ProcessState {
             pending_dist_spawn_monitors,
             dist_spawn_cleanup,
             pending_dist_spawn_req_replies,
+            next_dist_signal_seq,
             clock_monitors,
             alias_table,
             name_registry,
@@ -14276,33 +14204,37 @@ impl ProcessState {
         let _: &Arc<dreamvm_resources::os_signal_inbox::OsSignalInbox> = os_signal_inbox;
         let _: &PortRegistryMap<PidRegistrySet> = dist_port_suspends;
 
-        let _: &Vec<PendingOwnedDistSend> = pending_owned_dist_sends;
-        let _: &Vec<PendingDistMonitor> = pending_dist_monitors;
-        let _: &Vec<PendingOffVmRemoteChannelMonitor> = pending_off_vm_remote_channel_monitors;
+        let _: &Vec<Stamped<PendingOwnedDistSend>> = pending_owned_dist_sends;
+        let _: &Vec<Stamped<PendingDistMonitor>> = pending_dist_monitors;
+        let _: &Vec<Stamped<PendingOffVmRemoteChannelMonitor>> =
+            pending_off_vm_remote_channel_monitors;
         let _: &HashMap<LocalRefIdentityKey, EstablishedOffVmRemoteChannelMonitor> =
             established_off_vm_remote_channel_monitors;
-        let _: &Vec<PendingOffVmRemoteChannelDemonitor> = pending_off_vm_remote_channel_demonitors;
+        let _: &Vec<Stamped<PendingOffVmRemoteChannelDemonitor>> =
+            pending_off_vm_remote_channel_demonitors;
         let _: &Vec<PendingDistNameMonitorBind> = pending_dist_name_monitor_binds;
         let _: &SharedInboundDistNameMonitors = inbound_dist_name_monitors;
 
-        let _: &OwnedBatchQueue<PendingDistDemonitor> = pending_dist_demonitors;
-        let _: &Vec<PendingDistLink> = pending_dist_links;
-        let _: &Vec<PendingDistExit> = pending_dist_exits;
+        let _: &OwnedBatchQueue<Stamped<PendingDistDemonitor>> = pending_dist_demonitors;
+        let _: &Vec<Stamped<PendingDistLink>> = pending_dist_links;
+        let _: &Vec<Stamped<PendingDistExit>> = pending_dist_exits;
 
-        let _: &Vec<PendingDistGroupLeader> = pending_dist_group_leaders;
+        let _: &Vec<Stamped<PendingDistGroupLeader>> = pending_dist_group_leaders;
 
         let _: fn(&PendingDistGroupLeader) = PendingDistGroupLeader::assert_gc_field_contract;
 
-        let _: &OwnedBatchQueue<PendingDistLinkExit> = pending_dist_link_exits;
+        let _: &OwnedBatchQueue<Stamped<PendingDistLinkExit>> = pending_dist_link_exits;
 
-        let _: &OwnedBatchQueue<PendingDistRelationshipNoproc> = pending_dist_relationship_noprocs;
-        let _: &Vec<PendingDistUnlink> = pending_dist_unlinks;
-        let _: &Vec<PendingDistSpawnRequest> = pending_dist_spawn_requests;
-        let _: &Vec<PendingDistSpawnLink> = pending_dist_spawn_links;
-        let _: &Vec<PendingDistSpawnMonitor> = pending_dist_spawn_monitors;
+        let _: &OwnedBatchQueue<Stamped<PendingDistRelationshipNoproc>> =
+            pending_dist_relationship_noprocs;
+        let _: &Vec<Stamped<PendingDistUnlink>> = pending_dist_unlinks;
+        let _: &Vec<Stamped<PendingDistSpawnRequest>> = pending_dist_spawn_requests;
+        let _: &Vec<Stamped<PendingDistSpawnLink>> = pending_dist_spawn_links;
+        let _: &Vec<Stamped<PendingDistSpawnMonitor>> = pending_dist_spawn_monitors;
         let _: &Arc<DistSpawnCleanupRegistry> = dist_spawn_cleanup;
+        let _: &u64 = next_dist_signal_seq;
 
-        let _: &OwnedBatchQueue<PendingDistSpawnReply> = pending_dist_spawn_req_replies;
+        let _: &OwnedBatchQueue<Stamped<PendingDistSpawnReply>> = pending_dist_spawn_req_replies;
         let _: &Arc<crate::clock_monitor::ClockMonitorRegistry> = clock_monitors;
         let _: &SharedAliasRegistry = alias_table;
         let _: &SharedNameRegistry = name_registry;
@@ -16264,6 +16196,11 @@ mod selected_tests {
         )
     }
 
+    /// Take one category of the claim, unwrapped from its stamps.
+    fn claimed<T>(category: impl Iterator<Item = Stamped<T>>) -> Vec<T> {
+        category.map(Stamped::into_entry).collect()
+    }
+
     #[test]
     fn resolved_publication_route_closed_before_ingress_is_missing() {
         use dreamvm_resources::cross_sched::Channel;
@@ -17117,6 +17054,241 @@ mod selected_tests {
         }
     }
 
+    /// Which category a claimed signal belongs to, for order assertions.
+    fn kind(
+        signal: &crate::DistSignal<PendingOwnedDistSend, PendingDistSpawnLink>,
+    ) -> &'static str {
+        use crate::DistSignal as Signal;
+        match signal {
+            Signal::Link(_) => "link",
+            Signal::Unlink(_) => "unlink",
+            Signal::Monitor(_) => "monitor",
+            Signal::Demonitor(_) => "demonitor",
+            Signal::SpawnRequest(_) => "spawn_request",
+            Signal::LinkExit(_) => "link_exit",
+            Signal::RelationshipNoproc(_) => "noproc",
+            _ => "other",
+        }
+    }
+
+    fn drained_kinds(state: &mut ProcessState) -> Vec<&'static str> {
+        let mut claim = state.take_dist_outbox();
+        let mut kinds = Vec::new();
+        while let Some(signal) = claim.next_signal() {
+            kinds.push(kind(&signal));
+        }
+        kinds
+    }
+
+    struct OutboxFixture {
+        state: ProcessState,
+        local: Pid,
+        remote: Pid,
+        peer: NodeName,
+    }
+
+    impl OutboxFixture {
+        fn new() -> Self {
+            let state = process_state();
+            let local = state.identity_domain().mint_pid(5, 0).unwrap();
+            Self {
+                state,
+                local,
+                remote: Pid::external(ErlPid::new(Atom::known("peer@host"), 41, 0, 1)),
+                peer: NodeName::parse("peer@host").unwrap(),
+            }
+        }
+
+        fn link(&mut self) {
+            self.state.queue_dist_link(PendingDistLink {
+                target_node: self.peer.clone(),
+                local: self.local.clone(),
+                remote: self.remote.clone(),
+            });
+        }
+
+        fn unlink(&mut self) {
+            self.state.queue_dist_unlink(PendingDistUnlink {
+                target_node: self.peer.clone(),
+                id: 7,
+                local: self.local.clone(),
+                remote: self.remote.clone(),
+            });
+        }
+
+        fn monitor(&mut self) {
+            let ref_ = self.state.mint_ref();
+            self.state.queue_dist_monitor(PendingDistMonitor {
+                connection_epoch: None,
+                watcher: self.local.clone(),
+                target: DistMonitorTarget::Pid(self.remote.clone()),
+                ref_,
+            });
+        }
+
+        fn demonitor(&mut self, watcher: &Pid) {
+            let ref_ = self.state.mint_ref();
+            self.state.queue_dist_demonitor(PendingDistDemonitor {
+                watcher: watcher.clone(),
+                target: DistMonitorTarget::Pid(self.remote.clone()),
+                ref_,
+            });
+        }
+
+        fn spawn_request(&mut self, marker: &'static str) -> DreamRef {
+            let request_ref = self.state.mint_ref();
+            self.state.queue_dist_spawn_request(selected_spawn_request(
+                self.peer.clone(),
+                self.local.clone(),
+                request_ref.clone(),
+                marker,
+            ));
+            request_ref
+        }
+    }
+
+    #[test]
+    fn outbox_claim_merges_categories_in_commit_order() {
+        let mut outbox = OutboxFixture::new();
+        outbox.unlink();
+        outbox.link();
+        outbox.spawn_request("first");
+        outbox.monitor();
+        let local = outbox.local.clone();
+        outbox.demonitor(&local);
+        outbox.link();
+        outbox.unlink();
+
+        assert_eq!(
+            drained_kinds(&mut outbox.state),
+            [
+                "unlink",
+                "link",
+                "spawn_request",
+                "monitor",
+                "demonitor",
+                "link",
+                "unlink"
+            ],
+            "the claim replays the order the processes committed, not category order"
+        );
+    }
+
+    #[test]
+    fn outbox_claim_stamps_strictly_increase_across_one_merge() {
+        let mut outbox = OutboxFixture::new();
+        outbox.monitor();
+        outbox.link();
+        outbox.monitor();
+        outbox.unlink();
+
+        let mut claim = outbox.state.take_dist_outbox();
+        let mut previous = None;
+        while !claim.is_empty() {
+            let bit = claim.earliest().expect("a non-empty claim has a head");
+            let seq = claim.peek_seq(bit).expect("the earliest head is peekable");
+            assert!(previous.is_none_or(|before| before < seq));
+            previous = Some(seq);
+            claim.next_signal().expect("the earliest head pops");
+        }
+    }
+
+    #[test]
+    fn single_category_claim_pops_without_comparing_stamps() {
+        let mut outbox = OutboxFixture::new();
+        outbox.link();
+        outbox.link();
+
+        let claim = outbox.state.take_dist_outbox();
+        assert_eq!(claim.mask.count_ones(), 1);
+        assert_eq!(
+            drained_kinds_of(claim),
+            ["link", "link"],
+            "a lone category drains in its own FIFO order"
+        );
+    }
+
+    fn drained_kinds_of(
+        mut claim: DistOutboxClaim<PendingOwnedDistSend, PendingDistSpawnLink>,
+    ) -> Vec<&'static str> {
+        let mut kinds = Vec::new();
+        while let Some(signal) = claim.next_signal() {
+            kinds.push(kind(&signal));
+        }
+        kinds
+    }
+
+    #[test]
+    fn owner_exit_batches_stamp_at_commit_in_noproc_link_exit_demonitor_order() {
+        let mut outbox = OutboxFixture::new();
+        let dying = outbox.local.clone();
+        let prepared_noproc = outbox
+            .state
+            .prepare_dist_relationship_noproc(PendingDistRelationshipNoproc::Link {
+                local: dying.clone(),
+                remote: outbox.remote.clone(),
+            })
+            .expect("one noproc response reserves its batch");
+        let mut link_exit_batch = PreparedOwnedBatch::try_with_capacity(1).unwrap();
+        link_exit_batch.push_prepared(Stamped::unstamped(PendingDistLinkExit {
+            pid: dying.clone(),
+            reason: dreamvm_term::OwnedTerm::portable_atom(Atom::known("boom")),
+            trace_token: None,
+        }));
+        let mut demonitor_batch = PreparedOwnedBatch::try_with_capacity(1).unwrap();
+        demonitor_batch.push_prepared(Stamped::unstamped(PendingDistDemonitor {
+            watcher: dying.clone(),
+            target: DistMonitorTarget::Pid(outbox.remote.clone()),
+            ref_: outbox.state.mint_ref(),
+        }));
+
+        // A single-entry commit between prepare and batch commit must stamp
+        // earlier than the batches, because stamps belong to the commit.
+        outbox.link();
+        outbox
+            .state
+            .commit_selected_owner_exit_dist_relationship_noprocs(prepared_noproc.0);
+        outbox
+            .state
+            .commit_selected_owner_exit_dist_link_exits(link_exit_batch);
+        outbox
+            .state
+            .commit_selected_owner_exit_dist_demonitors(demonitor_batch);
+
+        assert_eq!(
+            drained_kinds(&mut outbox.state),
+            ["link", "noproc", "link_exit", "demonitor"]
+        );
+    }
+
+    #[test]
+    fn withdrawals_keep_the_remaining_stamps_and_their_order() {
+        let mut outbox = OutboxFixture::new();
+        let watcher = outbox.local.clone();
+        let other = outbox.state.identity_domain().mint_pid(6, 0).unwrap();
+        outbox.spawn_request("first");
+        outbox.demonitor(&watcher);
+        let doomed = outbox.spawn_request("second");
+        outbox.link();
+        outbox.demonitor(&other);
+        outbox.spawn_request("third");
+
+        assert!(
+            outbox
+                .state
+                .cancel_queued_dist_spawn_request(&watcher, &doomed)
+        );
+        outbox
+            .state
+            .discard_pending_dist_demonitors_for(Some(&watcher));
+
+        assert_eq!(
+            drained_kinds(&mut outbox.state),
+            ["spawn_request", "link", "demonitor", "spawn_request"],
+            "withdrawing one record leaves the others where they were committed"
+        );
+    }
+
     #[test]
     fn selected_spawn_reply_admission_publishes_one_fifo_entry() {
         let mut state = process_state();
@@ -17144,12 +17316,12 @@ mod selected_tests {
             .expect("one private reply seat is admitted")
             .fill(reply);
         assert!(
-            state.take_pending_dist_spawn_req_replies().is_empty(),
+            claimed(state.take_dist_outbox().spawn_replies).is_empty(),
             "preparation alone cannot publish the reply"
         );
 
         state.commit_selected_dist_spawn_reply(prepared);
-        let mut claimed = state.take_pending_dist_spawn_req_replies();
+        let mut claimed = claimed(state.take_dist_outbox().spawn_replies).into_iter();
         let published = claimed.next().expect("the committed reply is visible");
         assert_eq!(published.peer_node, peer);
         assert_eq!(published.to, requester);
@@ -17176,22 +17348,18 @@ mod selected_tests {
         let peer = NodeName::parse("peer@host").expect("the disconnected peer is valid");
         let survivor = NodeName::parse("survivor@host").expect("the connected peer is valid");
 
-        state
-            .pending_dist_spawn_requests
-            .push(selected_spawn_request(
-                peer.clone(),
-                requester.clone(),
-                first_ref.clone(),
-                "first_args",
-            ));
-        state
-            .pending_dist_spawn_requests
-            .push(selected_spawn_request(
-                peer.clone(),
-                requester.clone(),
-                second_ref.clone(),
-                "second_args",
-            ));
+        state.queue_dist_spawn_request(selected_spawn_request(
+            peer.clone(),
+            requester.clone(),
+            first_ref.clone(),
+            "first_args",
+        ));
+        state.queue_dist_spawn_request(selected_spawn_request(
+            peer.clone(),
+            requester.clone(),
+            second_ref.clone(),
+            "second_args",
+        ));
         let claimed = state
             .take_selected_pending_dist_spawn_request(&requester, &first_ref)
             .expect("the exact queued request remains withdrawable");
@@ -17283,11 +17451,11 @@ mod selected_tests {
         let prepared = state
             .prepare_dist_relationship_noproc(pending)
             .expect("one relationship response reserves one exact queue slot");
-        assert!(state.take_pending_dist_relationship_noprocs().is_empty());
+        assert!(claimed(state.take_dist_outbox().relationship_noprocs).is_empty());
 
         state.commit_dist_relationship_noproc(prepared);
         assert_eq!(
-            state.take_pending_dist_relationship_noprocs(),
+            claimed(state.take_dist_outbox().relationship_noprocs),
             vec![expected]
         );
     }
@@ -17313,9 +17481,9 @@ mod selected_tests {
                 ref_: reference.clone(),
             })
             .expect("one monitor reserves one exact queue seat");
-        assert!(state.take_pending_dist_monitors().is_empty());
+        assert!(claimed(state.take_dist_outbox().monitors).is_empty());
         state.commit_selected_dist_monitor(monitor);
-        let monitors = state.take_pending_dist_monitors();
+        let monitors = claimed(state.take_dist_outbox().monitors);
         assert_eq!(monitors.len(), 1);
         assert_eq!(monitors[0].watcher, watcher);
         assert_eq!(monitors[0].target, DistMonitorTarget::Pid(remote.clone()));
@@ -17328,9 +17496,9 @@ mod selected_tests {
                 ref_: monitors[0].ref_.clone(),
             })
             .expect("one demonitor reserves one exact queue seat");
-        assert!(state.take_pending_dist_demonitors().is_empty());
+        assert!(claimed(state.take_dist_outbox().demonitors).is_empty());
         state.commit_selected_dist_demonitor(demonitor);
-        let demonitors = state.take_pending_dist_demonitors();
+        let demonitors = claimed(state.take_dist_outbox().demonitors);
         assert_eq!(demonitors.len(), 1);
         assert_eq!(demonitors[0].watcher, monitors[0].watcher);
         assert_eq!(demonitors[0].target, monitors[0].target);
@@ -17344,9 +17512,9 @@ mod selected_tests {
                 remote: remote.clone(),
             })
             .expect("one link reserves one exact queue seat");
-        assert!(state.take_pending_dist_links().is_empty());
+        assert!(claimed(state.take_dist_outbox().links).is_empty());
         state.commit_selected_dist_link(link);
-        let links = state.take_pending_dist_links();
+        let links = claimed(state.take_dist_outbox().links);
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].target_node, peer.clone());
         assert_eq!(links[0].local, watcher);
@@ -17360,9 +17528,9 @@ mod selected_tests {
                 remote: links[0].remote.clone(),
             })
             .expect("one unlink reserves one exact queue seat");
-        assert!(state.take_pending_dist_unlinks().is_empty());
+        assert!(claimed(state.take_dist_outbox().unlinks).is_empty());
         state.commit_selected_dist_unlink(unlink);
-        let unlinks = state.take_pending_dist_unlinks();
+        let unlinks = claimed(state.take_dist_outbox().unlinks);
         assert_eq!(unlinks.len(), 1);
         assert_eq!(unlinks[0].id, 73);
         assert_eq!(unlinks[0].local, links[0].local);
@@ -17935,7 +18103,7 @@ mod selected_tests {
             }),
         ));
         state.establish_off_vm_remote_channel_monitor(&monitor);
-        state.pending_off_vm_remote_channel_monitors.push(monitor);
+        state.queue_off_vm_remote_channel_monitor(monitor);
 
         let prepared = state
             .prepare_selected_channel_monitor_down(&alias)
@@ -17955,9 +18123,7 @@ mod selected_tests {
         assert!(state.pending_off_vm_remote_channel_monitors.is_empty());
         assert!(state.established_off_vm_remote_channel_monitors.is_empty());
         assert!(
-            state
-                .take_pending_off_vm_remote_channel_demonitors()
-                .is_empty(),
+            claimed(state.take_dist_outbox().off_vm_demonitors).is_empty(),
             "a peer-originated terminal does not emit a redundant demonitor"
         );
         assert!(!state.has_channel_alias(&alias));
@@ -18042,7 +18208,7 @@ mod selected_tests {
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0].as_portable_atom(), Some(&Atom::known("reply")));
         assert!(!state.has_channel_alias(&retained_alias));
-        let cleanup = state.take_pending_off_vm_remote_channel_demonitors();
+        let cleanup = claimed(state.take_dist_outbox().off_vm_demonitors);
         assert_eq!(cleanup.len(), earlier_capacity + 1);
         assert_eq!(
             cleanup

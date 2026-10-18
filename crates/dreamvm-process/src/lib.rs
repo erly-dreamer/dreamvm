@@ -101,6 +101,7 @@ pub mod alias_registry;
 pub mod authority_observation;
 #[doc(hidden)]
 pub mod clock_monitor;
+mod dist_signal;
 mod dist_spawn_cleanup_limit;
 pub mod inbox;
 pub mod inbox_directory;
@@ -391,6 +392,8 @@ pub use signal_queue::{ResidentSignalExitOrigin, ResidentSignalRoot};
 
 pub use signals::{ExitReason, MonitorRef, SignalDispatch};
 
+#[doc(hidden)]
+pub use dist_signal::{DistOutboxClaim, DistSignal, DistSignalSeq, Stamped};
 /// Rustler `enif_send` prepare/trace/commit compatibility token.
 ///
 /// DREAM-native code should use [`ProcessTable::deliver_send`] for BEAM send
@@ -416,7 +419,7 @@ pub use table::{
     DistSpawnReplyInput, DistSpawnReplyOutcome, DistSpawnReplyResult, DistSpawnReplyState,
     LocalPidKey, NameRegError, NameRegistrationFailure, OffVmRemoteAction,
     OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistExit, PendingDistLink,
-    PendingDistLinkExit, PendingDistLinkExitDrain, PendingDistMonitor, PendingDistNameMonitorBind,
+    PendingDistLinkExit, PendingDistMonitor, PendingDistNameMonitorBind,
     PendingDistRelationshipNoproc, PendingDistSpawnLink, PendingDistSpawnMonitor,
     PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
     PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor, ProcessSnapshot,
