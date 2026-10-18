@@ -18,8 +18,9 @@
 mod support;
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::Command;
-use support::{otp_root, tempdir};
+use support::tempdir;
 
 const CORPUS: &str = include_str!("support/map_query_corpus.erl");
 const MODULE: &str = "map_query_corpus";
@@ -29,8 +30,7 @@ const SLOT_EXIT_NOISE: i64 = 5;
 /// `(context_switches, reductions)` per loop name.
 type Loops = BTreeMap<String, (i64, i64)>;
 
-fn run_loops() -> (Loops, Loops) {
-    let otp_root = otp_root().expect("pinned OTP is required for this differential");
+fn run_loops(otp_root: &Path) -> (Loops, Loops) {
     let dir = tempdir("map-query-slot-exit");
     support::erlc(
         &otp_root.join("bin").join("erlc"),
@@ -38,7 +38,7 @@ fn run_loops() -> (Loops, Loops) {
         &[(MODULE, CORPUS)],
     );
     let eval = format!("{MODULE}:loops(), halt().");
-    let otp = Command::new(support::tool_bin(&otp_root, "erl"))
+    let otp = Command::new(support::tool_bin(otp_root, "erl"))
         .args(["-noshell", "-pa"])
         .arg(&*dir)
         .args(["-eval", &eval])
@@ -78,10 +78,10 @@ fn parse(output: &str) -> Loops {
 
 #[test]
 fn bounded_map_queries_stay_in_the_slot_like_otp() {
-    if otp_root().is_none() {
+    let Some(otp) = support::canonical_otp() else {
         return;
-    }
-    let (otp, dream) = run_loops();
+    };
+    let (otp, dream) = run_loops(otp.root());
     assert_eq!(
         otp.keys().collect::<Vec<_>>(),
         dream.keys().collect::<Vec<_>>(),

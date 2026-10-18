@@ -22,15 +22,15 @@
 
 mod support;
 
+use std::path::Path;
 use std::process::Command;
-use support::{otp_root, tempdir};
+use support::tempdir;
 
 const CORPUS: &str = include_str!("support/map_query_corpus.erl");
 const MODULE: &str = "map_query_corpus";
 
 /// Run `Module:Function()` on OTP and on DREAM and return both stdouts.
-fn run_both(function: &str) -> (String, String) {
-    let otp_root = otp_root().expect("pinned OTP is required for this differential");
+fn run_both(otp_root: &Path, function: &str) -> (String, String) {
     let dir = tempdir("map-query-corpus");
     support::erlc(
         &otp_root.join("bin").join("erlc"),
@@ -38,7 +38,7 @@ fn run_both(function: &str) -> (String, String) {
         &[(MODULE, CORPUS)],
     );
     let eval = format!("{MODULE}:{function}(), halt().");
-    let otp = Command::new(support::tool_bin(&otp_root, "erl"))
+    let otp = Command::new(support::tool_bin(otp_root, "erl"))
         .args(["-noshell", "-pa"])
         .arg(&*dir)
         .args(["-eval", &eval])
@@ -59,10 +59,10 @@ fn run_both(function: &str) -> (String, String) {
 
 #[test]
 fn compound_map_queries_and_equality_match_otp() {
-    if otp_root().is_none() {
+    let Some(otp) = support::canonical_otp() else {
         return;
-    }
-    let (otp, dream) = run_both("main");
+    };
+    let (otp, dream) = run_both(otp.root(), "main");
     assert!(
         otp.lines().count() > 4000,
         "the OTP oracle printed an unexpectedly short corpus"
