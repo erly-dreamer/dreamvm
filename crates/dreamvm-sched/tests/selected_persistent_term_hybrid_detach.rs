@@ -360,6 +360,32 @@ fn selected_persistent_term_detaches_one_hybrid_cohort_across_major_gc() {
     let mut scenario = Scenario::new();
     assert!(scenario.table_is_empty());
 
+    let empty_entry = scenario.spawn_with_opts("empty_snapshot", SpawnOpts::default());
+    let mut empty_snapshot = None;
+    for _ in 0..DRIVE_BUDGET {
+        match scenario.scheduler.run_one() {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == empty_entry => {
+                empty_snapshot = Some(value);
+                break;
+            }
+            RunResult::Exited(pid, reason, _) if pid == empty_entry => {
+                panic!("empty persistent-term get/0 probe exited abnormally: {reason:?}")
+            }
+            RunResult::Exception(pid, error) if pid == empty_entry => {
+                panic!("empty persistent-term get/0 probe raised: {error:?}")
+            }
+            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                panic!("node terminated while checking empty persistent-term get/0")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        decode(empty_snapshot.expect("empty persistent-term get/0 probe exceeded its budget")),
+        vec![Token::Small(0)],
+    );
+    assert!(scenario.table_is_empty());
+
     let entry = scenario.spawn_with_opts(
         "run",
         SpawnOpts {
@@ -541,9 +567,17 @@ fn selected_persistent_term_detaches_one_hybrid_cohort_across_major_gc() {
             RunResult::Exited(pid, reason, _) if pid == entry => {
                 panic!("persistent-term fixture exited abnormally: {reason:?}")
             }
-            RunResult::Exception(pid, error) if pid == entry => {
-                panic!("persistent-term fixture raised: {error:?}")
-            }
+            RunResult::Exception(pid, error) if pid == entry => match error {
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                    let (class, flags, reason, stacktrace) = exception.into_parts();
+                    panic!(
+                        "persistent-term fixture raised {class:?} {flags:?}: reason={:?}, stacktrace={:?}",
+                        dreamvm_etf::owned_to_etf(reason),
+                        dreamvm_etf::owned_to_etf(stacktrace),
+                    )
+                }
+                error => panic!("persistent-term fixture raised: {error:?}"),
+            },
             RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
                 panic!("node terminated while driving persistent-term fixture")
             }

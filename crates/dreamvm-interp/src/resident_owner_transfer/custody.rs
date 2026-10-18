@@ -6826,7 +6826,7 @@ pub(crate) enum ResidentPersistentTermStageOwnerFlight {
     SourcesReady,
     Snapshot {
         cursor: dreamvm_term::ResidentPersistentTermSnapshot,
-        pairs: Vec<(dreamvm_term::OwnedTerm, dreamvm_term::OwnedTerm)>,
+        roots: Vec<dreamvm_term::OwnedTerm>,
     },
     Info {
         cursor: dreamvm_term::ResidentPersistentTermInfoCursor,
@@ -7024,8 +7024,8 @@ impl crate::resident_owner_transfer::Custody for ResidentPersistentTermStage {
             (ResidentPersistentTermStage::SourcesReady, ResidentPersistentTermStageOwnerForwardStorage::SourcesReady {  }) => {
                 ResidentPersistentTermStageOwnerFlight::SourcesReady
             }
-            (ResidentPersistentTermStage::Snapshot { cursor, pairs }, ResidentPersistentTermStageOwnerForwardStorage::Snapshot {  }) => {
-                ResidentPersistentTermStageOwnerFlight::Snapshot { cursor, pairs }
+            (ResidentPersistentTermStage::Snapshot { cursor, roots }, ResidentPersistentTermStageOwnerForwardStorage::Snapshot {  }) => {
+                ResidentPersistentTermStageOwnerFlight::Snapshot { cursor, roots }
             }
             (ResidentPersistentTermStage::Info { cursor }, ResidentPersistentTermStageOwnerForwardStorage::Info {  }) => {
                 ResidentPersistentTermStageOwnerFlight::Info { cursor }
@@ -7060,8 +7060,8 @@ impl crate::resident_owner_transfer::Custody for ResidentPersistentTermStage {
             (ResidentPersistentTermStageOwnerFlight::SourcesReady, ResidentPersistentTermStageOwnerInverseStorage::SourcesReady {  }) => {
                 ResidentPersistentTermStage::SourcesReady
             }
-            (ResidentPersistentTermStageOwnerFlight::Snapshot { cursor, pairs }, ResidentPersistentTermStageOwnerInverseStorage::Snapshot {  }) => {
-                ResidentPersistentTermStage::Snapshot { cursor, pairs }
+            (ResidentPersistentTermStageOwnerFlight::Snapshot { cursor, roots }, ResidentPersistentTermStageOwnerInverseStorage::Snapshot {  }) => {
+                ResidentPersistentTermStage::Snapshot { cursor, roots }
             }
             (ResidentPersistentTermStageOwnerFlight::Info { cursor }, ResidentPersistentTermStageOwnerInverseStorage::Info {  }) => {
                 ResidentPersistentTermStage::Info { cursor }

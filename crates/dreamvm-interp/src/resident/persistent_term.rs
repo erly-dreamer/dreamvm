@@ -88,7 +88,7 @@ pub(crate) enum ResidentPersistentTermStage {
     SourcesReady,
     Snapshot {
         cursor: dreamvm_term::ResidentPersistentTermSnapshot,
-        pairs: Vec<(dreamvm_term::OwnedTerm, dreamvm_term::OwnedTerm)>,
+        roots: Vec<dreamvm_term::OwnedTerm>,
     },
     Info {
         cursor: dreamvm_term::ResidentPersistentTermInfoCursor,
@@ -596,7 +596,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
-    /// Start a version-bound get/0 snapshot after exact pair storage reserves.
+    /// Start a version-bound get/0 snapshot after exact root storage reserves.
     #[doc(hidden)]
     pub fn install_persistent_term_snapshot(
         &mut self,
@@ -621,12 +621,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             return Err((ResidentPersistentTermFailure::StaleRequest, cursor));
         }
-        let mut pairs = Vec::new();
-        let len = cursor.len();
-        if pairs.try_reserve_exact(len).is_err() || pairs.capacity() != len {
+        let root_count = match cursor.len().checked_mul(2) {
+            Some(root_count) => root_count,
+            None => return Err((ResidentPersistentTermFailure::Allocation, cursor)),
+        };
+        let mut roots = Vec::new();
+        if roots.try_reserve_exact(root_count).is_err() || roots.capacity() != root_count {
             return Err((ResidentPersistentTermFailure::Allocation, cursor));
         }
-        holder.stage = ResidentPersistentTermStage::Snapshot { cursor, pairs };
+        holder.stage = ResidentPersistentTermStage::Snapshot { cursor, roots };
         Ok(())
     }
 
@@ -641,7 +644,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .resident_persistent_term
             .as_mut()
             .expect("validated holder");
-        let ResidentPersistentTermStage::Snapshot { cursor, pairs } = &mut holder.stage else {
+        let ResidentPersistentTermStage::Snapshot { cursor, roots } = &mut holder.stage else {
             return Err(ResidentPersistentTermFailure::StaleRequest);
         };
         match cursor.next().map_err(|rejection| {
@@ -652,15 +655,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
         })? {
             dreamvm_term::ResidentPersistentTermSnapshotStep::Pair { key, value, .. } => {
-                assert!(pairs.len() < pairs.capacity());
-                pairs.push((key, value));
+                assert!(roots.len() < roots.capacity());
+                roots.push(key);
+                roots.push(value);
                 Ok(false)
             }
             dreamvm_term::ResidentPersistentTermSnapshotStep::End => {
-                let pair_count = pairs.len();
-                let root_count = pair_count
-                    .checked_mul(2)
-                    .ok_or(ResidentPersistentTermFailure::Allocation)?;
+                let root_count = roots.len();
+                let pair_count = root_count / 2;
                 let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
                     let mut list = builder.nil()?;
                     for pair in (0..pair_count).rev() {
@@ -680,17 +682,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     builder.select_result(list)
                 })
                 .map_err(|_| ResidentPersistentTermFailure::Allocation)?;
-                let mut owned = Vec::new();
-                owned
-                    .try_reserve_exact(root_count)
-                    .map_err(|_| ResidentPersistentTermFailure::Allocation)?;
-                if owned.capacity() != root_count {
-                    return Err(ResidentPersistentTermFailure::Allocation);
-                }
-                for (key, value) in pairs.drain(..) {
-                    owned.push(key);
-                    owned.push(value);
-                }
+                let owned = std::mem::take(roots);
                 holder.stage = ResidentPersistentTermStage::Import {
                     owned: Some(owned),
                     plan: Some(plan),
