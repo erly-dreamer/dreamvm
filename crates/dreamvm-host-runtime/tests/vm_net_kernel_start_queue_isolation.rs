@@ -33,8 +33,6 @@ fn bare_scheduler(runtime: &tokio::runtime::Runtime) -> Scheduler {
 fn scheduler(runtime: &tokio::runtime::Runtime) -> Scheduler {
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP auth owner");
-    let ebins = otp.ebin_dirs().expect("pinned OTP module paths");
     let modules = [
         "auth",
         "gen",
@@ -47,13 +45,9 @@ fn scheduler(runtime: &tokio::runtime::Runtime) -> Scheduler {
         "maps",
     ]
     .map(|name| {
-        let path = ebins
-            .iter()
-            .map(|ebin| ebin.join(format!("{name}.beam")))
-            .find(|path| path.is_file())
-            .expect("actual OTP auth dependency");
-        let bytes = std::fs::read(path).expect("read actual OTP module");
-        let module = dreamvm_loader::parse_beam(&bytes).expect("parse actual OTP module");
+        let bytes = dreamvm_test_fixtures::otp_fixture_bytes(name)
+            .expect("committed pinned OTP auth dependency");
+        let module = dreamvm_loader::parse_beam(bytes).expect("parse actual OTP module");
         Arc::new(dreamvm_ir::lower(&module, &bifs).expect("lower actual OTP module"))
     });
     let mut scheduler = Scheduler::new(AtomTable::default(), bifs).expect("qualified VM");
@@ -177,21 +171,29 @@ fn drive_until_request(
 }
 
 fn drive_until_exit(
-    scheduler: &mut Scheduler,
+    schedulers: &mut [Scheduler],
     runtime: &tokio::runtime::Runtime,
     caller: &DreamPid,
+    stage: &str,
 ) -> OwnedTerm {
     let deadline = Instant::now() + TIMEOUT;
     loop {
         runtime.block_on(tokio::task::yield_now());
-        if let RunResult::Exited(pid, _, value) = scheduler.run_one()
-            && &pid == caller
-        {
-            return value;
+        for scheduler in schedulers.iter_mut() {
+            if let RunResult::Exited(pid, _, value) = scheduler.run_one()
+                && &pid == caller
+            {
+                return value;
+            }
         }
         assert!(
             Instant::now() < deadline,
-            "original requester did not resume"
+            "original requester did not resume at {stage}: {:?}",
+            schedulers
+                .iter()
+                .map(|scheduler| scheduler
+                    .test_with_resident(caller, |process| process.status.clone()))
+                .collect::<Vec<_>>()
         );
     }
 }
@@ -290,7 +292,10 @@ fn admitted_starts_and_replies_stay_with_their_exact_vm() {
         .reply
         .send(Ok(child_a.clone()))
         .expect("original A readiness");
-    assert_ok_pid(&drive_until_exit(&mut a, &runtime, &caller_a), &child_a);
+    assert_ok_pid(
+        &drive_until_exit(std::slice::from_mut(&mut a), &runtime, &caller_a, "A"),
+        &child_a,
+    );
     let pending_b = b.run_one();
     assert!(!matches!(pending_b, RunResult::Exited(ref pid, _, _) if pid == &caller_b));
     assert_eq!(
@@ -302,7 +307,10 @@ fn admitted_starts_and_replies_stay_with_their_exact_vm() {
         .reply
         .send(Ok(child_b.clone()))
         .expect("original B readiness");
-    assert_ok_pid(&drive_until_exit(&mut b, &runtime, &caller_b), &child_b);
+    assert_ok_pid(
+        &drive_until_exit(std::slice::from_mut(&mut b), &runtime, &caller_b, "B"),
+        &child_b,
+    );
     retire_transport(&mut a, &runtime, &child_a, &lifecycle_a);
     retire_transport(&mut b, &runtime, &child_b, &lifecycle_b);
     queue_a.close();
@@ -354,7 +362,7 @@ fn sibling_child_suspends_and_resumes_through_the_shared_queue() {
         .send(Ok(child.clone()))
         .expect("original sibling readiness");
     assert_ok_pid(
-        &drive_until_exit(&mut schedulers[1], &runtime, &caller),
+        &drive_until_exit(&mut schedulers, &runtime, &caller, "sibling"),
         &child,
     );
     retire_transport(&mut schedulers[1], &runtime, &child, &lifecycle);

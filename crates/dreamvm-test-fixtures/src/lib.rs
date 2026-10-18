@@ -1246,6 +1246,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "bif_reduction_cost",
     // Real OTP `dict`, including the `ets:foldl(..,dict:store(..),dict:new(),T)`
     // callback the Dialyzer code server runs (`ets_dict_to_dict/1`).
+    // The actual managed cookie callback and its protected ETS state.
+    "otp/auth",
     "otp/dict",
     "otp/gen_server",
     "otp/gen",
