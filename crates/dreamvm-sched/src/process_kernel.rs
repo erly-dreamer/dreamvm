@@ -87245,11 +87245,8 @@ impl ProcessKernel {
             .0
             .clone();
         let mut trace = self.prepare_port_queued_input(table, &port, None, scheduler_id)?;
-        // Readiness has no RECEIVE message. Retire that unused borrowed
-        // snapshot outside its original registry guard before source withdrawal.
-        if let Some(routes) = trace.storage[0].routes.take() {
-            retain_first_panic(routes.retire(), &mut trace.storage[0].incident);
-        }
+        // Readiness retains only SCHEDULE routes; callback output routes are
+        // captured later, after the original read reaches its callback.
         let mut original = table
             .take_selected_port_delivery_front()
             .expect("same original read FIFO source");
