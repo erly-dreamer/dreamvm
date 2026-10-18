@@ -3,6 +3,212 @@
 use super::*;
 
 #[test]
+fn b5_minor_promotes_only_the_previous_young_survivors_after_growth() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let root = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+        .unwrap();
+    let first = owner
+        .collect_stopped_for(
+            &domain.lease,
+            Box::new([root]),
+            B5CollectionMode::Minor,
+            None,
+        )
+        .ok()
+        .expect("a fresh live cons survives its first minor collection");
+    assert_eq!(
+        first.owner.generation_word_lens(),
+        (2, 0),
+        "the first survivor remains young until the next minor collection"
+    );
+
+    let grown = first
+        .owner
+        .grow_stopped(
+            first.roots,
+            B5Growth {
+                young_capacity: 16,
+                old_capacity: 16,
+                cold_capacity: 4,
+            },
+        )
+        .ok()
+        .expect("growth relocates the existing survivor boundary");
+    owner = grown.owner;
+    let fresh = owner
+        .try_append_rooted_snapshot_cons(
+            &grown.roots,
+            0,
+            ExecutionWord::small(17).unwrap(),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .expect("the fresh cons fits after the relocated survivor")
+        .exported_root;
+    let second = owner
+        .collect_stopped_for(
+            &domain.lease,
+            Box::new([fresh]),
+            B5CollectionMode::Minor,
+            None,
+        )
+        .ok()
+        .expect("both cons cells survive the second minor collection");
+    assert_eq!(
+        second.owner.generation_word_lens(),
+        (2, 2),
+        "only the prior survivor promotes; the later append remains young"
+    );
+
+    let full = second
+        .owner
+        .collect_stopped_for(&domain.lease, second.roots, B5CollectionMode::Full, None)
+        .ok()
+        .expect("full collection returns all retained cells to young space");
+    assert_eq!(full.owner.generation_word_lens(), (4, 0));
+    owner = full.owner;
+    let fresh = owner
+        .try_append_rooted_snapshot_cons(
+            &full.roots,
+            0,
+            ExecutionWord::small(23).unwrap(),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .expect("a new cons fits after the full-collection survivors")
+        .exported_root;
+    let after_full = owner
+        .collect_stopped_for(
+            &domain.lease,
+            Box::new([fresh]),
+            B5CollectionMode::Minor,
+            None,
+        )
+        .ok()
+        .expect("the next minor distinguishes full survivors from fresh data");
+    assert_eq!(after_full.owner.generation_word_lens(), (2, 4));
+    after_full.owner.close();
+}
+
+#[test]
+fn b5_minor_keeps_old_cold_objects_but_collects_a_fresh_import_after_growth() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+        let integer = builder.integer_from_magnitude(true, &[7, 1])?;
+        builder.select_result(integer)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let original = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+    let first = owner
+        .collect_stopped_for(
+            &domain.lease,
+            Box::new([original.exported_root]),
+            B5CollectionMode::Minor,
+            None,
+        )
+        .ok()
+        .expect("only the original cold integer survives its first minor");
+    assert_eq!(first.report.replacement.cold_len, 1);
+    let descriptor = LiveB5Source::open(&first.owner).unwrap().descriptor;
+    let grown = first
+        .owner
+        .grow_stopped(
+            first.roots,
+            B5Growth {
+                young_capacity: descriptor.young_capacity + 32,
+                old_capacity: descriptor.old_capacity + 16,
+                cold_capacity: descriptor.cold_capacity + 8,
+            },
+        )
+        .ok()
+        .expect("cold survivor age survives stopped growth");
+    let transit = grown
+        .owner
+        .prepare_fragment_heap_copy_transit(&domain.lease, fragments.sealed_alias_numeric_graph())
+        .unwrap();
+    let imported = grown
+        .owner
+        .install_fragment_copy(&domain.lease, grown.roots, transit)
+        .unwrap_or_else(|_| panic!("a later fresh boxed integer is imported"));
+    let second = imported
+        .owner
+        .collect_stopped_for(
+            &domain.lease,
+            Box::new([
+                imported.existing_roots[0],
+                *imported.exported_roots.last().unwrap(),
+            ]),
+            B5CollectionMode::Minor,
+            None,
+        )
+        .ok()
+        .expect("the original integer matures while the fresh import stays young");
+    assert_eq!(second.report.replacement.cold_len, 2);
+    let unrooted = second
+        .owner
+        .collect_stopped_for(&domain.lease, Box::new([]), B5CollectionMode::Minor, None)
+        .ok()
+        .expect("a minor retains old cold storage without a caller root");
+    assert_eq!(
+        unrooted.report.replacement.cold_len, 1,
+        "the old integer remains while the unrooted newer import is collected"
+    );
+    let reference = unrooted
+        .owner
+        .descriptor_reference(NonZeroU32::MIN)
+        .unwrap();
+    let ResidentDescriptorView::BigInt(integer) =
+        unrooted.owner.project_descriptor(reference).unwrap()
+    else {
+        panic!("the surviving cold object is the original integer")
+    };
+    assert_eq!(integer.sign, ResidentBigIntSign::Negative);
+    assert_eq!(integer.limbs.as_ref(), [7, 1]);
+    let full = unrooted
+        .owner
+        .collect_stopped_for(
+            &domain.lease,
+            Box::new([external_word(1)]),
+            B5CollectionMode::Full,
+            None,
+        )
+        .ok()
+        .expect("full collection resets the retained old integer to young");
+    assert_eq!(full.report.replacement.cold_len, 1);
+    let after_full = full
+        .owner
+        .collect_stopped_for(&domain.lease, Box::new([]), B5CollectionMode::Minor, None)
+        .ok()
+        .expect("a minor can reclaim an unrooted full-collection survivor");
+    assert!(after_full.owner.is_empty().unwrap());
+    after_full.owner.close();
+}
+
+#[test]
 fn b5_retirement_contains_panicking_descriptor_and_panic_payload_drop() {
     let domain = Domain::new();
     let manifest_drops = Arc::new(AtomicUsize::new(0));
