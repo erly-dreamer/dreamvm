@@ -229,6 +229,21 @@ impl<'scope> ProcessTermContext<'scope> {
         self.heap.borrow().nil()
     }
 
+    /// The copy an earlier move of this activated literal left in this
+    /// process, or `None` when it was never copied or no longer stands.
+    ///
+    /// A pure read for the move path: the word is written to a register before
+    /// any collection can run, and `None` sends the caller to the installing
+    /// materialization.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn reused_module_literal_word(
+        &self,
+        selection: &dreamvm_term::ActivatedModuleLiteralSelection<'_>,
+    ) -> Option<ExecutionWord> {
+        self.heap.borrow().reused_module_literal_word(selection)
+    }
+
     /// Construct one small integer under this exact process scope.
     ///
     /// # Errors

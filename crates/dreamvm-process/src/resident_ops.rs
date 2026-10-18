@@ -452,6 +452,10 @@ trait CurrentProcessHeapBackend {
     >;
 
     fn nil(&self) -> ExecutionWord;
+    fn reused_module_literal_word(
+        &self,
+        selection: &dreamvm_term::ActivatedModuleLiteralSelection<'_>,
+    ) -> Option<ExecutionWord>;
     fn small_word(&self, value: i64) -> Result<ExecutionWord, dreamvm_term::ExecutionWordError>;
     fn atom_word(
         &self,

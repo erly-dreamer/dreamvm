@@ -5,7 +5,8 @@
 %% charges no reduction. Each loop below makes 1000 calls whose only variable
 %% part is how its arguments or elements are produced. The output is
 %% `LOOP <name> context_switches=<n> reductions=<n>`, raw rather than
-%% control-subtracted, because the assertion is equality with OTP.
+%% control-subtracted, because the assertion is equality with OTP. Each shape
+%% is run once before it is measured.
 -module(literal_operand_corpus).
 -export([loops/0, noop2/2]).
 
@@ -14,8 +15,12 @@ noop2(_, _) -> ok.
 loop(0, _) -> ok;
 loop(N, F) -> F(), loop(N - 1, F).
 
-measure(F) ->
+%% A collection moves the copies a process made of its literals and the next
+%% touch makes them again, so the shape is touched once after the collection and
+%% before the counters are read.
+measure(F, Touch) ->
     erlang:garbage_collect(),
+    Touch(),
     {Cs0, _} = erlang:statistics(context_switches),
     {reductions, R0} = process_info(self(), reductions),
     F(),
@@ -27,7 +32,8 @@ loops() ->
     N = 1000,
     Tag = id(7),
     Cases =
-        [{atoms, fun() -> noop2(a, b) end},
+        [{bare, fun() -> ok end},
+         {atoms, fun() -> noop2(a, b) end},
          {literal_tuple, fun() -> noop2({v, {3, a}}, y) end},
          {literal_flat_tuple, fun() -> noop2({v, 3}, y) end},
          {literal_map, fun() -> noop2(#{a => {1, 2}, b => 2}, y) end},
@@ -41,7 +47,7 @@ loops() ->
          {literal_returned, fun() -> {v, {3, a}, [1, 2, 3]} end}],
     lists:foreach(
       fun({Name, F}) ->
-              {Cs, Red} = measure(fun() -> loop(N, F) end),
+              {Cs, Red} = measure(fun() -> loop(N, F) end, fun() -> F() end),
               io:format("LOOP ~w context_switches=~w reductions=~w~n", [Name, Cs, Red])
       end, Cases).
 

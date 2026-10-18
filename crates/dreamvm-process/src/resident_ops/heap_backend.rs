@@ -148,6 +148,13 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
         self.nil()
     }
 
+    fn reused_module_literal_word(
+        &self,
+        selection: &dreamvm_term::ActivatedModuleLiteralSelection<'_>,
+    ) -> Option<ExecutionWord> {
+        dreamvm_gc::ProcessTermScope::reused_module_literal_word(self, selection)
+    }
+
     fn small_word(&self, value: i64) -> Result<ExecutionWord, dreamvm_term::ExecutionWordError> {
         self.small(value)
     }

@@ -9,8 +9,9 @@
 //! `process_info(self(), reductions)`.
 //!
 //! The probe (`literal_operand_corpus:loops/0`) runs 1000 iterations of each
-//! shape and prints the raw counters. Each shape's reductions, relative to the
-//! `atoms` loop that makes the same call with no literal, must equal OTP's
+//! shape (after one unmeasured call that lets a first copy happen, since a
+//! collection discards a process's copies) and prints the raw counters. Each shape's reductions, relative to the
+//! `atoms` loop that makes the same call with no literal (or the empty `bare` loop for the shapes that make no call), must equal OTP's
 //! exactly. (The raw counts differ by a few reductions of unrelated startup
 //! work, which the baseline removes.)
 //! OTP's `context_switches` moves by a unit or two from unrelated runtime
@@ -78,6 +79,16 @@ fn parse(output: &str) -> Loops {
         .collect()
 }
 
+/// The loop whose reductions a shape is measured against: the same call with no
+/// literal, or for the two shapes that make no call, the empty loop.
+fn baseline_of(name: &str) -> &'static str {
+    match name {
+        "bare" => "bare",
+        "literal_element" | "literal_returned" => "bare",
+        _ => "atoms",
+    }
+}
+
 #[test]
 fn literal_operands_stay_in_the_slot_and_charge_what_otp_charges() {
     let Some(otp) = support::canonical_otp() else {
@@ -91,11 +102,11 @@ fn literal_operands_stay_in_the_slot_and_charge_what_otp_charges() {
     );
     assert!(!otp.is_empty(), "the OTP oracle printed no loops");
     let mut failures = Vec::new();
-    let otp_base = otp["atoms"].1;
-    let dream_base = dream["atoms"].1;
     for (name, (otp_switches, otp_raw)) in &otp {
         let (switches, dream_raw) = dream[name];
-        let (otp_reductions, reductions) = (otp_raw - otp_base, dream_raw - dream_base);
+        let baseline = baseline_of(name);
+        let (otp_reductions, reductions) =
+            (otp_raw - otp[baseline].1, dream_raw - dream[baseline].1);
         if otp_switches.abs() > SLOT_EXIT_NOISE {
             failures.push(format!(
                 "{name}: the OTP oracle itself moved context_switches by {otp_switches}"

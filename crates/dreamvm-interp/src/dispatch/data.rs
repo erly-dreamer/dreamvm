@@ -37,7 +37,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // Nil was minted by the original process scope at admission and is
             // already the canonical register-initialization immediate.
             ModuleValue::Nil => Some(self.process.nil_word),
-            ModuleValue::Image(_) => None,
+            // A compound literal this process already copied is reused where
+            // it stands: a pure read of the process's own origin metadata, with
+            // no holder and no slot exit. A literal not copied yet, or whose
+            // copy a collection moved, declines and takes the installing path.
+            ModuleValue::Image(_) => module
+                .operand(value.as_ref())
+                .ok()
+                .and_then(|operand| terms.reused_module_literal_word(&operand.into_selection())),
         };
         let Some(word) = word else {
             // Preserve the existing typed qualification and range failures.

@@ -238,6 +238,20 @@ impl ProcessTermScope<'_> {
         self.heap.region_set.small_word(value)
     }
 
+    /// The copy an earlier move of this activated literal left in this process,
+    /// if it still stands.
+    ///
+    /// A pure read: nothing is bound, reserved or charged. The caller writes
+    /// the word to a register before any collection can run.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn reused_module_literal_word(
+        &self,
+        selection: &dreamvm_term::ActivatedModuleLiteralSelection<'_>,
+    ) -> Option<ExecutionWord> {
+        self.heap.region_set.reused_module_literal_word(selection)
+    }
+
     /// Construct one canonical atom immediate in this process scope.
     ///
     /// # Errors
