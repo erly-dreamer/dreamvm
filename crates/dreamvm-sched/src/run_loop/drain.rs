@@ -8942,12 +8942,10 @@ impl Scheduler {
         };
         let module_idx = AtomIndex::pack(request.module.clone(), 0, 0);
         let function_idx = AtomIndex::pack(request.function.clone(), 0, 0);
-        let native_entry = self
-            .env
-            .native_entry(module_idx.atom(), function_idx.atom(), arity);
-
         if allow_autoload
-            && native_entry.is_none()
+            && !self
+                .env
+                .contains_native_entry(module_idx.atom(), function_idx.atom(), arity)
             && self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
             && !self.env.modules.contains(&module_idx)
         {
@@ -9653,10 +9651,9 @@ impl Scheduler {
         };
         if allow_autoload
             && self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
-            && self
+            && !self
                 .env
-                .native_entry(&request.module, &request.function, arity)
-                .is_none()
+                .contains_native_entry(&request.module, &request.function, arity)
             && !self.env.modules.contains(&module_idx)
         {
             let operation = crate::io::PendingHostApply::Mfa {

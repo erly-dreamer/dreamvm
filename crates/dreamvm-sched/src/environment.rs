@@ -526,9 +526,17 @@ impl NativeEntryCatalog {
         function: &Atom,
         arity: u32,
     ) -> Option<(Arc<ActivatedExecutionModule>, usize)> {
+        self.entry(module, function, arity)
+            .map(|entry| (Arc::clone(&entry.module), entry.entry_ip))
+    }
+
+    fn contains(&self, module: &Atom, function: &Atom, arity: u32) -> bool {
+        self.entry(module, function, arity).is_some()
+    }
+
+    fn entry(&self, module: &Atom, function: &Atom, arity: u32) -> Option<&NativeEntry> {
         self.entries
             .get(&Mfa::new(module.clone(), function.clone(), arity))
-            .map(|entry| (Arc::clone(&entry.module), entry.entry_ip))
     }
 }
 
@@ -1028,6 +1036,19 @@ impl Environment {
             .get()
             .expect("the native-entry catalog is installed before VM use")
             .lookup(module, function, arity)
+    }
+
+    /// Test native MFA availability without acquiring its activated module.
+    pub(crate) fn contains_native_entry(
+        &self,
+        module: &Atom,
+        function: &Atom,
+        arity: u32,
+    ) -> bool {
+        self.native_entries
+            .get()
+            .expect("the native-entry catalog is installed before VM use")
+            .contains(module, function, arity)
     }
 
     /// Enter the one-way VM-wide shutdown phase.
