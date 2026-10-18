@@ -740,11 +740,28 @@ pub(super) async fn serve_master_distribution_boot_step(
     scheduler: &mut Scheduler,
 ) {
     dist.service_configured_net_kernel(scheduler).await;
-    service_inbound_listener(dist).await;
+    // OTP registers net_kernel before its init opens distribution. The
+    // configured listener can bind earlier here, but must not accept a peer
+    // whose original name monitor would observe the still-absent boot child.
+    let kernel_registered = matches!(
+        scheduler
+            .process_services()
+            .whereis_name(&dreamvm_term::AtomIndex::pack(
+                erly_symbols::Atom::known("net_kernel"),
+                0,
+                0,
+            )),
+        Some(dreamvm_process::RegName::Pid(_))
+    );
+    if kernel_registered {
+        service_inbound_listener(dist).await;
+    }
 
     if let Err(error) = dist.node_mut().drive_scheduler_boot_once(scheduler).await {
         tracing::debug!(%error, "master boot distribution poll failed");
     }
 
-    service_inbound_listener(dist).await;
+    if kernel_registered {
+        service_inbound_listener(dist).await;
+    }
 }

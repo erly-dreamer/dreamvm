@@ -89,6 +89,11 @@ specific arrangement.
 Connections are established lazily, when one node first tries to reach another
 — by sending to a remote process, or explicitly with `net_adm:ping/1`.
 
+During scripted startup, an early incoming connection waits for the real
+`net_kernel` process to register before completing its handshake. An EPMD
+entry alone does not mean application startup has finished. Use the node's
+readiness endpoint when a caller needs the applications to be ready too.
+
 ## Configure keepalive ticks
 
 On an unnamed node, choose the tick time and intensity when starting
