@@ -3585,9 +3585,11 @@ notifies plus a bounded fallback and the nearest timer deadline. This prevents
 busy polling while retaining a correctness backstop for a missed notification.
 
 Port ownership is per scheduler and pins its owner. Per-VM socket and resource
-registries route delivery by actual residency, while a process with an
-in-flight trap is pinned by its `TrapWaiting` state. Process exit closes owned
-ports and sockets, releases native resources, and removes owned ETS tables.
+registries route delivery by actual residency. When a parked BEAM owner is
+admitted for migration, its pending-trap membership moves with it; destination
+service polls the same future before parking and installs that home's waker.
+Process exit closes owned ports and sockets, releases native resources, and
+removes owned ETS tables.
 
 The selected headless OTP user entry initializes the already-started
 `standard_error` encoding through `io:setopts/2`, using the kernel override or
