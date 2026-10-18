@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, wrapper_backend/0, accept/2, recv/3, invoke_accept/3, invoke_recv/4]).
+-export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, wrapper_backend/0, accept/2, recv/3, invoke_accept/3, invoke_recv/4]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -414,3 +414,68 @@ missing_wrapper(Function,Arguments) ->
 
 accept(Socket,Timeout) -> {backend_accept,is_port(Socket),Timeout}.
 recv(Socket,Length,Timeout) -> {backend_recv,is_port(Socket),Length,Timeout}.
+
+%% An AF_UNIX donor keeps output blocked until its real peer reads. TCP ACKs
+%% cannot make this old FD_WRITE selection ready on their own. A separate full
+%% TCP backlog keeps the newly current CONNECT descriptor unready.
+connect_output() -> connect_output_ready(false),connect_output_ready(true).
+connect_output_ready(Ready) ->
+    Total=1048576,
+    Path=filename:join(filename:dirname(code:which(?MODULE)),
+        "connect-output-"++integer_to_list(erlang:unique_integer([positive]))),
+    {ok,L}=gen_tcp:listen(0,[binary,{active,false},{buffer,Total},{ifaddr,{local,Path}}]),
+    {ok,C}=gen_tcp:connect({local,Path},0,[binary,{active,false}],3000),
+    {ok,A}=gen_tcp:accept(L,3000),{ok,F}=prim_inet:getfd(C),Parent=self(),
+    {Pid,M}=spawn_monitor(fun() ->
+        {ok,W}=prim_inet:fdopen(tcp,local,stream,F),
+        ok=prim_inet:setopts(W,[{mode,binary},{active,false},{sndbuf,1024}]),
+        true=erlang:port_command(W,binary:copy(<<113>>,Total),[nosuspend]),
+        {ok,S}=prim_inet:open(tcp,inet,stream,[binary,{active,false}]),
+        {ok,F0}=prim_inet:getfd(S),
+        [1]=erlang:port_control(W,16#03f1a30d,<<1,1,F0:32,1:32>>),
+        {queue_size,Q}=erlang:port_info(W,queue_size),true=(Q>0 andalso Q<Total),
+        Parent!{connect_armed,self(),W},receive connect_go->ok end,
+        {ok,Full}=gen_tcp:listen(0,[binary,{active,false},{backlog,0}]),
+        {ok,FP}=inet:port(Full),
+        {ok,_Occupied}=gen_tcp:connect({127,0,0,1},FP,[binary,{active,false}],3000),
+        [1,H,Lo]=erlang:port_control(W,16#03f1a303,<<1000:32,1,FP:16,127,0,0,1>>),
+        Ref=(H bsl 8) bor Lo,
+        Outcome=receive {inet_async,W,Ref,Value}->Value after 3000->missing end,
+        Peer=prim_inet:peername(W),
+        %% Restore the actual old selection before terminal owner retirement.
+        %% Ordinary close can wait on the original busy output flag here.
+        [1]=erlang:port_control(W,16#03f1a30d,<<5,1,F:32,1:32>>),
+        Parent!{connect_result,self(),Outcome,Peer},receive connect_stop->ok end
+    end),
+    receive {connect_armed,Pid,W} ->
+        PM=erlang:monitor(port,W),
+        case Ready of
+            true -> {ok,Old}=gen_tcp:recv(A,0,3000),true=(byte_size(Old)>0);
+            false -> ok
+        end,
+        Pid!connect_go,
+        {Outcome,Peer}=receive
+            {connect_result,Pid,Value,Name}->{Value,Name}
+        after 5000->error(connect_result_timeout) end,
+        exit(Pid,kill),
+        receive {'DOWN',M,process,Pid,killed}->ok after 3000->error(connect_owner_timeout) end,
+        receive {'DOWN',PM,port,W,_}->ok after 3000->error(connect_port_timeout) end,
+        ok=gen_tcp:send(C,<<"alive">>),
+        ok=connect_output_alive(A,<<>>,Total+5),
+        io:format("CONNECT_OUTPUT_~p=~0p~n",[Ready,{Outcome,Peer,true}])
+    after 5000->error(connect_armed_timeout) end,
+    gen_tcp:close(C),gen_tcp:close(A),gen_tcp:close(L),ok=file:delete(Path).
+
+%% Owner teardown may flush or discard queued bytes. Cleanup validates the
+%% original payload prefix and bounds it by the single admitted command before
+%% observing the donor's marker; it does not assert a terminal flush policy.
+connect_output_alive(A,Acc,Limit) ->
+    case Acc of
+        <<Prefix:(byte_size(Acc)-5)/binary,"alive">> when byte_size(Acc)>=5 ->
+            true=(Prefix=:=binary:copy(<<113>>,byte_size(Prefix))),ok;
+        _ ->
+            true=(byte_size(Acc)<Limit),
+            {ok,B}=gen_tcp:recv(A,0,3000),
+            true=(byte_size(Acc)+byte_size(B)=<Limit),
+            connect_output_alive(A,<<Acc/binary,B/binary>>,Limit)
+    end.

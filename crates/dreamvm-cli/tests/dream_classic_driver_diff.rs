@@ -869,3 +869,22 @@ fn linked_prim_inet_setopts_settles_buffered_input_before_reply() {
         stock
     );
 }
+
+/// Linux Unix-stream backpressure distinguishes the original old write event
+/// from the newly selected TCP connect source without ACK-driven readiness.
+#[cfg(target_os = "linux")]
+#[test]
+fn linked_prim_inet_connect_uses_original_ready_output_and_current_role() {
+    let stock = verdict(&run_descriptor_fixture("connect_output", false));
+    assert_eq!(
+        stock,
+        concat!(
+            "CONNECT_OUTPUT_false={{error,timeout},{error,enotconn},true}\n",
+            "CONNECT_OUTPUT_true={ok,{error,enotconn},true}",
+        )
+    );
+    assert_eq!(
+        verdict(&run_descriptor_fixture("connect_output", true)),
+        stock
+    );
+}
