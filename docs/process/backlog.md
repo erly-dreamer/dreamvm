@@ -1438,8 +1438,12 @@ The remaining items share the current `DistEvent::SpawnRequest` /
   between workers can have earlier signals in the source worker's unpublished
   outbox while the destination publishes later ones, so the two reach the
   coordinator out of production order (already true for two plain sends).
-  The fix is for the evacuation source step to publish its distribution outbox
-  before it mints the move acknowledgement. Test first: a process that sends
+  No setup is lost: the drive filters nothing by liveness, so a LINK or MONITOR
+  queued before the move still reaches the wire. Only the order can break. The
+  fix is for the evacuation source step to publish its distribution outbox
+  before it mints the move acknowledgement. That needs a seam from the
+  scheduler to the node's worker service (publication belongs to the node, not
+  `dreamvm-sched`), so it is not a local change. Test first: a process that sends
   to a remote peer, is evacuated mid-slice sequence, and sends again, with the
   peer asserting arrival order.
 
