@@ -1275,8 +1275,7 @@ pub(crate) fn format_reference_identity(channel: u32, reference: &dreamvm_term::
 
     let mut text = format!("#Ref<{channel}");
     for id in reference.ids().iter().rev() {
-        write!(&mut text, ".{id}")
-            .expect("writing a formatted word into String cannot fail");
+        write!(&mut text, ".{id}").expect("writing a formatted word into String cannot fail");
     }
     text.push('>');
     text.into_bytes()

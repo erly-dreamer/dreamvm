@@ -327,37 +327,35 @@ pub(crate) fn qualify_selected_tracer_callback_family(
         return Err(Failure::ForeignVm);
     }
     let qualify =
-        |descriptor: &dreamvm_code_server::ActivatedNifDescriptor,
-         function: &str,
-         arity: u32| {
-        let bif = dreamvm_ir::BifResolver::resolve_nif_intercept(
-            bifs,
-            module,
-            descriptor.name().atom(),
-            arity,
-        )
-        .ok_or(Failure::Unregistered)?;
-        let index = bifs.process_bif_index(bif).ok_or(Failure::Unregistered)?;
-        let entry = process_bifs
-            .entry_view(index)
+        |descriptor: &dreamvm_code_server::ActivatedNifDescriptor, function: &str, arity: u32| {
+            let bif = dreamvm_ir::BifResolver::resolve_nif_intercept(
+                bifs,
+                module,
+                descriptor.name().atom(),
+                arity,
+            )
             .ok_or(Failure::Unregistered)?;
-        if entry.module != module.as_str()
-            || entry.function != function
-            || entry.arity != arity
-            || entry.native_impl != interception.native_impl
-            || entry.cost_metadata.authoring_surface
-                != dreamvm_bif_traits::NativeAuthoringSurface::Rustler
-        {
-            return Err(Failure::Unregistered);
-        }
-        let callback = process_bifs
-            .rustler_call(index)
-            .ok_or(Failure::Unregistered)?;
-        if callback.arity != arity {
-            return Err(Failure::Unregistered);
-        }
-        Ok(callback)
-    };
+            let index = bifs.process_bif_index(bif).ok_or(Failure::Unregistered)?;
+            let entry = process_bifs
+                .entry_view(index)
+                .ok_or(Failure::Unregistered)?;
+            if entry.module != module.as_str()
+                || entry.function != function
+                || entry.arity != arity
+                || entry.native_impl != interception.native_impl
+                || entry.cost_metadata.authoring_surface
+                    != dreamvm_bif_traits::NativeAuthoringSurface::Rustler
+            {
+                return Err(Failure::Unregistered);
+            }
+            let callback = process_bifs
+                .rustler_call(index)
+                .ok_or(Failure::Unregistered)?;
+            if callback.arity != arity {
+                return Err(Failure::Unregistered);
+            }
+            Ok(callback)
+        };
     let select = |function: &str, arity: u32| {
         let descriptor = generation
             .module()

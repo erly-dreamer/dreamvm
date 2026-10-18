@@ -9040,28 +9040,37 @@ fn deferred_dead_monitor_has_no_down_until_commit() {
 #[cfg(not(feature = "beam"))]
 fn take_native_fixture_message(kernel: &mut ProcessKernel, pid: &DreamPid) -> Option<OwnedTerm> {
     let key = LocalPidKey::validated(kernel.state.identity_domain(), pid).unwrap();
-    let state = &mut kernel.state;
-    let mut lease = kernel.residents.lease_pid(pid).unwrap().unwrap();
-    let taken = lease.with_exact_resident(|resident, mut heap_scope| {
-        let terms = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
-        let mut context = ResidentCallbackContext {
-            state,
-            residents: ResidentAccess::Current(resident),
-            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
-        };
-        ResidentOps::with_callbacks_with_current_heap(
-            &mut context,
-            &ResidentCallbackContext::CALLBACKS,
-            CurrentResident::new(pid, &key),
-            &terms,
-            |ops| ops.take_native_mailbox_message_owned(pid),
-        )
-    });
-    lease.finish_parked();
-    taken.unwrap().map(|(message, token)| {
-        drop(token);
-        message
-    })
+    for attempt in 0..64 {
+        let state = &mut kernel.state;
+        let mut lease = kernel.residents.lease_pid(pid).unwrap().unwrap();
+        let taken = lease.with_exact_resident(|resident, mut heap_scope| {
+            let terms = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
+            let mut context = ResidentCallbackContext {
+                state,
+                residents: ResidentAccess::Current(resident),
+                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            };
+            ResidentOps::with_callbacks_with_current_heap(
+                &mut context,
+                &ResidentCallbackContext::CALLBACKS,
+                CurrentResident::new(pid, &key),
+                &terms,
+                |ops| ops.take_native_mailbox_message_owned(pid),
+            )
+        });
+        lease.finish_parked();
+        match taken {
+            Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. })
+                if attempt < 63 => {}
+            result => {
+                return result.unwrap().map(|(message, token)| {
+                    drop(token);
+                    message
+                });
+            }
+        }
+    }
+    unreachable!("the final bounded native take returns its original outcome")
 }
 
 #[cfg(not(feature = "beam"))]
@@ -9550,7 +9559,43 @@ fn native_signal_limit_uses_typed_overflow_reason() {
 
     assert!(kernel.enforce_pending_limits());
     assert!(!kernel.resident_is_alive(&target));
+    assert!(
+        kernel.contains_resident(&target),
+        "overflow selects logical exit before the native owner physically retires"
+    );
+    for _ in 0..64 {
+        if !kernel.contains_resident(&target) {
+            break;
+        }
+        let due = kernel
+            .pending_owner_exit_retry_deadline()
+            .expect("the selected overflow exit retains its retry deadline");
+        match kernel.drive_due_native_owner_exit(due) {
+            Some(PendingSelectedOwnerExitDrive::Prepared(prepared)) => {
+                kernel.finish_prepared_selected_resident_terminal(prepared);
+            }
+            Some(PendingSelectedOwnerExitDrive::Contained(prepared)) => {
+                kernel.finish_contained_prepared_selected_resident_terminal(prepared);
+            }
+            Some(
+                PendingSelectedOwnerExitDrive::Deferred | PendingSelectedOwnerExitDrive::Reparked,
+            ) => {}
+            None => panic!("the advertised overflow exit remains driveable"),
+        }
+    }
+    assert!(
+        !kernel.contains_resident(&target),
+        "driving the selected native owner exit physically retires the target"
+    );
+    assert!(matches!(
+        kernel
+            .drain_native_selected_resident_staging(&observer, ResidentStagedDrainIntent::Service),
+        ResidentStagedDrainOutcome::Drained {
+            retirement_incident: false,
+        }
+    ));
     assert!(kernel.drain_native_process_signals(&observer));
+    assert!(!kernel.resident_has_staged_ingress(&observer));
     let message =
         take_native_fixture_message(&mut kernel, &observer).expect("monitor receives DOWN");
     let message = dreamvm_etf::owned_to_etf(message).unwrap();
@@ -10010,7 +10055,14 @@ fn ackless_remote_monitor_without_distribution_delivers_noconnection_down() {
         ack: None,
     });
 
+    assert!(matches!(
+        kernel.drain_native_selected_resident_staging(&from, ResidentStagedDrainIntent::Service),
+        ResidentStagedDrainOutcome::Drained {
+            retirement_incident: false,
+        }
+    ));
     assert!(kernel.drain_native_process_signals(&from));
+    assert!(!kernel.resident_has_staged_ingress(&from));
     let messages: Vec<_> = std::iter::from_fn(|| take_native_fixture_message(&mut kernel, &from))
         .map(|message| dreamvm_etf::owned_to_etf(message).unwrap())
         .collect();

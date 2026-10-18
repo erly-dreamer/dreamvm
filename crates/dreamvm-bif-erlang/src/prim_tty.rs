@@ -413,11 +413,7 @@ impl Drop for ShellState {
                 .unwrap_or_else(|poison| poison.into_inner())
                 .as_ref()
         {
-            let _ = termios::tcsetattr(
-                self.fd_out.borrowed(),
-                OptionalActions::Drain,
-                saved,
-            );
+            let _ = termios::tcsetattr(self.fd_out.borrowed(), OptionalActions::Drain, saved);
             TTY_RAW_OUTPUT.store(false, Ordering::Relaxed);
         }
     }
