@@ -6,7 +6,7 @@ mod support;
 
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
 use support::{otp_root, tempdir, tool_bin};
@@ -27,9 +27,15 @@ fn run(
     peer: &str,
     direction: &str,
     dream: bool,
+    deadline: Instant,
 ) -> Output {
     let mut command = Command::new("timeout");
-    command.arg("30s");
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    assert!(
+        !remaining.is_zero(),
+        "original spawn trace leg deadline expired"
+    );
+    command.arg(format!("{:.6}s", remaining.as_secs_f64()));
     if dream {
         command.arg(env!("CARGO_BIN_EXE_dreamvm")).arg("erl");
     } else {
@@ -90,9 +96,8 @@ fn check(direction: &str) {
     };
     let directory = tempdir("dist-spawn-seq-trace");
     std::fs::write(
-        directory.path().join("dist_spawn_seq_probe.beam"),
-        dreamvm_test_fixtures::fixture_bytes("dist_spawn_seq_probe")
-            .expect("committed trace helper"),
+        directory.join("dist_spawn_seq_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("dist_spawn_seq_probe"),
     )
     .expect("write only original trace fixture");
     let port = free_port();
@@ -113,7 +118,10 @@ fn check(direction: &str) {
     let host = String::from_utf8(hostname.stdout).expect("hostname UTF-8");
     let peer_short = format!("seq_peer_{direction}");
     let peer_name = format!("{peer_short}@{host}");
-    let _peer = Peer(
+    let ready = directory.join("peer-ready");
+    let peer_errors = directory.join("peer-stderr");
+    let stock_deadline = Instant::now() + Duration::from_secs(30);
+    let mut peer = Peer(
         Command::new(tool_bin(&otp, "erl"))
             .env("ERL_EPMD_PORT", port.to_string())
             .args([
@@ -126,22 +134,50 @@ fn check(direction: &str) {
             ])
             .arg(&peer_short)
             .arg("-pa")
-            .arg(directory.path())
-            .args(["-eval", "receive stop -> ok end."])
+            .arg(&directory)
+            .arg("-eval")
+            .arg(format!(
+                "ok=file:write_file(\"{}\",<<\"ready\">>),receive stop -> ok end.",
+                ready.display(),
+            ))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stderr(std::fs::File::create(&peer_errors).expect("peer diagnostic file"))
             .spawn()
             .expect("start the constant OTP peer"),
     );
-    std::thread::sleep(Duration::from_millis(1500));
-    let stock_output = run(&otp, directory.path(), port, &peer_name, direction, false);
+    while !matches!(std::fs::read(&ready).as_deref(), Ok(b"ready")) {
+        assert!(
+            peer.0.try_wait().expect("poll original peer").is_none()
+                && Instant::now() < stock_deadline,
+            "original peer did not finish startup: {}",
+            std::fs::read_to_string(&peer_errors).unwrap_or_default(),
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let stock_output = run(
+        &otp,
+        &directory,
+        port,
+        &peer_name,
+        direction,
+        false,
+        stock_deadline,
+    );
     let stock = rows(&stock_output, "pinned OTP");
     assert!(
         stock.iter().all(|row| !row.contains("caught")),
         "original full-stream arithmetic must pass: {stock:?}"
     );
-    let dream_output = run(&otp, directory.path(), port, &peer_name, direction, true);
+    let dream_output = run(
+        &otp,
+        &directory,
+        port,
+        &peer_name,
+        direction,
+        true,
+        Instant::now() + Duration::from_secs(30),
+    );
     let dream = rows(&dream_output, "DREAM");
     assert_eq!(
         dream,
