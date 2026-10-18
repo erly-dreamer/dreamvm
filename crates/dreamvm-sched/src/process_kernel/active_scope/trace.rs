@@ -116,13 +116,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return Ok(false);
         }
         for index in 0..holder.routes.len() {
-            let (tracer, flags) = match &holder.routes[index].destination {
+            let flags = holder.routes[index].flags;
+            let delivery_route_result = match &holder.routes[index].destination {
                 SelectedTraceDestination::Process(tracer) => {
-                    (tracer.clone(), holder.routes[index].flags)
+                    self.context.state.prepare_resident_delivery_route(tracer)
                 }
                 _ => unreachable!("every route was checked before source detachment"),
             };
-            let delivery_route = match self.context.state.prepare_resident_delivery_route(&tracer) {
+            let delivery_route = match delivery_route_result {
                 Ok(Some(delivery_route)) => delivery_route,
                 Ok(None) => continue,
                 Err(()) => {
