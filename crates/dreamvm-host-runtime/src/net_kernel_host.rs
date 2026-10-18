@@ -409,6 +409,9 @@ impl NetKernelChildFactory {
             // OTP start_protos synchronizes auth after set_node and before the
             // original child startup reply. Use this child's same-PID apply
             // owner, while its init receipt and acquired transport remain held.
+            // The apply is caught: an uncaught exception would terminate the
+            // child, and its exit waits on the startup claim this task can
+            // only release after the apply returns.
             let host_effects = crate::RuntimeHostEffects::resident(effects.clone());
             let synchronized = tokio::select! {
                 biased;
@@ -422,7 +425,7 @@ impl NetKernelChildFactory {
                         function: Atom::known("sync_cookie"),
                     },
                     dreamvm_node_substrate::ProcessApplyArguments::Owned(Vec::new()),
-                    false,
+                    true,
                 ) => result,
             };
             match synchronized {
