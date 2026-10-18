@@ -1038,7 +1038,7 @@ impl FragmentCopyPlan {
 
         let mut origin_results = plan_map(&allocator);
         if reuse.is_some()
-            && source.module_literal_source_origin().is_some()
+            && source.immutable_literal_source_origin().is_some()
             && matches!(
                 map_mode,
                 FragmentCopyMapMode::ModuleLiteral | FragmentCopyMapMode::DirectOnly
@@ -1154,7 +1154,7 @@ impl FragmentCopyPlan {
             // surviving coordinate already owns the admitted complete graph;
             // collection rewrites or removes that origin with the object.
             // Detached sources still take the complete discovery path below.
-            if source.module_literal_source_origin().is_some()
+            if source.immutable_literal_source_origin().is_some()
                 && matches!(
                     map_mode,
                     FragmentCopyMapMode::ModuleLiteral | FragmentCopyMapMode::DirectOnly
@@ -2615,7 +2615,7 @@ impl FragmentCopyPlan {
     ) -> Result<bool, FragmentHeapCopyRejection> {
         let copied_map = |object: &PlannedFragmentObject| {
             if source.module_literal_hamt_states().is_some()
-                || source.module_literal_source_origin().is_some()
+                || source.immutable_literal_source_origin().is_some()
                 || !source.detached_module_literal_origins().is_empty()
                 || !matches!(
                     object.root.shape(),

@@ -36,13 +36,30 @@ project an independently owned `OwnedTerm` after releasing it. Snapshot and
 `info/0` cursors likewise retain one coherent version for bounded work.
 Separate VM identity domains cannot share table publication.
 
-Compound lookup results currently lose their persistent literal-area
-provenance when the interpreter imports the returned `OwnedTerm`. Repeated
-lookups can produce distinct map and binary headers and charge the binary to
-the caller's heap. OTP returns the original table-owned value directly.
-Preserving that immutable origin through process import remains unfinished;
-the fresh list and pair containers of `get/0` must remain distinct from their
-table-owned values. See the [parity register](../reference/otp-parity-gaps.md).
+Point results and snapshot values retain the original table-value source
+through `OwnedTerm` and the existing import batch. Snapshot keys retain ordinary
+copy purpose. Source grouping therefore uses both exact backing and value
+qualification; physical key/value sharing cannot make a key globally borrowed.
+The same batch transaction installs prepared cohorts, preserving original
+single-backing validation and source retirement. Resident immutable-origin
+metadata distinguishes module qualification from the table's per-value weak
+identity. The weak identity itself does not change attribution on expiry.
+
+Mutation input roles remain separate from read capabilities. Equal puts may
+compare a retained lookup and preserve the existing value. A real mutation
+requires the original independently detached key/value cohort; borrowed lookup
+inputs are refused unchanged even after their last old table version retires.
+The BEAM write path already supplies that detached cohort. OTP's new literal
+area forces copying of the entire key/value pair with `copy_literals=1`, so a
+new binding must supersede inherited origin evidence and snapshot keys must
+retain their ordinary copied role. Those original BEAM combinations remain
+part of the result/release qualification.
+
+The compound global-map identity and accounting controls remain unqualified.
+Opaque Store children, forced key copying with inherited literal metadata,
+late admissions and the actual retired-value release consumer still need their
+original joins. The fresh list and pair containers of `get/0` remain distinct
+from table-owned values. See the [parity register](../reference/otp-parity-gaps.md).
 
 ## Global value lifetime
 

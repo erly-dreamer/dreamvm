@@ -836,14 +836,15 @@ fn select_owned_term_role(
     if path.steps.is_empty() {
         return Ok(SelectedOwnedTermRole::Root);
     }
-    let mut current = match &source.storage {
-        OwnedTermStorage::Inline(_) => return Err(OwnedTermRoleSelectionRejection::InvalidPath),
-        OwnedTermStorage::FragmentRoot(root) => PortableNode::Fragment {
-            owner: root.clone(),
-            resolved: root
-                .resolve()
-                .map_err(|_| OwnedTermRoleSelectionRejection::Projection)?,
-        },
+    let root = source
+        .storage
+        .fragment_root()
+        .ok_or(OwnedTermRoleSelectionRejection::InvalidPath)?;
+    let mut current = PortableNode::Fragment {
+        owner: root.clone(),
+        resolved: root
+            .resolve()
+            .map_err(|_| OwnedTermRoleSelectionRejection::Projection)?,
     };
 
     for step in path.steps.iter().copied() {
@@ -1178,8 +1179,13 @@ impl OwnedTermVisitCursor {
             }
             let first = match &self.source.storage {
                 OwnedTermStorage::Inline(value) => PortableNode::Inline(value.clone()),
-                OwnedTermStorage::FragmentRoot(root) => {
-                    let owner = root.clone();
+                OwnedTermStorage::FragmentRoot(_) | OwnedTermStorage::PersistentTermValue(_) => {
+                    let owner = self
+                        .source
+                        .storage
+                        .fragment_root()
+                        .expect("a compound value retains its original physical root")
+                        .clone();
                     let resolved = match owner.resolve() {
                         Ok(resolved) => resolved,
                         Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, 0),
@@ -2098,7 +2104,7 @@ impl OwnedTerm {
     pub fn trace_state_endpoint(
         &self,
     ) -> Result<(Option<Pid>, Option<Port>), OwnedTermVisitFailure<()>> {
-        let OwnedTermStorage::FragmentRoot(owner) = &self.storage else {
+        let Some(owner) = self.storage.fragment_root() else {
             return Ok((None, None));
         };
         let (backing, resolved) = owner.projection().map_err(projection)?;
@@ -2251,6 +2257,14 @@ impl OwnedTerm {
         let first = match self.storage {
             OwnedTermStorage::Inline(value) => PortableNode::Inline(value),
             OwnedTermStorage::FragmentRoot(root) => {
+                let resolved = root.resolve().map_err(projection)?;
+                PortableNode::Fragment {
+                    owner: root,
+                    resolved,
+                }
+            }
+            OwnedTermStorage::PersistentTermValue(source) => {
+                let root = source.root.clone();
                 let resolved = root.resolve().map_err(projection)?;
                 PortableNode::Fragment {
                     owner: root,

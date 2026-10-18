@@ -1428,12 +1428,10 @@ impl PreparedTermBuildPlan {
         {
             return false;
         }
-        match &owned[0].storage {
-            OwnedTermStorage::FragmentRoot(root) => {
-                lease.belongs_to_vm(root.vm()) && root.resolve().is_ok()
-            }
-            OwnedTermStorage::Inline(_) => false,
-        }
+        owned[0]
+            .storage
+            .fragment_root()
+            .is_some_and(|root| lease.belongs_to_vm(root.vm()) && root.resolve().is_ok())
     }
 
     pub(super) fn has_rootless_scalar_shape(&self) -> bool {

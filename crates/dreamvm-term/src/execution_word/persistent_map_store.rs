@@ -17010,7 +17010,7 @@ impl PersistentMapStore {
     pub(super) fn persistent_term_lookup(
         &self,
         key: &PersistentRoot,
-    ) -> Result<Option<PersistentMapPairRoot>, PersistentMapRejection> {
+    ) -> Result<Option<PersistentRoot>, PersistentMapRejection> {
         let scope = self.scope(&self.vm)?;
         if !key.belongs_to_vm(scope.vm) {
             return Err(PersistentMapRejection::ForeignRoot);
@@ -17027,9 +17027,7 @@ impl PersistentMapStore {
                 &mut workspace,
             )
             .map_err(map_hamt_error)?;
-        Ok(lookup
-            .entry
-            .map(|entry| entry.value().clone_for_map_pair_import()))
+        Ok(lookup.entry.map(|entry| entry.value().clone()))
     }
 
     pub(super) fn persistent_term_value_equals(
@@ -17079,6 +17077,16 @@ impl PersistentMapStore {
         key: PersistentRoot,
         value: PersistentRoot,
     ) -> Result<(Self, bool), PersistentMapMutationError> {
+        // A lookup capability is not a newly detached write input, even when
+        // its old table versions have retired. Keep its original source on
+        // refusal rather than turning that binding into a key or new value.
+        if key.is_persistent_term_value() || value.is_persistent_term_value() {
+            return Err(PersistentMapMutationError {
+                cause: PersistentMapRejection::AliasedIndependentCohorts,
+                key,
+                value,
+            });
+        }
         self.scope(&self.vm)
             .expect("a Store accepts its own VM domain")
             .put(key, value)
@@ -17097,6 +17105,16 @@ impl PersistentMapStore {
         key: PersistentRoot,
         value: PersistentRoot,
     ) -> Result<(Self, bool), PersistentMapMutationError> {
+        // A lookup capability is not a newly detached write input, even when
+        // its old table versions have retired. Keep its original source on
+        // refusal rather than turning that binding into a key or new value.
+        if key.is_persistent_term_value() || value.is_persistent_term_value() {
+            return Err(PersistentMapMutationError {
+                cause: PersistentMapRejection::AliasedIndependentCohorts,
+                key,
+                value,
+            });
+        }
         let ownership = match persistent_term_cohort_policy(&key, &value) {
             Ok(ownership) => ownership,
             Err(cause) => return Err(PersistentMapMutationError { cause, key, value }),
@@ -17120,6 +17138,7 @@ impl PersistentMapStore {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn persistent_term_snapshot(
         &self,
     ) -> Result<Vec<(PersistentMapPairRoot, PersistentMapPairRoot)>, PersistentMapRejection> {

@@ -611,6 +611,46 @@ impl RegionSetOwner {
                     retirement_incident: commit.retirement_incident,
                 })
             }
+            PreparedOwnedTermStorage::PersistentTermValue(source) => {
+                let mut terms = Vec::new();
+                terms
+                    .try_reserve_exact(1)
+                    .map_err(|_| RegionSetFragmentInstallFailure {
+                        rejection: RegionSetFragmentInstallRejection::AllocationFailure,
+                        retirement_incident: false,
+                    })?;
+                terms.push(OwnedTerm {
+                    storage: crate::execution_word::fragment_lifecycle::OwnedTermStorage::PersistentTermValue(source),
+                });
+                let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+                    terms,
+                    |_atom| -> Result<AtomIndex, core::convert::Infallible> {
+                        unreachable!("a persistent value source is compound")
+                    },
+                )
+                .map_err(|rejection| RegionSetFragmentInstallFailure {
+                    rejection: match rejection {
+                        crate::OwnedTermImportBatchPreparationRejection::Storage => {
+                            RegionSetFragmentInstallRejection::AllocationFailure
+                        }
+                        _ => RegionSetFragmentInstallRejection::OwnerStorageInvariant,
+                    },
+                    retirement_incident: false,
+                })?;
+                let commit = self.install_prepared_same_vm_owned_term_import_batch(
+                    lease,
+                    existing_roots,
+                    prepared,
+                    binary_vheap_base,
+                )?;
+                assert_eq!(commit.exported_roots.len(), 1);
+                Ok(RegionSetDetachedTermInstallCommit {
+                    rewritten_existing_roots: commit.rewritten_existing_roots,
+                    exported_root: commit.exported_roots[0],
+                    report: commit.report,
+                    retirement_incident: commit.retirement_incident,
+                })
+            }
         }
     }
 
@@ -1612,7 +1652,7 @@ impl RegionSetOwner {
                     ));
                 }
                 if incoming_message_copy.is_some()
-                    && (fragment.module_literal_source_origin().is_some()
+                    && (fragment.immutable_literal_source_origin().is_some()
                         || !fragment.detached_module_literal_origins().is_empty())
                 {
                     return Ok(None);
@@ -3433,91 +3473,12 @@ impl RegionSetOwner {
         prepared: PreparedOwnedTermCohort,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<RegionSetOwnedTermCohortInstallCommit, RegionSetFragmentInstallFailure> {
-        let (roles, shared) = prepared.into_parts();
-        let mut outputs = Vec::new();
-        outputs
-            .try_reserve_exact(roles.len())
-            .map_err(|_| RegionSetFragmentInstallFailure {
-                rejection: RegionSetFragmentInstallRejection::AllocationFailure,
-                retirement_incident: false,
-            })?;
-        if !has_exact_capacity(&outputs, roles.len()) {
-            return Err(RegionSetFragmentInstallFailure {
-                rejection: RegionSetFragmentInstallRejection::AllocationFailure,
-                retirement_incident: false,
-            });
-        }
-        for role in &roles {
-            let word = match role {
-                PreparedOwnedTermCohortRole::Inline(DetachedInlineTerm::Small(value)) => {
-                    self.small_word(*value)
-                }
-                PreparedOwnedTermCohortRole::Inline(DetachedInlineTerm::Atom(atom)) => {
-                    self.atom_word(atom)
-                }
-                PreparedOwnedTermCohortRole::Inline(DetachedInlineTerm::Nil) => Ok(self.nil_word()),
-                PreparedOwnedTermCohortRole::SharedRoot(_) => Ok(self.nil_word()),
-            }
-            .map_err(|_| RegionSetFragmentInstallFailure {
-                rejection: RegionSetFragmentInstallRejection::OwnerStorageInvariant,
-                retirement_incident: false,
-            })?;
-            outputs.push(word);
-        }
-        let mut outputs = finish_exact_box(outputs, roles.len()).map_err(|_| {
-            RegionSetFragmentInstallFailure {
-                rejection: RegionSetFragmentInstallRejection::AllocationFailure,
-                retirement_incident: false,
-            }
-        })?;
-
-        let Some(shared) = shared else {
-            return Ok(RegionSetOwnedTermCohortInstallCommit {
-                rewritten_existing_roots: None,
-                exported_roots: outputs,
-                report: RegionSetFragmentInstallReport {
-                    imported_allocation_words: 0,
-                    exported_roots: 0,
-                    replacement_young_binary_words: binary_vheap_base.young_binary_words,
-                    replacement_old_binary_words: binary_vheap_base.old_binary_words,
-                    imported_young_binary_words: 0,
-                    imported_young_binary_leases: 0,
-                },
-                retirement_incident: false,
-            });
-        };
-
-        let transit = self
-            .prepare_shared_owned_cohort_heap_copy_transit(lease, shared)
-            .map_err(|failure| RegionSetFragmentInstallFailure {
-                rejection: map_fragment_install_rejection(failure.rejection),
-                retirement_incident: failure.retirement_incident.is_some(),
-            })?;
-        let compound_count = roles
-            .iter()
-            .filter(|role| matches!(role, PreparedOwnedTermCohortRole::SharedRoot(_)))
-            .count();
-        let commit = self.install_fragment_transit_inner(
+        self.install_prepared_same_vm_owned_term_import_batch(
             lease,
             existing_roots,
-            transit,
-            compound_count,
+            prepared.batch,
             binary_vheap_base,
-            None,
-            None,
-            FragmentHeapCopyFaultSelector::default(),
-        )?;
-        for (output, role) in outputs.iter_mut().zip(roles.iter()) {
-            if let PreparedOwnedTermCohortRole::SharedRoot(index) = role {
-                *output = commit.exported_roots[*index];
-            }
-        }
-        Ok(RegionSetOwnedTermCohortInstallCommit {
-            rewritten_existing_roots: Some(commit.rewritten_existing_roots),
-            exported_roots: outputs,
-            report: commit.report,
-            retirement_incident: commit.retirement_incident,
-        })
+        )
     }
 
     /// Import one ordered, independently backed owned-value batch atomically.

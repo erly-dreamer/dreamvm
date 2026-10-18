@@ -165,11 +165,10 @@ use super::super::fragment_lifecycle::{
     DetachedInlineTerm, DetachedModuleLiteralOrigin, DetachedTerm, DetachedTermStorage,
     FragmentHeapCopyAdmissionFailure, FragmentHeapCopyAdmissionRejection, FragmentHeapCopySource,
     FragmentHeapCopyTransferFailure, FragmentHeapCopyTransferRejection, FragmentHeapCopyTransit,
-    IncomingOwnedMessageCopy, ModuleLiteralSourceOrigin, OwnedTerm,
-    OwnedTermImportBatchPreparationRejection, OwnedTermStorage, PreparedOwnedTerm,
-    PreparedOwnedTermCohort, PreparedOwnedTermCohortRole, PreparedOwnedTermImportBatch,
-    PreparedOwnedTermImportRole, PreparedOwnedTermStorage, PreparedSharedModuleLiteralImport,
-    PreparedSharedOwnedTermCohort, PreparedSharedOwnedTermImport,
+    ImmutableLiteralSourceOrigin, IncomingOwnedMessageCopy, OwnedTerm,
+    OwnedTermImportBatchPreparationRejection, PreparedOwnedTerm, PreparedOwnedTermCohort,
+    PreparedOwnedTermImportBatch, PreparedOwnedTermImportRole, PreparedOwnedTermStorage,
+    PreparedSharedModuleLiteralImport, PreparedSharedOwnedTermImport,
     RegionSetDetachBinaryManifestEntry, SealedUniqueFragment, SelectedUniqueFragmentRoot,
     SelectedUniqueFragmentRootBatch, SharedFragmentRoot, SharedRootPublicationRejection,
     UniqueFragmentTransferRejection,
@@ -1955,7 +1954,7 @@ pub struct RegionSetOwner {
 
 #[derive(Clone)]
 struct ResidentLiteralOrigin {
-    origin: ModuleLiteralSourceOrigin,
+    origin: ImmutableLiteralSourceOrigin,
     source_root: ResolvedFragmentRoot,
     word: ExecutionWord,
 }
@@ -7354,8 +7353,8 @@ impl<'owner> LiveB5Source<'owner> {
     fn literal_origin_for_fragment(
         fragment: &FragmentHeapCopySource,
         root: ResolvedFragmentRoot,
-    ) -> Option<(&ModuleLiteralSourceOrigin, ResolvedFragmentRoot)> {
-        if let Some(origin) = fragment.module_literal_source_origin() {
+    ) -> Option<(&ImmutableLiteralSourceOrigin, ResolvedFragmentRoot)> {
+        if let Some(origin) = fragment.immutable_literal_source_origin() {
             return Some((origin, root));
         }
         fragment

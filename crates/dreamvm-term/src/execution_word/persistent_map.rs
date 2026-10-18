@@ -254,7 +254,7 @@ enum PersistentRootRepr {
 // A table value retains its actual Fragment once across immutable versions.
 // This is the per-value binding owner, not a Store or table-version identity.
 pub(super) struct PersistentTermValueSource {
-    root: SharedFragmentRoot,
+    pub(super) root: SharedFragmentRoot,
 }
 
 /// One purpose-qualified root clone for a resident map-pair build.
@@ -447,6 +447,29 @@ impl PersistentRoot {
                 root,
             })),
         }
+    }
+
+    pub(super) fn is_persistent_term_value(&self) -> bool {
+        matches!(self.repr, PersistentRootRepr::PersistentTermValue(_))
+    }
+
+    pub(super) fn from_persistent_term_source(source: Arc<PersistentTermValueSource>) -> Self {
+        Self {
+            repr: PersistentRootRepr::PersistentTermValue(source),
+        }
+    }
+
+    pub(super) fn into_persistent_term_owned(self) -> Result<super::OwnedTerm, Self> {
+        use super::fragment_lifecycle::OwnedTermStorage;
+        let storage = match self.repr {
+            PersistentRootRepr::Inline(value) => OwnedTermStorage::Inline(value),
+            PersistentRootRepr::Fragment(root) => OwnedTermStorage::FragmentRoot(root),
+            PersistentRootRepr::PersistentTermValue(source) => {
+                OwnedTermStorage::PersistentTermValue(source)
+            }
+            repr @ PersistentRootRepr::NestedMap(_) => return Err(Self { repr }),
+        };
+        Ok(super::OwnedTerm { storage })
     }
 
     fn fragment_root(&self) -> Option<&SharedFragmentRoot> {

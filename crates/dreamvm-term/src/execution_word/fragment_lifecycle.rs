@@ -80,7 +80,7 @@ use super::AtomResolver;
 use super::MAX_EXECUTION_EXTERNAL_OWNER_SLOT;
 #[cfg(test)]
 use super::StructuralFragmentSealReport;
-use super::persistent_map::PersistentRoot;
+use super::persistent_map::{PersistentRoot, PersistentTermValueSource};
 use super::persistent_map_store::{
     ModuleLiteralMapLineage, ModuleLiteralMapLineageOwner, ModuleLiteralMapRepresentation,
     PersistentMapStore,
@@ -2688,7 +2688,7 @@ pub(super) struct SealedFragmentBacking {
     manifest: Option<LocalFragmentManifest>,
     module_literal_map_lineage: Option<ModuleLiteralMapLineageOwner>,
     detached_module_literal_origins: FragmentBox<DetachedModuleLiteralOrigin>,
-    activated_module_literal_origin: Option<ModuleLiteralSourceOrigin>,
+    activated_module_literal_origin: Option<ImmutableLiteralSourceOrigin>,
     registration: FragmentRegistration,
 }
 
@@ -3328,6 +3328,24 @@ pub struct DetachedTerm {
 pub(super) enum OwnedTermStorage {
     Inline(PortableImmediate),
     FragmentRoot(SharedFragmentRoot),
+    PersistentTermValue(Arc<PersistentTermValueSource>),
+}
+
+impl OwnedTermStorage {
+    pub(super) fn fragment_root(&self) -> Option<&SharedFragmentRoot> {
+        match self {
+            Self::Inline(_) => None,
+            Self::FragmentRoot(root) => Some(root),
+            Self::PersistentTermValue(source) => Some(&source.root),
+        }
+    }
+
+    fn persistent_value_source(&self) -> Option<&Arc<PersistentTermValueSource>> {
+        match self {
+            Self::PersistentTermValue(source) => Some(source),
+            Self::Inline(_) | Self::FragmentRoot(_) => None,
+        }
+    }
 }
 
 /// Process-independent immutable term authority.
@@ -3373,6 +3391,7 @@ pub struct OwnedTermCohortIter {
 pub(super) enum PreparedOwnedTermStorage {
     Inline(DetachedInlineTerm),
     SharedFragmentRoot(SharedFragmentRoot),
+    PersistentTermValue(Arc<PersistentTermValueSource>),
 }
 
 /// Move-only owned value prepared for one same-VM process installation.
@@ -3386,22 +3405,15 @@ pub struct PreparedOwnedTerm {
     storage: PreparedOwnedTermStorage,
 }
 
-pub(super) enum PreparedOwnedTermCohortRole {
-    Inline(DetachedInlineTerm),
-    SharedRoot(usize),
-}
-
-pub(super) struct PreparedSharedOwnedTermCohort {
-    fragment: SharedImmutableFragment,
-    roots: Box<[ResolvedFragmentRoot]>,
-}
-
-/// Ordered owned values prepared for one atomic same-VM resident commit.
+/// Ordered values prepared for one same-VM resident commit.
+///
+/// The original cohort validates its single physical backing. The import batch
+/// separately retains each role's copy purpose, so a copied key cannot acquire
+/// a table value's immutable origin merely by sharing that backing.
 #[doc(hidden)]
 #[must_use = "a prepared owned-term cohort must install or retire"]
 pub struct PreparedOwnedTermCohort {
-    roles: Box<[PreparedOwnedTermCohortRole]>,
-    shared: Option<PreparedSharedOwnedTermCohort>,
+    pub(super) batch: PreparedOwnedTermImportBatch,
 }
 
 /// One role in a destination-resolved multi-backing owned import.
@@ -3414,6 +3426,7 @@ pub(super) enum PreparedOwnedTermImportRole {
 pub(super) struct PreparedSharedOwnedTermImport {
     fragment: SharedImmutableFragment,
     roots: Box<[ResolvedFragmentRoot]>,
+    persistent_value_source: Option<Arc<PersistentTermValueSource>>,
 }
 
 /// Ordered owned values prepared for one atomic same-VM multi-source import.
@@ -3437,15 +3450,43 @@ pub(super) struct IncomingOwnedMessageCopy {
     pub(super) payload: Option<(usize, usize)>,
 }
 
-/// Qualified origin of copied activated-literal objects, without callable code ownership.
+/// Qualified immutable object origin, without callable code or tracing roots.
 #[derive(Clone)]
-pub(in crate::execution_word) struct ModuleLiteralSourceOrigin {
-    qualification: Arc<()>,
+pub(in crate::execution_word) struct ImmutableLiteralSourceOrigin {
+    qualification: ImmutableLiteralSourceQualification,
     vm: VmIdentityDomain,
     fragment: UniqueFragmentIdentity,
 }
 
-impl ModuleLiteralSourceOrigin {
+#[derive(Clone)]
+enum ImmutableLiteralSourceQualification {
+    Module(Arc<()>),
+    PersistentValue(Weak<PersistentTermValueSource>),
+}
+
+impl ImmutableLiteralSourceQualification {
+    fn same_source(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Module(left), Self::Module(right)) => Arc::ptr_eq(left, right),
+            (Self::PersistentValue(left), Self::PersistentValue(right)) => {
+                Weak::ptr_eq(left, right)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl ImmutableLiteralSourceOrigin {
+    fn persistent_value(source: &Arc<PersistentTermValueSource>) -> Self {
+        Self {
+            qualification: ImmutableLiteralSourceQualification::PersistentValue(Arc::downgrade(
+                source,
+            )),
+            vm: source.root.vm().clone(),
+            fragment: source.root.fragment_identity(),
+        }
+    }
+
     pub(in crate::execution_word) fn compare_fragment(
         &self,
         fragment: UniqueFragmentIdentity,
@@ -3472,13 +3513,14 @@ impl ModuleLiteralSourceOrigin {
         vm: &VmIdentityDomain,
         fragment: UniqueFragmentIdentity,
     ) -> bool {
-        Arc::ptr_eq(&self.qualification, qualification)
+        matches!(&self.qualification, ImmutableLiteralSourceQualification::Module(original)
+            if Arc::ptr_eq(original, qualification))
             && self.vm.same_vm(vm)
             && self.fragment == fragment
     }
 
     pub(in crate::execution_word) fn same_source(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.qualification, &other.qualification)
+        self.qualification.same_source(&other.qualification)
             && self.vm.same_vm(&other.vm)
             && self.fragment == other.fragment
     }
@@ -3491,7 +3533,7 @@ impl ModuleLiteralSourceOrigin {
 /// Inert origin evidence for one object in an immutable detached Fragment.
 pub(super) struct DetachedModuleLiteralOrigin {
     pub(super) detached_root: super::FragmentRootLocation,
-    pub(super) origin: ModuleLiteralSourceOrigin,
+    pub(super) origin: ImmutableLiteralSourceOrigin,
     pub(super) source_root: ResolvedFragmentRoot,
 }
 
@@ -3505,7 +3547,7 @@ pub(super) struct PreparedSharedModuleLiteralImport {
     roots: Box<[ResolvedFragmentRoot]>,
     hamt_states: Box<[Option<usize>]>,
     hamts: Option<Arc<ActivatedModuleLiteralHamtCohort>>,
-    origin: Option<ModuleLiteralSourceOrigin>,
+    origin: Option<ImmutableLiteralSourceOrigin>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3562,6 +3604,10 @@ impl fmt::Debug for OwnedTerm {
             OwnedTermStorage::FragmentRoot(root) => formatter
                 .debug_tuple("OwnedTerm::FragmentRoot")
                 .field(root)
+                .finish(),
+            OwnedTermStorage::PersistentTermValue(source) => formatter
+                .debug_tuple("OwnedTerm::PersistentTermValue")
+                .field(&source.root)
                 .finish(),
         }
     }
@@ -3623,7 +3669,7 @@ impl OwnedTermCohort {
     fn validate_one_backing(terms: &[OwnedTerm]) -> Result<(), OwnedTermCohortRejection> {
         let mut backing = None;
         for term in terms {
-            let OwnedTermStorage::FragmentRoot(root) = &term.storage else {
+            let Some(root) = term.storage.fragment_root() else {
                 continue;
             };
             if let Some(expected) = backing {
@@ -3712,80 +3758,35 @@ impl OwnedTermCohort {
         mut resolve_atom: impl AtomResolver<Error = ResolveError>,
     ) -> Result<PreparedOwnedTermCohort, OwnedTermCohortPreparationRejection<ResolveError>> {
         let owned = self.into_boxed_terms();
-        let role_count = owned.len();
-        let shared_count = owned
-            .iter()
-            .filter(|term| matches!(term.storage, OwnedTermStorage::FragmentRoot(_)))
-            .count();
-        if take_owned_term_cohort_storage_fault(OwnedTermCohortStorageFault::PreparedRoles) {
+        if take_owned_term_cohort_storage_fault(OwnedTermCohortStorageFault::PreparedRoles)
+            || take_owned_term_cohort_storage_fault(OwnedTermCohortStorageFault::PreparedRoots)
+        {
             return Err(OwnedTermCohortPreparationRejection::Storage);
         }
-        let mut roles = Vec::new();
-        roles
-            .try_reserve_exact(role_count)
-            .map_err(|_| OwnedTermCohortPreparationRejection::Storage)?;
-        if roles.capacity() != role_count {
-            return Err(OwnedTermCohortPreparationRejection::Storage);
-        }
-        if take_owned_term_cohort_storage_fault(OwnedTermCohortStorageFault::PreparedRoots) {
-            return Err(OwnedTermCohortPreparationRejection::Storage);
-        }
-        let mut shared_roots = Vec::new();
-        shared_roots
-            .try_reserve_exact(shared_count)
-            .map_err(|_| OwnedTermCohortPreparationRejection::Storage)?;
-        if shared_count != 0 && shared_roots.capacity() != shared_count {
-            return Err(OwnedTermCohortPreparationRejection::Storage);
-        }
-        let mut shared_fragment: Option<SharedImmutableFragment> = None;
-
-        for term in owned {
-            match term.storage {
-                OwnedTermStorage::Inline(value) => {
-                    let inline = if let Some(small) = value.as_small() {
-                        DetachedInlineTerm::Small(small)
-                    } else if let Some(atom) = value.as_atom() {
-                        let resolved = resolve_atom
-                            .resolve(atom.clone())
-                            .map_err(OwnedTermCohortPreparationRejection::AtomResolution)?;
-                        if resolved.atom() != atom {
-                            return Err(OwnedTermCohortPreparationRejection::AtomIdentityMismatch);
-                        }
-                        ExecutionWord::atom(resolved.index())
-                            .map_err(OwnedTermCohortPreparationRejection::AtomIndex)?;
-                        DetachedInlineTerm::Atom(resolved)
-                    } else {
-                        debug_assert!(value.is_nil());
-                        DetachedInlineTerm::Nil
-                    };
-                    roles.push(PreparedOwnedTermCohortRole::Inline(inline));
-                }
-                OwnedTermStorage::FragmentRoot(root) => {
-                    let resolved = root
-                        .resolve()
-                        .map_err(|_| OwnedTermCohortPreparationRejection::InvalidSharedRoot)?;
-                    let SharedFragmentRoot { fragment, root: _ } = root;
-                    if let Some(expected) = &shared_fragment {
-                        debug_assert!(Arc::ptr_eq(&expected.backing, &fragment.backing));
-                        drop(fragment);
-                    } else {
-                        shared_fragment = Some(fragment);
-                    }
-                    let selected = shared_roots.len();
-                    shared_roots.push(resolved);
-                    roles.push(PreparedOwnedTermCohortRole::SharedRoot(selected));
-                }
+        let batch = OwnedTerm::prepare_same_vm_process_import_batch(owned.into_vec(), |atom| {
+            resolve_atom.resolve(atom)
+        })
+        .map_err(|rejection| match rejection {
+            OwnedTermImportBatchPreparationRejection::Empty => {
+                unreachable!("an owned-term cohort is nonempty")
             }
-        }
-
-        debug_assert_eq!(roles.len(), role_count);
-        debug_assert_eq!(shared_roots.len(), shared_count);
-        let roles = roles.into_boxed_slice();
-        let shared = shared_fragment.map(|fragment| PreparedSharedOwnedTermCohort {
-            fragment,
-            roots: shared_roots.into_boxed_slice(),
-        });
-        Ok(PreparedOwnedTermCohort { roles, shared })
+            OwnedTermImportBatchPreparationRejection::AtomResolution(error) => {
+                OwnedTermCohortPreparationRejection::AtomResolution(error)
+            }
+            OwnedTermImportBatchPreparationRejection::AtomIdentityMismatch => {
+                OwnedTermCohortPreparationRejection::AtomIdentityMismatch
+            }
+            OwnedTermImportBatchPreparationRejection::AtomIndex(error) => {
+                OwnedTermCohortPreparationRejection::AtomIndex(error)
+            }
+            OwnedTermImportBatchPreparationRejection::InvalidSharedRoot => {
+                OwnedTermCohortPreparationRejection::InvalidSharedRoot
+            }
+            OwnedTermImportBatchPreparationRejection::Storage => {
+                OwnedTermCohortPreparationRejection::Storage
+            }
+        })?;
+        Ok(PreparedOwnedTermCohort { batch })
     }
 }
 
@@ -3820,10 +3821,8 @@ impl OwnedTerm {
     #[doc(hidden)]
     #[must_use]
     pub fn has_same_retained_root(&self, other: &Self) -> bool {
-        match (&self.storage, &other.storage) {
-            (OwnedTermStorage::FragmentRoot(left), OwnedTermStorage::FragmentRoot(right)) => {
-                left.same_storage(right)
-            }
+        match (self.storage.fragment_root(), other.storage.fragment_root()) {
+            (Some(left), Some(right)) => left.same_storage(right),
             _ => false,
         }
     }
@@ -3837,6 +3836,7 @@ impl OwnedTerm {
         match &self.storage {
             OwnedTermStorage::Inline(_) => true,
             OwnedTermStorage::FragmentRoot(root) => root.belongs_to_vm(vm),
+            OwnedTermStorage::PersistentTermValue(source) => source.root.belongs_to_vm(vm),
         }
     }
 
@@ -3848,6 +3848,9 @@ impl OwnedTerm {
             OwnedTermStorage::Inline(value) => PersistentRoot::inline(value.clone()),
             OwnedTermStorage::FragmentRoot(root) => {
                 PersistentRoot::from_owned_semantic_fragment(root.clone())
+            }
+            OwnedTermStorage::PersistentTermValue(source) => {
+                PersistentRoot::from_persistent_term_source(Arc::clone(source))
             }
         }
     }
@@ -3865,7 +3868,7 @@ impl OwnedTerm {
     pub fn as_resource_ref(
         &self,
     ) -> Result<Option<ResourceRef>, OwnedTermResourceProjectionRejection> {
-        let OwnedTermStorage::FragmentRoot(root) = &self.storage else {
+        let Some(root) = self.storage.fragment_root() else {
             return Ok(None);
         };
         let resolved = root
@@ -3888,7 +3891,7 @@ impl OwnedTerm {
     pub fn as_portable_small(&self) -> Option<i64> {
         match &self.storage {
             OwnedTermStorage::Inline(value) => value.as_small(),
-            OwnedTermStorage::FragmentRoot(_) => None,
+            OwnedTermStorage::FragmentRoot(_) | OwnedTermStorage::PersistentTermValue(_) => None,
         }
     }
 
@@ -3899,7 +3902,7 @@ impl OwnedTerm {
     pub fn is_portable_nil(&self) -> bool {
         match &self.storage {
             OwnedTermStorage::Inline(value) => value.is_nil(),
-            OwnedTermStorage::FragmentRoot(_) => false,
+            OwnedTermStorage::FragmentRoot(_) | OwnedTermStorage::PersistentTermValue(_) => false,
         }
     }
 
@@ -3915,7 +3918,7 @@ impl OwnedTerm {
     pub fn as_portable_atom(&self) -> Option<&Atom> {
         match &self.storage {
             OwnedTermStorage::Inline(value) => value.as_atom(),
-            OwnedTermStorage::FragmentRoot(_) => None,
+            OwnedTermStorage::FragmentRoot(_) | OwnedTermStorage::PersistentTermValue(_) => None,
         }
     }
 
@@ -3964,6 +3967,7 @@ impl OwnedTerm {
         struct SharedBuilder {
             fragment: SharedImmutableFragment,
             roots: Vec<ResolvedFragmentRoot>,
+            persistent_value_source: Option<Arc<PersistentTermValueSource>>,
         }
 
         if terms.is_empty() {
@@ -4001,13 +4005,23 @@ impl OwnedTerm {
                     };
                     roles.push(PreparedOwnedTermImportRole::Inline(inline));
                 }
-                OwnedTermStorage::FragmentRoot(root) => {
+                OwnedTermStorage::FragmentRoot(_) | OwnedTermStorage::PersistentTermValue(_) => {
+                    let root = term
+                        .storage
+                        .fragment_root()
+                        .expect("a compound role retains its root");
+                    let persistent_value_source = term.storage.persistent_value_source();
                     let resolved = root
                         .resolve()
                         .map_err(|_| OwnedTermImportBatchPreparationRejection::InvalidSharedRoot)?;
                     let fragment = root.fragment.clone();
                     let source = shared.iter().position(|candidate| {
                         Arc::ptr_eq(&candidate.fragment.backing, &fragment.backing)
+                            && match (&candidate.persistent_value_source, persistent_value_source) {
+                                (None, None) => true,
+                                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                                _ => false,
+                            }
                     });
                     let source = match source {
                         Some(source) => {
@@ -4022,6 +4036,7 @@ impl OwnedTerm {
                             shared.push(SharedBuilder {
                                 fragment,
                                 roots: Vec::new(),
+                                persistent_value_source: persistent_value_source.map(Arc::clone),
                             });
                             source
                         }
@@ -4061,6 +4076,7 @@ impl OwnedTerm {
             exact_shared.push(PreparedSharedOwnedTermImport {
                 fragment: source.fragment,
                 roots: exact_roots.into_boxed_slice(),
+                persistent_value_source: source.persistent_value_source,
             });
         }
         Ok(PreparedOwnedTermImportBatch {
@@ -4133,16 +4149,17 @@ impl OwnedTerm {
             OwnedTermStorage::FragmentRoot(root) => {
                 PreparedOwnedTermStorage::SharedFragmentRoot(root)
             }
+            OwnedTermStorage::PersistentTermValue(source) => {
+                PreparedOwnedTermStorage::PersistentTermValue(source)
+            }
         };
         Ok(PreparedOwnedTerm { storage })
     }
 
     #[cfg(test)]
     fn shares_fragment_backing_with(&self, other: &Self) -> bool {
-        match (&self.storage, &other.storage) {
-            (OwnedTermStorage::FragmentRoot(left), OwnedTermStorage::FragmentRoot(right)) => {
-                left.shares_backing_with(right)
-            }
+        match (self.storage.fragment_root(), other.storage.fragment_root()) {
+            (Some(left), Some(right)) => left.shares_backing_with(right),
             _ => false,
         }
     }
@@ -4151,17 +4168,6 @@ impl OwnedTerm {
 impl PreparedOwnedTerm {
     pub(super) fn into_storage(self) -> PreparedOwnedTermStorage {
         self.storage
-    }
-}
-
-impl PreparedOwnedTermCohort {
-    pub(super) fn into_parts(
-        self,
-    ) -> (
-        Box<[PreparedOwnedTermCohortRole]>,
-        Option<PreparedSharedOwnedTermCohort>,
-    ) {
-        (self.roles, self.shared)
     }
 }
 
@@ -4199,15 +4205,28 @@ impl PreparedOwnedTermImportBatch {
 }
 
 impl PreparedSharedOwnedTermImport {
+    fn into_copy_source_parts(self) -> (FragmentHeapCopyBacking, FragmentHeapCopyRootSelection) {
+        let roots = match self.persistent_value_source {
+            Some(source) => FragmentHeapCopyRootSelection::PersistentValueCohort {
+                roots: self.roots,
+                origin: ImmutableLiteralSourceOrigin::persistent_value(&source),
+                _source: source,
+            },
+            None => FragmentHeapCopyRootSelection::OwnedCohort(self.roots),
+        };
+        (FragmentHeapCopyBacking::Shared(self.fragment), roots)
+    }
+
     pub(super) fn into_nonmoving_copy_source(self) -> FragmentHeapCopySource {
+        let (backing, roots) = self.into_copy_source_parts();
         FragmentHeapCopySource {
-            backing: Some(FragmentHeapCopyBacking::Shared(self.fragment)),
-            roots: FragmentHeapCopyRootSelection::OwnedCohort(self.roots),
+            backing: Some(backing),
+            roots,
         }
     }
 
     pub(super) fn retire_contained(self) -> bool {
-        retire_fragment_heap_copy_owner(FragmentHeapCopyBacking::Shared(self.fragment))
+        self.into_nonmoving_copy_source().retire_contained()
     }
 
     pub(super) fn root_count(&self) -> usize {
@@ -4218,18 +4237,23 @@ impl PreparedSharedOwnedTermImport {
         self,
         rejection: TermDomainClockRejection,
     ) -> FragmentHeapCopyClockFailure {
-        FragmentHeapCopyTerminal::from_owner(FragmentHeapCopyBacking::Shared(self.fragment))
-            .reject_clock(rejection)
+        let (backing, roots) = self.into_copy_source_parts();
+        FragmentHeapCopyTerminal {
+            backing: Some(backing),
+            roots,
+        }
+        .reject_clock(rejection)
     }
 
     pub(super) fn into_import_heap_copy_transit(
         self,
         destination: FragmentHeapCopyBinding,
     ) -> FragmentHeapCopyTransit {
+        let (backing, roots) = self.into_copy_source_parts();
         FragmentHeapCopyTransit {
-            backing: Some(FragmentHeapCopyBacking::Shared(self.fragment)),
+            backing: Some(backing),
             destination,
-            roots: FragmentHeapCopyRootSelection::OwnedCohort(self.roots),
+            roots,
         }
     }
 }
@@ -4492,8 +4516,8 @@ impl PreparedSharedModuleLiteralImport {
         }
 
         let fragment = retained_fragment.expect("a nonempty selection retains one backing");
-        let origin = ModuleLiteralSourceOrigin {
-            qualification,
+        let origin = ImmutableLiteralSourceOrigin {
+            qualification: ImmutableLiteralSourceQualification::Module(qualification),
             vm,
             fragment: fragment.identity(),
         };
@@ -4586,27 +4610,6 @@ impl PreparedSharedModuleLiteralImport {
                 hamts: self.hamts,
                 origin: self.origin,
             },
-        }
-    }
-}
-
-impl PreparedSharedOwnedTermCohort {
-    pub(super) fn reject_heap_copy_destination(
-        self,
-        rejection: TermDomainClockRejection,
-    ) -> FragmentHeapCopyClockFailure {
-        FragmentHeapCopyTerminal::from_owner(FragmentHeapCopyBacking::Shared(self.fragment))
-            .reject_clock(rejection)
-    }
-
-    pub(super) fn into_heap_copy_transit(
-        self,
-        destination: FragmentHeapCopyBinding,
-    ) -> FragmentHeapCopyTransit {
-        FragmentHeapCopyTransit {
-            backing: Some(FragmentHeapCopyBacking::Shared(self.fragment)),
-            destination,
-            roots: FragmentHeapCopyRootSelection::OwnedCohort(self.roots),
         }
     }
 }
@@ -4778,8 +4781,8 @@ impl SealedUniqueFragment {
         {
             return Err(FragmentBuildRejection::ManifestMetadata);
         }
-        self.backing.activated_module_literal_origin = Some(ModuleLiteralSourceOrigin {
-            qualification,
+        self.backing.activated_module_literal_origin = Some(ImmutableLiteralSourceOrigin {
+            qualification: ImmutableLiteralSourceQualification::Module(qualification),
             vm,
             fragment: self.backing.identity(),
         });
@@ -5591,11 +5594,17 @@ enum FragmentHeapCopyRootSelection {
         len: usize,
     },
     OwnedCohort(Box<[ResolvedFragmentRoot]>),
+    PersistentValueCohort {
+        roots: Box<[ResolvedFragmentRoot]>,
+        origin: ImmutableLiteralSourceOrigin,
+        // Finite publication custody, not an additional resident tracing root.
+        _source: Arc<PersistentTermValueSource>,
+    },
     ModuleLiteralCohort {
         roots: Box<[ResolvedFragmentRoot]>,
         hamt_states: Box<[Option<usize>]>,
         hamts: Option<Arc<ActivatedModuleLiteralHamtCohort>>,
-        origin: Option<ModuleLiteralSourceOrigin>,
+        origin: Option<ImmutableLiteralSourceOrigin>,
     },
 }
 
@@ -5840,7 +5849,8 @@ impl FragmentHeapCopySource {
             }
             FragmentHeapCopyRootSelection::One(_) => 1,
             FragmentHeapCopyRootSelection::Batch { len, .. } => *len,
-            FragmentHeapCopyRootSelection::OwnedCohort(roots) => roots.len(),
+            FragmentHeapCopyRootSelection::OwnedCohort(roots)
+            | FragmentHeapCopyRootSelection::PersistentValueCohort { roots, .. } => roots.len(),
             FragmentHeapCopyRootSelection::ModuleLiteralCohort { roots, .. } => roots.len(),
         }
     }
@@ -5849,10 +5859,11 @@ impl FragmentHeapCopySource {
         &self.backing().detached_module_literal_origins
     }
 
-    pub(in crate::execution_word) fn module_literal_source_origin(
+    pub(in crate::execution_word) fn immutable_literal_source_origin(
         &self,
-    ) -> Option<&ModuleLiteralSourceOrigin> {
+    ) -> Option<&ImmutableLiteralSourceOrigin> {
         match &self.roots {
+            FragmentHeapCopyRootSelection::PersistentValueCohort { origin, .. } => Some(origin),
             FragmentHeapCopyRootSelection::ModuleLiteralCohort {
                 origin: Some(origin),
                 ..
@@ -5870,7 +5881,8 @@ impl FragmentHeapCopySource {
             | FragmentHeapCopyRootSelection::All
             | FragmentHeapCopyRootSelection::One(_)
             | FragmentHeapCopyRootSelection::Batch { .. }
-            | FragmentHeapCopyRootSelection::OwnedCohort(_) => None,
+            | FragmentHeapCopyRootSelection::OwnedCohort(_)
+            | FragmentHeapCopyRootSelection::PersistentValueCohort { .. } => None,
         }
     }
 
@@ -5882,7 +5894,8 @@ impl FragmentHeapCopySource {
             FragmentHeapCopyRootSelection::All
             | FragmentHeapCopyRootSelection::One(_)
             | FragmentHeapCopyRootSelection::Batch { .. }
-            | FragmentHeapCopyRootSelection::OwnedCohort(_) => None,
+            | FragmentHeapCopyRootSelection::OwnedCohort(_)
+            | FragmentHeapCopyRootSelection::PersistentValueCohort { .. } => None,
         }
     }
 
@@ -5910,7 +5923,9 @@ impl FragmentHeapCopySource {
                 .flatten()
                 .ok_or(RootResolutionRejection::UnknownRoot);
         }
-        if let FragmentHeapCopyRootSelection::OwnedCohort(roots) = &self.roots {
+        if let FragmentHeapCopyRootSelection::OwnedCohort(roots)
+        | FragmentHeapCopyRootSelection::PersistentValueCohort { roots, .. } = &self.roots
+        {
             return roots
                 .get(index)
                 .copied()

@@ -1401,6 +1401,9 @@ fn owned_into_ets_root(owned: OwnedTerm) -> PersistentRoot {
     match owned.storage {
         OwnedTermStorage::Inline(immediate) => PersistentRoot::inline(immediate),
         OwnedTermStorage::FragmentRoot(root) => PersistentRoot::from_module_literal_fragment(root),
+        OwnedTermStorage::PersistentTermValue(source) => {
+            PersistentRoot::from_persistent_term_source(source)
+        }
     }
 }
 

@@ -802,26 +802,6 @@ impl RegionSetOwner {
         Ok(selected.into_heap_copy_transit(binding))
     }
 
-    pub(super) fn prepare_shared_owned_cohort_heap_copy_transit(
-        &self,
-        lease: &SchedulerTermLease,
-        selected: PreparedSharedOwnedTermCohort,
-    ) -> Result<FragmentHeapCopyTransit, FragmentHeapCopyTransitFailure> {
-        let (_, binding) = match self.begin_fragment_heap_copy(lease) {
-            Ok(pair) => pair,
-            Err(rejection) => {
-                let terminal = selected.reject_heap_copy_destination(rejection);
-                return Err(FragmentHeapCopyTransitFailure {
-                    rejection: FragmentHeapCopyRejection::TermDomain(rejection),
-                    retirement_incident: terminal
-                        .retirement_panicked
-                        .then_some(B5RetirementIncident::FragmentSource),
-                });
-            }
-        };
-        Ok(selected.into_heap_copy_transit(binding))
-    }
-
     pub(super) fn prepare_selected_fragment_batch_heap_copy_transit(
         &self,
         lease: &SchedulerTermLease,

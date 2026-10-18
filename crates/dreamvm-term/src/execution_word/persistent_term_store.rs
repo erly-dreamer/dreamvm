@@ -8,11 +8,10 @@ use super::owned_term_visit::{
     OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
     OwnedTermVisitCursorRejection,
 };
-use super::persistent_map::{PersistentMapPairRoot, PersistentRoot};
+use super::persistent_map::PersistentRoot;
 use super::persistent_map_store::{
-    PersistentMapMutationError, PersistentMapRejection, PersistentMapSnapshotCheckpoint,
-    PersistentMapSnapshotDirection, PersistentMapSnapshotImport, PersistentMapSnapshotSelection,
-    PersistentMapStore,
+    PersistentMapMutationError, PersistentMapRejection, PersistentMapSnapshotBorrowedSelection,
+    PersistentMapSnapshotCheckpoint, PersistentMapSnapshotDirection, PersistentMapStore,
 };
 use crate::VmIdentityDomain;
 
@@ -499,26 +498,24 @@ impl ResidentPersistentTermSnapshot {
         let selection = self
             .version
             .store
-            .prepare_representation_snapshot_import(
+            .representation_snapshot_borrowed_entry(
                 self.checkpoint,
                 PersistentMapSnapshotDirection::Forward,
-                super::persistent_map_store::PersistentMapSnapshotRole::Association,
             )
             .map_err(ResidentPersistentTermRejection::from)?;
         match selection {
-            PersistentMapSnapshotSelection::End { .. } => {
+            PersistentMapSnapshotBorrowedSelection::End { .. } => {
                 Ok(ResidentPersistentTermSnapshotStep::End)
             }
-            PersistentMapSnapshotSelection::Selected {
-                import,
+            PersistentMapSnapshotBorrowedSelection::Selected {
+                key,
+                value,
                 next_checkpoint,
                 has_more,
+                ..
             } => {
-                let PersistentMapSnapshotImport::Association { key, value } = import else {
-                    return Err(ResidentPersistentTermRejection::Invariant);
-                };
-                let key = pair_into_owned(key)?;
-                let value = pair_into_owned(value)?;
+                let key = root_into_owned(key.clone());
+                let value = root_into_owned(value.clone());
                 self.checkpoint = next_checkpoint;
                 Ok(ResidentPersistentTermSnapshotStep::Pair {
                     key,
@@ -590,12 +587,7 @@ impl ResidentPersistentTermStoreVersion {
         let key = owned_into_root(key);
         let selected = self.store.persistent_term_lookup(&key);
         match selected {
-            Ok(selected) => pair_into_owned_option(selected).map_err(|rejection| {
-                ResidentPersistentTermLookupFailure {
-                    key: root_into_owned(key),
-                    rejection,
-                }
-            }),
+            Ok(selected) => Ok(selected.map(root_into_owned)),
             Err(rejection) => Err(ResidentPersistentTermLookupFailure {
                 key: root_into_owned(key),
                 rejection: rejection.into(),
@@ -821,18 +813,20 @@ impl ResidentPersistentTermStoreVersion {
     /// Returns a rejection if snapshot storage or independent owner preparation
     /// fails.
     pub fn snapshot(&self) -> Result<Vec<(OwnedTerm, OwnedTerm)>, ResidentPersistentTermRejection> {
-        let pairs = self
-            .store
-            .persistent_term_snapshot()
-            .map_err(ResidentPersistentTermRejection::from)?;
+        let mut snapshot = self.clone().begin_snapshot();
         let mut owned = Vec::new();
-        owned.try_reserve_exact(pairs.len()).map_err(|_| {
+        owned.try_reserve_exact(self.len()).map_err(|_| {
             ResidentPersistentTermRejection::Allocation {
                 stage: "persistent-term snapshot owners",
             }
         })?;
-        for (key, value) in pairs {
-            owned.push((pair_into_owned(key)?, pair_into_owned(value)?));
+        loop {
+            match snapshot.next()? {
+                ResidentPersistentTermSnapshotStep::End => break,
+                ResidentPersistentTermSnapshotStep::Pair { key, value, .. } => {
+                    owned.push((key, value));
+                }
+            }
         }
         Ok(owned)
     }
@@ -854,6 +848,9 @@ fn owned_into_root(owned: OwnedTerm) -> PersistentRoot {
     match owned.storage {
         OwnedTermStorage::Inline(immediate) => PersistentRoot::inline(immediate),
         OwnedTermStorage::FragmentRoot(root) => PersistentRoot::from_module_literal_fragment(root),
+        OwnedTermStorage::PersistentTermValue(source) => {
+            PersistentRoot::from_persistent_term_source(source)
+        }
     }
 }
 
@@ -861,6 +858,9 @@ fn owned_value_into_root(owned: OwnedTerm) -> PersistentRoot {
     match owned.storage {
         OwnedTermStorage::Inline(immediate) => PersistentRoot::inline(immediate),
         OwnedTermStorage::FragmentRoot(root) => PersistentRoot::from_persistent_term_value(root),
+        OwnedTermStorage::PersistentTermValue(source) => {
+            PersistentRoot::from_persistent_term_source(source)
+        }
     }
 }
 
@@ -896,29 +896,9 @@ fn cohort_roots_failure(
     }
 }
 
-fn pair_into_owned(
-    root: PersistentMapPairRoot,
-) -> Result<OwnedTerm, ResidentPersistentTermRejection> {
-    match root {
-        PersistentMapPairRoot::Inline(immediate) => Ok(OwnedTerm {
-            storage: OwnedTermStorage::Inline(immediate),
-        }),
-        PersistentMapPairRoot::Fragment(root) => Ok(OwnedTerm {
-            storage: OwnedTermStorage::FragmentRoot(root),
-        }),
-        PersistentMapPairRoot::NestedMap(_) => Err(ResidentPersistentTermRejection::Invariant),
-    }
-}
-
-fn pair_into_owned_option(
-    root: Option<PersistentMapPairRoot>,
-) -> Result<Option<OwnedTerm>, ResidentPersistentTermRejection> {
-    root.map(pair_into_owned).transpose()
-}
-
 fn root_into_owned(root: PersistentRoot) -> OwnedTerm {
-    pair_into_owned(root.into_map_pair_root())
-        .expect("a persistent-term input root is never a nested Store edge")
+    root.into_persistent_term_owned()
+        .unwrap_or_else(|_| panic!("a persistent-term root is never a nested Store edge"))
 }
 
 fn mutation_failure(failure: PersistentMapMutationError) -> ResidentPersistentTermMutationFailure {
@@ -1204,6 +1184,146 @@ mod tests {
         ));
         assert!(key_probe.upgrade().is_none());
         assert!(value_probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn lookup_and_snapshot_keep_value_origin_separate_from_shared_key_backing() {
+        let vm = VmIdentityDomain::new();
+        let fixture = tuple_fixture(vm.clone(), 17);
+        let cohort = OwnedTermCohort::new(vec![fixture.owned.clone(), fixture.owned]).unwrap();
+        let version = ResidentPersistentTermStoreVersion::new(vm)
+            .put_cohort(cohort)
+            .unwrap_or_else(|_| panic!("the exact original key/value cohort is admissible"))
+            .into_version()
+            .unwrap();
+        let mut snapshot = version.clone().begin_snapshot();
+        let ResidentPersistentTermSnapshotStep::Pair {
+            key,
+            value,
+            has_more: false,
+        } = snapshot.next().unwrap()
+        else {
+            panic!("the one-entry snapshot must select its original pair")
+        };
+        assert!(matches!(key.storage, OwnedTermStorage::FragmentRoot(_)));
+        let OwnedTermStorage::PersistentTermValue(original) = &value.storage else {
+            panic!("the snapshot value must retain the original table source")
+        };
+        let first = version.lookup(key.clone()).unwrap().unwrap();
+        let second = version.lookup(key.clone()).unwrap().unwrap();
+        for selected in [&first, &second] {
+            let OwnedTermStorage::PersistentTermValue(source) = &selected.storage else {
+                panic!("point lookup must retain its actual value source")
+            };
+            assert!(Arc::ptr_eq(original, source));
+        }
+        assert!(key.has_same_retained_root(&value));
+        assert!(first.has_same_retained_root(&second));
+        assert_eq!(core::mem::size_of::<OwnedTerm>(), 40);
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+            vec![key, value, first, second],
+            |_atom| -> Result<crate::AtomIndex, core::convert::Infallible> {
+                unreachable!("this exact cohort contains only compound roots")
+            },
+        )
+        .unwrap();
+        let (roles, sources) = prepared.into_import_parts();
+        assert_eq!(roles.len(), 4);
+        assert_eq!(
+            sources.len(),
+            2,
+            "physical backing cannot merge copied-key and global-value purposes"
+        );
+        let mut sources = sources.into_vec().into_iter();
+        let copied_key = sources.next().unwrap().into_nonmoving_copy_source();
+        let global_values = sources.next().unwrap().into_nonmoving_copy_source();
+        assert_eq!(copied_key.root_count(), 1);
+        assert_eq!(global_values.root_count(), 3);
+        assert!(copied_key.immutable_literal_source_origin().is_none());
+        assert!(global_values.immutable_literal_source_origin().is_some());
+        drop((version, snapshot));
+        assert!(fixture.backing.upgrade().is_some());
+        assert!(!copied_key.retire_contained());
+        assert!(fixture.backing.upgrade().is_some());
+        assert!(!global_values.retire_contained());
+        drop((
+            fixture._manifest_owner,
+            fixture._manifest_domain,
+            fixture._fragment_owner,
+        ));
+        assert!(fixture.backing.upgrade().is_none());
+        assert_eq!(fixture.fragment_domain.lifecycle_snapshot().retirements, 1);
+    }
+
+    #[test]
+    fn borrowed_value_refusal_keeps_its_original_binding_after_table_retirement() {
+        let vm = VmIdentityDomain::new();
+        let fixture = tuple_fixture(vm.clone(), 19);
+        let original = ResidentPersistentTermStoreVersion::new(vm.clone())
+            .put(OwnedTerm::portable_small(1).unwrap(), fixture.owned)
+            .unwrap()
+            .into_version()
+            .unwrap();
+        let borrowed = original
+            .lookup(OwnedTerm::portable_small(1).unwrap())
+            .unwrap()
+            .unwrap();
+        let OwnedTermStorage::PersistentTermValue(source) = &borrowed.storage else {
+            panic!("lookup must keep the original value source")
+        };
+        let binding = Arc::downgrade(source);
+        let unchanged = original
+            .put(OwnedTerm::portable_small(1).unwrap(), borrowed)
+            .unwrap();
+        assert!(
+            unchanged.into_version().is_none(),
+            "an equal put remains a no-op"
+        );
+        let borrowed = original
+            .lookup(OwnedTerm::portable_small(1).unwrap())
+            .unwrap()
+            .unwrap();
+        drop(original);
+        let OwnedTermStorage::PersistentTermValue(source) = &borrowed.storage else {
+            panic!("the retained result keeps its source after table retirement")
+        };
+        assert_eq!(Arc::strong_count(source), 1);
+        assert_eq!(binding.as_ptr(), Arc::as_ptr(source));
+        let empty = ResidentPersistentTermStoreVersion::new(vm);
+        let failure = match empty.put(OwnedTerm::portable_small(2).unwrap(), borrowed) {
+            Ok(_) => panic!("a borrowed result cannot supply a fresh value binding"),
+            Err(failure) => failure,
+        };
+        let (_, borrowed, rejection) = failure.into_parts();
+        assert_eq!(rejection, ResidentPersistentTermRejection::Invariant);
+        assert!(empty.is_empty());
+        let OwnedTermStorage::PersistentTermValue(source) = &borrowed.storage else {
+            panic!("refusal must retain the exact original source role")
+        };
+        assert_eq!(binding.as_ptr(), Arc::as_ptr(source));
+        let failure = match empty.put(borrowed, OwnedTerm::portable_small(3).unwrap()) {
+            Ok(_) => panic!("a borrowed value cannot become a globally borrowed key"),
+            Err(failure) => failure,
+        };
+        let (borrowed, _, rejection) = failure.into_parts();
+        assert_eq!(rejection, ResidentPersistentTermRejection::Invariant);
+        assert!(empty.is_empty());
+        let cohort =
+            OwnedTermCohort::new(vec![OwnedTerm::portable_small(4).unwrap(), borrowed]).unwrap();
+        let failure = match empty.put_cohort(cohort) {
+            Ok(_) => panic!("a borrowed result cannot become a fresh binding by changing its role"),
+            Err(failure) => failure,
+        };
+        let (cohort, rejection) = failure.into_parts();
+        assert_eq!(rejection, ResidentPersistentTermRejection::Invariant);
+        let borrowed = cohort.into_terms().nth(1).unwrap();
+        let OwnedTermStorage::PersistentTermValue(source) = &borrowed.storage else {
+            panic!("cohort refusal must preserve its original value source")
+        };
+        assert_eq!(binding.as_ptr(), Arc::as_ptr(source));
+        assert!(empty.is_empty());
+        drop(borrowed);
+        assert!(fixture.backing.upgrade().is_none());
     }
 
     #[test]
