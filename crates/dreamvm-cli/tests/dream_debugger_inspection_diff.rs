@@ -26,8 +26,9 @@ fn compare(entry: &str, enabled: bool) {
         if enabled {
             command.arg("+D");
         }
+        let schedulers = if entry == "spinning_shape" { "2" } else { "1" };
         command
-            .args(["+S", "1", "-noshell", "-pa"])
+            .args(["+S", schedulers, "-noshell", "-pa"])
             .arg(&directory)
             .args(["-s", "debugger_inspection_probe", entry])
             .env("DREAM_OTP_ROOT", otp.root())
@@ -42,7 +43,21 @@ fn compare(entry: &str, enabled: bool) {
         stock.combined()
     );
     assert_eq!(stock.code(), 0, "pinned inspection: {}", stock.combined());
-    if entry == "flat_thresholds" {
+    if entry == "spinning_shape" {
+        assert_eq!(stock.stdout.lines().count(), 2, "{}", stock.combined());
+        assert!(
+            stock
+                .stdout
+                .starts_with("spinning={2,[{value,-7},{value,counter}],"),
+            "{}",
+            stock.combined()
+        );
+        assert!(
+            stock.stdout.ends_with("spinning_exit=killed\n"),
+            "{}",
+            stock.combined()
+        );
+    } else if entry == "flat_thresholds" {
         assert_eq!(
             stock.stdout.trim(),
             "thresholds=[{large_flat,true,true},{literal_store,true,true},{hybrid,true,true},{nested_literal,true,true}]"
@@ -94,4 +109,9 @@ fn disabled_inspection_raises_undef_before_argument_validation() {
 #[test]
 fn suspended_graph_caps_use_original_copied_geometry() {
     compare("flat_thresholds", true);
+}
+
+#[test]
+fn ordinary_cross_home_loop_retains_its_actual_register_context() {
+    compare("spinning_shape", true);
 }

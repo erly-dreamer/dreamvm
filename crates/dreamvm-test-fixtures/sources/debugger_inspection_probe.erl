@@ -1,5 +1,5 @@
 -module(debugger_inspection_probe).
--export([main/0, disabled/0, outer/1, inner/1, hibernate/0, finish/2, flat_sizes/0, flat_thresholds/0, hibernate_value/1, spinning_context/0, spinning/1, spin/2]).
+-export([main/0, disabled/0, outer/1, inner/1, hibernate/0, finish/2, flat_sizes/0, flat_thresholds/0, hibernate_value/1, spinning_context/0, spinning_shape/0, spinning/1, spin/2]).
 -compile(nowarn_deprecated_catch).
 
 %% Ordinary suspension, not debugger registration or a breakpoint, grants
@@ -208,7 +208,10 @@ slot_shape(Value) -> Value.
 
 %% Bind both homes and witness the actual loop before ordinary suspension.
 %% Keep the raw register and frame views for stop-context qualification.
-spinning_context() ->
+spinning_context() -> spinning_context(raw).
+spinning_shape() -> spinning_context(shape).
+
+spinning_context(Mode) ->
     register(?MODULE, self()),
     0 = process_flag(scheduler, 1),
     1 = erlang:system_info(scheduler_id),
@@ -225,7 +228,14 @@ spinning_context() ->
     end,
     Frames = result(fun() -> erl_debugger:stack_frames(Pid, 100) end),
     Frames = result(fun() -> erl_debugger:stack_frames(Pid, 100) end),
-    io:format("spinning_raw=~0tp~n", [{Count, Registers, Frames}]),
+    case Mode of
+        raw -> io:format("spinning_raw=~0tp~n", [{Count, Registers, Frames}]);
+        shape ->
+            2 = Count,
+            [{value, -7}, {value, Counter}] = Registers,
+            true = is_integer(Counter) andalso Counter >= 0,
+            io:format("spinning=~0tp~n", [{Count, [{value, -7}, {value, counter}], frame_shape(Frames)}])
+    end,
     exit(Pid, kill),
     receive
         {'DOWN', Ref, process, Pid, Reason} ->

@@ -282,6 +282,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if index >= self.debugger_x_count()? {
             return Ok(None);
         }
+        if self.hibernate_park != Some(HibernateParkKind::Mfa) {
+            let word = self
+                .x_regs
+                .get(index)
+                .copied()
+                .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+            return pin_slot(scope, word, maximum_words, pins).map(Some);
+        }
         let owner = self
             .dispatch_module
             .as_ref()
