@@ -2148,9 +2148,11 @@ private experiment changes no public contract. The maintainer-only
 OTP 29 native record: one update supplies a changing register value, another
 supplies a compound module literal, and repeated creation is the adjacent
 control. The `native_records` integration test compares tiny and steady loop
-results with pinned OTP. The new opcode reachability still needs inspection in
-the lowered fixture, and the candidate remains unqualified until the matched
-real-fixture comparison is complete.
+results with pinned OTP and pins the committed fixture's lowered shape: both
+updates must reach `PutRecord` from an existing-record register, the register
+case must source its changed value from a register, the literal case from a
+module-image literal, and the creation control from `nil`. The candidate
+remains unqualified until the matched real-fixture comparison is complete.
 
 ## Exceptions and stack traces
 

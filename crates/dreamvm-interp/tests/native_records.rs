@@ -220,6 +220,106 @@ fn repeated_native_record_updates_match_pinned_otp() {
     }
 }
 
+#[test]
+fn native_record_consumer_fixture_lowers_to_put_record_update_and_create() {
+    use dreamvm_ir::{Instruction, ModuleValue, Operand};
+
+    fn body<'a>(
+        module: &'a dreamvm_ir::DreamModule,
+        name: &str,
+        arity: u32,
+    ) -> (&'a dreamvm_ir::FunctionIr, &'a [Instruction]) {
+        let range = module
+            .function_instruction_ranges()
+            .find(|range| {
+                range.function.arity == arity
+                    && module
+                        .atom(range.function.name)
+                        .is_some_and(|atom| atom.as_str() == name)
+            })
+            .unwrap_or_else(|| panic!("native_records.beam must contain {name}/{arity}"));
+        (range.function, &module.instructions[range.instructions])
+    }
+
+    let parsed = dreamvm_loader::parse_beam(fixture_bytes("native_records"))
+        .expect("the committed native_records.beam must parse");
+    let module = dreamvm_ir::lower(&parsed, &dreamvm_bif_erlang::BifTable::new())
+        .expect("the committed native_records.beam must lower");
+
+    for (wrapper_name, loop_name, literal_update) in [
+        ("update_register_fixed", "update_register_fixed", false),
+        ("update_literal_fixed", "update_literal_fixed", true),
+    ] {
+        let (_, wrapper) = body(&module, wrapper_name, 1);
+        let (loop_function, loop_body) = body(&module, loop_name, 3);
+        assert!(
+            wrapper.iter().any(|instruction| matches!(
+                instruction,
+                Instruction::Call { arity: 3, label }
+                    | Instruction::CallOnly { arity: 3, label }
+                    if *label == loop_function.entry
+            )),
+            "{wrapper_name}/1 must enter its repeated /3 loop"
+        );
+        let record_updates: Vec<_> = loop_body
+            .iter()
+            .filter_map(|instruction| match instruction {
+                Instruction::PutRecord {
+                    src: Operand::Register(_),
+                    updates,
+                    ..
+                } => Some(updates),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            record_updates.len(),
+            1,
+            "{loop_name}/3 must execute one native-record PutRecord update"
+        );
+        assert_eq!(record_updates[0].len(), 1);
+        if literal_update {
+            assert!(matches!(
+                &record_updates[0][0].1,
+                Operand::Literal(value) if matches!(value.as_ref(), ModuleValue::Image(_))
+            ));
+        } else {
+            assert!(matches!(
+                &record_updates[0][0].1,
+                Operand::Register(_)
+            ));
+        }
+    }
+
+    let (_, create_wrapper) = body(&module, "create_fixed", 1);
+    let (create_function, create_loop) = body(&module, "create_fixed", 2);
+    assert!(
+        create_wrapper.iter().any(|instruction| matches!(
+            instruction,
+            Instruction::Call { arity: 2, label }
+                | Instruction::CallOnly { arity: 2, label }
+                if *label == create_function.entry
+        )),
+        "create_fixed/1 must enter its repeated /2 control loop"
+    );
+    let fresh_records: Vec<_> = create_loop
+        .iter()
+        .filter_map(|instruction| match instruction {
+            Instruction::PutRecord {
+                src: Operand::Literal(value),
+                updates,
+                ..
+            } if matches!(value.as_ref(), ModuleValue::Nil) => Some(updates.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        fresh_records,
+        [2],
+        "create_fixed/2 must retain its adjacent fresh-record PutRecord control"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Pattern match on record name (is_any_native_record + is_native_record)
 // ---------------------------------------------------------------------------
