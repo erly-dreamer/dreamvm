@@ -895,7 +895,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     1 | 2
                 )
                 | (
-                    "gen_tcp" | "inet_tcp" | "inet6_tcp" | "local_tcp",
+                    "gen_tcp"
+                        | "inet_tcp"
+                        | "inet6_tcp"
+                        | "local_tcp"
+                        | "gen_udp"
+                        | "inet_udp"
+                        | "inet6_udp"
+                        | "local_udp",
                     "recv",
                     2 | 3
                 )

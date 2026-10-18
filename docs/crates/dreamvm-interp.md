@@ -3244,7 +3244,11 @@ receive use the loaded wrappers and current inet_db backend datum, including
 wrapper admission before tracing and undefined-module behavior. Their raw
 requests use the original Port operation bank; the superseded direct classic
 accept admission is deleted. Native Resource accept and receive retain their
-typed providers.
+typed providers. UDP Port `recv/2,3` shares this wrapper qualification for
+`gen_udp`, `inet_udp`, `inet6_udp` and `local_udp`. Direct, external-fun and
+dynamic calls preserve substituted backend dispatch, absent-wrapper errors
+and the original queued datagram.
+
 Canonical Port UDP sends run the loaded OTP ancillary and caller-tag encoder before
 the existing port command purpose. Dynamic apply and external fun calls use
 this same funnel. No alternate classic birth registry is published.

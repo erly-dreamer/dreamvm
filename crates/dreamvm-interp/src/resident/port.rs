@@ -59,8 +59,9 @@ pub(crate) fn selected_port_bang_operation(
     decoded.map_err(|_| ResidentStatelessBifFailure::Dispatch)
 }
 
-// Public TCP births preserve OTP backend selection, including configured
-// defaults and first-option overrides. Module sockets keep their own handler.
+// Public TCP births and canonical UDP receives preserve OTP backend
+// selection. Native Resource receivers retain their provider, and module
+// sockets keep their own handler.
 pub(crate) fn selected_socket_backend_wrapper(
     module: &str,
     function: &str,
@@ -68,6 +69,19 @@ pub(crate) fn selected_socket_backend_wrapper(
     args: BifArgs<'_>,
 ) -> bool {
     if module == "gen_tcp" && matches!((function, arity), ("listen", 2) | ("connect", 2..=4)) {
+        return true;
+    }
+    if matches!(
+        (module, function, arity),
+        (
+            "gen_udp" | "inet_udp" | "inet6_udp" | "local_udp",
+            "recv",
+            2 | 3
+        )
+    ) && args
+        .with_term_ref(0, |value| value.as_port().ok().flatten().is_some())
+        .unwrap_or(false)
+    {
         return true;
     }
     if !matches!(module, "gen_tcp" | "inet") {

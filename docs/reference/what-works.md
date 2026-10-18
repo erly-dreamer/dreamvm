@@ -148,6 +148,11 @@ wrappers select that backend and route its module socket handles through
 `gen_tcp` and `inet`; classic sockets continue to use Port handles. Without
 an override, the wrapper uses the kernel's configured `inet_backend`.
 
+Classic Port `gen_udp:recv/2,3` calls use the loaded OTP wrappers and the
+socket's current `inet_db` backend. Direct calls, external funs and dynamic
+apply preserve that backend selection; native Rust Resource receivers retain
+their typed provider.
+
 Setting `line_delimiter` changes line framing, while querying it with
 `inet:getopts(Socket, [line_delimiter])` returns `{error, einval}`, as in OTP.
 An IPv4 UDP ancillary TOS value must fit in a byte; an out-of-range value
