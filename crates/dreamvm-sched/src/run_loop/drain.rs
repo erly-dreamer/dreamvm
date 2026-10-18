@@ -4170,12 +4170,10 @@ impl Scheduler {
     /// reply receiver is benign because the caller no longer needs the answer.
     pub(super) fn drain_substrate_queries(&mut self) {
         for mut query in self.kernel.take_queries() {
-            let process_target = query.process_target().and_then(|pid| {
+            if let Some(pid) = query.process_target().filter(|pid| {
                 pid.local_parts(self.kernel.state().identity_domain())
-                    .map(|_| pid.clone())
-            });
-            if let Some(pid) = process_target.as_ref()
-                && !self.kernel.home_is_local(pid)
+                    .is_some()
+            }) && !self.kernel.home_is_local(pid)
             {
                 let Some(home) = self.kernel.state().coordination_owner_home(pid) else {
                     // A live Moving precursor has no production coordination
