@@ -191,9 +191,10 @@ impl ResidentPersistentTermRelease {
     }
 
     pub(super) fn from_roots(key: &PersistentRoot, value: &PersistentRoot) -> Option<Self> {
+        let source = value.persistent_term_source()?;
         Some(Self {
             key: key.clone(),
-            source: Arc::clone(value.persistent_term_source()?),
+            source: Arc::clone(source),
         })
     }
 
@@ -806,7 +807,7 @@ impl ResidentPersistentTermStoreVersion {
             }
             Ok(Some(false) | None) => {
                 let (key, value) = detached_mutation_inputs(key, value)?;
-                match self.store.persistent_term_put(key, value) {
+                match self.store.persistent_term_put_with_release(key, value) {
                     Ok((store, release)) => Ok(ResidentPersistentTermMutation {
                         version: Some(Self { store }),
                         outcome: ResidentPersistentTermPutNewOutcome::Inserted,
@@ -858,7 +859,7 @@ impl ResidentPersistentTermStoreVersion {
             }
             Ok(None) => {
                 let (key, value) = detached_mutation_inputs(key, value)?;
-                match self.store.persistent_term_put(key, value) {
+                match self.store.persistent_term_put_with_release(key, value) {
                     Ok((store, release)) => Ok(ResidentPersistentTermMutation {
                         version: Some(Self { store }),
                         outcome: ResidentPersistentTermPutNewOutcome::Inserted,

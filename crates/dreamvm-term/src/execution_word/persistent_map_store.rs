@@ -17076,6 +17076,24 @@ impl PersistentMapStore {
         &self,
         key: PersistentRoot,
         value: PersistentRoot,
+    ) -> Result<(Self, bool), PersistentMapMutationError> {
+        self.scope(&self.vm)
+            .expect("a Store accepts its own VM domain")
+            .put(key, value)
+            .map(|mutation| {
+                let changed = mutation.report.inserted || mutation.report.replaced;
+                (mutation.store, changed)
+            })
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection retains both unchanged candidate owners without allocation"
+    )]
+    pub(super) fn persistent_term_put_with_release(
+        &self,
+        key: PersistentRoot,
+        value: PersistentRoot,
     ) -> Result<
         (
             Self,
