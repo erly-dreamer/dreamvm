@@ -339,7 +339,7 @@ fn dream_streams_large_messages_to_an_otp_sink_without_a_wait_per_message() {
             "-eval",
             &format!("rt_bulk_client:run(rtbulksink, {BULK_MESSAGES})."),
         ]);
-    let run = support::run_bounded(command, scaled(Duration::from_secs(120)));
+    let run = support::run_bounded(command, scaled(Duration::from_secs(15)));
     let average_us = average_micros("DREAM bulk client", &run);
     eprintln!("DREAM client -> OTP sink: {average_us:.0} us per 64 KiB message");
     let bound = MAX_AVERAGE_BULK_MESSAGE.as_secs_f64() * 1_000_000.0;
