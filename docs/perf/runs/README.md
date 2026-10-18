@@ -103,3 +103,5 @@ in [`../experiments/`](../experiments/README.md).
 - [Alias reply selected production qualification, 2026-10-15](sched-alias-reply-production-2026-10-15.md)
 
 - [ETS match-binding publication without an unused root census, 2026-10-15](sched-ets-binding-root-scope-2026-10-15.md)
+
+- [term_to_binary / binary_to_term reduction parity, 2026-10-18](etf-reduction-parity-2026-10-18.md)
