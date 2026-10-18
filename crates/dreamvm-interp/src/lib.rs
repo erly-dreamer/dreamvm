@@ -21496,14 +21496,14 @@ type LexicalExactProbe = RegionSetExactProbe;
 
 impl LexicalOperandRef<'_> {
     #[cfg(feature = "boolean-guard-single-lookup")]
-    fn is_boolean_atom(&self) -> Result<bool, InterpError> {
+    fn is_boolean_atom(&self) -> Result<bool, RegionSetTermProjectionRejection> {
         match self {
             Self::Resident(term) => {
                 let Some(index) = term.atom_registry_index() else {
                     return Ok(false);
                 };
                 let entry = dreamvm_term::atom_registry::resolve(index)
-                    .ok_or(InterpError::MalformedLexicalOperand)?;
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                 Ok(matches!(entry.name(), "true" | "false"))
             }
             Self::Activated(term) => {
@@ -21511,12 +21511,8 @@ impl LexicalOperandRef<'_> {
                     return Ok(matches!(atom.as_str(), "true" | "false"));
                 }
 
-                let is_true = term
-                    .atom_name_is("true")
-                    .map_err(|_| InterpError::MalformedLexicalOperand)?;
-                let is_false = term
-                    .atom_name_is("false")
-                    .map_err(|_| InterpError::MalformedLexicalOperand)?;
+                let is_true = term.atom_name_is("true")?;
+                let is_false = term.atom_name_is("false")?;
                 Ok(is_true || is_false)
             }
         }

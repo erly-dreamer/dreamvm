@@ -678,7 +678,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process,
                 self.cur_module.activated_module(),
                 terms,
-                |term| term.is_boolean_atom(),
+                |term| {
+                    term.is_boolean_atom()
+                        .map_err(|_| InterpError::MalformedLexicalOperand)
+                },
             )?;
 
             #[cfg(not(feature = "boolean-guard-single-lookup"))]
