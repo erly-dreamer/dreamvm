@@ -1516,10 +1516,12 @@ fn selected_fun_environment_projection_validates_only_the_selected_child() {
     assert_eq!(output, untouched);
     assert_eq!(
         owner.project_owner_fun_environment_element_into(commit.exported_root, 2, &mut output),
-        Err(RegionSetFunEnvironmentProjectionRejection::IndexOutOfBounds {
-            index: 2,
-            environment_len: 2,
-        })
+        Err(
+            RegionSetFunEnvironmentProjectionRejection::IndexOutOfBounds {
+                index: 2,
+                environment_len: 2,
+            }
+        )
     );
     assert_eq!(output, untouched);
 
@@ -1543,9 +1545,11 @@ fn selected_fun_environment_projection_validates_only_the_selected_child() {
         .unwrap();
     }
 
-    assert!(owner
-        .project_owner_fun_environment_element_into(commit.exported_root, 0, &mut output)
-        .unwrap());
+    assert!(
+        owner
+            .project_owner_fun_environment_element_into(commit.exported_root, 0, &mut output)
+            .unwrap()
+    );
     assert_eq!(output, ExecutionWord::small(17).unwrap());
 
     output = untouched;

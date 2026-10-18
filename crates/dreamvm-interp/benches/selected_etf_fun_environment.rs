@@ -13,11 +13,26 @@ const SEED: u8 = 10;
 const _: () = assert!(cfg!(feature = "selected-etf-fun-env-index-consumer"));
 const _: () = assert!(!cfg!(feature = "test-observability"));
 const ROWS: [Row; 5] = [
-    Row { mode: "empty", captures: 0 },
-    Row { mode: "one", captures: 1 },
-    Row { mode: "eight", captures: 8 },
-    Row { mode: "thirtytwo", captures: 32 },
-    Row { mode: "sixtyfour", captures: 64 },
+    Row {
+        mode: "empty",
+        captures: 0,
+    },
+    Row {
+        mode: "one",
+        captures: 1,
+    },
+    Row {
+        mode: "eight",
+        captures: 8,
+    },
+    Row {
+        mode: "thirtytwo",
+        captures: 32,
+    },
+    Row {
+        mode: "sixtyfour",
+        captures: 64,
+    },
 ];
 
 struct Row {
@@ -51,13 +66,16 @@ fn main() {
         )
         .result
         .unwrap_or_else(|error| panic!("{FIXTURE}:{ENTRY}/2 raised: {error}"));
-    let output = dreamvm_etf::owned_to_etf(output)
-        .expect("fixed-work result must project to ETF");
+    let output = dreamvm_etf::owned_to_etf(output).expect("fixed-work result must project to ETF");
     let Term::Tuple(fields) = &output else {
         panic!("fixed-work result must be a six-field tuple: {output:?}");
     };
     assert_eq!(fields.len(), 6, "fixed-work tuple schema changed");
-    assert_eq!(integer(&fields[0]), REPETITIONS, "serialization count changed");
+    assert_eq!(
+        integer(&fields[0]),
+        REPETITIONS,
+        "serialization count changed"
+    );
     assert_eq!(
         integer(&fields[1]),
         row.captures as i64,

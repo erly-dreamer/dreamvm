@@ -21,8 +21,7 @@ fn repeated_fun_environment_serialization_matches_pinned_otp() {
     let otp = OtpInstallation::discover().expect("pinned OTP must be installed");
     otp.require_pinned_version()
         .expect("OTP version must match the workspace pin");
-    otp.require_canonical_beam()
-        .expect("oracle must be C BEAM");
+    otp.require_canonical_beam().expect("oracle must be C BEAM");
 
     let directory = tempfile::tempdir().expect("temporary fixture directory");
     let beam_path = directory.path().join(format!("{FIXTURE}.beam"));
@@ -48,9 +47,7 @@ fn repeated_fun_environment_serialization_matches_pinned_otp() {
     #[cfg(unix)]
     let mut command = {
         let mut command = Command::new("timeout");
-        command
-            .args(["--kill-after=5s", "20s"])
-            .arg(erl);
+        command.args(["--kill-after=5s", "20s"]).arg(erl);
         command
     };
     #[cfg(not(unix))]
@@ -103,7 +100,11 @@ fn repeated_fun_environment_serialization_matches_pinned_otp() {
     for (mode, otp_row) in ROWS.into_iter().zip(otp_rows) {
         let mode_atom = Atom::from_utf8(mode.as_bytes()).expect("row name is a valid atom");
         let dream_row = vm
-            .run_scheduled_etf(FIXTURE, "work", &[Term::Atom(mode_atom), Term::SmallInteger(SEED)])
+            .run_scheduled_etf(
+                FIXTURE,
+                "work",
+                &[Term::Atom(mode_atom), Term::SmallInteger(SEED)],
+            )
             .map(dreamvm_etf::owned_to_etf)
             .unwrap_or_else(|error| panic!("DREAM work({mode}) failed: {error}"))
             .expect("DREAM fixed-work result must project to ETF");
