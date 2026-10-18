@@ -1,0 +1,289 @@
+# 0062: Run native code in the slot, on a process-owned stack, through link cells and helpers
+
+Status: Proposed
+Date: 2026-10-18
+
+Supersedes: ADR 0053 (execution-word integer native product), ADR 0054
+(scoped term-control native product) and ADR 0057 (prepared BIF effects in
+native loops). ADRs 0055 and 0056 remain rejection records.
+
+Amends: ADR 0050 (link cells as binding consumers, borrowed in-slot bindings,
+slot-barrier retirement, lease borrowing). Clarifies: ADR 0048 (a native stack
+segment is the authority for its extent), ADR 0051 (the deleted fast resume
+re-expressed through the lease) and ADR 0009 (one audited entry and helper
+bridge).
+
+Relates to: ADR 0033 (fiber thread pin), ADR 0036 (BIF capability axis),
+ADR 0041 (execution words), ADR 0045 (Rust and BEAM share one process),
+ADR 0049 (B5), ADRs 0059 to 0061 (S1 to S3), and the
+[S4 design](../design/s4-native-frames-and-links.md).
+
+## Context
+
+The native boundary is 55 percent of the basket's mean instruction gap
+(2026-10-18 attribution). Four mechanisms carry it:
+
+- Every native suspension publishes every native parent as an interpreter
+  frame and every resume re-collects and re-verifies them, because the
+  collector, introspection and purge walk only interpreter frames: 18.6
+  records per Fib yield, about 24k instructions.
+- Every budget yield and every native-to-interpreter handoff is a full
+  scheduler slot round trip, about 11k instructions; a native-loop call to an
+  interpreted callee takes 2.15 slots.
+- ADR 0053 forbids imports and helper relocations, so every `call_ext` and
+  every binary match exits to a Rust host loop that emulates the callee as a
+  projection, re-derives the call's entry debit from bytecode and BIF tables,
+  and re-enters. The callee never runs native code.
+- Coverage stops at integers: compound values, BIFs and matches cannot run in
+  generated code at all.
+
+ADRs 0054 to 0057 tried shape-specific products. 0055 regressed its row, 0056
+was rejected under a since-removed threshold, and 0057 stays default-off. Each
+kept the expensive boundary for every shape it did not name.
+
+The historical default avoided these costs with a raw scheduler pointer for
+fast resume, per-scheduler dispatch tables and a rule that native code never
+held frames across a collection. The C1 and C3 cuts deleted those owners, and
+its reductions were not OTP's. Nothing ships until the structural program
+completes, so the replacement is a direct cutover.
+
+## Decision
+
+### One product
+
+Select `ExecutionWordNativeAbi40`, artifact discriminant 9, ABI 4.0, for
+little-endian x86-64 Linux with System V. It replaces the integer product and
+deletes discriminants 1, 2, 3 and 8 and their features. The entry signature
+stays `entry(runtime*, code*, frame*) -> u32`. Exits are Return, Yield,
+Interrupt, Deopt, Refused, CallOut, LinkedCall, Raise and Incident.
+
+The runtime context carries the code epoch word, the helper table and a
+take-once reference to the slot's run scope. The code context carries the
+binding view's link cells and site table. The frame context carries the
+process X bank and the native stack segment.
+
+The loader admits indirect calls only when the callee is loaded from a
+code-context link target or a runtime-context helper slot. Undefined symbols
+and relocations to anything other than local text and material stay refused.
+This replaces ADR 0053's "no external imports or helper relocations": text
+still carries no runtime address, so JIT and AOT objects stay VM-neutral.
+
+### Native execution happens inside the dispatcher's slot
+
+Generated code is entered only by the dispatcher: at a nominated local call,
+at the resume of a process whose top frame is native, and on return into a
+native run. The activation borrows the dispatcher's `RunLease`, its S2 storage
+segment and the process for the duration of the call. It does not consume a
+lease per entry. The out-of-slot drive, its continuation and the parked
+external-caller attachments are deleted.
+
+### Native frames are a process-owned stack segment
+
+Native frames are records `[header, Y0 .. Yn-1]` in a process-owned
+`NativeStack`, in stack order. The header is an immediate word holding the
+return coordinate and `n`. Every Y slot is initialized at `allocate`. Runs of
+native records are referenced from the interpreter stack by a `NativeRun`
+return frame. A link list names each run's and each cross-binding call's
+binding view: borrowed by id while its slot continues, and owned as a
+`CodeBindingLease` after the slot ends.
+
+The collector walks the segment as roots. Every other frame observer
+materializes the segment into interpreter frames through the verified
+publication path first, then walks as before. These observers are frame
+`process_info` items, the purge scan, the debugger, exception unwinding that
+reaches a run, and a re-entry refused by admission. Deopt converts only the
+top record. The segment holds no machine address, register or borrow, so no
+machine frame crosses an exit from generated code.
+
+For ADR 0048: within its extent, the segment is the authority, not a shadow of
+interpreter frames. Materialization transfers that authority one way, and
+there is no period in which both describe the same extent.
+
+### Quiet budget expiry continues in the slot
+
+At budget expiry, the dispatcher and generated code ask the slot whether the
+scheduler has anything else to do. The slot answers from scheduler-local
+pending bits and one per-scheduler doorbell word. Every cross-thread producer
+sets its doorbell bit, and the slot head runs its drains by the same bits.
+When nothing is pending, the slot performs the switch accounting a real switch
+performs and refills the budget. That accounting covers reductions, the
+context switch, the slot clock, the one-shots and `long_schedule`, and it is
+one function shared with the real path.
+
+The slot never continues when another resident or host service is runnable,
+a timer is due on the installed clock, a slot-boundary collection is due, or
+the process has schedule tracing, profiling or monitoring active. It also
+never continues while msacc is enabled.
+
+For ADR 0051: this re-expresses the fast resume deleted with the old
+scheduler, without a raw pointer. The lease already holds the store
+exclusively, and the doorbell is an ordinary shared atomic.
+
+### Link cells
+
+Each external call site in a binding view owns a link cell. A cell holds an
+immutable target recording the epoch it was bound under, its kind (native
+callee, helper-callable BIF, or call-out), the entry debit, and the callee's
+entry and code context.
+
+Generated code compares the target's epoch with the epoch the activation
+observed, which it refreshes when a poll sees the code epoch move. This is
+OTP's cached active code index. A miss resolves through the interpreter's own
+dispatch and debit rules, and binds only an admissible current export with a
+published view or a helper-callable BIF. Undefined functions, `on_load`,
+traced callees, NIFs and unadmitted callees call out to ordinary dispatch in
+the same slot.
+
+For ADR 0050, cells are binding consumers, and in-slot activations borrow
+binding views without a per-call lease. Retirement follows OTP's code barrier:
+
+1. Close moves each view to `Closing` and rings a barrier bit on every
+   doorbell.
+2. Each scheduler ends its slot within one budget, pins its borrowed links
+   (allowed while `Closing`) and advances its slot generation.
+3. The view retires once every scheduler has passed and its leases are gone.
+
+The purge scan sees pinned links as frames in old code, and a hard purge
+kills the process before its lease drops.
+
+Admission refuses native execution, and a refused resume materializes, while
+any of these is active:
+
+- meta trace patterns;
+- a call-count, call-time or call-memory session;
+- the process's `TRACE_CALLS` flag;
+- `save_calls`;
+- the debugger.
+
+### Runtime helpers
+
+One fixed, append-only helper table serves stateless and env BIFs, GC BIFs,
+`test_heap`, cons and tuple construction, binary matching, segment growth, and
+read-only term and map access. It also serves the budget, revalidation and
+link-miss operations.
+
+BIF classes are decided at BIF table build. A BIF that may trap or yield,
+needs the process, has a process effect, is a Rustler NIF, or reenters BEAM is
+exit-only. A bounded inline prefix is helper-callable only when it can refuse
+before mutation.
+
+Helpers call the interpreter's implementation of each operation, including its
+reduction charge. They read and construct only through the slot's S2 segment,
+reach the owner mutably only through its mutation guard, never retain a view,
+and never enter a future, trap, resource or exit record. Generated code never
+dereferences a term word. A helper panic is contained and exits as an
+incident. `BifRef` indices name BIFs in text, and the executing VM's table
+answers capability presence.
+
+### Per-site facts
+
+Source-only facts are constants sealed into the reconstruction packet: debits,
+`BifRef`, helper class, match commands, offsets and live counts.
+Resolution-dependent facts live in the link target under its epoch. Nothing is
+re-derived per call.
+
+### Coverage
+
+Admitted bodies may hold any execution word in X and Y, use Y frames of their
+`allocate` size, call external functions through cells inside any admitted
+body including recursion SCCs, and use the helper operations above. Funs,
+`apply`, receive, send, map construction, try and catch, and non-SCC local
+calls stay interpreted until a measured consumer selects them.
+
+### Unsafe
+
+ADR 0009's audited invocation exception covers one module: the entry
+transmute and the helper bridge that reconstructs the take-once run scope.
+This bridge is ADR 0054's callout pattern generalized. No new class of unsafe
+is introduced. The bridge gets Miri coverage by calling helpers through it with
+a Rust-built frame. Machine execution remains outside Miri, and is qualified
+by the loader's indirect-call rule, the frame-segment property model, forced
+collection at every helper, and the differential.
+
+### Evidence and acceptance
+
+Exact laws on real fixtures:
+
+- zero native records published per quiet yield;
+- zero slot round trips per quiet expiry;
+- zero native exits per linked external call;
+- zero slot transitions per native call to an interpreted callee;
+- zero records re-collected per resume;
+- zero per-site derivations per call;
+- reductions, yields and `context_switches` equal to pinned OTP, and equal
+  between in-slot continuation and a forced slot end.
+
+The permanent test configurations are evidence, not products, and stay in test
+builds:
+
+- forced slot end;
+- forced materialization;
+- forced cell miss;
+- collection at every helper;
+- fact recheck.
+
+Fairness laws give a BEAM sibling, a fiber, an Async Rust host, a timer under
+the real and virtual clocks, and a remote arrival progress within one budget
+of a native loop. Each doorbell producer has its own law.
+
+Purge, reload, trace, `save_calls`, `error_handler`, `max_heap_size`,
+hibernate and exception-depth fixtures pass the pinned-OTP differential. The
+interop stage checks pass, including the ejected AOT link probe on ABI 4.0.
+The external calls, identity append, Fib, counters and parser rows are
+re-measured against the design's projections.
+
+### Deleted at the series tip
+
+- the out-of-slot native drive and settlement;
+- `pending_native_execution`, parked native callers and
+  `ReturnFrame::native_caller`;
+- per-resume re-collection and verification;
+- host-loop emulation;
+- the per-call entry-cost derivation;
+- the per-call cold-entry and trace-lock probes;
+- `ExecutionWordIntegerAbi20`, `ScopedTermControlAbi30`,
+  `PreparedBifEffectLoopAbi21` and `LegacyOwningAbi12`;
+- the `scoped-term-control-jit`, `prepared-effect-loop-jit`,
+  `nested-native-callers-consumer` and `unsafe-jit` features;
+- helper catalog v1.
+
+The design's section 7 lists files and sizes.
+
+## Consequences
+
+- Native code costs what its operations cost. An exit to the interpreter
+  happens on refusal, a real switch, or an operation the product does not
+  admit. Projected work-only ratios after S4:
+  - external calls 0.35 to 1.05;
+  - identity append 1.3 to 1.8;
+  - Fib 1.08 to 1.10 in instructions, about 1.0 in cycles;
+  - counters 0.23 to 0.47;
+  - parser about 2.0, with the rest owned by S5.
+- Frame observers pay O(depth) once per observation instead of every yield
+  paying it. A process observed often by `process_info` frame items runs its
+  materialized frames interpreted until they return.
+- The doorbell becomes the slot head's work authority. A producer without a
+  bit loses wakes in ordinary slots, so the existing wake tests guard it.
+- Code retirement waits up to one reduction budget per busy scheduler, as
+  OTP's code barrier does.
+- S5's preserving collector walks native records through the same root
+  inventory.
+- New native operations are helper-table entries, not new products.
+
+## Alternatives rejected
+
+- **A native frame kind that every walker decodes.** It duplicates
+  OTP-format stack logic in six walkers, for observers that occur zero times
+  per op on every measured row.
+- **Publishing at every real slot end.** It keeps O(depth) work per real
+  switch, per deopt and per call to an interpreted callee.
+- **Stack maps over machine frames.** A machine frame cannot own a parked or
+  migrated process.
+- **A lease per linked call.** It puts a contended atomic on every call. The
+  slot barrier gives the same guarantee for in-slot borrows.
+- **Per-scheduler dispatch tables or a raw scheduler pointer.** These are the
+  lifetime authorities ADR 0050 and the C3 cut deleted.
+- **More shape-specific products.** ADRs 0055 to 0057 measured them.
+- **Inline heap reads in generated code.** They would put segment geometry in
+  the ABI and add unsafe reads outside ADR 0049's audited module. That is
+  reversible layout policy, open to a later tournament under ADR 0051.
