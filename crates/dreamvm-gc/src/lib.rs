@@ -178,8 +178,14 @@ pub fn young_native_stack_limit() -> usize {
     dreamvm_term::young_native_stack_limit()
 }
 
-/// Guard word between the logical heap and stack in OTP's optimized layout.
+/// Logical bytecode/GC reservation for the pinned no-frame-pointer JIT.
 pub const STACK_HEAP_RESERVED_WORDS: usize = dreamvm_term::STACK_HEAP_RESERVED_WORDS;
+
+/// Message-copy redzone for the pinned no-frame-pointer JIT (`S_REDZONE`).
+///
+/// OTP `HEAP_LIMIT` excludes this space, then requires strictly more free
+/// words than the incoming copy. It excludes the separate saved-CP reserve.
+pub const MESSAGE_HEAP_REDZONE_WORDS: usize = 3;
 
 /// Whether the running process crossed its young-generation soft cap mid-slot
 /// and should yield so the slot-boundary GC bounds its young generation.

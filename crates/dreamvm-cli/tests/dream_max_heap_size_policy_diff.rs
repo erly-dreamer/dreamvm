@@ -28,13 +28,23 @@ fn compare_entry(entry: &str, expected: &str) {
     std::fs::write(&fixture, dreamvm_test_fixtures::fixture_bytes(MODULE))
         .expect("stage only the committed max-heap policy fixture");
 
+    let prerequisite = if matches!(
+        entry,
+        "heap_reservation_edges" | "message_fit_send_first_boundaries" | "message_fit_boundaries"
+    ) {
+        // CP_SIZE and S_REDZONE vary with the OTP build. These boundaries pin
+        // the selected native-stack JIT without frame pointers, not all builds.
+        "true = string:find(erlang:system_info(system_version), \"[jit:ns]\") =/= nomatch, "
+    } else {
+        ""
+    };
     let mut reference = Command::new(otp.executable("erl").expect("pinned erl"));
     reference
         .args(["+S", "1:1", "-noshell", "-boot", "no_dot_erlang", "-pz"])
         .arg(&directory)
         .args([
             "-eval",
-            &format!("io:format(\"~0p~n\", [{MODULE}:{entry}()]), halt(0)."),
+            &format!("{prerequisite}io:format(\"~0p~n\", [{MODULE}:{entry}()]), halt(0)."),
         ]);
     let oracle = support::run_bounded(reference, WALL);
     assert!(
@@ -193,5 +203,33 @@ fn running_minor_old_space_fallback_matches_otp() {
     compare_entry(
         "running_minor_fallback_phase",
         "{killed,true,[gc_minor_start,gc_minor_end,gc_major_start,gc_max_heap_size]}",
+    );
+}
+
+#[test]
+fn bytecode_heap_reservation_edges_match_otp() {
+    compare_entry(
+        "heap_reservation_edges",
+        "[{111,[]},{112,[]},{113,[]},\
+         {114,[gc_minor_start,gc_minor_end,gc_major_start,gc_major_end]},\
+         {115,[gc_minor_start,gc_minor_end,gc_major_start,gc_major_end]},\
+         {116,[gc_minor_start,gc_minor_end,gc_major_start,gc_major_end]}]",
+    );
+}
+
+#[test]
+fn send_first_message_fit_boundaries_match_otp() {
+    compare_entry(
+        "message_fit_send_first_boundaries",
+        "[{92,{3,40,0}},{93,{3,40,0}},{94,{3,0,40}},{95,{3,0,40}}]",
+    );
+}
+
+#[test]
+#[ignore = "garbage_collection_info reply allocation mutates the target heap before the send"]
+fn prior_introspection_does_not_change_message_fit() {
+    compare_entry(
+        "message_fit_boundaries",
+        "[{92,{3,40,0}},{93,{3,40,0}},{94,{3,0,40}},{95,{3,0,40}}]",
     );
 }

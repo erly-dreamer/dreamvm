@@ -2,6 +2,10 @@
 
 use crate::process_kernel::*;
 
+// Standalone Rust hosts retain their existing soft GC threshold. They have no
+// BEAM continuation/native redzone contract; physical safety belongs to B5.
+const RUST_HOST_GC_RESERVED_WORDS: usize = 1;
+
 impl ProcessKernel {
     /// Split one exact Rust-host resident from its opaque execution owner.
     ///
@@ -3100,9 +3104,7 @@ impl ProcessKernel {
                     .young_len
                     .saturating_add(observation.old_len)
                     .saturating_sub(excluded_after);
-                let logical = live
-                    .max(peak)
-                    .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
+                let logical = live.max(peak).saturating_add(RUST_HOST_GC_RESERVED_WORDS);
                 let reservation = if off_heap {
                     observation.max_heap_young_limit.saturating_add(
                         observation
@@ -3279,9 +3281,7 @@ impl ProcessKernel {
                         .young_len
                         .saturating_add(observation.old_len)
                         .saturating_sub(excluded_after);
-                    let logical = live
-                        .max(peak)
-                        .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
+                    let logical = live.max(peak).saturating_add(RUST_HOST_GC_RESERVED_WORDS);
                     let reservation = if off_heap {
                         observation.max_heap_young_limit.saturating_add(
                             observation

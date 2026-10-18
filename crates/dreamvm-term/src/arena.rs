@@ -51,8 +51,12 @@ const fn capacity_request(
     }
 }
 
-/// One word C BEAM reserves between heap and stack in optimized builds.
-pub const STACK_HEAP_RESERVED_WORDS: usize = 1;
+/// Logical bytecode/GC reservation for the pinned no-frame-pointer JIT.
+///
+/// OTP `erl_vm.h` defines `S_RESERVED = CP_SIZE + S_REDZONE`. The selected
+/// reference uses one continuation word and a three-word native redzone.
+/// This is a compatibility quantity, not Rust allocation or stack safety.
+pub const STACK_HEAP_RESERVED_WORDS: usize = 4;
 
 /// Original additional words and combined reservation from one slot's checks.
 ///

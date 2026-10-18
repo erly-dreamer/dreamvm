@@ -995,7 +995,7 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
             self.heap
                 .young_limit()
                 .saturating_sub(occupied)
-                .saturating_sub(crate::STACK_HEAP_RESERVED_WORDS),
+                .saturating_sub(crate::MESSAGE_HEAP_REDZONE_WORDS),
         );
         let commit = self.heap.region_set.install_detached_mailbox_cohort(
             self.lease,

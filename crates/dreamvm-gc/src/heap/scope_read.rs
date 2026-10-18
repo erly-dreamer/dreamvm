@@ -705,7 +705,7 @@ impl ProcessTermScope<'_> {
             let free = self.heap.young_limit().saturating_sub(
                 occupied
                     .saturating_add(stack_words)
-                    .saturating_add(crate::STACK_HEAP_RESERVED_WORDS),
+                    .saturating_add(crate::MESSAGE_HEAP_REDZONE_WORDS),
             );
             dreamvm_term::RegionSetIncomingMessageAllocation::new(free)
         })
