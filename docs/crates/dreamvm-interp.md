@@ -2826,16 +2826,7 @@ admission and refusal hand off their already-produced source-free progress with
 the original request, so scheduler settlement does not repeat work or debit.
 Other map-query BIFs retain their existing owning settlement.
 
-The private default-off `get-map-elements-current-pair-check` candidate keeps
-complete destination admission for the original batch. Later instruction
-re-entry checks the current key and destination; the completed result checks
-that same prepared destination again immediately before publication. A stale
-current coordinate returns the existing typed refusal with the holder, cursor,
-instruction position, and already-published prefix intact. Future coordinates
-are checked when their pair becomes current. This is a measured cost tradeoff:
-the new selector and final publication check must be weighed against the
-repeated full-array scans on real multi-key assembled input. The pinned OTP
-compiler normally emits one pair per instruction.
+GetMapElements validates every key and destination when the original batch is admitted. On each instruction re-entry it validates the current key and destination, then validates that prepared destination again immediately before publication. A stale current coordinate returns the existing typed refusal with the holder, cursor, instruction position, and already-published prefix intact. Future coordinates are checked when their pair becomes current. Other map-query BIFs continue to validate their full destination set at settlement.
 
 GetMapElements semantic descendant admission lends its original retained role
 and exact nil tail slot only after rechecking the current request owner,

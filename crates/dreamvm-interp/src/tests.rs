@@ -4555,10 +4555,7 @@ fn map_query_failure_test_holder(
     (process, request)
 }
 
-#[cfg(all(
-    target_pointer_width = "64",
-    feature = "get-map-elements-current-pair-check"
-))]
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn get_map_elements_rejects_a_stale_current_y_destination_before_result_publish() {
     use core::{convert::Infallible, num::NonZeroU64};
