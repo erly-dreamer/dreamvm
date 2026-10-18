@@ -431,9 +431,12 @@ pub(super) fn size_limits_after_minor(
 /// The RegionSet physically owns selected off-heap mailbox graphs, while OTP
 /// keeps those graphs in message fragments. Callers therefore pass occupancy
 /// with the mailbox-exclusive reachability removed. The sizing transitions
-/// deliberately remain identical to the physical heap policy; only their
-/// inputs differ. `reserved_young_words` covers the allocation that caused the
-/// collection, so the semantic limit is ready for the instruction to retry.
+/// use the original semantic occupancy and combined reservation.
+/// `reserved_young_words` covers the allocation that caused the collection,
+/// so the semantic limit is ready for the instruction to retry. Full follows
+/// the prospective block and undoubled post-sweep need from OTP's
+/// `major_collection` and `adjust_after_fullsweep`; physical growth headroom
+/// does not select this observable max-heap quantity.
 pub(super) fn size_max_heap_limits_after_region_collection(
     limits: &mut MaxHeapSizeLimits,
     sizing: MaxHeapCollectionSizing,
@@ -460,7 +463,26 @@ pub(super) fn size_max_heap_limits_after_region_collection(
         ),
         RegionSetCollectionKind::Full => {
             limits.old = 0;
-            limits.young = adjust_after_fullsweep(limits.young, young_after, min_heap_size);
+            // OTP first constructs the replacement from the original occupied
+            // generations, then adjusts that block from the surviving need.
+            // Keep the existing combined stack/allocation reservation, without
+            // importing the physical collector's doubled growth policy.
+            let replacement = next_heap_size(
+                young_before
+                    .saturating_add(old_before)
+                    .saturating_add(reserved_young_words)
+                    .max(min_heap_size),
+                0,
+            );
+            let needed = young_after.saturating_add(reserved_young_words);
+            limits.young = if needed > replacement {
+                next_heap_size(needed.max(min_heap_size), 0)
+            } else if needed.saturating_mul(4) < replacement && replacement > min_heap_size {
+                next_heap_size(needed.saturating_mul(2).max(min_heap_size), 0)
+                    .min(replacement)
+            } else {
+                replacement
+            };
         }
         RegionSetCollectionKind::Hibernate => {
             limits.old = 0;
@@ -496,10 +518,10 @@ pub(super) fn size_max_heap_limits_after_region_collection(
 ///   record is that a tight one-table-step grow made a monotonically-growing
 ///   live structure thrash major collections; that observation has not been
 ///   measured against OTP's exact rule, and OTP itself does not thrash on the
-///   same shape. Tracked as a DEFERRED row in `docs/reference/otp-parity-gaps.md`:
-///   heap sizing is an allocation strategy rather than observable-contract
-///   surface, and whether this constant is right is a process-density question
-///   owned by the runtime architecture program, not a parity question.
+///   same shape. This physical collection policy remains unfinished in
+///   `docs/reference/otp-parity-gaps.md`. The separate process-owned
+///   max-heap limits use the semantic replacement and undoubled need instead;
+///   copying this physical headroom there changes observable limit kills.
 /// - **Postpone** when survivors need more than 75% of the current limit
 ///   (`3 * HEAP_SIZE(p) < 4 * need_after`): OTP sets `F_HEAP_GROW` so the *next*
 ///   collection grows instead. **DREAM has no analogue** and simply leaves the
