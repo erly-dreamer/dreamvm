@@ -206,23 +206,11 @@ impl DistLinkTable {
         exit_payload: bool,
         trace_token: Option<&EtfTerm>,
     ) -> Vec<DistMessage> {
-        self.links
-            .iter()
-            .filter(|(local, _)| local == local_pid)
-            .map(|(l, r)| {
-                exit_signal(
-                    exit_payload,
-                    l.to_erly(),
-                    r.clone(),
-                    reason.clone(),
-                    trace_token.cloned(),
-                )
-            })
+        self.links_to_notify_iter(local_pid, reason, exit_payload, trace_token)
             .collect()
     }
 
     /// Build link-exit messages in table order without staging them in a Vec.
-    #[cfg(feature = "lazy-exit-fanout")]
     pub(crate) fn links_to_notify_iter<'a>(
         &'a self,
         local_pid: &'a DreamPid,
@@ -481,28 +469,11 @@ impl DistMonitorTable {
         reason: &EtfTerm,
         exit_payload: bool,
     ) -> Vec<DistMessage> {
-        self.monitors
-            .iter()
-            .filter(|entry| {
-                entry
-                    .local_target
-                    .as_ref()
-                    .is_some_and(|target| target == local_pid)
-            })
-            .map(|entry| {
-                monitor_exit_signal(
-                    exit_payload,
-                    entry.wire_target.clone(),
-                    entry.remote_watcher.clone(),
-                    entry.ref_.clone(),
-                    reason.clone(),
-                )
-            })
+        self.monitors_to_notify_iter(local_pid, reason, exit_payload)
             .collect()
     }
 
     /// Build monitor-exit messages in table order without staging them in a Vec.
-    #[cfg(feature = "lazy-exit-fanout")]
     pub(crate) fn monitors_to_notify_iter<'a>(
         &'a self,
         local_pid: &'a DreamPid,

@@ -8,8 +8,6 @@ description = "Plaintext and TLS Erlang distribution transport for DREAM nodes"
 
 [features]
 default = []
-# Candidate for constructing reverse-exit messages as each peer send is attempted.
-lazy-exit-fanout = []
 
 [dependencies]
 dreamvm-term        = { path = "../dreamvm-term" }
