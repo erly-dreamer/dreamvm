@@ -638,7 +638,7 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
 /// `spawn_local` is always a device pid.
 struct DeviceObservingTx<'a> {
     inner: &'a mut DreamSubstrateTx,
-    lifecycle_tx: StdSender<DeviceLifecycle>,
+    lifecycle_tx: &'a StdSender<DeviceLifecycle>,
     /// Deterministic test observation after the lifecycle event is queued but
     /// before scheduler publication is acknowledged.
     #[cfg(test)]
@@ -836,7 +836,7 @@ async fn drive(
     let mut host = {
         let mut obs = DeviceObservingTx {
             inner: &mut tx,
-            lifecycle_tx: lifecycle_tx.clone(),
+            lifecycle_tx: &lifecycle_tx,
             #[cfg(test)]
             publication_wait_probe: None,
         };
@@ -905,7 +905,7 @@ fn serve_gen_call(
     };
     let mut obs = DeviceObservingTx {
         inner: tx,
-        lifecycle_tx: lifecycle_tx.clone(),
+        lifecycle_tx,
         #[cfg(test)]
         publication_wait_probe: None,
     };
@@ -952,7 +952,7 @@ fn serve_device_message(
     };
     let mut obs = DeviceObservingTx {
         inner: tx,
-        lifecycle_tx: lifecycle_tx.clone(),
+        lifecycle_tx,
         #[cfg(test)]
         publication_wait_probe: None,
     };
@@ -1083,7 +1083,7 @@ mod tests {
                 DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, supervisor_pid);
             let mut observing = DeviceObservingTx {
                 inner: &mut substrate,
-                lifecycle_tx,
+                lifecycle_tx: &lifecycle_tx,
                 publication_wait_probe: Some(wait_probe_tx),
             };
             let (device_pid, _mailbox) = observing
