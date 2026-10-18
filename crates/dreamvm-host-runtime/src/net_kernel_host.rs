@@ -903,7 +903,7 @@ fn passive_connect_request_node(request: &EtfTerm) -> Option<Option<NodeName>> {
     let [EtfTerm::Atom(tag), EtfTerm::Atom(node)] = elements.as_slice() else {
         return None;
     };
-    (tag.as_str() == "passive_cnct").then(|| NodeName::parse(node.as_str()).ok())
+    (tag.as_str() == "passive_cnct").then(|| NodeName::from_atom(node.clone()).ok())
 }
 
 /// Decode the ordinary `{connect, _Type, Node}` outbound request.
@@ -920,7 +920,7 @@ fn connect_request_node(request: &EtfTerm) -> Option<NodeName> {
     let EtfTerm::Atom(node) = &elems[2] else {
         return None;
     };
-    NodeName::parse(node.as_str()).ok()
+    NodeName::from_atom(node.clone()).ok()
 }
 
 /// Park a `{connect, _, Node}` dial on this VM's connect queue and spawn a task
@@ -1059,7 +1059,7 @@ fn node_name_of(term: &EtfTerm) -> Option<NodeName> {
     let EtfTerm::Atom(a) = term else {
         return None;
     };
-    NodeName::parse(a.as_str()).ok()
+    NodeName::from_atom(a.clone()).ok()
 }
 
 /// Apply a forwarded node-up/down event: update the live-node set and fan the
@@ -1301,7 +1301,7 @@ fn non_negative_integer(value: u64) -> EtfTerm {
 
 /// Re-stamp a `NodeName` as the canonical node `Atom`.
 fn node_atom(node: &NodeName) -> Atom {
-    Atom::from_utf8(node.as_str().as_bytes()).expect("node name is always a valid atom")
+    node.as_atom().clone()
 }
 
 #[cfg(test)]

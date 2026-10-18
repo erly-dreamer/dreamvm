@@ -682,12 +682,12 @@ fn send_destination(
             let (EtfTerm::Atom(name), EtfTerm::Atom(node)) = (&elements[0], &elements[1]) else {
                 return None;
             };
-            let node = erly_symbols::NodeName::parse(node.as_str()).ok()?;
+            let node = erly_symbols::NodeName::from_atom(node.clone()).ok()?;
             if &node == local_node {
                 Some(SendDest::LocalName(name.clone()))
             } else {
                 Some(SendDest::RemoteName {
-                    node: node.clone(),
+                    node,
                     name: name.clone(),
                 })
             }
