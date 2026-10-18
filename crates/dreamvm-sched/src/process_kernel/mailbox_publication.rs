@@ -1408,6 +1408,7 @@ pub(crate) fn recover_running_resident_inbox_front<InventoryError>(
 pub(crate) fn install_selected_owned_mailbox_message<'roots, I>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
+    incoming_message_allocation: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
     inventory: I,
     atom_table: &AtomTable,
     message: OwnedTerm,
@@ -1446,6 +1447,7 @@ where
     let retained_zero_roots = retained_zero_roots
         .expect("a prepared mailbox import admitted its complete destination inventory");
     let commit = prepared
+        .with_incoming_message_allocation(incoming_message_allocation)
         .install_import_batch()
         .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
     drop(retained_zero_roots);
@@ -1457,6 +1459,7 @@ where
 pub(crate) fn install_selected_owned_mailbox_pair<'roots, I>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
+    incoming_message_allocation: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
     inventory: I,
     atom_table: &AtomTable,
     owned: Vec<OwnedTerm>,
@@ -1498,6 +1501,7 @@ where
     let retained_zero_roots = retained_zero_roots
         .expect("a prepared tokenized mailbox import admitted its destination inventory");
     let commit = prepared
+        .with_incoming_message_allocation(incoming_message_allocation)
         .install_import_batch()
         .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
     drop(retained_zero_roots);
@@ -1509,6 +1513,7 @@ where
 pub(crate) fn install_selected_built_mailbox_message<'roots, I>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
+    incoming_message_allocation: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
     inventory: I,
     atom_table: &AtomTable,
     plan: PreparedTermBuildPlan,
@@ -1552,6 +1557,7 @@ where
     let retained_zero_roots = retained_zero_roots
         .expect("a prepared native-message build admitted its destination inventory");
     let commit = prepared
+        .with_incoming_message_allocation(incoming_message_allocation)
         .build()
         .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
     let (built, _objects, _words, retirement_incident) = commit.into_parts();
@@ -1569,6 +1575,7 @@ where
 pub(crate) fn install_selected_built_mailbox_pair<'roots, I>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
+    incoming_message_allocation: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
     inventory: I,
     atom_table: &AtomTable,
     plan: PreparedTermBuildPlan,
@@ -1615,6 +1622,7 @@ where
     let retained_zero_roots = retained_zero_roots
         .expect("a prepared inbound-message pair admitted its destination inventory");
     let commit = prepared
+        .with_incoming_message_allocation(incoming_message_allocation)
         .build()
         .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
     let (built, _objects, _words, retirement_incident) = commit.into_parts();
@@ -1630,6 +1638,7 @@ where
 pub(crate) fn install_selected_owned_built_mailbox_message<'roots, I>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
+    incoming_message_allocation: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
     inventory: I,
     atom_table: &AtomTable,
     owned: Vec<OwnedTerm>,
@@ -1669,6 +1678,7 @@ where
     let retained_zero_roots =
         retained_zero_roots.expect("an owned message build admitted its destination inventory");
     let commit = prepared
+        .with_incoming_message_allocation(incoming_message_allocation)
         .install()
         .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
     let (built, _objects, _words, retirement_incident) = commit.into_parts();
@@ -1682,6 +1692,7 @@ where
 pub(crate) fn install_selected_mailbox_payload<'roots, I>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
+    incoming_message_allocation: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
     inventory: I,
     atom_table: &AtomTable,
     payload: SelectedMailboxPayload,
@@ -1692,20 +1703,51 @@ where
 {
     match payload {
         SelectedMailboxPayload::Owned(message) => install_selected_owned_mailbox_message(
-            heap_scope, term_lease, inventory, atom_table, message, output,
+            heap_scope,
+            term_lease,
+            incoming_message_allocation,
+            inventory,
+            atom_table,
+            message,
+            output,
         ),
         SelectedMailboxPayload::OwnedPair(owned) => install_selected_owned_mailbox_pair(
-            heap_scope, term_lease, inventory, atom_table, owned, output,
+            heap_scope,
+            term_lease,
+            incoming_message_allocation,
+            inventory,
+            atom_table,
+            owned,
+            output,
         ),
         SelectedMailboxPayload::Build(plan) => install_selected_built_mailbox_message(
-            heap_scope, term_lease, inventory, atom_table, plan, output,
+            heap_scope,
+            term_lease,
+            incoming_message_allocation,
+            inventory,
+            atom_table,
+            plan,
+            output,
         ),
         SelectedMailboxPayload::BuildPair(plan) => install_selected_built_mailbox_pair(
-            heap_scope, term_lease, inventory, atom_table, plan, output,
+            heap_scope,
+            term_lease,
+            incoming_message_allocation,
+            inventory,
+            atom_table,
+            plan,
+            output,
         ),
         SelectedMailboxPayload::BuildOwned { plan, owned } => {
             install_selected_owned_built_mailbox_message(
-                heap_scope, term_lease, inventory, atom_table, owned, plan, output,
+                heap_scope,
+                term_lease,
+                incoming_message_allocation,
+                inventory,
+                atom_table,
+                owned,
+                plan,
+                output,
             )
         }
     }

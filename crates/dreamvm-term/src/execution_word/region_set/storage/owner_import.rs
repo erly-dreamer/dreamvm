@@ -478,6 +478,7 @@ impl RegionSetOwner {
             1,
             binary_vheap_base,
             None,
+            None,
             FragmentHeapCopyFaultSelector::default(),
         )
     }
@@ -594,6 +595,7 @@ impl RegionSetOwner {
                     transit,
                     1,
                     binary_vheap_base,
+                    None,
                     None,
                     FragmentHeapCopyFaultSelector::default(),
                 )?;
@@ -1911,6 +1913,7 @@ impl RegionSetOwner {
             existing_roots,
             transits,
             selected_root_count,
+            None,
             binary_vheap_base,
             &faults,
         ) {
@@ -3335,6 +3338,7 @@ impl RegionSetOwner {
             compound_count,
             binary_vheap_base,
             None,
+            None,
             FragmentHeapCopyFaultSelector::default(),
         )?;
         for (output, role) in outputs.iter_mut().zip(roles.iter()) {
@@ -3419,6 +3423,7 @@ impl RegionSetOwner {
             }
         }
 
+        let incoming_message_allocation = prepared.incoming_message_allocation;
         let (roles, shared) = prepared.into_import_parts();
         let mut shared = Some(shared);
         if let Err(rejection) = faults.check(OwnedTermImportBatchFaultPoint::BeforeOutputScratch) {
@@ -3602,6 +3607,7 @@ impl RegionSetOwner {
             existing_roots,
             transits,
             compound_count,
+            incoming_message_allocation,
             binary_vheap_base,
             &faults,
         ) {
@@ -3661,6 +3667,7 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         existing_roots: Box<[ExecutionWord]>,
         cohort: RegionSetDetachedMailboxCohort,
+        incoming_message_allocation: RegionSetIncomingMessageAllocation,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<RegionSetDetachedMailboxInstallCommit, RegionSetFragmentInstallFailure> {
         let RegionSetDetachedMailboxCohort {
@@ -3740,6 +3747,7 @@ impl RegionSetOwner {
             compound_count,
             binary_vheap_base,
             None,
+            Some(incoming_message_allocation),
             FragmentHeapCopyFaultSelector::default(),
         )?;
         let mut exports = commit.exported_roots.iter().copied();

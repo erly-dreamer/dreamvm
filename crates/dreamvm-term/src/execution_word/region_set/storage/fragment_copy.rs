@@ -2468,6 +2468,22 @@ impl FragmentCopyPlan {
         }))
     }
 
+    pub(super) fn direct_message_copy_words(&self) -> Option<usize> {
+        // This first fit qualification admits complete tuple/cons copy plans.
+        // Other families retain Fragment placement until their source-purpose
+        // copied quantity is joined; partial allocation_words cannot prove fit.
+        self.objects
+            .iter()
+            .all(|object| {
+                object.reused.is_some()
+                    || matches!(
+                        object.root.shape(),
+                        FragmentObjectShape::Tuple | FragmentObjectShape::Cons
+                    )
+            })
+            .then_some(self.direct_words)
+    }
+
     pub(super) fn objects(&self) -> &[PlannedFragmentObject] {
         &self.objects
     }

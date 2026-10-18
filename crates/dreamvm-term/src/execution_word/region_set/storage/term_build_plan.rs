@@ -125,6 +125,29 @@ impl TermBuildRootMap {
 }
 
 impl PreparedTermBuild {
+    /// Bind this exact prepared recipe to an incoming-message fit decision.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_incoming_message_allocation(
+        mut self,
+        allocation: Option<RegionSetIncomingMessageAllocation>,
+    ) -> Self {
+        self.incoming_message_allocation = allocation;
+        self
+    }
+
+    pub(super) fn direct_message_copy_words(&self) -> Option<usize> {
+        self.nodes
+            .iter()
+            .all(|node| {
+                matches!(
+                    node,
+                    TermBuildNode::Cons { .. } | TermBuildNode::Tuple { .. }
+                )
+            })
+            .then_some(self.direct_words)
+    }
+
     /// Move the original resolved recipe without allocating or changing its bindings.
     /// The enclosing owner must qualify its complete pending receipt first.
     #[doc(hidden)]
@@ -140,6 +163,7 @@ impl PreparedTermBuild {
             allocation_words,
             cold_descriptors,
             young_binary_words,
+            incoming_message_allocation,
             active_writable_alias,
             _thread_bound: _,
         } = self;
@@ -154,6 +178,7 @@ impl PreparedTermBuild {
             allocation_words,
             cold_descriptors,
             young_binary_words,
+            incoming_message_allocation,
             active_writable_alias,
         }
     }
@@ -2003,6 +2028,7 @@ impl PreparedTermBuildPlan {
             allocation_words,
             cold_descriptors,
             young_binary_words,
+            incoming_message_allocation: None,
             active_writable_alias: None,
             _thread_bound: PhantomData,
         })
@@ -2101,6 +2127,17 @@ impl PreparedModuleLiteralTermBuild {
 }
 
 impl PreparedOwnedTermTermBuild {
+    /// Bind imported roles and their enclosing build to the original arrival.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_incoming_message_allocation(
+        mut self,
+        allocation: Option<RegionSetIncomingMessageAllocation>,
+    ) -> Self {
+        self.imported.plan.incoming_message_allocation = allocation;
+        self
+    }
+
     pub(super) fn into_imported(self) -> PreparedImportedTermBuild {
         self.imported
     }

@@ -850,6 +850,17 @@ impl ProcessRegionOwnedTermCohortInstaller<'_, '_, '_> {
 }
 
 impl ProcessRegionOwnedTermImportBatchInstaller<'_, '_, '_> {
+    /// Apply the original receiver fit to this exact prepared mailbox copy.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_incoming_message_allocation(
+        mut self,
+        allocation: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
+    ) -> Self {
+        self.prepared = self.prepared.with_incoming_message_allocation(allocation);
+        self
+    }
+
     /// Commit all imported sources and fill the unpublished output cohort.
     ///
     /// # Errors
@@ -918,10 +929,22 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
             "a prepared mailbox publication reserves the exact typed role slots"
         );
         let base = self.heap.region_set_binary_vheap_base();
+        let occupied = self
+            .heap
+            .region_set
+            .heap_word_observation()
+            .contiguous_young_words();
+        let allocation = dreamvm_term::RegionSetIncomingMessageAllocation::new(
+            self.heap
+                .young_limit()
+                .saturating_sub(occupied)
+                .saturating_sub(crate::STACK_HEAP_RESERVED_WORDS),
+        );
         let commit = self.heap.region_set.install_detached_mailbox_cohort(
             self.lease,
             self.root_words,
             cohort,
+            allocation,
             base,
         )?;
         if let Some(rewritten) = &commit.rewritten_existing_roots {

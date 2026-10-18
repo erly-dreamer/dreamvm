@@ -671,6 +671,32 @@ impl ProcessTermScope<'_> {
         )
     }
 
+    /// Retain the original receiver's contiguous fit for one on-heap arrival.
+    ///
+    /// A message copy never requests collection. Off-heap queues retain their
+    /// existing import policy; their fragment lifetime has a separate owner.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn incoming_message_allocation(
+        &self,
+        on_heap: bool,
+        stack_words: usize,
+    ) -> Option<dreamvm_term::RegionSetIncomingMessageAllocation> {
+        on_heap.then(|| {
+            let occupied = self
+                .heap
+                .region_set
+                .heap_word_observation()
+                .contiguous_young_words();
+            let free = self.heap.young_limit().saturating_sub(
+                occupied
+                    .saturating_add(stack_words)
+                    .saturating_add(crate::STACK_HEAP_RESERVED_WORDS),
+            );
+            dreamvm_term::RegionSetIncomingMessageAllocation::new(free)
+        })
+    }
+
     /// Snapshot heap-only scalar state without exposing its owner.
     ///
     /// # Panics

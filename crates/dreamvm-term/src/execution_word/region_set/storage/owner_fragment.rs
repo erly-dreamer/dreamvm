@@ -595,6 +595,7 @@ impl RegionSetOwner {
             expected_exported_roots,
             binary_vheap_base,
             None,
+            None,
             copy_faults,
         )
     }
@@ -611,6 +612,7 @@ impl RegionSetOwner {
         expected_exported_roots: usize,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         module_literal_hamt_state: Option<Option<usize>>,
+        incoming_message_allocation: Option<RegionSetIncomingMessageAllocation>,
         copy_faults: FragmentHeapCopyFaultSelector,
     ) -> Result<RegionSetFragmentInstallCommit, RegionSetFragmentInstallFailure> {
         let identity = match self.root_scan_identity(lease) {
@@ -644,6 +646,7 @@ impl RegionSetOwner {
             binary_vheap_base,
             Some(expected_exported_roots),
             module_literal_hamt_state,
+            incoming_message_allocation,
             copy_faults,
         ) {
             Ok(mut success) => {
@@ -884,6 +887,7 @@ impl RegionSetOwner {
             RegionSetFragmentInstallVHeapBase::default(),
             None,
             None,
+            None,
             FragmentHeapCopyFaultSelector::default(),
         )
     }
@@ -907,6 +911,7 @@ impl RegionSetOwner {
             RegionSetFragmentInstallVHeapBase::default(),
             None,
             None,
+            None,
             FragmentHeapCopyFaultSelector::selected(fault),
         )
     }
@@ -924,6 +929,7 @@ impl RegionSetOwner {
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         expected_exported_roots: Option<usize>,
         module_literal_hamt_state: Option<Option<usize>>,
+        incoming_message_allocation: Option<RegionSetIncomingMessageAllocation>,
         copy_faults: FragmentHeapCopyFaultSelector,
     ) -> Result<FragmentHeapCopySuccess, FragmentHeapCopyFailure> {
         #[cfg(test)]
@@ -973,6 +979,7 @@ impl RegionSetOwner {
                 binary_vheap_base,
                 expected_exported_roots,
                 module_literal_hamt_state,
+                incoming_message_allocation,
                 &copy_faults,
             )
         })) {
@@ -1088,6 +1095,7 @@ impl RegionSetOwner {
         existing_roots: Box<[ExecutionWord]>,
         transits: Vec<FragmentHeapCopyTransit>,
         expected_exported_roots: usize,
+        incoming_message_allocation: Option<RegionSetIncomingMessageAllocation>,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         import_faults: &OwnedTermImportBatchFaultSelector,
     ) -> Result<MultiFragmentHeapCopySuccess, MultiFragmentHeapCopyFailure> {
@@ -1097,6 +1105,7 @@ impl RegionSetOwner {
             transits,
             MultiFragmentOutputPlan::ExportSelectedRoots {
                 expected: expected_exported_roots,
+                incoming_message_allocation,
             },
             binary_vheap_base,
             import_faults,
@@ -1374,6 +1383,7 @@ impl RegionSetOwner {
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         expected_exported_roots: Option<usize>,
         module_literal_hamt_state: Option<Option<usize>>,
+        incoming_message_allocation: Option<RegionSetIncomingMessageAllocation>,
         copy_faults: &FragmentHeapCopyFaultSelector,
     ) -> Result<PreparedFragmentCopy, FragmentHeapCopyRejection> {
         copy_faults.check(FragmentHeapCopyFaultPoint::BeforePlanning)?;
@@ -1409,6 +1419,10 @@ impl RegionSetOwner {
             module_literal_hamt_state.is_some(),
             None,
         )?;
+        let new_placement = incoming_message_allocation
+            .map_or(HeapObjectPlacement::Heap, |allocation| {
+                allocation.placement(plan.direct_message_copy_words())
+            });
         if let Some(expected) = expected_exported_roots
             && plan.exported().len() != expected
         {
@@ -1431,74 +1445,76 @@ impl RegionSetOwner {
         if cold_len > MAX_EXECUTION_EXTERNAL_OWNER_SLOT as usize {
             return Err(FragmentHeapCopyRejection::Capacity);
         }
-        if young_len <= source.descriptor.young_capacity
-            && cold_len == source.descriptor.cold_len
-            && Self::is_direct_fragment_graph(&plan)
-        {
-            let fragments = core::slice::from_ref(fragment);
-            let plans = core::slice::from_ref(&plan);
-            let (tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
-                &source,
-                fragments,
-                plans,
-                young_len,
-                plan.exported().len(),
-                copy_faults,
-            )?;
-            return Ok(PreparedFragmentCopy::DirectGraphAppend(
-                PreparedDirectFragmentAppend {
-                    imported_allocation_words: plan.imported_allocation_words,
-                    literal_origins: source
-                        .prepare_nonmoving_literal_origins(lease, fragments, plans)?,
-                    tail,
-                    starts,
-                    exported_roots,
-                    binary_vheap_base,
-                },
-            ));
-        }
-        if young_len <= source.descriptor.young_capacity
-            && cold_len <= source.descriptor.cold_capacity
-            && Self::is_identity_fragment_graph(&plan)
-            && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
-                &source,
-                core::slice::from_ref(&plan),
-                plan.descriptor_inputs.len(),
-            )?
-        {
-            let fragments = core::slice::from_ref(fragment);
-            let literal_origins = source.prepare_nonmoving_literal_origins(
-                lease,
-                fragments,
-                core::slice::from_ref(&plan),
-            )?;
-            let records = Self::prepare_fragment_tail_records(
-                &source,
-                fragments,
-                core::slice::from_mut(&mut plan),
-                &record_plans,
-                copy_faults,
-            )?;
-            let (mut tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
-                &source,
-                fragments,
-                core::slice::from_ref(&plan),
-                young_len,
-                plan.exported().len(),
-                copy_faults,
-            )?;
-            tail.records = records;
-            tail.cold_end = cold_len;
-            return Ok(PreparedFragmentCopy::DirectGraphAppend(
-                PreparedDirectFragmentAppend {
-                    imported_allocation_words: plan.imported_allocation_words,
-                    literal_origins,
-                    tail,
-                    starts,
-                    exported_roots,
-                    binary_vheap_base,
-                },
-            ));
+        if incoming_message_allocation.is_none() {
+            if young_len <= source.descriptor.young_capacity
+                && cold_len == source.descriptor.cold_len
+                && Self::is_direct_fragment_graph(&plan)
+            {
+                let fragments = core::slice::from_ref(fragment);
+                let plans = core::slice::from_ref(&plan);
+                let (tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
+                    &source,
+                    fragments,
+                    plans,
+                    young_len,
+                    plan.exported().len(),
+                    copy_faults,
+                )?;
+                return Ok(PreparedFragmentCopy::DirectGraphAppend(
+                    PreparedDirectFragmentAppend {
+                        imported_allocation_words: plan.imported_allocation_words,
+                        literal_origins: source
+                            .prepare_nonmoving_literal_origins(lease, fragments, plans)?,
+                        tail,
+                        starts,
+                        exported_roots,
+                        binary_vheap_base,
+                    },
+                ));
+            }
+            if young_len <= source.descriptor.young_capacity
+                && cold_len <= source.descriptor.cold_capacity
+                && Self::is_identity_fragment_graph(&plan)
+                && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
+                    &source,
+                    core::slice::from_ref(&plan),
+                    plan.descriptor_inputs.len(),
+                )?
+            {
+                let fragments = core::slice::from_ref(fragment);
+                let literal_origins = source.prepare_nonmoving_literal_origins(
+                    lease,
+                    fragments,
+                    core::slice::from_ref(&plan),
+                )?;
+                let records = Self::prepare_fragment_tail_records(
+                    &source,
+                    fragments,
+                    core::slice::from_mut(&mut plan),
+                    &record_plans,
+                    copy_faults,
+                )?;
+                let (mut tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
+                    &source,
+                    fragments,
+                    core::slice::from_ref(&plan),
+                    young_len,
+                    plan.exported().len(),
+                    copy_faults,
+                )?;
+                tail.records = records;
+                tail.cold_end = cold_len;
+                return Ok(PreparedFragmentCopy::DirectGraphAppend(
+                    PreparedDirectFragmentAppend {
+                        imported_allocation_words: plan.imported_allocation_words,
+                        literal_origins,
+                        tail,
+                        starts,
+                        exported_roots,
+                        binary_vheap_base,
+                    },
+                ));
+            }
         }
         drop(source);
         let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
@@ -1515,7 +1531,15 @@ impl RegionSetOwner {
         // completes the canonical replacement within this install call.
         let descriptor = CanonicalDescriptor {
             young_len,
-            young_fragment_words: source.descriptor.young_fragment_words,
+            young_fragment_words: source
+                .descriptor
+                .young_fragment_words
+                .checked_add(if new_placement == HeapObjectPlacement::Fragment {
+                    plan.direct_words
+                } else {
+                    0
+                })
+                .ok_or(FragmentHeapCopyRejection::Capacity)?,
             young_survivor_words: source.descriptor.young_survivor_words,
             young_capacity: if young_len > source.descriptor.young_capacity {
                 Self::term_build_growth_capacity(source.descriptor, plan.direct_words)
@@ -1576,6 +1600,7 @@ impl RegionSetOwner {
             )),
         )
         .map_err(map_fragment_relocation_rejection)?;
+        draft.new_object_placement = new_placement;
         let mut work = B5RelocationWork::default();
         initialize_relocated_direct_space(
             &mut draft,
@@ -2146,7 +2171,7 @@ impl RegionSetOwner {
                     .ok_or(FragmentHeapCopyRejection::Capacity)?,
             ))?;
         }
-        if let MultiFragmentOutputPlan::ExportSelectedRoots { expected } = output_plan
+        if let MultiFragmentOutputPlan::ExportSelectedRoots { expected, .. } = output_plan
             && exported_root_count != *expected
         {
             return Err(FragmentHeapCopyRejection::ExportedRootCountMismatch {
@@ -2201,9 +2226,40 @@ impl RegionSetOwner {
         } else {
             source.descriptor.young_capacity
         };
+        let incoming_message_allocation = match output_plan {
+            MultiFragmentOutputPlan::ExportSelectedRoots {
+                incoming_message_allocation,
+                ..
+            } => *incoming_message_allocation,
+            MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } => {
+                plan.incoming_message_allocation
+            }
+            _ => None,
+        };
+        let new_placement =
+            incoming_message_allocation.map_or(HeapObjectPlacement::Heap, |allocation| {
+                let imported = plans.iter().try_fold(0_usize, |words, plan| {
+                    words.checked_add(plan.direct_message_copy_words()?)
+                });
+                let complete = match output_plan {
+                    MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } => imported
+                        .and_then(|words| words.checked_add(plan.direct_message_copy_words()?)),
+                    MultiFragmentOutputPlan::ExportSelectedRoots { .. } => imported,
+                    _ => None,
+                };
+                allocation.placement(complete)
+            });
         let descriptor = CanonicalDescriptor {
             young_len: next_direct,
-            young_fragment_words: source.descriptor.young_fragment_words,
+            young_fragment_words: source
+                .descriptor
+                .young_fragment_words
+                .checked_add(if new_placement == HeapObjectPlacement::Fragment {
+                    next_direct - source.descriptor.young_len
+                } else {
+                    0
+                })
+                .ok_or(FragmentHeapCopyRejection::Capacity)?,
             young_survivor_words: source.descriptor.young_survivor_words,
             young_capacity,
             old_len: source.descriptor.old_len,
@@ -2217,7 +2273,7 @@ impl RegionSetOwner {
         // Imported roles stay unpublished until this single canonical tail
         // commit. Supported generated nodes use staged coordinates and do not
         // semantically project an uninstalled imported object.
-        let imported_append_allowed = {
+        let imported_append_allowed = incoming_message_allocation.is_none() && {
             #[cfg(test)]
             {
                 import_faults.selected.is_none()
@@ -2727,6 +2783,7 @@ impl RegionSetOwner {
             Some((fragments, &plans)),
         )
         .map_err(map_fragment_relocation_rejection)?;
+        draft.new_object_placement = new_placement;
         let mut work = B5RelocationWork::default();
         initialize_relocated_direct_space(
             &mut draft,

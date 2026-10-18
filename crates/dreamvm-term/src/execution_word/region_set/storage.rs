@@ -2218,6 +2218,33 @@ pub struct RegionSetCollectionReport {
     pub excluded: RegionSetCollectionExcludedReachability,
 }
 
+/// Original contiguous free words at one on-heap incoming-message admission.
+/// This scalar is consumed only by that prepared copy and grants no heap access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct RegionSetIncomingMessageAllocation {
+    contiguous_free_words: usize,
+}
+
+impl RegionSetIncomingMessageAllocation {
+    /// Retain the receiver's available contiguous words before the copy.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn new(contiguous_free_words: usize) -> Self {
+        Self {
+            contiguous_free_words,
+        }
+    }
+
+    fn placement(self, copy_words: Option<usize>) -> HeapObjectPlacement {
+        match copy_words {
+            // erl_message.c uses a strict free > copy-size fit and never GC.
+            Some(words) if self.contiguous_free_words > words => HeapObjectPlacement::Heap,
+            _ => HeapObjectPlacement::Fragment,
+        }
+    }
+}
+
 /// Original process-owned words whose semantic shallow size is qualified.
 ///
 /// Direct objects and normalized boxed integers contribute once per object.
@@ -3664,6 +3691,7 @@ pub struct PreparedTermBuild {
     allocation_words: usize,
     cold_descriptors: usize,
     young_binary_words: usize,
+    incoming_message_allocation: Option<RegionSetIncomingMessageAllocation>,
     active_writable_alias: Option<PreparedActiveWritableAlias>,
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
@@ -3683,6 +3711,7 @@ pub struct PreparedTermBuildTransfer {
     allocation_words: usize,
     cold_descriptors: usize,
     young_binary_words: usize,
+    incoming_message_allocation: Option<RegionSetIncomingMessageAllocation>,
     active_writable_alias: Option<PreparedActiveWritableAlias>,
 }
 
@@ -3701,6 +3730,7 @@ impl PreparedTermBuildTransfer {
             allocation_words,
             cold_descriptors,
             young_binary_words,
+            incoming_message_allocation,
             active_writable_alias,
         } = self;
         PreparedTermBuild {
@@ -3714,6 +3744,7 @@ impl PreparedTermBuildTransfer {
             allocation_words,
             cold_descriptors,
             young_binary_words,
+            incoming_message_allocation,
             active_writable_alias,
             _thread_bound: PhantomData,
         }
@@ -6454,6 +6485,7 @@ struct MultiFragmentHeapCopyFailure {
 enum MultiFragmentOutputPlan {
     ExportSelectedRoots {
         expected: usize,
+        incoming_message_allocation: Option<RegionSetIncomingMessageAllocation>,
     },
     ImportedTermBuild {
         roles: Box<[PreparedImportedTermBuildRole]>,
@@ -6762,6 +6794,17 @@ struct DirectStartMetadata {
 }
 
 impl DirectStartMetadata {
+    fn allocated(shape: DirectStartShape, placement: HeapObjectPlacement) -> Self {
+        Self {
+            shape,
+            placement: if matches!(shape, DirectStartShape::Boxed | DirectStartShape::Cons) {
+                placement
+            } else {
+                HeapObjectPlacement::Heap
+            },
+        }
+    }
+
     fn heap(shape: DirectStartShape) -> Self {
         Self {
             shape,
@@ -9774,6 +9817,7 @@ struct B5Draft {
     base: Option<NonNull<u8>>,
     layout: Layout,
     plan: B5LayoutPlan,
+    new_object_placement: HeapObjectPlacement,
     header_initialized: bool,
     descriptor_initialized: bool,
     young_words_initialized: usize,
@@ -9790,6 +9834,7 @@ impl B5Draft {
             base: Some(base),
             layout: plan.allocation,
             plan,
+            new_object_placement: HeapObjectPlacement::Heap,
             header_initialized: false,
             descriptor_initialized: false,
             young_words_initialized: 0,
@@ -11112,6 +11157,7 @@ impl RegionSetOwner {
             allocation_words: 0,
             cold_descriptors: 0,
             young_binary_words: 0,
+            incoming_message_allocation: None,
             active_writable_alias: Some(PreparedActiveWritableAlias {
                 direct_offset: 0,
                 source_root_ordinal,
@@ -12050,6 +12096,11 @@ impl RegionSetOwner {
         replacement_old_binary_words: usize,
     ) -> Result<PreparedRegionSetTermBuild, RegionSetTermBuildRejection> {
         let source = LiveB5Source::open(self).map_err(map_term_build_relocation_rejection)?;
+        let new_placement = plan
+            .incoming_message_allocation
+            .map_or(HeapObjectPlacement::Heap, |allocation| {
+                allocation.placement(plan.direct_message_copy_words())
+            });
         retain_term_build_identities(&source, lease, &mut plan.nodes)?;
         for index in source.descriptor.young_len..source.descriptor.young_capacity {
             if source
@@ -12079,7 +12130,15 @@ impl RegionSetOwner {
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let descriptor = CanonicalDescriptor {
             young_len,
-            young_fragment_words: source.descriptor.young_fragment_words,
+            young_fragment_words: source
+                .descriptor
+                .young_fragment_words
+                .checked_add(if new_placement == HeapObjectPlacement::Fragment {
+                    plan.direct_words
+                } else {
+                    0
+                })
+                .ok_or(RegionSetTermBuildRejection::Capacity)?,
             young_survivor_words: source.descriptor.young_survivor_words,
             young_capacity: if young_len > source.descriptor.young_capacity {
                 Self::term_build_growth_capacity(source.descriptor, plan.direct_words)?
@@ -12182,6 +12241,7 @@ impl RegionSetOwner {
             None,
         )
         .map_err(map_term_build_relocation_rejection)?;
+        draft.new_object_placement = new_placement;
         let mut work = B5RelocationWork::default();
         initialize_relocated_direct_space(
             &mut draft,
@@ -15822,12 +15882,13 @@ fn initialize_fragment_descriptor(
     copy_faults.check(FragmentHeapCopyFaultPoint::PanicAfterImportedRecord(
         imported_ordinal,
     ))?;
+    let placement = draft.new_object_placement;
     initialize_relocated_descriptor_slot(
         draft,
         index,
         DescriptorSlotGeneration::INITIAL,
         HeapObjectAge::Fresh,
-        HeapObjectPlacement::Heap,
+        placement,
         record_plan,
         &RelocationFaultSelector::default(),
     )
@@ -15867,12 +15928,13 @@ fn initialize_fragment_hamt_descriptor(
     copy_faults.check(FragmentHeapCopyFaultPoint::PanicAfterImportedRecord(
         imported_ordinal,
     ))?;
+    let placement = draft.new_object_placement;
     initialize_relocated_descriptor_slot(
         draft,
         index,
         DescriptorSlotGeneration::INITIAL,
         HeapObjectAge::Fresh,
-        HeapObjectPlacement::Heap,
+        placement,
         record_plan,
         &RelocationFaultSelector::default(),
     )
@@ -16822,12 +16884,13 @@ fn install_initial_term_build_descriptor(
 ) -> Result<(), RegionSetTermBuildRejection> {
     let destination_plan = write_resident_descriptor_record(draft, destination_index, record)
         .map_err(map_term_build_build_rejection)?;
+    let placement = draft.new_object_placement;
     initialize_relocated_descriptor_slot(
         draft,
         destination_index,
         DescriptorSlotGeneration::INITIAL,
         HeapObjectAge::Fresh,
-        HeapObjectPlacement::Heap,
+        placement,
         destination_plan,
         faults,
     )
@@ -18058,7 +18121,7 @@ fn initialize_term_build_starts(
                 plan.direct_starts
                     .get(index - source.descriptor.young_len)
                     .copied()
-                    .map(DirectStartMetadata::heap)
+                    .map(|shape| DirectStartMetadata::allocated(shape, draft.new_object_placement))
                     .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?
             } else {
                 DirectStartMetadata::heap(DirectStartShape::Vacant)
@@ -18424,7 +18487,7 @@ fn initialize_fragment_starts(
                 plan.direct_starts
                     .get(index - source.descriptor.young_len)
                     .copied()
-                    .map(DirectStartMetadata::heap)
+                    .map(|shape| DirectStartMetadata::allocated(shape, draft.new_object_placement))
                     .ok_or(FragmentHeapCopyRejection::Capacity)?
             } else {
                 DirectStartMetadata::heap(DirectStartShape::Vacant)
@@ -18483,7 +18546,7 @@ fn initialize_multi_fragment_starts(
                 imported_starts
                     .next()
                     .copied()
-                    .map(DirectStartMetadata::heap)
+                    .map(|shape| DirectStartMetadata::allocated(shape, draft.new_object_placement))
                     .ok_or(FragmentHeapCopyRejection::Capacity)?
             } else {
                 DirectStartMetadata::heap(DirectStartShape::Vacant)

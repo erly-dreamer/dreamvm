@@ -274,7 +274,13 @@ fn incoming_mailbox_fragment_waits_for_the_original_collection() {
             )
             .unwrap();
         assert_eq!(commit.heap_before.young_words, 400);
+        assert_eq!(commit.heap_before.young_fragment_words, 200);
         assert_eq!(commit.heap_after.young_words, 400);
+        assert_eq!(commit.heap_after.young_fragment_words, 0);
+        assert_eq!(
+            commit.max_heap_words, 1_043,
+            "original 233-word block plus 200 fragment words and prospective 610-word block"
+        );
     });
     assert_eq!(
         receiver.with_term_scope(|scope| scope.young_allocation_pressure_base()),

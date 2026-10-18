@@ -2451,6 +2451,17 @@ pub(super) struct CohortRootProjection {
 }
 
 impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
+    /// Apply the receiver's original fit to this exact prepared incoming build.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_incoming_message_allocation(
+        mut self,
+        allocation: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
+    ) -> Self {
+        self.prepared = self.prepared.with_incoming_message_allocation(allocation);
+        self
+    }
+
     /// Publish one prepared value into an unpublished resident slot.
     ///
     /// Semantic construction and atom resolution completed during preparation.
@@ -2642,6 +2653,17 @@ impl ProcessRegionModuleLiteralTermBuildInstaller<'_, '_> {
 }
 
 impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
+    /// Apply the receiver's original fit to this exact prepared incoming build.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_incoming_message_allocation(
+        mut self,
+        allocation: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
+    ) -> Self {
+        self.prepared = self.prepared.with_incoming_message_allocation(allocation);
+        self
+    }
+
     /// Commit the owned-role import and enclosing result through one swap.
     ///
     /// After the term kernel commits, complete-root rewrites, all five

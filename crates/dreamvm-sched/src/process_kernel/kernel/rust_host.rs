@@ -694,6 +694,8 @@ impl ProcessKernel {
                 }
 
                 let destination = process.pid.clone();
+                let incoming_message_allocation = heap_scope
+                    .incoming_message_allocation(!process.flags.message_queue_data_off_heap, 0);
                 let plan = RootCountPlan::rust_host(process);
                 let authorities = RustHostResidentRootAuthorities {
                     state: state_roots,
@@ -705,6 +707,7 @@ impl ProcessKernel {
                 let retirement_incident = match install_selected_mailbox_payload(
                     &mut heap_scope,
                     term_lease,
+                    incoming_message_allocation,
                     inventory,
                     &atom_table,
                     payload,

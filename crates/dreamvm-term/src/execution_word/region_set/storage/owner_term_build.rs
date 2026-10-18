@@ -74,25 +74,28 @@ impl RegionSetOwner {
             });
         }
 
-        if let Some(commit) =
-            self.try_install_prepared_single_tuple(&existing_roots, &plan, binary_vheap_base)?
-        {
-            return Ok(commit);
-        }
+        if plan.incoming_message_allocation.is_none() {
+            if let Some(commit) =
+                self.try_install_prepared_single_tuple(&existing_roots, &plan, binary_vheap_base)?
+            {
+                return Ok(commit);
+            }
 
-        if let Some(commit) = self.try_install_prepared_term_tail(
-            lease,
-            &existing_roots,
-            &mut plan,
-            binary_vheap_base,
-        )? {
-            return Ok(commit);
+            if let Some(commit) = self.try_install_prepared_term_tail(
+                lease,
+                &existing_roots,
+                &mut plan,
+                binary_vheap_base,
+            )? {
+                return Ok(commit);
+            }
         }
 
         // Ordinary result builders use the selected audited cons writer when
         // its complete plan fits vacant capacity. Capacity misses reuse the
         // existing complete-root growth transaction.
-        if plan.cohort_outputs.is_none()
+        if plan.incoming_message_allocation.is_none()
+            && plan.cohort_outputs.is_none()
             && plan.nodes.len() <= 64
             && plan.cold_descriptors == 0
             && plan.young_binary_words == 0

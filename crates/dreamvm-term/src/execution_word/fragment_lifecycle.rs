@@ -3425,6 +3425,7 @@ pub(super) struct PreparedSharedOwnedTermImport {
 #[doc(hidden)]
 #[must_use = "a prepared owned-term import batch must install or retire"]
 pub struct PreparedOwnedTermImportBatch {
+    pub(super) incoming_message_allocation: Option<super::RegionSetIncomingMessageAllocation>,
     roles: Box<[PreparedOwnedTermImportRole]>,
     shared: Box<[PreparedSharedOwnedTermImport]>,
 }
@@ -4056,6 +4057,7 @@ impl OwnedTerm {
             });
         }
         Ok(PreparedOwnedTermImportBatch {
+            incoming_message_allocation: None,
             roles: roles.into_boxed_slice(),
             shared: exact_shared.into_boxed_slice(),
         })
@@ -4157,6 +4159,17 @@ impl PreparedOwnedTermCohort {
 }
 
 impl PreparedOwnedTermImportBatch {
+    /// Retain one receiver-authored incoming copy admission through installation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_incoming_message_allocation(
+        mut self,
+        allocation: Option<super::RegionSetIncomingMessageAllocation>,
+    ) -> Self {
+        self.incoming_message_allocation = allocation;
+        self
+    }
+
     pub(super) fn into_import_parts(
         self,
     ) -> (

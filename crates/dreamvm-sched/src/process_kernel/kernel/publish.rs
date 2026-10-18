@@ -2786,6 +2786,10 @@ impl ProcessKernel {
                         });
 
                         let target = resident.process().pid.clone();
+                        let incoming_message_allocation = heap_scope.incoming_message_allocation(
+                            !resident.process().flags.message_queue_data_off_heap,
+                            task.interp.stack_words,
+                        );
                         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                         let plan = RootCountPlan::running(
                             resident.process(),
@@ -2813,6 +2817,7 @@ impl ProcessKernel {
                                 install_selected_owned_mailbox_message(
                                     &mut heap_scope,
                                     term_lease,
+                                    incoming_message_allocation,
                                     inventory,
                                     &atom_table,
                                     message,
@@ -2823,6 +2828,7 @@ impl ProcessKernel {
                                 install_selected_owned_mailbox_pair(
                                     &mut heap_scope,
                                     term_lease,
+                                    incoming_message_allocation,
                                     inventory,
                                     &atom_table,
                                     owned,
@@ -2833,6 +2839,7 @@ impl ProcessKernel {
                                 install_selected_built_mailbox_message(
                                     &mut heap_scope,
                                     term_lease,
+                                    incoming_message_allocation,
                                     inventory,
                                     &atom_table,
                                     plan,
@@ -2843,6 +2850,7 @@ impl ProcessKernel {
                                 install_selected_built_mailbox_pair(
                                     &mut heap_scope,
                                     term_lease,
+                                    incoming_message_allocation,
                                     inventory,
                                     &atom_table,
                                     plan,
@@ -2853,6 +2861,7 @@ impl ProcessKernel {
                                 install_selected_owned_built_mailbox_message(
                                     &mut heap_scope,
                                     term_lease,
+                                    incoming_message_allocation,
                                     inventory,
                                     &atom_table,
                                     owned,
@@ -2945,6 +2954,10 @@ impl ProcessKernel {
                         });
 
                         let target = process.pid.clone();
+                        let incoming_message_allocation = heap_scope.incoming_message_allocation(
+                            !process.flags.message_queue_data_off_heap,
+                            0,
+                        );
                         let plan = RootCountPlan::taskless(process);
                         let authorities = TasklessResidentRootAuthorities {
                             state: state_roots,
@@ -2957,6 +2970,7 @@ impl ProcessKernel {
                                 install_selected_owned_mailbox_message(
                                     &mut heap_scope,
                                     term_lease,
+                                    incoming_message_allocation,
                                     inventory,
                                     &atom_table,
                                     message,
@@ -2967,6 +2981,7 @@ impl ProcessKernel {
                                 install_selected_owned_mailbox_pair(
                                     &mut heap_scope,
                                     term_lease,
+                                    incoming_message_allocation,
                                     inventory,
                                     &atom_table,
                                     owned,
@@ -2977,6 +2992,7 @@ impl ProcessKernel {
                                 install_selected_built_mailbox_message(
                                     &mut heap_scope,
                                     term_lease,
+                                    incoming_message_allocation,
                                     inventory,
                                     &atom_table,
                                     plan,
@@ -2987,6 +3003,7 @@ impl ProcessKernel {
                                 install_selected_built_mailbox_pair(
                                     &mut heap_scope,
                                     term_lease,
+                                    incoming_message_allocation,
                                     inventory,
                                     &atom_table,
                                     plan,
@@ -2997,6 +3014,7 @@ impl ProcessKernel {
                                 install_selected_owned_built_mailbox_message(
                                     &mut heap_scope,
                                     term_lease,
+                                    incoming_message_allocation,
                                     inventory,
                                     &atom_table,
                                     owned,

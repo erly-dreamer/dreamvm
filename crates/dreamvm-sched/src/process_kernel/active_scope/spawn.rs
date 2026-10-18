@@ -103,6 +103,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 y_extent,
                 task.parked_apply_task(),
             );
+            let incoming_message_allocation = heap_scope.incoming_message_allocation(
+                !self.process().flags.message_queue_data_off_heap,
+                task.interp.stack_words,
+            );
             let installed = self.with_running_root_inventory(
                 task,
                 x_extent,
@@ -112,6 +116,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     install_selected_owned_built_mailbox_message(
                         heap_scope,
                         term_lease,
+                        incoming_message_allocation,
                         inventory,
                         &atom_table,
                         owned,
