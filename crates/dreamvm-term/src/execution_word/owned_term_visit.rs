@@ -1126,6 +1126,10 @@ impl OwnedTermVisitCursor {
     ///
     /// Returns the visitor failure or a source projection, storage, or bounded
     /// representation rejection. Failure retains its work charge and exact source.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a compound source has lost its retained Fragment root.
     pub fn resume<V: OwnedTermBoundedVisitor>(
         &mut self,
         visitor: &mut V,
