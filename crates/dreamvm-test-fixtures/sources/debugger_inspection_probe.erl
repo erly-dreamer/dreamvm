@@ -708,8 +708,8 @@ unauthored_context(Mode) ->
     Pid = spawn_opt(?MODULE, unauthored_start, [], [{scheduler, 2}]),
     Ref = monitor(process, Pid),
     receive {unauthored_ready, Pid, 2} -> ok after 5000 -> error(unauthored_ready_timeout) end,
-    wait_unauthored(Pid, erlang:monotonic_time(millisecond) + 5000),
-    true = erlang:suspend_process(Pid),
+    Deadline = erlang:monotonic_time(millisecond) + 5000,
+    ok = select_unauthored_stop(Pid, Deadline),
     {status, suspended} = process_info(Pid, status),
     Current = process_info(Pid, current_function),
     Count = result(fun() -> erl_debugger:xregs_count(Pid) end),
@@ -784,3 +784,36 @@ print_unauthored(shape, {current_function, Current}, Count, Again, Registers, Fr
     end,
     true = is_integer(Counter) andalso Counter >= 0,
     io:format("unauthored=~p~n", [State]).
+
+
+%% The loop entry has a supported context. Resume only that exact snapshot
+%% until the original conversion frame is suspended under the same deadline.
+select_unauthored_stop(Pid, Deadline) ->
+    true = erlang:monotonic_time(millisecond) < Deadline,
+    wait_unauthored(Pid, Deadline),
+    true = erlang:suspend_process(Pid),
+    true = is_process_alive(Pid),
+    {status, suspended} = process_info(Pid, status),
+    Frames = erl_debugger:stack_frames(Pid, 100),
+    Frames = erl_debugger:stack_frames(Pid, 100),
+    true = lists:all(fun({_, _, Info}) -> map_size(Info) =:= 2 end, Frames),
+    case frame_shape(Frames) of
+        [{1, [{function, {?MODULE, unauthored_spin, 3}}, {line, 756}],
+          #{code := {opaque, 1}, slots := []}},
+         {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}] ->
+            {current_function, {?MODULE, unauthored_spin, 3}} =
+                process_info(Pid, current_function),
+            3 = erl_debugger:xregs_count(Pid),
+            Registers = [erl_debugger:peek_xreg(Pid, I, 100) || I <- lists:seq(0, 2)],
+            Registers = [erl_debugger:peek_xreg(Pid, I, 100) || I <- lists:seq(0, 2)],
+            [{value, "erlang"}, {value, -7}, {value, C}] = Registers,
+            true = is_integer(C) andalso C >= 0,
+            true = erlang:resume_process(Pid),
+            select_unauthored_stop(Pid, Deadline);
+        [{1, [{function, {?MODULE, unauthored_spin, 3}}, {line, 757}],
+          #{code := {opaque, 1},
+            slots := [{value, C}, {value, -7}, {value, "erlang"}]}},
+         {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}] ->
+            true = is_integer(C) andalso C >= 0,
+            ok
+    end.
