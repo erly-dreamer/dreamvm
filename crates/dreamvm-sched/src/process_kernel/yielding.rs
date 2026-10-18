@@ -408,11 +408,46 @@ pub(crate) fn selected_trace4_associations_match(
 
 #[cfg(feature = "beam")]
 impl RunningYieldingResumeDestination<'_, '_> {
+    fn install_yielding_plan(
+        &mut self,
+        plan: PreparedTermBuildPlan,
+        local_roots: &[dreamvm_error::YieldingRootId],
+        target: dreamvm_error::YieldingBuildTarget,
+    ) -> Result<bool, dreamvm_error::YieldingResumeFailure> {
+        #[cfg(all(test, feature = "beam", feature = "test-observability"))]
+        bitstring_window_tests::observe_plan(self, local_roots, target);
+        #[cfg(all(test, feature = "beam"))]
+        subtract_root_tests::before_plan(self, local_roots, target);
+        #[cfg(test)]
+        if yielding_plan_refusal::refuse_one_plan() {
+            return Err(dreamvm_error::YieldingResumeFailure::RootInventory);
+        }
+        let target = self
+            .task
+            .interp
+            .prepare_resident_yielding_build_target(target)?;
+        let (built, relocated) = self.build_plan_with_relocation(plan, local_roots)?;
+        self.task
+            .interp
+            .resident_yielding_build_result_partition(target)
+            .publish(built);
+        Ok(relocated)
+    }
+
     fn build_plan(
         &mut self,
         plan: PreparedTermBuildPlan,
         local_roots: &[dreamvm_error::YieldingRootId],
     ) -> Result<dreamvm_gc::ProcessBuiltTerm, dreamvm_error::YieldingResumeFailure> {
+        self.build_plan_with_relocation(plan, local_roots)
+            .map(|(built, _)| built)
+    }
+
+    fn build_plan_with_relocation(
+        &mut self,
+        plan: PreparedTermBuildPlan,
+        local_roots: &[dreamvm_error::YieldingRootId],
+    ) -> Result<(dreamvm_gc::ProcessBuiltTerm, bool), dreamvm_error::YieldingResumeFailure> {
         if plan.is_bounded_cons_build() {
             use dreamvm_gc::{
                 ProcessRegionConsBuildAttempt as Attempt, ProcessRegionConsGrowthFailure as Failure,
@@ -430,7 +465,7 @@ impl RunningYieldingResumeDestination<'_, '_> {
                 })
                 .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?
             {
-                Attempt::Appended(built) => return Ok(built),
+                Attempt::Appended(built) => return Ok((built, false)),
                 Attempt::NeedsGrowth(pending) => pending,
             };
             let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
@@ -556,7 +591,7 @@ impl RunningYieldingResumeDestination<'_, '_> {
                         retirement_incident,
                         "yielding-cons",
                     );
-                    built
+                    (built, true)
                 })
                 .map_err(|failure| match failure {
                     Failure::Inventory(_) => dreamvm_error::YieldingResumeFailure::RootInventory,
@@ -636,10 +671,13 @@ impl RunningYieldingResumeDestination<'_, '_> {
                 }
                 dreamvm_error::YieldingResumeFailure::Build
             })? {
-            dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built) => return Ok(built),
+            dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built) => {
+                return Ok((built, false));
+            }
             dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(pending) => pending,
         };
         self.build_pending_yielding_tail(pending, bounded_precharge)
+            .map(|built| (built, true))
     }
 
     fn build_pending_yielding_tail(
@@ -3240,24 +3278,49 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         local_roots: &[dreamvm_error::YieldingRootId],
         target: dreamvm_error::YieldingBuildTarget,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
-        #[cfg(all(test, feature = "beam", feature = "test-observability"))]
-        bitstring_window_tests::observe_plan(self, local_roots, target);
-        #[cfg(all(test, feature = "beam"))]
-        subtract_root_tests::before_plan(self, local_roots, target);
-        #[cfg(test)]
-        if yielding_plan_refusal::refuse_one_plan() {
-            return Err(dreamvm_error::YieldingResumeFailure::RootInventory);
-        }
-        let target = self
-            .task
-            .interp
-            .prepare_resident_yielding_build_target(target)?;
-        let built = self.build_plan(plan, local_roots)?;
+        self.install_yielding_plan(plan, local_roots, target)
+            .map(|_| ())
+    }
+
+    fn try_install_term_plan(
+        &mut self,
+        plan: PreparedTermBuildPlan,
+        local_roots: &[dreamvm_error::YieldingRootId],
+        target: dreamvm_error::YieldingBuildTarget,
+        refresh_capacity: bool,
+    ) -> Result<bool, dreamvm_error::YieldingResumeFailure> {
+        let words = plan
+            .complete_heap_words()
+            .ok_or(dreamvm_error::YieldingResumeFailure::BackendInvariant)?;
         self.task
             .interp
-            .resident_yielding_build_result_partition(target)
-            .publish(built);
-        Ok(())
+            .validate_resident_yielding_roots(local_roots)?;
+        self.task
+            .interp
+            .prepare_resident_yielding_build_target(target)?;
+        if refresh_capacity {
+            // This destination retains the exact heap and resident throughout
+            // consecutive checked builds. Other context operations invalidate
+            // the interval, so no ambient heap hook or per-group scan is needed.
+            dreamvm_term::refresh_young_alloc_occupancy(
+                self.heap_scope.collection_heap_words().young_words,
+            );
+        }
+        if !dreamvm_gc::request_young_capacity(words) {
+            return Ok(false);
+        }
+        let relocated = self.install_yielding_plan(plan, local_roots, target)?;
+        if relocated {
+            // Complete-root physical growth can also reclaim dead objects.
+            // Its committed owner replaces the pre-build occupancy, while an
+            // ordinary append advances only by this exact plan's new words.
+            dreamvm_term::refresh_young_alloc_occupancy(
+                self.heap_scope.collection_heap_words().young_words,
+            );
+        } else {
+            dreamvm_term::commit_young_alloc_words(words);
+        }
+        Ok(true)
     }
 
     fn install_return_owned_term_build(

@@ -3,6 +3,32 @@
 use super::*;
 
 #[test]
+fn checked_plan_heap_words_include_aliased_boxes_and_reject_partial_families() {
+    let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+        let mut tail = builder.existing(roots.get(0).unwrap())?;
+        let head = builder.bigint(NumBigInt::from(1_u8) << 80_usize)?;
+        tail = builder.cons(head, tail)?;
+        tail = builder.cons(head, tail)?;
+        builder.select_result(tail)
+    })
+    .unwrap();
+    assert_eq!(plan.complete_heap_words(), Some(3 + 2 + 2));
+    let scalar = PreparedTermBuildPlan::build(0, |builder, _| {
+        let value = builder.small(7)?;
+        builder.select_result(value)
+    })
+    .unwrap();
+    assert_eq!(scalar.complete_heap_words(), Some(0));
+    let partial = PreparedTermBuildPlan::build(0, |builder, _| {
+        let value = builder.float(7.0)?;
+        builder.select_result(value)
+    })
+    .unwrap();
+    assert_eq!(partial.allocation_words, 0);
+    assert_eq!(partial.complete_heap_words(), None);
+}
+
+#[test]
 fn canonical_integer_build_reports_boxed_heap_words() {
     let domain = Domain::new();
     let two_to_59 = NumBigInt::from(1_u64) << 59_usize;

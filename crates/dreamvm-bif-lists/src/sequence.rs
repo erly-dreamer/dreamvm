@@ -293,6 +293,7 @@ fn start_sequence(remaining: u64, next: i64, increment: i64) -> YieldingBifStart
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum SequenceNext {
     Small {
         next: i64,
@@ -341,6 +342,53 @@ struct SequenceContinuation {
     result: YieldingRootId,
 }
 
+struct PreparedSequenceGroup {
+    plan: dreamvm_term::PreparedTermBuildPlan,
+    next: SequenceNext,
+    remaining: u64,
+}
+
+fn prepare_sequence_group(
+    remaining: u64,
+    next: &SequenceNext,
+    elements: u64,
+) -> Result<PreparedSequenceGroup, YieldingResumeFailure> {
+    let mut remaining = remaining;
+    let mut next = next.clone();
+    let plan = dreamvm_term::PreparedTermBuildPlan::build(1, |builder, roots| {
+        let mut tail = builder.existing(
+            roots
+                .get(0)
+                .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+        )?;
+        for _ in 0..elements {
+            let head = match &next {
+                SequenceNext::Small { next, .. } => builder.small(*next)?,
+                SequenceNext::Big { next, .. } => builder.bigint(next.clone())?,
+            };
+            tail = builder.cons(head, tail)?;
+            remaining -= 1;
+            if remaining > 0 {
+                match &mut next {
+                    SequenceNext::Small { next, increment } => {
+                        *next = next
+                            .checked_sub(*increment)
+                            .expect("validated sequence remains inside i64");
+                    }
+                    SequenceNext::Big { next, increment } => *next -= &*increment,
+                }
+            }
+        }
+        builder.select_result(tail)
+    })
+    .map_err(|_| YieldingResumeFailure::Build)?;
+    Ok(PreparedSequenceGroup {
+        plan,
+        next,
+        remaining,
+    })
+}
+
 impl YieldingBifContinuation for SequenceContinuation {
     fn resume(
         &mut self,
@@ -357,45 +405,15 @@ impl YieldingBifContinuation for SequenceContinuation {
                 2 | 3 => 2,
                 _ => 4,
             };
-            for _ in 0..elements {
-                match &self.next {
-                    SequenceNext::Small { next, .. } => {
-                        let next = *next;
-                        context.replace_root(self.result, &[self.result], |builder, roots| {
-                            let head = builder.small(next)?;
-                            let tail = builder.existing(roots.get(0).ok_or(
-                                dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
-                            )?)?;
-                            let list = builder.cons(head, tail)?;
-                            builder.select_result(list)
-                        })?;
-                    }
-                    SequenceNext::Big { next, .. } => {
-                        let next = next.clone();
-                        context.replace_root(self.result, &[self.result], |builder, roots| {
-                            let head = builder.bigint(next)?;
-                            let tail = builder.existing(roots.get(0).ok_or(
-                                dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
-                            )?)?;
-                            let list = builder.cons(head, tail)?;
-                            builder.select_result(list)
-                        })?;
-                    }
-                }
-                self.remaining -= 1;
-                if self.remaining > 0 {
-                    match &mut self.next {
-                        SequenceNext::Small { next, increment } => {
-                            *next = next
-                                .checked_sub(*increment)
-                                .expect("validated sequence remains inside i64");
-                        }
-                        SequenceNext::Big { next, increment } => {
-                            *next -= &*increment;
-                        }
-                    }
-                }
+            // Keep OTP lists.erl's whole loop group before the original heap
+            // check. Boxed heads contribute their actual normalized words.
+            // Neither authoritative cursor nor debit advances on refusal.
+            let group = prepare_sequence_group(self.remaining, &self.next, elements)?;
+            if !context.try_replace_root_with_plan(self.result, &[self.result], group.plan)? {
+                return Ok(YieldingBifStep::Yielded { reductions });
             }
+            self.next = group.next;
+            self.remaining = group.remaining;
             reductions += 1;
             if elements == 1 {
                 context.return_root(self.result)?;
@@ -411,6 +429,77 @@ fn start_big_sequence(remaining: u64, next: NumBigInt, increment: NumBigInt) -> 
         remaining,
         next: SequenceNext::Big { next, increment },
     })
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    #[test]
+    fn staged_three_element_sequence_keeps_two_then_one_without_advancing_source() {
+        let original = SequenceNext::Small {
+            next: 3,
+            increment: 1,
+        };
+        let group = prepare_sequence_group(3, &original, 2).unwrap();
+        assert_eq!(
+            original,
+            SequenceNext::Small {
+                next: 3,
+                increment: 1
+            }
+        );
+        assert_eq!(group.plan.complete_heap_words(), Some(4));
+        assert_eq!(group.remaining, 1);
+        assert_eq!(
+            group.next,
+            SequenceNext::Small {
+                next: 1,
+                increment: 1
+            }
+        );
+        // Retiring a refused candidate leaves the same original group available.
+        drop(group);
+        let group = prepare_sequence_group(3, &original, 2).unwrap();
+        let last = prepare_sequence_group(group.remaining, &group.next, 1).unwrap();
+        assert_eq!(last.plan.complete_heap_words(), Some(2));
+        assert_eq!(last.remaining, 0);
+        assert_eq!(
+            last.next,
+            SequenceNext::Small {
+                next: 1,
+                increment: 1
+            }
+        );
+    }
+
+    #[test]
+    fn staged_big_group_uses_normalized_head_words_at_both_small_boundaries() {
+        let boundary = NumBigInt::from(1_u64) << 59_usize;
+        for (next, increment, expected_words) in [
+            (&boundary + 1, NumBigInt::from(1), 8),
+            (boundary.clone(), NumBigInt::from(1), 6),
+            (-&boundary, NumBigInt::from(1), 6),
+            (-&boundary - 1, NumBigInt::from(-1), 6),
+            (NumBigInt::from(1_u64) << 80_usize, NumBigInt::from(1), 10),
+        ] {
+            let original = SequenceNext::Big {
+                next: next.clone(),
+                increment: increment.clone(),
+            };
+            let group = prepare_sequence_group(3, &original, 2).unwrap();
+            assert_eq!(group.plan.complete_heap_words(), Some(expected_words));
+            assert_eq!(group.remaining, 1);
+            assert_eq!(
+                group.next,
+                SequenceNext::Big {
+                    next: &next - &increment - &increment,
+                    increment: increment.clone(),
+                }
+            );
+            assert_eq!(original, SequenceNext::Big { next, increment });
+        }
+    }
 }
 
 #[cfg(all(test, feature = "small-seq-admission"))]

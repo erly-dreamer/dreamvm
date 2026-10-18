@@ -1272,6 +1272,23 @@ pub trait YieldingResumeDestination {
         target: YieldingBuildTarget,
     ) -> Result<(), YieldingResumeFailure>;
 
+    /// Check and install the same complete plan against the original heap cap.
+    ///
+    /// `refresh_capacity` starts a new exclusive interval after any ordinary
+    /// context operation. False admission records the original capacity request
+    /// and leaves roots unchanged. Success advances the original slot budget
+    /// only after publication. Unsupported backends reject this operation.
+    fn try_install_term_plan(
+        &mut self,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        local_roots: &[YieldingRootId],
+        target: YieldingBuildTarget,
+        refresh_capacity: bool,
+    ) -> Result<bool, YieldingResumeFailure> {
+        let _ = (plan, local_roots, target, refresh_capacity);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Atomically import one detached owner as the sole ExistingRoot role in
     /// a final return graph. Refusal publishes neither the owner nor a result.
     fn install_return_owned_term_build(
@@ -1416,6 +1433,7 @@ pub enum YieldingResumeTerminal {
 pub struct YieldingResumeContext<'resume> {
     destination: &'resume mut dyn YieldingResumeDestination,
     terminal: YieldingResumeTerminal,
+    consecutive_checked_builds: bool,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -1512,11 +1530,19 @@ impl<'resume> YieldingResumeContext<'resume> {
         Self {
             destination,
             terminal: YieldingResumeTerminal::Active,
+            consecutive_checked_builds: false,
             _thread_bound: core::marker::PhantomData,
         }
     }
 
-    fn require_active(&self) -> Result<(), YieldingResumeFailure> {
+    fn require_active(&mut self) -> Result<(), YieldingResumeFailure> {
+        // An ordinary operation may allocate or materialize a source. Only
+        // consecutive checked publications can reuse the previous occupancy.
+        self.consecutive_checked_builds = false;
+        self.check_active()
+    }
+
+    fn check_active(&self) -> Result<(), YieldingResumeFailure> {
         if self.terminal == YieldingResumeTerminal::Active {
             Ok(())
         } else {
@@ -2376,6 +2402,35 @@ impl<'resume> YieldingResumeContext<'resume> {
             .install_term_plan(plan, local_roots, YieldingBuildTarget::Retained(target))
     }
 
+    /// Check capacity and atomically replace a root with this exact plan.
+    ///
+    /// `Ok(false)` leaves the root unchanged and requests an ordinary yield for
+    /// collection. The caller must also retain its unexecuted scalar cursor and
+    /// debit. Only consecutive successful checked builds reuse slot occupancy;
+    /// every ordinary context operation ends that interval.
+    ///
+    /// # Errors
+    /// Returns a failure when the context is terminal, the plan has no complete
+    /// heap quantity, or the destination rejects its original installation.
+    pub fn try_replace_root_with_plan(
+        &mut self,
+        target: YieldingRootId,
+        local_roots: &[YieldingRootId],
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<bool, YieldingResumeFailure> {
+        self.check_active()?;
+        let refresh_capacity = !self.consecutive_checked_builds;
+        self.consecutive_checked_builds = false;
+        let installed = self.destination.try_install_term_plan(
+            plan,
+            local_roots,
+            YieldingBuildTarget::Retained(target),
+            refresh_capacity,
+        )?;
+        self.consecutive_checked_builds = installed;
+        Ok(installed)
+    }
+
     /// Project one binary window and atomically replace a retained root with
     /// a graph prepared from its borrowed bytes.
     ///
@@ -2885,6 +2940,7 @@ mod selected_yielding_resume_tests {
         installed_target: Option<YieldingRootId>,
         install_attempts: usize,
         reject_install: bool,
+        checked_refreshes: Vec<bool>,
     }
 
     #[derive(Clone, Copy)]
@@ -3101,6 +3157,26 @@ mod selected_yielding_resume_tests {
             Ok(())
         }
 
+        fn try_install_term_plan(
+            &mut self,
+            plan: dreamvm_term::PreparedTermBuildPlan,
+            local_roots: &[YieldingRootId],
+            target: YieldingBuildTarget,
+            refresh_capacity: bool,
+        ) -> Result<bool, YieldingResumeFailure> {
+            assert_eq!(plan.complete_heap_words(), Some(2));
+            assert_eq!(local_roots, &[self.valid]);
+            assert!(matches!(target, YieldingBuildTarget::Retained(root) if root == self.valid));
+            self.checked_refreshes.push(refresh_capacity);
+            match self.checked_refreshes.len() {
+                4 => return Ok(false),
+                5 => return Err(YieldingResumeFailure::RootInventory),
+                _ => {}
+            }
+            self.installed_target = Some(self.valid);
+            Ok(true)
+        }
+
         fn install_return_owned_term_build(
             &mut self,
             _value: dreamvm_term::OwnedTerm,
@@ -3140,6 +3216,83 @@ mod selected_yielding_resume_tests {
     }
 
     #[test]
+    fn checked_build_intervals_end_on_ordinary_operations_and_refusals() {
+        let valid = root(1, 0, 1);
+        let foreign = root(2, 0, 1);
+        let mut destination = ProjectionDestination {
+            valid,
+            length_badarg: None,
+            reject_length_badarg: false,
+            window_behavior: WindowBehavior::Available,
+            installed_target: None,
+            install_attempts: 0,
+            reject_install: false,
+            checked_refreshes: Vec::new(),
+        };
+        let plan = || {
+            dreamvm_term::PreparedTermBuildPlan::build(1, |builder, roots| {
+                let value = builder.small(7)?;
+                let tail = builder.existing(roots.get(0).unwrap())?;
+                let list = builder.cons(value, tail)?;
+                builder.select_result(list)
+            })
+            .unwrap()
+        };
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert!(
+            context
+                .try_replace_root_with_plan(valid, &[valid], plan())
+                .unwrap()
+        );
+        assert!(
+            context
+                .try_replace_root_with_plan(valid, &[valid], plan())
+                .unwrap()
+        );
+        assert_eq!(
+            context.small_integer(foreign),
+            Err(YieldingResumeFailure::InvalidRoot)
+        );
+        assert!(
+            context
+                .try_replace_root_with_plan(valid, &[valid], plan())
+                .unwrap()
+        );
+        assert!(
+            !context
+                .try_replace_root_with_plan(valid, &[valid], plan())
+                .unwrap()
+        );
+        assert_eq!(
+            context.try_replace_root_with_plan(valid, &[valid], plan()),
+            Err(YieldingResumeFailure::RootInventory),
+        );
+        assert!(
+            context
+                .try_replace_root_with_plan(valid, &[valid], plan())
+                .unwrap()
+        );
+        assert_eq!(context.small_integer(valid).unwrap(), Some(7));
+        assert!(
+            context
+                .try_replace_root_with_plan(valid, &[valid], plan())
+                .unwrap()
+        );
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        let mut next_context = YieldingResumeContext::new(&mut destination);
+        assert!(
+            next_context
+                .try_replace_root_with_plan(valid, &[valid], plan())
+                .unwrap()
+        );
+        assert_eq!(next_context.into_terminal(), YieldingResumeTerminal::Active);
+        assert_eq!(
+            destination.checked_refreshes,
+            [true, false, true, false, true, true, true, true]
+        );
+    }
+
+    #[test]
     fn projections_reject_foreign_roots_without_mutating_host_scratch() {
         let valid = root(1, 0, 1);
         let foreign = root(2, 0, 1);
@@ -3151,6 +3304,7 @@ mod selected_yielding_resume_tests {
             installed_target: None,
             install_attempts: 0,
             reject_install: false,
+            checked_refreshes: Vec::new(),
         };
         let mut context = YieldingResumeContext::new(&mut destination);
 
@@ -3202,6 +3356,7 @@ mod selected_yielding_resume_tests {
                 installed_target: None,
                 install_attempts: 0,
                 reject_install: false,
+                checked_refreshes: Vec::new(),
             };
             let mut context = YieldingResumeContext::new(&mut destination);
             let mut callbacks = 0;
@@ -3224,6 +3379,7 @@ mod selected_yielding_resume_tests {
             installed_target: None,
             install_attempts: 0,
             reject_install: false,
+            checked_refreshes: Vec::new(),
         };
         let mut context = YieldingResumeContext::new(&mut destination);
         let mut callbacks = 0;
@@ -3257,6 +3413,7 @@ mod selected_yielding_resume_tests {
             installed_target: None,
             install_attempts: 0,
             reject_install: false,
+            checked_refreshes: Vec::new(),
         };
         let mut context = YieldingResumeContext::new(&mut destination);
         assert_eq!(
@@ -3318,6 +3475,7 @@ mod selected_yielding_resume_tests {
             installed_target: None,
             install_attempts: 0,
             reject_install: false,
+            checked_refreshes: Vec::new(),
         };
         let mut callbacks = 0;
         let mut context = YieldingResumeContext::new(&mut destination);
@@ -3361,6 +3519,7 @@ mod selected_yielding_resume_tests {
             installed_target: None,
             install_attempts: 0,
             reject_install: false,
+            checked_refreshes: Vec::new(),
         };
 
         let mut callbacks = 0;
@@ -3433,6 +3592,7 @@ mod selected_yielding_resume_tests {
             installed_target: None,
             install_attempts: 0,
             reject_install: false,
+            checked_refreshes: Vec::new(),
         };
         let mut context = YieldingResumeContext::new(&mut destination);
         context.raise_length_badarg(original).unwrap();
@@ -3447,6 +3607,7 @@ mod selected_yielding_resume_tests {
             installed_target: None,
             install_attempts: 0,
             reject_install: false,
+            checked_refreshes: Vec::new(),
         };
         let mut context = YieldingResumeContext::new(&mut rejecting);
         assert_eq!(
@@ -3468,6 +3629,7 @@ mod selected_yielding_resume_tests {
             installed_target: None,
             install_attempts: 0,
             reject_install: true,
+            checked_refreshes: Vec::new(),
         };
 
         let mut context = YieldingResumeContext::new(&mut destination);
@@ -3516,6 +3678,7 @@ mod selected_yielding_resume_tests {
             installed_target: None,
             install_attempts: 0,
             reject_install: true,
+            checked_refreshes: Vec::new(),
         };
         let value = dreamvm_term::OwnedTerm::portable_small(17).unwrap();
         fn build<'build>(

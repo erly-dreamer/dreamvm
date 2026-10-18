@@ -528,8 +528,17 @@ guard against the same logical block. The counter changes only at frame
 boundaries; term allocation reads it in O(1). The heap seeds occupancy from physical words.
 A combined request that ends exactly at the limit fits.
 Crossing the limit requests an early yield so collection can run at the slot
-boundary. The check cannot interrupt one Rust BIF while it builds a large
-result.
+boundary. Ordinary builders do not yet keep that count fresh throughout
+arbitrary Rust BIF construction. The selected Sequence continuation instead
+checks each sealed list/integer group through its exclusive running
+destination. Its first checked publication interval observes the original
+qualified young occupancy once, preserving the installed cap, stack, sticky
+pressure and maximum pending request. Successful appends advance that same
+slot count by the complete plan quantity. A physical moving install refreshes
+from its committed owner, without inventing an executed collection or changing
+semantic allocation age. Other context operations invalidate the interval.
+Normal groups do not rescan cold records, and unrelated or off-VM heap
+construction never updates this budget.
 
 `request_young_capacity` is the instruction-boundary half of that contract.
 `Allocate`, `AllocateHeap`, and `TestHeap` call it before advancing. A shortfall

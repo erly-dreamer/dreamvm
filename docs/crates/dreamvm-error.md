@@ -122,6 +122,13 @@ The continuation operates through one nonescaping
 returns, and raises are purpose-bound operations on that context. A CPU-only
 yield stays runnable; a completed projection may transfer host-owned work to
 one cancellable asynchronous trap.
+Capacity-checked root builds pass the same sealed plan to the destination for
+both admission and installation. A declined group publishes no root and asks
+the original scheduler to collect before retry. Only consecutive successful
+checked publications share an occupancy interval. Every ordinary context
+operation, including a failed projection or build, ends it; a fresh resume
+starts another interval. Unsupported destinations report a typed invariant
+failure rather than accepting unqualified capacity.
 The original start recipe may author a scalar private-trap arity. Its inert
 transfer preserves that datum with the same seed. The interpreter exposes it
 to scheduling observations only after a successful active yielded slice;

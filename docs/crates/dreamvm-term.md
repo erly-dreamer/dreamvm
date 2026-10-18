@@ -209,7 +209,12 @@ boxes as one BEAM header plus Eterm-sized magnitude digits. Small-normalized
 integers contribute no allocated words. Physical cold record sizes and spare
 limb capacity do not define this quantity. Remaining unqualified cold families
 still contribute no census cost, so this partial report cannot serve as a
-generic successful heap-capacity proof.
+generic successful heap-capacity proof. A sealed plan exposes a complete
+additional quantity only for its qualified list/integer nodes; unsupported
+families return no quantity instead of inheriting the partial census's zero.
+The running Sequence destination uses that exact plan for capacity admission
+and publication, without converting cumulative construction totals into live
+occupancy.
 
 At stopped collection boundaries, the original owner separately observes
 current direct words and normalized boxed-integer words. It reads each live

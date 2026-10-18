@@ -677,7 +677,8 @@ impl ProcessTermScope<'_> {
         self.heap.observation()
     }
 
-    /// Scan qualified semantic words only at an actual stopped collection.
+    /// Scan qualified semantic words at a stopped collection or checked-build
+    /// interval's original capacity admission.
     ///
     /// The ordinary observation remains a direct-header snapshot. This walk
     /// borrows original integer slots and their ages without retaining roots.

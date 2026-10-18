@@ -41,6 +41,14 @@ uses bounded stdlib loop calls. `subtract/2` retains its explicit stages
 across turns. These bounds prevent a long list
 from monopolizing a scheduler slot.
 
+Sequence stages each original four-, two-, or one-element loop group as one
+sealed plan before checking heap capacity. Its complete quantity includes the
+actual normalized integer boxes as well as conses. The same plan publishes
+once after admission; refusal leaves the original cursor, accumulator root and
+group reduction unchanged. A three-element remainder still executes a
+two-element group followed by a one-element group. This bounded construction
+consumer does not qualify every cold family or the complete max-heap policy.
+
 ## Semantics
 
 Behavior follows the OTP version pinned in `mise.toml`.

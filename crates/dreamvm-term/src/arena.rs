@@ -166,6 +166,38 @@ pub fn set_young_alloc_cap(cap: usize, occupied: usize) {
     });
 }
 
+/// Refresh occupancy at the start of one exclusive checked-build interval.
+///
+/// The running destination supplies its own heap's qualified observation.
+/// Existing stack, pressure and pending reservation remain installed. Ordinary
+/// heap construction must not call this through ambient process state.
+#[doc(hidden)]
+#[inline]
+pub fn refresh_young_alloc_occupancy(occupied: usize) {
+    YOUNG_ALLOC_STATE.with(|state| {
+        state.count.set(occupied);
+        if !capacity_request(state.cap.get(), occupied, state.stack_words.get(), 0).fits {
+            state.pressure.set(true);
+        }
+    });
+}
+
+/// Advance the current checked-build interval after its original publication.
+///
+/// `words` is the complete additional quantity of that same sealed plan. This
+/// updates the existing slot budget, not a cumulative construction census.
+#[doc(hidden)]
+#[inline]
+pub fn commit_young_alloc_words(words: usize) {
+    YOUNG_ALLOC_STATE.with(|state| {
+        let occupied = state.count.get().saturating_add(words);
+        state.count.set(occupied);
+        if !capacity_request(state.cap.get(), occupied, state.stack_words.get(), 0).fits {
+            state.pressure.set(true);
+        }
+    });
+}
+
 /// Publish the running process's logical BEAM-stack occupancy.
 #[inline]
 pub fn set_young_stack_words(words: usize) {
@@ -326,6 +358,26 @@ mod tests {
         assert_eq!(request.additional_words(), 100);
         assert_eq!(request.reserved_words(), 109);
         assert_eq!(super::take_young_capacity_request(), None);
+        super::clear_young_alloc_cap();
+    }
+
+    #[test]
+    fn checked_build_refresh_and_commit_preserve_original_capacity_debt() {
+        super::set_young_alloc_cap(11, 5);
+        super::set_young_stack_words(3);
+        assert!(!super::request_young_capacity(100));
+        super::refresh_young_alloc_occupancy(1);
+        super::commit_young_alloc_words(4);
+        let snapshot = super::snapshot_young_capacity(0).unwrap();
+        assert_eq!(snapshot.occupied_words(), 5);
+        assert_eq!(snapshot.base_stack_words(), 3);
+        assert_eq!(snapshot.cap_words(), 11);
+        assert!(snapshot.pressure());
+        assert!(super::request_young_capacity(2));
+        assert!(!super::request_young_capacity(3));
+        let request = super::take_young_capacity_request().unwrap();
+        assert_eq!(request.additional_words(), 100);
+        assert_eq!(request.reserved_words(), 104);
         super::clear_young_alloc_cap();
     }
 }

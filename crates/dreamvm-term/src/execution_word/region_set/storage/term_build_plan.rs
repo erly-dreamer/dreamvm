@@ -1015,6 +1015,26 @@ pub(super) fn canonical_map_comparison_bound(
 }
 
 impl PreparedTermBuildPlan {
+    /// Complete additional heap words for a qualified list/integer plan.
+    ///
+    /// Existing roots and immediate values add no allocation. Sealing already
+    /// rejects unreachable nodes and checks the once-per-node quantity. Other
+    /// node families return `None`; the partial construction census cannot
+    /// authorize their capacity admission.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn complete_heap_words(&self) -> Option<usize> {
+        self.nodes
+            .iter()
+            .all(|node| {
+                matches!(
+                    node,
+                    TermBuildNode::Cons { .. } | TermBuildNode::BigInt { .. }
+                )
+            })
+            .then_some(self.allocation_words)
+    }
+
     /// Move this source-free recipe into inert custody without allocation.
     ///
     /// The original local-root roles and retained backing remain unchanged.
