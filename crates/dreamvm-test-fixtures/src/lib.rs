@@ -121,6 +121,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Public system-info differential: the value returned for
     // `context_reductions` is the production BEAM scheduler slot budget.
     "context_reductions",
+    // Original per-call public reduction model differential.
+    "dream_reduction_model_probe",
     // Public-MFA differential for bounded os_mon/prim_file/prim_net edge semantics.
     "bounded_io_parity",
     // Public os:cmd framing, bounded reads, ordered merged output, status,
