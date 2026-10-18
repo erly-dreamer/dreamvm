@@ -375,15 +375,30 @@ pub(crate) enum SelectedDistHead {
     SpawnReply(SelectedDistSpawnReplyHead),
 }
 
+struct SelectedDistSpawnReplyRetainedSources {
+    token_label: Option<OwnedTerm>,
+    token_saves: std::vec::IntoIter<DeferredMagicReferenceSave>,
+    retirement_incident: bool,
+}
+
 enum SelectedDistSpawnReplyStage {
     Source(PendingDistSpawnReply),
+    EncodingToken {
+        entry: PendingDistSpawnReply,
+        reply: PreparedDistSpawnReply,
+        prefix: Box<[u8]>,
+        suffix: Box<[u8]>,
+        session: SelectedOwnedEtfEncodeSession,
+    },
     FrameSource {
         entry: PendingDistSpawnReply,
         reply: PreparedDistSpawnReply,
+        retained: SelectedDistSpawnReplyRetainedSources,
     },
     Prepared {
         entry: PendingDistSpawnReply,
         frame: PreparedDistFrame,
+        retained: SelectedDistSpawnReplyRetainedSources,
     },
     Installed {
         peer: NodeName,
@@ -393,6 +408,8 @@ enum SelectedDistSpawnReplyStage {
 /// Sole selected spawn-reply FIFO head.
 pub(crate) struct SelectedDistSpawnReplyHead {
     stage: Option<SelectedDistSpawnReplyStage>,
+    token: Option<SelectedSeqTokenParts>,
+    token_generation: Option<dreamvm_process::SeqTraceGenerationStamp>,
 }
 
 impl SelectedDistSendHead {
@@ -1973,9 +1990,28 @@ impl Drop for SelectedDistSpawnHead {
 }
 
 impl SelectedDistSpawnReplyHead {
-    fn new(entry: PendingDistSpawnReply) -> Self {
+    fn new(mut entry: PendingDistSpawnReply) -> Self {
+        let mut token_generation = None;
+        let token = entry.trace_token.take().and_then(|token| {
+            if !token.is_current() {
+                retire_selected_owned(token.into_wire_parts(entry.to.clone()).0);
+                return None;
+            }
+            token_generation = token.event_generation();
+            let (label, flags, serial, sender, last_count) =
+                token.into_wire_parts(entry.to.clone());
+            Some(SelectedSeqTokenParts {
+                label,
+                flags,
+                serial,
+                sender,
+                last_count,
+            })
+        });
         Self {
             stage: Some(SelectedDistSpawnReplyStage::Source(entry)),
+            token,
+            token_generation,
         }
     }
 
@@ -2005,32 +2041,175 @@ impl SelectedDistSpawnReplyHead {
                     flags,
                     result,
                 );
-                SelectedDistSpawnReplyStage::FrameSource { entry, reply }
-            }
-            SelectedDistSpawnReplyStage::FrameSource { entry, reply } => {
-                match node.prepare_selected_dist_spawn_reply(&entry.peer_node, reply) {
-                    Ok(frame) => SelectedDistSpawnReplyStage::Prepared { entry, frame },
-                    Err(crate::node::SelectedNodePreparedSpawnReplyFailure::NoConnection {
-                        reply,
-                        ..
-                    }) => {
-                        drop(reply);
-                        publish_selected_spawn_reply_lost(entry, scheduler);
-                        return SelectedDistSpawnReplyDrive::Complete;
-                    }
-                    Err(crate::node::SelectedNodePreparedSpawnReplyFailure::Frame(error)) => {
-                        let (kind, reply) = error.into_parts();
-                        if kind == PreparedDistSpawnReplyFailureKind::Allocation {
-                            SelectedDistSpawnReplyStage::FrameSource { entry, reply }
-                        } else {
-                            drop(reply);
+                if self.token.is_some() {
+                    let budget = match node
+                        .selected_dist_spawn_reply_term_budget(&entry.peer_node, &reply)
+                    {
+                        Ok(budget) => budget,
+                        Err(error) => {
+                            tracing::trace!(target: "dreamvm_distribution::dist_spawn_reply", ?error,
+                                "selected spawn reply token allowance refused");
                             publish_selected_spawn_reply_lost(entry, scheduler);
                             return SelectedDistSpawnReplyDrive::Complete;
                         }
+                    };
+                    let token = self.token.take().expect("original reply token");
+                    match selected_dist_token_envelope(token) {
+                        Ok(token) => {
+                            let Some(label_budget) = token
+                                .prefix
+                                .len()
+                                .checked_add(token.suffix.len())
+                                .and_then(|len| budget.checked_sub(len))
+                            else {
+                                retire_selected_owned(token.label);
+                                publish_selected_spawn_reply_lost(entry, scheduler);
+                                return SelectedDistSpawnReplyDrive::Complete;
+                            };
+                            SelectedDistSpawnReplyStage::EncodingToken {
+                                entry,
+                                reply,
+                                prefix: token.prefix,
+                                suffix: token.suffix,
+                                session: SelectedOwnedEtfEncodeSession::new_with_wire_limit(
+                                    token.label,
+                                    label_budget,
+                                ),
+                            }
+                        }
+                        Err(token) => {
+                            self.token = Some(token);
+                            SelectedDistSpawnReplyStage::Source(entry)
+                        }
+                    }
+                } else {
+                    SelectedDistSpawnReplyStage::FrameSource {
+                        entry,
+                        reply,
+                        retained: SelectedDistSpawnReplyRetainedSources::empty(),
                     }
                 }
             }
-            SelectedDistSpawnReplyStage::Prepared { entry, frame } => {
+            SelectedDistSpawnReplyStage::EncodingToken {
+                entry,
+                reply,
+                prefix,
+                suffix,
+                session,
+            } => match session.resume(SELECTED_DIST_ETF_WORK_BUDGET) {
+                SelectedOwnedEtfEncodeProgress::Pending {
+                    session,
+                    work_charged,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    SelectedDistSpawnReplyStage::EncodingToken {
+                        entry,
+                        reply,
+                        prefix,
+                        suffix,
+                        session,
+                    }
+                }
+                SelectedOwnedEtfEncodeProgress::NeedCapacity {
+                    mut session,
+                    required,
+                    work_charged,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    if session.reserve_work_capacity(required).is_err() {
+                        retire_selected_owned(session.into_source());
+                        publish_selected_spawn_reply_lost(entry, scheduler);
+                        return SelectedDistSpawnReplyDrive::Complete;
+                    }
+                    SelectedDistSpawnReplyStage::EncodingToken {
+                        entry,
+                        reply,
+                        prefix,
+                        suffix,
+                        session,
+                    }
+                }
+                SelectedOwnedEtfEncodeProgress::Ready {
+                    encoded,
+                    work_charged,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    let (source, chunks, saves) = encoded.into_parts();
+                    let token = match PreencodedEtfTerm::try_from_wrapped_segments(
+                        prefix, chunks, suffix,
+                    ) {
+                        Ok(token) => token,
+                        Err(error) => {
+                            drop(error);
+                            drop(saves);
+                            retire_selected_owned(source);
+                            publish_selected_spawn_reply_lost(entry, scheduler);
+                            return SelectedDistSpawnReplyDrive::Complete;
+                        }
+                    };
+                    SelectedDistSpawnReplyStage::FrameSource {
+                        entry,
+                        reply: reply.with_trace_token(token),
+                        retained: SelectedDistSpawnReplyRetainedSources {
+                            token_label: Some(source),
+                            token_saves: saves.into_iter(),
+                            retirement_incident: false,
+                        },
+                    }
+                }
+                SelectedOwnedEtfEncodeProgress::Failed {
+                    source,
+                    error,
+                    work_charged,
+                } => {
+                    debug_assert!(work_charged <= SELECTED_DIST_ETF_WORK_BUDGET);
+                    tracing::trace!(target: "dreamvm_distribution::dist_spawn_reply", %error,
+                            "selected spawn reply token encoding refused");
+                    retire_selected_owned(source);
+                    publish_selected_spawn_reply_lost(entry, scheduler);
+                    return SelectedDistSpawnReplyDrive::Complete;
+                }
+            },
+            SelectedDistSpawnReplyStage::FrameSource {
+                entry,
+                reply,
+                retained,
+            } => match node.prepare_selected_dist_spawn_reply(&entry.peer_node, reply) {
+                Ok(frame) => SelectedDistSpawnReplyStage::Prepared {
+                    entry,
+                    frame,
+                    retained,
+                },
+                Err(crate::node::SelectedNodePreparedSpawnReplyFailure::NoConnection {
+                    reply,
+                    ..
+                }) => {
+                    drop(reply);
+                    retained.retire();
+                    publish_selected_spawn_reply_lost(entry, scheduler);
+                    return SelectedDistSpawnReplyDrive::Complete;
+                }
+                Err(crate::node::SelectedNodePreparedSpawnReplyFailure::Frame(error)) => {
+                    let (kind, reply) = error.into_parts();
+                    if kind == PreparedDistSpawnReplyFailureKind::Allocation {
+                        SelectedDistSpawnReplyStage::FrameSource {
+                            entry,
+                            reply,
+                            retained,
+                        }
+                    } else {
+                        drop(reply);
+                        retained.retire();
+                        publish_selected_spawn_reply_lost(entry, scheduler);
+                        return SelectedDistSpawnReplyDrive::Complete;
+                    }
+                }
+            },
+            SelectedDistSpawnReplyStage::Prepared {
+                entry,
+                frame,
+                mut retained,
+            } => {
                 let requester = entry.to.to_erly();
                 let request_ref = entry.request_id.to_erly();
                 let commit = node.commit_selected_dist_spawn_reply(
@@ -2041,65 +2220,81 @@ impl SelectedDistSpawnReplyHead {
                     &request_ref,
                     entry.link_setup,
                     entry.monitor_setup,
-                    || Ok::<(), core::convert::Infallible>(()),
+                    || {
+                        if self
+                            .token_generation
+                            .as_ref()
+                            .is_some_and(|stamp| !stamp.is_current())
+                        {
+                            return Err(SelectedDistPublicationFailure::More);
+                        }
+                        retained.publish_one_magic_reference()?;
+                        if self
+                            .token_generation
+                            .as_ref()
+                            .is_some_and(|stamp| !stamp.is_current())
+                        {
+                            return Err(SelectedDistPublicationFailure::More);
+                        }
+                        Ok(())
+                    },
                 );
                 match commit {
                     Ok(()) => {
+                        retained.retire();
                         SelectedDistSpawnReplyStage::Installed { peer: entry.peer_node }
-                    },
-                    Err(crate::node::SelectedNodePreparedSpawnReplyCommitFailure::NoConnection {
-                        frame,
-                        ..
-                    }) => {
-                        drop(frame);
+                    }
+                    Err(crate::node::SelectedNodePreparedSpawnReplyCommitFailure::NoConnection { frame, .. }) => {
+                        drop(frame); retained.retire();
                         publish_selected_spawn_reply_lost(entry, scheduler);
                         return SelectedDistSpawnReplyDrive::Complete;
                     }
                     Err(crate::node::SelectedNodePreparedSpawnReplyCommitFailure::Peer(
-                        dreamvm_distribution::SelectedPreparedSpawnReplyCommitFailure::RelationshipStorage {
-                            frame,
-                        },
-                    )) => SelectedDistSpawnReplyStage::Prepared { entry, frame },
+                        dreamvm_distribution::SelectedPreparedSpawnReplyCommitFailure::RelationshipStorage { frame },
+                    )) => SelectedDistSpawnReplyStage::Prepared { entry, frame, retained },
                     Err(crate::node::SelectedNodePreparedSpawnReplyCommitFailure::Peer(
-                        dreamvm_distribution::SelectedPreparedSpawnReplyCommitFailure::Send(
-                            failure,
-                        ),
+                        dreamvm_distribution::SelectedPreparedSpawnReplyCommitFailure::Send(failure),
                     )) => {
                         use dreamvm_distribution::SelectedPreparedSendCommitFailure as Failure;
                         match failure {
-                            Failure::BackpressureStorage { frame } => {
-                                SelectedDistSpawnReplyStage::Prepared { entry, frame }
-                            }
+                            Failure::BackpressureStorage { frame } => SelectedDistSpawnReplyStage::Prepared { entry, frame, retained },
                             Failure::Precommit(PreparedFrameCommitFailure::Admission(error)) => {
                                 let (kind, frame) = error.into_parts();
-                                if matches!(
-                                    kind,
-                                    PreparedFrameAdmissionFailureKind::QueueBusy { .. }
-                                ) {
-                                    SelectedDistSpawnReplyStage::Prepared { entry, frame }
+                                if matches!(kind, PreparedFrameAdmissionFailureKind::QueueBusy { .. }) {
+                                    SelectedDistSpawnReplyStage::Prepared { entry, frame, retained }
                                 } else {
-                                    drop(frame);
+                                    drop(frame); retained.retire();
                                     publish_selected_spawn_reply_lost(entry, scheduler);
                                     return SelectedDistSpawnReplyDrive::Complete;
                                 }
                             }
                             Failure::Precommit(PreparedFrameCommitFailure::Publication {
-                                error,
-                                ..
-                            }) => match error {},
+                                error: SelectedDistPublicationFailure::More, mut frame,
+                            }) => {
+                                if self.token_generation.as_ref().is_some_and(|stamp| !stamp.is_current()) {
+                                    retained.discard_obsolete_token(frame.take_trace_token_before_write());
+                                    self.token_generation = None;
+                                }
+                                SelectedDistSpawnReplyStage::Prepared { entry, frame, retained }
+                            }
+                            Failure::Precommit(PreparedFrameCommitFailure::Publication {
+                                error: SelectedDistPublicationFailure::Terminal { incident }, frame,
+                            }) => {
+                                drop(frame); retained.retirement_incident |= incident; retained.retire();
+                                publish_selected_spawn_reply_lost(entry, scheduler);
+                                return SelectedDistSpawnReplyDrive::Complete;
+                            }
                             Failure::Routability { frame, .. } => {
-                                drop(frame);
+                                drop(frame); retained.retire();
                                 publish_selected_spawn_reply_lost(entry, scheduler);
                                 return SelectedDistSpawnReplyDrive::Complete;
                             }
                             Failure::Installed(error) => {
                                 let inbox = scheduler.dist_inbox_sender();
                                 quarantine_uncertain_connection(node, &entry.peer_node, &inbox);
-                                tracing::trace!(
-                                    target: "dreamvm_distribution::dist_spawn_reply",
-                                    %error,
-                                    "selected spawn reply installed before transport failure; peer retired",
-                                );
+                                tracing::trace!(target: "dreamvm_distribution::dist_spawn_reply", %error,
+                                    "selected spawn reply installed before transport failure; peer retired");
+                                retained.retire();
                                 return SelectedDistSpawnReplyDrive::Complete;
                             }
                         }
@@ -2116,6 +2311,76 @@ impl SelectedDistSpawnReplyHead {
         };
         self.stage = Some(next);
         SelectedDistSpawnReplyDrive::Pending(self)
+    }
+}
+
+impl Drop for SelectedDistSpawnReplyHead {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            retire_selected_owned(token.label);
+        }
+        if let Some(stage) = self.stage.take() {
+            match stage {
+                SelectedDistSpawnReplyStage::Source(entry) => drop(entry),
+                SelectedDistSpawnReplyStage::EncodingToken { session, .. } => {
+                    retire_selected_owned(session.into_source());
+                }
+                SelectedDistSpawnReplyStage::FrameSource {
+                    reply, retained, ..
+                } => {
+                    drop(reply);
+                    retained.retire();
+                }
+                SelectedDistSpawnReplyStage::Prepared {
+                    frame, retained, ..
+                } => {
+                    drop(frame);
+                    retained.retire();
+                }
+                SelectedDistSpawnReplyStage::Installed { .. } => {}
+            }
+        }
+    }
+}
+
+impl SelectedDistSpawnReplyRetainedSources {
+    fn empty() -> Self {
+        Self {
+            token_label: None,
+            token_saves: Vec::new().into_iter(),
+            retirement_incident: false,
+        }
+    }
+    fn publish_one_magic_reference(&mut self) -> Result<(), SelectedDistPublicationFailure> {
+        match publish_one_deferred(
+            &mut [&mut self.token_saves],
+            DeferredMagicReferenceSave::publish,
+        ) {
+            DeferredPublicationStep::Complete => Ok(()),
+            DeferredPublicationStep::More => Err(SelectedDistPublicationFailure::More),
+            DeferredPublicationStep::Rejected(_) => {
+                Err(SelectedDistPublicationFailure::Terminal { incident: false })
+            }
+            DeferredPublicationStep::Panicked => {
+                Err(SelectedDistPublicationFailure::Terminal { incident: true })
+            }
+        }
+    }
+    fn discard_obsolete_token(&mut self, token: Option<PreencodedEtfTerm>) {
+        drop((token, std::mem::take(&mut self.token_saves)));
+        self.retirement_incident |= self.token_label.take().is_some_and(retire_selected_owned);
+    }
+    fn retire(self) {
+        let Self {
+            token_label,
+            token_saves,
+            retirement_incident,
+        } = self;
+        drop(token_saves);
+        if token_label.is_some_and(retire_selected_owned) || retirement_incident {
+            tracing::error!(target: "dreamvm_distribution::dist_spawn_reply",
+                "contained spawn reply source retirement incident");
+        }
     }
 }
 
