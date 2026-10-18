@@ -524,6 +524,11 @@ reservation on a fresh empty heap uses the full-sweep resize path, so it does
 not invent an old generation or increment `minor_gcs`. The prospective young
 heap block also participates in `max_heap_size` enforcement before construction;
 a large reservation cannot defer the limit check until after it has allocated.
+Actual on-heap Full checks additionally retain unused space in the original
+young and old blocks until replacement. They use the process's semantic
+capacity history, with the existing stopped stack and guard charged once.
+The physical B5 reserve does not supply this quantity. Deferred full-sweep
+growth and complete Minor geometry remain unfinished.
 
 Parked BEAM system collections use the same max-heap accounting as running
 collections. The scheduler admits the original executed-GC replies before

@@ -2648,9 +2648,8 @@ impl ProcessKernel {
                 let min_heap_size = resident.process().flags.min_heap_size;
                 let message_queue_data_off_heap =
                     resident.process().flags.message_queue_data_off_heap;
-                let reserved_young_words = task
-                    .interp
-                    .stack_words
+                let current_stack_words = task.interp.stack_words;
+                let reserved_young_words = current_stack_words
                     .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
                 debug_assert_eq!(requested_mode, mode);
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
@@ -2744,8 +2743,9 @@ impl ProcessKernel {
                     .saturating_sub(excluded_after);
                 let logical = peak.max(live).saturating_add(reserved_young_words);
                 // Keep the running collection's existing accounting law:
-                // Full charges the prospective block; Minor retains its root
-                // surcharge. Off-heap mailbox storage uses exact exclusions.
+                // Full retains unused source space and the prospective block;
+                // Minor keeps its root surcharge. Off-heap storage uses exact
+                // exclusions.
                 let mut total = if message_queue_data_off_heap {
                     logical.max(
                         after.max_heap_young_limit.saturating_add(
@@ -2756,8 +2756,12 @@ impl ProcessKernel {
                     )
                 } else {
                     let surcharge = if kind == dreamvm_term::RegionSetCollectionKind::Full {
-                        dreamvm_gc::full_collection_max_heap_block(
-                            peak.saturating_add(reserved_young_words),
+                        dreamvm_gc::full_collection_max_heap_extra_words(
+                            before.young_len,
+                            before.old_len,
+                            before.max_heap_young_limit,
+                            before.max_heap_old_limit,
+                            current_stack_words,
                             min_heap_size,
                         )
                     } else {

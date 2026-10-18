@@ -4495,8 +4495,9 @@ bounds:
 
 - `max_heap_size` follows the process heap policy and exits the process when the
   configured action requires it. Actual on-heap full collections charge live
-  direct storage and a prospective young block rounded through OTP's heap table
-  with the process minimum heap floor. This includes queued message graphs;
+  direct storage, unused original young and old block space, and a prospective
+  young block rounded through OTP's heap table with the process minimum heap
+  floor. This includes queued message graphs;
   counting their root handles does not measure their occupancy. Minor
   collection retains its existing surrogate accounting, with the remaining
   geometry described in the [GC scope](dreamvm-gc.md). The selected composition

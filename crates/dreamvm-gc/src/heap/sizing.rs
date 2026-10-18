@@ -276,14 +276,36 @@ pub(super) struct RegionSetCollectionPolicy {
     pub(super) excluded_roots: Option<RegionSetCollectionRootRange>,
 }
 
-/// Round the prospective young block for a full max-heap check.
+/// Charge unused source space and the prospective full-collection block.
 ///
-/// The caller supplies the stopped stack, precollection young and old usage,
-/// and reserved stack/heap words. This does not select destination capacity.
+/// The caller already charges stopped young and old usage, stack and guard.
+/// OTP's `major_collection` also retains unused space in both original blocks
+/// until the replacement exists. Young capacity includes stack and guard, so
+/// exclude those already charged words before adding its unused portion.
+/// These are the original process's BEAM-semantic capacities, not B5 backing
+/// extents. This does not select destination capacity or charge shared binaries.
 #[doc(hidden)]
 #[must_use]
-pub fn full_collection_max_heap_block(words: usize, min_heap_size: usize) -> usize {
-    next_heap_size(words.max(min_heap_size), 0)
+pub fn full_collection_max_heap_extra_words(
+    young_words: usize,
+    old_words: usize,
+    young_capacity: usize,
+    old_capacity: usize,
+    stack_words: usize,
+    min_heap_size: usize,
+) -> usize {
+    let young_with_stack = young_words
+        .saturating_add(stack_words)
+        .saturating_add(crate::STACK_HEAP_RESERVED_WORDS);
+    let prospective = next_heap_size(
+        young_with_stack
+            .saturating_add(old_words)
+            .max(min_heap_size),
+        0,
+    );
+    prospective
+        .saturating_add(young_capacity.saturating_sub(young_with_stack))
+        .saturating_add(old_capacity.saturating_sub(old_words))
 }
 
 /// Find the next heap size equal to or greater than `size`.
@@ -534,6 +556,42 @@ pub(super) fn adjust_after_fullsweep(
 #[cfg(test)]
 mod selected_max_heap_limit_tests {
     use super::*;
+
+    #[test]
+    fn full_check_keeps_both_original_blocks_until_replacement() {
+        // Live usage plus a prospective block alone fits this limit. Retaining
+        // the unused original young and old spaces crosses it, as in the real
+        // parked process regression. The stack and guard belong to young.
+        let young = 1_000;
+        let old = 2_000;
+        let stack = 20;
+        let original_young = 1_598;
+        let original_old = 2_586;
+        let occupied = young + old + stack + crate::STACK_HEAP_RESERVED_WORDS;
+        let extra = full_collection_max_heap_extra_words(
+            young,
+            old,
+            original_young,
+            original_old,
+            stack,
+            INITIAL_HEAP_SIZE,
+        );
+        assert_eq!(occupied + extra, original_young + original_old + 4_185);
+        assert!(occupied + 4_185 < 8_192);
+        assert!(occupied + extra > 8_192);
+    }
+
+    #[test]
+    fn full_check_does_not_invent_unused_space_past_capacity() {
+        assert_eq!(
+            full_collection_max_heap_extra_words(300, 10, 233, 0, 0, INITIAL_HEAP_SIZE),
+            376,
+        );
+        assert_eq!(
+            full_collection_max_heap_extra_words(0, 0, 233, 0, 0, 1_598),
+            1_598 + 233 - crate::STACK_HEAP_RESERVED_WORDS,
+        );
+    }
 
     #[test]
     fn semantic_minor_sizes_first_old_heap_from_exclusive_free_occupancy() {

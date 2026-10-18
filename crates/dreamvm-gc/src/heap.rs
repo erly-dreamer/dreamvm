@@ -116,8 +116,8 @@ pub use scope_read::{
 };
 mod sizing;
 pub use sizing::{
-    BIN_VH_MIN_SIZE, DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, full_collection_max_heap_block,
-    heap_sizes_slice, next_bin_vheap_size_with_floor,
+    BIN_VH_MIN_SIZE, DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE,
+    full_collection_max_heap_extra_words, heap_sizes_slice, next_bin_vheap_size_with_floor,
 };
 use sizing::{
     MaxHeapCollectionSizing, MaxHeapSizeLimits, ProcessBinaryVHeapPolicy,

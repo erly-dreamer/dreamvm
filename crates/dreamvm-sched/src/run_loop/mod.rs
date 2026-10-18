@@ -10412,7 +10412,7 @@ impl Scheduler {
                     // the pre-collection high-water -- so the peak is the faithful figure.
                     let gc_peak_cell = std::cell::Cell::new(0usize);
 
-                    let full_max_heap_block = std::cell::Cell::new(None);
+                    let full_max_heap_extra_words = std::cell::Cell::new(None);
 
                     let gc_excluded_cell = std::cell::Cell::new(
                         dreamvm_term::RegionSetCollectionExcludedReachability::default(),
@@ -10493,16 +10493,17 @@ impl Scheduler {
                                     && gc_snapshot.max_heap_size.is_some()
                                     && !gc_snapshot.message_queue_data_off_heap
                                 {
-                                    // OTP full collection charges the prospective
-                                    // block alongside precollection live usage.
+                                    // OTP retains unused original block space
+                                    // alongside the prospective block and usage.
                                     // The physical destination's growth headroom
                                     // does not define this max-heap quantity.
-                                    full_max_heap_block.set(Some(
-                                        dreamvm_gc::full_collection_max_heap_block(
-                                            current_stack_words
-                                                .saturating_add(observation.young_len)
-                                                .saturating_add(observation.old_len)
-                                                .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS),
+                                    full_max_heap_extra_words.set(Some(
+                                        dreamvm_gc::full_collection_max_heap_extra_words(
+                                            observation.young_len,
+                                            observation.old_len,
+                                            observation.max_heap_young_limit,
+                                            observation.max_heap_old_limit,
+                                            current_stack_words,
                                             gc_snapshot.min_heap_size,
                                         ),
                                     ));
@@ -10638,8 +10639,8 @@ impl Scheduler {
                         // on-heap Full collections below use the stopped pre-GC
                         // occupancy and stack to round that block with the process
                         // minimum heap floor, including when the mailbox is empty.
-                        // This does not reproduce every Full geometry detail,
-                        // including F_HEAP_GROW and unused old/young block space.
+                        // Both original blocks' unused space remains charged.
+                        // F_HEAP_GROW and complete Minor geometry remain open.
                         // Minor retains the existing root-count surcharge, which
                         // is only a surrogate and does not measure message graphs.
                         // Off-heap mailbox-only storage remains excluded by the
@@ -10691,7 +10692,7 @@ impl Scheduler {
                                                 })
                                                 .unwrap_or(0),
                                             if did_gc_cell.get() {
-                                                full_max_heap_block
+                                                full_max_heap_extra_words
                                                     .get()
                                                     .unwrap_or(gc_snapshot.mailbox_root_words)
                                             } else {
