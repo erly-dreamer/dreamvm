@@ -5328,13 +5328,17 @@ impl ProcessKernel {
         mut delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
         progressed: &mut bool,
     ) -> Option<Option<Resume>> {
-        let retry = |this: &mut Self, continuation, progressed: &mut bool| {
+        let retry = |this: &mut Self,
+                     server,
+                     reply_ref,
+                     continuation,
+                     progressed: &mut bool| {
             *progressed = true;
             this.restore_fiber_park(
                 observer,
                 NativeFiberPark::GenCallCleanup {
-                    server: server.clone(),
-                    reply_ref: reply_ref.clone(),
+                    server,
+                    reply_ref,
                     continuation,
                     flush,
                     delivery: None,
@@ -5353,12 +5357,12 @@ impl ProcessKernel {
         if active && !co_resident && delivery.is_none() {
             let route = match self.state.prepare_resident_delivery_route(&server) {
                 Ok(route) => route,
-                Err(()) => return retry(self, continuation, progressed),
+                Err(()) => return retry(self, server, reply_ref, continuation, progressed),
             };
             delivery = match route {
                 Some(route) => match route.prepare_process_demonitor(reply_ref.clone()) {
                     Ok(delivery) => Some(delivery),
-                    Err(()) => return retry(self, continuation, progressed),
+                    Err(()) => return retry(self, server, reply_ref, continuation, progressed),
                 },
                 None => None,
             };
@@ -6931,13 +6935,18 @@ impl ProcessKernel {
         continuation: NativeCallAdmissionContinuation,
         progressed: &mut bool,
     ) -> Option<Option<Resume>> {
-        let retry = |this: &mut Self, delivery, continuation, progressed: &mut bool| {
+        let retry = |this: &mut Self,
+                     delivery,
+                     server,
+                     reply_ref,
+                     continuation,
+                     progressed: &mut bool| {
             *progressed = true;
             this.restore_fiber_park(
                 caller,
                 NativeFiberPark::GenCallAdmission(PendingNativeGenCallAdmission {
-                    server: server.clone(),
-                    reply_ref: reply_ref.clone(),
+                    server,
+                    reply_ref,
                     deadline,
                     source: PendingNativeGenCallSource::Prepared(delivery),
                     continuation,
@@ -6949,7 +6958,7 @@ impl ProcessKernel {
             process.try_reserve_selected_process_monitor_origin()
         });
         if !matches!(origin, Some(Ok(()))) {
-            return retry(self, delivery, continuation, progressed);
+            return retry(self, delivery, server, reply_ref, continuation, progressed);
         }
 
         // A co-resident monitor uses the same two-process SignalDispatch as
@@ -6960,7 +6969,9 @@ impl ProcessKernel {
         });
         let routed_monitor = match target_reservation {
             Some(Ok(())) => None,
-            Some(Err(_)) => return retry(self, delivery, continuation, progressed),
+            Some(Err(_)) => {
+                return retry(self, delivery, server, reply_ref, continuation, progressed);
+            }
             None => {
                 let route = match self.state.prepare_resident_delivery_route(&server) {
                     Ok(Some(route)) => route,
@@ -6976,11 +6987,15 @@ impl ProcessKernel {
                             progressed,
                         );
                     }
-                    Err(()) => return retry(self, delivery, continuation, progressed),
+                    Err(()) => {
+                        return retry(self, delivery, server, reply_ref, continuation, progressed);
+                    }
                 };
                 match route.prepare_process_monitor(reply_ref.clone(), caller.clone()) {
                     Ok(monitor) => Some(monitor),
-                    Err(()) => return retry(self, delivery, continuation, progressed),
+                    Err(()) => {
+                        return retry(self, delivery, server, reply_ref, continuation, progressed);
+                    }
                 }
             }
         };
