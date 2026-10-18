@@ -2403,6 +2403,7 @@ async fn native_output_wait_survives_ordinary_cancel_and_settles_before_handoff(
     for transfer in [false, true] {
         let (old, mut old_peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let (current, mut current_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (replacement, mut replacement_peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let socket = SocketDescriptor::new(old.as_raw_fd(), (5, 1)).unwrap();
         let inner = SocketState::new(
             AcceptedStream::External(socket),
@@ -2455,6 +2456,46 @@ async fn native_output_wait_survives_ordinary_cancel_and_settles_before_handoff(
             .is_err(),
             "cancelled ordinary waiter cannot withdraw the native event"
         );
+        old_peer
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut drained = vec![0; filled];
+        old_peer.read_exact(&mut drained).unwrap();
+        assert_eq!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                std::future::poll_fn(|cx| Pin::new(&mut *half).poll_write(cx, b"n")),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+            1
+        );
+        filled = 0;
+        loop {
+            match donor.write(&bytes) {
+                Ok(n) => {
+                    assert!(n > 0);
+                    filled += n;
+                    assert!(filled <= 1 << 20);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                result => panic!("bounded native refill: {result:?}"),
+            }
+        }
+        inner
+            .socket_fd
+            .replace(replacement.as_raw_fd(), (5, 1))
+            .unwrap();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                std::future::poll_fn(|cx| Pin::new(&mut *half).poll_write(cx, b"p")),
+            )
+            .await
+            .is_err(),
+            "successful native progress retains the original event until retirement"
+        );
         let mut queued = transfer.then(|| PendingSocketSend::admit(&inner, 1).unwrap());
         drop(native);
         if let Some(queued) = queued.as_mut() {
@@ -2489,8 +2530,14 @@ async fn native_output_wait_survives_ordinary_cancel_and_settles_before_handoff(
         current_peer
             .set_read_timeout(Some(std::time::Duration::from_secs(3)))
             .unwrap();
+        let mut native_byte = [0];
+        current_peer.read_exact(&mut native_byte).unwrap();
+        assert_eq!(&native_byte, b"n");
+        replacement_peer
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
         let mut result = vec![0; if transfer { 2 } else { 1 }];
-        current_peer.read_exact(&mut result).unwrap();
+        replacement_peer.read_exact(&mut result).unwrap();
         assert_eq!(
             result,
             if transfer {
