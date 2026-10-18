@@ -14859,43 +14859,33 @@ impl Scheduler {
         // when its caller disappears. Only recipient publication is discarded.
         self.io.port_table.advance_linked_tcp_connect();
 
-        // Pending accepts live in their listener operation seats, not in the
-        // completed delivery FIFO. Only this original source is detached while
-        // the host future is polled outside the table loan. A Closing caller
-        // selects cancellation even when its host future has not been woken.
+        // Lend the original operation bank as one cohort. Its exact vacant
+        // seat prevents a second admission while host polling runs outside the
+        // table loan. Every pending record returns before ordinary delivery.
         if !self.kernel.selected_host_op_cutoff_active()
-            && let Some(mut work) = self.io.port_table.take_classic_async_accept_work()
+            && let Some(mut work) = self.io.port_table.take_nominated_classic_operation_cohort()
         {
-            if !work.operation_mut().caller_is_live() {
-                work.operation_mut()
+            while let Some(mut operation) = work.take_cancelled_accept() {
+                operation
                     .rollback(&mut self.io.port_table)
                     .expect("caller close rolls back the exact async child admission");
-                if let Err(incident) = work.retire() {
+                if let Err(incident) = operation.retire() {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
-            } else {
-                let progress = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    work.operation_mut().poll_host()
-                }));
-                // Only a completed source enters the original delivery FIFO.
-                // A pending host future returns to its exact listener seat.
-                let restored = if work.operation_mut().ready().is_some() {
-                    self.io.port_table.stage_classic_async_accept_ready(work);
-                    Ok(())
-                } else {
-                    self.io.port_table.restore_classic_async_accept_work(work)
-                };
-                if let Err(mut work) = restored {
-                    work.operation_mut()
-                        .rollback(&mut self.io.port_table)
-                        .expect("exact child rollback after listener withdrawal");
-                    if let Err(incident) = work.retire() {
-                        crate::host_attachment::retire_panic_contained(incident);
-                    }
-                }
-                if let Err(incident) = progress {
-                    std::panic::resume_unwind(incident);
-                }
+            }
+            let progress = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                work.poll_host();
+            }));
+            self.io
+                .port_table
+                .stage_classic_operation_accepts(&mut work);
+            if let Err(work) = self.io.port_table.restore_classic_operation_cohort(work)
+                && let Err(incident) = work.retire_after_withdrawal(&mut self.io.port_table)
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            if let Err(incident) = progress {
+                std::panic::resume_unwind(incident);
             }
         }
 

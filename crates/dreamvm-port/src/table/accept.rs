@@ -499,13 +499,25 @@ pub struct PreparedClassicOperationWork {
 }
 
 impl PreparedClassicOperationWork {
+    /// Withdraw one original ACCEPT whose caller has become terminal.
+    /// Rollback and retirement stay with the Home after this borrow ends.
+    #[doc(hidden)]
+    pub fn take_cancelled_accept(&mut self) -> Option<PendingClassicAsyncAccept> {
+        let index = self
+            .operations
+            .operations
+            .iter()
+            .position(|operation| !operation.caller_is_live())?;
+        Some(self.operations.operations.remove(index))
+    }
+
     /// Poll one nominated original source outside table and resident loans.
     /// The Home retains its existing containment around this host poll.
     #[doc(hidden)]
     pub fn poll_host(&mut self) {
-        if let Some(operation) = self.operations.io.iter_mut().find(|op| op.is_nominated()) {
-            let _ = operation.poll_host();
-        } else if let Some(operation) = self
+        // The original linked-I/O drive still settles its own source before
+        // this cohort poll. Do not poll that same operation a second time.
+        if let Some(operation) = self
             .operations
             .operations
             .iter_mut()
@@ -1525,6 +1537,62 @@ impl PortTable {
         })
     }
 
+    /// Lend one original cohort nominated by ACCEPT readiness or caller exit.
+    /// No independently detached request reservation may overlap this loan.
+    #[doc(hidden)]
+    pub fn take_nominated_classic_operation_cohort(
+        &mut self,
+    ) -> Option<PreparedClassicOperationWork> {
+        let port = self.classic_ports.values().find_map(|seat| {
+            let ClassicPortSeat::Live {
+                port,
+                accepts: Some(operations),
+                ..
+            } = seat
+            else {
+                return None;
+            };
+            (operations.reserved.load(Ordering::Acquire) == 0
+                && operations
+                    .operations
+                    .iter()
+                    .any(|operation| operation.is_nominated() || !operation.caller_is_live()))
+            .then(|| port.clone())
+        })?;
+        self.take_classic_operation_cohort(&port)
+    }
+
+    /// Move completed original ACCEPT records into their admitted reply FIFO.
+    /// The remaining records and capacities stay in this same lent cohort.
+    ///
+    /// # Panics
+    /// Panics if the cohort belongs to another Home.
+    #[doc(hidden)]
+    pub fn stage_classic_operation_accepts(&mut self, work: &mut PreparedClassicOperationWork) {
+        assert!(
+            Arc::ptr_eq(&self.data_notify, &work.table),
+            "the original cohort stages in its admitted Home"
+        );
+        while let Some(index) = work
+            .operations
+            .operations
+            .iter()
+            .position(|operation| operation.ready().is_some())
+        {
+            let operation = work.operations.operations.remove(index);
+            work.operations.reserved.fetch_add(1, Ordering::AcqRel);
+            self.stage_classic_async_accept_ready(PreparedClassicAsyncAcceptWork {
+                slot: PreparedClassicAsyncAcceptSlot {
+                    table: Arc::clone(&work.table),
+                    listener: work.port.clone(),
+                    reference: operation.reference,
+                    reserved: Arc::clone(&work.operations.reserved),
+                },
+                operation,
+            });
+        }
+    }
+
     /// Restore the same cohort, including its reserved capacities and timers.
     ///
     /// # Errors
@@ -1573,6 +1641,7 @@ impl PortTable {
     /// Detach one nominated original source for polling outside table loans.
     /// A dead caller also selects its source for exact cancellation.
     #[doc(hidden)]
+    #[cfg(test)]
     pub fn take_classic_async_accept_work(&mut self) -> Option<PreparedClassicAsyncAcceptWork> {
         if self.installed_classic_accepts == 0 {
             return None;

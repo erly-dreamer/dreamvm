@@ -369,7 +369,7 @@ fn accepted_deadline_completes_the_original_operation_and_credit() {
     let reply = reply.unwrap().unwrap();
     assert_eq!(reply[0], 1);
     let reference = u16::from_be_bytes([reply[1], reply[2]]);
-    let mut work = f.table.take_classic_async_accept_work().unwrap();
+    let mut work = f.table.take_nominated_classic_operation_cohort().unwrap();
     let notify = Arc::clone(&f.table.data_notify);
     f.runtime.block_on(async {
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -377,7 +377,9 @@ fn accepted_deadline_completes_the_original_operation_and_credit() {
                 let nominated = notify.notified();
                 tokio::pin!(nominated);
                 nominated.as_mut().enable();
-                if work.operation_mut().poll_host().is_ready() {
+                work.poll_host();
+                f.table.stage_classic_operation_accepts(&mut work);
+                if f.table.classic_async_accept_front().is_some() {
                     break;
                 }
                 nominated.await;
@@ -386,6 +388,8 @@ fn accepted_deadline_completes_the_original_operation_and_credit() {
         .await
         .unwrap();
     });
+    assert!(f.table.restore_classic_operation_cohort(work).is_ok());
+    let mut work = f.table.take_classic_async_accept_front().unwrap();
     assert!(matches!(
         work.operation_mut().ready(),
         Some(Err(dreamvm_bif_inet::ClassicBirthFailure::Error(reason)))
@@ -396,8 +400,6 @@ fn accepted_deadline_completes_the_original_operation_and_credit() {
         (&caller, &f.listener, reference)
     );
     work.operation_mut().rollback(&mut f.table).unwrap();
-    f.table.stage_classic_async_accept_ready(work);
-    let work = f.table.take_classic_async_accept_front().unwrap();
     work.retire().unwrap();
     assert_eq!(
         f.table
@@ -416,7 +418,24 @@ fn original_operation_cohort_preserves_requests_through_loan_and_refusal() {
     f.install(&caller);
     f.install(&caller);
     count(&f.table, 2);
-    let mut work = f.table.take_classic_operation_cohort(&f.listener).unwrap();
+    let held = f
+        .table
+        .reserve_classic_async_accept_slot(&f.listener)
+        .unwrap()
+        .unwrap();
+    assert!(f.table.take_nominated_classic_operation_cohort().is_none());
+    let notify = Arc::clone(&f.table.data_notify);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    {
+        // Consume any original installation permit before observing release.
+        let mut prior = std::pin::pin!(notify.notified());
+        let _ = std::future::Future::poll(prior.as_mut(), &mut context);
+    }
+    let mut released = std::pin::pin!(notify.notified());
+    assert!(std::future::Future::poll(released.as_mut(), &mut context).is_pending());
+    drop(held);
+    assert!(std::future::Future::poll(released.as_mut(), &mut context).is_ready());
+    let mut work = f.table.take_nominated_classic_operation_cohort().unwrap();
     count(&f.table, 0);
     assert!(f.table.take_classic_async_accept_work().is_none());
     assert!(f.table.take_classic_operation_cohort(&f.listener).is_none());
