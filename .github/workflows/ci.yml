@@ -217,7 +217,7 @@ jobs:
             execution_word::region_set::storage::tests::fitting_binary_context_build_preserves_roots_reserve_and_refusal
             execution_word::region_set::storage::tests::active_writable_current_append_relocates_before_infallible_mutation_and_conserves_faults
             execution_word::region_set::storage::tests::fused_tuple_update_charges_only_new_binary_descriptors
-            execution_word::region_set::storage::tests::activated_empty_map_import_appends_one_fresh_aliased_descriptor
+            execution_word::region_set::storage::tests::activated_empty_map_import_reuses_its_exact_literal_alias
             execution_word::region_set::storage::tests::activated_direct_literal_graph_appends_without_relocating_retained_roots
             execution_word::region_set::storage::tests::retained_binary_range_preserves_captured_backing_and_checked_copy_policy
             execution_word::region_set::storage::tests::retained_binary_range_keeps_small_native_source_until_plan_retirement
@@ -230,7 +230,6 @@ jobs:
             execution_word::region_set::storage::tests::b5_repacked_roots_and_unreachable_writable_retire_exactly
             execution_word::region_set::storage::tests::b5_binary_threshold_keeps_inline_values_and_exact_forced_owners_distinct
             execution_word::region_set::storage::tests::b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners
-            execution_word::region_set::storage::tests::activated_direct_literal_graph_appends_without_relocating_retained_roots
             execution_word::region_set::storage::tests::b5_miri_fragment_copy_alias_numeric_identity_record_rollback_and_retirement
             execution_word::region_set::storage::tests::b5_miri_fragment_binary_copy_alias_fault_relocation_and_retirement
             execution_word::region_set::storage::tests::b5_miri_fragment_resource_copy_alias_fault_relocation_and_retirement
