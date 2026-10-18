@@ -3280,7 +3280,7 @@ pub(crate) fn prepare_selected_inbound_dist_spawn_trace(
         .try_reserve_exact(3)
         .map_err(|_| Failure::HolderAllocation)?;
     let reference = reference.clone();
-    let result = result.map(Clone::clone).map_err(Clone::clone);
+    let result = result.cloned().map_err(Clone::clone);
     let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
         let tag = builder.atom(erly_symbols::Atom::known("spawn_reply"))?;
         let reference = builder.reference(reference)?;
@@ -3444,13 +3444,13 @@ fn build_selected_dist_spawn_trace_header(
             if let Some(incident) = retire_selected_send_values(built) {
                 crate::host_attachment::retire_panic_contained(incident);
             }
-            return Err(Failure::TerminalInstall);
+            Err(Failure::TerminalInstall)
         }
         Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
             if let Some(incident) = retire_selected_send_values((owned, plan)) {
                 crate::host_attachment::retire_panic_contained(incident);
             }
-            return Err(Failure::HolderAllocation);
+            Err(Failure::HolderAllocation)
         }
         Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
             retirement_incident,
@@ -3459,7 +3459,7 @@ fn build_selected_dist_spawn_trace_header(
                 retirement_incident,
                 "distributed spawn header",
             );
-            return Err(Failure::TerminalInstall);
+            Err(Failure::TerminalInstall)
         }
     }
 }
@@ -19689,13 +19689,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let mut retirement_incident = false;
         if let Some((prepared, label, events)) = seq_trace {
             self.process_mut().commit_selected_seq_trace_spawn(prepared);
-            if let Some(events) = events {
-                if let Err(incident) =
+            if let Some(events) = events
+                && let Err(incident) =
                     publish_selected_relationship_trace(&mut self.context, None, events)
-                {
-                    crate::host_attachment::retire_panic_contained(incident);
-                    retirement_incident = true;
-                }
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+                retirement_incident = true;
             }
             if let Some(incident) = retire_selected_send_values(label) {
                 crate::host_attachment::retire_panic_contained(incident);
