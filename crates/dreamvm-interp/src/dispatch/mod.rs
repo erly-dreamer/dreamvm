@@ -19,6 +19,7 @@
 
 pub(crate) mod binary;
 
+pub(crate) mod bit_syntax;
 pub(crate) mod data;
 pub(crate) mod float;
 pub(crate) mod guards;
