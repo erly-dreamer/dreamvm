@@ -65,6 +65,9 @@ use erly_symbols::{Atom, NodeName};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::gen_supervisor_host::{ChildFactory, PlannedChild, StartedChild};
+
+mod async_ctx;
+pub use async_ctx::AsyncCtx;
 mod call_arguments;
 use call_arguments::{
     BorrowedCallSources, TASK_BRIDGE_DELIVERY_WORK_BUDGET, retire_selected_task_bridge_payload,
@@ -75,19 +78,15 @@ pub(crate) use call_arguments::{
     process_import_arguments, process_import_target, retire_native_home_value,
     retire_process_apply_arguments,
 };
-mod mailbox;
-use mailbox::drive_selected_task_bridge_delivery;
-pub(crate) use mailbox::{NativeMailbox, NativeServiceMessage, TaskBridge};
 mod home_effects;
 pub use home_effects::ProcessScopeError;
 use home_effects::{TimerArmCancellationGuard, reply_from_process_home, send_from_process_home};
 pub(crate) use home_effects::{
     duration_to_relative_ms, fresh_process_ref, timer_dest_to_selected, with_external_process,
 };
-mod async_ctx;
-pub use async_ctx::AsyncCtx;
-mod thread_ctx;
-pub use thread_ctx::ThreadCtx;
+mod mailbox;
+use mailbox::drive_selected_task_bridge_delivery;
+pub(crate) use mailbox::{NativeMailbox, NativeServiceMessage, TaskBridge};
 mod spawn;
 use spawn::raise_process_home_self_exit;
 pub use spawn::{DEFAULT_THREAD_CEILING, ProcessSpec, ThreadTierPool};
@@ -95,6 +94,8 @@ pub(crate) use spawn::{
     async_spawn_factory, async_supervised_factory, fiber_supervised_factory, resolve_link_parent,
     sync_spawn_factory, thread_spawn_factory, thread_supervised_factory,
 };
+mod thread_ctx;
+pub use thread_ctx::ThreadCtx;
 
 /// A selected async body returns one rootless scheduler-buildable terminal.
 pub(crate) type AsyncBody = Box<
