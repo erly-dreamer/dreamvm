@@ -48,6 +48,9 @@ once after admission; refusal leaves the original cursor, accumulator root and
 group reduction unchanged. A three-element remainder still executes a
 two-element group followed by a one-element group. This bounded construction
 consumer does not qualify every cold family or the complete max-heap policy.
+The original small and boxed-boundary churn controls agree with pinned OTP.
+That result does not establish OTP's arithmetic heap-fragment publication
+before the list group's contiguous heap check.
 
 ## Semantics
 
@@ -56,8 +59,7 @@ Behavior follows the OTP version pinned in `mise.toml`.
 key-search family uses numeric-equivalent `==`. A key-search match
 returns the original tuple or its OTP wrapper; a miss returns
 `false`. Key positions must be positive integers within pinned 64-bit
-OTP's small-integer range, at most `2^59 - 1`. DREAM's wider immediate
-integer representation does not widen this guard. Larger integers, zero,
+OTP's canonical small-integer range, at most `2^59 - 1`. Larger integers, zero,
 and non-integers raise `badarg` before scanning the list. Admission uses
 the original qualified scalar projection and retains the existing seeded
 continuation and error mapping.

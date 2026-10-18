@@ -884,10 +884,12 @@ same transient collection result. Exact mailbox exclusions include integer
 words once per descriptor while preserving ordinary shared roots and the
 independent binary-payload policy.
 
-Deferred Full growth, compatibility with OTP's selected frame reserve,
-complete cold and literal occupancy, shared map/global binary shells, and
-construction capacity cadence remain unfinished. Discarded small-list churn
-can still exceed the limit where OTP survives. Max-heap refusal currently
+The original discarded small-list and boxed-boundary churn controls agree
+with pinned OTP after the Full allocation-cap transition. Deferred Full
+growth, compatibility with OTP's selected frame reserve, complete cold and
+literal occupancy, shared map/global binary shells, arithmetic heap-fragment
+placement and ordinary-builder capacity freshness remain unfinished.
+Max-heap refusal currently
 follows completed collection; OTP instead rejects the first over-limit phase
 before completing it, emits no GC-end trace and does not count a completed
 collection. A refused Minor admission can also precede Full fallback. The
