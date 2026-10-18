@@ -2,6 +2,9 @@
 -export([main/0, nop/2, arith/2, guards/2, tuples/2, lists_/2, maps_/2,
          trycatch/2, guardbifs/2, tailext/2, localcall/2, extcall/2,
          funcall/2, applycall/2, bifcall/2, callee/1]).
+-export([body_main/0, clockcall/2, clockfun/2,
+         crccall/2, crcfun/2, crccall_loop/3, crcfun_loop/4,
+         timerplain/2, timeropts/2, timer_loop/4]).
 -export([send_saved_main/0, accounting_main/0, fixedcall/2, fixedfun/2, fixedapply/2,
          fixedfun_loop/3, fixedapply_loop/4,
          sendop/2, sendtwo/2, sendthree/2, sendthree_loop/3]).
@@ -173,3 +176,31 @@ measure_saved(Probe, N) ->
         Parent ! {self(), After - Before}
     end),
     receive {Pid, D} -> D end.
+
+
+%% Explicit higher declarations and a dynamic timer-options declaration.
+%% Arguments enter exported loops so the compiler cannot fold their BIF calls.
+body_main() ->
+    [report(P, 1000) || P <- [clockcall, clockfun, crccall, crcfun,
+                            timerplain, timeropts]],
+    halt(0).
+
+clockcall(0, Acc) -> Acc;
+clockcall(N, _Acc) -> clockcall(N - 1, erlang:timestamp()).
+clockfun(N, _Acc) -> fixedfun_loop(N, fun erlang:timestamp/0, 0).
+
+crccall(N, _Acc) -> crccall_loop(N, <<>>, 0).
+crccall_loop(0, _Data, Acc) -> Acc;
+crccall_loop(N, Data, _Acc) ->
+    crccall_loop(N - 1, Data, erlang:crc32(Data)).
+crcfun(N, _Acc) -> crcfun_loop(N, fun erlang:crc32/1, <<>>, 0).
+crcfun_loop(0, _Fun, _Data, Acc) -> Acc;
+crcfun_loop(N, Fun, Data, _Acc) -> crcfun_loop(N - 1, Fun, Data, Fun(Data)).
+
+timerplain(N, _Acc) -> timer_loop(N, self(), [], 0).
+timeropts(N, _Acc) -> timer_loop(N, self(), [{abs, false}], 0).
+timer_loop(0, _Pid, _Options, Acc) -> Acc;
+timer_loop(N, Pid, Options, _Acc) ->
+    Ref = erlang:start_timer(60000, Pid, tick, Options),
+    Left = erlang:cancel_timer(Ref),
+    timer_loop(N - 1, Pid, Options, Left).

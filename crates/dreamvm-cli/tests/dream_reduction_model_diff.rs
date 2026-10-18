@@ -297,3 +297,55 @@ fn send_readouts_with_saved_calls_match_otp() {
         "saved-call accounting differences: {wrong:#?}\nDREAM:\n{dream}\nOTP:\n{oracle}"
     );
 }
+
+fn read_slope(text: &str, label: &str) -> i64 {
+    rows(text)
+        .into_iter()
+        .find(|(name, _)| *name == label)
+        .map(|(_, value)| value)
+        .unwrap_or_else(|| panic!("missing row {label}: {text}"))
+}
+
+#[test]
+fn canonical_declared_body_costs_match_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = tempdir("reduction-body-costs");
+    std::fs::write(
+        dir.join("dream_reduction_model_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("dream_reduction_model_probe"),
+    )
+    .expect("write pinned body-cost fixture");
+    let oracle = run_entry(
+        otp_root.join("bin").join("erl"),
+        false,
+        &otp_root,
+        &dir,
+        "body_main",
+    );
+    let dream = run_entry(support::dream_bin(), true, &otp_root, &dir, "body_main");
+    let mut wrong = Vec::new();
+    for (label, expected) in [
+        ("clockcall", 2 * N),
+        ("clockfun", N),
+        ("crccall", 2 * N),
+        ("crcfun", N),
+        ("timerplain", 3 * N),
+        ("timeropts", 3 * N),
+    ] {
+        let stock = read_slope(&verdicts(&oracle), label);
+        assert!(
+            (i64::from(stock) - i64::from(expected)).abs() <= i64::from(N / 50),
+            "new body-cost oracle moved for {label}: expected {expected}, got {stock}\n{oracle}"
+        );
+        let actual = read_slope(&verdicts(&dream), label);
+        if (i64::from(actual) - i64::from(stock)).abs() > i64::from(N / 50) {
+            wrong.push(format!("{label}: OTP {stock}, DREAM {actual}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "body-cost differences: {wrong:#?}\nDREAM:\n{dream}\nOTP:\n{oracle}"
+    );
+}
