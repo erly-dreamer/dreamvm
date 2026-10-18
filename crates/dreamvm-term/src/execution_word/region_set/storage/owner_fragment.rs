@@ -2427,10 +2427,12 @@ impl RegionSetOwner {
         }
         // The same admitted descriptor-free Fragment graph can use the sole
         // nonmoving writer for ordinary messages and activated literals alike.
-        if matches!(
-            output_plan,
-            MultiFragmentOutputPlan::ExportSelectedRoots { .. }
-        ) && next_direct <= source.descriptor.young_capacity
+        if incoming_message_allocation.is_none()
+            && matches!(
+                output_plan,
+                MultiFragmentOutputPlan::ExportSelectedRoots { .. }
+            )
+            && next_direct <= source.descriptor.young_capacity
             && next_descriptor == source.descriptor.cold_len
             && plans.iter().all(Self::is_direct_fragment_graph)
         {
@@ -2459,10 +2461,12 @@ impl RegionSetOwner {
             ));
         }
 
-        if matches!(
-            output_plan,
-            MultiFragmentOutputPlan::ExportSelectedRoots { .. }
-        ) && next_direct <= source.descriptor.young_capacity
+        if incoming_message_allocation.is_none()
+            && matches!(
+                output_plan,
+                MultiFragmentOutputPlan::ExportSelectedRoots { .. }
+            )
+            && next_direct <= source.descriptor.young_capacity
             && next_descriptor <= source.descriptor.cold_capacity
             && plans.iter().all(Self::is_identity_fragment_graph)
             && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
@@ -2646,7 +2650,8 @@ impl RegionSetOwner {
         // The qualified module-literal planner above proves lineage and the
         // empty map's canonical shape. No child or lease needs relocation.
         // Preserve its prepared input until the final destination check.
-        if fragments.len() == 1
+        if incoming_message_allocation.is_none()
+            && fragments.len() == 1
             && fragments[0].module_literal_hamt_states().is_some()
             && matches!(
                 output_plan,
