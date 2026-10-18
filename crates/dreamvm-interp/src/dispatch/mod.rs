@@ -23,6 +23,7 @@ pub(crate) mod bit_syntax;
 pub(crate) mod data;
 pub(crate) mod float;
 pub(crate) mod guards;
+pub(crate) mod maps;
 pub(crate) mod records;
 pub(crate) mod runtime_code_loading;
 pub(crate) mod runtime_erts_internal;
