@@ -1419,7 +1419,6 @@ impl ProcessKernel {
         }
         if operation.delivery_mut().is_none() {
             let (caller, listener, reference) = operation.destination();
-            let caller = caller.clone();
             let listener = listener.clone();
             let result = match operation.result_identity() {
                 Some(Ok(port)) => Ok(port.clone()),
@@ -1454,7 +1453,7 @@ impl ProcessKernel {
             };
             let Some(route) = self
                 .state
-                .prepare_resident_delivery_route(&caller)
+                .prepare_resident_delivery_route(caller)
                 .ok()
                 .flatten()
             else {
