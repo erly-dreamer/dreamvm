@@ -204,7 +204,9 @@ fn retire_transport(
     child: &DreamPid,
     lifecycle: &NetKernelHostLifecycle,
 ) {
-    lifecycle.begin_stop();
+    // The original resident close owns terminal completion; its driver then
+    // fences producers and requests transport retirement before closing fully.
+    scheduler.terminate_process(child, dreamvm_process::ExitReason::Normal);
     let queue = scheduler.net_kernel_stop_queue();
     let deadline = Instant::now() + TIMEOUT;
     let mut acknowledged = false;
