@@ -1995,9 +1995,7 @@ impl Node {
         let mut cancellation = self.eval.cancel_on_drop(alias.clone());
         let (sender, rx) = completion_channel();
         match deadline
-            .run(
-                self.eval.request(alias, sender, module, function, args),
-            )
+            .run(self.eval.request(alias, sender, module, function, args))
             .await
         {
             Some(Ok(())) => {}
@@ -2593,10 +2591,7 @@ impl Node {
         let (sender, rx) = monitored_completion_channel();
         let source = OffVmCallSource::new(SelectedCallRequest(request));
         match deadline
-            .run(
-                self.eval
-                    .materialize_call_request(alias, sender, source),
-            )
+            .run(self.eval.materialize_call_request(alias, sender, source))
             .await
         {
             Some(Ok(())) => {}
@@ -2642,10 +2637,7 @@ impl Node {
         let mut cancellation = self.eval.cancel_on_drop(alias.clone());
         let (sender, rx) = blocking_monitored_completion_channel();
         let source = OffVmCallSource::new(SelectedCallRequest(request));
-        match deadline.run(
-            self.eval
-                .materialize_call_request(alias, sender, source),
-        ) {
+        match deadline.run(self.eval.materialize_call_request(alias, sender, source)) {
             Some(Ok(())) => {}
             Some(Err(_)) => {
                 cancellation.disarm();

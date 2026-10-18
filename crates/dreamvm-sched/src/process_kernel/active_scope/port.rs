@@ -1123,10 +1123,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 // Home close publishes its link cohort before the next callback;
                 // slot signal service folds accepted arrivals before this purpose.
                 if pending.link.as_ref().is_some_and(|link| link.exit_consumed) {
-                    return Ok((
-                        fixed_atom(task, heap_scope, "true")?,
-                        false,
-                    ));
+                    return Ok((fixed_atom(task, heap_scope, "true")?, false));
                 }
                 let caller = self.process().pid.clone();
                 let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc"));
@@ -1144,10 +1141,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return Err(Failure::StaleRequest);
                     }
                 };
-                return Ok((
-                    fixed_atom(task, heap_scope, "true")?,
-                    false,
-                ));
+                return Ok((fixed_atom(task, heap_scope, "true")?, false));
             }
             let failure = match &completion.result {
                 ResultSource::Call(Err(error)) => Some(match error {
@@ -1210,10 +1204,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         _ => None,
                     };
                     if let Some(sentinel) = sentinel {
-                        return Ok((
-                            fixed_atom(task, heap_scope, sentinel)?,
-                            false,
-                        ));
+                        return Ok((fixed_atom(task, heap_scope, sentinel)?, false));
                     }
                 }
                 let mut selected = Vec::new();
@@ -1277,11 +1268,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     )?)
                 }
                 ResultSource::Call(Ok(source)) => match source.plan() {
-                    Plan::Bool(value) => fixed_atom(
-                        task,
-                        heap_scope,
-                        if *value { "true" } else { "false" },
-                    )?,
+                    Plan::Bool(value) => {
+                        fixed_atom(task, heap_scope, if *value { "true" } else { "false" })?
+                    }
                     Plan::Atom(atom) => fixed_atom(task, heap_scope, atom.as_str())?,
                     Plan::Argument(index) => Terminal::Word(
                         task.interp

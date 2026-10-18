@@ -798,8 +798,7 @@ async fn drive(
                         &lifecycle,
                     ),
                     None => {
-                        let _ = tx
-                            .reply_gen_call(&envelope, EtfTerm::Atom(Atom::known("false")));
+                        let _ = tx.reply_gen_call(&envelope, EtfTerm::Atom(Atom::known("false")));
                     }
                 }
                 continue;

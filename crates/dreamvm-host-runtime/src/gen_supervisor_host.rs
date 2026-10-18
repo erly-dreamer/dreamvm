@@ -1423,10 +1423,7 @@ fn decode_supervisor_event(mut etf: EtfTerm) -> Option<SubstrateEvent> {
             };
             let from = from.clone();
             let reason = std::mem::replace(&mut els[2], EtfTerm::Nil);
-            Some(SubstrateEvent::Exit {
-                from,
-                reason,
-            })
+            Some(SubstrateEvent::Exit { from, reason })
         }
         _ => None,
     }

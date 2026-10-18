@@ -5328,11 +5328,7 @@ impl ProcessKernel {
         mut delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
         progressed: &mut bool,
     ) -> Option<Option<Resume>> {
-        let retry = |this: &mut Self,
-                     server,
-                     reply_ref,
-                     continuation,
-                     progressed: &mut bool| {
+        let retry = |this: &mut Self, server, reply_ref, continuation, progressed: &mut bool| {
             *progressed = true;
             this.restore_fiber_park(
                 observer,
@@ -6935,25 +6931,21 @@ impl ProcessKernel {
         continuation: NativeCallAdmissionContinuation,
         progressed: &mut bool,
     ) -> Option<Option<Resume>> {
-        let retry = |this: &mut Self,
-                     delivery,
-                     server,
-                     reply_ref,
-                     continuation,
-                     progressed: &mut bool| {
-            *progressed = true;
-            this.restore_fiber_park(
-                caller,
-                NativeFiberPark::GenCallAdmission(PendingNativeGenCallAdmission {
-                    server,
-                    reply_ref,
-                    deadline,
-                    source: PendingNativeGenCallSource::Prepared(delivery),
-                    continuation,
-                }),
-            );
-            None
-        };
+        let retry =
+            |this: &mut Self, delivery, server, reply_ref, continuation, progressed: &mut bool| {
+                *progressed = true;
+                this.restore_fiber_park(
+                    caller,
+                    NativeFiberPark::GenCallAdmission(PendingNativeGenCallAdmission {
+                        server,
+                        reply_ref,
+                        deadline,
+                        source: PendingNativeGenCallSource::Prepared(delivery),
+                        continuation,
+                    }),
+                );
+                None
+            };
         let origin = self.with_resident_mut(caller, |process| {
             process.try_reserve_selected_process_monitor_origin()
         });
