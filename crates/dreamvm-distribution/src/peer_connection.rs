@@ -1613,22 +1613,20 @@ impl PeerConnection {
     /// record is removed regardless of whether the send succeeded.
     pub async fn rollback_channel_monitor_p(&mut self, ref_: &DreamRef) -> Result<bool, DistError> {
         self.ensure_routable()?;
-        let Some(entry) = self.local_monitors.entry(ref_).cloned() else {
+        let Some(entry) = self.local_monitors.remove_channel_entry(ref_) else {
             return Ok(false);
         };
         let DistLocalMonitorRecipient::ChannelAlias { wire_watcher } = entry.recipient else {
-            return Ok(false);
+            unreachable!("channel-only removal returned a process monitor");
         };
         let wire_ref = entry.ref_.to_erly();
 
-        let result = self.dispatch_control(DistMessage::DemonitorP {
+        self.dispatch_control(DistMessage::DemonitorP {
             from: wire_watcher.to_erly(),
             to: entry.wire_target,
             ref_: wire_ref,
-        });
-        let removed = self.local_monitors.remove_channel_entry(ref_);
-        debug_assert!(removed.is_some(), "validated channel monitor disappeared");
-        result.map(|()| true)
+        })
+        .map(|()| true)
     }
 
     /// Send `DOP_LINK` to the peer and record the dist-side reverse link.
