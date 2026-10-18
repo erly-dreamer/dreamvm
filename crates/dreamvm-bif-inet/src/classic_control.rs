@@ -217,29 +217,56 @@ fn descriptor_fd(resource: &ClassicPortResource) -> Result<Vec<u8>, ClassicContr
 fn descriptor_type(resource: &ClassicPortResource) -> Result<Vec<u8>, ClassicControlFailure> {
     use crate::resource::Endpoint;
     use ClassicControlFailure as Error;
-    let family = match endpoint(resource, false)? {
-        Endpoint::Inet(address) if address.is_ipv4() => 1_u32,
-        Endpoint::Inet(_) => 2,
-        Endpoint::Unix(_) => 5,
-    };
-    let kind = match resource.original_resource() {
-        ClassicResource::Connected(_) | ClassicResource::Listener(_) => socket2::Type::STREAM,
+    // FDOPEN with bound=false records these exact bytes without checking
+    // the donor's actual domain/type. GETTYPE reports that admitted header.
+    let supplied = match resource.original_resource() {
+        ClassicResource::Connected(socket) => socket
+            .with_value(|state| state.inner().socket_fd.supplied_type())
+            .ok()
+            .flatten(),
         ClassicResource::Datagram(socket) => socket
-            .with_value(|state| {
-                crate::socket_descriptor::integer_option(
-                    state.clone_inner().sock_handle.as_raw_fd(),
-                    libc::SO_TYPE,
-                )
-                .map(socket2::Type::from)
+            .with_value(|state| match state.inner().sock_handle.as_ref() {
+                crate::resource::DatagramSocket::External(socket) => socket.supplied_type(),
+                _ => None,
             })
-            .map_err(|_| Error::Driver("einval"))?
-            .map_err(|_| Error::Driver("einval"))?,
+            .ok()
+            .flatten(),
+        ClassicResource::Listener(listener) => listener
+            .with_value(|state| match state.clone_inner().kind() {
+                Some(crate::resource::ListenerKind::External(socket)) => socket.supplied_type(),
+                _ => None,
+            })
+            .ok()
+            .flatten(),
     };
-    let kind = match kind {
-        socket2::Type::STREAM => 1_u32,
-        socket2::Type::DGRAM => 2,
-        socket2::Type::SEQPACKET => 3,
-        _ => 0,
+    let (family, kind) = if let Some((family, kind)) = supplied {
+        (u32::from(family), u32::from(kind))
+    } else {
+        let family = match endpoint(resource, false)? {
+            Endpoint::Inet(address) if address.is_ipv4() => 1_u32,
+            Endpoint::Inet(_) => 2,
+            Endpoint::Unix(_) => 5,
+        };
+        let kind = match resource.original_resource() {
+            ClassicResource::Connected(_) | ClassicResource::Listener(_) => socket2::Type::STREAM,
+            ClassicResource::Datagram(socket) => socket
+                .with_value(|state| {
+                    crate::socket_descriptor::integer_option(
+                        state.clone_inner().sock_handle.as_raw_fd(),
+                        libc::SO_TYPE,
+                    )
+                    .map(socket2::Type::from)
+                })
+                .map_err(|_| Error::Driver("einval"))?
+                .map_err(|_| Error::Driver("einval"))?,
+        };
+        let kind = match kind {
+            socket2::Type::STREAM => 1_u32,
+            socket2::Type::DGRAM => 2,
+            socket2::Type::SEQPACKET => 3,
+            _ => 0,
+        };
+        (family, kind)
     };
     let mut reply = Vec::new();
     reply.try_reserve_exact(9).map_err(|_| Error::Storage)?;

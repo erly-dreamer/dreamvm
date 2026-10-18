@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0]).
+-export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -119,3 +119,21 @@ wait_available(W,N) ->
         {ok,[{recv_oct,0}]} -> receive after 1 -> wait_available(W,N-1) end;
         {ok,[{recv_oct,Count}]} when Count > 0 -> true
     end.
+
+header() ->
+    {L1,C1,A1,F1}=pair(), {L2,C2,A2,F2}=pair(),
+    {ok,W}=prim_inet:fdopen(tcp,inet,stream,F1),
+    ok=prim_inet:setopts(W,[{mode,binary},{active,false}]),
+    {ok,Ref}=prim_inet:async_recv(W,0,1000),
+    Refused=port_control(W,16#03f1a30d,<<2,1,F2:32,1:32>>),
+    Kept=prim_inet:getfd(W) =:= {ok,F1},
+    ok=gen_tcp:send(A1,<<"kept">>),
+    Original=receive {inet_async,W,Ref,V} -> V after 3000 -> missing end,
+    %% With bound=false, inet_ctl_fdopen records the supplied family/type
+    %% without validating them against the donor's actual socket address.
+    [1]=port_control(W,16#03f1a30d,<<2,1,F2:32,0:32>>),
+    Type=port_control(W,16#03f1a30f,<<>>),
+    io:format("FD_HEADER=~0p~n",[{Refused,Kept,Original,Type,
+        prim_inet:sockname(W) =:= prim_inet:sockname(C2)}]),
+    [1]=port_control(W,16#03f1a30d,<<1,1,F1:32,1:32>>),ok=prim_inet:close(W),
+    clean(L1,C1,A1),clean(L2,C2,A2).

@@ -43,7 +43,7 @@ impl PreparedClassicDescriptorControl {
                         self.socket
                             .as_ref()
                             .expect("admitted original descriptor")
-                            .replace(descriptor.fd)
+                            .replace(descriptor.fd, (descriptor.family, descriptor.kind))
                             .map_err(|error| crate::classic_error::classic_error_name(&error))
                     })
                 }

@@ -700,3 +700,13 @@ fn linked_prim_inet_replacement_receive_survives_original_waiter_exit() {
     );
     assert_eq!(verdict(&run_descriptor_fixture("caller_exit", true)), stock);
 }
+
+#[test]
+fn linked_prim_inet_fdopen_retains_its_admitted_header() {
+    let stock = verdict(&run_descriptor_fixture("header", false));
+    assert_eq!(
+        stock,
+        "FD_HEADER={[0,101,105,110,118,97,108],true,{ok,<<\"kept\">>},[1,0,0,0,2,0,0,0,1],true}"
+    );
+    assert_eq!(verdict(&run_descriptor_fixture("header", true)), stock);
+}

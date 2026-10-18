@@ -172,6 +172,7 @@ pub(crate) struct ClassicSocket {
 
 struct SocketSelection {
     descriptor: Nonowning,
+    supplied_type: Option<(u8, u8)>,
     owner: Option<SocketOwner>,
     read: std::sync::Arc<tokio::io::unix::AsyncFd<Readiness>>,
     write: std::sync::Arc<tokio::io::unix::AsyncFd<Readiness>>,
@@ -206,8 +207,14 @@ impl Drop for ClassicReadSelection {
 }
 
 impl ClassicSocket {
-    pub(crate) fn new(fd: RawFd) -> io::Result<std::sync::Arc<Self>> {
-        Self::with_owner(Nonowning(fd), None)
+    pub(crate) fn new(fd: RawFd, supplied_type: (u8, u8)) -> io::Result<std::sync::Arc<Self>> {
+        let socket = Self::with_owner(Nonowning(fd), None)?;
+        socket
+            .selection
+            .lock()
+            .expect("classic selection poisoned")
+            .supplied_type = Some(supplied_type);
+        Ok(socket)
     }
 
     pub(crate) fn owned(socket: socket2::Socket) -> io::Result<std::sync::Arc<Self>> {
@@ -253,6 +260,7 @@ impl ClassicSocket {
         Ok(std::sync::Arc::new(Self {
             selection: std::sync::Mutex::new(SocketSelection {
                 descriptor,
+                supplied_type: None,
                 owner,
                 read,
                 write,
@@ -268,6 +276,13 @@ impl ClassicSocket {
             .lock()
             .expect("classic selection poisoned")
             .descriptor
+    }
+
+    pub(crate) fn supplied_type(&self) -> Option<(u8, u8)> {
+        self.selection
+            .lock()
+            .expect("classic selection poisoned")
+            .supplied_type
     }
 
     pub(crate) fn prebound(&self) -> bool {
@@ -298,7 +313,7 @@ impl ClassicSocket {
     }
 
     /// Commit the validated FDOPEN callback without closing the overwritten fd.
-    pub(crate) fn replace(&self, fd: RawFd) -> io::Result<()> {
+    pub(crate) fn replace(&self, fd: RawFd, supplied_type: (u8, u8)) -> io::Result<()> {
         use std::os::fd::IntoRawFd;
         let descriptor = Nonowning(fd);
         let (read, write) = Self::queues(descriptor)?;
@@ -323,6 +338,7 @@ impl ClassicSocket {
             let _ = socket.into_raw_fd();
         }
         state.descriptor = descriptor;
+        state.supplied_type = Some(supplied_type);
         state.read = read;
         state.write = write;
         Ok(())
@@ -762,7 +778,7 @@ mod tests {
     async fn stale_readiness_rearms_the_original_waiter() {
         use std::io::{Read, Write};
         let (mut donor, mut peer) = pair();
-        let socket = ClassicSocket::new(donor.as_raw_fd()).unwrap();
+        let socket = ClassicSocket::new(donor.as_raw_fd(), (1, 1)).unwrap();
         let queue = socket.selection.lock().unwrap().read.clone();
         peer.write_all(b"first").unwrap();
         // Keep AsyncFd's cached readiness while draining the actual event and
@@ -791,11 +807,11 @@ mod tests {
         use std::io::Write;
         let (old, _old_peer) = pair();
         let (replacement, mut peer) = pair();
-        let socket = ClassicSocket::new(old.as_raw_fd()).unwrap();
+        let socket = ClassicSocket::new(old.as_raw_fd(), (1, 1)).unwrap();
         let (reader, parked) = parked_read(socket.clone());
         parked.await.unwrap();
         socket.set_ignored(true).unwrap();
-        socket.replace(replacement.as_raw_fd()).unwrap();
+        socket.replace(replacement.as_raw_fd(), (1, 1)).unwrap();
         peer.write_all(b"replacement").unwrap();
         socket.set_ignored(false).unwrap();
         assert_eq!(

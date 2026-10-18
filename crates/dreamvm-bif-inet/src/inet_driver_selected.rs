@@ -963,8 +963,11 @@ impl InetDriverPort {
         }
         let descriptor = request.descriptor;
         let (connected, datagram_ready) = descriptor.inspect()?;
-        let io =
-            crate::socket_descriptor::ClassicSocket::new(descriptor.fd).map_err(Error::Host)?;
+        let io = crate::socket_descriptor::ClassicSocket::new(
+            descriptor.fd,
+            (descriptor.family, descriptor.kind),
+        )
+        .map_err(Error::Host)?;
         self.socket = Some(InetDriverSocket::External(io));
         self.opened_family = Some(descriptor.family);
         self.opened_type = Some(descriptor.kind);
