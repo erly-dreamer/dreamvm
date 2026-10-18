@@ -2407,12 +2407,15 @@ impl DreamNode {
     /// runtime `dist_listen` switch at all, and reaching the same state there
     /// means restarting `net_kernel`, which disconnects every peer first.
     ///
-    /// A node that never listened, or that is already listening, is left alone.
+    /// A node that never listened, or that is already listening (its listener
+    /// held here or by a detached accept task), is left alone.
     /// A re-bind that cannot proceed is reported rather than swallowed: the
     /// flag has already been recorded, so silence would leave the node
     /// claiming to accept connections it cannot.
     pub(crate) async fn resume_listening(&mut self) {
-        if self.listener.is_some() {
+        // A detached accept task owns the live listener, so the node is still
+        // listening even though this coordinator holds no handle.
+        if self.listener.is_some() || self.detached_admission.load(Ordering::Acquire) {
             return;
         }
         let Some(listen_addr) = self.listen_addr else {
