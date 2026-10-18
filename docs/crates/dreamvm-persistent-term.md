@@ -21,6 +21,13 @@ candidate value is exactly equal, matching OTP's persistent-term EQ check.
 Rust bootstrap `put_if_changed` uses the same transaction and also reports
 whether it published a replacement.
 
+Each compound table value retains one binding owner around its actual Fragment.
+Immutable versions share that binding without treating a shared Fragment or
+Store allocation as the semantic value identity. Independent map admission
+rejects an aliased binding as well as an aliased physical Fragment; key roots
+retain their ordinary copy purpose. The binding payload contributes to the
+table's known retained byte estimate independently of Fragment deduplication.
+
 `put/2` and `put_new/2` receive one ordered two-role cohort, key then value.
 The roles may share one Fragment backing because they enter and retire as a
 single persistent-term lifetime unit. Other mutations use independently

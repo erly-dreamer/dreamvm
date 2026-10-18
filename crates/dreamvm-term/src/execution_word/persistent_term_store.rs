@@ -639,7 +639,7 @@ impl ResidentPersistentTermStoreVersion {
     ) -> Result<ResidentPersistentTermMutation, ResidentPersistentTermCohortMutationFailure> {
         let (key, value, storage) = persistent_term_cohort_pair(cohort)?;
         let key = owned_into_root(key);
-        let value = owned_into_root(value);
+        let value = owned_value_into_root(value);
         match self.store.persistent_term_cohort_value_equals(&key, &value) {
             Ok(Some(true)) => {
                 drop((key, value));
@@ -677,7 +677,7 @@ impl ResidentPersistentTermStoreVersion {
         value: OwnedTerm,
     ) -> Result<ResidentPersistentTermMutation, ResidentPersistentTermMutationFailure> {
         let key = owned_into_root(key);
-        let value = owned_into_root(value);
+        let value = owned_value_into_root(value);
         match self.store.persistent_term_value_equals(&key, &value) {
             Ok(Some(true)) => {
                 drop((key, value));
@@ -713,7 +713,7 @@ impl ResidentPersistentTermStoreVersion {
         value: OwnedTerm,
     ) -> Result<ResidentPersistentTermMutation, ResidentPersistentTermMutationFailure> {
         let key = owned_into_root(key);
-        let value = owned_into_root(value);
+        let value = owned_value_into_root(value);
         match self.store.persistent_term_value_equals(&key, &value) {
             Ok(Some(true)) => {
                 drop((key, value));
@@ -762,7 +762,7 @@ impl ResidentPersistentTermStoreVersion {
     ) -> Result<ResidentPersistentTermMutation, ResidentPersistentTermCohortMutationFailure> {
         let (key, value, storage) = persistent_term_cohort_pair(cohort)?;
         let key = owned_into_root(key);
-        let value = owned_into_root(value);
+        let value = owned_value_into_root(value);
         match self.store.persistent_term_cohort_value_equals(&key, &value) {
             Ok(Some(true)) => {
                 drop((key, value));
@@ -854,6 +854,13 @@ fn owned_into_root(owned: OwnedTerm) -> PersistentRoot {
     match owned.storage {
         OwnedTermStorage::Inline(immediate) => PersistentRoot::inline(immediate),
         OwnedTermStorage::FragmentRoot(root) => PersistentRoot::from_module_literal_fragment(root),
+    }
+}
+
+fn owned_value_into_root(owned: OwnedTerm) -> PersistentRoot {
+    match owned.storage {
+        OwnedTermStorage::Inline(immediate) => PersistentRoot::inline(immediate),
+        OwnedTermStorage::FragmentRoot(root) => PersistentRoot::from_persistent_term_value(root),
     }
 }
 

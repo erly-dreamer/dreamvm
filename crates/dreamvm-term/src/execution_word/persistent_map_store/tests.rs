@@ -1343,6 +1343,54 @@ fn owned_semantic_fragment_slot_sorts_with_opaque_store_present() {
     assert!(retired.upgrade().is_none());
 }
 
+#[test]
+fn shared_persistent_value_source_refuses_independent_admission() {
+    let domains = TestDomains::new();
+    let (root, backing) = domains.tuple_of_smalls(&[7, 8]);
+    let PersistentMapPairRoot::Fragment(root) = root.into_map_pair_root() else {
+        panic!("the tuple fixture retains its original Fragment");
+    };
+    let value = PersistentRoot::from_persistent_term_value(root);
+    let retained = value.clone();
+    assert!(value.same_storage(&retained));
+    assert_eq!(value.fragment_backing_strong_count(), Some(1));
+
+    let original = PersistentMapStore::persistent_term_new(domains.vm.clone());
+    let failure = match original.scope(&domains.vm).unwrap().put(small(1), value) {
+        Err(failure) => failure,
+        Ok(_) => panic!("an outer source alias cannot authorize independent admission"),
+    };
+    let (cause, key, value) = failure.into_parts();
+    assert_eq!(cause, PersistentMapRejection::AliasedIndependentCohorts);
+    assert!(original.is_empty());
+    assert!(value.same_storage(&retained));
+    assert!(backing.upgrade().is_some());
+
+    drop(retained);
+    let mutation = original
+        .scope(&domains.vm)
+        .unwrap()
+        .put(key, value)
+        .unwrap();
+    assert_eq!(mutation.store.len(), 1);
+    assert_eq!(
+        mutation
+            .store
+            .observe()
+            .unwrap()
+            .table_value_source_requested_bytes,
+        u64::try_from(size_of::<
+            super::super::persistent_map::PersistentTermValueSource,
+        >())
+        .unwrap(),
+    );
+    let retained = mutation.store.persistent_term_clone_version();
+    drop(mutation);
+    assert!(backing.upgrade().is_some());
+    drop(retained);
+    assert!(backing.upgrade().is_none());
+}
+
 struct TestDomains {
     vm: VmIdentityDomain,
     _manifest_owner: ExternalManifestVmOwner,

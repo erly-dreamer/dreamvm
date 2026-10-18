@@ -10797,6 +10797,9 @@ fn ensure_vm_and_exclusive(
     if !root.belongs_to_vm(vm) {
         return Err(PersistentMapRejection::ForeignRoot);
     }
+    if !root.has_exclusive_table_value_source() {
+        return Err(PersistentMapRejection::AliasedIndependentCohorts);
+    }
     if !root.has_exclusive_fragment_backing() {
         return Err(PersistentMapRejection::SharedFragmentCohort {
             strong_count: root.fragment_backing_strong_count().unwrap_or(0),
@@ -10806,6 +10809,9 @@ fn ensure_vm_and_exclusive(
 }
 
 fn ensure_exclusive(root: &PersistentRoot) -> Result<(), PersistentMapRejection> {
+    if !root.has_exclusive_table_value_source() {
+        return Err(PersistentMapRejection::AliasedIndependentCohorts);
+    }
     if !root.has_exclusive_fragment_backing() {
         return Err(PersistentMapRejection::SharedFragmentCohort {
             strong_count: root.fragment_backing_strong_count().unwrap_or(0),
@@ -10901,6 +10907,9 @@ fn ensure_persistent_term_cohort_retention(
     fragment_root_count: usize,
 ) -> Result<(), PersistentMapRejection> {
     for root in [key, value] {
+        if !root.has_exclusive_table_value_source() {
+            return Err(PersistentMapRejection::AliasedIndependentCohorts);
+        }
         let Some(root_identity) = root.fragment_storage_identity() else {
             continue;
         };
@@ -17138,6 +17147,7 @@ impl PersistentMapStore {
             .and_then(|bytes| bytes.checked_add(usize_u64(report.collision_slice_bytes).ok()?))
             .and_then(|bytes| bytes.checked_add(report.order_lineage_known_payload_bytes))
             .and_then(|bytes| bytes.checked_add(report.fragment_requested_bytes))
+            .and_then(|bytes| bytes.checked_add(report.table_value_source_requested_bytes))
             .ok_or(PersistentMapRejection::CounterOverflow)
     }
 
@@ -19171,6 +19181,9 @@ impl PersistentMapCursor {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct PersistentMapObservation {
+    // Table value sources are born per entry. Entry-allocation deduplication
+    // counts this payload once even when immutable versions share the entry.
+    table_value_source_requested_bytes: u64,
     store_count: usize,
     entries: usize,
     node_allocations: usize,
@@ -19849,6 +19862,12 @@ impl PersistentMapObservation {
         seen_fragments: &mut HashSet<super::UniqueFragmentIdentity>,
         pending: &mut Vec<&'store PersistentMapStore>,
     ) -> Result<(), PersistentMapRejection> {
+        self.table_value_source_requested_bytes = self
+            .table_value_source_requested_bytes
+            .checked_add(usize_u64(
+                root.retained_persistent_value_source_requested_bytes(),
+            )?)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
         if root.as_inline().is_some() {
             self.inline_roots = self
                 .inline_roots
