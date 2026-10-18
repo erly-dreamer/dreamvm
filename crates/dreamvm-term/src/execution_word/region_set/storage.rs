@@ -40,6 +40,7 @@ pub use term_build::{
 };
 mod collection;
 mod detach;
+mod inline_exact;
 mod lexical_semantic;
 mod map_update;
 mod owner_fragment;

@@ -674,7 +674,9 @@ impl core::ops::Deref for RegionSetPinnedRootScratch {
 }
 
 impl<'owner> RegionSetTermRef<'owner> {
-    fn semantic_source(&self) -> Result<LiveRegionSemanticSource<'_>, PersistentMapRejection> {
+    pub(super) fn semantic_source(
+        &self,
+    ) -> Result<LiveRegionSemanticSource<'_>, PersistentMapRejection> {
         match self.source {
             Some(source) => {
                 LiveRegionSemanticSource::from_open_source(self.owner, source, self.word)

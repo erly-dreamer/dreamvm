@@ -1,0 +1,444 @@
+//! Bounded inline exact equality against the resumable engine.
+//!
+//! The inline decision must never disagree with `exact_equal`; it may only
+//! decline. Terms are described abstractly, installed into one resident owner
+//! as `{Left, Right}`, and both answers are read under the same loan.
+
+use super::*;
+
+#[derive(Clone, Debug)]
+enum Shape {
+    Small(i64),
+    Float(u64),
+    Big(bool, Vec<u64>),
+    Atom(u8),
+    Nil,
+    Bin(Vec<u8>),
+    Bits(Vec<u8>, u64),
+    Tuple(Vec<Shape>),
+    List(Vec<Shape>),
+    Map(Vec<(Shape, Shape)>),
+    /// `{X, X}` nested `depth` times over one shared leaf.
+    Shared(usize, Box<Shape>),
+}
+
+fn float(value: f64) -> Shape {
+    Shape::Float(value.to_bits())
+}
+
+fn stage<'build>(
+    builder: &mut TermBuilder<'build>,
+    shape: &Shape,
+) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    match shape {
+        Shape::Small(value) => builder.small(*value),
+        Shape::Float(bits) => builder.float(f64::from_bits(*bits)),
+        Shape::Big(negative, limbs) => builder.integer_from_magnitude(*negative, limbs),
+        Shape::Atom(index) => builder.atom(Atom::known(&format!("inline_atom_{index}"))),
+        Shape::Nil => builder.nil(),
+        Shape::Bin(bytes) => builder.binary(OwnedBinaryBytes::from_vec(bytes.clone())),
+        Shape::Bits(bytes, bit_len) => {
+            builder.bitstring(OwnedBitstringBytes::try_from_vec(bytes.clone(), *bit_len).unwrap())
+        }
+        Shape::Tuple(items) => {
+            let items = items
+                .iter()
+                .map(|item| stage(builder, item))
+                .collect::<Result<Vec<_>, _>>()?;
+            builder.tuple(&items)
+        }
+        Shape::List(items) => {
+            let mut tail = builder.nil()?;
+            for item in items.iter().rev() {
+                let head = stage(builder, item)?;
+                tail = builder.cons(head, tail)?;
+            }
+            Ok(tail)
+        }
+        Shape::Map(pairs) => {
+            let pairs = pairs
+                .iter()
+                .map(|(key, value)| Ok((stage(builder, key)?, stage(builder, value)?)))
+                .collect::<Result<Vec<_>, RegionSetTermBuildRejection>>()?;
+            builder.canonical_map(
+                &pairs,
+                CanonicalMapBuildBudget::new(
+                    pairs.len().max(1),
+                    pairs.len() * pairs.len() + 8,
+                    1_000_000,
+                    MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+                ),
+            )
+        }
+        Shape::Shared(depth, leaf) => {
+            let mut node = stage(builder, leaf)?;
+            for _ in 0..*depth {
+                node = builder.tuple(&[node, node])?;
+            }
+            Ok(node)
+        }
+    }
+}
+
+/// Answers of one pair: `(inline, engine)`.
+fn decide(left: &Shape, right: &Shape) -> (Option<bool>, bool) {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let left = stage(builder, left)?;
+        let right = stage(builder, right)?;
+        let pair = builder.tuple(&[left, right])?;
+        builder.select_result(pair)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let commit = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+    let answers = owner
+        .with_owner_term_ref(commit.exported_root, |pair| {
+            pair.with_tuple_element(0, |left| {
+                pair.with_tuple_element(1, |right| {
+                    let inline = left.exact_equal_bounded(&right).unwrap();
+                    let engine = left.exact_equal(&right).unwrap();
+                    assert_eq!(
+                        inline,
+                        right.exact_equal_bounded(&left).unwrap(),
+                        "inline equality is symmetric"
+                    );
+                    (inline, engine)
+                })
+                .unwrap()
+                .unwrap()
+            })
+            .unwrap()
+            .unwrap()
+        })
+        .unwrap();
+    owner.close();
+    answers
+}
+
+fn assert_inline(left: &Shape, right: &Shape, expected: bool) {
+    let (inline, engine) = decide(left, right);
+    assert_eq!(engine, expected, "engine on {left:?} vs {right:?}");
+    assert_eq!(inline, Some(expected), "inline on {left:?} vs {right:?}");
+}
+
+fn assert_declines(left: &Shape, right: &Shape, engine_answer: bool) {
+    let (inline, engine) = decide(left, right);
+    assert_eq!(engine, engine_answer);
+    assert_eq!(inline, None, "the work bound must decline");
+}
+
+#[test]
+fn scalar_families_follow_exact_equality() {
+    use Shape::*;
+    assert_inline(&Small(1), &Small(1), true);
+    assert_inline(&Small(1), &float(1.0), false);
+    assert_inline(&float(1.0), &float(1.0), true);
+    assert_inline(&float(0.0), &float(-0.0), false);
+    assert_inline(&float(-0.0), &float(-0.0), true);
+    assert_inline(&Atom(1), &Atom(1), true);
+    assert_inline(&Atom(1), &Atom(2), false);
+    assert_inline(&Nil, &Nil, true);
+    assert_inline(&Nil, &Small(0), false);
+    assert_inline(&Nil, &List(vec![Nil]), false);
+}
+
+#[test]
+fn bignums_compare_by_sign_and_magnitude_never_against_floats() {
+    use Shape::*;
+    let big = Big(false, vec![0, 1]);
+    assert_inline(&big, &Big(false, vec![0, 1]), true);
+    assert_inline(&big, &Big(true, vec![0, 1]), false);
+    assert_inline(&big, &Big(false, vec![1, 1]), false);
+    assert_inline(&big, &float(18_446_744_073_709_551_616.0), false);
+    assert_inline(&big, &Small(1 << 40), false);
+    assert_inline(
+        &Big(false, vec![u64::MAX]),
+        &Big(false, vec![u64::MAX]),
+        true,
+    );
+}
+
+#[test]
+fn binaries_and_bitstrings_compare_by_every_bit() {
+    use Shape::*;
+    assert_inline(&Bin(vec![1, 2, 3]), &Bin(vec![1, 2, 3]), true);
+    assert_inline(&Bin(vec![1, 2, 3]), &Bin(vec![1, 2, 4]), false);
+    assert_inline(&Bin(vec![1, 2, 3]), &Bin(vec![1, 2]), false);
+    assert_inline(&Bin(vec![0x80]), &Bits(vec![0x80], 1), false);
+    assert_inline(&Bits(vec![0x80], 1), &Bits(vec![0x80], 1), true);
+    assert_inline(&Bits(vec![0x80], 1), &Bits(vec![0x00], 1), false);
+    let wide = vec![0xa5; 1024];
+    let mut near = wide.clone();
+    *near.last_mut().unwrap() ^= 1;
+    assert_inline(&Bin(wide.clone()), &Bin(wide), true);
+    assert_inline(&Bin(near.clone()), &Bin(vec![0xa5; 1024]), false);
+}
+
+#[test]
+fn compound_terms_distinguish_integer_from_float_at_any_depth() {
+    use Shape::*;
+    let nest = |leaf: Shape| {
+        Tuple(vec![
+            Atom(0),
+            List(vec![Small(7), Tuple(vec![Nil, leaf]), Small(9)]),
+        ])
+    };
+    assert_inline(&nest(Small(1)), &nest(Small(1)), true);
+    assert_inline(&nest(Small(1)), &nest(float(1.0)), false);
+    assert_inline(&nest(float(0.0)), &nest(float(-0.0)), false);
+    assert_inline(&nest(Bin(vec![1])), &nest(Bin(vec![1])), true);
+    assert_inline(
+        &Tuple(vec![Small(1)]),
+        &Tuple(vec![Small(1), Small(1)]),
+        false,
+    );
+    assert_inline(&Tuple(vec![]), &Nil, false);
+}
+
+#[test]
+fn flat_maps_compare_keys_exactly_and_values_exactly() {
+    use Shape::*;
+    let map = |key: Shape, value: Shape| Map(vec![(key, value)]);
+    assert_inline(&map(Small(1), Atom(0)), &map(Small(1), Atom(0)), true);
+    assert_inline(&map(Small(1), Atom(0)), &map(float(1.0), Atom(0)), false);
+    assert_inline(&map(Small(1), Small(2)), &map(Small(1), float(2.0)), false);
+    assert_inline(
+        &map(Tuple(vec![Small(1), Bin(vec![9])]), Nil),
+        &map(Tuple(vec![Small(1), Bin(vec![9])]), Nil),
+        true,
+    );
+    assert_inline(
+        &map(Tuple(vec![Small(1), Bin(vec![9])]), Nil),
+        &map(Tuple(vec![Small(1), Bin(vec![8])]), Nil),
+        false,
+    );
+    assert_inline(&map(float(0.0), Nil), &map(float(-0.0), Nil), false);
+}
+
+#[test]
+fn work_bound_declines_without_changing_the_answer() {
+    use Shape::*;
+    let list = |count: i64| List((0..count).map(Small).collect());
+    assert_inline(&list(100), &list(100), true);
+    assert_inline(&list(1_000), &list(1_000), true);
+    assert_declines(&list(5_000), &list(5_000), true);
+
+    let mut late = (0..5_000).map(Small).collect::<Vec<_>>();
+    *late.last_mut().unwrap() = Small(-1);
+    assert_declines(&list(5_000), &List(late), false);
+    let mut early = (0..5_000).map(Small).collect::<Vec<_>>();
+    early[1] = Small(-1);
+    assert_inline(&list(5_000), &List(early), false);
+
+    let wide = |count: i64| Tuple((0..count).map(Small).collect());
+    assert_inline(&wide(600), &wide(600), true);
+    assert_declines(&wide(5_000), &wide(5_000), true);
+}
+
+#[test]
+fn shared_substructure_is_bounded_not_memoized() {
+    use Shape::*;
+    assert_inline(
+        &Shared(8, Box::new(Small(1))),
+        &Shared(8, Box::new(Small(1))),
+        true,
+    );
+    assert_declines(
+        &Shared(20, Box::new(Small(1))),
+        &Shared(20, Box::new(Small(1))),
+        true,
+    );
+    assert_inline(
+        &Shared(8, Box::new(Small(1))),
+        &Shared(8, Box::new(float(1.0))),
+        false,
+    );
+}
+
+#[test]
+fn deep_pending_objects_decline_instead_of_overflowing_the_stack() {
+    use Shape::*;
+    let comb = |depth: usize| {
+        let mut term = Nil;
+        for _ in 0..depth {
+            term = Tuple(vec![Tuple(vec![Small(1)]), term]);
+        }
+        term
+    };
+    assert_inline(&comb(20), &comb(20), true);
+    let (inline, engine) = decide(&comb(300), &comb(300));
+    assert!(engine);
+    assert!(matches!(inline, None | Some(true)));
+}
+
+mod properties {
+    use super::*;
+    use proptest::collection::vec;
+
+    fn leaf() -> impl Strategy<Value = Shape> {
+        prop_oneof![
+            (-3_i64..4).prop_map(Shape::Small),
+            prop_oneof![
+                Just(0.0_f64),
+                Just(-0.0),
+                Just(1.0),
+                Just(-1.0),
+                Just(2.0),
+                Just(1.5)
+            ]
+            .prop_map(float),
+            (any::<bool>(), vec(1_u64..4, 1..3)).prop_map(|(negative, mut limbs)| {
+                limbs.push(1);
+                Shape::Big(negative, limbs)
+            }),
+            (0_u8..3).prop_map(Shape::Atom),
+            Just(Shape::Nil),
+            vec(0_u8..3, 0..70).prop_map(Shape::Bin),
+            (vec(0_u8..3, 1..4), 1_u64..8).prop_map(|(bytes, bits)| {
+                let mut bytes = bytes;
+                bytes.truncate(1);
+                let mask = !0_u8 << (8 - bits);
+                bytes[0] &= mask;
+                Shape::Bits(bytes, bits)
+            }),
+        ]
+    }
+
+    fn shape() -> impl Strategy<Value = Shape> {
+        leaf().prop_recursive(4, 40, 4, |inner| {
+            prop_oneof![
+                vec(inner.clone(), 0..4).prop_map(Shape::Tuple),
+                vec(inner.clone(), 0..4).prop_map(Shape::List),
+                vec((inner.clone(), inner), 0..3).prop_map(|pairs| {
+                    // Distinct by construction: the builder refuses a
+                    // collapsed duplicate, and `twin` still reaches the key.
+                    Shape::Map(
+                        pairs
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, (key, value))| {
+                                (Shape::Tuple(vec![Shape::Small(index as i64), key]), value)
+                            })
+                            .collect(),
+                    )
+                }),
+            ]
+        })
+    }
+
+    /// Replace the `which`-th leaf by its near twin: the value that differs
+    /// from it only in the way exact equality must notice.
+    fn twin(shape: &Shape, which: &mut usize) -> Shape {
+        let visit = |leaf: &Shape, which: &mut usize| -> Shape {
+            if *which > 0 {
+                *which -= 1;
+                return leaf.clone();
+            }
+            *which = usize::MAX;
+            match leaf {
+                Shape::Small(value) => float(*value as f64),
+                Shape::Float(bits) => match f64::from_bits(*bits) {
+                    value if value.fract() == 0.0 && value != 0.0 => Shape::Small(value as i64),
+                    _ => Shape::Float(bits ^ (1 << 63)),
+                },
+                Shape::Big(negative, limbs) => Shape::Big(!negative, limbs.clone()),
+                Shape::Atom(index) => Shape::Atom(index + 1),
+                Shape::Nil => Shape::Small(0),
+                Shape::Bin(bytes) => {
+                    let mut bytes = bytes.clone();
+                    match bytes.last_mut() {
+                        Some(last) => *last ^= 1,
+                        None => bytes.push(0),
+                    }
+                    Shape::Bin(bytes)
+                }
+                Shape::Bits(bytes, bits) => {
+                    let mut bytes = bytes.clone();
+                    bytes[0] ^= 0x80;
+                    Shape::Bits(bytes, *bits)
+                }
+                other => other.clone(),
+            }
+        };
+        match shape {
+            Shape::Tuple(items) => {
+                Shape::Tuple(items.iter().map(|item| twin(item, which)).collect())
+            }
+            Shape::List(items) => Shape::List(items.iter().map(|item| twin(item, which)).collect()),
+            Shape::Map(pairs) => Shape::Map(
+                pairs
+                    .iter()
+                    .map(|(key, value)| (twin(key, which), twin(value, which)))
+                    .collect(),
+            ),
+            Shape::Shared(depth, leaf) => Shape::Shared(*depth, Box::new(twin(leaf, which))),
+            leaf => visit(leaf, which),
+        }
+    }
+
+    fn has_map_or_big(shape: &Shape) -> bool {
+        match shape {
+            Shape::Map(_) | Shape::Big(..) => true,
+            Shape::Tuple(items) | Shape::List(items) => items.iter().any(has_map_or_big),
+            Shape::Shared(_, leaf) => has_map_or_big(leaf),
+            _ => false,
+        }
+    }
+
+    fn structurally_equal(left: &Shape, right: &Shape) -> bool {
+        match (left, right) {
+            (Shape::Small(a), Shape::Small(b)) => a == b,
+            (Shape::Float(a), Shape::Float(b)) => a == b,
+            (Shape::Atom(a), Shape::Atom(b)) => a == b,
+            (Shape::Nil, Shape::Nil) => true,
+            (Shape::Bin(a), Shape::Bin(b)) => a == b,
+            (Shape::Bits(a, x), Shape::Bits(b, y)) => a == b && x == y,
+            (Shape::Tuple(a), Shape::Tuple(b)) | (Shape::List(a), Shape::List(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| structurally_equal(a, b))
+            }
+            _ => false,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(400))]
+
+        #[test]
+        fn inline_never_disagrees_with_the_engine_on_near_equal_pairs(
+            left in shape(),
+            which in 0_usize..12,
+        ) {
+            let right = twin(&left, &mut which.clone());
+            let (inline, engine) = decide(&left, &right);
+            // These shapes are far below the work bound and stack depth.
+            prop_assert_eq!(inline, Some(engine), "{:?} vs {:?}", left, right);
+            if !has_map_or_big(&left) && !has_map_or_big(&right) {
+                prop_assert_eq!(engine, structurally_equal(&left, &right));
+            }
+        }
+
+        #[test]
+        fn inline_agrees_on_independent_pairs_and_on_identity(
+            left in shape(),
+            right in shape(),
+        ) {
+            let (inline, engine) = decide(&left, &right);
+            prop_assert_eq!(inline, Some(engine), "{:?} vs {:?}", left, right);
+            let (inline, engine) = decide(&left, &left);
+            prop_assert_eq!((inline, engine), (Some(true), true));
+        }
+    }
+}

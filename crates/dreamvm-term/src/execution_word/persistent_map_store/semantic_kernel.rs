@@ -446,3 +446,165 @@ where
     );
     semantic_equal_prepared(&mut operation)
 }
+
+/// Largest number of visited values and fields one inline exact decision may
+/// spend before it declines and the resumable engine takes over.
+///
+/// The bound is a latency policy, not a semantic limit: a decision made inline
+/// is the decision the engine would reach, and only preemption granularity
+/// differs.
+pub(in crate::execution_word) const INLINE_EXACT_WORK: usize = 4096;
+
+/// Deepest pending-task stack one inline equality may use.
+const INLINE_EQUALITY_STACK: usize = 64;
+
+/// Work spent by one inline exact decision, shared by hashing, candidate
+/// selection and comparison.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::execution_word) struct InlineWork {
+    remaining: usize,
+}
+
+impl InlineWork {
+    pub(in crate::execution_word) const fn new(limit: usize) -> Self {
+        Self { remaining: limit }
+    }
+
+    /// Spend `units`; false means the bound is exhausted.
+    pub(in crate::execution_word) fn charge(&mut self, units: usize) -> bool {
+        match self.remaining.checked_sub(units) {
+            Some(remaining) => {
+                self.remaining = remaining;
+                true
+            }
+            None => {
+                self.remaining = 0;
+                false
+            }
+        }
+    }
+}
+
+type InlinePending<LeftObject, RightObject> = (LeftObject, RightObject, SemanticEquality);
+
+enum InlineStep<LeftObject, RightObject> {
+    Equal,
+    Unequal,
+    Undecided,
+    Descend(LeftObject, RightObject),
+}
+
+fn inline_step<LeftObject, RightObject>(
+    left: SemanticValue<'_, LeftObject>,
+    right: SemanticValue<'_, RightObject>,
+    relation: SemanticEquality,
+    work: &mut InlineWork,
+) -> InlineStep<LeftObject, RightObject> {
+    if !work.charge(1) {
+        return InlineStep::Undecided;
+    }
+    match (left, right) {
+        (SemanticValue::Scalar(left), SemanticValue::Scalar(right)) => {
+            if let SemanticScalar::Binary(binary) = &left {
+                let words = usize::try_from(binary.bit_len() / 512).unwrap_or(usize::MAX);
+                if !work.charge(words) {
+                    return InlineStep::Undecided;
+                }
+            }
+            if scalar_equal_with(&left, &right, relation) {
+                InlineStep::Equal
+            } else {
+                InlineStep::Unequal
+            }
+        }
+        (SemanticValue::Object(left), SemanticValue::Object(right)) => {
+            InlineStep::Descend(left, right)
+        }
+        (SemanticValue::Scalar(_), SemanticValue::Object(_))
+        | (SemanticValue::Object(_), SemanticValue::Scalar(_)) => InlineStep::Unequal,
+    }
+}
+
+/// Decide equality of two semantic values without allocating, memoizing, or
+/// leaving the caller's immutable borrow.
+///
+/// `Ok(None)` means undecided: the work bound or the pending-object stack was
+/// exhausted. Nothing is retained, so the caller may fall back to the
+/// resumable engine. A source error is returned as is. Cycles are not
+/// detected: valid terms are acyclic and a malformed cyclic graph exhausts the
+/// bound.
+pub(in crate::execution_word) fn semantic_values_equal_bounded<Left, Right>(
+    left_source: &Left,
+    left: SemanticValue<'_, Left::Object>,
+    right_source: &Right,
+    right: SemanticValue<'_, Right::Object>,
+    relation: SemanticEquality,
+    work: &mut InlineWork,
+) -> Result<Option<bool>, PersistentMapRejection>
+where
+    Left: ExactMapKeySemanticSource,
+    Right: ExactMapKeySemanticSource,
+{
+    let mut stack: [Option<InlinePending<Left::Object, Right::Object>>; INLINE_EQUALITY_STACK] =
+        [const { None }; INLINE_EQUALITY_STACK];
+    let mut length = match inline_step(left, right, relation, work) {
+        InlineStep::Equal => return Ok(Some(true)),
+        InlineStep::Unequal => return Ok(Some(false)),
+        InlineStep::Undecided => return Ok(None),
+        InlineStep::Descend(left, right) => {
+            stack[0] = Some((left, right, relation));
+            1
+        }
+    };
+    while length > 0 {
+        length -= 1;
+        let (left_object, right_object, relation) =
+            stack[length].take().expect("live stack slots are occupied");
+        let left_header = left_source.object_header(left_object)?;
+        let right_header = right_source.object_header(right_object)?;
+        if compare_object_headers(
+            left_source,
+            left_object,
+            left_header,
+            right_source,
+            right_object,
+            right_header,
+        )? != Ordering::Equal
+        {
+            return Ok(Some(false));
+        }
+        let arity = left_header.value_count();
+        if arity != right_header.value_count() {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        if !work.charge(arity) {
+            return Ok(None);
+        }
+        for index in 0..arity {
+            let field_relation = match left_header {
+                SemanticObjectHeader::Map { pair_count, .. } if index < pair_count => {
+                    SemanticEquality::Exact
+                }
+                _ => relation,
+            };
+            match inline_step(
+                left_source.object_field_value(left_object, index)?,
+                right_source.object_field_value(right_object, index)?,
+                field_relation,
+                work,
+            ) {
+                InlineStep::Equal => {}
+                InlineStep::Unequal => return Ok(Some(false)),
+                InlineStep::Undecided => return Ok(None),
+                InlineStep::Descend(left, right) => {
+                    if length == INLINE_EQUALITY_STACK {
+                        return Ok(None);
+                    }
+                    stack[length] = Some((left, right, field_relation));
+                    length += 1;
+                }
+            }
+        }
+    }
+    Ok(Some(true))
+}

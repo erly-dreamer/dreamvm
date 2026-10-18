@@ -79,6 +79,9 @@ pub(in crate::execution_word) use semantic_kernel::SemanticEquality;
 pub(in crate::execution_word) use semantic_kernel::scalar_equal_with;
 #[cfg(test)]
 use semantic_kernel::semantic_equal_with;
+pub(in crate::execution_word) use semantic_kernel::{
+    INLINE_EXACT_WORK, InlineWork, semantic_values_equal_bounded,
+};
 
 #[cfg(test)]
 use super::BINARY_WINDOW_INLINE;

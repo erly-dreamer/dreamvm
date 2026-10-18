@@ -889,6 +889,18 @@ loses nested Fragment-map qualification.
   magnitude from the qualified literal producer. It adopts the limb storage
   into its existing bigint plan after constant-size normalization and returns
   the same source allocation on a refused step.
+- `RegionSetTermRef::exact_equal_bounded` and `exact_equal_activated_bounded`
+  decide BEAM `=:=` against a resident or activated operand inside the
+  caller's one read loan. They allocate nothing, keep no memo table, and
+  charge a fixed work budget shared by object visits, field visits and binary
+  words; a pending stack of fixed depth holds only unresolved object pairs.
+  Exhausting either bound returns `None` with nothing retained, and the caller
+  continues with the resumable comparison, which remains the only authority
+  for cycles and malformed storage. Scalars go through the one
+  `scalar_equal_with(.., Exact)` comparator. The inline-versus-engine property
+  tests generate near-equal pairs (1 against 1.0, -0.0 against 0.0, bignum sign,
+  last-bit binary and bitstring differences, flat-map keys) and the bound
+  tests pin the declining cases.
 - A bounded map-pair projection visits Flat and Hybrid maps under one owner
   borrow. It returns only copied atom, integer, small-tuple, and short binary
   fields for lexical consumers; neither resident words nor Store roots escape.
