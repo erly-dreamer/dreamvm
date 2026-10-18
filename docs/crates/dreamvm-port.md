@@ -193,8 +193,15 @@ socket after activity callbacks, preserving concurrent unrelated local fields.
 Its passive notices retain VM-scoped admission and bind the current Port owner
 before effects. Invalid complete records return EINVAL after the valid prefix;
 OTP's trailing incomplete fixed-width suffix remains ignored. Before OPEN,
-kernel records are accepted without effects. GETOPTS, NAME/PEER, GETFD, GETTYPE,
-GETSTATUS and GETSTAT reuse actual descriptor state or canonical backing.
+kernel records are accepted without effects. A successful connected TCP
+callback retains its selected buffered or physical-read trigger in that same
+operation bank. The original Home control reply waits through its existing
+backing frontier while the same bounded input lender settles the trigger.
+Buffered input reuses the native framing consumer without a descriptor read
+or fabricated EOF. Once exhaustion and the original delivery are observable
+before that reply; rejected suffixes do not author a successful trigger.
+GETOPTS, NAME/PEER, GETFD, GETTYPE, GETSTATUS and GETSTAT reuse actual
+descriptor state or canonical backing.
 GETFD returns the original opened descriptor ordinal, including across backing
 promotion, without duplicating or adopting it. Unopened or closed queries
 return EINVAL, and request bytes are ignored. TCP shutdown and UDP/TCP

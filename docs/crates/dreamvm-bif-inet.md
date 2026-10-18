@@ -2106,6 +2106,17 @@ are preserved. Native sendfile does not contribute to this ordinary queue.
 This follows OTP inet_drv.c's TCP_REQ_SHUTDOWN, tcp_shutdown_async and
 tcp_shutdown_error paths; the deferred path does not remap EPIPE to reset.
 
+Successful raw TCP SETOPTS returns its original final callback trigger to the
+Home owner. Buffered delivery and a physical input attempt remain distinct;
+the same Port operation bank retains their progress before exposing the
+control reply. Both use the original input lender and framing publication,
+including a pending active publication's buffer custody. Packet-only changes
+do not read the descriptor merely to drain complete retained frames. Passive
+to Once settles buffered delivery and budget exhaustion before its reply.
+The rejected option loop keeps its prefix but authors no successful trigger.
+This qualifies that callback boundary, not Connecting or the remaining
+FDOPEN role transitions.
+
 Raw classic option callbacks retain the original signed driver words for
 mode, delivery, active, packet, exit-on-close and send-timeout-close in
 the existing socket sources. Reader and writer policies derive boolean

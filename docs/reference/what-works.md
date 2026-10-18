@@ -182,6 +182,14 @@ OTP. Its supplied FDOPEN family and type remain visible through GETTYPE.
 An already selected active reader stays quiet while the current replacement
 is unconnected. Restoring a connected descriptor resumes that reader through
 its existing readiness selection.
+
+On connected TCP, a successful `prim_inet:setopts/2` packet change in active
+mode delivers complete frames from already buffered bytes before returning.
+Changing passive input to `once` also settles buffered input first; if it
+delivers a frame, `active` already reads back as `false` when the call returns.
+An invalid option suffix preserves its accepted prefix without running the
+successful callback's buffered-input trigger.
+
 Other descriptor-state transitions remain in the
 [linked-driver compatibility gaps](otp-parity-gaps.md).
 
