@@ -625,6 +625,7 @@ impl PreparedClassicOperationWork {
         let passive_length = receive_length.or(single_accept.map(|_| 0));
         let mut framing_pending = false;
         if let Some(length) = passive_length
+            && !input.active_publication_pending()
             && input.current_role() == TcpRole::Connected
             && input.is_passive()
         {
@@ -671,7 +672,8 @@ impl PreparedClassicOperationWork {
         }
         let event = match self.operations.tcp_input_event.take() {
             Some(ClassicTcpInputEvent::Bytes(bytes))
-                if input.current_role() == TcpRole::Connected && !input.is_passive() =>
+                if input.active_publication_pending()
+                    || (input.current_role() == TcpRole::Connected && !input.is_passive()) =>
             {
                 match input.poll_retained_bytes(&mut context, bytes) {
                     Poll::Ready(event) => Some(event),

@@ -5935,6 +5935,68 @@ mod banked_receive_tests {
         assert_eq!(input.bytes(count), b"current");
     }
     #[tokio::test]
+    async fn pending_active_publication_returns_buffer_after_passive_change() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let donor = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let socket = ClassicSocket::new(donor.as_raw_fd(), (1, 1)).unwrap();
+        let state = SocketState::new_with_role(
+            AcceptedStream::External(socket),
+            None,
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+            TcpRole::Connected,
+        )
+        .unwrap();
+        let inner = state.clone_inner();
+        let registry =
+            socket_delivery::SocketDeliveryRegistry::new(dreamvm_term::VmIdentityDomain::new());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        state.set_classic_delivery(
+            0,
+            crate::resource::ClassicActiveDelivery {
+                sender,
+                waker: registry.waker(),
+            },
+        );
+        let resource = Resource::new_unregistered(state);
+        let mut input =
+            ClassicTcpInput::prepare(resource, tokio::runtime::Handle::current()).unwrap();
+        input.admit_receive();
+        peer.write_all(b"held active bytes").unwrap();
+        let ClassicTcpInputEvent::Bytes(count) = tokio::time::timeout(
+            Duration::from_secs(3),
+            std::future::poll_fn(|cx| input.poll_input(cx)),
+        )
+        .await
+        .unwrap() else {
+            panic!("original physical read");
+        };
+        let held = inner.recv_buf.clone().lock_owned().await;
+        inner.arm_budget(ActiveMode::True);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                input.poll_retained_bytes(cx, count).is_pending(),
+            ))
+            .await
+        );
+        assert!(input.active_publication_pending());
+        inner.arm_budget(ActiveMode::Passive);
+        drop(held);
+        assert!(matches!(
+            std::future::poll_fn(|cx| { input.poll_retained_bytes(cx, count) }).await,
+            ClassicTcpInputEvent::Active { alive: true }
+        ));
+        assert!(!input.active_publication_pending());
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(&*inner.recv_buf.lock().await, b"held active bytes");
+        let result = std::future::poll_fn(|cx| input.poll_passive_result(cx, None, Some(0)))
+            .await
+            .unwrap();
+        assert!(matches!(result.io, RecvIo::Data(Ok(ref data)) if data == b"held active bytes"));
+        assert!(inner.recv_buf.lock().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn buffered_passive_completion_rechecks_current_role_and_mode() {
         use dreamvm_resources::socket_delivery::ActiveMode;
         for change_mode in [true, false] {

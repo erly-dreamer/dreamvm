@@ -181,6 +181,11 @@ impl ClassicTcpInput {
         self.poll_input_event(cx, None)
     }
 
+    /// Whether the original active publication still owns the input buffer.
+    pub fn active_publication_pending(&self) -> bool {
+        self.active_publication.is_some()
+    }
+
     /// Finish the same physical bytes after a pending buffer loan changes mode.
     /// This does not perform another descriptor attempt or select another token.
     pub fn poll_retained_bytes(
