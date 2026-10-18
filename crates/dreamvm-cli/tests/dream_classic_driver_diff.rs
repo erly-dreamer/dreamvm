@@ -609,3 +609,61 @@ main(_) ->
     );
     assert_eq!(verdict(&run_probe(SOURCE, true)), stock);
 }
+
+// Copy only this committed module: the fixture directory also contains modules
+// whose names intentionally overlap OTP's boot modules.
+fn run_descriptor_fixture(function: &str, dream: bool) -> Output {
+    let otp = otp_root().expect("pinned OTP is required for descriptor lifecycle controls");
+    let code = tempfile::tempdir().expect("descriptor fixture code directory");
+    std::fs::copy(
+        dreamvm_test_fixtures::fixture_path("classic_descriptor_lifecycle"),
+        code.path().join("classic_descriptor_lifecycle.beam"),
+    )
+    .expect("stage the original committed descriptor fixture");
+    let mut command = Command::new("timeout");
+    command.arg("30s");
+    if dream {
+        command.arg(env!("CARGO_BIN_EXE_dreamvm")).arg("erl");
+    } else {
+        command.arg(otp.join("bin/erl"));
+    }
+    command
+        .args(["-noshell", "-pa"])
+        .arg(code.path())
+        .args([
+            "-s",
+            "classic_descriptor_lifecycle",
+            function,
+            "-s",
+            "init",
+            "stop",
+        ])
+        .env("DREAM_OTP_ROOT", otp)
+        .env("DREAM_LOG", "off")
+        .env("RUST_LOG", "off")
+        .output()
+        .expect("run original descriptor lifecycle fixture")
+}
+
+#[test]
+fn linked_prim_inet_fdopen_replaces_descriptor_with_pending_readiness() {
+    let stock = verdict(&run_descriptor_fixture("replacement", false));
+    assert_eq!(
+        stock,
+        concat!(
+            "REPLACE_false={{error,timeout},{ok,<<\"new-donor\">>},true,true}\n",
+            "REPLACE_true={{ok,<<\"new-donor\">>},consumed,true,true}"
+        )
+    );
+    assert_eq!(verdict(&run_descriptor_fixture("replacement", true)), stock);
+}
+
+#[test]
+fn linked_prim_inet_ignorefd_retains_passive_receive_and_donor() {
+    let stock = verdict(&run_descriptor_fixture("ignore", false));
+    assert_eq!(
+        stock,
+        "IGNORE_PASSIVE={ok,{error,einval},{error,timeout},ok,{ok,<<\"ignored\">>},{error,einval}}"
+    );
+    assert_eq!(verdict(&run_descriptor_fixture("ignore", true)), stock);
+}

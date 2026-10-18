@@ -51,6 +51,7 @@ macro_rules! fixture_table {
 }
 
 static FIXTURES: &[(&str, &[u8])] = fixture_table![
+    "classic_descriptor_lifecycle",
     "bif0_dispatch_perf",
     // Back-to-back remote signals in one slice, for the outbound-order tests.
     // Source: sources/dist_signal_order.erl.
