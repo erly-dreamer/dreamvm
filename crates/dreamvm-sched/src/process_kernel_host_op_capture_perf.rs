@@ -1,6 +1,6 @@
-// Owning empty-drive and real bytecode controls. Four-owner effect rows run
-// one producer plus three fixed compute peers in the same VM, not four global
-// system-monitor setters that would replace one another's recipient.
+// Owning empty-drive and real bytecode/Port controls. Four-owner effect rows
+// run one producer plus three fixed compute peers in the same VM, not four
+// global system-monitor setters that would replace one another's recipient.
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -13,6 +13,7 @@ enum Work {
     Compute,
     Monitor,
     Port,
+    PortRead,
 }
 #[derive(Debug, PartialEq, Eq)]
 enum Phase {
@@ -106,6 +107,7 @@ fn activate(scheduler: &mut crate::Scheduler, name: &str) {
 fn run_fixture(
     scheduler: &mut crate::Scheduler,
     module: &str,
+    function: &str,
     count: Option<usize>,
     service_polls: &mut usize,
     diagnostic: &WorkerDiagnostic,
@@ -122,30 +124,30 @@ fn run_fixture(
         .map(|n| OwnedTerm::portable_small(n as i64).unwrap())
         .collect();
     let entry = crate::EntryPoint {
-        function: scheduler.atom_table().intern("run").unwrap(),
+        function: scheduler.atom_table().intern(function).unwrap(),
         args,
     };
     let pid = scheduler.spawn_activated_module(activated, entry, SpawnOpts::default());
     if diagnostic.enabled {
         eprintln!(
-            "diagnostic owner={} fixture={module} round={round:?} start pid={pid:?}",
+            "diagnostic owner={} fixture={module}:{function} round={round:?} start pid={pid:?}",
             diagnostic.owner
         );
     }
     let value = scheduler.run_entry(&pid).unwrap_or_else(|error| match error {
         dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
             if diagnostic.enabled {
-                eprintln!("diagnostic owner={} fixture={module} round={round:?} failed snapshot={}",
+                eprintln!("diagnostic owner={} fixture={module}:{function} round={round:?} failed snapshot={}",
                     diagnostic.owner, scheduler.render_process_snapshot());
             }
             let (class, flags, reason, stack) = exception.into_parts();
             panic!(
-                "fixture {module}:run round={round:?}: raised {class:?}, flags={flags:?}, reason={:?}, stack={:?}",
+                "fixture {module}:{function} round={round:?}: raised {class:?}, flags={flags:?}, reason={:?}, stack={:?}",
                 dreamvm_etf::owned_to_etf(reason),
                 dreamvm_etf::owned_to_etf(stack),
             );
         }
-        other => panic!("fixture {module}:run: entry fault: {other:?}"),
+        other => panic!("fixture {module}:{function}: entry fault: {other:?}"),
     });
     let result = dreamvm_etf::owned_to_etf(value).unwrap();
     if diagnostic.enabled {
@@ -176,6 +178,7 @@ fn compute(
     let result = run_fixture(
         scheduler,
         "jit_tailchain",
+        "run",
         Some(count),
         service_polls,
         diagnostic,
@@ -205,6 +208,7 @@ pub(crate) fn run_from_env() {
         "compute" => Work::Compute,
         "monitor" => Work::Monitor,
         "port" => Work::Port,
+        "port-read" => Work::PortRead,
         _ => panic!("unknown sender capture workload"),
     };
     let total: usize = read("DREAM_HOST_CAPTURE_TOTAL").parse().unwrap();
@@ -219,6 +223,10 @@ pub(crate) fn run_from_env() {
     if matches!(work, Work::Monitor | Work::Port) {
         assert!(total <= 64);
     }
+    if work == Work::PortRead {
+        assert_eq!(cpus.len(), 1, "the original Port read owns one scheduler");
+        assert!(total <= 4096, "bound the fixed real Port echo count");
+    }
     let allowed = rustix::thread::sched_getaffinity(None).unwrap();
     for (index, &cpu) in cpus.iter().enumerate() {
         assert!(cpu < rustix::thread::CpuSet::MAX_CPU && allowed.is_set(cpu));
@@ -231,7 +239,7 @@ pub(crate) fn run_from_env() {
     let mut primary = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
     if work != Work::Empty {
         activate(&mut primary, "jit_tailchain");
-        if matches!(work, Work::Monitor | Work::Port) {
+        if matches!(work, Work::Monitor | Work::Port | Work::PortRead) {
             for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
                 activate(&mut primary, name);
             }
@@ -320,27 +328,44 @@ pub(crate) fn run_from_env() {
                         compute(&mut scheduler, total / owners, &mut service_polls, &diagnostic);
                         format!("owner={index}:compute={}", total / owners)
                     }
-                    Work::Monitor | Work::Port if index != 0 => {
+                    Work::Monitor | Work::Port | Work::PortRead if index != 0 => {
                         compute(&mut scheduler, peer_total, &mut service_polls, &diagnostic);
                         format!("owner={index}:peer-compute={peer_total}")
                     }
                     Work::Monitor => {
                         for round in 0..total {
-                            assert!(matches!(run_fixture(&mut scheduler, "system_monitor_large_heap", None, &mut service_polls, &diagnostic, Some(round)),
+                            assert!(matches!(run_fixture(&mut scheduler, "system_monitor_large_heap", "run", None, &mut service_polls, &diagnostic, Some(round)),
                                 erly_etf::Term::Atom(ref atom) if atom.as_str()=="pass"));
                         }
                         format!("owner=0:monitor-receipts={total}")
                     }
                     Work::Port => {
                         for round in 0..total {
-                            let result = run_fixture(&mut scheduler, "trace_port_lifecycle", None, &mut service_polls, &diagnostic, Some(round));
+                            let result = run_fixture(&mut scheduler, "trace_port_lifecycle", "run", None, &mut service_polls, &diagnostic, Some(round));
                             assert!(matches!(&result, erly_etf::Term::Tuple(items) if items.len()==7 && items.iter().all(|item|
                                 matches!(item, erly_etf::Term::Atom(atom) if atom.as_str()=="true"))));
                         }
                         format!("owner=0:port-open-control-close-receipts={total}")
                     }
+                    Work::PortRead => {
+                        let result = run_fixture(
+                            &mut scheduler,
+                            "trace_port_lifecycle",
+                            "read_probe",
+                            Some(total),
+                            &mut service_polls,
+                            &diagnostic,
+                            None,
+                        );
+                        assert!(
+                            matches!(result, erly_etf::Term::Integer(count) if count == total as i32)
+                                || matches!(result, erly_etf::Term::SmallInteger(count) if usize::from(count) == total),
+                            "the real Port echo/trace consumer returns its exact fixed count: {result:?}"
+                        );
+                        format!("owner=0:port-read-episodes={total}")
+                    }
                 };
-                if matches!(work, Work::Monitor | Work::Port) {
+                if matches!(work, Work::Monitor | Work::Port | Work::PortRead) {
                     if index == 0 { producer_done.store(true, Ordering::Release); }
                     // Spawn placement may put the real producer's child here.
                     // Keep servicing this actual sibling after fixed compute,

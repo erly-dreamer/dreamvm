@@ -1,7 +1,7 @@
 %% Pinned-OTP future-Port default inheritance and original birth/close events.
 %% tcp_inet is an actual pinned driver, without a child executable or network I/O.
 -module(trace_port_lifecycle).
--export([run/0, start_probe/2, early_link_close/0, early_unlinked_close/0,
+-export([run/0, read_probe/1, start_probe/2, early_link_close/0, early_unlinked_close/0,
          early_priority_close/0]).
 
 run() ->
@@ -37,6 +37,27 @@ run() ->
     {Default =:= {flags, [ports]}, Flags =:= {flags, [ports]},
      Tracer =:= {tracer, Me}, Open, Closed, Cleared =:= {flags, []},
      ControlSend}.
+
+%% Repeated real pipe commands exercise port read episodes with one active
+%% SEND trace session. The output trace and owner message must retain the exact
+%% bytes and FIFO order for every echo.
+read_probe(Count) when is_integer(Count), Count >= 0 ->
+    Port = open_port({spawn_executable, "/bin/cat"}, [binary]),
+    1 = erlang:trace(Port, true, [send, {tracer, self()}]),
+    read_probe_loop(Port, Count, Count),
+    1 = erlang:trace(Port, false, [send]),
+    true = erlang:port_close(Port),
+    Count.
+
+read_probe_loop(_Port, 0, _Sequence) -> ok;
+read_probe_loop(Port, Remaining, Sequence) ->
+    Payload = <<Sequence:32/unsigned-big>>,
+    true = erlang:port_command(Port, Payload),
+    Trace = {trace, Port, send, {Port, {data, Payload}}, self()},
+    Output = {Port, {data, Payload}},
+    Trace = receive Event -> Event after 1000 -> timeout end,
+    Output = receive Event -> Event after 1000 -> timeout end,
+    read_probe_loop(Port, Remaining - 1, Sequence - 1).
 
 %% The private Home proof configures tracing before spawning this real caller.
 %% Its result remains live until the test supplies the original close request.
