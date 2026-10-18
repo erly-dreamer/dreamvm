@@ -65,25 +65,6 @@ use support::TempDir;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-/// The DREAM binary under test, invoked as the `escript` subcommand.
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 fn tempdir(tag: &str) -> TempDir {
     support::tempdir(&format!("sftp-{tag}"))
 }
@@ -294,7 +275,7 @@ fn run_probe(mut cmd: Command, script: &Path, tag: &str) -> Result<Vec<String>, 
 /// installed, so a box without `mise install` does not red the suite.
 #[test]
 fn dream_sftp_matches_otp_end_to_end() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_sftp_matches_otp_end_to_end requires mise OTP 29.0.5 (run `mise install`)"
         );
@@ -305,14 +286,18 @@ fn dream_sftp_matches_otp_end_to_end() {
 
     // OTP oracle: the exact result lines DREAM must reproduce. OTP never hits the
     // cliff, so an empty result here is a genuine failure -- unwrap it.
-    let otp_lines = run_probe(Command::new(otp_bin(&otp_root, "escript")), &probe, "otp")
-        .expect("OTP sftp oracle must produce result lines");
+    let otp_lines = run_probe(
+        Command::new(support::tool_bin(&otp_root, "escript")),
+        &probe,
+        "otp",
+    )
+    .expect("OTP sftp oracle must produce result lines");
 
     // DREAM: both the SFTP server and client in one DREAM VM over loopback,
     // consuming OTP's own ssh `.beam` from the install tree. Since the #150
     // active-mode framing fix the handshake lands deterministically on the first
     // run, so the result set is diffed directly against the OTP oracle.
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .arg("escript")
         .env("DREAM_OTP_ROOT", &otp_root)

@@ -52,7 +52,7 @@
 
 use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -77,12 +77,12 @@ const EMPTY_COOKIE_VALUE_EVAL: &str = concat!(
 
 #[test]
 fn explicit_empty_cookie_survives_inline_and_file_startup() {
-    let otp_root = mise_otp_root().expect("pinned OTP empty-cookie oracle");
+    let otp_root = support::otp_root().expect("pinned OTP empty-cookie oracle");
     let epmd_port = free_port();
     let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("private cookie EPMD");
     for (engine, (binary, prefix)) in [
         (otp_root.join("bin/erl"), &[][..]),
-        (dream_bin(), &["erl"][..]),
+        (support::dream_bin(), &["erl"][..]),
     ]
     .into_iter()
     .enumerate()
@@ -147,7 +147,7 @@ fn explicit_empty_cookie_survives_inline_and_file_startup() {
 
 #[test]
 fn explicit_empty_cookie_authenticates_only_matching_peers() {
-    let otp_root = mise_otp_root().expect("pinned OTP empty-cookie wire oracle");
+    let otp_root = support::otp_root().expect("pinned OTP empty-cookie wire oracle");
     let epmd_port = free_port();
     let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("private wire EPMD");
     let empty_short = format!("empty_peer_{}", std::process::id());
@@ -178,7 +178,7 @@ fn explicit_empty_cookie_authenticates_only_matching_peers() {
     let other_node = format!("{other_short}@{host}");
     for (engine, (binary, prefix)) in [
         (otp_root.join("bin/erl"), &[][..]),
-        (dream_bin(), &["erl"][..]),
+        (support::dream_bin(), &["erl"][..]),
     ]
     .into_iter()
     .enumerate()
@@ -261,7 +261,7 @@ fn explicit_empty_cookie_authenticates_only_matching_peers() {
 
 #[test]
 fn explicit_empty_environment_cookie_survives_launcher_startup() {
-    let otp_root = mise_otp_root().expect("pinned OTP distribution support");
+    let otp_root = support::otp_root().expect("pinned OTP distribution support");
     let epmd_port = free_port();
     let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("private environment EPMD");
     for variable in ["DREAM_COOKIE", "ERL_COOKIE"] {
@@ -277,7 +277,7 @@ fn explicit_empty_environment_cookie_survives_launcher_startup() {
             let mut command = Command::new("timeout");
             command
                 .args(["--signal=KILL", "15s"])
-                .arg(dream_bin())
+                .arg(support::dream_bin())
                 .args(["erl", "+S", "2:2", "-noshell"]);
             if named {
                 command.args(["-sname", &name]);
@@ -310,16 +310,6 @@ fn explicit_empty_environment_cookie_survives_launcher_startup() {
             );
         }
     }
-}
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.join("bin/erl").exists().then_some(root)
-}
-
-fn dream_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
 }
 
 /// The constant OTP peer: an idle `erl -sname` node holding the private cookie
@@ -430,7 +420,7 @@ enum WireArm {
 /// deadline. Dropping its handshake waiter does not cancel the auth request.
 #[test]
 fn suspended_auth_dial_times_out_then_recovers() {
-    let otp = mise_otp_root().expect("pinned OTP auth setup deadline oracle");
+    let otp = support::otp_root().expect("pinned OTP auth setup deadline oracle");
     let epmd_port = free_port();
     let _epmd = SpawnedEpmd::start(&otp, epmd_port).expect("private auth setup EPMD");
     let peer_name = format!("auth_setup_peer_{}", std::process::id());
@@ -473,7 +463,7 @@ fn suspended_auth_dial_times_out_then_recovers() {
         let mut command = Command::new("timeout");
         command.arg("30s");
         if dream {
-            command.arg(dream_bin()).arg("erl");
+            command.arg(support::dream_bin()).arg("erl");
         } else {
             command.arg(otp.join("bin/erl"));
         }
@@ -528,7 +518,7 @@ enum InboundCookieChange {
 }
 
 fn inbound_cookie_changes_match_otp(arm: InboundCookieChange) {
-    let otp_root = mise_otp_root().expect("pinned OTP inbound-cookie oracle");
+    let otp_root = support::otp_root().expect("pinned OTP inbound-cookie oracle");
     let epmd_port = free_port();
     let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("private inbound EPMD");
     let host = Command::new("timeout")
@@ -564,7 +554,7 @@ fn inbound_cookie_changes_match_otp(arm: InboundCookieChange) {
     let mut transcripts = Vec::new();
     for (engine, (binary, prefix)) in [
         (otp_root.join("bin/erl"), &[][..]),
-        (dream_bin(), &["erl"][..]),
+        (support::dream_bin(), &["erl"][..]),
     ]
     .into_iter()
     .enumerate()
@@ -730,7 +720,7 @@ fn both_engines(
             .stderr(Stdio::null()),
     );
     let dream = stdout_of(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("DREAM_OTP_ROOT", otp_root)
             .env("RUST_LOG", "off")
@@ -756,7 +746,7 @@ struct Eval {
 
 #[test]
 fn set_cookie_on_a_distributed_node_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };

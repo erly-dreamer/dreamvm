@@ -61,22 +61,6 @@ fn compact_term(output: &str) -> String {
         .collect()
 }
 
-fn canonical_otp() -> Option<OtpInstallation> {
-    let otp = match OtpInstallation::discover() {
-        Ok(otp) => otp,
-        Err(error) if error.is_absent() => {
-            eprintln!("SKIP: system-task liveness differential requires pinned OTP: {error}");
-            return None;
-        }
-        Err(error) => panic!("pinned OTP discovery failed: {error}"),
-    };
-    otp.require_pinned_version()
-        .expect("system-task liveness oracle must use the workspace OTP pin");
-    otp.require_canonical_beam()
-        .expect("system-task liveness oracle must be C BEAM");
-    Some(otp)
-}
-
 fn otp_command(otp: &OtpInstallation, fixture_dir: &Path) -> Command {
     let mut command = Command::new(otp.executable("erl").expect("pinned erl"));
     command
@@ -103,7 +87,7 @@ fn dream_command(otp: &OtpInstallation, fixture: &Path) -> Command {
 
 #[test]
 fn public_system_tasks_complete_for_every_visible_process() {
-    let Some(otp) = canonical_otp() else {
+    let Some(otp) = support::canonical_otp() else {
         return;
     };
     let fixture = dreamvm_test_fixtures::fixture_path("system_task_liveness");

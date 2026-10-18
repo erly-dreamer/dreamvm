@@ -59,23 +59,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
+mod support;
 
 /// The flawed probe modules. Each is `(filename, source)`. They are compiled with
 /// the pinned OTP `erlc` (with `+debug_info`, which xref requires) so the only
@@ -252,7 +236,7 @@ fn otp_compile_all(otp_root: &Path, dir: &Path) -> &'static str {
         .collect();
     sources.push(dir.join("xref_battery.erl"));
 
-    let status = Command::new(otp_bin(otp_root, "erlc"))
+    let status = Command::new(support::tool_bin(otp_root, "erlc"))
         .arg("+debug_info")
         .args(&sources)
         .current_dir(dir)
@@ -324,7 +308,7 @@ fn run_escript(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path)
 /// variable assignment), and the `{builtins, true}` BIF-edge handling.
 #[test]
 fn dream_xref_live_analysis_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_xref_live_analysis_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -336,7 +320,12 @@ fn dream_xref_live_analysis_matches_otp() {
 
     // Sanity gate: OTP 29.0.5 must run the whole battery and emit a non-trivial
     // set of result lines. An empty / short result means the driver broke.
-    let otp_lines = run_escript(&otp_bin(&otp_root, "escript"), &[], &runner, &otp_root);
+    let otp_lines = run_escript(
+        &support::tool_bin(&otp_root, "escript"),
+        &[],
+        &runner,
+        &otp_root,
+    );
     assert!(
         otp_lines.len() >= 40,
         "sanity: OTP 29.0.5 xref battery emitted too few lines ({}); the driver \
@@ -346,7 +335,7 @@ fn dream_xref_live_analysis_matches_otp() {
     );
 
     // The contract: DREAM matches OTP line-for-line across the whole battery.
-    let dream_lines = run_escript(&dream_bin(), &["escript"], &runner, &otp_root);
+    let dream_lines = run_escript(&support::dream_bin(), &["escript"], &runner, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM xref result diverged from OTP 29.0.5 (a divergence routes into the \

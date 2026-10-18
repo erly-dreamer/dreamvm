@@ -24,28 +24,10 @@ mod support;
 
 use support::{TempFile, executable_tempfile, tempfile};
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
-
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// A self-signed `localhost` / `127.0.0.1` leaf cert + key in temporary PEM
 /// files. The client connects
@@ -155,13 +137,13 @@ fn result_line<'a>(stdout: &'a str, label: &str) -> Option<&'a str> {
 /// Run `script` (with `cert`/`key` as ARGV) under both OTP `escript` and
 /// `dreamvm escript`, returning `(otp_stdout, dream_stdout)`.
 fn run_both(otp_root: &Path, script: &Path, cert: &Path, key: &Path) -> (String, String) {
-    let otp_out = Command::new(otp_bin(otp_root, "escript"))
+    let otp_out = Command::new(support::tool_bin(otp_root, "escript"))
         .arg(script)
         .arg(cert)
         .arg(key)
         .output()
         .expect("spawn OTP escript");
-    let dream_out = Command::new(dream_bin())
+    let dream_out = Command::new(support::dream_bin())
         .arg("escript")
         .arg(script)
         .arg(cert)
@@ -184,7 +166,7 @@ fn run_both(otp_root: &Path, script: &Path, cert: &Path, key: &Path) -> (String,
 #[test]
 #[ignore = "OTP-oracle subprocess + TLS handshake timing; run via `cargo test -- --ignored`"]
 fn ssl_accept_explicit_active_delivers_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: ssl_accept_explicit_active_* requires mise OTP 29.0.5");
         return;
     };
@@ -220,7 +202,7 @@ fn ssl_accept_explicit_active_delivers_like_otp() {
 #[test]
 #[ignore = "OTP-oracle subprocess + TLS handshake timing; run via `cargo test -- --ignored`"]
 fn ssl_accept_default_active_delivers_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: ssl_accept_default_active_* requires mise OTP 29.0.5");
         return;
     };
@@ -252,7 +234,7 @@ fn ssl_accept_default_active_delivers_like_otp() {
 #[test]
 #[ignore = "OTP-oracle subprocess + TLS handshake timing; run via `cargo test -- --ignored`"]
 fn ssl_recv_on_active_socket_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: ssl_recv_on_active_* requires mise OTP 29.0.5");
         return;
     };

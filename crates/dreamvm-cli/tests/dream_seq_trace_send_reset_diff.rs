@@ -43,27 +43,9 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use support::{TempFile, executable_tempfile};
-
-/// The `mise`-pinned OTP install root. `None` when not installed.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-/// The DREAM binary under test, invoked as the `escript` subcommand.
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// The probe body (an escript `main/1`). Every worker reports its active token's
 /// `label` component (or `none`) so preserve / reset / install are distinct.
@@ -164,7 +146,7 @@ fn probe_lines(stdout: &str) -> String {
 }
 
 fn run_otp(otp_root: &Path, script: &Path) -> String {
-    let out = Command::new(otp_bin(otp_root, "escript"))
+    let out = Command::new(support::tool_bin(otp_root, "escript"))
         .arg(script)
         .output()
         .expect("spawn OTP escript");
@@ -172,7 +154,7 @@ fn run_otp(otp_root: &Path, script: &Path) -> String {
 }
 
 fn run_dream(otp_root: &Path, script: &Path) -> String {
-    let out = Command::new(dream_bin())
+    let out = Command::new(support::dream_bin())
         .arg("escript")
         .arg(script)
         .env("DREAM_OTP_ROOT", otp_root)
@@ -185,7 +167,7 @@ fn run_dream(otp_root: &Path, script: &Path) -> String {
 /// The send / monitor-DOWN token battery: DREAM's stdout must equal OTP-29's.
 #[test]
 fn dream_seq_trace_send_reset_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_seq_trace_send_reset requires mise OTP 29.0.5");
         return;
     };

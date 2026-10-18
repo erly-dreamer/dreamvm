@@ -75,22 +75,6 @@ fn compact_term(output: &str) -> String {
         .collect()
 }
 
-fn canonical_otp() -> Option<OtpInstallation> {
-    let otp = match OtpInstallation::discover() {
-        Ok(otp) => otp,
-        Err(error) if error.is_absent() => {
-            eprintln!("SKIP: self-node differential requires pinned OTP: {error}");
-            return None;
-        }
-        Err(error) => panic!("pinned OTP discovery failed: {error}"),
-    };
-    otp.require_pinned_version()
-        .expect("self-node oracle must use the workspace OTP pin");
-    otp.require_canonical_beam()
-        .expect("self-node oracle must be C BEAM");
-    Some(otp)
-}
-
 fn otp_command(
     otp: &OtpInstallation,
     epmd_port: u16,
@@ -154,7 +138,7 @@ fn assert_run(run: &Run, engine: &str, function: &str, expected: &str) {
 }
 
 fn assert_case(function: &str, expected: &str, otp_name: &str, dream_name: &str) {
-    let Some(otp) = canonical_otp() else {
+    let Some(otp) = support::canonical_otp() else {
         return;
     };
     let (epmd, epmd_port) = SpawnedEpmd::start_on_free_port(&otp, 5)

@@ -33,13 +33,6 @@ fn otp_erl(otp_root: &Path) -> PathBuf {
     otp_root.join("bin").join("erl")
 }
 
-/// The DREAM binary under test, invoked as the `erl` subcommand.
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 const WARN_PROBE: &str = "io:format(\"~p~n\", [error_logger:warning_map()]), halt(0).";
 
 /// Trimmed stdout of OTP `erl [+W <mode>] -noshell -eval <WARN_PROBE>`.
@@ -59,7 +52,7 @@ fn run_otp(otp_root: &Path, w_mode: Option<&str>) -> String {
 
 /// Trimmed stdout of `dreamvm erl [+W <mode>] -noshell -eval <WARN_PROBE>`.
 fn run_dream(otp_root: &Path, w_mode: Option<&str>) -> String {
-    let mut cmd = Command::new(dream_bin());
+    let mut cmd = Command::new(support::dream_bin());
     cmd.arg("erl");
     if let Some(m) = w_mode {
         cmd.arg("+W").arg(m);

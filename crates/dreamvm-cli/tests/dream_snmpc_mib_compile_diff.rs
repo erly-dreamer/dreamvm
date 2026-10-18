@@ -32,22 +32,6 @@ use support::TempDir;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 /// `lib/snmp-*` (versioned) directory in the pinned tree.
 fn snmp_app_dir(otp_root: &Path) -> Option<PathBuf> {
     let lib = otp_root.join("lib");
@@ -94,7 +78,7 @@ struct Run {
 }
 
 fn run_otp(otp_root: &Path, script: &Path, args: &[&str]) -> Run {
-    let out = Command::new(otp_bin(otp_root, "escript"))
+    let out = Command::new(support::tool_bin(otp_root, "escript"))
         .arg(script)
         .args(args)
         .output()
@@ -106,7 +90,7 @@ fn run_otp(otp_root: &Path, script: &Path, args: &[&str]) -> Run {
 }
 
 fn run_dream(otp_root: &Path, script: &Path, args: &[&str]) -> Run {
-    let out = Command::new(dream_bin())
+    let out = Command::new(support::dream_bin())
         .arg("escript")
         .arg(script)
         .args(args)
@@ -125,7 +109,7 @@ fn run_dream(otp_root: &Path, script: &Path, args: &[&str]) -> Run {
 /// compile pipeline (leex tokenizer + yecc grammar + MIB serializer) matches.
 #[test]
 fn dream_snmpc_compiles_framework_mib_byte_identical_to_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_snmpc_compiles_framework_mib_byte_identical_to_otp requires mise OTP 29.0.5"
         );

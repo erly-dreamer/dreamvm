@@ -25,25 +25,8 @@ mod support;
 
 use support::{TempFile, executable_tempfile};
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-
-/// The `mise`-pinned OTP install root. `None` when not installed.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// A loopback `socket:*` TCP round-trip with accepted-child receive-buffer
 /// inheritance. The kernel completes the handshake into the listen backlog,
@@ -1963,7 +1946,7 @@ fn line_starting<'a>(stdout: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 fn dream_line(script: &Path, prefix: &str) -> Option<String> {
-    let out = Command::new(dream_bin())
+    let out = Command::new(support::dream_bin())
         .arg("escript")
         .arg(script)
         .env("RUST_LOG", "off")
@@ -1983,7 +1966,7 @@ fn dream_line(script: &Path, prefix: &str) -> Option<String> {
 }
 
 fn otp_line(otp_root: &Path, script: &Path, prefix: &str) -> Option<String> {
-    let out = Command::new(otp_bin(otp_root, "escript"))
+    let out = Command::new(support::tool_bin(otp_root, "escript"))
         .arg(script)
         .output()
         .expect("spawn OTP escript");
@@ -1996,7 +1979,7 @@ fn otp_line(otp_root: &Path, script: &Path, prefix: &str) -> Option<String> {
 /// OTP 29.0.5.
 #[test]
 fn dream_socket_module_tcp_roundtrip_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2022,7 +2005,7 @@ fn dream_socket_module_tcp_roundtrip_matches_otp() {
 /// OTP host.
 #[test]
 fn dream_socket_local_stream_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2057,7 +2040,7 @@ fn dream_socket_local_stream_matches_otp() {
 /// datagram and report the source address identically on DREAM and OTP 29.0.5.
 #[test]
 fn dream_socket_module_udp_roundtrip_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2082,7 +2065,7 @@ fn dream_socket_module_udp_roundtrip_matches_otp() {
 /// reusable for replies while the esock state lists retain OTP's native shape.
 #[test]
 fn dream_socket_unbound_sendto_implicitly_binds_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2107,7 +2090,7 @@ fn dream_socket_unbound_sendto_implicitly_binds_like_otp() {
 /// for nowait, explicit-handle, poll, deadline, and blocking entry modes.
 #[test]
 fn dream_socket_sendto_modes_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2132,7 +2115,7 @@ fn dream_socket_sendto_modes_match_otp() {
 /// handle mode, including cancellation after readiness reached native ingress.
 #[test]
 fn dream_socket_accept_modes_and_cancellation_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2157,7 +2140,7 @@ fn dream_socket_accept_modes_and_cancellation_match_otp() {
 /// OTP's Unix select lifecycle without leaving stale notifications or state.
 #[test]
 fn dream_socket_connect_modes_and_cancellation_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2182,7 +2165,7 @@ fn dream_socket_connect_modes_and_cancellation_match_otp() {
 /// mode, including cancellation after readiness has raced into the mailbox.
 #[test]
 fn dream_socket_recvfrom_modes_and_cancellation_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2208,7 +2191,7 @@ fn dream_socket_recvfrom_modes_and_cancellation_match_otp() {
 /// notification has raced into the mailbox.
 #[test]
 fn dream_socket_recv_modes_and_cancellation_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2234,7 +2217,7 @@ fn dream_socket_recv_modes_and_cancellation_match_otp() {
 /// contracts without parking a scheduler thread.
 #[test]
 fn dream_socket_send_modes_and_cancellation_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2261,7 +2244,7 @@ fn dream_socket_send_modes_and_cancellation_match_otp() {
 /// select message or scheduler-blocking wait is involved.
 #[test]
 fn dream_socket_shutdown_directions_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2287,7 +2270,7 @@ fn dream_socket_shutdown_directions_match_otp() {
 /// requested socket backend.
 #[test]
 fn dream_gen_tcp_inet_backend_socket_roundtrip_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2309,7 +2292,7 @@ fn dream_gen_tcp_inet_backend_socket_roundtrip_matches_otp() {
 
 #[test]
 fn dream_gen_tcp_backend_selection_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2332,7 +2315,7 @@ fn dream_gen_tcp_backend_selection_matches_otp() {
 /// protocol for the type.
 #[test]
 fn dream_socket_open_matrix_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2361,7 +2344,7 @@ fn dream_socket_open_matrix_matches_otp() {
 /// public map form, listener inheritance, validation, and closed descriptors.
 #[test]
 fn dream_socket_host_options_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2393,7 +2376,7 @@ fn dream_socket_host_options_match_otp() {
 /// capability, and preserve OTP's validation and readback behavior.
 #[test]
 fn dream_socket_packet_lifetime_options_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2426,7 +2409,7 @@ fn dream_socket_packet_lifetime_options_match_otp() {
 /// report the live host value, and retain it across other option writes.
 #[test]
 fn dream_socket_traffic_class_options_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2461,7 +2444,7 @@ fn dream_socket_traffic_class_options_match_otp() {
 /// set-only readback shapes.
 #[test]
 fn dream_socket_ipv6_modern_options_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2505,7 +2488,7 @@ fn dream_socket_ipv6_modern_options_match_otp() {
 /// message-map, `ctrl`-list, and `addr`/`flags` shapes to pinned OTP 29.0.5.
 #[test]
 fn dream_socket_ipv6_recvmsg_ancillary_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2549,7 +2532,7 @@ fn dream_socket_ipv6_recvmsg_ancillary_matches_otp() {
 /// validation shapes, against pinned OTP 29.0.5.
 #[test]
 fn dream_socket_ipv6_sendmsg_ancillary_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2591,7 +2574,7 @@ fn dream_socket_ipv6_sendmsg_ancillary_matches_otp() {
 /// truncation to pinned OTP 29.0.5.
 #[test]
 fn dream_socket_recvmmsg_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2630,7 +2613,7 @@ fn dream_socket_recvmmsg_matches_otp() {
 /// accept as the pinned OTP implementation.
 #[test]
 fn dream_socket_listener_topology_options_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2678,7 +2661,7 @@ fn dream_socket_listener_topology_options_match_otp() {
 /// stable map shape and values as the pinned OTP host.
 #[test]
 fn dream_socket_info_tracks_live_state_and_io_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2703,7 +2686,7 @@ fn dream_socket_info_tracks_live_state_and_io_like_otp() {
 /// retaining closed handles or changing counts merely because I/O occurred.
 #[test]
 fn dream_socket_global_info_tracks_live_descriptors_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -2767,7 +2750,7 @@ fn dream_socket_global_info_tracks_live_descriptors_like_otp() {
 /// that the host merely parses or ignores must not be advertised as usable.
 #[test]
 fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -3011,7 +2994,7 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
 /// cleanup retain the public `socket` module's semantics.
 #[test]
 fn dream_socket_registry_filters_and_monitors_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -3036,7 +3019,7 @@ fn dream_socket_registry_filters_and_monitors_match_otp() {
 /// truthful when OTP tracing and namespace switching are unavailable.
 #[test]
 fn dream_net_info_reports_native_capabilities_like_otp() {
-    let otp = mise_otp_root().expect("pinned OTP is required for net metadata");
+    let otp = support::otp_root().expect("pinned OTP is required for net metadata");
     let script = write_probe(
         "dream-net-info",
         r#"#!/usr/bin/env escript
@@ -3052,9 +3035,9 @@ main(_) ->
         let mut command = Command::new("timeout");
         command.arg("30s");
         if dream {
-            command.arg(dream_bin()).arg("escript");
+            command.arg(support::dream_bin()).arg("escript");
         } else {
-            command.arg(otp_bin(&otp, "escript"));
+            command.arg(support::tool_bin(&otp, "escript"));
         }
         let output = command
             .arg(&*script)

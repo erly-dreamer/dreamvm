@@ -65,22 +65,6 @@ fn compact_term(output: &str) -> String {
         .collect()
 }
 
-fn canonical_otp() -> Option<OtpInstallation> {
-    let otp = match OtpInstallation::discover() {
-        Ok(otp) => otp,
-        Err(error) if error.is_absent() => {
-            eprintln!("SKIP: parked-receive suspension differential requires pinned OTP: {error}");
-            return None;
-        }
-        Err(error) => panic!("pinned OTP discovery failed: {error}"),
-    };
-    otp.require_pinned_version()
-        .expect("parked-receive suspension oracle must use the workspace OTP pin");
-    otp.require_canonical_beam()
-        .expect("parked-receive suspension oracle must be C BEAM");
-    Some(otp)
-}
-
 fn otp_command(
     otp: &OtpInstallation,
     fixture_dir: &Path,
@@ -142,7 +126,7 @@ fn assert_run(run: &Run, engine: &str, expected: &str) {
 
 #[test]
 fn parked_receive_suspend_matches_canonical_otp() {
-    let Some(otp) = canonical_otp() else {
+    let Some(otp) = support::canonical_otp() else {
         return;
     };
     let fixture = dreamvm_test_fixtures::fixture_path("waiting_suspend");
@@ -165,7 +149,7 @@ fn parked_receive_suspend_matches_canonical_otp() {
 
 #[test]
 fn suspended_recipient_timer_refs_match_canonical_otp() {
-    let Some(otp) = canonical_otp() else {
+    let Some(otp) = support::canonical_otp() else {
         return;
     };
     let fixture = dreamvm_test_fixtures::fixture_path("waiting_suspend");
@@ -185,7 +169,7 @@ fn suspended_recipient_timer_refs_match_canonical_otp() {
 
 #[test]
 fn suspended_receive_remaining_duration_matches_canonical_otp() {
-    let Some(otp) = canonical_otp() else {
+    let Some(otp) = support::canonical_otp() else {
         return;
     };
     let fixture = dreamvm_test_fixtures::fixture_path("waiting_suspend");
@@ -211,7 +195,7 @@ fn suspended_receive_remaining_duration_matches_canonical_otp() {
 
 #[test]
 fn moved_recipient_timer_refs_match_canonical_otp() {
-    let Some(otp) = canonical_otp() else {
+    let Some(otp) = support::canonical_otp() else {
         return;
     };
     let fixture = dreamvm_test_fixtures::fixture_path("waiting_suspend");

@@ -25,29 +25,11 @@
 //! passes; after the fix both fold OTP's crc.
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 mod support;
-
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// The streaming module. `run/1` spawns a `gen_tcp:recv` server and a
 /// pipelining client, folds a running crc32 over `Count` 64-byte `{packet, 4}`
@@ -97,7 +79,7 @@ fn compile_stream_module(otp_root: &Path, tag: &str) -> support::TempDir {
     let mut f = std::fs::File::create(&src).expect("write evalwedge.erl");
     f.write_all(STREAM_MODULE_SRC.as_bytes())
         .expect("write src");
-    let status = Command::new(otp_bin(otp_root, "erlc"))
+    let status = Command::new(support::tool_bin(otp_root, "erlc"))
         .arg("-o")
         .arg(&dir)
         .arg(&src)
@@ -188,7 +170,7 @@ fn escript_cmd(
 #[test]
 #[ignore = "OTP-oracle subprocess + timing-sensitive; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_eval_path_stream_matches_otp_both_front_doors() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_eval_path_stream requires mise OTP 29.0.5");
         return;
     };
@@ -202,7 +184,13 @@ fn dream_eval_path_stream_matches_otp_both_front_doors() {
 
     // Sanity gate: OTP 29.0.5 clears the stream through both front doors.
     let otp_eval = run_guarded(
-        eval_cmd(&otp_bin(&otp_root, "erl"), &[], &ebin, COUNT, &otp_root),
+        eval_cmd(
+            &support::tool_bin(&otp_root, "erl"),
+            &[],
+            &ebin,
+            COUNT,
+            &otp_root,
+        ),
         guard,
     );
     assert!(
@@ -210,8 +198,13 @@ fn dream_eval_path_stream_matches_otp_both_front_doors() {
         "sanity: OTP 29.0.5 -eval did not complete the stream (got {otp_eval:?}); \
          the guard is too tight for the oracle itself"
     );
-    let (otp_escript_cmd, _otp_script) =
-        escript_cmd(&otp_bin(&otp_root, "escript"), &[], &ebin, COUNT, &otp_root);
+    let (otp_escript_cmd, _otp_script) = escript_cmd(
+        &support::tool_bin(&otp_root, "escript"),
+        &[],
+        &ebin,
+        COUNT,
+        &otp_root,
+    );
     let otp_escript = run_guarded(otp_escript_cmd, guard);
     assert_eq!(
         otp_escript, otp_eval,
@@ -221,14 +214,14 @@ fn dream_eval_path_stream_matches_otp_both_front_doors() {
     // The contract: DREAM matches OTP through BOTH front doors. Under the wedge
     // the `-eval` leg returns TIMEOUT here while the escript leg passes.
     let (dream_escript_cmd, _dream_script) =
-        escript_cmd(&dream_bin(), &["escript"], &ebin, COUNT, &otp_root);
+        escript_cmd(&support::dream_bin(), &["escript"], &ebin, COUNT, &otp_root);
     let dream_escript = run_guarded(dream_escript_cmd, guard);
     assert_eq!(
         dream_escript, otp_escript,
         "DREAM escript front door diverged from OTP 29.0.5"
     );
     let dream_eval = run_guarded(
-        eval_cmd(&dream_bin(), &["erl"], &ebin, COUNT, &otp_root),
+        eval_cmd(&support::dream_bin(), &["erl"], &ebin, COUNT, &otp_root),
         guard,
     );
     assert_eq!(

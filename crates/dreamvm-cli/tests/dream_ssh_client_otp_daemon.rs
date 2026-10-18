@@ -105,25 +105,6 @@ use support::TempDir;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-/// The DREAM binary under test, invoked as the `escript` subcommand.
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 fn tempdir(tag: &str) -> TempDir {
     support::tempdir(&format!("ssh-{tag}"))
 }
@@ -214,7 +195,7 @@ impl OtpDaemon {
         let script = work.join("daemon.escript");
         std::fs::write(&script, DAEMON_ESCRIPT).expect("write daemon escript");
 
-        let child = Command::new(otp_bin(otp_root, "escript"))
+        let child = Command::new(support::tool_bin(otp_root, "escript"))
             .arg(&script)
             .arg(&sys_dir)
             .arg(&user_dir)
@@ -260,7 +241,7 @@ impl Drop for OtpDaemon {
 
 /// Run the client probe under OTP's own `escript` (the baseline client).
 fn run_otp_client(otp_root: &Path, script: &Path, port: u16, user_dir: &Path) -> (String, i32) {
-    let out = Command::new(otp_bin(otp_root, "escript"))
+    let out = Command::new(support::tool_bin(otp_root, "escript"))
         .arg(script)
         .arg(port.to_string())
         .arg(user_dir)
@@ -275,7 +256,7 @@ fn run_otp_client(otp_root: &Path, script: &Path, port: u16, user_dir: &Path) ->
 /// Run the client probe under `dreamvm escript` (the DREAM ssh client, consuming
 /// OTP's ssh `.beam` from the install tree).
 fn run_dream_client(otp_root: &Path, script: &Path, port: u16, user_dir: &Path) -> (String, i32) {
-    let out = Command::new(dream_bin())
+    let out = Command::new(support::dream_bin())
         .arg("escript")
         .arg(script)
         .arg(port.to_string())
@@ -304,7 +285,7 @@ fn write_client_probe() -> (TempDir, PathBuf) {
 /// deterministic -- both ends are C BEAM.
 #[test]
 fn baseline_otp_client_matches() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: baseline_otp_client_matches requires mise OTP 29.0.5 (run `mise install`)"
         );
@@ -351,7 +332,7 @@ main(_) ->
 /// Self-skips cleanly when the mise-pinned OTP 29.0.5 is absent.
 #[test]
 fn dream_ssh_client_offers_pq_hybrid_kex() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_ssh_client_offers_pq_hybrid_kex requires mise OTP 29.0.5 \
              (run `mise install`)"
@@ -363,7 +344,7 @@ fn dream_ssh_client_offers_pq_hybrid_kex() {
     let script = dir.join("offer.escript");
     std::fs::write(&script, OFFER_ESCRIPT).expect("write offer escript");
 
-    let out = Command::new(dream_bin())
+    let out = Command::new(support::dream_bin())
         .arg("escript")
         .arg(&script)
         .env("DREAM_OTP_ROOT", &otp_root)
@@ -431,7 +412,7 @@ fn dream_ssh_client_offers_pq_hybrid_kex() {
 /// installed, so a box without `mise install` does not red the suite.
 #[test]
 fn dream_ssh_client_handshakes_against_otp_daemon() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_ssh_client_handshakes_against_otp_daemon requires mise OTP 29.0.5 \
              (run `mise install`)"

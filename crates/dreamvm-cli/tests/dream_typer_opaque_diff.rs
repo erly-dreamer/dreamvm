@@ -48,24 +48,6 @@ use support::TempDir;
 
 use std::process::Command;
 
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 /// A labelled scratch directory removed when its test leaves scope.
 fn fresh_dir(tag: &str) -> TempDir {
     support::tempdir(tag)
@@ -76,7 +58,7 @@ fn fresh_dir(tag: &str) -> TempDir {
 fn otp_compile(otp_root: &Path, dir: &Path, name: &str, src: &str) -> PathBuf {
     let erl = dir.join(format!("{name}.erl"));
     std::fs::write(&erl, src).expect("write .erl source");
-    let status = Command::new(otp_bin(otp_root, "erlc"))
+    let status = Command::new(support::tool_bin(otp_root, "erlc"))
         .arg("+debug_info")
         .arg(&erl)
         .current_dir(dir)
@@ -92,7 +74,7 @@ fn otp_compile(otp_root: &Path, dir: &Path, name: &str, src: &str) -> PathBuf {
 /// matches. `--build_plt` over a bare module emits no kernel/stdlib coverage, so
 /// it exits with a warnings code; the PLT is still written.
 fn build_tiny_plt(otp_root: &Path, dir: &Path, plt: &Path, beams: &[&Path]) {
-    let mut cmd = Command::new(otp_bin(otp_root, "dialyzer"));
+    let mut cmd = Command::new(support::tool_bin(otp_root, "dialyzer"));
     cmd.args(["--build_plt", "--output_plt"]).arg(plt);
     for b in beams {
         cmd.arg(b);
@@ -131,7 +113,7 @@ pick([]) -> empty.\n";
 /// `erlang:get_module_info`.
 #[test]
 fn dream_typer_specs_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_typer_specs_match_otp requires mise OTP 29.0.5");
         return;
     };
@@ -144,9 +126,15 @@ fn dream_typer_specs_match_otp() {
     let tp_src = dir.join("tp.erl");
 
     // Oracle: OTP typer.
-    let otp_out = run_typer(&otp_bin(&otp_root, "typer"), &[], &plt, &tp_src, &otp_root);
+    let otp_out = run_typer(
+        &support::tool_bin(&otp_root, "typer"),
+        &[],
+        &plt,
+        &tp_src,
+        &otp_root,
+    );
     // DREAM typer (the `typer` subcommand).
-    let dream_out = run_typer(&dream_bin(), &["typer"], &plt, &tp_src, &otp_root);
+    let dream_out = run_typer(&support::dream_bin(), &["typer"], &plt, &tp_src, &otp_root);
     let _ = std::fs::remove_dir_all(&dir);
 
     // Sanity: the oracle inferred the specs we expect (a baseline shift fails
@@ -236,7 +224,7 @@ main([Dir, Plt]) ->
 /// `re:run` iolist wrap path and the opaque-type rendering end to end.
 #[test]
 fn dream_opaque_format_warning_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_opaque_format_warning_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -253,14 +241,21 @@ fn dream_opaque_format_warning_matches_otp() {
     std::fs::write(&driver, FORMAT_DRIVER).expect("write format driver");
 
     let otp_out = run_format_driver(
-        &otp_bin(&otp_root, "escript"),
+        &support::tool_bin(&otp_root, "escript"),
         &[],
         &driver,
         &dir,
         &plt,
         &otp_root,
     );
-    let dream_out = run_format_driver(&dream_bin(), &["escript"], &driver, &dir, &plt, &otp_root);
+    let dream_out = run_format_driver(
+        &support::dream_bin(),
+        &["escript"],
+        &driver,
+        &dir,
+        &plt,
+        &otp_root,
+    );
     let _ = std::fs::remove_dir_all(&dir);
 
     // Sanity: the oracle rendered the opaque type and the contract discrepancy.

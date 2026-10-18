@@ -27,19 +27,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn dream_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
+mod support;
 
 /// Run a command and return trimmed stdout. Ignores exit code.
 fn stdout_of(cmd: &mut Command) -> String {
@@ -53,13 +41,13 @@ const LONGNAMES_EVAL: &str = "io:format(\"~p~n\",[net_kernel:longnames()]),halt(
 const TICKTIME_EVAL: &str = "Poll=fun Loop(0)->case net_kernel:get_net_ticktime() of 20->20; Other->erlang:error({ticktime_transition_timeout,Other}) end; Loop(N)->case net_kernel:get_net_ticktime() of 20->20; {ongoing_change_to,20}->receive after 10->Loop(N-1) end; Other->erlang:error({unexpected_ticktime,Other}) end end,io:format(\"~p~n\",[{net_kernel:get_net_ticktime(),net_kernel:set_net_ticktime(20,0),Poll(200)}]),halt().";
 
 fn assert_longnames_matches_otp(otp_root: &Path, name_args: &[&str], expected: &str) {
-    let mut otp = Command::new(otp_bin(otp_root, "erl"));
+    let mut otp = Command::new(support::tool_bin(otp_root, "erl"));
     otp.args(name_args)
         .args(["-noshell", "-eval", LONGNAMES_EVAL])
         .stderr(Stdio::null());
     let otp_out = stdout_of(&mut otp);
 
-    let mut dream = Command::new(dream_bin());
+    let mut dream = Command::new(support::dream_bin());
     dream
         .arg("erl")
         .args(name_args)
@@ -74,7 +62,7 @@ fn assert_longnames_matches_otp(otp_root: &Path, name_args: &[&str], expected: &
 
 #[test]
 fn net_kernel_longnames_matches_otp_for_long_short_and_unnamed_nodes() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -86,17 +74,17 @@ fn net_kernel_longnames_matches_otp_for_long_short_and_unnamed_nodes() {
 
 #[test]
 fn net_kernel_live_ticktime_change_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
 
-    let mut otp = Command::new(otp_bin(&otp_root, "erl"));
+    let mut otp = Command::new(support::tool_bin(&otp_root, "erl"));
     otp.args(["-sname", "dreamtickotp", "-noshell", "-eval", TICKTIME_EVAL])
         .stderr(Stdio::null());
     let otp_out = stdout_of(&mut otp);
 
-    let mut dream = Command::new(dream_bin());
+    let mut dream = Command::new(support::dream_bin());
     dream
         .args([
             "erl",
@@ -120,14 +108,14 @@ fn net_kernel_live_ticktime_change_matches_otp() {
 
 #[test]
 fn sname_bare_erl_appends_hostname_matching_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
 
     // --- OTP reference ---
     let otp_out = stdout_of(
-        Command::new(otp_bin(&otp_root, "erl"))
+        Command::new(support::tool_bin(&otp_root, "erl"))
             .args(["-sname", "dreamnodetest", "-noshell", "-eval", NODE_EVAL])
             .stderr(Stdio::null()),
     );
@@ -146,7 +134,7 @@ fn sname_bare_erl_appends_hostname_matching_otp() {
 
     // --- DREAM under test ---
     let dream_out = stdout_of(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .args([
                 "erl",
                 "-sname",
@@ -173,7 +161,7 @@ fn sname_bare_erl_appends_hostname_matching_otp() {
 
 #[test]
 fn sname_escript_header_appends_hostname_matching_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -189,7 +177,7 @@ fn sname_escript_header_appends_hostname_matching_otp() {
 
     // --- OTP reference ---
     let otp_out = stdout_of(
-        Command::new(otp_bin(&otp_root, "escript"))
+        Command::new(support::tool_bin(&otp_root, "escript"))
             .arg(&script)
             .stderr(Stdio::null()),
     );
@@ -200,7 +188,7 @@ fn sname_escript_header_appends_hostname_matching_otp() {
 
     // --- DREAM under test ---
     let dream_out = stdout_of(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .arg("escript")
             .arg(&script)
             .env("DREAM_OTP_ROOT", &otp_root)
@@ -227,14 +215,14 @@ fn sname_escript_header_appends_hostname_matching_otp() {
 /// the distribution setup fails.
 #[test]
 fn sname_explicit_host_passes_through_unchanged() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
 
     // OTP may exit non-zero (distribution failure) but prints node() first.
     let otp_out = stdout_of(
-        Command::new(otp_bin(&otp_root, "erl"))
+        Command::new(support::tool_bin(&otp_root, "erl"))
             .args([
                 "-sname",
                 "testnodex@deliberatefakehost",
@@ -253,7 +241,7 @@ fn sname_explicit_host_passes_through_unchanged() {
     }
 
     let dream_out = stdout_of(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .args([
                 "erl",
                 "-sname",
@@ -291,13 +279,13 @@ fn sname_explicit_host_passes_through_unchanged() {
 
 #[test]
 fn no_name_flag_stays_nonode_nohost() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
 
     let dream_out = stdout_of(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .args(["erl", "-noshell", "-eval", NODE_EVAL])
             .env("DREAM_OTP_ROOT", &otp_root)
             .stderr(Stdio::null()),
@@ -311,7 +299,7 @@ fn no_name_flag_stays_nonode_nohost() {
 
 #[test]
 fn mixed_name_flags_select_sname_in_either_order_matching_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -331,13 +319,13 @@ fn mixed_name_flags_select_sname_in_either_order_matching_otp() {
         ],
     ] {
         let otp_out = stdout_of(
-            Command::new(otp_bin(&otp_root, "erl"))
+            Command::new(support::tool_bin(&otp_root, "erl"))
                 .args(flags)
                 .args(["-noshell", "-eval", NODE_EVAL])
                 .stderr(Stdio::null()),
         );
         let dream_out = stdout_of(
-            Command::new(dream_bin())
+            Command::new(support::dream_bin())
                 .arg("erl")
                 .args(flags)
                 .args(["-noshell", "-eval", NODE_EVAL])
@@ -355,7 +343,7 @@ fn mixed_name_flags_select_sname_in_either_order_matching_otp() {
 
 #[test]
 fn args_file_preserves_name_and_sname_values_matching_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -370,12 +358,12 @@ fn args_file_preserves_name_and_sname_values_matching_otp() {
         let args_file = args_file.to_string_lossy().into_owned();
 
         let otp_out = stdout_of(
-            Command::new(otp_bin(&otp_root, "erl"))
+            Command::new(support::tool_bin(&otp_root, "erl"))
                 .args(["-args_file", &args_file, "-noshell", "-eval", NODE_EVAL])
                 .stderr(Stdio::null()),
         );
         let dream_out = stdout_of(
-            Command::new(dream_bin())
+            Command::new(support::dream_bin())
                 .args([
                     "erl",
                     "-args_file",
@@ -438,7 +426,7 @@ fn args_file_preserves_name_and_sname_values_matching_otp() {
 /// honours it for the same reason `inet_db` does: one file, one answer.
 #[test]
 fn a_bare_long_name_follows_otp_on_whether_the_resolver_has_a_domain() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -517,9 +505,9 @@ fn bare_name_outcome(
     engine: Engine,
 ) -> (Option<i32>, Option<String>) {
     let mut cmd = match engine {
-        Engine::Otp => Command::new(otp_bin(otp_root, "erl")),
+        Engine::Otp => Command::new(support::tool_bin(otp_root, "erl")),
         Engine::Dream => {
-            let mut cmd = Command::new(dream_bin());
+            let mut cmd = Command::new(support::dream_bin());
             cmd.arg("erl");
             cmd
         }

@@ -17,17 +17,11 @@ mod support;
 use support::{TempFile, executable_tempfile, otp_root, tempfile};
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 fn mint_self_signed() -> (TempFile, TempFile) {
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
@@ -60,7 +54,7 @@ impl Vm {
                 c
             }
             Vm::Dream => {
-                let mut c = Command::new(dream_bin());
+                let mut c = Command::new(support::dream_bin());
                 c.arg("escript")
                     .arg(script)
                     .env("DREAM_OTP_ROOT", otp_root)

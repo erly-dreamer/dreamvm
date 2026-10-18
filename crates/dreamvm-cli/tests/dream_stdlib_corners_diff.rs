@@ -17,19 +17,9 @@ mod support;
 
 use support::{TempFile, otp_root, tempfile};
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 fn write_escript(tag: &str, body: &str) -> TempFile {
     tempfile(&format!("stdlib-corners-{tag}"), ".escript", body)
@@ -90,8 +80,13 @@ main(_) ->
     let script = write_escript("re-named", body);
     let wall = Duration::from_secs(60);
     // Run OTP as oracle.
-    let otp_out = run_escript(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
-    let dream_out = run_escript(&dream_bin(), &["escript"], &script, &otp_root);
+    let otp_out = run_escript(
+        &support::tool_bin(&otp_root, "escript"),
+        &[],
+        &script,
+        &otp_root,
+    );
+    let dream_out = run_escript(&support::dream_bin(), &["escript"], &script, &otp_root);
     assert!(!otp_out.is_empty(), "OTP produced no output; wall={wall:?}");
     assert_eq!(
         dream_out, otp_out,
@@ -142,8 +137,13 @@ main(_) ->
     halt(0).
 "#;
     let script = write_escript("sort2-badfun", body);
-    let otp_out = run_escript(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
-    let dream_out = run_escript(&dream_bin(), &["escript"], &script, &otp_root);
+    let otp_out = run_escript(
+        &support::tool_bin(&otp_root, "escript"),
+        &[],
+        &script,
+        &otp_root,
+    );
+    let dream_out = run_escript(&support::dream_bin(), &["escript"], &script, &otp_root);
     assert!(!otp_out.is_empty(), "OTP produced no output; check escript");
     assert_eq!(
         dream_out, otp_out,

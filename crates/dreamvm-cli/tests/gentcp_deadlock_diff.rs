@@ -26,27 +26,9 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use support::{TempFile, executable_tempfile};
-
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// The in-VM one-directional `{packet, 4}` streaming escript. `Count` 64-byte
 /// frames flow from a spawned client to a `gen_tcp:recv` server; the server
@@ -124,14 +106,19 @@ fn run_result(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 #[test]
 #[ignore = "OTP-oracle subprocess + timing-sensitive; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_gentcp_sustained_stream_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_gentcp_sustained_stream requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript(&streaming_escript(600, 3500), "stream");
 
     // Sanity gate: OTP 29.0.5 clears the stream well within the guard.
-    let otp_result = run_result(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    let otp_result = run_result(
+        &support::tool_bin(&otp_root, "escript"),
+        &[],
+        &script,
+        &otp_root,
+    );
     assert!(
         otp_result.starts_with("{ok,"),
         "sanity: OTP 29.0.5 did not complete the stream in time (got {otp_result:?}); \
@@ -140,7 +127,7 @@ fn dream_gentcp_sustained_stream_matches_otp() {
 
     // The contract: DREAM completes the same stream in time and folds the same
     // crc. Under the boot-eval blind-poll bug DREAM prints `stall` here.
-    let dream_result = run_result(&dream_bin(), &["escript"], &script, &otp_root);
+    let dream_result = run_result(&support::dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_result, otp_result,
         "DREAM gen_tcp stream diverged from OTP 29.0.5: expected {otp_result:?}, got \

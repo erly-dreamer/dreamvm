@@ -16,27 +16,11 @@ mod support;
 use support::{TempFile, executable_tempfile, tempfile};
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_escript(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin").join("escript")
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 fn mint_self_signed() -> (TempFile, TempFile) {
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
@@ -64,12 +48,12 @@ impl Vm {
     fn escript_cmd(self, otp_root: &Path, script: &Path) -> Command {
         match self {
             Vm::Otp => {
-                let mut c = Command::new(otp_escript(otp_root));
+                let mut c = Command::new(support::tool_bin(otp_root, "escript"));
                 c.arg(script);
                 c
             }
             Vm::Dream => {
-                let mut c = Command::new(dream_bin());
+                let mut c = Command::new(support::dream_bin());
                 c.arg("escript")
                     .arg(script)
                     .env("DREAM_OTP_ROOT", otp_root)
@@ -233,7 +217,7 @@ fn run_two_step(
 #[test]
 #[ignore = "OTP-oracle subprocesses + cross-impl two-step TLS accept; run via `cargo test -- --ignored`"]
 fn transport_accept_then_handshake_flows_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: transport_accept_then_handshake_* requires mise OTP 29.0.5");
         return;
     };

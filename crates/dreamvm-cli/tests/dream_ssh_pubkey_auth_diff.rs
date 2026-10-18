@@ -58,25 +58,6 @@ use support::TempDir;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-/// The DREAM binary under test, invoked as the `escript` subcommand.
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 fn tempdir(tag: &str) -> TempDir {
     support::tempdir(&format!("ssh-pk-{tag}"))
 }
@@ -206,7 +187,7 @@ fn run_probe(mut cmd: Command, script: &Path, sys: &Path, user: &Path, tag: &str
 /// The differential body for one key type: the publickey handshake result must
 /// be identical under DREAM and C BEAM (and, for a working setup, `connected`).
 fn assert_pubkey_auth_matches(ktype: &str) {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: ssh publickey {ktype} diff requires mise OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -221,7 +202,7 @@ fn assert_pubkey_auth_matches(ktype: &str) {
     // state directory.
     let (_w_otp, otp_sys, otp_user) = setup_keys(&keygen_tool, ktype);
     let otp_line = run_probe(
-        Command::new(otp_bin(&otp_root, "escript")),
+        Command::new(support::tool_bin(&otp_root, "escript")),
         &probe,
         &otp_sys,
         &otp_user,
@@ -237,7 +218,7 @@ fn assert_pubkey_auth_matches(ktype: &str) {
     // fix the handshake lands deterministically on the first attempt, so the auth
     // verdict is diffed directly against the OTP oracle below.
     let (_w_dream, dr_sys, dr_user) = setup_keys(&keygen_tool, ktype);
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .arg("escript")
         .env("DREAM_OTP_ROOT", &otp_root)

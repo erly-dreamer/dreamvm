@@ -80,23 +80,12 @@ mod support;
 use support::{otp_root, tempfile};
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // Infrastructure
 // ---------------------------------------------------------------------------
-
-fn otp_escript(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin").join("escript")
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// Run `cmd` with a timeout; return (stdout, stderr) or an error.
 fn run(mut cmd: Command, timeout: Duration) -> Result<(String, String), String> {
@@ -622,7 +611,7 @@ fn time_calendar_os_diff_matches_otp() {
     let script = tempfile("time-cal-diff-main", ".escript", DRIVER);
 
     // --- Run on OTP 29.0.5 ---
-    let mut otp_cmd = Command::new(otp_escript(&otp_root));
+    let mut otp_cmd = Command::new(support::tool_bin(&otp_root, "escript"));
     otp_cmd.arg(&script);
     let (otp_stdout, otp_stderr) = run(otp_cmd, Duration::from_secs(60)).expect("OTP escript run");
     if !otp_stderr.is_empty() {
@@ -632,7 +621,7 @@ fn time_calendar_os_diff_matches_otp() {
     }
 
     // --- Run on DREAM ---
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd.args(["escript", &script.to_string_lossy()]);
     let (dream_stdout, dream_stderr) =
         run(dream_cmd, Duration::from_secs(60)).expect("DREAM escript run");
@@ -700,13 +689,13 @@ fn localtime_dst_and_large_year_match_otp() {
     };
     let script = tempfile("time-cal-dst-diff", ".escript", LOCALTIME_DST_DRIVER);
     for zone in ["America/New_York", "Africa/Casablanca", "UTC"] {
-        let mut otp_cmd = Command::new(otp_escript(&otp_root));
+        let mut otp_cmd = Command::new(support::tool_bin(&otp_root, "escript"));
         otp_cmd.arg(&script).env("TZ", zone);
         let (otp_stdout, otp_stderr) =
             run(otp_cmd, Duration::from_secs(20)).expect("OTP localtime escript");
         assert!(otp_stderr.is_empty(), "OTP {zone}: {otp_stderr}");
 
-        let mut dream_cmd = Command::new(dream_bin());
+        let mut dream_cmd = Command::new(support::dream_bin());
         dream_cmd
             .args(["escript", &script.to_string_lossy()])
             .env("TZ", zone);

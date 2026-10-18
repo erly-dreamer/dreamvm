@@ -56,22 +56,8 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
 use std::process::Command;
 use support::{TempFile, executable_tempfile};
-
-/// The `mise`-pinned OTP install root. `None` when not installed.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// The probe.
 ///
@@ -234,7 +220,7 @@ fn run(cmd: &mut Command) -> String {
 
 #[test]
 fn trace_event_pattern_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -277,7 +263,7 @@ fn trace_event_pattern_matches_otp() {
         );
     }
 
-    let dream = run(Command::new(dream_bin())
+    let dream = run(Command::new(support::dream_bin())
         .arg("escript")
         .arg(&script)
         .env("DREAM_OTP_ROOT", &otp_root)
@@ -403,7 +389,7 @@ drain(P, Parent) ->
 
 #[test]
 fn receive_message_event_narrowing_matches_pinned_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -434,7 +420,7 @@ fn receive_message_event_narrowing_matches_pinned_otp() {
         let dream = run_checked(
             Command::new("timeout")
                 .arg("30")
-                .arg(dream_bin())
+                .arg(support::dream_bin())
                 .arg("escript")
                 .arg(&script)
                 .arg("receive_only")
@@ -448,7 +434,7 @@ fn receive_message_event_narrowing_matches_pinned_otp() {
 
 #[test]
 fn trace_message_event_narrowing_matches_pinned_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -479,7 +465,7 @@ fn trace_message_event_narrowing_matches_pinned_otp() {
         let dream = run_checked(
             Command::new("timeout")
                 .arg("30")
-                .arg(dream_bin())
+                .arg(support::dream_bin())
                 .arg("escript")
                 .arg(&script)
                 .env("DREAM_OTP_ROOT", &otp_root)
@@ -492,7 +478,7 @@ fn trace_message_event_narrowing_matches_pinned_otp() {
 
 #[test]
 fn send_message_silent_actions_match_pinned_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -526,7 +512,7 @@ fn send_message_silent_actions_match_pinned_otp() {
         let dream = run_checked(
             Command::new("timeout")
                 .arg("30")
-                .arg(dream_bin())
+                .arg(support::dream_bin())
                 .arg("escript")
                 .arg(&script)
                 .arg("silent_only")
@@ -539,7 +525,7 @@ fn send_message_silent_actions_match_pinned_otp() {
 }
 
 fn committed_trace_control(entry: &str, expected: &str) {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -576,7 +562,7 @@ fn committed_trace_control(entry: &str, expected: &str) {
         let dream = run_checked(
             Command::new("timeout")
                 .arg("30")
-                .arg(dream_bin())
+                .arg(support::dream_bin())
                 .arg("erl")
                 .args(["-noshell", "-pa"])
                 .arg(&directory)

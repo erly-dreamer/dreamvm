@@ -13,23 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
+mod support;
 
 /// The xmerl battery escript. `main/1` prints exactly one `<tag>|<value>` line
 /// per probe, where `<value>` is a deterministic projection. The harness
@@ -289,7 +273,7 @@ fn write_battery(dir: &Path) -> PathBuf {
 /// stable result lines.
 #[test]
 fn dream_xmerl_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_xmerl_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -299,7 +283,12 @@ fn dream_xmerl_matches_otp() {
 
     // A short oracle result means the driver stopped before the comparison was
     // meaningful.
-    let otp_lines = run_escript(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    let otp_lines = run_escript(
+        &support::tool_bin(&otp_root, "escript"),
+        &[],
+        &script,
+        &otp_root,
+    );
     assert!(
         otp_lines.len() >= 75,
         "OTP 29.0.5 xmerl battery emitted too few lines ({}):\n{}",
@@ -307,7 +296,7 @@ fn dream_xmerl_matches_otp() {
         otp_lines.join("\n")
     );
 
-    let dream_lines = run_escript(&dream_bin(), &["escript"], &script, &otp_root);
+    let dream_lines = run_escript(&support::dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM xmerl results differ from OTP 29.0.5"

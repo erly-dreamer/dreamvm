@@ -20,27 +20,10 @@
 
 mod support;
 
-use dreamvm_test_toolchain::OtpInstallation;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-fn canonical_otp() -> Option<OtpInstallation> {
-    let otp = match OtpInstallation::discover() {
-        Ok(otp) => otp,
-        Err(error) if error.is_absent() => {
-            eprintln!("SKIP: trace-profile differential requires pinned OTP: {error}");
-            return None;
-        }
-        Err(error) => panic!("pinned OTP discovery failed: {error}"),
-    };
-    otp.require_pinned_version()
-        .expect("trace-profile oracle must use the workspace OTP pin");
-    otp.require_canonical_beam()
-        .expect("trace-profile oracle must be C BEAM");
-    Some(otp)
-}
 
 fn run_probe(otp_root: &Path, code_path: &Path, dream: bool) -> String {
     let mut command = if dream {
@@ -151,7 +134,7 @@ fn tagged_line<'a>(output: &'a str, tag: &str) -> &'a str {
 
 #[test]
 fn trace_profile_validation_and_publication_match_otp() {
-    let Some(installation) = canonical_otp() else {
+    let Some(installation) = support::canonical_otp() else {
         return;
     };
     let directory = support::tempdir("trace-profile-diff");

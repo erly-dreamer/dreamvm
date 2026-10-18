@@ -22,27 +22,11 @@ mod support;
 use support::{TempFile, executable_tempfile, tempfile};
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_escript(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin").join("escript")
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 fn mint_self_signed() -> (TempFile, TempFile) {
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
@@ -70,12 +54,12 @@ impl Vm {
     fn escript_cmd(self, otp_root: &Path, script: &Path) -> Command {
         match self {
             Vm::Otp => {
-                let mut c = Command::new(otp_escript(otp_root));
+                let mut c = Command::new(support::tool_bin(otp_root, "escript"));
                 c.arg(script);
                 c
             }
             Vm::Dream => {
-                let mut c = Command::new(dream_bin());
+                let mut c = Command::new(support::dream_bin());
                 c.arg("escript")
                     .arg(script)
                     .env("DREAM_OTP_ROOT", otp_root)
@@ -264,7 +248,7 @@ fn script() -> TempFile {
 #[test]
 #[ignore = "OTP-oracle subprocesses + cross-impl TLS handshake; run via `cargo test -- --ignored`"]
 fn update_keys_tls13_rekeys_and_data_flows() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: update_keys_tls13_rekeys_and_data_flows requires mise OTP 29.0.5");
         return;
     };
@@ -332,7 +316,7 @@ fn update_keys_tls13_rekeys_and_data_flows() {
 #[test]
 #[ignore = "OTP-oracle subprocesses + cross-impl TLS handshake; run via `cargo test -- --ignored`"]
 fn update_keys_tls12_dream_declines_gracefully_where_otp_crashes() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: update_keys_tls12_dream_declines_gracefully_where_otp_crashes requires mise OTP 29.0.5"
         );

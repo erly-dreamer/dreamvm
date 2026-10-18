@@ -49,29 +49,13 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use support::{TempFile, executable_tempfile};
 
 // ---------------------------------------------------------------------------
 // Infrastructure helpers
 // ---------------------------------------------------------------------------
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_escript(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin").join("escript")
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 fn write_escript(tag: &str, body: &str) -> TempFile {
     executable_tempfile(&format!("rt-sweep-{tag}"), ".escript", body)
@@ -163,13 +147,13 @@ main(_) ->
 /// on every structural predicate in the battery.
 #[test]
 fn dream_observer_backend_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: observer_backend sweep requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript("obs-backend", OBSERVER_BACKEND_PROBE);
-    let otp_out = run_escript_simple(&otp_escript(&otp_root), &[], &script);
-    let dream_out = run_escript_simple(&dream_bin(), &["escript"], &script);
+    let otp_out = run_escript_simple(&support::tool_bin(&otp_root, "escript"), &[], &script);
+    let dream_out = run_escript_simple(&support::dream_bin(), &["escript"], &script);
 
     for key in &[
         "sys_info_is_list=",
@@ -217,13 +201,13 @@ main(_) ->
 /// DREAM's `dbg` module lifecycle matches OTP 29.0.5.
 #[test]
 fn dream_dbg_lifecycle_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dbg lifecycle sweep requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript("dbg-lifecycle", DBG_LIFECYCLE_PROBE);
-    let otp_out = run_escript_simple(&otp_escript(&otp_root), &[], &script);
-    let dream_out = run_escript_simple(&dream_bin(), &["escript"], &script);
+    let otp_out = run_escript_simple(&support::tool_bin(&otp_root, "escript"), &[], &script);
+    let dream_out = run_escript_simple(&support::dream_bin(), &["escript"], &script);
 
     let otp_val = line_value(&otp_out, "dbg_lifecycle=");
     let dream_val = line_value(&dream_out, "dbg_lifecycle=");
@@ -276,13 +260,13 @@ main(_) ->
 /// OTP 29.0.5. Values (wall-clock counters) are not compared.
 #[test]
 fn dream_scheduler_module_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: scheduler sweep requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript("scheduler", SCHEDULER_PROBE);
-    let otp_out = run_escript_simple(&otp_escript(&otp_root), &[], &script);
-    let dream_out = run_escript_simple(&dream_bin(), &["escript"], &script);
+    let otp_out = run_escript_simple(&support::tool_bin(&otp_root, "escript"), &[], &script);
+    let dream_out = run_escript_simple(&support::dream_bin(), &["escript"], &script);
 
     for key in &[
         "sample_is_tuple=",
@@ -353,13 +337,13 @@ burn(N, Acc) -> burn(N - 1, Acc + N).
 /// only the run-to-completion contract is diffed, not the numbers.
 #[test]
 fn dream_msacc_available_and_print_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: msacc sweep requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript("msacc", MSACC_PROBE);
-    let otp_out = run_escript_simple(&otp_escript(&otp_root), &[], &script);
-    let dream_out = run_escript_simple(&dream_bin(), &["escript"], &script);
+    let otp_out = run_escript_simple(&support::tool_bin(&otp_root, "escript"), &[], &script);
+    let dream_out = run_escript_simple(&support::dream_bin(), &["escript"], &script);
 
     // Every observable must now MATCH OTP byte-for-byte: available/stats-shape/
     // start/stop/reset booleans, and -- the load-bearing pin -- print returning
@@ -426,13 +410,13 @@ main(_) ->
 /// DREAM's `sasl`/`release_handler` surface matches OTP 29.0.5.
 #[test]
 fn dream_sasl_release_handler_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: sasl sweep requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript("sasl", SASL_PROBE);
-    let otp_out = run_escript_simple(&otp_escript(&otp_root), &[], &script);
-    let dream_out = run_escript_simple(&dream_bin(), &["escript"], &script);
+    let otp_out = run_escript_simple(&support::tool_bin(&otp_root, "escript"), &[], &script);
+    let dream_out = run_escript_simple(&support::dream_bin(), &["escript"], &script);
 
     for key in &[
         "which_releases_is_list=",
@@ -494,13 +478,13 @@ main(_) ->
 /// gen_server dispatch without triggering the performance wall.
 #[test]
 fn dream_system_information_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: system_information sweep requires mise OTP 29.0.5");
         return;
     };
     let script = write_escript("sys-info", SYSTEM_INFORMATION_PROBE);
-    let otp_out = run_escript_simple(&otp_escript(&otp_root), &[], &script);
-    let dream_out = run_escript_simple(&dream_bin(), &["escript"], &script);
+    let otp_out = run_escript_simple(&support::tool_bin(&otp_root, "escript"), &[], &script);
+    let dream_out = run_escript_simple(&support::dream_bin(), &["escript"], &script);
 
     let Some(elixir_out) = run_elixir_sanity_check() else {
         eprintln!("skip sanity_check comparison: pinned Elixir is not on PATH");

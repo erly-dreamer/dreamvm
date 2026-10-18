@@ -30,24 +30,8 @@ mod support;
 
 use support::{TempFile, executable_tempfile};
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// A full `nowait`/`select` handshake exercising accept, connect, and recv in
 /// asynchronous mode. Each op must return `{select, {select_info, Tag, Handle}}`
@@ -150,7 +134,7 @@ fn line_starting<'a>(stdout: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 fn dream_line(script: &Path, prefix: &str) -> Option<String> {
-    let out = Command::new(dream_bin())
+    let out = Command::new(support::dream_bin())
         .arg("escript")
         .arg(script)
         .env("RUST_LOG", "off")
@@ -161,7 +145,7 @@ fn dream_line(script: &Path, prefix: &str) -> Option<String> {
 }
 
 fn otp_line(otp_root: &Path, script: &Path, prefix: &str) -> Option<String> {
-    let out = Command::new(otp_bin(otp_root, "escript"))
+    let out = Command::new(support::tool_bin(otp_root, "escript"))
         .arg(script)
         .output()
         .expect("spawn OTP escript");
@@ -174,7 +158,7 @@ fn otp_line(otp_root: &Path, script: &Path, prefix: &str) -> Option<String> {
 /// identically on DREAM and OTP 29.0.5.
 #[test]
 fn dream_socket_nowait_select_roundtrip_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };
@@ -199,7 +183,7 @@ fn dream_socket_nowait_select_roundtrip_matches_otp() {
 /// byte-identical on DREAM and OTP 29.0.5.
 #[test]
 fn dream_socket_recvmmsg_nowait_select_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.5");
         return;
     };

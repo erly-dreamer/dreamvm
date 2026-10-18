@@ -34,27 +34,11 @@ mod support;
 
 use support::TempDir;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 fn run_otp_escript(otp_root: &Path, script: &Path) -> String {
-    let out = Command::new(otp_bin(otp_root, "escript"))
+    let out = Command::new(support::tool_bin(otp_root, "escript"))
         .arg(script)
         .output()
         .expect("spawn OTP escript");
@@ -68,7 +52,7 @@ fn run_otp_escript(otp_root: &Path, script: &Path) -> String {
 }
 
 fn run_dream_escript(otp_root: &Path, script: &Path) -> String {
-    let out = Command::new(dream_bin())
+    let out = Command::new(support::dream_bin())
         .arg("escript")
         .arg(script)
         .env("DREAM_OTP_ROOT", otp_root)
@@ -108,7 +92,7 @@ fn has_crash_report_for(out: &str, reason_marker: &str) -> bool {
 /// The `exit`-class spawn must emit none.
 #[test]
 fn dream_plain_spawn_error_emits_crash_report_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_plain_spawn_error_emits_crash_report_like_otp requires mise OTP 29.0.5"
         );
@@ -189,7 +173,7 @@ fn dream_plain_spawn_error_emits_crash_report_like_otp() {
 /// reason tuple being the contract a supervisor / pmap collector matches on.
 #[test]
 fn dream_uncaught_throw_propagates_as_nocatch_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_uncaught_throw_propagates_as_nocatch_like_otp requires mise OTP 29.0.5"
         );
@@ -279,7 +263,7 @@ fn dream_uncaught_throw_propagates_as_nocatch_like_otp() {
 /// `erl_trace.c::erts_queue_error_logger_message`.
 #[test]
 fn dream_emulator_log_event_shape_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_emulator_log_event_shape_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -361,7 +345,7 @@ fn dream_emulator_log_event_shape_matches_otp() {
 /// and emulator report metadata do not create one.
 #[test]
 fn dream_removed_error_logger_flag_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: error_logger flag differential requires mise OTP 29.0.5");
         return;
     };

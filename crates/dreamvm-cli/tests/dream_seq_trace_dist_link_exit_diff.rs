@@ -51,19 +51,11 @@
 //! epmd / peer cannot start.
 
 use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.join("bin/erl").exists().then_some(root)
-}
-
-fn dream_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
-}
+mod support;
 
 /// A plain OTP peer node (`erl -sname <node>`) on the private epmd: the constant
 /// remote OBSERVER of the reverse link-death exit. Kept alive past the test,
@@ -180,7 +172,7 @@ fn eval_src(uname: &str, peer_node: &str) -> String {
 
 #[test]
 fn reverse_link_exit_carries_the_dying_token_matching_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -247,7 +239,7 @@ fn reverse_link_exit_carries_the_dying_token_matching_otp() {
 
     // --- DREAM under test: the dying process lives on the DREAM node. ---
     let dream_out = stdout_of(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("DREAM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
