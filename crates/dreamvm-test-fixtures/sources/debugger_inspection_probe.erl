@@ -1,5 +1,5 @@
 -module(debugger_inspection_probe).
--export([main/0, disabled/0, outer/1, inner/1, hibernate/0, finish/2, flat_sizes/0, flat_thresholds/0, hibernate_value/1, spinning_context/0, spinning_shape/0, spinning/1, spin/2, inspect_spinning/1, native_spin/2, inspect_native_spinning/1, producer_context/1, producer_start/1, external_spin/2, fun_spin/3, apply_spin/4, external_shape/0, fun_shape/0, apply_shape/0]).
+-export([main/0, disabled/0, outer/1, inner/1, hibernate/0, finish/2, flat_sizes/0, flat_thresholds/0, hibernate_value/1, spinning_context/0, spinning_shape/0, spinning/1, spin/2, inspect_spinning/1, native_spin/2, inspect_native_spinning/1, producer_context/1, producer_start/1, external_spin/2, fun_spin/3, apply_spin/4, external_shape/0, fun_shape/0, apply_shape/0, mixed_context/0, mixed_shape/0, mixed_start/0, mixed_left/2, mixed_right/3]).
 -compile(nowarn_deprecated_catch).
 
 %% Ordinary suspension, not debugger registration or a breakpoint, grants
@@ -388,3 +388,79 @@ producer_registers(fun_call, [{value, Fun}, {value, -7}, {value, Counter}]) ->
     {[{value, Fun}, {value, -7}, {value, counter}], Counter};
 producer_registers(variable_apply, [{value, ?MODULE}, {value, apply_spin}, {value, -7}, {value, Counter}]) ->
     {[{value, ?MODULE}, {value, apply_spin}, {value, -7}, {value, counter}], Counter}.
+
+%% Scheduling may select either admitted callee. Validate its own complete
+%% context before masking only that nondeterministic phase and counter.
+mixed_context() -> mixed_context(raw).
+mixed_shape() -> mixed_context(shape).
+
+mixed_context(Mode) ->
+    register(?MODULE, self()),
+    0 = process_flag(scheduler, 1),
+    1 = erlang:system_info(scheduler_id),
+    Pid = spawn_opt(?MODULE, mixed_start, [], [{scheduler, 2}]),
+    Ref = monitor(process, Pid),
+    receive {mixed_ready, Pid, 2} -> ok after 5000 -> error(mixed_ready_timeout) end,
+    wait_mixed_function(Pid, erlang:monotonic_time(millisecond) + 5000),
+    true = erlang:suspend_process(Pid),
+    {status, suspended} = process_info(Pid, status),
+    {current_function, Current} = process_info(Pid, current_function),
+    Count = result(fun() -> erl_debugger:xregs_count(Pid) end),
+    Registers = case Count of
+        N when is_integer(N) -> [erl_debugger:peek_xreg(Pid, I, 100) || I <- lists:seq(0, N - 1)];
+        Other -> Other
+    end,
+    case Count of
+        Live when is_integer(Live) ->
+            Registers = [erl_debugger:peek_xreg(Pid, I, 100) || I <- lists:seq(0, Live - 1)];
+        _ -> ok
+    end,
+    Frames = result(fun() -> erl_debugger:stack_frames(Pid, 100) end),
+    Frames = result(fun() -> erl_debugger:stack_frames(Pid, 100) end),
+    case Mode of
+        raw -> io:format("mixed_raw=~0tp~n", [{Current, Count, Registers, Frames}]);
+        shape ->
+            {?MODULE, Function, Count} = Current,
+            Counter = case {Function, Registers} of
+                {mixed_left, [{value, -7}, {value, C}]} -> C;
+                {mixed_right, [{value, -7}, {value, C}, {value, phase_tag}]} -> C
+            end,
+            true = is_integer(Counter) andalso Counter >= 0,
+            [{1, #{function := Current, line := Line}, #{slots := []}},
+             {0, '<terminate process normally>', #{slots := []}}] = Frames,
+            ExpectedLine = mixed_line(Function),
+            ExpectedLine = Line,
+            [{1, [{function, Current}, {line, Line}], #{code := {opaque, 1}, slots := []}},
+             {0, '<terminate process normally>', #{code := {opaque, 0}, slots := []}}] = frame_shape(Frames),
+            io:format("mixed=consistent_context~n", [])
+    end,
+    exit(Pid, kill),
+    receive
+        {'DOWN', Ref, process, Pid, Reason} ->
+            io:format("mixed_exit=~0tp~n", [Reason]),
+            killed = Reason
+    after 5000 -> error(mixed_exit_timeout)
+    end,
+    true = unregister(?MODULE),
+    halt().
+
+wait_mixed_function(Pid, Deadline) ->
+    case process_info(Pid, current_function) of
+        {current_function, {?MODULE, mixed_left, 2}} -> ok;
+        {current_function, {?MODULE, mixed_right, 3}} -> ok;
+        Other ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> receive after 1 -> wait_mixed_function(Pid, Deadline) end;
+                false -> error({mixed_function_timeout, Other})
+            end
+    end.
+
+mixed_start() ->
+    ?MODULE ! {mixed_ready, self(), erlang:system_info(scheduler_id)},
+    mixed_left(-7, 0).
+
+mixed_left(Marker, Count) -> mixed_right(Marker, Count + 1, phase_tag).
+mixed_right(Marker, Count, _Tag) -> mixed_left(Marker, Count + 1).
+
+mixed_line(mixed_left) -> 462;
+mixed_line(mixed_right) -> 463.
