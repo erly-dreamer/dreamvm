@@ -22,6 +22,7 @@
 //! threads, the consistency the kernel/mnesia startup burst needs. Standalone
 //! `ProcessTable` reference backends use the same shared handle type.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -269,7 +270,11 @@ impl NameRegistry {
     /// Look up the target registered under `name`.
     ///
     /// OTP: `erts_whereis_name_to_id` (returns `am_undefined` when not found).
-    pub(crate) fn whereis(&self, name: &AtomIndex) -> Option<RegisteredId> {
+    pub(crate) fn whereis<Q>(&self, name: &Q) -> Option<RegisteredId>
+    where
+        AtomIndex: Borrow<Q>,
+        Q: Eq + std::hash::Hash + ?Sized,
+    {
         self.name_to_id.get(name).cloned()
     }
 
@@ -430,5 +435,19 @@ mod selected_tests {
             registry.whereis(&first_name),
             Some(RegisteredId::Pid(first))
         );
+    }
+
+    #[test]
+    fn registered_name_lookup_borrows_the_canonical_atom() {
+        let domain = VmIdentityDomain::new();
+        let pid = domain.mint_pid(26, 0).expect("local identity");
+        let atom = Atom::known("borrowed_name_lookup");
+        let packed = AtomIndex::pack(atom.clone(), 17, 9);
+        let mut registry = NameRegistry::default();
+        registry
+            .register(packed, RegisteredId::Pid(pid.clone()))
+            .expect("unique registration");
+
+        assert_eq!(registry.whereis(&atom), Some(RegisteredId::Pid(pid)));
     }
 }

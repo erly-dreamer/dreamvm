@@ -18,6 +18,8 @@
 //! tables use the same value while maintaining separate admission sets and
 //! limits. Equality is defined on the wrapped atom, not the packed fields.
 
+use std::borrow::Borrow;
+
 use erly_symbols::Atom;
 
 /// Bit field constants for the packed layout.
@@ -38,6 +40,9 @@ const RESERVED_MASK: u64 = (1u64 << 24) - 1;
 /// Identity semantics delegate to the canonical `Atom` value: two
 /// `AtomIndex` values are equal iff their wrapped atoms are equal,
 /// regardless of the packed bits.
+///
+/// `Borrow<Atom>` exposes that same canonical identity for read-only lookups
+/// in maps keyed by `AtomIndex`, without constructing a packed wrapper.
 ///
 /// ## Packing layout
 ///
@@ -126,6 +131,13 @@ impl PartialEq for AtomIndex {
 }
 
 impl Eq for AtomIndex {}
+
+impl Borrow<Atom> for AtomIndex {
+    #[inline]
+    fn borrow(&self) -> &Atom {
+        &self.atom
+    }
+}
 
 impl PartialOrd for AtomIndex {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {

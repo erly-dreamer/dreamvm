@@ -7,8 +7,11 @@
 //! only that its opaque identity belongs to this VM. It does not prove that the
 //! PID is live, admitted, resident, or routable.
 
+use std::borrow::Borrow;
+
 use dreamvm_bif_traits::LocalPidDomain;
 use dreamvm_term::{AtomIndex, Pid, Port, Ref as DreamRef, VmIdentityDomain};
+use erly_symbols::Atom;
 
 use crate::name_registry::{RegisteredId, SharedNameRegistry};
 use crate::table::{NameRegError, RegName};
@@ -92,8 +95,15 @@ impl ProcessServices {
     }
 
     /// Look up the process or port registered under `name`.
+    ///
+    /// Both a packed [`AtomIndex`] and its canonical `erly_symbols::Atom` can
+    /// serve as the borrowed lookup key.
     #[must_use]
-    pub fn whereis_name(&self, name: &AtomIndex) -> Option<RegName> {
+    pub fn whereis_name<Q>(&self, name: &Q) -> Option<RegName>
+    where
+        AtomIndex: Borrow<Q>,
+        Q: Eq + std::hash::Hash + ?Sized,
+    {
         whereis_name(&self.name_registry, name)
     }
 
@@ -205,10 +215,14 @@ pub(crate) fn unregister_name(name_registry: &SharedNameRegistry, name: &AtomInd
         .unregister(name)
 }
 
-pub(crate) fn whereis_name(
+pub(crate) fn whereis_name<Q>(
     name_registry: &SharedNameRegistry,
-    name: &AtomIndex,
-) -> Option<RegName> {
+    name: &Q,
+) -> Option<RegName>
+where
+    AtomIndex: Borrow<Q>,
+    Q: Eq + std::hash::Hash + ?Sized,
+{
     match name_registry
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

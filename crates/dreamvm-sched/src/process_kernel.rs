@@ -51727,8 +51727,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let home_port = match home_target {
             Some(dreamvm_interp::ResidentPortTarget::Port(port)) => Some(port.clone()),
             Some(dreamvm_interp::ResidentPortTarget::Registered(name)) => {
-                let name = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
-                match self.services.whereis_name(&name) {
+                match self.services.whereis_name(name) {
                     Some(RegName::Port(port)) => Some(port),
                     _ => None,
                 }

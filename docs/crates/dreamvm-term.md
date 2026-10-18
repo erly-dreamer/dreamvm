@@ -1026,8 +1026,10 @@ retains the full backing extent, matching the segment returned by OTP's
 
 Identity types retain canonical `erly-symbols` equality. `AtomIndex` keeps a
 process-wide registry index for immediate encoding, but equality follows its
-canonical `Atom`. Local pid, port, and reference routing validates the exact
-`VmIdentityDomain`; external values retain their node incarnation lease.
+canonical `Atom`; its borrowed `Atom` view uses that same canonical identity
+and hash for read-only key lookup. Local pid, port, and reference routing
+validates the exact `VmIdentityDomain`; external values retain their node
+incarnation lease.
 VM qualification adds a reference to the receiving VM's name-keyed node entry
 while preserving the canonical collision lease, equality, hashing, and External
 provenance. Qualified clones retain one shared membership reference. Rebinding
