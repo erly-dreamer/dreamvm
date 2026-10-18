@@ -1,4 +1,5 @@
 pub(crate) mod atomic_load;
+pub(crate) mod call_trace;
 pub(crate) mod config_fd;
 pub(crate) mod direct_bif;
 pub(crate) mod direct_prepare;
