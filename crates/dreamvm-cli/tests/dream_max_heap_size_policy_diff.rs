@@ -134,3 +134,11 @@ fn copied_map_binary_shells_retain_distinct_source_identities() {
         "{{true,true,true,true,true},{false,false,false,true,true}}",
     );
 }
+
+#[test]
+fn persistent_map_lookup_retains_global_identity_without_binary_charge() {
+    compare_entry(
+        "persistent_map_binary_origin",
+        "{{true,true,true,1024,41},{0,0}}",
+    );
+}

@@ -10,7 +10,7 @@
 -export([live/0, churn/0, retain/1, churn_loop/1,
          sequence_boundaries/0, boundary_churn_loop/2,
          integer_identity/0, rebuild_integer/1, shared_map_binary_age/0,
-         copied_map_aliases/0]).
+         copied_map_aliases/0, persistent_map_binary_origin/0]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -218,3 +218,46 @@ map_alias_report(First, Second, Outer) ->
     B = maps:get(0, Second),
     {erts_debug:same(A, B), erts_debug:same(A, Outer),
      erts_debug:same(B, Outer), A =:= B, A =:= Outer}.
+
+%% A table lookup borrows its original immutable value. Sample the fresh
+%% child's binary usage before nested lookups can create any new result.
+persistent_map_binary_origin() ->
+    Key = {?MODULE, persistent_map_binary_origin},
+    Binary = binary:copy(<<7>>, 1024),
+    Map = maps:put(bin, Binary,
+                   maps:from_list([{I, I} || I <- lists:seq(1, 40)])),
+    ok = persistent_term:put(Key, Map),
+    Parent = self(),
+    {Pid, Ref} = spawn_opt(fun() ->
+        First = persistent_term:get(Key),
+        Second = persistent_term:get(Key),
+        Parent ! {global_ready, self()},
+        receive
+            identity ->
+                A = maps:get(bin, First),
+                B = maps:get(bin, Second),
+                Report = {erts_debug:same(First, Second),
+                          erts_debug:same(A, B), A =:= B,
+                          byte_size(A), map_size(First)},
+                Parent ! {global_identity, self(), Report},
+                receive stop -> {First, Second} end
+        after 5000 -> error(global_inspect_timeout)
+        end
+    end, [monitor, {min_heap_size, 10000}]),
+    receive
+        {global_ready, Pid} -> ok
+    after 5000 -> error(global_ready_timeout)
+    end,
+    Usage = map_binary_usage(Pid),
+    Pid ! identity,
+    Report = receive
+        {global_identity, Pid, Value} -> Value
+    after 5000 -> error(global_identity_timeout)
+    end,
+    Pid ! stop,
+    receive
+        {'DOWN', Ref, process, Pid, normal} -> ok
+    after 5000 -> error(global_down_timeout)
+    end,
+    true = persistent_term:erase(Key),
+    {Report, Usage}.
