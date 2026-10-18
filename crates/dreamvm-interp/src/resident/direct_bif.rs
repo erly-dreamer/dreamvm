@@ -206,6 +206,43 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    pub(crate) fn inspected_process_bif_prebody(
+        &self,
+        table: &ProcessBifTable,
+    ) -> Result<
+        Option<(
+            dreamvm_bif_erlang::process::ProcessBifEntryView,
+            &[ProcessWord],
+        )>,
+        ResidentStatelessBifFailure,
+    > {
+        let Some(holder) = &self.parked_direct_process_bif_trap else {
+            return Ok(None);
+        };
+        let call = &holder.call;
+        if holder.stage != ParkedResidentProcessBifTrapStage::BeforeBody
+            || !matches!(
+                call.site,
+                ResidentStatelessBifSite::CallExt | ResidentStatelessBifSite::CallExtOnly
+            )
+            || call.materialized_target.is_some()
+        {
+            return Ok(None);
+        }
+        self.validate_direct_process_bif_call(call)?;
+        let entry = table
+            .entry_view(call.bif.slot())
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if entry.arity as usize != call.argument_count {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let arguments = self
+            .x_regs
+            .get(..call.argument_count)
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        Ok(Some((entry, arguments)))
+    }
+
     /// Qualify the original selected process call without projecting arguments.
     #[doc(hidden)]
     pub fn direct_process_bif_source_ip(

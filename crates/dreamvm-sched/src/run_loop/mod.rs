@@ -6387,6 +6387,7 @@ impl Scheduler {
                         let current_slot_spent =
                             reduction_accounting.current_spent(task.interp.current_slot_reductions());
                         match active_kernel.complete_running_selected_introspect(
+                                &slot.env.bifs.process_bif_table,
                                 task,
                                 &mut heap_scope,
                                 Some(&slot.io.port_table),
@@ -9392,6 +9393,7 @@ impl Scheduler {
                                     reduction_accounting.current_spent(task.interp.current_slot_reductions());
                                 match active_kernel
                             .complete_running_selected_introspect(
+                                &slot.env.bifs.process_bif_table,
                                 task,
                                 &mut heap_scope,
                                 Some(&slot.io.port_table),

@@ -800,8 +800,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Capture the execution-state half of one selected process-info answer.
     #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
     pub fn selected_introspect_execution_snapshot(
         &self,
+        process_bifs: &ProcessBifTable,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         parsed: &SelectedIntrospectParsedRequest,
         pins: &mut Vec<dreamvm_term::RegionSetPinnedTerm>,
@@ -811,9 +813,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<SelectedIntrospectExecutionSnapshot, ResidentStatelessBifFailure> {
         if let Some(query) = parsed.debugger {
             return Ok(SelectedIntrospectExecutionSnapshot {
-                debugger_plan: Some(
-                    self.prepare_debugger_inspection(scope, query, suspended, pins)?,
-                ),
+                debugger_plan: Some(self.prepare_debugger_inspection(
+                    process_bifs,
+                    scope,
+                    query,
+                    suspended,
+                    pins,
+                )?),
                 current: None,
                 frames: Vec::new(),
                 backtrace: Vec::new(),
@@ -969,6 +975,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         Atom::from_utf8(entry.function.as_bytes())
                             .map_err(|_| ResidentStatelessBifFailure::Dispatch)?,
                         u32::from(entry.arity),
+                    ))
+                } else if let Some((entry, _)) = self.inspected_process_bif_prebody(process_bifs)? {
+                    Some((
+                        Atom::from_utf8(entry.module.as_bytes())
+                            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?,
+                        Atom::from_utf8(entry.function.as_bytes())
+                            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?,
+                        entry.arity,
                     ))
                 } else {
                     current

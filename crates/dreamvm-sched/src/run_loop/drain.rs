@@ -1934,7 +1934,7 @@ impl Scheduler {
                     .unwrap_or(false);
             match self
                 .kernel
-                .complete_parked_selected_introspect(pid, Some(&self.io.port_table))
+                .complete_parked_selected_introspect(&self.env.bifs.process_bif_table, pid, Some(&self.io.port_table))
             {
                 Ok(true) => {
                     if resume_target && !trap_parked_requester {

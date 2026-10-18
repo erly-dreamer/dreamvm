@@ -2559,8 +2559,12 @@ call can park before its provider. A declined provider retains the same call
 and original MFA/site fallback through source-preserving loading services,
 without another invocation or call trace. Expanded dynamic-apply arguments
 stay in the original bank and outer roots until that phase settles. This
-private phase does not yet define a BIF debugger frame; intercepted and trap
-contexts remain open.
+phase supplies inspection only while the original external call is still
+BeforeBody. The snapshot borrows the scheduler's actual process-BIF table,
+validates the original call's owner, IP and generation, and projects that
+selected descriptor and its original X arguments. Caller frames remain at
+the saved callsite, without an extra BIF frame. Inline, declined, completed
+and asynchronous trap contexts remain open.
 
 A stateless callback's prebody budget stop publishes its existing argument
 admission into the same resident holder, then retains the original packet's

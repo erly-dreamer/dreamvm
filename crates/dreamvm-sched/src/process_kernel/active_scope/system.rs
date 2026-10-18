@@ -185,6 +185,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// cleared, and the stable requester delivery committed.
     pub(crate) fn complete_running_selected_introspect(
         &mut self,
+        process_bifs: &dreamvm_bif_erlang::ProcessBifTable,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: Option<&dreamvm_port::PortTable>,
@@ -252,6 +253,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let mut execution_snapshot = task
             .interp
             .selected_introspect_execution_snapshot(
+                process_bifs,
                 heap_scope,
                 &parsed,
                 &mut pins,

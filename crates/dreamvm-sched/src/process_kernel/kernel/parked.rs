@@ -2139,6 +2139,7 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn complete_parked_selected_introspect(
         &mut self,
+        process_bifs: &dreamvm_bif_erlang::ProcessBifTable,
         pid: &DreamPid,
         port_table: Option<&dreamvm_port::PortTable>,
     ) -> Result<bool, SelectedIntrospectTargetBuildFailure> {
@@ -2305,6 +2306,7 @@ impl ProcessKernel {
                     let mut execution = task
                         .interp
                         .selected_introspect_execution_snapshot(
+                            process_bifs,
                             &mut heap_scope,
                             &parsed,
                             &mut pins,
