@@ -927,6 +927,25 @@ fn classic_tcp_connect_inherits_the_original_busy_send_alarm() {
     );
 }
 
+/// A passive prebound timeout-close clears queued output without terminalizing
+/// the borrowed descriptor or preventing a later callback on the same Port.
+#[cfg(target_os = "linux")]
+#[test]
+fn classic_tcp_timeout_close_preserves_borrowed_descriptor_and_reuse() {
+    let stock = verdict(&run_descriptor_fixture("timeout_close", false));
+    assert_eq!(
+        stock,
+        concat!(
+            "TIMEOUT_CLOSE={{error,timeout},{queue_size,0},true,true,ok}\n",
+            "TIMEOUT_CLOSE_DONOR=true",
+        )
+    );
+    assert_eq!(
+        verdict(&run_descriptor_fixture("timeout_close", true)),
+        stock
+    );
+}
+
 /// A first empty driver queue acknowledges EAGAIN; a later busy append waits
 /// for the original low watermark while preserving the accepted byte order.
 #[cfg(target_os = "linux")]

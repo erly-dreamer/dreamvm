@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, connect_inherited_alarm/0, output_reply/0, output_command_trapped/0, output_command_killed/0, wrapper_backend/0, wrapper_udp_backend/0, accept/2, recv/2, recv/3, invoke_accept/3, invoke_recv/4, invoke_recv2/3]).
+-export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, connect_inherited_alarm/0, timeout_close/0, output_reply/0, output_command_trapped/0, output_command_killed/0, wrapper_backend/0, wrapper_udp_backend/0, accept/2, recv/2, recv/3, invoke_accept/3, invoke_recv/4, invoke_recv2/3]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -584,6 +584,55 @@ connect_inherited_alarm() ->
         io:format("INHERITED_BUSY_DONOR=~0p~n",[true])
     after 5000->error(alarm_armed_timeout) end,
     gen_tcp:close(C),gen_tcp:close(A),gen_tcp:close(L),ok=file:delete(Path).
+
+%% A passive prebound timeout-close clears this Port's queue and selection,
+%% while erl_inet_close retains the borrowed descriptor and Connected state.
+timeout_close() ->
+    Total=1048576,
+    Path=filename:join(filename:dirname(code:which(?MODULE)),
+        "timeout-close-"++integer_to_list(erlang:unique_integer([positive]))),
+    {ok,L}=gen_tcp:listen(0,[binary,{active,false},{buffer,Total},{ifaddr,{local,Path}}]),
+    {ok,C}=gen_tcp:connect({local,Path},0,[binary,{active,false}],3000),
+    {ok,A}=gen_tcp:accept(L,3000),{ok,F}=prim_inet:getfd(C),
+    {ok,W}=prim_inet:fdopen(tcp,local,stream,F),
+    ok=prim_inet:setopts(W,[{mode,binary},{active,false},{sndbuf,1024}]),
+    Status=prim_inet:getstatus(W),
+    FirstRef=make_ref(),FirstTag=term_to_binary(FirstRef,[local]),
+    true=erlang:port_command(W,[<<(byte_size(FirstTag)):16,FirstTag/binary>>,
+        binary:copy(<<113>>,Total)],[nosuspend]),
+    ok=receive {inet_reply,W,V1,FirstRef}->V1 after 3000->missing end,
+    {queue_size,Q}=erlang:port_info(W,queue_size),true=(Q>0 andalso Q<Total),
+    Physical=Total-Q,
+    ok=prim_inet:setopts(W,[{high_watermark,1},{low_watermark,0},
+        {send_timeout,1000},{send_timeout_close,true}]),
+    SendRef=make_ref(),SendTag=term_to_binary(SendRef,[local]),
+    true=erlang:port_command(W,[<<(byte_size(SendTag)):16,SendTag/binary>>,<<"stale">>],[nosuspend]),
+    false=erlang:port_command(W,<<>>,[nosuspend]),
+    Reply=receive {inet_reply,W,V2,SendRef}->V2 after 3000->missing end,
+    Queue=erlang:port_info(W,queue_size),Fd=prim_inet:getfd(W) =:= {ok,F},
+    SameStatus=prim_inet:getstatus(W) =:= Status,
+    ok=prim_inet:setopts(W,[{send_timeout,infinity},{send_timeout_close,false}]),
+    NextRef=make_ref(),NextTag=term_to_binary(NextRef,[local]),
+    true=erlang:port_command(W,[<<(byte_size(NextTag)):16,NextTag/binary>>,<<"alive">>]),
+    Next=receive {inet_reply,W,V3,NextRef}->V3 after 3000->missing end,
+    io:format("TIMEOUT_CLOSE=~0p~n",[{Reply,Queue,Fd,SameStatus,Next}]),
+    ok=timeout_close_bytes(A,<<>>,Physical),
+    ok=prim_inet:close(W),
+    {ok,F}=prim_inet:getfd(C),ok=gen_tcp:send(C,<<"donor">>),
+    {ok,<<"donor">>}=gen_tcp:recv(A,5,3000),
+    io:format("TIMEOUT_CLOSE_DONOR=~0p~n",[true]),
+    gen_tcp:close(C),gen_tcp:close(A),gen_tcp:close(L),ok=file:delete(Path).
+
+timeout_close_bytes(A,Acc,Physical) ->
+    case Acc of
+        <<Prefix:Physical/binary,"alive">> ->
+            true=(Prefix=:=binary:copy(<<113>>,Physical)),ok;
+        _ ->
+            true=(byte_size(Acc)<Physical+5),
+            {ok,B}=gen_tcp:recv(A,0,3000),
+            true=(byte_size(Acc)+byte_size(B)=<Physical+5),
+            timeout_close_bytes(A,<<Acc/binary,B/binary>>,Physical)
+    end.
 
 %% A retired wrapper leaves its real Unix donor's kernel queue full. The
 %% donor's own driver queue is still empty when its first command is admitted.
