@@ -4,10 +4,11 @@ All generated Small result guards use the term owner's canonical signed
 i60 bounds. Overflow beyond that range returns to the original bytecode
 before publishing a noncanonical immediate, including values that fit the
 selected word's spare payload bits. The existing artifact admission schema
-changes with this policy for static, integer, prepared-effect and scoped-term
-providers. Exact schema validation rejects artifacts compiled with the
-former wider range; native context layouts and their ABI versions are
-unchanged.
+changes with this policy for static, integer and prepared-effect providers.
+Exact schema validation rejects artifacts compiled with the former wider
+range; native context layouts and their ABI versions are unchanged. Scoped
+term-control text delegates original operations to the runtime helper without
+embedding Small bounds, so it retains its existing artifact policy version.
 
 One uninterrupted native reader can reuse its original integer entry adapter.
 The adapter borrows the same fixed X/Y, parent and metadata banks until that
