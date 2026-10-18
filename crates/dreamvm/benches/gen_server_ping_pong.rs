@@ -29,15 +29,14 @@
 #![allow(missing_docs)]
 
 use std::hint::black_box;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::Duration;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group};
 use dreamvm::{OwnedTerm, Vm as BeamVm};
 use dreamvm_host_runtime::{
     HandleCall, NoMessage, ProcessHandle, SchedulerRuntime, ServiceSpec, ShutdownOutcome,
-    TypedAction, TypedCallReply, TypedGenServer,
+    TypedAction, TypedCallReply, TypedGenServer, calls,
 };
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode, OwnedTerm as NifOwnedTerm};
@@ -52,6 +51,11 @@ struct Tick {
     amount: u64,
 }
 
+#[derive(Decode, Encode, Request)]
+#[term(tuple)]
+#[reply(Counters)]
+struct Finish;
+
 #[derive(Clone, Debug, Default, Decode, Encode, PartialEq, Eq)]
 #[term(tuple)]
 struct Counters {
@@ -64,11 +68,12 @@ struct Counters {
 
 struct NativeCounter {
     counters: Counters,
-    terminated: Arc<AtomicBool>,
+    stop_reason: NifOwnedTerm,
+    terminated_tx: SyncSender<()>,
 }
 
 impl TypedGenServer for NativeCounter {
-    type Calls = Tick;
+    type Calls = calls![Tick, Finish];
     type Cast = Tick;
     type Info = NoMessage;
 
@@ -105,7 +110,7 @@ impl TypedGenServer for NativeCounter {
         _: NifOwnedTerm,
         _: &mut dreamvm_host_runtime::ServiceContext<'_>,
     ) {
-        self.terminated.store(true, Ordering::Release);
+        let _ = self.terminated_tx.send(());
     }
 }
 
@@ -121,11 +126,21 @@ impl HandleCall<Tick> for NativeCounter {
     }
 }
 
+impl HandleCall<Finish> for NativeCounter {
+    fn handle_call(
+        &mut self,
+        _: Finish,
+        _: &mut dreamvm_host_runtime::ServiceContext<'_>,
+    ) -> TypedCallReply<Counters, Self> {
+        TypedCallReply::stop(self.counters.clone(), self.stop_reason.clone())
+    }
+}
+
 struct NativeRuntime {
     runtime: SchedulerRuntime,
     process: ProcessHandle,
     node: dreamvm_host_runtime::Node,
-    terminated: Arc<AtomicBool>,
+    terminated_rx: Receiver<()>,
     _seed: BeamVm,
 }
 
@@ -137,19 +152,19 @@ impl NativeRuntime {
             .expect("persistent scheduler seed activates");
         let runtime = SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts");
         let node = runtime.node().clone();
-        let terminated = Arc::new(AtomicBool::new(false));
-        let service_terminated = Arc::clone(&terminated);
+        let (terminated_tx, terminated_rx) = sync_channel(1);
         let process = node
             .spawn_service_blocking(ServiceSpec::typed(move || NativeCounter {
                 counters: Counters::default(),
-                terminated: Arc::clone(&service_terminated),
+                stop_reason: NifOwnedTerm::portable_atom(atom("normal")),
+                terminated_tx,
             }))
             .expect("typed counter service starts");
         Self {
             runtime,
             process,
             node,
-            terminated,
+            terminated_rx,
             _seed: seed,
         }
     }
@@ -160,21 +175,25 @@ impl NativeRuntime {
             .expect("typed Node call completes")
     }
 
-    fn shutdown(self) {
+    fn finish(self) -> Counters {
+        let final_counters = self
+            .node
+            .call_blocking(self.process.clone(), Finish, NATIVE_TIMEOUT)
+            .expect("typed Finish call returns the final service counters");
+        self.terminated_rx
+            .recv_timeout(NATIVE_TIMEOUT)
+            .expect("normal typed stop runs the service termination callback");
         let Self {
             runtime,
             process,
             node,
-            terminated,
+            terminated_rx: _,
             _seed,
         } = self;
         drop(process);
         drop(node);
         assert_eq!(runtime.shutdown(), ShutdownOutcome::Drained);
-        assert!(
-            terminated.load(Ordering::Acquire),
-            "ordinary runtime shutdown retires the typed service"
-        );
+        final_counters
     }
 }
 
@@ -322,7 +341,7 @@ fn bench_native_typed_gen_server(c: &mut Criterion) {
     });
 
     group.finish();
-    runtime.shutdown();
+    let _final_state = runtime.finish();
 }
 
 fn run_fixed_native_row(row_name: &str) {
@@ -330,13 +349,11 @@ fn run_fixed_native_row(row_name: &str) {
     let runtime = NativeRuntime::start();
     let count = row.count();
 
-    let counters = match row {
+    match row {
         FixedRow::Call(_) => {
-            let mut final_reply = None;
             for _ in 0..count {
-                final_reply = Some(runtime.call(1));
+                let _reply = runtime.call(1);
             }
-            final_reply.expect("call rows contain at least one request")
         }
         FixedRow::Cast(_) => {
             for _ in 0..count {
@@ -345,9 +362,6 @@ fn run_fixed_native_row(row_name: &str) {
                     .cast_blocking(runtime.process.clone(), Tick { amount: 1 })
                     .expect("typed cast is accepted");
             }
-            // A call from this sender is the FIFO completion barrier for all
-            // preceding casts; scheduled ingress alone is not counted as work.
-            runtime.call(0)
         }
         FixedRow::ForeignCast(_) => {
             let message = atom("f2_foreign_cast");
@@ -357,7 +371,6 @@ fn run_fixed_native_row(row_name: &str) {
                     .cast_blocking(runtime.process.clone(), message.clone())
                     .expect("foreign cast is accepted");
             }
-            runtime.call(0)
         }
         FixedRow::ForeignInfo(_) => {
             let message = atom("f2_foreign_info");
@@ -367,9 +380,11 @@ fn run_fixed_native_row(row_name: &str) {
                     .send_blocking(runtime.process.clone(), message.clone())
                     .expect("foreign info is accepted");
             }
-            runtime.call(0)
         }
-    };
+    }
+    // Finish returns the final state, replies to this same sender after the
+    // admitted work, and requests an orderly service stop.
+    let counters = runtime.finish();
 
     let expected = match row {
         FixedRow::Call(count) => Counters {
@@ -378,27 +393,23 @@ fn run_fixed_native_row(row_name: &str) {
             ..Counters::default()
         },
         FixedRow::Cast(count) => Counters {
-            calls: 1,
             casts: count as u64,
             total: count as u64,
             ..Counters::default()
         },
         FixedRow::ForeignCast(count) => Counters {
-            calls: 1,
             foreign_casts: count as u64,
             ..Counters::default()
         },
         FixedRow::ForeignInfo(count) => Counters {
-            calls: 1,
             foreign_infos: count as u64,
             ..Counters::default()
         },
     };
     assert_eq!(counters, expected, "fixed-work state and completion");
-    runtime.shutdown();
 
     println!(
-        "schema=dreamvm-gen-server-envelope-role:v1 row={} operations={} calls={} casts={} foreign_casts={} foreign_infos={} total={} shutdown=drained",
+        "schema=dreamvm-gen-server-envelope-role:v1 row={} operations={} calls={} casts={} foreign_casts={} foreign_infos={} total={} stop=normal-reply shutdown=drained",
         row.name(),
         count,
         counters.calls,
@@ -428,7 +439,12 @@ criterion_group!(benches, bench_gen_server_ping_pong, bench_native_typed_gen_ser
 fn main() {
     match std::env::var("DREAM_GEN_SERVER_ROW") {
         Ok(row) => run_fixed_native_row(&row),
-        Err(std::env::VarError::NotPresent) => benches(),
+        Err(std::env::VarError::NotPresent) => {
+            benches();
+            Criterion::default()
+                .configure_from_args()
+                .final_summary();
+        }
         Err(std::env::VarError::NotUnicode(_)) => {
             panic!("DREAM_GEN_SERVER_ROW must be valid UTF-8")
         }

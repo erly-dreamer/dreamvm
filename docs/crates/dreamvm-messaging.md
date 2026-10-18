@@ -69,12 +69,15 @@ probe that can publish recovery edges. It does not change message vocabulary
 or source-retirement behavior and is not forwarded by a facade. The maintained
 consumer is the native typed-service section of `dreamvm`'s
 `gen_server_ping_pong` benchmark: `Node::call_blocking` sends typed requests
-through the live alias gen-call envelope, while `cast_blocking` and
-`send_blocking` cover typed casts and foreign cast/info fallback. Its fixed-work
-rows include one fresh-service call, steady call batches, a typed-cast batch
-followed by a reply barrier, and foreign-message controls. Each row checks the
-final service counters and a drained runtime shutdown; the measurement includes
-runtime/service setup and teardown rather than timing envelope parsing alone.
+through the ordinary typed gen-call route, while `cast_blocking` and
+`send_blocking` cover typed casts and foreign cast/info fallback. The call route
+uses an ordinary request reference; this consumer covers the common envelope
+draft path, not the nested selected-plan MagicRef publication retry. Its fixed-
+work rows include one fresh-service call, steady call batches, a typed-cast
+batch, and foreign-message controls. A final typed stop call returns exact
+counters after earlier messages and verifies normal service termination before
+the scheduler's drained shutdown. The measurement includes runtime/service
+setup and teardown rather than timing envelope parsing alone.
 
 ## OTP wire and reply routing
 
