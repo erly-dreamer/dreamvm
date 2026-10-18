@@ -1220,6 +1220,15 @@ impl Vm {
                 .map_err(|error| {
                     VmError::SchedulerError(format!("kernel I/O bootstrap: {error}"))
                 })?;
+            // The init sink the bootstrap registered answers public init:*
+            // queries (erl_features asks it for the launch arguments on the
+            // first `~p` of an atom) only once it is the admitted boot init
+            // identity, as in the daemon. Without it the sink drops the query
+            // and the caller waits forever.
+            dreamvm_sched::controllers::boot_executor::admit_boot_init_identity(&mut scheduler)
+                .map_err(|error| {
+                    VmError::SchedulerError(format!("init identity admission: {error}"))
+                })?;
         }
         let entry = prepare(&scheduler, function_idx)?;
         let entry_pid = if bootstrap_kernel_io {
