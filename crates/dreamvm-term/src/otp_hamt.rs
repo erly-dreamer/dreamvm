@@ -5149,6 +5149,61 @@ pub(crate) fn nibble_reversed_route(hash: MapKeyHash64) -> u64 {
     reversed
 }
 
+/// Count BEAM copied-container words for one logical HAMT route union.
+///
+/// The inputs borrow cached canonical routes, including disjoint resident
+/// overlay routes. Only scalar route order is staged; no key or value is
+/// copied or rehashed. Child graphs are counted separately by the caller.
+/// These are logical BEAM words, not this kernel's Rust allocation bytes.
+pub(crate) fn flat_copy_container_words(
+    routes: impl Iterator<Item = MapKeyHash64>,
+) -> Result<u64, OtpHamtError<core::convert::Infallible>> {
+    let mut ordered = Vec::new();
+    for route in routes {
+        ordered
+            .try_reserve(1)
+            .map_err(storage("copied HAMT routes"))?;
+        ordered.push(nibble_reversed_route(route));
+    }
+    if ordered.is_empty() {
+        return Ok(0);
+    }
+    ordered.sort_unstable();
+    fn count(routes: &[u64], depth: usize) -> Result<u64, OtpHamtError<core::convert::Infallible>> {
+        let overflow = || OtpHamtError::Storage("copied HAMT word count");
+        if depth == LEVELS || (depth > 0 && routes.first() == routes.last()) {
+            // One collision tuple containing a cons for each entry.
+            return u64::try_from(routes.len())
+                .ok()
+                .and_then(|len| len.checked_mul(3))
+                .and_then(|words| words.checked_add(1))
+                .ok_or_else(overflow);
+        }
+        let shift = 60 - depth * BITS_PER_LEVEL as usize;
+        let mut words = if depth == 0 { 2_u64 } else { 1_u64 };
+        let mut start = 0;
+        while start < routes.len() {
+            let nibble = (routes[start] >> shift) & 15;
+            let mut end = start + 1;
+            while end < routes.len() && ((routes[end] >> shift) & 15) == nibble {
+                end += 1;
+            }
+            let child = if end - start == 1 {
+                2
+            } else {
+                count(&routes[start..end], depth + 1)?
+            };
+            words = words
+                .checked_add(1)
+                .and_then(|words| words.checked_add(child))
+                .ok_or_else(overflow)?;
+            start = end;
+        }
+        Ok(words)
+    }
+    count(&ordered, 0)
+}
+
 /// Return the existing canonical trie route order for one exact-key hash.
 #[doc(hidden)]
 #[must_use]

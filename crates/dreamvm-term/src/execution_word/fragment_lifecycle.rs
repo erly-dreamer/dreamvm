@@ -772,6 +772,13 @@ pub(super) struct JoinedFragmentBinarySemanticView<'backing> {
 }
 
 impl JoinedFragmentBinarySemanticView<'_> {
+    pub(super) fn flat_copy_words(self) -> u64 {
+        match self.storage {
+            JoinedFragmentBinarySemanticStorage::Inline(_) => 2 + self.bit_len.div_ceil(64),
+            JoinedFragmentBinarySemanticStorage::Leased { .. } => 8,
+        }
+    }
+
     pub(super) const fn kind(self) -> ObjectKind {
         self.kind
     }
@@ -899,6 +906,14 @@ pub(super) struct JoinedFragmentExternalIdentitySemantic<'backing> {
 }
 
 impl<'backing> JoinedFragmentExternalIdentitySemantic<'backing> {
+    pub(super) fn flat_copy_words(&self) -> u64 {
+        match self.owner {
+            FragmentExternalIdentityOwner::Ref(value) => value.beam_heap_words(),
+            FragmentExternalIdentityOwner::Port(value) => value.beam_heap_words(),
+            FragmentExternalIdentityOwner::Pid(value) => value.beam_heap_words(),
+        }
+    }
+
     fn new(owner: &'backing FragmentExternalIdentityOwner, vm: &'backing VmIdentityDomain) -> Self {
         Self { owner, vm }
     }

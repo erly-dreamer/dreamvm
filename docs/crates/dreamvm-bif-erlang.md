@@ -1554,8 +1554,13 @@ OTP's file layout exactly:
   Selected `erts_debug:same/2` compares the two resident tagged words while
   both arguments are joined to one process owner. This preserves OTP's
   physical sharing test; structural equality would give a different answer
-  for equal but separately allocated compound values. Other raw `erts_debug`
-  BIF bodies remain inverse-only pending selected lexical replacements.
+  for equal but separately allocated compound values.
+  Selected `erts_debug:flat_size/1` borrows the original graph and counts
+  copied logical BEAM words through the term owner's observer. Repeated edges
+  and literals remain included; binary shells preserve provenance and map
+  containers follow their canonical routes. The observer does not supply
+  unique sizing with literal exclusion for `size_shared/1`. Other raw
+  `erts_debug` BIF bodies remain inverse-only pending lexical replacements.
   Selected `erl_debugger:supported/0` reads the VM's exact `+D` boot mode and
   installs its boolean through the lexical destination. With debugger support
   disabled, selected breakpoint and enumeration intercepts leave the call to

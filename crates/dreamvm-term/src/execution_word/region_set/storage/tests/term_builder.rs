@@ -3032,3 +3032,67 @@ fn bounded_structural_len_matches_legacy_dynamic_cost_shapes() {
         .unwrap();
     hamt_owner.close();
 }
+
+#[test]
+fn copied_large_flat_map_uses_canonical_key_routes_and_repeated_edges() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let store = PersistentMapStore::from_hamt_pairs_last_wins(
+        domain.vm.clone(),
+        (1..=64)
+            .map(|i| {
+                let (key, _) = fragments.tuple_root(&[i]);
+                (key, persistent_small(i))
+            })
+            .collect(),
+    )
+    .unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let mut pairs = Vec::new();
+        for i in 1..=64 {
+            let element = builder.small(i)?;
+            let key = builder.tuple(&[element])?;
+            // The same original tuple is both key and value. A flat copy
+            // counts both incoming edges, despite the observer's size memo.
+            pairs.push((key, key));
+        }
+        let map = builder.canonical_map_from_destination_ordered_roots(&pairs)?;
+        builder.select_result(map)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        0,
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let built = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+    let source = LiveB5Source::open(&owner).unwrap();
+    let reference = match built.exported_root.decode().unwrap() {
+        DecodedExecutionWord::External(reference) => reference,
+        _ => panic!("the original builder publishes a map descriptor"),
+    };
+    let qualified =
+        LiveRegionSemanticSource::qualified_descriptor(&owner, &source, reference).unwrap();
+    assert_eq!(qualified.kind, DescriptorRecordKind::ResidentFlatMap);
+    let actual = owner
+        .with_term_ref(&domain.lease, built.exported_root, |value| {
+            value.flat_copy_words()
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        actual,
+        store.flat_copy_hamt_words(std::iter::empty()).unwrap() + 4 * 64
+    );
+    drop(source);
+    owner.close();
+}

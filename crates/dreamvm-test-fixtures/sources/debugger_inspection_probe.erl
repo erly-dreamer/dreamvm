@@ -1,0 +1,207 @@
+-module(debugger_inspection_probe).
+-export([main/0, disabled/0, outer/1, inner/1, hibernate/0, finish/2, flat_sizes/0, flat_thresholds/0, hibernate_value/1]).
+-compile(nowarn_deprecated_catch).
+
+%% Ordinary suspension, not debugger registration or a breakpoint, grants
+%% inspection. Keep a real caller, catch slot and retained graph on the stack.
+outer(Value) ->
+    Result = catch inner(Value),
+    {outer, Result}.
+
+inner(Value) ->
+    ?MODULE ! {ready, self()},
+    receive finish -> {inner, Value} end.
+
+hibernate() ->
+    ?MODULE ! {ready, self()},
+    erlang:hibernate(?MODULE, finish, [alpha, [1, 2, 3]]).
+
+finish(A, B) -> {A, B}.
+
+result(Fun) ->
+    try Fun() catch Class:Reason -> {Class, Reason} end.
+
+wait_status(Pid, Status) ->
+    wait_status(Pid, Status, erlang:monotonic_time(millisecond) + 5000).
+
+wait_status(Pid, Status, Deadline) ->
+    case process_info(Pid, status) of
+        {status, Status} -> ok;
+        Other ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> receive after 1 -> wait_status(Pid, Status, Deadline) end;
+                false -> error({status_timeout, Status, Other})
+            end
+    end.
+
+ready(Pid) ->
+    receive {ready, Pid} -> ok after 5000 -> error(ready_timeout) end,
+    wait_status(Pid, waiting).
+
+%% Code is an opaque next-instruction coordinate. Its concrete address is
+%% engine-specific. Preserve its equality, positivity and distinct frame roles;
+%% compare every function, line, slot and frame ordinal without normalization.
+frame_shape(Frames) ->
+    Codes = [Code || {_, _, #{code := Code}} <- Frames],
+    true = lists:all(fun(Code) -> is_integer(Code) andalso Code > 0 end, Codes),
+    true = length(Codes) =:= length(lists:usort(Codes)),
+    [{No, function_shape(Function), Info#{code := {opaque, No}, slots := [slot_shape(Slot) || Slot <- maps:get(slots, Info)]}} ||
+        {No, Function, Info} <- Frames].
+
+check_slots(Pid, Limit, Frames) ->
+    lists:foreach(
+      fun({No, _, #{slots := Slots}}) ->
+          lists:foreach(
+            fun({Index, Value}) ->
+                Value = erl_debugger:peek_stack_frame_slot(Pid, No, Index, Limit)
+            end, lists:enumerate(0, Slots)),
+          undefined = erl_debugger:peek_stack_frame_slot(Pid, No, length(Slots), Limit)
+      end, Frames),
+    undefined = erl_debugger:peek_stack_frame_slot(Pid, length(Frames), 0, Limit).
+
+main() ->
+    register(?MODULE, self()),
+    Pid = spawn(?MODULE, outer, [[1, 2, 3]]),
+    ready(Pid),
+    running = erl_debugger:xregs_count(Pid),
+    running = erl_debugger:stack_frames(Pid, 0),
+    running = erl_debugger:peek_xreg(Pid, 0, 0),
+    running = erl_debugger:peek_stack_frame_slot(Pid, 0, 0, 0),
+    true = erlang:suspend_process(Pid),
+    {status, suspended} = process_info(Pid, status),
+    io:format("waiting=~0tp~n", [erl_debugger:xregs_count(Pid)]),
+    lists:foreach(
+      fun(Limit) ->
+          Frames = erl_debugger:stack_frames(Pid, Limit),
+          Frames = erl_debugger:stack_frames(Pid, Limit),
+          check_slots(Pid, Limit, Frames),
+          io:format("frames~p=~0tp~n", [Limit, frame_shape(Frames)])
+      end, [0, 5, 6]),
+    io:format("indices=~0tp~n",
+              [[{Index, result(fun() -> erl_debugger:peek_xreg(Pid, Index, 0) end)} ||
+                  Index <- [-4294967296, -1, 0, 2147483648, 4294967296, 1 bsl 60]]]),
+    io:format("limits=~0tp~n",
+              [[{Limit, result(fun() -> erl_debugger:stack_frames(Pid, Limit) end) =:=
+                            erl_debugger:stack_frames(Pid, 0)} ||
+                  Limit <- [-4294967296, 4294967296]]]),
+    io:format("badargs=~0tp~n",
+              [[result(fun() -> erl_debugger:xregs_count(self()) end),
+                result(fun() -> erl_debugger:xregs_count(not_a_pid) end),
+                result(fun() -> erl_debugger:peek_xreg(Pid, -1, 0) end),
+                result(fun() -> erl_debugger:peek_xreg(Pid, 0, -1) end),
+                result(fun() -> erl_debugger:stack_frames(Pid, 1 bsl 60) end),
+                result(fun() -> erl_debugger:peek_stack_frame_slot(Pid, -1, 0, 0) end),
+                result(fun() -> erl_debugger:peek_stack_frame_slot(Pid, 0, -1, 0) end)]]),
+    true = erlang:resume_process(Pid),
+    Ref = monitor(process, Pid),
+    Pid ! finish,
+    receive {'DOWN', Ref, process, Pid, normal} -> ok after 5000 -> error(exit_timeout) end,
+    io:format("dead=~0tp~n", [[erl_debugger:xregs_count(Pid),
+               erl_debugger:peek_xreg(Pid, 0, 0), erl_debugger:stack_frames(Pid, 0),
+               erl_debugger:peek_stack_frame_slot(Pid, 0, 0, 0)]]),
+    Hib = spawn(?MODULE, hibernate, []),
+    ready(Hib),
+    true = erlang:suspend_process(Hib),
+    {status, suspended} = process_info(Hib, status),
+    io:format("hibernate=~0tp~n", [{erl_debugger:xregs_count(Hib),
+              [erl_debugger:peek_xreg(Hib, Index, 100) || Index <- [0, 1, 2, 3]],
+              erl_debugger:peek_xreg(Hib, 2, 9),
+              erl_debugger:peek_xreg(Hib, 2, 10),
+              frame_shape(erl_debugger:stack_frames(Hib, 0))}]),
+    halt().
+
+disabled() ->
+    io:format("disabled=~0tp~n", [[
+        result(fun() -> erl_debugger:xregs_count(invalid) end),
+        result(fun() -> erl_debugger:peek_xreg(invalid, invalid, invalid) end),
+        result(fun() -> erl_debugger:stack_frames(invalid, invalid) end),
+        result(fun() -> erl_debugger:peek_stack_frame_slot(invalid, invalid, invalid, invalid) end)]]),
+    halt().
+
+%% Flat size counts a repeated child on every edge, including module literals.
+%% Keep runtime graphs and binary carrier windows beside the literal controls.
+flat_sizes() ->
+    Shared = binary_to_term(term_to_binary([1, 2, 3])),
+    Inline = list_to_binary(lists:seq(1, 50)),
+    Leased = list_to_binary(lists:seq(1, 80)),
+    Window = binary:part(Leased, 3, 40),
+    Bits = <<1:3>>,
+    Captured = fun() -> Shared end,
+    Flat = maps:from_list([{I, I + 1} || I <- lists:seq(1, 3)]),
+    Large = maps:from_list([{I, I + 1} || I <- lists:seq(1, 64)]),
+    Literal = literal_large(),
+    ExtPid = binary_to_term(<<131, 88, 119, 14, "flat@elsewhere",
+                             1:32, 0:32, 1:32>>),
+    ExtPort = binary_to_term(<<131, 120, 119, 14, "flat@elsewhere",
+                              1:64, 1:32>>),
+    ExtRef = binary_to_term(<<131, 90, 3:16, 119, 14, "flat@elsewhere",
+                             1:32, 1:32, 2:32, 3:32>>),
+    Values = [{small, (1 bsl 59) - 1}, {boxed, 1 bsl 59},
+              {large_integer, 1 bsl 80}, {float, 1.5}, {atom, alpha},
+              {nil, []}, {empty_tuple, {}}, {list_literal, [1, 2, 3]},
+              {list_runtime, Shared}, {shared_twice, {Shared, Shared}},
+              {external_fun, fun erlang:length/1}, {captured_fun, Captured},
+              {inline_binary, Inline}, {leased_binary, Leased},
+              {binary_window, Window}, {partial_bits, Bits},
+              {empty_map, #{}}, {flat_map, Flat}, {hamt_map, Large},
+              {updated_hamt, Large#{5 => Shared}},
+              {literal_hamt, Literal}, {nested_literal_map, literal_outer()},
+              {hybrid_hamt, Literal#{5 => Shared}},
+              {local_pid, self()}, {local_ref, make_ref()},
+              {external_pid, ExtPid}, {external_port, ExtPort},
+              {external_ref, ExtRef}],
+    io:format("flat_sizes=~0tp~n", [[{Kind, result(fun() ->
+                    erts_debug:flat_size(Value) end)} || {Kind, Value} <- Values]]),
+    halt().
+
+%% These are genuine module literals. The outer Store retains a compound
+%% Fragment child containing another literal map, rather than a resident-only
+%% tuple assembled after import.
+literal_large() -> #{1 => 2, 2 => 3, 3 => 4, 4 => 5, 5 => 6, 6 => 7, 7 => 8, 8 => 9, 9 => 10, 10 => 11, 11 => 12, 12 => 13, 13 => 14, 14 => 15, 15 => 16, 16 => 17, 17 => 18, 18 => 19, 19 => 20, 20 => 21, 21 => 22, 22 => 23, 23 => 24, 24 => 25, 25 => 26, 26 => 27, 27 => 28, 28 => 29, 29 => 30, 30 => 31, 31 => 32, 32 => 33, 33 => 34, 34 => 35, 35 => 36, 36 => 37, 37 => 38, 38 => 39, 39 => 40, 40 => 41, 41 => 42, 42 => 43, 43 => 44, 44 => 45, 45 => 46, 46 => 47, 47 => 48, 48 => 49, 49 => 50, 50 => 51, 51 => 52, 52 => 53, 53 => 54, 54 => 55, 55 => 56, 56 => 57, 57 => 58, 58 => 59, 59 => 60, 60 => 61, 61 => 62, 62 => 63, 63 => 64, 64 => 65}.
+literal_outer() -> #{1 => {#{1 => 2, 2 => 3, 3 => 4, 4 => 5, 5 => 6, 6 => 7, 7 => 8, 8 => 9, 9 => 10, 10 => 11, 11 => 12, 12 => 13, 13 => 14, 14 => 15, 15 => 16, 16 => 17, 17 => 18, 18 => 19, 19 => 20, 20 => 21, 21 => 22, 22 => 23, 23 => 24, 24 => 25, 25 => 26, 26 => 27, 27 => 28, 28 => 29, 29 => 30, 30 => 31, 31 => 32, 32 => 33, 33 => 34, 34 => 35, 35 => 36, 36 => 37, 37 => 38, 38 => 39, 39 => 40, 40 => 41, 41 => 42, 42 => 43, 43 => 44, 44 => 45, 45 => 46, 46 => 47, 47 => 48, 48 => 49, 49 => 50, 50 => 51, 51 => 52, 52 => 53, 53 => 54, 54 => 55, 55 => 56, 56 => 57, 57 => 58, 58 => 59, 59 => 60, 60 => 61, 61 => 62, 62 => 63, 63 => 64, 64 => 65}}, 2 => 3, 3 => 4, 4 => 5, 5 => 6, 6 => 7, 7 => 8, 8 => 9, 9 => 10, 10 => 11, 11 => 12, 12 => 13, 13 => 14, 14 => 15, 15 => 16, 16 => 17, 17 => 18, 18 => 19, 19 => 20, 20 => 21, 21 => 22, 22 => 23, 23 => 24, 24 => 25, 25 => 26, 26 => 27, 27 => 28, 28 => 29, 29 => 30, 30 => 31, 31 => 32, 32 => 33, 33 => 34, 34 => 35, 35 => 36, 36 => 37, 37 => 38, 38 => 39, 39 => 40, 40 => 41, 41 => 42, 42 => 43, 43 => 44, 44 => 45, 45 => 46, 46 => 47, 47 => 48, 48 => 49, 49 => 50, 50 => 51, 51 => 52, 52 => 53, 53 => 54, 54 => 55, 55 => 56, 56 => 57, 57 => 58, 58 => 59, 59 => 60, 60 => 61, 61 => 62, 62 => 63, 63 => 64, 64 => 65}.
+
+hibernate_value(Value) ->
+    ?MODULE ! {ready, self()},
+    erlang:hibernate(?MODULE, finish, [Value, []]).
+
+%% Compare cap decisions against each engine's own copied geometry. Preserve
+%% the complete returned value, and collect the target before inspection.
+flat_thresholds() ->
+    register(?MODULE, self()),
+    Large = maps:from_list([{I, I + 1} || I <- lists:seq(1, 64)]),
+    Literal = literal_large(),
+    Values = [{large_flat, Large}, {literal_store, Literal},
+              {hybrid, Literal#{5 => [1, 2, 3]}},
+              {nested_literal, literal_outer()}],
+    Rows = [threshold(Kind, Value) || {Kind, Value} <- Values],
+    io:format("thresholds=~0tp~n", [Rows]),
+    halt().
+
+threshold(Kind, Value) ->
+    Pid = spawn(?MODULE, hibernate_value, [Value]),
+    ready(Pid),
+    true = erlang:garbage_collect(Pid),
+    true = erlang:suspend_process(Pid),
+    {status, suspended} = process_info(Pid, status),
+    Args = [Value, []],
+    Words = erts_debug:flat_size(Args),
+    Below = result(fun() -> erl_debugger:peek_xreg(Pid, 2, Words - 1) end),
+    Exact = result(fun() -> erl_debugger:peek_xreg(Pid, 2, Words) end),
+    true = erlang:resume_process(Pid),
+    exit(Pid, kill),
+    {Kind, Below =:= {too_large, Words}, Exact =:= {value, Args}}.
+
+%% Function metadata is a map, whose printed key order is not its meaning.
+%% Retain every original field while sorting only this known metadata role.
+function_shape(Info) when is_map(Info) ->
+    #{function := MFA, line := Line} = Info,
+    MFA = maps:get(function, Info),
+    Line = maps:get(line, Info),
+    {function, MFA, Rest} = maps:next(maps:iterator(Info, ordered)),
+    {line, Line, Done} = maps:next(Rest),
+    none = maps:next(Done),
+    lists:sort(maps:to_list(Info));
+function_shape(Internal) -> Internal.
+
+slot_shape({'catch', Info}) -> {'catch', function_shape(Info)};
+slot_shape(Value) -> Value.

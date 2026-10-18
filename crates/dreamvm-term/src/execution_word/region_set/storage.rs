@@ -30,6 +30,7 @@ mod custody;
 use custody::{Detached, PinCustody, Seated, validate_semantic_transfer_identity};
 mod direct_copy;
 pub use direct_copy::RegionSetGraphCopyCommitLoan;
+mod flat_copy_size;
 mod fragment_copy;
 mod term_build;
 #[cfg(test)]
@@ -188,14 +189,15 @@ use super::super::persistent_map_store::{
     ReachableSemanticBindingFamily, ReachableSemanticBindingNeed, SemanticBinary,
     SemanticBinarySource, SemanticCanonicalIdentity, SemanticEquality, SemanticLocalIdentity,
     SemanticObjectHeader, SemanticResourceIdentity, SemanticScalar, SemanticValue, SemanticWork,
-    SocketPersistentObject, compare_scalars, hash_scalar, lexical_atom_map_scalar,
-    lexical_binary_bit_len, lexical_bounded_map_field, lexical_bounded_persistent_root,
-    lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64, lexical_function_arity_argument,
-    lexical_is_tagged_tuple, lexical_otp_utf_sizing_role, lexical_project_iodata,
-    lexical_project_persistent_iodata, lexical_socket_address, lexical_socket_controls,
-    lexical_socket_iov_prefix, lexical_visit_persistent_list, lexical_visit_projected_list,
-    scalar_equal_with, scalar_rank, semantic_compare_prepared_operation,
-    semantic_equal_prepared_operation, semantic_hash_prepared_operation, socket_persistent_field,
+    SocketPersistentObject, canonical_map_field_hash, compare_scalars, hash_scalar,
+    lexical_atom_map_scalar, lexical_binary_bit_len, lexical_bounded_map_field,
+    lexical_bounded_persistent_root, lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64,
+    lexical_function_arity_argument, lexical_is_tagged_tuple, lexical_otp_utf_sizing_role,
+    lexical_project_iodata, lexical_project_persistent_iodata, lexical_socket_address,
+    lexical_socket_controls, lexical_socket_iov_prefix, lexical_visit_persistent_list,
+    lexical_visit_projected_list, scalar_equal_with, scalar_rank,
+    semantic_compare_prepared_operation, semantic_equal_prepared_operation,
+    semantic_hash_prepared_operation, semantic_scalar_flat_copy_words, socket_persistent_field,
     socket_persistent_header, socket_persistent_native_field, socket_persistent_root_value,
 };
 #[cfg(test)]

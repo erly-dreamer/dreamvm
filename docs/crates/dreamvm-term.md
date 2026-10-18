@@ -1768,6 +1768,36 @@ ordinal order on the qualified pinned OTP build; its C `qsort` comparator does
 not specify equal-key ordering across libc implementations. Per-slot charges,
 capacity refusal, roots, cancellation and owner qualification stay unchanged.
 
+## Flat copied-size observation
+
+The borrowed observer supplies `erts_debug:flat_size/1` with copied logical
+BEAM words, the same quantity required by debugger maximum-term-size checks.
+Repeated graph edges count repeatedly, module literals remain included, and
+the global empty tuple
+contributes zero. Binary carrier provenance determines its copied shell.
+Physical RegionSet occupancy and the partial construction allocation counter
+cannot supply this quantity.
+
+HAMT container geometry follows the canonical routing owner. A Hybrid map's
+disjoint Store and resident-origin routes contribute one logical head and
+merged prefix/collision structure, rather than two physical heads. Only cached
+scalar routes are staged; original key/value graphs remain borrowed. The
+observer memoizes completed subtree sizes within the loan, adding the result
+again for each incoming edge. Large resident Flat descriptors and raw Fragment
+pair payloads have no cached route table; their keys use the same bounded
+borrowed semantic hashing kernel as map iteration, then the same container
+geometry helper. No observed value graph is copied or rooted separately, and
+no alternative key hash or shadow map is introduced.
+
+OTP's internal map hash is representation-local (`erl_term_hashing.h`). Equal
+maps with identical sorted ETF bytes can have different `flat_size` counts
+across VM histories, including atom creation history. Portable scalar, tuple,
+list, flat-map and callable counts remain exact. HAMT laws compare each
+engine's original geometry and unchanged-route child-size deltas; they do not
+pin DREAM's private routes to one OTP process's numeric topology. These are logical copied
+container words, distinct from actual B5 allocation and from the unique-object
+and literal-exclusion contract below.
+
 ## Unique semantic size observation
 
 `erts_debug:size_shared/1` needs a source-owned observation of unique BEAM

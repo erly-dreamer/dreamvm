@@ -341,6 +341,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // `erl_debugger` attach / breakpoint-hit / suspend / resume differential
     // fixture (OTP 28+ process debugger). Source: sources/erl_debugger_attach_test.erl.
     "erl_debugger_attach_test",
+    "debugger_inspection_probe",
     // `erl_debugger` AUTO-HIT differential fixture: a line breakpoint installed
     // via `erl_debugger:breakpoint/3` (no explicit `erts_internal:breakpoint/4`)
     // suspends a worker running the instrumented line. Compiled with

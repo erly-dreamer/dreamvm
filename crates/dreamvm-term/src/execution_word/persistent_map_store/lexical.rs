@@ -40,6 +40,11 @@ where
         data,
         bit_start,
         bit_len,
+    }
+    | SemanticBinary::Leased {
+        data,
+        bit_start,
+        bit_len,
     } = binary
     {
         let available =

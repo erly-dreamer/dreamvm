@@ -4998,3 +4998,79 @@ fn fixed_hash_stream_is_reproducible_and_axis_sensitive() {
     assert_eq!(first, second);
     assert_ne!(first, changed);
 }
+
+#[test]
+fn copied_route_union_matches_single_canonical_hamt_geometry() {
+    fn physical_words(map: &OtpHamtMap<u64, u64>) -> u64 {
+        map.physical_events()
+            .map(|event| match event {
+                OtpHamtPhysicalEvent::HeadBitmapStart { child_count, .. }
+                | OtpHamtPhysicalEvent::HeadArray16Start { child_count, .. } => {
+                    2 + child_count as u64
+                }
+                OtpHamtPhysicalEvent::BitmapStart { child_count, .. } => 1 + child_count as u64,
+                OtpHamtPhysicalEvent::CollisionStart { len, .. } => 1 + len as u64,
+                OtpHamtPhysicalEvent::Entry(_) => 2,
+                _ => 0,
+            })
+            .sum()
+    }
+    let cases = [
+        vec![0, 1, 2, 3],
+        (0..16).collect(),
+        vec![0, 1 << 60, 2 << 60, 3 << 60],
+        vec![42; 40],
+        (0..80).map(|n| n * 0x111_111).collect(),
+    ];
+    for routes in cases {
+        let mut ordinary = OtpHamtMap::new();
+        let mut base = OtpHamtMap::new();
+        let mut overlay = OtpHamtMap::new();
+        for (key, route) in routes.into_iter().enumerate() {
+            let hash = MapKeyHash64::from_raw(route);
+            ordinary = insert_u64(&ordinary, hash, key as u64, key as u64, InsertPolicy::Put)
+                .unwrap_or_else(|_| panic!("ordinary route insertion succeeds"))
+                .map;
+            let selected = if key % 3 == 0 {
+                &mut overlay
+            } else {
+                &mut base
+            };
+            *selected = insert_u64(selected, hash, key as u64, key as u64, InsertPolicy::Put)
+                .unwrap_or_else(|_| panic!("disjoint route insertion succeeds"))
+                .map;
+        }
+        let actual = flat_copy_container_words(
+            base.iter()
+                .map(Entry::hash)
+                .chain(overlay.iter().map(Entry::hash)),
+        )
+        .unwrap();
+        assert_eq!(actual, physical_words(&ordinary));
+        let (route, key, value) = base
+            .iter()
+            .next()
+            .map(|entry| (entry.hash(), *entry.key(), *entry.value()))
+            .expect("each case retains base entries");
+        base = base
+            .remove(route, &key, &U64Semantics, &mut ())
+            .unwrap()
+            .map;
+        overlay = insert_u64(&overlay, route, key, value + 100, InsertPolicy::Put)
+            .unwrap_or_else(|_| panic!("pruned base key moves into overlay"))
+            .map;
+        ordinary = insert_u64(&ordinary, route, key, value + 100, InsertPolicy::Put)
+            .unwrap_or_else(|_| panic!("ordinary update preserves the canonical route"))
+            .map;
+        assert_eq!(
+            flat_copy_container_words(
+                base.iter()
+                    .map(Entry::hash)
+                    .chain(overlay.iter().map(Entry::hash)),
+            )
+            .unwrap(),
+            physical_words(&ordinary)
+        );
+    }
+    assert_eq!(flat_copy_container_words(std::iter::empty()).unwrap(), 0);
+}

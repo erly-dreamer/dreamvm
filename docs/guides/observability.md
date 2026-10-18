@@ -213,6 +213,19 @@ integers are boxed, so separately rebuilt equal integers can have different
 object identities. For example, two runtime `binary_to_integer/1` calls on
 `<<"576460752303423488">>` produce equal values and distinct boxed objects.
 
+`erts_debug:flat_size/1` reports the logical BEAM words needed to copy a
+value, including literals and repeated child edges:
+
+```erlang
+Shared = [a, b, c],
+15 = erts_debug:flat_size({Shared, Shared}).
+```
+
+Binary carrier provenance and map routing contribute to the count. Equal
+large maps can have different counts in different VM histories because OTP's
+internal routing hash is representation-local. This copied-word quantity is
+separate from live allocation bytes and unique-object sizing.
+
 For a snapshot of every native process, `dreamvm:native_info/0` paginates:
 
 ```erlang

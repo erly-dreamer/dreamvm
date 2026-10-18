@@ -1629,6 +1629,50 @@ pub(super) enum SemanticScalar<'source> {
     Nil,
 }
 
+/// Count the copied BEAM shell of an already-qualified scalar.
+/// Repeated edges are handled by the borrowed graph observer, not here.
+pub(super) fn semantic_scalar_flat_copy_words(
+    scalar: SemanticScalar<'_>,
+) -> Result<u64, PersistentMapRejection> {
+    let local = |identity: SemanticLocalIdentity, internal: bool| match identity {
+        SemanticLocalIdentity::Ref { len, .. } if internal => {
+            if len == 5 {
+                4
+            } else {
+                3
+            }
+        }
+        SemanticLocalIdentity::Ref { len, .. } => 4 + u64::from(len) / 2,
+        SemanticLocalIdentity::Pid { .. } | SemanticLocalIdentity::Port { .. } => {
+            if internal {
+                0
+            } else {
+                4
+            }
+        }
+    };
+    Ok(match scalar {
+        SemanticScalar::Small(_) | SemanticScalar::Atom(_) | SemanticScalar::Nil => 0,
+        SemanticScalar::BigInt(value) => u64::try_from(value.limb_count())
+            .ok()
+            .and_then(|words| words.checked_add(1))
+            .ok_or(PersistentMapRejection::CounterOverflow)?,
+        SemanticScalar::Float(_) => 2,
+        SemanticScalar::LocalIdentity(value) => local(value, true),
+        SemanticScalar::CanonicalIdentity(value) => local(value.value, value.internal),
+        SemanticScalar::ExternalIdentity(value) => value.flat_copy_words(),
+        // Legacy resources project as magic-reference shells.
+        SemanticScalar::Resource(_) => 3,
+        SemanticScalar::Binary(value) => match value {
+            SemanticBinary::Fragment(value) => value.flat_copy_words(),
+            SemanticBinary::Leased { .. } => 8,
+            SemanticBinary::Source { bit_len, .. } | SemanticBinary::Borrowed { bit_len, .. } => {
+                2 + bit_len.div_ceil(64)
+            }
+        },
+    })
+}
+
 /// One live resident identity plus the current local node incarnation needed
 /// to compare it with a detached Store's compact local identity shell.
 #[derive(Clone)]
@@ -1744,6 +1788,11 @@ pub(super) enum SemanticBinary<'source> {
         token: u64,
         bit_len: u64,
     },
+    Leased {
+        data: &'source [u8],
+        bit_start: u64,
+        bit_len: u64,
+    },
     Borrowed {
         data: &'source [u8],
         bit_start: u64,
@@ -1760,7 +1809,7 @@ impl SemanticBinary<'_> {
         match self {
             Self::Fragment(view) => view.bit_len(),
             Self::Source { bit_len, .. } => bit_len,
-            Self::Borrowed { bit_len, .. } => bit_len,
+            Self::Borrowed { bit_len, .. } | Self::Leased { bit_len, .. } => bit_len,
         }
     }
 
@@ -1769,6 +1818,11 @@ impl SemanticBinary<'_> {
             Self::Fragment(view) => view.chunk_bits(start),
             Self::Source { source, token, .. } => source.chunk_bits(token, start),
             Self::Borrowed {
+                data,
+                bit_start,
+                bit_len,
+            }
+            | Self::Leased {
                 data,
                 bit_start,
                 bit_len,
@@ -5170,8 +5224,49 @@ fn exact_semantic_hash_using_budget<Source>(
 where
     Source: ExactMapKeySemanticSource,
 {
+    exact_semantic_value_hash_using_budget(routing, source, source.root_value()?, budget)
+}
+
+/// Hash an uncached map key through the original canonical semantic kernel.
+/// The field and its graph remain borrowed under the supplied source.
+pub(super) fn canonical_map_field_hash<Source>(
+    source: &Source,
+    object: Source::Object,
+    field: usize,
+) -> Result<MapKeyHash64, PersistentMapRejection>
+where
+    Source: ExactMapKeySemanticSource,
+{
+    let hash = match source.semantic_workspace_budget() {
+        Some(budget) => exact_semantic_value_hash_using_budget(
+            &FixedMapKeyState,
+            source,
+            source.object_field_value(object, field)?,
+            budget,
+        )?,
+        None => {
+            let operation = PreparedSemanticOperation::new(());
+            exact_semantic_value_hash_using_budget(
+                &FixedMapKeyState,
+                source,
+                source.object_field_value(object, field)?,
+                &operation.budget,
+            )?
+        }
+    };
+    Ok(MapKeyHash64::from_raw(hash.0))
+}
+
+fn exact_semantic_value_hash_using_budget<'source, Source>(
+    routing: &FixedMapKeyState,
+    source: &'source Source,
+    root: SemanticValue<'source, Source::Object>,
+    budget: &SemanticWorkspaceBudget,
+) -> Result<(u64, SemanticWork), PersistentMapRejection>
+where
+    Source: ExactMapKeySemanticSource,
+{
     let mut work = SemanticWork::default();
-    let root = source.root_value()?;
     let SemanticValue::Object(root) = root else {
         let SemanticValue::Scalar(scalar) = root else {
             unreachable!()
@@ -16877,6 +16972,16 @@ const _: () = {
 };
 
 impl PersistentMapStore {
+    pub(super) fn flat_copy_hamt_words(
+        &self,
+        additional: impl Iterator<Item = MapKeyHash64>,
+    ) -> Result<u64, PersistentMapRejection> {
+        crate::otp_hamt::flat_copy_container_words(
+            self.map.iter().map(OtpHamtEntry::hash).chain(additional),
+        )
+        .map_err(map_cursor_error)
+    }
+
     pub(super) fn persistent_term_new(vm: VmIdentityDomain) -> Self {
         Self::new_hamt_dynamic(vm)
     }
