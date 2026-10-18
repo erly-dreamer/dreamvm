@@ -7473,10 +7473,11 @@ impl<'owner> LiveB5Source<'owner> {
         vm: &crate::VmIdentityDomain,
         fragment: crate::execution_word::UniqueFragmentIdentity,
         root: ResolvedFragmentRoot,
-        mut charge: impl FnMut(usize),
     ) -> Result<Option<ExecutionWord>, FragmentHeapCopyRejection> {
+        // The search is logarithmic over the origins this process's own
+        // literals created, not work proportional to the term, so it charges
+        // nothing: a reused literal costs no reductions, as in OTP.
         let first = self.literal_origins.partition_point(|entry| {
-            charge(128);
             entry
                 .origin
                 .compare_fragment(fragment)
@@ -7486,7 +7487,6 @@ impl<'owner> LiveB5Source<'owner> {
         let Some(entry) = self.literal_origins[first..]
             .iter()
             .take_while(|entry| {
-                charge(128);
                 entry
                     .origin
                     .compare_fragment(fragment)

@@ -776,7 +776,6 @@ impl RegionSetOwner {
         vm_matches: bool,
         selection: &crate::ActivatedModuleLiteralSelection<'activation>,
         source: &LiveB5Source<'_>,
-        lookup_work: &mut usize,
         qualification_work: &mut usize,
     ) -> Result<Option<ExecutionWord>, FragmentHeapCopyRejection> {
         if !vm_matches {
@@ -794,7 +793,6 @@ impl RegionSetOwner {
                     vm,
                     fragment,
                     root,
-                    |work| *lookup_work = lookup_work.saturating_add(work),
                 ) {
                     Ok(word) => {
                         reused_word = word;
@@ -857,16 +855,10 @@ impl RegionSetOwner {
         selection: &crate::ActivatedModuleLiteralSelection<'_>,
     ) -> Option<ExecutionWord> {
         let source = LiveB5Source::open_region_set_detach(self).ok()?;
-        let (mut lookup_work, mut qualification_work) = (0, 0);
-        self.reused_literal_word(
-            true,
-            selection,
-            &source,
-            &mut lookup_work,
-            &mut qualification_work,
-        )
-        .ok()
-        .flatten()
+        let mut qualification_work = 0;
+        self.reused_literal_word(true, selection, &source, &mut qualification_work)
+            .ok()
+            .flatten()
     }
 
     /// Reuse a complete borrowed activated selection without import preparation.
@@ -954,17 +946,15 @@ impl RegionSetOwner {
                         FragmentHeapCopyAdmissionRejection::SourceVmMismatch,
                     ));
                 }
-                let mut lookup_work = 0_usize;
                 let mut qualification_work = 0_usize;
                 let word = self.reused_literal_word(
                     selection.matches_reuse_vm(lease),
                     &selection,
                     &source,
-                    &mut lookup_work,
                     &mut qualification_work,
                 );
                 // Retain attempted work even when the qualified lookup refuses.
-                charge(lookup_work.saturating_add(qualification_work));
+                charge(qualification_work);
                 let Some(word) = word? else {
                     return Ok(None);
                 };
