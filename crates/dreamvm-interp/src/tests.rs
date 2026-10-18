@@ -7790,102 +7790,119 @@ fn real_recursive_external_entry_charges_each_invocation_once() {
 
 #[test]
 fn real_call_ext_original_argument_completion_invokes_once_and_charges_once() {
-    let atoms = Arc::new(make_atom_table());
-    let bifs = BifTable::new();
-    let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
-    let domain = activation
-        .server
-        .lock()
-        .unwrap()
-        .vm_identity_domain()
-        .clone();
-    let portable = lower_test_module(
-        dreamvm_test_fixtures::fixture_bytes("call_ext_append_probe"),
-        &bifs,
-    );
-    let name = portable.module_name().clone();
-    let module = activation.publish(
-        Arc::new(portable),
-        dreamvm_loader::LoadedModuleInfo {
-            name,
-            md5: [0; 16],
-            on_load: None,
-        },
-        None,
-    );
-    let mut table = ProcessTable::new_with_runtime_limits_in_term_domain(
-        Arc::clone(&atoms),
-        Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
-        Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
-        dreamvm_process::ProcessLimit::DEFAULT,
-        domain.clone(),
-        activation._term_owner.acquire_scheduler_lease().unwrap(),
-    );
-    let providers = ProcessBifTable::new();
-    let mut heap =
-        dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 128).unwrap();
-    let mut process = heap
-        .with_term_scope(|scope| Process::new_in_term_scope(domain.mint_pid(1, 0).unwrap(), scope));
-    process.ip = module
-        .module()
-        .resolve_function(&erly_symbols::Atom::known("append"), 2)
-        .unwrap();
-    process.seed_activated_dispatch_module(&module);
-    process.fcalls = 100;
-    let proof = dreamvm_term::execution_word_proof();
-    let right = proof
-        .atom(atoms.intern("not_a_list").unwrap().index())
-        .unwrap();
-    process.x_regs[0] = process.nil_word;
-    process.x_regs[1] = right;
-    struct RegistryRestore(Option<Arc<dreamvm_bif_erlang::VmRegistries>>);
-    impl Drop for RegistryRestore {
-        fn drop(&mut self) {
-            dreamvm_bif_erlang::restore_current_vm(self.0.take());
-        }
-    }
-    let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
-    let vm = Arc::new(
-        dreamvm_bif_erlang::VmRegistries::with_spawn_defaults_environment_and_identity(
+    for source_was_paid in [false, true] {
+        let atoms = Arc::new(make_atom_table());
+        let bifs = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+        let domain = activation
+            .server
+            .lock()
+            .unwrap()
+            .vm_identity_domain()
+            .clone();
+        let portable = lower_test_module(
+            dreamvm_test_fixtures::fixture_bytes("call_ext_append_probe"),
+            &bifs,
+        );
+        let name = portable.module_name().clone();
+        let module = activation.publish(
+            Arc::new(portable),
+            dreamvm_loader::LoadedModuleInfo {
+                name,
+                md5: [0; 16],
+                on_load: None,
+            },
+            None,
+        );
+        let mut table = ProcessTable::new_with_runtime_limits_in_term_domain(
+            Arc::clone(&atoms),
             Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
-            Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
-            domain,
-        )
-        .expect("qualified test VM registry in the fixture identity domain"),
-    );
-    dreamvm_bif_erlang::set_current_vm(Arc::clone(&vm));
-
-    let (final_fcalls, inline_invocations, direct_completions) =
-        heap.with_term_scope(|mut scope| {
-            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
-            let expected = right;
-            let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
-            context.term_context = Some(&terms);
-            context.vm_registries = Some(&vm);
-            let mut dispatcher =
-                test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context))
-                    .with_preemptible(false);
-            let result = dispatcher
-                .run_slot()
-                .expect("the real CallExt fixture returns normally");
-            assert_eq!(result, expected);
-            (
-                dispatcher.process.fcalls,
-                dispatcher.test_inline_stateless_bif_invocations,
-                dispatcher.test_inline_stateless_bif_direct_completions,
-            )
+            Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
+            dreamvm_process::ProcessLimit::DEFAULT,
+            domain.clone(),
+            activation._term_owner.acquire_scheduler_lease().unwrap(),
+        );
+        let providers = ProcessBifTable::new();
+        let mut heap =
+            dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 128).unwrap();
+        let mut process = heap.with_term_scope(|scope| {
+            Process::new_in_term_scope(domain.mint_pid(1, 0).unwrap(), scope)
         });
+        process.ip = module
+            .module()
+            .resolve_function(&erly_symbols::Atom::known("append"), 2)
+            .unwrap();
+        process.seed_activated_dispatch_module(&module);
+        if source_was_paid {
+            assert!(matches!(
+                module.instructions[process.ip],
+                Instruction::CallExt { .. }
+            ));
+            process.paid_call_source = Some(PaidCallSource {
+                owner: Arc::clone(&process.dispatch_module.as_ref().unwrap().record),
+                ip: process.ip,
+            });
+        }
+        process.fcalls = 100;
+        let proof = dreamvm_term::execution_word_proof();
+        let right = proof
+            .atom(atoms.intern("not_a_list").unwrap().index())
+            .unwrap();
+        process.x_regs[0] = process.nil_word;
+        process.x_regs[1] = right;
+        struct RegistryRestore(Option<Arc<dreamvm_bif_erlang::VmRegistries>>);
+        impl Drop for RegistryRestore {
+            fn drop(&mut self) {
+                dreamvm_bif_erlang::restore_current_vm(self.0.take());
+            }
+        }
+        let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
+        let vm = Arc::new(
+            dreamvm_bif_erlang::VmRegistries::with_spawn_defaults_environment_and_identity(
+                Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+                Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+                domain,
+            )
+            .expect("qualified test VM registry in the fixture identity domain"),
+        );
+        dreamvm_bif_erlang::set_current_vm(Arc::clone(&vm));
 
-    assert_eq!(inline_invocations, 1, "the selected BIF body runs once");
-    assert_eq!(
-        direct_completions, 1,
-        "the original-argument CallExt takes the direct completion branch"
-    );
-    assert_eq!(
-        100 - final_fcalls,
-        3,
-        "CallExt, lowered CallOnly, and identity Return debit once; ++/2 owns continuation cost"
-    );
+        let (final_fcalls, inline_invocations, direct_completions) =
+            heap.with_term_scope(|mut scope| {
+                let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+                let expected = right;
+                let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+                context.term_context = Some(&terms);
+                context.vm_registries = Some(&vm);
+                let mut dispatcher = test_dispatcher::<LatencyPolicy>(
+                    &mut process,
+                    &module,
+                    &bifs,
+                    Some(&mut context),
+                )
+                .with_preemptible(false);
+                let result = dispatcher
+                    .run_slot()
+                    .expect("the real CallExt fixture returns normally");
+                assert_eq!(result, expected);
+                (
+                    dispatcher.process.fcalls,
+                    dispatcher.test_inline_stateless_bif_invocations,
+                    dispatcher.test_inline_stateless_bif_direct_completions,
+                )
+            });
+
+        assert_eq!(inline_invocations, 1, "the selected BIF body runs once");
+        assert_eq!(
+            direct_completions, 1,
+            "the original-argument CallExt takes the direct completion branch"
+        );
+        assert_eq!(
+            i32::from(source_was_paid) + 100 - final_fcalls,
+            3,
+            "CallExt, lowered CallOnly, and identity Return debit once; ++/2 owns continuation cost"
+        );
+    }
 }
 
 /// A real file wrapper must park its accepted embedded recipe in the

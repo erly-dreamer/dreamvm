@@ -9904,21 +9904,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .is_some_and(|source| source.matches(self.cur_module.owner(), ip));
             assert!(
                 self.process.paid_call_source.is_none() || paid_call_source,
-                "unfinished call admission retains its exact paid source: current={}:{} {:?}, canonical_ip={}, source={:?}",
-                module_arc.module_name(),
-                ip,
-                instr,
-                self.process.ip,
-                self.process.paid_call_source.as_ref().map(|source| {
-                    let owner = ExecutionModuleDispatchBorrow(Arc::clone(&source.owner));
-                    format!(
-                        "{}:{} {:?} same_owner={}",
-                        owner.module_name(),
-                        source.ip,
-                        owner.instructions.get(source.ip),
-                        Arc::ptr_eq(&source.owner, &self.cur_module.owner().record)
-                    )
-                })
+                "unfinished call admission retains its exact paid source"
             );
             let mut fcalls_before_instruction = fcalls;
             let semantic_continuation = matches!(
@@ -10281,6 +10267,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 .expect("a completed CallExt advances one instruction");
                             self.process.ip = ip;
                             self.process.fcalls = fcalls;
+                            // This inline terminal commits outside the canonical
+                            // state bridge. Consume its paid source before the
+                            // postlude can expose the completed next instruction.
+                            self.retire_paid_call_source_after_transition();
 
                             self.finish_successful_instruction_postlude(&mut ip, &mut fcalls)?;
                             continue;
