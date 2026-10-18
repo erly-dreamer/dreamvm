@@ -1277,8 +1277,8 @@ impl PurgeReturnShape {
 /// `erts_process_gc_info` pass. Five of the eleven keys
 /// (`heap_block_size`, `old_heap_block_size`, `recent_size`, `old_heap_size`,
 /// `heap_size`) read the [`ProcessHeap`]; one (`stack_size`) reads the
-/// interpreter Y-stack; the remaining five are binary-vheap / message-buffer
-/// counters DREAM does not separately track. Because one element (`stack_size`)
+/// interpreter Y-stack; the remaining five describe tracked binary virtual
+/// heaps and the message-buffer projection. Because one element (`stack_size`)
 /// is only reachable from the target's own dispatch context, the whole key is
 /// served through one owner-routed introspection snapshot for a consistent
 /// point-in-time view. This struct carries the heap-derived values gathered at
