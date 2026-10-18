@@ -8,6 +8,8 @@
 
 #[cfg(feature = "execution-word-jit")]
 mod execution_word_invocation;
+#[cfg(feature = "callback-ancestry-consumer")]
+pub use execution_word_invocation::callback_ancestry_benchmark;
 #[cfg(feature = "execution-word-jit")]
 pub use execution_word_invocation::selected_native_code_service_factory;
 
@@ -2195,7 +2197,7 @@ impl NativeCodeService {
     /// build to produce the object, maps and P2 seal. Every pending result means
     /// the caller must continue in
     /// the interpreter; polling is test evidence, not scheduler blocking.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "callback-ancestry-consumer"))]
     fn request_module(
         &self,
         module: &DreamModule,
