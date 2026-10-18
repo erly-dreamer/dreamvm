@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0]).
+-export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, multi_pending_accept/0]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -292,3 +292,21 @@ active_pending_accept(NextMode) ->
     ok=gen_tcp:send(A,<<"donor">>),Donor=gen_tcp:recv(C,0,3000),
     io:format("ACTIVE_ACCEPT_~p=~0p~n",[NextMode,{Before,Input,Next,Donor}]),
     gen_tcp:close(OldC),clean(L,C,A).
+
+%% Multi-accept timers retain their own callbacks after current-role FDOPEN.
+%% The last callback restores LISTENING even though the donor is connected.
+multi_pending_accept() ->
+    {ok,W}=gen_tcp:listen(0,[binary,{active,false}]),
+    {ok,F0}=prim_inet:getfd(W), {L,C,A,F}=pair(),
+    {ok,R1}=prim_inet:async_accept(W,1000),
+    {ok,R2}=prim_inet:async_accept(W,1500),
+    [1]=port_control(W,16#03f1a30d,<<1,1,F:32,1:32>>),
+    First=receive {inet_async,W,R1,V1}->V1 after 3000->missing end,
+    Second=receive {inet_async,W,R2,V2}->V2 after 3000->missing end,
+    Status=port_control(W,16#03f1a310,<<>>),
+    Read=port_control(W,16#03f1a32a,<<1000:32,0:32>>),
+    [1]=port_control(W,16#03f1a30d,<<1,1,F0:32,1:32>>),
+    ok=prim_inet:close(W), ok=gen_tcp:send(A,<<"donor">>),
+    Donor=gen_tcp:recv(C,0,3000),
+    io:format("MULTI_ROLE=~0p~n",[{First,Second,Status,Read,Donor}]),
+    clean(L,C,A).

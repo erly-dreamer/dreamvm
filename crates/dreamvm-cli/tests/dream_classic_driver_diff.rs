@@ -807,3 +807,16 @@ fn linked_prim_inet_descriptor_roles_keep_accept_token_during_active_delivery() 
         stock
     );
 }
+
+#[test]
+fn linked_prim_inet_descriptor_roles_preserve_multi_accept_timers() {
+    let stock = verdict(&run_descriptor_fixture("multi_pending_accept", false));
+    assert_eq!(
+        stock,
+        "MULTI_ROLE={{error,timeout},{error,timeout},[1,0,0,0,9],[0,101,110,111,116,99,111,110,110],{ok,<<\"donor\">>}}"
+    );
+    assert_eq!(
+        verdict(&run_descriptor_fixture("multi_pending_accept", true)),
+        stock
+    );
+}
