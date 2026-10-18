@@ -54,6 +54,7 @@ impl RegionSetOwner {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn collect_stopped_for(
         self,
         lease: &SchedulerTermLease,
@@ -86,15 +87,42 @@ impl RegionSetOwner {
     }
 
     pub(super) fn collect_stopped_inner(
-        mut self,
+        self,
         lease: Option<&SchedulerTermLease>,
         roots: Box<[ExecutionWord]>,
         mode: B5CollectionMode,
         excluded: Option<RegionSetCollectionRootRange>,
         faults: RelocationFaultSelector,
     ) -> Result<B5CollectionSuccess, B5CollectionFailure> {
+        match self.collect_stopped_inner_with_admission(
+            lease,
+            roots,
+            mode,
+            excluded,
+            faults,
+            |_| true,
+        )? {
+            B5CollectionOutcome::Collected(success) => Ok(success),
+            B5CollectionOutcome::Refused { .. } => {
+                unreachable!("unconditional collection admission cannot refuse")
+            }
+        }
+    }
+
+    pub(super) fn collect_stopped_inner_with_admission(
+        mut self,
+        lease: Option<&SchedulerTermLease>,
+        roots: Box<[ExecutionWord]>,
+        mode: B5CollectionMode,
+        excluded: Option<RegionSetCollectionRootRange>,
+        faults: RelocationFaultSelector,
+        admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
+    ) -> Result<B5CollectionOutcome, B5CollectionFailure> {
         if self.is_empty() == Ok(true) {
-            return Ok(B5CollectionSuccess {
+            if !admit(RegionSetCollectionExcludedReachability::default()) {
+                return Ok(B5CollectionOutcome::Refused { owner: self, roots });
+            }
+            return Ok(B5CollectionOutcome::Collected(B5CollectionSuccess {
                 owner: self,
                 roots,
                 report: B5CollectionReport {
@@ -114,7 +142,7 @@ impl RegionSetOwner {
                     excluded: RegionSetCollectionExcludedReachability::default(),
                 },
                 retirement_incident: None,
-            });
+            }));
         }
         #[cfg(feature = "test-observability")]
         let _observation =
@@ -125,9 +153,11 @@ impl RegionSetOwner {
             });
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.relocation_attempts += 1);
-        let prepared = match self.prepare_stopped_collection(lease, &roots, mode, excluded, &faults)
-        {
-            Ok(prepared) => prepared,
+        let prepared = match self.prepare_stopped_collection_with_admission(
+            lease, &roots, mode, excluded, &faults, admit,
+        ) {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => return Ok(B5CollectionOutcome::Refused { owner: self, roots }),
             Err(rejection) => {
                 return Err(B5CollectionFailure {
                     owner: self,
@@ -146,12 +176,12 @@ impl RegionSetOwner {
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.relocation_commits += 1);
 
-        Ok(B5CollectionSuccess {
+        Ok(B5CollectionOutcome::Collected(B5CollectionSuccess {
             owner: self,
             roots: prepared.roots,
             report: prepared.report,
             retirement_incident,
-        })
+        }))
     }
 
     #[cfg(test)]
@@ -366,6 +396,7 @@ impl RegionSetOwner {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn prepare_stopped_collection(
         &self,
         lease: Option<&SchedulerTermLease>,
@@ -374,6 +405,26 @@ impl RegionSetOwner {
         excluded_range: Option<RegionSetCollectionRootRange>,
         faults: &RelocationFaultSelector,
     ) -> Result<PreparedB5Collection, B5RelocationRejection> {
+        self.prepare_stopped_collection_with_admission(
+            lease,
+            roots,
+            mode,
+            excluded_range,
+            faults,
+            |_| true,
+        )
+        .map(|prepared| prepared.expect("unconditional collection admission cannot refuse"))
+    }
+
+    fn prepare_stopped_collection_with_admission(
+        &self,
+        lease: Option<&SchedulerTermLease>,
+        roots: &[ExecutionWord],
+        mode: B5CollectionMode,
+        excluded_range: Option<RegionSetCollectionRootRange>,
+        faults: &RelocationFaultSelector,
+        admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
+    ) -> Result<Option<PreparedB5Collection>, B5RelocationRejection> {
         faults.check(RelocationFaultPoint::BeforePlanning)?;
         let source = LiveB5Source::open(self)?;
         let mut minor_roots = Vec::new();
@@ -490,6 +541,9 @@ impl RegionSetOwner {
                 )
             }
         };
+        if !admit(excluded) {
+            return Ok(None);
+        }
         let expected_binary_vheap = reachability
             .binary_vheap
             .after_collection(mode, reachability.young_binary_survivors)?;
@@ -596,7 +650,7 @@ impl RegionSetOwner {
                 candidate_bytes: candidate.requested_bytes().expect("validated candidate retains its layout"),
             });
         }
-        Ok(PreparedB5Collection {
+        Ok(Some(PreparedB5Collection {
             candidate,
             roots: rewritten_roots,
             report: B5CollectionReport {
@@ -618,7 +672,7 @@ impl RegionSetOwner {
                 excluded,
             },
             retirement: source.retirement_plan(),
-        })
+        }))
     }
 
     /// Record scalar physical backing at an owning collection checkpoint.

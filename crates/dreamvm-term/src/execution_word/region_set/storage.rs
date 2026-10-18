@@ -2139,6 +2139,14 @@ struct FragmentHeapCopyTransitFailure {
     retirement_incident: Option<B5RetirementIncident>,
 }
 
+enum B5CollectionOutcome {
+    Collected(B5CollectionSuccess),
+    Refused {
+        owner: RegionSetOwner,
+        roots: Box<[ExecutionWord]>,
+    },
+}
+
 struct B5CollectionSuccess {
     owner: RegionSetOwner,
     roots: Box<[ExecutionWord]>,
@@ -10281,6 +10289,23 @@ impl RegionSetOwner {
         roots: &mut [ExecutionWord],
         excluded: Option<RegionSetCollectionRootRange>,
     ) -> Result<RegionSetCollectionCommit, RegionSetCollectionRejection> {
+        self.compact_stopped_roots_with_collection_admission(lease, kind, roots, excluded, |_| true)
+            .map(|commit| commit.expect("unconditional collection admission cannot refuse"))
+    }
+
+    /// Admit the original stopped collection after exact root attribution and
+    /// before allocating its replacement. A false answer leaves source roots,
+    /// generation and backing unchanged and returns no collection commit.
+    /// The callback receives only the original scalar exclusion report.
+    #[doc(hidden)]
+    pub fn compact_stopped_roots_with_collection_admission(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        roots: &mut [ExecutionWord],
+        excluded: Option<RegionSetCollectionRootRange>,
+        admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
+    ) -> Result<Option<RegionSetCollectionCommit>, RegionSetCollectionRejection> {
         if let Some(range) = excluded
             && range.checked_end(roots.len()).is_none()
         {
@@ -10315,8 +10340,15 @@ impl RegionSetOwner {
         let owner = Self {
             handle: Some(handle),
         };
-        match owner.collect_stopped_for(lease, input, kind.into(), excluded) {
-            Ok(mut success) => {
+        match owner.collect_stopped_inner_with_admission(
+            Some(lease),
+            input,
+            kind.into(),
+            excluded,
+            RelocationFaultSelector::default(),
+            admit,
+        ) {
+            Ok(B5CollectionOutcome::Collected(mut success)) => {
                 self.handle = success.owner.handle.take();
                 roots.copy_from_slice(&success.roots);
                 let report = RegionSetCollectionReport {
@@ -10332,10 +10364,18 @@ impl RegionSetOwner {
                     old_binary_leases: success.report.binary_vheap.old_leases,
                     excluded: success.report.excluded,
                 };
-                Ok(RegionSetCollectionCommit {
+                Ok(Some(RegionSetCollectionCommit {
                     report,
                     retirement_incident: success.retirement_incident.is_some(),
-                })
+                }))
+            }
+            Ok(B5CollectionOutcome::Refused {
+                mut owner,
+                roots: original_roots,
+            }) => {
+                self.handle = owner.handle.take();
+                debug_assert_eq!(roots, original_roots.as_ref());
+                Ok(None)
             }
             Err(mut failure) => {
                 self.handle = failure.owner.handle.take();

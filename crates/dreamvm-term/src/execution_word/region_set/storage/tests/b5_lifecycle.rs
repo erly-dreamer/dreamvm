@@ -6056,3 +6056,60 @@ fn descriptor_inputs_reject_inexact_child_ownership() {
         })
     ));
 }
+
+#[test]
+fn collection_admission_refusal_preserves_original_roots_and_allocates_no_destination() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+    let young = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    let old = owner
+        .direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Cons)
+        .unwrap();
+    let mut roots = vec![young, young, old];
+    let original_roots = roots.clone();
+    let before = owner_projection_state(&owner);
+    let selected = Some(RegionSetCollectionRootRange::new(1, 2));
+    let mut admitted = None;
+    reset_test_lifecycle();
+    let refused = owner
+        .compact_stopped_roots_with_collection_admission(
+            &domain.lease,
+            RegionSetCollectionKind::Minor,
+            &mut roots,
+            selected,
+            |excluded| {
+                assert_eq!(excluded.young_direct_words_before, 0);
+                assert_eq!(excluded.old_direct_words_before, 2);
+                admitted = Some(excluded);
+                false
+            },
+        )
+        .unwrap();
+    assert!(refused.is_none());
+    assert_eq!(roots, original_roots);
+    assert_eq!(owner_projection_state(&owner), before);
+    let lifecycle = test_lifecycle();
+    assert_eq!(lifecycle.allocation_attempts, 0);
+    assert_eq!(lifecycle.allocations, 0);
+    assert_eq!(lifecycle.deallocations, 0);
+    assert_eq!(lifecycle.relocation_commits, 0);
+    assert_eq!(lifecycle.initialized_records_dropped, 0);
+
+    let commit = owner
+        .compact_stopped_roots_with_collection_admission(
+            &domain.lease,
+            RegionSetCollectionKind::Minor,
+            &mut roots,
+            selected,
+            |excluded| {
+                assert_eq!(Some(excluded), admitted);
+                true
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(Some(commit.report.excluded), admitted);
+    assert_eq!(test_lifecycle().relocation_commits, 1);
+}
