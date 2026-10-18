@@ -47332,11 +47332,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_process::process_bif::SelectedStatisticsQuery as Query;
         let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
         // Match the exact slot fold without publishing its reductions twice.
-        let in_flight =
-            (<dreamvm_interp::LatencyPolicy as dreamvm_interp::SchedulingPolicy>::SLOT_BUDGET
-                as i64
-                - i64::from(task.interp.fcalls))
-            .max(0) as u64;
+        let in_flight = task.interp.current_slot_reductions();
         let queued = if matches!(
             query,
             Query::RunQueue

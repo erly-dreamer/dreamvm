@@ -5254,6 +5254,29 @@ fn charge_reductions_saturates_at_zero() {
     );
 }
 
+#[test]
+fn virtual_send_debits_preserve_ordinary_work_at_every_slot_floor() {
+    for saved_calls in [None, Some(8)] {
+        for (before, after, correction) in [(10, 6, 4), (2, 0, 2), (0, 0, 0), (-23, 0, -23)] {
+            let mut process = make_process();
+            process.save_calls_depth = saved_calls;
+            process.fcalls = before;
+            let ordinary = process.current_slot_reductions();
+            process.charge_virtual_reductions(dreamvm_bif_erlang::SEND_COST);
+            assert_eq!(process.fcalls, after);
+            assert_eq!(process.virtual_reduction_adjustment, correction);
+            assert_eq!(process.current_slot_reductions(), ordinary);
+            // Subsequent ordinary work remains visible, including overshoot.
+            process.charge_reductions(7);
+            assert_eq!(process.current_slot_reductions(), ordinary + 7);
+            process.reset_slot_reductions();
+            assert_eq!(process.fcalls, LatencyPolicy::SLOT_BUDGET);
+            assert_eq!(process.virtual_reduction_adjustment, 0);
+            assert_eq!(process.current_slot_reductions(), 0);
+        }
+    }
+}
+
 // -----------------------------------------------------------------------
 // dispatch_loop -> ProcessBifTable fallback: erlang:self/0
 //

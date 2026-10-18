@@ -483,7 +483,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .expect("a validated selected send retains its holder")
             .site;
         self.x_regs[0] = result;
-        self.charge_raw_reductions(match site {
+        self.charge_virtual_reductions(match site {
             SelectedSendSite::External { arity: 3, .. } => dreamvm_bif_erlang::SEND3_COST,
             _ => dreamvm_bif_erlang::SEND_COST,
         });
@@ -540,7 +540,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             SelectedSendSite::External { arity: 3, .. } => dreamvm_bif_erlang::SEND3_COST,
             _ => dreamvm_bif_erlang::SEND_COST,
         };
-        self.charge_raw_reductions(cost);
+        self.charge_virtual_reductions(cost);
     }
 
     /// Consume only the exact unsent attempt, leaving IP and X0/X1 unchanged.
@@ -585,7 +585,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .and_then(SelectedSendState::ready)
             .expect("a validated trapped send retains its holder")
             .site;
-        self.charge_raw_reductions(match site {
+        self.charge_virtual_reductions(match site {
             SelectedSendSite::External { arity: 3, .. } => dreamvm_bif_erlang::SEND3_COST,
             _ => dreamvm_bif_erlang::SEND_COST,
         });

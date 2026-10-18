@@ -213,19 +213,19 @@ impl SlotReductionAccounting {
         self.open = true;
     }
 
-    fn current_spent(&self, fcalls: i32) -> u64 {
+    fn current_spent(&self, reported: u64) -> u64 {
         if self.open {
-            (LatencyPolicy::SLOT_BUDGET as i64 - fcalls as i64).max(0) as u64
+            reported
         } else {
             0
         }
     }
 
-    fn take_spent(&mut self, fcalls: i32) -> Option<u64> {
+    fn take_spent(&mut self, reported: u64) -> Option<u64> {
         if !self.open {
             return None;
         }
-        let spent = self.current_spent(fcalls);
+        let spent = self.current_spent(reported);
         self.open = false;
         Some(spent)
     }
@@ -5869,7 +5869,7 @@ impl Scheduler {
                 }
                 macro_rules! fold_slot_reductions {
                     () => {{
-                        if let Some(spent) = reduction_accounting.take_spent(task.interp.fcalls) {
+                        if let Some(spent) = reduction_accounting.take_spent(task.interp.current_slot_reductions()) {
                             let metrics = &slot.env.vm_registries.runtime_metrics;
                             metrics.add_reductions(spent);
                             let process = active_kernel.process_mut();
@@ -6378,7 +6378,7 @@ impl Scheduler {
                             .process()
                             .pending_selected_introspect_requires_resume();
                         let current_slot_spent =
-                            reduction_accounting.current_spent(task.interp.fcalls);
+                            reduction_accounting.current_spent(task.interp.current_slot_reductions());
                         match active_kernel.complete_running_selected_introspect(
                                 task,
                                 &mut heap_scope,
@@ -6469,7 +6469,7 @@ impl Scheduler {
 
                 if resuming_slot.is_none() {
                     // Reset reduction budget for this slot.
-                    task.interp.fcalls = LatencyPolicy::SLOT_BUDGET;
+                    task.interp.reset_slot_reductions();
                     reduction_accounting.open();
                     slot.env.vm_registries.runtime_metrics.add_context_switch();
 
@@ -9380,7 +9380,7 @@ impl Scheduler {
                                         "accepted introspection retains its pre-service holder",
                                     );
                                 let current_slot_spent =
-                                    reduction_accounting.current_spent(task.interp.fcalls);
+                                    reduction_accounting.current_spent(task.interp.current_slot_reductions());
                                 match active_kernel
                             .complete_running_selected_introspect(
                                 task,
@@ -9768,33 +9768,11 @@ impl Scheduler {
 
                     msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Other);
 
-                    // Accumulate the per-process reduction counter, including budget
-                    // overshoot by the boundary operation.
-                    //
-                    // `fcalls` starts at `SLOT_BUDGET` (4000) and counts down by each
-                    // instruction's / BIF's cost. Reductions consumed this slot =
-                    // `SLOT_BUDGET - fcalls`. The final instruction or BIF of a slot can
-                    // overshoot the budget (a BIF charging more than the remaining `fcalls`
-                    // drives `fcalls` negative via `saturating_sub`), so `fcalls` may be < 0
-                    // at slot end. Do not clamp it: counting only `SLOT_BUDGET -
-                    // max(0, fcalls)` would silently drop the overshoot of the boundary op.
-                    //
-                    // OTP carries that overshoot into the reduction count: at schedule-out
-                    // `actual_reds = context_reds - reds` where `reds` (the leftover budget)
-                    // may be negative, so `actual_reds > context_reds` for an overshooting
-                    // boundary op (`erl_process.c:10437`; the same in the `calls = REDS_IN -
-                    // fcalls` normal-scheduler path, `erts_current_reductions`). DREAM
-                    // mirrors it by subtracting the raw (possibly negative) `fcalls`.
-                    //
-                    // Note this is *overshoot* carry-forward into the per-process reduction
-                    // tally, not per-slot budget carry: OTP refreshes the per-process budget
-                    // to a full `context_reds` on every schedule-in (`erl_process.c:10183`,
-                    // `reds = context_reds`), exactly as DREAM resets `fcalls = SLOT_BUDGET`
-                    // at slot entry. The reset is OTP-correct and stays; the clamp was the
-                    // sole divergence.
-                    // `i64` so a negative `fcalls` (overshoot) widens the spend past
-                    // `SLOT_BUDGET` rather than wrapping; the result is always >= 0
-                    // because `fcalls` only reaches < 0 after consuming the full budget.
+                    // Fold the original interpreter's visible slot receipt once.
+                    // Virtual send work shortens the slot but is excluded from
+                    // process and statistics readouts. Its signed adjustment
+                    // also retains completed ordinary overshoot when the virtual
+                    // operation restores the normalized zero-budget floor.
                     fold_slot_reductions!();
 
                     // system_profile(runnable_procs / scheduler) schedule-OUT hook.
@@ -12771,19 +12749,19 @@ mod slot_reduction_accounting_tests {
         accounting.open();
 
         assert_eq!(
-            accounting.take_spent(LatencyPolicy::SLOT_BUDGET - 37),
+            accounting.take_spent(37),
             Some(37)
         );
-        assert_eq!(accounting.take_spent(LatencyPolicy::SLOT_BUDGET - 37), None);
+        assert_eq!(accounting.take_spent(37), None);
     }
 
     #[test]
-    fn boundary_overshoot_is_preserved() {
+    fn precomputed_overshoot_receipt_is_not_clamped() {
         let mut accounting = SlotReductionAccounting::default();
         accounting.open();
 
         assert_eq!(
-            accounting.take_spent(-23),
+            accounting.take_spent(LatencyPolicy::SLOT_BUDGET as u64 + 23),
             Some(LatencyPolicy::SLOT_BUDGET as u64 + 23)
         );
     }

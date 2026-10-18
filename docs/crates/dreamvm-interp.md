@@ -1649,8 +1649,15 @@ field, and its unconditional cross-crate layout remains unchanged across
 interpreter and scheduler feature combinations.
 
 The send family has an explicit split cost matching OTP: the Send instruction
-or external call costs one reduction, and a successful `do_send` costs four
-more. Errors and `noconnect` returns do not pay the success-only charge. A send
+or external call costs one ordinary reduction. A successful `do_send` also
+consumes four virtual reductions from the remaining scheduling budget. Those
+virtual reductions do not enter public process or statistics readouts. One
+signed slot adjustment excludes the exact virtual balance change, retaining
+completed ordinary overshoot even when the virtual operation restores the
+exhausted-budget floor. The budget stays normalized around zero with and
+without saved-call recording. The adjustment travels with the same execution
+owner and resets only when its original scheduler opens a new slot. Errors
+and `noconnect` returns do not pay the success-only charge. A send
 to a port also pays the port operation it performs: 40 reductions for a
 command or close and 20 for connect or `badsig`. The specialised operator,
 registered process BIFs, and port intercept share this contract.

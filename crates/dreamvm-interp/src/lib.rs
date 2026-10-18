@@ -1446,7 +1446,9 @@ impl CostModel for StandardCost {
             | Instruction::Apply { .. }
             | Instruction::ApplyLast { .. }
             // OTP's `DISPATCH_RETURN` arm.
-            | Instruction::Return => 1,
+            | Instruction::Return
+            // The send opcode enters the same ordinary BIF-call boundary.
+            | Instruction::Send => 1,
             // Everything else reaches the next instruction without touching
             // the counter, exactly as OTP's `Goto(dis_next)` does.
             _ => 0,
@@ -4302,6 +4304,10 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// the yield path without changing the `ProcessImpl` layout. Initial value
     /// is `P::SLOT_BUDGET`.
     pub fcalls: i32,
+    /// Budget changes made by virtual work, excluded from public reductions.
+    /// A negative correction preserves already completed ordinary overshoot
+    /// when virtual work restores the normalized exhausted-budget floor.
+    virtual_reduction_adjustment: i64,
     /// Instruction pointer: offset into `DreamModule::instructions`.
     pub ip: usize,
     /// Process identity.
@@ -5844,6 +5850,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             stack_words: _stack_words,
             call_stack: _call_stack,
             fcalls: _fcalls,
+            virtual_reduction_adjustment: _virtual_reduction_adjustment,
             ip: _ip,
             pid: _pid,
             exception: _exception,
@@ -6285,6 +6292,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             catch_stack: Vec::new(),
             module_catch_stack: Vec::new(),
             fcalls: P::SLOT_BUDGET,
+            virtual_reduction_adjustment: 0,
             ip: 0,
             pid,
             exception: None,
@@ -7814,6 +7822,43 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
             .unwrap_or(0);
         self.charge_reductions(scaled);
+    }
+
+    /// Begin the original scheduler's next reduction slot.
+    #[doc(hidden)]
+    pub fn reset_slot_reductions(&mut self) {
+        self.fcalls = P::SLOT_BUDGET;
+        self.virtual_reduction_adjustment = 0;
+    }
+
+    /// Completed ordinary work in the running slot, excluding virtual work.
+    #[doc(hidden)]
+    pub fn current_slot_reductions(&self) -> u64 {
+        i64::from(P::SLOT_BUDGET)
+            .saturating_sub(i64::from(self.fcalls))
+            .saturating_sub(self.virtual_reduction_adjustment)
+            .max(0) as u64
+    }
+
+    fn charge_virtual_reductions(&mut self, raw: u32) {
+        let scaled = raw
+            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+            .unwrap_or(0)
+            .min(i32::MAX as u32) as i32;
+        if scaled == 0 {
+            return;
+        }
+        let before = self.fcalls;
+        // DREAM keeps a normalized positive budget even while save_calls is
+        // enabled. OTP's saved-calls -CONTEXT_REDS floor is therefore zero in
+        // this representation (bif.h::ERTS_VBUMP_REDS).
+        self.fcalls = self.fcalls.saturating_sub(scaled).max(0);
+        // Preserve the original visible ordinary-work receipt even if that
+        // work had already overshot before this virtual operation clamps it.
+        self.virtual_reduction_adjustment = self
+            .virtual_reduction_adjustment
+            .saturating_add(i64::from(before) - i64::from(self.fcalls));
     }
 
     /// Charge a selected stateless BIF's pre-evaluated raw cost.
