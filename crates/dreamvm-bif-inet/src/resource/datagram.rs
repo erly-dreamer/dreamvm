@@ -72,7 +72,7 @@ impl DatagramSocket {
         crate::raw_sockopt::raw_getsockopt_buffer_ordinal(self.as_raw_fd(), level, name, bytes)
     }
 
-    #[cfg(any(test, not(feature = "getopts-requested-kernel")))]
+    #[cfg(not(feature = "getopts-requested-kernel"))]
     pub(crate) fn kernel_opts(&self) -> KernelOptSnapshot {
         match self {
             Self::External(io) => read_external_kernel_opts(
