@@ -456,6 +456,13 @@ impl ProcessKernel {
                                     break ResidentStagedDrainTransaction::Parked;
                                 }
                                 let publication = transaction.take_publication();
+                                let incoming_message_allocation =
+                                    matches!(&publication, PrevalidatedResidentStagedPublication::Message(_))
+                                        .then(|| heap_scope.incoming_message_allocation(
+                                            !resident.process().flags.message_queue_data_off_heap,
+                                            task.interp.stack_words,
+                                        ))
+                                        .flatten();
                                 let (x_extent, y_extent) =
                                     task.interp.suspended_execution_root_extents();
                                 let plan = RootCountPlan::running(
@@ -483,6 +490,7 @@ impl ProcessKernel {
                                     publication,
                                     &mut heap_scope,
                                     term_lease,
+                                    incoming_message_allocation,
                                     atom_table,
                                     inventory,
                                 ) {
@@ -658,6 +666,13 @@ impl ProcessKernel {
                                         );
                                     }
                                     let publication = transaction.take_publication();
+                                    let incoming_message_allocation =
+                                        matches!(&publication, PrevalidatedResidentStagedPublication::Message(_))
+                                            .then(|| heap_scope.incoming_message_allocation(
+                                                !process.flags.message_queue_data_off_heap,
+                                                0,
+                                            ))
+                                            .flatten();
                                     let plan = RootCountPlan::taskless(process);
                                     let authorities = TasklessResidentRootAuthorities {
                                         state: state.gc_root_authorities(),
@@ -675,6 +690,7 @@ impl ProcessKernel {
                                         publication,
                                         &mut heap_scope,
                                         term_lease,
+                                        incoming_message_allocation,
                                         atom_table,
                                         inventory,
                                     )
@@ -927,6 +943,13 @@ impl ProcessKernel {
                                         );
                                     }
                                     let publication = transaction.take_publication();
+                                    let incoming_message_allocation =
+                                        matches!(&publication, PrevalidatedResidentStagedPublication::Message(_))
+                                            .then(|| heap_scope.incoming_message_allocation(
+                                                !process.flags.message_queue_data_off_heap,
+                                                0,
+                                            ))
+                                            .flatten();
                                     let plan = RootCountPlan::rust_host(process);
                                     let authorities = RustHostResidentRootAuthorities {
                                         state: state.gc_root_authorities(),
@@ -942,6 +965,7 @@ impl ProcessKernel {
                                         publication,
                                         &mut heap_scope,
                                         term_lease,
+                                        incoming_message_allocation,
                                         atom_table,
                                         inventory,
                                     )

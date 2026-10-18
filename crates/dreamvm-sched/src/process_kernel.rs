@@ -2070,6 +2070,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             };
             let publication = transaction.take_publication();
+            let incoming_message_allocation = matches!(
+                &publication,
+                PrevalidatedResidentStagedPublication::Message(_)
+            )
+            .then(|| {
+                heap_scope.incoming_message_allocation(
+                    !resident.process().flags.message_queue_data_off_heap,
+                    task.interp.stack_words,
+                )
+            })
+            .flatten();
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let plan = RootCountPlan::running(
                 resident.process(),
@@ -2101,6 +2112,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 publication,
                 heap_scope,
                 context.state.term_domain_lease(),
+                incoming_message_allocation,
                 context.state.atom_table(),
                 inventory,
             ) {

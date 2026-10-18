@@ -1219,6 +1219,7 @@ pub(crate) fn install_running_resident_inbox_publication<'roots, I>(
     publication: PrevalidatedResidentStagedPublication,
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
+    incoming_message_allocation: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
     atom_table: &AtomTable,
     inventory: I,
 ) -> Result<
@@ -1234,10 +1235,11 @@ where
     let (publication, system_task_failure) = publication.into_selected_system_task_install_parts();
     let mut retained_zero_roots = None;
     macro_rules! install {
-        ($publication:expr) => {
+        ($publication:expr $(, $incoming:expr)?) => {
             $publication.install_for_scheduler_terminal(
                 heap_scope,
                 term_lease,
+                $($incoming,)?
                 atom_table,
                 |admission| {
                     let inventory = inventory.admit(admission)?;
@@ -1249,7 +1251,9 @@ where
         };
     }
     let installed = match publication {
-        PrevalidatedResidentStagedPublication::Message(publication) => install!(publication),
+        PrevalidatedResidentStagedPublication::Message(publication) => {
+            install!(publication, incoming_message_allocation)
+        }
         PrevalidatedResidentStagedPublication::Signal(publication) => install!(publication),
         PrevalidatedResidentStagedPublication::Identity(publication) => install!(publication),
         PrevalidatedResidentStagedPublication::SystemTaskReply(publication) => {
@@ -1305,13 +1309,20 @@ pub(crate) fn install_native_selected_resident_inbox_publication<'roots, 'owner>
         Option<dreamvm_process::PreparedResidentSignalDelivery>,
     ),
 > {
+    let incoming_message_allocation = matches!(
+        &publication,
+        PrevalidatedResidentStagedPublication::Message(_)
+    )
+    .then(|| heap_scope.incoming_message_allocation(!process.flags.message_queue_data_off_heap, 0))
+    .flatten();
     let (publication, system_task_failure) = publication.into_selected_system_task_install_parts();
     let mut retained_zero_roots = None;
     macro_rules! install {
-        ($publication:expr) => {
+        ($publication:expr $(, $incoming:expr)?) => {
             $publication.install_for_scheduler_terminal(
                 heap_scope,
                 term_lease,
+                $($incoming,)?
                 atom_table,
                 |admission| {
                     let (roots, zero) = admit_native_selected_process_roots(
@@ -1325,7 +1336,9 @@ pub(crate) fn install_native_selected_resident_inbox_publication<'roots, 'owner>
         };
     }
     let installed = match publication {
-        PrevalidatedResidentStagedPublication::Message(publication) => install!(publication),
+        PrevalidatedResidentStagedPublication::Message(publication) => {
+            install!(publication, incoming_message_allocation)
+        }
         PrevalidatedResidentStagedPublication::Signal(publication) => install!(publication),
         PrevalidatedResidentStagedPublication::Identity(publication) => install!(publication),
         PrevalidatedResidentStagedPublication::SystemTaskReply(publication) => {

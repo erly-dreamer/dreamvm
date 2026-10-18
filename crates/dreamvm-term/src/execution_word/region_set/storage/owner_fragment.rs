@@ -2270,12 +2270,6 @@ impl RegionSetOwner {
         };
         validate_canonical_descriptor_for_build(descriptor)
             .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
-        if std::env::var_os("DREAM_HEAP_PLACEMENT_DIAGNOSTIC").is_some() {
-            eprintln!(
-                "HEAP_MULTI incoming={incoming_message_allocation:?} placement={new_placement:?} original={:?} next={descriptor:?}",
-                source.descriptor,
-            );
-        }
         // Imported roles stay unpublished until this single canonical tail
         // commit. Supported generated nodes use staged coordinates and do not
         // semantically project an uninstalled imported object.

@@ -1197,6 +1197,9 @@ impl PrevalidatedResidentStagedPublication {
 impl PrevalidatedResidentInboxPublication {
     /// Install the coupled payload and label with a nonmoving owned fit or a
     /// complete-root guarded fallback.
+    /// The original receiver supplies its fit for this stopped installation;
+    /// an off-heap arrival supplies `None`. Same-owner arrivals do not copy and
+    /// preserve their original objects regardless of this incoming fit.
     ///
     /// # Errors
     ///
@@ -1216,6 +1219,7 @@ impl PrevalidatedResidentInboxPublication {
         self,
         heap: &mut ProcessTermScope<'_>,
         lease: &SchedulerTermLease,
+        incoming_message_allocation: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
         atoms: &dreamvm_atom_table::AtomTable,
         admit: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
@@ -1251,12 +1255,20 @@ impl PrevalidatedResidentInboxPublication {
                 let owner_nil = heap.nil();
                 let mut outputs = [owner_nil; 2];
                 let root_count = 1 + usize::from(token.live_label().is_some());
-                let commit = match heap.try_install_nonmoving_owned_inbox_batch(
-                    lease,
-                    &mut roles,
-                    |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
-                    &mut outputs[..root_count],
-                ) {
+                let nonmoving = if incoming_message_allocation.is_some() {
+                    // The original receiver decision must reach the class-aware
+                    // unpublished draft. The ordinary tail attempt has no
+                    // incoming placement receipt yet.
+                    Ok(Ok(None))
+                } else {
+                    heap.try_install_nonmoving_owned_inbox_batch(
+                        lease,
+                        &mut roles,
+                        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                        &mut outputs[..root_count],
+                    )
+                };
+                let commit = match nonmoving {
                     Ok(Ok(Some(commit))) => commit,
                     Ok(Ok(None)) => {
                         let installer = match heap.prepare_guarded_owned_term_import_batch_install(
@@ -1312,6 +1324,7 @@ impl PrevalidatedResidentInboxPublication {
                     }
                 };
                         installer
+                            .with_incoming_message_allocation(incoming_message_allocation)
                             .install_import_batch()
                             .map_err(ResidentInboxPublicationInstallFailure::Install)?
                     }

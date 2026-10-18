@@ -2444,7 +2444,13 @@ impl GuardedResidentStagedPublication<'_> {
         // The canonical SameOwner installer neither imports nor moves roots.
         // Refusing admission here cannot manufacture a root inventory.
         Ok(message
-            .install_for_scheduler_terminal(heap, lease, atoms, |_| Err::<Rootset<'_>, ()>(()))
+            .install_for_scheduler_terminal(
+                heap,
+                lease,
+                None,
+                atoms,
+                |_| Err::<Rootset<'_>, ()>(()),
+            )
             .unwrap_or_else(|_| {
                 panic!("a qualified copied message installs without further refusal")
             }))
