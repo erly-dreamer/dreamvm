@@ -33,7 +33,11 @@ state has no bank or lender back-edge. Short resource loans lend the original
 active channel capability before framing awaits; no resource mutex crosses
 suspension. Native and bank publication share the original read-result,
 framing and terminal consumer. The same pending publication owns the lender's
-existing buffer until completion. Canonical channel installation and bank
+existing buffer until completion. A retained physical read is buffered without
+consuming its passive token unless the current role is Connected and its
+current mode is passive. Mode changes while waiting for that buffer loan use
+the same lender and active publication path, without another descriptor read.
+Canonical channel installation and bank
 eligibility still need the complete producer/consumer join; this preparation
 does not qualify active token delivery or closure.
 Input preparation preserves the original closed-versus-capacity distinction:

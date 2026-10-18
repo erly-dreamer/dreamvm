@@ -3612,7 +3612,7 @@ pub(crate) fn classic_tcp_passive_input(
     inner: &crate::resource::SocketInner,
     buffered: &mut Vec<u8>,
     bytes: &[u8],
-    length: usize,
+    length: Option<usize>,
 ) -> Option<ClassicTcpRecvResult> {
     use std::sync::atomic::Ordering;
     if !bytes.is_empty() {
@@ -3623,6 +3623,11 @@ pub(crate) fn classic_tcp_passive_input(
         .option_callback
         .lock()
         .expect("socket option callback mutex poisoned");
+    let role = inner.role.lock().expect("TCP role mutex poisoned");
+    let length = length.filter(|_| {
+        *role == crate::resource::TcpRole::Connected
+            && inner.active_budget.load(Ordering::SeqCst) == 0
+    })?;
     let packet = inner
         .packet_mode
         .lock()
@@ -5825,9 +5830,13 @@ mod banked_receive_tests {
             panic!("first physical input");
         };
         assert!(
-            std::future::poll_fn(|cx| input.poll_passive_result(cx, Some(count), request.length()))
-                .await
-                .is_none()
+            std::future::poll_fn(|cx| input.poll_passive_result(
+                cx,
+                Some(count),
+                Some(request.length())
+            ))
+            .await
+            .is_none()
         );
         assert_eq!(&*inner.recv_buf.lock().await, &[0, 3, b'a']);
         peer.write_all(b"bc").unwrap();
@@ -5839,10 +5848,11 @@ mod banked_receive_tests {
         .unwrap() else {
             panic!("second physical input");
         };
-        let result =
-            std::future::poll_fn(|cx| input.poll_passive_result(cx, Some(count), request.length()))
-                .await
-                .unwrap();
+        let result = std::future::poll_fn(|cx| {
+            input.poll_passive_result(cx, Some(count), Some(request.length()))
+        })
+        .await
+        .unwrap();
         assert!(matches!(result.io, RecvIo::Data(Ok(ref data)) if data == b"abc"));
         assert!(inner.recv_buf.lock().await.is_empty());
         input.finish_receive();
@@ -5958,7 +5968,9 @@ mod banked_receive_tests {
             let held = inner.recv_buf.clone().lock_owned().await;
             assert!(
                 std::future::poll_fn(|cx| std::task::Poll::Ready(
-                    input.poll_passive_result(cx, Some(count), 0).is_pending()
+                    input
+                        .poll_passive_result(cx, Some(count), Some(0))
+                        .is_pending()
                 ))
                 .await
             );
@@ -5972,7 +5984,8 @@ mod banked_receive_tests {
             }
             drop(held);
             let result =
-                std::future::poll_fn(|cx| input.poll_passive_result(cx, Some(count), 0)).await;
+                std::future::poll_fn(|cx| input.poll_passive_result(cx, Some(count), Some(0)))
+                    .await;
             assert!(
                 result.is_none(),
                 "current role/mode must still admit passive token completion"

@@ -634,7 +634,7 @@ impl PreparedClassicOperationWork {
                 _ => None,
             };
             if bytes.is_some() || self.operations.tcp_input_event.is_none() {
-                match input.poll_passive_result(&mut context, bytes, length) {
+                match input.poll_passive_result(&mut context, bytes, Some(length)) {
                     Poll::Pending => framing_pending = true,
                     Poll::Ready(result) => {
                         if bytes.is_some() {
@@ -669,7 +669,20 @@ impl PreparedClassicOperationWork {
                 self.operations.tcp_input_event = Some(event);
             }
         }
-        let event = self.operations.tcp_input_event.take();
+        let event = match self.operations.tcp_input_event.take() {
+            Some(ClassicTcpInputEvent::Bytes(bytes))
+                if input.current_role() == TcpRole::Connected && !input.is_passive() =>
+            {
+                match input.poll_retained_bytes(&mut context, bytes) {
+                    Poll::Ready(event) => Some(event),
+                    Poll::Pending => {
+                        self.operations.tcp_input_event = Some(ClassicTcpInputEvent::Bytes(bytes));
+                        None
+                    }
+                }
+            }
+            event => event,
+        };
         match event {
             Some(ClassicTcpInputEvent::Accepted(socket)) => {
                 let index = selected.expect("accepted input retains its original token");
@@ -748,36 +761,33 @@ impl PreparedClassicOperationWork {
             Some(ClassicTcpInputEvent::Bytes(bytes)) => {
                 // A complete frame wins over a due timeout in this same input
                 // attempt. Pending buffer admission retains these exact bytes.
-                if let Some(length) = passive_length {
-                    match input.poll_passive_result(&mut context, Some(bytes), length) {
-                        Poll::Ready(Some(result)) => {
-                            if receive_length.is_some() {
-                                self.operations
-                                    .io
-                                    .first_mut()
-                                    .expect("original receive")
-                                    .complete_banked_tcp_receive(result);
-                            } else {
-                                self.operations.operations
-                                    [single_accept.expect("original single accept")]
-                                .state = ClassicAsyncAcceptState::TcpReceive(result);
-                            }
-                            input.finish_receive();
-                            ClassicPortOperations::rearm_tcp_alarm(
-                                &self.operations.operations,
-                                &self.operations.io,
-                                &mut self.operations.tcp_alarm,
-                            );
-                            return true;
+                let length = passive_length
+                    .filter(|_| input.current_role() == TcpRole::Connected && input.is_passive());
+                match input.poll_passive_result(&mut context, Some(bytes), length) {
+                    Poll::Ready(Some(result)) => {
+                        if receive_length.is_some() {
+                            self.operations
+                                .io
+                                .first_mut()
+                                .expect("original receive")
+                                .complete_banked_tcp_receive(result);
+                        } else {
+                            self.operations.operations
+                                [single_accept.expect("original single accept")]
+                            .state = ClassicAsyncAcceptState::TcpReceive(result);
                         }
-                        Poll::Ready(None) => {}
-                        Poll::Pending => {
-                            self.operations.tcp_input_event =
-                                Some(ClassicTcpInputEvent::Bytes(bytes))
-                        }
+                        input.finish_receive();
+                        ClassicPortOperations::rearm_tcp_alarm(
+                            &self.operations.operations,
+                            &self.operations.io,
+                            &mut self.operations.tcp_alarm,
+                        );
+                        return true;
                     }
-                } else {
-                    self.operations.tcp_input_event = Some(ClassicTcpInputEvent::Bytes(bytes));
+                    Poll::Ready(None) => {}
+                    Poll::Pending => {
+                        self.operations.tcp_input_event = Some(ClassicTcpInputEvent::Bytes(bytes))
+                    }
                 }
                 if passive_length.is_some() {
                     let wake = self

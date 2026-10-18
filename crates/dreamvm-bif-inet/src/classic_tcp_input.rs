@@ -178,8 +178,30 @@ impl ClassicTcpInput {
     /// # Panics
     /// Panics if the original read-half loan is internally incomplete.
     pub fn poll_input(&mut self, cx: &mut Context<'_>) -> Poll<ClassicTcpInputEvent> {
+        self.poll_input_event(cx, None)
+    }
+
+    /// Finish the same physical bytes after a pending buffer loan changes mode.
+    /// This does not perform another descriptor attempt or select another token.
+    pub fn poll_retained_bytes(
+        &mut self,
+        cx: &mut Context<'_>,
+        bytes: usize,
+    ) -> Poll<ClassicTcpInputEvent> {
+        drop(self.passive_framing.take());
+        self.poll_input_event(cx, Some(ClassicTcpInputEvent::Bytes(bytes)))
+    }
+
+    fn poll_input_event(
+        &mut self,
+        cx: &mut Context<'_>,
+        completed: Option<ClassicTcpInputEvent>,
+    ) -> Poll<ClassicTcpInputEvent> {
         if self.active_publication.is_none() {
-            let event = std::task::ready!(self.poll_descriptor_input(cx));
+            let event = match completed {
+                Some(event) => event,
+                None => std::task::ready!(self.poll_descriptor_input(cx)),
+            };
             if self.current_role() != crate::TcpRole::Connected
                 || self.inner.active_budget.load(Ordering::SeqCst) == 0
             {
@@ -319,9 +341,10 @@ impl ClassicTcpInput {
         &mut self,
         cx: &mut Context<'_>,
         bytes: Option<usize>,
-        length: usize,
+        length: Option<usize>,
     ) -> Poll<Option<crate::ClassicTcpRecvResult>> {
-        if (self.inner.closed.load(Ordering::Acquire) || self.inner.read_is_terminal())
+        if length.is_some()
+            && (self.inner.closed.load(Ordering::Acquire) || self.inner.read_is_terminal())
             && let Err(error) = self.inner.preflight_current_input()
         {
             return Poll::Ready(Some(self.passive_error(error)));
