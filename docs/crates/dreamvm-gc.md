@@ -455,8 +455,8 @@ and retains every adjacent Sequence boundary row. Its compiled target trims
 to one Y slot before the call; the pinned `seq_loop/3` has no frame and checks
 each original four-, two- or one-cell group. The explicit baseline Full reports
 stack size five in OTP and three in DREAM, a separate existing wrapper-frame
-observation. Neither that baseline nor these allocation boundaries establishes complete
-collection geometry. The purpose-specific reserve and message-fit controls
+observation. The baseline and adjacent allocation boundaries do not establish
+complete collection geometry. The purpose-specific reserve and message-fit controls
 qualify their original admission consumers independently.
 
 The first suspended-message probe also witnesses an independent observation
@@ -464,7 +464,10 @@ side effect: DREAM's initial `garbage_collection_info` reply leaves its
 proplist and reply words in the target heap, so a second read includes those
 words as well as the new payload. OTP's target occupancy is unchanged by that
 first query. The committed before-query control remains an explicit known-red
-regression. A separate send-first control takes only one snapshot after the
+regression. Its retained lengths 92 through 95 each report `(3, 58, 40)`
+for stack words, additional contiguous words and fragment words, rather than
+the pinned mixed contiguous/fragment rows. A separate send-first control
+takes only one snapshot after the
 arrival, avoiding that interference without removing the original witness.
 Snapshots use the original logical stack count, including saved continuations.
 GC-info and trace heap_size exclude original direct Fragment placement and
