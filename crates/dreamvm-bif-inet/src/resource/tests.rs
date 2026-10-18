@@ -1301,8 +1301,10 @@ async fn socket_statistics_history_and_pending_guard_preserve_driver_quantities(
     stats.record_send(0);
     assert_eq!(stats.snapshot()[1], 4);
     assert_eq!(stats.snapshot()[6], 3);
-    let mut first = PendingSocketSend::admit(Arc::clone(&stats), 100).expect("first buffer");
-    let second = PendingSocketSend::admit(Arc::clone(&stats), 200).expect("queued buffer");
+    let mut first =
+        PendingSocketSend::admit_accounting(Arc::clone(&stats), 100).expect("first buffer");
+    let second =
+        PendingSocketSend::admit_accounting(Arc::clone(&stats), 200).expect("queued buffer");
     assert_eq!(stats.snapshot()[9], 300);
     first.written(40);
     drop(first);
@@ -1331,7 +1333,8 @@ async fn socket_statistics_history_and_pending_guard_preserve_driver_quantities(
             })
             .collect()
     };
-    let mut output = PendingSocketSend::admit(Arc::clone(&stats), 8).expect("ordinary output");
+    let mut output =
+        PendingSocketSend::admit_accounting(Arc::clone(&stats), 8).expect("ordinary output");
     let prepared = PreparedOutputSubscriptions::try_new(Arc::clone(&stats), notices())
         .expect("association capacity");
     let (quantity, unused) = prepared.commit();
@@ -1354,7 +1357,8 @@ async fn socket_statistics_history_and_pending_guard_preserve_driver_quantities(
     assert_eq!(quantity, 0);
     drop(unused.expect("zero snapshot preserves unused original credits"));
     assert!(registry.drain().is_empty());
-    let output = PendingSocketSend::admit(Arc::clone(&stats), 7).expect("cancelled output");
+    let output =
+        PendingSocketSend::admit_accounting(Arc::clone(&stats), 7).expect("cancelled output");
     let prepared = PreparedOutputSubscriptions::try_new(Arc::clone(&stats), notices())
         .expect("cancellation associations");
     assert_eq!(prepared.commit().0, 7);
@@ -1412,8 +1416,8 @@ async fn socket_statistics_history_and_pending_guard_preserve_driver_quantities(
         .with_value(SocketState::clone_inner)
         .expect("original socket value");
     let shutdown_stats = Arc::clone(&inner.stats);
-    let mut output =
-        PendingSocketSend::admit(Arc::clone(&shutdown_stats), 2).expect("retained original output");
+    let mut output = PendingSocketSend::admit_accounting(Arc::clone(&shutdown_stats), 2)
+        .expect("retained original output");
     let notice = registry
         .prepare_driver_failure_notice(owner.clone(), port.clone(), 1)
         .expect("shutdown failure credit");
@@ -2275,7 +2279,6 @@ async fn queued_output_role_parks_the_original_ready_writer_until_connected() {
 async fn original_output_backlog_keeps_selection_across_writer_handoff() {
     use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
-    use tokio::io::AsyncWrite;
     let (old, mut old_peer) = std::os::unix::net::UnixStream::pair().unwrap();
     let (next, mut next_peer) = std::os::unix::net::UnixStream::pair().unwrap();
     let (current, mut current_peer) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -2307,8 +2310,8 @@ async fn original_output_backlog_keeps_selection_across_writer_handoff() {
             result => panic!("bounded original fill: {result:?}"),
         }
     }
-    let mut first = PendingSocketSend::admit(Arc::clone(&inner.stats), 1).unwrap();
-    let mut second = PendingSocketSend::admit(Arc::clone(&inner.stats), 1).unwrap();
+    let mut first = PendingSocketSend::admit(&inner, 1).unwrap();
+    let mut second = PendingSocketSend::admit(&inner, 1).unwrap();
     inner.socket_fd.replace(next.as_raw_fd(), (5, 1)).unwrap();
     old_peer
         .set_read_timeout(Some(std::time::Duration::from_secs(3)))
@@ -2318,7 +2321,7 @@ async fn original_output_backlog_keeps_selection_across_writer_handoff() {
     assert_eq!(
         tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            std::future::poll_fn(|cx| Pin::new(&mut *half).poll_write(cx, b"a")),
+            std::future::poll_fn(|cx| half.poll_queued_write(cx, b"a")),
         )
         .await
         .unwrap()
@@ -2349,7 +2352,7 @@ async fn original_output_backlog_keeps_selection_across_writer_handoff() {
     assert!(
         tokio::time::timeout(
             std::time::Duration::from_millis(100),
-            std::future::poll_fn(|cx| Pin::new(&mut *half).poll_write(cx, b"b")),
+            std::future::poll_fn(|cx| half.poll_queued_write(cx, b"b")),
         )
         .await
         .is_err(),
@@ -2360,7 +2363,7 @@ async fn original_output_backlog_keeps_selection_across_writer_handoff() {
     assert_eq!(
         tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            std::future::poll_fn(|cx| Pin::new(&mut *half).poll_write(cx, b"b")),
+            std::future::poll_fn(|cx| half.poll_queued_write(cx, b"b")),
         )
         .await
         .unwrap()
@@ -2390,4 +2393,112 @@ async fn original_output_backlog_keeps_selection_across_writer_handoff() {
             .load(std::sync::atomic::Ordering::Relaxed),
         3
     );
+}
+
+#[tokio::test]
+async fn native_output_wait_survives_ordinary_cancel_and_settles_before_handoff() {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use tokio::io::AsyncWrite;
+    for transfer in [false, true] {
+        let (old, mut old_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (current, mut current_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let socket = SocketDescriptor::new(old.as_raw_fd(), (5, 1)).unwrap();
+        let inner = SocketState::new(
+            AcceptedStream::External(socket),
+            None,
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        )
+        .unwrap()
+        .clone_inner();
+        inner
+            .socket_fd
+            .descriptor()
+            .write_integer_option(libc::SOL_SOCKET, libc::SO_SNDBUF, 4096)
+            .unwrap();
+        let bytes = [4; 4096];
+        let mut filled = 0;
+        let mut donor = &old;
+        loop {
+            match donor.write(&bytes) {
+                Ok(n) => {
+                    assert!(n > 0);
+                    filled += n;
+                    assert!(filled <= 1 << 20);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                result => panic!("bounded native fill: {result:?}"),
+            }
+        }
+        let mut writer = inner.write_half.lock().await;
+        let half = writer.as_mut().unwrap();
+        let native = NativeWriteSelection::new(&inner);
+        assert!(
+            std::future::poll_fn(|cx| Poll::Ready(
+                Pin::new(&mut *half).poll_write(cx, b"native").is_pending(),
+            ))
+            .await
+        );
+        let waiting = PendingSocketSend::admit(&inner, 1).unwrap();
+        drop(waiting);
+        assert_eq!(inner.stats.pending_output_bytes(), 0);
+        inner
+            .socket_fd
+            .replace(current.as_raw_fd(), (5, 1))
+            .unwrap();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                std::future::poll_fn(|cx| Pin::new(&mut *half).poll_write(cx, b"native")),
+            )
+            .await
+            .is_err(),
+            "cancelled ordinary waiter cannot withdraw the native event"
+        );
+        let mut queued = transfer.then(|| PendingSocketSend::admit(&inner, 1).unwrap());
+        drop(native);
+        if let Some(queued) = queued.as_mut() {
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(100),
+                    std::future::poll_fn(|cx| half.poll_queued_write(cx, b"b")),
+                )
+                .await
+                .is_err(),
+                "native retirement transfers the same selected event"
+            );
+            old_peer
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut drained = vec![0; filled];
+            old_peer.read_exact(&mut drained).unwrap();
+            assert_eq!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    std::future::poll_fn(|cx| half.poll_queued_write(cx, b"b")),
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+                1
+            );
+            queued.written(1);
+        }
+        drop(writer);
+        attributed_send(&inner, b"c".to_vec()).await.unwrap();
+        current_peer
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut result = vec![0; if transfer { 2 } else { 1 }];
+        current_peer.read_exact(&mut result).unwrap();
+        assert_eq!(
+            result,
+            if transfer {
+                b"bc".to_vec()
+            } else {
+                b"c".to_vec()
+            }
+        );
+        assert_eq!(inner.stats.pending_output_bytes(), 0);
+    }
 }

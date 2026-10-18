@@ -402,10 +402,28 @@ pub(crate) struct SocketInner {
 // shares the already canonical SocketStats; it adds no output queue.
 struct PendingSocketSend {
     stats: Arc<SocketStats>,
+    socket: Option<Arc<SocketDescriptor>>,
     remaining: u64,
 }
 impl PendingSocketSend {
-    fn admit(stats: Arc<SocketStats>, bytes: usize) -> Result<Self, std::io::Error> {
+    fn admit(inner: &SocketInner, bytes: usize) -> Result<Self, std::io::Error> {
+        Self::admit_from_stats(
+            Arc::clone(&inner.stats),
+            Some(Arc::clone(&inner.socket_fd)),
+            bytes,
+        )
+    }
+
+    #[cfg(test)]
+    fn admit_accounting(stats: Arc<SocketStats>, bytes: usize) -> Result<Self, std::io::Error> {
+        Self::admit_from_stats(stats, None, bytes)
+    }
+
+    fn admit_from_stats(
+        stats: Arc<SocketStats>,
+        socket: Option<Arc<SocketDescriptor>>,
+        bytes: usize,
+    ) -> Result<Self, std::io::Error> {
         let bytes =
             u64::try_from(bytes).map_err(|_| std::io::Error::other("send backlog overflow"))?;
         let mut history = stats
@@ -426,6 +444,7 @@ impl PendingSocketSend {
         drop(history);
         Ok(Self {
             stats,
+            socket,
             remaining: bytes,
         })
     }
@@ -446,6 +465,9 @@ impl PendingSocketSend {
             .pending_send
             .fetch_sub(bytes, std::sync::atomic::Ordering::SeqCst);
         let notices = if previous == bytes {
+            if let Some(socket) = self.socket.as_ref() {
+                socket.clear_queued_write();
+            }
             (
                 history.deferred_shutdown.take(),
                 history.empty_out_first.take(),
@@ -472,6 +494,11 @@ impl Drop for PendingSocketSend {
             .fetch_sub(remaining, std::sync::atomic::Ordering::SeqCst);
         self.remaining = 0;
         let notices = if previous == remaining {
+            if remaining != 0
+                && let Some(socket) = self.socket.as_ref()
+            {
+                socket.clear_queued_write();
+            }
             (
                 history.deferred_shutdown.take(),
                 history.empty_out_first.take(),
@@ -546,7 +573,7 @@ fn socket_send_command(
         if *inner.role.lock().expect("TCP role mutex poisoned") != TcpRole::Connected {
             return Err(std::io::Error::from_raw_os_error(libc::ENOTCONN));
         }
-        let mut pending = PendingSocketSend::admit(Arc::clone(&inner.stats), data.len())?;
+        let mut pending = PendingSocketSend::admit(&inner, data.len())?;
         // A close ends the wait for the writer lock. It also ends the caller's
         // wait for the write itself, but not the write: see `write_committed`.
         let wh = tokio::select! {
@@ -607,6 +634,33 @@ fn write_failed(inner: &SocketInner, error: std::io::Error) -> std::io::Error {
         .0
 }
 
+// The native provider borrows the original writer after serialization. Its
+// selection retires or rejoins the admitted ordinary backlog before unlock.
+struct NativeWriteSelection {
+    socket: Arc<SocketDescriptor>,
+    stats: Arc<SocketStats>,
+}
+impl NativeWriteSelection {
+    fn new(inner: &SocketInner) -> Self {
+        inner.socket_fd.begin_native_write();
+        Self {
+            socket: Arc::clone(&inner.socket_fd),
+            stats: Arc::clone(&inner.stats),
+        }
+    }
+}
+impl Drop for NativeWriteSelection {
+    fn drop(&mut self) {
+        let _history = self
+            .stats
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.socket
+            .finish_native_write(self.stats.pending_output_bytes() != 0);
+    }
+}
+
 /// Finish an accepted send once the kernel buffer filled, holding the writer.
 ///
 /// Ends early only when a close has asked for queued output to be dropped, in
@@ -619,7 +673,6 @@ async fn write_committed(
     mut written: usize,
     mut pending: PendingSocketSend,
 ) -> Result<(), std::io::Error> {
-    use tokio::io::AsyncWriteExt;
     let Some(s) = wh.as_mut() else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotConnected,
@@ -628,7 +681,7 @@ async fn write_committed(
     };
     while written < data.len() {
         let step = tokio::select! {
-            result = s.write(&data[written..]) => Some(result),
+            result = std::future::poll_fn(|cx| s.poll_queued_write(cx, &data[written..])) => Some(result),
             () = output_discarded(&inner) => None,
         };
         match step {

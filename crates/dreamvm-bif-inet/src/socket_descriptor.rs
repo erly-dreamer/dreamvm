@@ -284,7 +284,14 @@ struct ReadWait {
     waker: Option<std::task::Waker>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteWaitOwner {
+    Queued,
+    Native,
+}
+
 struct SocketWait {
+    owner: WriteWaitOwner,
     queue: std::sync::Arc<SocketReadiness>,
     first_attempt: Option<Nonowning>,
     waker: Option<std::task::Waker>,
@@ -798,15 +805,18 @@ impl ClassicSocket {
         &self,
         cx: &mut std::task::Context<'_>,
         enabled: bool,
+        owner: WriteWaitOwner,
         mut operation: impl FnMut(Nonowning) -> io::Result<T>,
     ) -> std::task::Poll<io::Result<T>> {
         use std::task::Poll;
         let mut state = self.selection.lock().expect("classic selection poisoned");
         let mut wait = state.write_wait.take().unwrap_or_else(|| SocketWait {
+            owner,
             queue: state.write.clone(),
             first_attempt: Some(state.descriptor),
             waker: None,
         });
+        wait.owner = owner;
         wait.waker = Some(cx.waker().clone());
         loop {
             if !enabled || (state.ignored && wait.first_attempt.is_none()) {
@@ -848,8 +858,40 @@ impl ClassicSocket {
                     }
                 }
                 result => {
+                    if result.is_ok() && owner == WriteWaitOwner::Queued {
+                        state.write_wait = Some(wait);
+                    }
                     return Poll::Ready(result);
                 }
+            }
+        }
+    }
+
+    pub(crate) fn clear_queued_write(&self) {
+        let mut state = self.selection.lock().expect("classic selection poisoned");
+        if state
+            .write_wait
+            .as_ref()
+            .is_some_and(|wait| wait.owner == WriteWaitOwner::Queued)
+        {
+            state.write_wait = None;
+        }
+    }
+
+    pub(crate) fn begin_native_write(&self) {
+        let mut state = self.selection.lock().expect("classic selection poisoned");
+        if let Some(wait) = state.write_wait.as_mut() {
+            wait.owner = WriteWaitOwner::Native;
+        }
+    }
+
+    pub(crate) fn finish_native_write(&self, queued: bool) {
+        let mut state = self.selection.lock().expect("classic selection poisoned");
+        if let Some(wait) = state.write_wait.as_mut() {
+            if queued {
+                wait.owner = WriteWaitOwner::Queued;
+            } else {
+                state.write_wait = None;
             }
         }
     }
@@ -886,6 +928,25 @@ impl ClassicSocket {
         bytes: &[u8],
         enabled: bool,
     ) -> std::task::Poll<io::Result<usize>> {
+        self.poll_write_owned(cx, bytes, enabled, WriteWaitOwner::Native)
+    }
+
+    pub(crate) fn poll_queued_write(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+        enabled: bool,
+    ) -> std::task::Poll<io::Result<usize>> {
+        self.poll_write_owned(cx, bytes, enabled, WriteWaitOwner::Queued)
+    }
+
+    fn poll_write_owned(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+        enabled: bool,
+        owner: WriteWaitOwner,
+    ) -> std::task::Poll<io::Result<usize>> {
         #[cfg(any(
             target_os = "linux",
             target_os = "android",
@@ -912,7 +973,7 @@ impl ClassicSocket {
             target_os = "fuchsia"
         )))]
         let flags = nix::sys::socket::MsgFlags::empty();
-        self.poll_write_input(cx, enabled, |descriptor| {
+        self.poll_write_input(cx, enabled, owner, |descriptor| {
             Self::send(descriptor, bytes, flags)
         })
     }
@@ -952,6 +1013,9 @@ impl ClassicSocket {
         )))]
         let flags = nix::sys::socket::MsgFlags::empty();
         let mut state = self.selection.lock().expect("classic selection poisoned");
+        if state.write_wait.is_some() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         let result = Self::send(state.descriptor, bytes, flags);
         if result
             .as_ref()
@@ -961,6 +1025,7 @@ impl ClassicSocket {
             // Capture the actual EAGAIN source before a detached writer can
             // be polled or FDOPEN can replace the current descriptor.
             state.write_wait = Some(SocketWait {
+                owner: WriteWaitOwner::Queued,
                 queue: state.write.clone(),
                 first_attempt: None,
                 waker: None,

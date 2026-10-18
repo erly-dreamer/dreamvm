@@ -60,6 +60,7 @@ where
     if writer.is_none() || cancel.is_cancelled() {
         return Err(failure());
     }
+    let _selection = NativeWriteSelection::new(&inner);
     // The worker owns its duplicated input until publication or cancellation.
     let job = submit_pre_admitted_blocking_with(
         Arc::clone(&accounting),

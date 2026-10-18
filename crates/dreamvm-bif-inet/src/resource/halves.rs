@@ -145,6 +145,16 @@ pub(crate) struct OwnedWriteHalf {
     pub(super) closed: Arc<std::sync::atomic::AtomicBool>,
 }
 impl OwnedWriteHalf {
+    pub(super) fn poll_queued_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let role = self.role.lock().expect("TCP role mutex poisoned");
+        self.socket
+            .poll_queued_write(cx, bytes, *role == TcpRole::Connected)
+    }
+
     pub(super) fn try_write(&self, buf: &[u8]) -> std::io::Result<usize> {
         let role = self.role.lock().expect("TCP role mutex poisoned");
         if *role != TcpRole::Connected {
