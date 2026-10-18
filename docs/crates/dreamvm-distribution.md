@@ -154,13 +154,13 @@ A different destination VM cannot publish the retained projection. The
 coordinator flushes connection-owned replies after the scheduler applies
 retained events.
 
-The direct `dreamvm-distribution/inbound-single-event` feature selects an
-experimental retained `Option<DistEvent>` representation for that one-event
-projection and its commit-hook inbox admission. The default keeps the current
-Vec-backed path. Both paths reserve destination queue capacity before
-relationship commit, retain a present event on refusal, and commit empty
-projections under the inbox lock. This private feature has no facade forwarding
-and is not the production default.
+Each peer retains at most one optional projected `DistEvent` while its inbound
+head waits for destination admission. Inbox admission reserves queue capacity
+for a present event before committing relationship bookkeeping under the queue
+lock. A refusal leaves the event available for retry and does not run the
+commit hook; an empty projection still commits bookkeeping under that lock.
+This keeps source relationships, the destination FIFO, acknowledgements, and
+monitor retirement coordinated across retries.
 
 The selected runtime has one scheduler-facing ingress. Ordinary `SEND`,
 `SEND_SENDER`, `REG_SEND`, `ALIAS_SEND`, and message-form alternative-action

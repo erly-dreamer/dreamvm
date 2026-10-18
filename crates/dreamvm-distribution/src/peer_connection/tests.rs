@@ -791,9 +791,6 @@ async fn retained_inbound_refusal_preserves_head_suffix_and_admission_receipt() 
     assert!(peer.dist_links.is_empty());
     assert!(peer.retained_head.is_some());
     assert_eq!(peer.retained_decoded.as_ref().unwrap().len(), 1);
-    #[cfg(not(feature = "inbound-single-event"))]
-    assert_eq!(peer.retained_projection.as_ref().unwrap().events.len(), 1);
-    #[cfg(feature = "inbound-single-event")]
     assert!(peer.retained_projection.as_ref().unwrap().event.is_some());
 
     let (other_inbox, other_receiver) = DistInbox::new_in_domain(VmIdentityDomain::new());
@@ -811,9 +808,6 @@ async fn retained_inbound_refusal_preserves_head_suffix_and_admission_receipt() 
         DistError::InboundDestinationChanged
     ));
     assert!(other_receiver.drain().is_empty());
-    #[cfg(not(feature = "inbound-single-event"))]
-    assert_eq!(peer.retained_projection.as_ref().unwrap().events.len(), 1);
-    #[cfg(feature = "inbound-single-event")]
     assert!(peer.retained_projection.as_ref().unwrap().event.is_some());
 
     let rejected = peer
