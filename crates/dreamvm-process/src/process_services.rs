@@ -11,8 +11,6 @@ use std::borrow::Borrow;
 
 use dreamvm_bif_traits::LocalPidDomain;
 use dreamvm_term::{AtomIndex, Pid, Port, Ref as DreamRef, VmIdentityDomain};
-use erly_symbols::Atom;
-
 use crate::name_registry::{RegisteredId, SharedNameRegistry};
 use crate::table::{NameRegError, RegName};
 
