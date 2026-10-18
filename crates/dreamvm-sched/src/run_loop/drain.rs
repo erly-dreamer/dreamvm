@@ -17403,7 +17403,7 @@ impl Scheduler {
     }
 }
 
-#[cfg(all(test, feature = "immediate-service-wake"))]
+#[cfg(test)]
 mod immediate_service_wake_tests {
     use std::sync::Arc;
 

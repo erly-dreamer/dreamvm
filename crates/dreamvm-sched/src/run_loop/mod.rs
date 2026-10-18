@@ -12026,8 +12026,8 @@ impl Scheduler {
         parked
     }
 
-    /// Arm a Tokio task that fires the scheduler's idle-wake `Notify` after
-    /// `timeout_ms`, so scheduler-owned timer work is re-driven on time.
+    /// Wake the scheduler's idle-wake `Notify` after `timeout_ms`, so
+    /// scheduler-owned timer work is re-driven on time.
     ///
     /// Some runtime owners park an idle scheduler on a flat backstop timeout
     /// instead of consulting `next_timer_deadline`. Their idle select also wakes
@@ -12038,15 +12038,14 @@ impl Scheduler {
     /// cadence the whole nodeup resolver exchange crawled.
     ///
     /// No-op without an active Tokio runtime (bare-unit schedulers have no idle
-    /// select). Spawning a short sleeper per arm is cheap relative to a parked
-    /// process; `Notify` coalesces (a stored permit), so overlapping wakes are
-    /// harmless. Cancellation is unnecessary -- a spurious wake just costs one
-    /// idle `run_one` trip that finds nothing due and re-parks.
+    /// select). A zero delay notifies immediately; a positive delay spawns a
+    /// Tokio sleeper. `Notify` coalesces (a stored permit), so overlapping wakes
+    /// are harmless. Cancellation is unnecessary -- a spurious wake just costs
+    /// one idle `run_one` trip that finds nothing due and re-parks.
     pub(crate) fn schedule_timer_wake(&self, timeout_ms: u64) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        #[cfg(feature = "immediate-service-wake")]
         if timeout_ms == 0 {
             self.io.sched_inbox_notify.notify_one();
             return;
