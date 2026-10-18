@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, wrapper_backend/0, accept/2, recv/3, invoke_accept/3, invoke_recv/4]).
+-export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, output_reply/0, wrapper_backend/0, accept/2, recv/3, invoke_accept/3, invoke_recv/4]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -478,4 +478,69 @@ connect_output_alive(A,Acc,Limit) ->
             {ok,B}=gen_tcp:recv(A,0,3000),
             true=(byte_size(Acc)+byte_size(B)=<Limit),
             connect_output_alive(A,<<Acc/binary,B/binary>>,Limit)
+    end.
+
+%% A retired wrapper leaves its real Unix donor's kernel queue full. The
+%% donor's own driver queue is still empty when its first command is admitted.
+output_reply() ->
+    Total=1048576,
+    Path=filename:join(filename:dirname(code:which(?MODULE)),
+        "output-reply-"++integer_to_list(erlang:unique_integer([positive]))),
+    {ok,L}=gen_tcp:listen(0,[binary,{active,false},{buffer,Total},{ifaddr,{local,Path}}]),
+    {ok,C}=gen_tcp:connect({local,Path},0,[binary,{active,false}],3000),
+    {ok,A}=gen_tcp:accept(L,3000),{ok,F}=prim_inet:getfd(C),Parent=self(),
+    {Writer,WM}=spawn_monitor(fun() ->
+        {ok,W}=prim_inet:fdopen(tcp,local,stream,F),
+        ok=prim_inet:setopts(W,[{mode,binary},{active,false},{sndbuf,1024}]),
+        true=erlang:port_command(W,binary:copy(<<113>>,Total),[nosuspend]),
+        {queue_size,Q}=erlang:port_info(W,queue_size),true=(Q>0 andalso Q<Total),
+        %% Clear only this wrapper's queued tail using the original prebound
+        %% CONNECT timeout. The donor's full kernel queue remains untouched.
+        {ok,S}=prim_inet:open(tcp,inet,stream,[binary,{active,false}]),
+        {ok,F0}=prim_inet:getfd(S),
+        [1]=erlang:port_control(W,16#03f1a30d,<<1,1,F0:32,1:32>>),
+        {ok,Full}=gen_tcp:listen(0,[binary,{active,false},{backlog,0}]),
+        {ok,FP}=inet:port(Full),
+        {ok,_Occupied}=gen_tcp:connect({127,0,0,1},FP,[binary,{active,false}],3000),
+        [1,H,Lo]=erlang:port_control(W,16#03f1a303,<<1000:32,1,FP:16,127,0,0,1>>),
+        Ref=(H bsl 8) bor Lo,
+        receive {inet_async,W,Ref,{error,timeout}}->ok after 3000->error(fill_clear_timeout) end,
+        [1]=erlang:port_control(W,16#03f1a30d,<<5,1,F:32,1:32>>),
+        {queue_size,0}=erlang:port_info(W,queue_size),
+        Parent!{output_filled,self(),W},receive stop->ok end
+    end),
+    receive {output_filled,Writer,W} ->
+        PM=monitor(port,W),exit(Writer,kill),
+        receive {'DOWN',WM,process,Writer,killed}->ok after 3000->error(fill_owner_timeout) end,
+        receive {'DOWN',PM,port,W,_}->ok after 3000->error(fill_port_timeout) end
+    after 3000->error(fill_timeout) end,
+    First=gen_tcp:send(C,<<"one">>),
+    ok=inet:setopts(C,[{high_watermark,1},{low_watermark,0},{send_timeout,0}]),
+    Zero=gen_tcp:send(C,<<"two">>),
+    ok=inet:setopts(C,[{send_timeout,infinity}]),
+    {Sender,SM}=spawn_monitor(fun() ->
+        Ref=monitor(port,C),Tag=term_to_binary(Ref,[local]),
+        true=erlang:port_command(C,[<<(byte_size(Tag)):16,Tag/binary>>,<<"alive">>]),
+        Parent!{output_busy,self()},
+        Result=receive {inet_reply,C,Value,Ref}->Value after 3000->missing end,
+        demonitor(Ref,[flush]),Parent!{output_reply,self(),Result}
+    end),
+    receive {output_busy,Sender}->ok after 3000->error(busy_admission_timeout) end,
+    NoSuspend=erlang:port_command(C,<<>>,[nosuspend]),
+    Quiet=receive {output_reply,Sender,Early}->{early,Early} after 0->quiet end,
+    ok=output_reply_bytes(A,<<>>,Total+11),
+    Result=receive {output_reply,Sender,Value}->Value after 3000->missing end,
+    receive {'DOWN',SM,process,Sender,normal}->ok after 3000->error(sender_timeout) end,
+    io:format("OUTPUT_REPLY=~0p~n",[{First,Zero,NoSuspend,Quiet,Result,true}]),
+    gen_tcp:close(C),gen_tcp:close(A),gen_tcp:close(L),ok=file:delete(Path).
+
+output_reply_bytes(A,Acc,Limit) ->
+    case Acc of
+        <<Prefix:(byte_size(Acc)-11)/binary,"onetwoalive">> when byte_size(Acc)>=11 ->
+            true=(Prefix=:=binary:copy(<<113>>,byte_size(Prefix))),ok;
+        _ ->
+            true=(byte_size(Acc)<Limit),
+            {ok,B}=gen_tcp:recv(A,0,3000),
+            true=(byte_size(Acc)+byte_size(B)=<Limit),
+            output_reply_bytes(A,<<Acc/binary,B/binary>>,Limit)
     end.

@@ -888,3 +888,19 @@ fn linked_prim_inet_connect_uses_original_ready_output_and_current_role() {
         stock
     );
 }
+
+/// A first empty driver queue acknowledges EAGAIN; a later busy append waits
+/// for the original low watermark while preserving the accepted byte order.
+#[cfg(target_os = "linux")]
+#[test]
+fn classic_tcp_output_replies_at_original_queue_admission_and_low_watermark() {
+    let stock = verdict(&run_descriptor_fixture("output_reply", false));
+    assert_eq!(
+        stock,
+        "OUTPUT_REPLY={ok,{error,timeout},false,quiet,ok,true}"
+    );
+    assert_eq!(
+        verdict(&run_descriptor_fixture("output_reply", true)),
+        stock
+    );
+}
