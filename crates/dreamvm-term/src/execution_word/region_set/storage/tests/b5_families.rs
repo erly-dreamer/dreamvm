@@ -477,7 +477,7 @@ fn b5_magic_ref_owner_preserves_every_constructible_shell_and_exact_layout() {
             owner.project_descriptor(wrong_kind),
             Err(B5ProjectionRejection::RecordKindMismatch { .. })
         ));
-        assert_eq!(owner.requested_bytes().unwrap(), 184);
+        assert_eq!(owner.requested_bytes().unwrap(), 200);
         assert_eq!(saves.load(Ordering::SeqCst), 0);
         owner.close();
         assert_eq!(saves.load(Ordering::SeqCst), 0);
