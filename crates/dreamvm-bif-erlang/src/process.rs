@@ -5503,6 +5503,13 @@ fn selected_suspension<'call>(
         }
         _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
     };
+    if resume {
+        match process.current_suspend_origin_count(&target) {
+            Some(0) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+            Some(_) => {}
+            None => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+        }
+    }
     let options = if internal {
         match args.with_term_ref(1, selected_suspend_options) {
             Ok(Ok(options)) => options,
@@ -5553,6 +5560,8 @@ fn bif_suspend_process_1_selected<'call>(
 }
 
 /// Release one matching caller-owned hold, rejecting a missing hold with badarg.
+/// The caller validates its admitted count before selecting a target request,
+/// retaining the original BIF frame on rejection.
 #[bif(
     module = "erlang",
     name = "resume_process",

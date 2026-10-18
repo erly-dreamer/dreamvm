@@ -697,6 +697,9 @@ suspend wrapper stage dedicated ordered process controls. The caller owns a
 checked nested count, while the target owns the mirrored hold. Options are a
 proper list containing `unless_suspending`, `asynchronous`, or
 `{asynchronous, Tag}`; the last tagged tuple supplies the unrestricted tag.
+`resume_process/1` rejects a missing caller count through its lexical BIF
+terminal before staging a target request, preserving its frame and argument.
+The count includes admitted asynchronous holds before target acknowledgement.
 The owner completion barrier precedes synchronous return. Asynchronous dead
 targets retain OTP's Boolean result and tagged failure delivery. Target and
 origin death retire both relationship roles. Allocation and count overflow

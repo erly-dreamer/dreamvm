@@ -13,6 +13,14 @@ impl<'a> ResidentOps<'a> {
         })
     }
 
+    /// Read the admitted caller count, including holds awaiting a target reply.
+    pub(crate) fn current_suspend_origin_count(&self, target: &Pid) -> Option<u32> {
+        let pid = self.current_pid()?;
+        self.read_process(pid, |process| {
+            process.map(|process| process.selected_suspend_origin_count(target))
+        })
+    }
+
     /// Return a process's owned group-leader identity.
     #[must_use]
     pub fn group_leader(&self, pid: &Pid) -> Option<Pid> {

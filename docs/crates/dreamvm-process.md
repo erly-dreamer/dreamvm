@@ -1853,6 +1853,11 @@ status-derived disposition into one queue membership. `TrapWaiting` and
 `Hibernated` remain outside this projection because each owns a distinct
 continuation protocol.
 
+The caller-owned nested suspension count is published before its target
+request. An exact-current `ResidentOps` read includes admitted asynchronous
+holds awaiting acknowledgement, so lexical resume validation can reject an
+absent hold without querying another owner or copying relationship state.
+
 The Store-backed implementation has the same exact obligation.
 The scheduler's callback-backed `ResidentOwner::suspend_target`
 implementation includes `Waiting` beside `Created`, `Runnable`, and `Running`

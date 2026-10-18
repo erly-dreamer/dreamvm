@@ -1344,6 +1344,7 @@ trait SelectedProcessBifResidents {
     fn text_channel_atom(&self, channel: u32) -> Option<erly_symbols::Atom>;
     fn current_pid(&self) -> Option<&Pid>;
     fn current_system_process(&self) -> Option<bool>;
+    fn current_suspend_origin_count(&self, target: &Pid) -> Option<u32>;
     fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain;
     fn timer_is_sibling_owned(&self, arming_home: usize) -> bool;
     fn mint_ref(&self) -> dreamvm_term::Ref;
@@ -1409,6 +1410,10 @@ impl SelectedProcessBifResidents for ResidentOps<'_> {
 
     fn current_system_process(&self) -> Option<bool> {
         ResidentOps::current_system_process(self)
+    }
+
+    fn current_suspend_origin_count(&self, target: &Pid) -> Option<u32> {
+        ResidentOps::current_suspend_origin_count(self, target)
     }
 
     fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {
@@ -2115,6 +2120,16 @@ impl<'resident> ProcessBifContext<'resident> {
     #[doc(hidden)]
     pub fn current_system_process(&self) -> Option<bool> {
         self.residents.current_system_process()
+    }
+
+    /// Read the exact caller's admitted nested suspension count.
+    ///
+    /// The count includes asynchronous holds before target acknowledgement.
+    /// This reads no target state and grants no relationship mutation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn current_suspend_origin_count(&self, target: &Pid) -> Option<u32> {
+        self.residents.current_suspend_origin_count(target)
     }
 
     /// Stage a scalar query served by the target's sole owner after older signals.
@@ -3318,6 +3333,10 @@ mod selected_atom_intern_tests {
         }
 
         fn current_system_process(&self) -> Option<bool> {
+            None
+        }
+
+        fn current_suspend_origin_count(&self, _target: &Pid) -> Option<u32> {
             None
         }
 
