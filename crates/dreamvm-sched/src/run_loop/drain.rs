@@ -17403,6 +17403,64 @@ impl Scheduler {
     }
 }
 
+#[cfg(all(test, feature = "immediate-service-wake"))]
+mod immediate_service_wake_tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn scheduler() -> Scheduler {
+        Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        )
+        .expect("qualified test VM clock")
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn immediate_service_wake_notifies_waiter_and_retains_permit() {
+        let scheduler = scheduler();
+        let notify = Arc::clone(&scheduler.io.sched_inbox_notify);
+
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        scheduler.schedule_timer_wake(0);
+        tokio::time::timeout(std::time::Duration::from_millis(10), &mut notified)
+            .await
+            .expect("a registered idle waiter observes the immediate wake");
+
+        scheduler.schedule_timer_wake(0);
+        tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            notify.notified(),
+        )
+        .await
+        .expect("a wake issued before polling is retained as a permit");
+    }
+
+    #[test]
+    fn immediate_service_wake_remains_a_noop_without_runtime() {
+        let scheduler = scheduler();
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let notify = Arc::clone(&scheduler.io.sched_inbox_notify);
+        scheduler.schedule_timer_wake(0);
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("wake test runtime")
+            .block_on(async {
+                assert!(tokio::time::timeout(
+                    std::time::Duration::from_millis(1),
+                    notify.notified(),
+                )
+                .await
+                .is_err());
+            });
+    }
+}
+
 #[cfg(test)]
 mod selected_apply_route_fail_close_tests {
     use std::sync::Arc;

@@ -87,6 +87,8 @@ user-io-latin1-consumer-bench = ["beam"]
 mailbox-await-bench = ["beam"]
 # Owning-crate fixed-work consumer for prepared ordinary-send trace retries.
 prepared-send-trace-cursor-bench = ["beam"]
+# Private zero-delay scheduler service-wake candidate; no forwarding.
+immediate-service-wake = ["beam"]
 # Private original-dispatcher consumer for prepared effect loop callouts.
 prepared-effect-loop-jit = ["beam", "dreamvm-interp/prepared-effect-loop-jit"]
 # Test-only race-window fault injection (HOP 8). Forwards to the resources module

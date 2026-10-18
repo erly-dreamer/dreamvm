@@ -12046,6 +12046,11 @@ impl Scheduler {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        #[cfg(feature = "immediate-service-wake")]
+        if timeout_ms == 0 {
+            self.io.sched_inbox_notify.notify_one();
+            return;
+        }
         let notify = Arc::clone(&self.io.sched_inbox_notify);
         handle.spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)).await;
