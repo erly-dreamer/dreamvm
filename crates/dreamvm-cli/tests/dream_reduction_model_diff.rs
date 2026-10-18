@@ -322,11 +322,11 @@ fn canonical_declared_body_costs_match_otp() {
     ] {
         let stock = read_slope(&verdicts(&oracle), label);
         assert!(
-            (i64::from(stock) - i64::from(expected)).abs() <= i64::from(N / 50),
+            (stock - i64::from(expected)).abs() <= i64::from(N / 50),
             "new body-cost oracle moved for {label}: expected {expected}, got {stock}\n{oracle}"
         );
         let actual = read_slope(&verdicts(&dream), label);
-        if (i64::from(actual) - i64::from(stock)).abs() > i64::from(N / 50) {
+        if (actual - stock).abs() > i64::from(N / 50) {
             wrong.push(format!("{label}: OTP {stock}, DREAM {actual}"));
         }
     }

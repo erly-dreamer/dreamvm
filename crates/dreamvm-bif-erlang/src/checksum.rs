@@ -330,7 +330,7 @@ impl Md5Context {
     module = "erlang",
     name = "md5",
     arity = 1,
-    cost = 10,
+    cost = 0,
     charge_owner = "continuation"
 )]
 pub fn bif_md5_1_selected<'call>(
@@ -352,7 +352,7 @@ pub fn bif_md5_1_selected<'call>(
 /// Returns an opaque binary holding the initial MD5 context state.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c:md5_init_0`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "md5_init", arity = 0, cost = 3)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "md5_init", arity = 0, cost = 0)]
 pub fn bif_md5_init_0_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -374,7 +374,7 @@ pub fn bif_md5_init_0_selected<'call>(
     module = "erlang",
     name = "md5_update",
     arity = 2,
-    cost = 10,
+    cost = 0,
     charge_owner = "continuation"
 )]
 pub fn bif_md5_update_2_selected<'call>(
@@ -405,7 +405,7 @@ pub fn bif_md5_update_2_selected<'call>(
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c:md5_final_1`.
 /// Raises `error:badarg` if Context is not the host-sized OTP state binary.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "md5_final", arity = 1, cost = 8)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "md5_final", arity = 1, cost = 0)]
 pub fn bif_md5_final_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -464,7 +464,7 @@ fn selected_md5_return_binary<'call>(
     module = "erlang",
     name = "crc32",
     arity = 1,
-    cost = 10,
+    cost = 0,
     charge_owner = "continuation"
 )]
 pub fn bif_crc32_1_selected<'call>(
@@ -485,7 +485,7 @@ pub fn bif_crc32_1_selected<'call>(
     module = "erlang",
     name = "crc32",
     arity = 2,
-    cost = 10,
+    cost = 0,
     charge_owner = "continuation"
 )]
 pub fn bif_crc32_2_selected<'call>(
@@ -518,6 +518,9 @@ pub fn bif_crc32_2_selected<'call>(
     ))
 }
 
+// OTP erl_bif_chksum.c has no fixed body bump. The authored call owns
+// ingress; continuations below report the original byte-based work. Context
+// initialization/finalization and checksum combination add no fixed charge.
 const CRC32_BYTES_PER_REDUCTION: usize = 10;
 const CRC32_REDUCTIONS_PER_SLICE: usize = 4_000;
 const CRC32_BYTES_PER_SLICE: usize = CRC32_BYTES_PER_REDUCTION * CRC32_REDUCTIONS_PER_SLICE;
@@ -838,7 +841,7 @@ fn selected_u32_argument(args: BifArgs<'_>, index: usize) -> Result<u32, Excepti
 }
 
 /// Selected `erlang:crc32_combine/3` shares zlib's zero-length GF(2) rule.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "crc32_combine", arity = 3, cost = 5)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "crc32_combine", arity = 3, cost = 0)]
 pub fn bif_crc32_combine_3_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -971,7 +974,7 @@ fn crc32_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
     module = "erlang",
     name = "adler32",
     arity = 1,
-    cost = 10,
+    cost = 0,
     charge_owner = "continuation"
 )]
 pub fn bif_adler32_1_selected<'call>(
@@ -990,7 +993,7 @@ pub fn bif_adler32_1_selected<'call>(
     module = "erlang",
     name = "adler32",
     arity = 2,
-    cost = 10,
+    cost = 0,
     charge_owner = "continuation"
 )]
 pub fn bif_adler32_2_selected<'call>(
@@ -1043,7 +1046,7 @@ pub fn bif_adler32_2_selected<'call>(
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c` `adler32_combine_3`.
 /// Formula from zlib `adler32.c` `adler32_combine_`.
 /// Selected `erlang:adler32_combine/3` preserves OTP's zero-length shortcut.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "adler32_combine", arity = 3, cost = 5)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "adler32_combine", arity = 3, cost = 0)]
 pub fn bif_adler32_combine_3_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,

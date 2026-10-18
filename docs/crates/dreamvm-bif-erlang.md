@@ -1,5 +1,14 @@
 # dreamvm-bif-erlang
 
+Clock tuple construction and the timer arm/access providers declare no fixed
+body debit, matching their pinned OTP bodies. Timer option parsing retains
+validation order without inventing a length-based reduction charge. MD5,
+CRC32 and Adler declarations also add no fixed surcharge: their existing
+continuations report the exact byte quanta owned by the checksum algorithm.
+Context initialization/finalization and checksum combination retain their
+original validation and result construction. GC and return-build receipts
+remain separate from these declarations.
+
 The original VM cookie store distinguishes an unseeded default from an
 explicitly empty cookie atom. Live `get_cookie/0,1` and `set_cookie/1,2`
 preserve empty values; pre-distribution reads retain `nocookie`. Default and

@@ -3641,7 +3641,7 @@ fn selected_timer_access_options(
     module = "erlang",
     name = "cancel_timer",
     arity = 1,
-    cost = 1,
+    cost = 0,
     wants_process = true
 )]
 fn bif_cancel_timer_1_selected<'call>(
@@ -3658,7 +3658,7 @@ fn bif_cancel_timer_1_selected<'call>(
     module = "erlang",
     name = "read_timer",
     arity = 1,
-    cost = 1,
+    cost = 0,
     wants_process = true
 )]
 fn bif_read_timer_1_selected<'call>(
@@ -3703,7 +3703,7 @@ fn selected_timer_access_2<'call>(
     module = "erlang",
     name = "cancel_timer",
     arity = 2,
-    cost = 1,
+    cost = 0,
     wants_process = true
 )]
 fn bif_cancel_timer_2_selected<'call>(
@@ -3720,7 +3720,7 @@ fn bif_cancel_timer_2_selected<'call>(
     module = "erlang",
     name = "read_timer",
     arity = 2,
-    cost = 1,
+    cost = 0,
     wants_process = true
 )]
 fn bif_read_timer_2_selected<'call>(
@@ -3762,17 +3762,13 @@ pub const TIMER_MONOTONIC_END_MS: u64 = 8_646_911_283_000;
 
 const TIMER_MONOTONIC_START_MS: i64 = -576_460_752_000;
 
-fn selected_timer_options(
-    call: &mut NativeCall<'_>,
-    args: BifArgs<'_>,
-) -> Result<bool, ExceptionSpec> {
+// OTP erl_hl_timer.c parses these options without a reduction bump.
+fn selected_timer_options(args: BifArgs<'_>) -> Result<bool, ExceptionSpec> {
     let mut absolute = false;
     let mut failure = None;
-    let mut visited = 0u32;
     let end = args.with_term_ref(3, |options| {
         options.visit_list(usize::MAX, |item| match item {
             TermRefListItem::Element(option) => {
-                visited = visited.saturating_add(1);
                 let parsed = (|| {
                     if option
                         .tuple_arity()
@@ -3814,11 +3810,6 @@ fn selected_timer_options(
             }
         })
     });
-    // The dynamic descriptor charges its bounded prefix. Account for the
-    // remaining actual parser work, including a terminal validation failure.
-    call.charge_extra_reductions(
-        visited.saturating_sub(dreamvm_bif_traits::BIF_COST_LIST_CELL_LIMIT),
-    );
     let end = end
         .map_err(crate::arith::selected_access_exception)?
         .map_err(crate::arith::selected_projection_exception)?;
@@ -3873,7 +3864,7 @@ fn selected_arm_timer<'call>(
     }
     // OTP erl_hl_timer.c validates options, then Time, then Dest.
     let absolute = if options {
-        match selected_timer_options(call, args) {
+        match selected_timer_options(args) {
             Ok(absolute) => absolute,
             Err(error) => return selected_process_observation_raise(call, error),
         }
@@ -3974,7 +3965,7 @@ fn selected_arm_timer<'call>(
     module = "erlang",
     name = "start_timer",
     arity = 3,
-    cost = 1,
+    cost = 0,
     wants_process = true
 )]
 fn bif_start_timer_3_selected<'call>(
@@ -4005,7 +3996,7 @@ fn bif_start_timer_3_selected<'call>(
     module = "erlang",
     name = "start_timer",
     arity = 4,
-    cost = "1 + len(arg4)",
+    cost = 0,
     wants_process = true
 )]
 fn bif_start_timer_4_selected<'call>(
@@ -4033,7 +4024,7 @@ fn bif_start_timer_4_selected<'call>(
     module = "erlang",
     name = "send_after",
     arity = 3,
-    cost = 1,
+    cost = 0,
     wants_process = true
 )]
 fn bif_send_after_3_selected<'call>(
@@ -4060,7 +4051,7 @@ fn bif_send_after_3_selected<'call>(
     module = "erlang",
     name = "send_after",
     arity = 4,
-    cost = "1 + len(arg4)",
+    cost = 0,
     wants_process = true
 )]
 fn bif_send_after_4_selected<'call>(

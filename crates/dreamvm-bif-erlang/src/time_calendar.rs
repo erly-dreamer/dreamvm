@@ -185,7 +185,7 @@ fn selected_vm_timestamp_result<'call>(
 /// OTP source: `erts/preloaded/src/erlang.erl:5082` (NIF stub);
 /// real body in `erts/emulator/beam/bif.c` `now_0`.
 
-#[dreamvm_bif_macro::bif(module = "erlang", name = "now", arity = 0, cost = 2)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "now", arity = 0, cost = 0)]
 pub fn bif_erlang_now_0_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -204,7 +204,7 @@ pub fn bif_erlang_now_0_selected<'call>(
 /// OTP source: `erl_time_sup.c::timestamp_0` combines the corrected monotonic
 /// observation and the published offset before constructing its tuple.
 
-#[dreamvm_bif_macro::bif(module = "erlang", name = "timestamp", arity = 0, cost = 2)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "timestamp", arity = 0, cost = 0)]
 pub fn bif_erlang_timestamp_0_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
