@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, connect_inherited_alarm/0, timeout_close/0, timeout_active/0, output_reply/0, output_command_trapped/0, output_command_killed/0, wrapper_backend/0, wrapper_udp_backend/0, accept/2, recv/2, recv/3, invoke_accept/3, invoke_recv/4, invoke_recv2/3]).
+-export([timeout_owned/0,replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, connect_inherited_alarm/0, timeout_close/0, timeout_active/0, output_reply/0, output_command_trapped/0, output_command_killed/0, wrapper_backend/0, wrapper_udp_backend/0, accept/2, recv/2, recv/3, invoke_accept/3, invoke_recv/4, invoke_recv2/3]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -851,4 +851,53 @@ output_reply_bytes(A,Acc,Limit,Tail) ->
             {ok,B}=gen_tcp:recv(A,0,3000),
             true=(byte_size(Acc)+byte_size(B)=<Limit),
             output_reply_bytes(A,<<Acc/binary,B/binary>>,Limit,Tail)
+    end.
+
+%% An owned timeout must retire the actual fd while its Port stays reusable.
+timeout_owned() ->
+    Total=1048576,
+    Path=filename:join(filename:dirname(code:which(?MODULE)),
+        "owned-"++integer_to_list(erlang:unique_integer([positive]))),
+    {ok,L}=gen_tcp:listen(0,[binary,{active,false},{buffer,Total},{ifaddr,{local,Path}}]),
+    {ok,W}=gen_tcp:connect({local,Path},0,[binary,{active,false}],3000),
+    {ok,A}=gen_tcp:accept(L,3000),
+    ok=prim_inet:setopts(W,[{mode,binary},{active,false},{sndbuf,1024}]),
+    FirstRef=make_ref(),FirstTag=term_to_binary(FirstRef,[local]),
+    true=erlang:port_command(W,[<<(byte_size(FirstTag)):16,FirstTag/binary>>,
+        binary:copy(<<113>>,Total)],[nosuspend]),
+    ok=receive {inet_reply,W,V1,FirstRef}->V1 after 3000->missing end,
+    {queue_size,Q}=erlang:port_info(W,queue_size),true=(Q>0 andalso Q<Total),
+    Physical=Total-Q,
+    ok=prim_inet:setopts(W,[{high_watermark,1},{low_watermark,0},
+        {send_timeout,1000},{send_timeout_close,true}]),
+    Ref=make_ref(),Tag=term_to_binary(Ref,[local]),
+    true=erlang:port_command(W,[<<(byte_size(Tag)):16,Tag/binary>>,<<"stale">>],[nosuspend]),
+    false=erlang:port_command(W,<<>>,[nosuspend]),
+    Reply=receive {inet_reply,W,V2,Ref}->V2 after 3000->missing end,
+    io:format("OWNED_TIMEOUT=~0p~n",[{Reply,erlang:port_info(W,queue_size),
+        prim_inet:getfd(W),prim_inet:getstatus(W),erlang:port_info(W,connected)=:={connected,self()}}]),
+    ok=timeout_owned_eof(A,<<>>,Physical),
+    io:format("OWNED_EOF=true~n",[]),
+    {L2,C2,A2,F2}=pair(),
+    [1]=port_control(W,16#03f1a30d,<<1,1,F2:32,1:32>>),
+    ok=gen_tcp:send(A2,<<"new">>),
+    Read=prim_inet:recv(W,3,3000),
+    NewRef=make_ref(),NewTag=term_to_binary(NewRef,[local]),
+    true=erlang:port_command(W,[<<(byte_size(NewTag)):16,NewTag/binary>>,<<"alive">>]),
+    Next=receive {inet_reply,W,V3,NewRef}->V3 after 3000->missing end,
+    {ok,<<"alive">>}=gen_tcp:recv(A2,5,3000),
+    io:format("OWNED_REUSE=~0p~n",[{prim_inet:getfd(W)=:={ok,F2},Read,Next}]),
+    ok=prim_inet:close(W),
+    {ok,F2}=prim_inet:getfd(C2),ok=gen_tcp:send(C2,<<"donor">>),
+    {ok,<<"donor">>}=gen_tcp:recv(A2,5,3000),
+    io:format("OWNED_DONOR=true~n",[]),
+    clean(L2,C2,A2),gen_tcp:close(A),gen_tcp:close(L),ok=file:delete(Path).
+
+timeout_owned_eof(A,Acc,Physical) ->
+    case gen_tcp:recv(A,0,3000) of
+        {ok,B}->
+            true=(byte_size(Acc)+byte_size(B)=<Physical),
+            timeout_owned_eof(A,<<Acc/binary,B/binary>>,Physical);
+        {error,closed}->true=(Acc=:=binary:copy(<<113>>,Physical)),ok;
+        Other->error({owned_peer_eof,Other,byte_size(Acc),Physical})
     end.

@@ -1012,3 +1012,21 @@ fn classic_tcp_busy_command_retires_after_caller_kill() {
         stock
     );
 }
+
+/// Owned timeout-close retires the actual fd before same-Port FDOPEN reuse.
+/// Metadata alone cannot prove release, so the peer must see exact bytes and EOF.
+#[cfg(target_os = "linux")]
+#[test]
+fn classic_tcp_owned_timeout_close_releases_fd_before_same_port_reuse() {
+    let stock = verdict(&run_descriptor_fixture("timeout_owned", false));
+    assert_eq!(
+        stock,
+        concat!(
+            "OWNED_TIMEOUT={{error,timeout},{queue_size,0},{error,einval},{ok,[]},true}\n",
+            "OWNED_EOF=true\n",
+            "OWNED_REUSE={true,{ok,<<\"new\">>},ok}\n",
+            "OWNED_DONOR=true",
+        )
+    );
+    assert_eq!(verdict(&run_descriptor_fixture("timeout_owned", true)), stock);
+}
