@@ -1374,8 +1374,8 @@ and replacement does not advance the sequence clock. Public selected system
 tasks retain their request IDs as resident roots while queued or pending.
 Completion detaches each ID only under the target's complete root inventory,
 then the requester's scheduler builds the exact `{Tag, Id, Result}` message in
-its destination heap. Purge orchestration uses the same canonical
-`CheckProcessCode` target service through a rootless internal request and a
+its destination heap. Self code checks and purge orchestration use the same
+canonical `CheckProcessCode` target service through a rootless internal request and a
 stable Boolean wait completed only through caller ingress. Accepted public and
 internal code checks retain their common target signal-stream order. Internal
 admission is an immediate service cutoff, so a later public task remains in the

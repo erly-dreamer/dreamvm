@@ -3001,8 +3001,8 @@ is:
   them. The requester then receives a destination-built
   `{garbage_collect|check_process_code, Id, Result}` message. If the target
   exits first, the same prepared close publishes `false` replies before
-  relationship retirement, including the containment tail. Purge scans use a
-  rootless internal `CheckProcessCode` request and a stable Boolean wait, not
+  relationship retirement, including the containment tail. Self and purge scans
+  use a rootless internal `CheckProcessCode` request and a stable Boolean wait, not
   the legacy introspection reply cell. Running, parked, and taskless service
   interleave internal and public code checks by their accepted target-stream
   order, charge every scan to the target, and attempt every prepared reply

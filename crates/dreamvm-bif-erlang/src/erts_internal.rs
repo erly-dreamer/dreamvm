@@ -18,7 +18,7 @@
 //!   monitor cleanup live in [`crate::process`].
 //! - Trace operations and system-monitor state live in [`crate::trace`].
 //! - Map iteration lives in `dreamvm-bif-maps`.
-//! - Port operations, code scans, ETS iteration, distribution work, and
+//! - Port operations, ETS iteration, distribution work, and
 //!   debugger notifications that need scheduler state are intercepted by
 //!   `dreamvm-interp`.
 //! - Pure Erlang exports run from OTP's preloaded `erts_internal.beam` module.
@@ -1429,31 +1429,57 @@ pub fn bif_erts_internal_get_creation_selected<'call>(
 // peer request_system_task/3 orchestration. Registering a native /3 provider
 // would shadow that wrapper before its selected system task is published.
 
-/// `erts_internal:check_process_code/1(Module)` -- the self-check form
-/// used by `erlang.erl::check_process_code/2` after a same-pid optimisation.
+/// Check whether the caller retains a live frame in a module's old generation.
 ///
-/// Fallback only (no process handle here). The real self-scan runs in the
-/// `try_intercept_check_process_code` interpreter intercept, which serves
-/// the `Pid == self()` case in-hand via `scan_process_code`. This
-/// body returns `false` (the no-reference answer) for a direct call that
-/// bypasses the intercept.
+/// The loaded `erlang:check_process_code/2` wrapper uses this private self form.
+/// A non-atom module raises `badarg`. Valid input selects the existing internal
+/// system task only after the caller's trap is durable. Its original execution
+/// owner scans the retained frames, charges the scan work, and returns the
+/// boolean through the caller's ordered ingress. No old generation means false.
 ///
-/// OTP source: `erts/preloaded/src/erts_internal.erl::check_process_code/1`.
-
+/// OTP: `erts/preloaded/src/erts_internal.erl::check_process_code/3` and
+/// `erts/emulator/beam/beam_bif_load.c::erts_internal_check_process_code_1`.
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "check_process_code",
     arity = 1,
-    cost = 1
+    cost = 1,
+    wants_process = true
 )]
 pub fn bif_erts_internal_check_process_code_self_selected<'call>(
+    _caller: &dreamvm_term::Pid,
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
 ) -> NativeOutcome<'call> {
-    match call.return_atom(args, Atom::known("false")) {
-        Ok(outcome) => outcome,
-        Err(rejection) => selected_scalar_install_failure(call, rejection),
-    }
+    let module = match args.with_term_ref(0, |module| module.as_atom()) {
+        Ok(Ok(Some(module))) => dreamvm_term::AtomIndex::pack(module, 0, 0),
+        Ok(Ok(None)) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("invalid module leaves the exception terminal available");
+        }
+        _ => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("rejected module projection leaves the terminal available");
+        }
+    };
+    let wait = match process.select_self_code_check(module) {
+        Ok(wait) => wait,
+        Err(()) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("rejected self code check leaves the terminal available");
+        }
+    };
+    NativeOutcome::TrapFuture(Box::pin(async move {
+        let referenced = wait.await;
+        dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(move |builder| {
+            let value = builder.atom(Atom::known(if referenced { "true" } else { "false" }))?;
+            builder.select_result(value)
+        }))
+    }))
 }
 
 // ---------------------------------------------------------------------------

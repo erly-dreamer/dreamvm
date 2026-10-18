@@ -220,6 +220,10 @@ the scheduler scans the target's saved execution owners and retires reply roots.
 There is no native `erts_internal:check_process_code/3` constant-result provider
 shadowing the wrapper. OTP `erts/preloaded/src/erts_internal.erl` defines this
 peer protocol; its native self-check `/1` remains a separate boundary.
+That selected process-aware provider validates the module atom before staging
+the same internal code-check task for its own caller. Publication follows
+durable trap admission, so the original execution frames remain available to
+the target scanner. The constant-result fallback is absent.
 
 The selected `processes/0` producer reads a fallible identity-only snapshot from
 its exact VM's canonical live set and builds the result directly in the caller

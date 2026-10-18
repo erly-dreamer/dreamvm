@@ -29,6 +29,11 @@ and selected term ownership. The paths below identify the runnable evidence.
   pinned C BEAM. The [compatibility matrix](beam-compat-matrix.md) records
   the per-module status.
 
+To check whether the current process still holds a frame in a module's old
+code generation, call `erlang:check_process_code(self(), my_service)`. The
+module name must be an atom. Synchronous and asynchronous checks inspect the
+same retained execution frames; a module with no old generation returns `false`.
+
 ## Rust applications and ownership
 
 - **Native-only processes.** [Native counter](../../examples/native-counter),

@@ -56666,6 +56666,37 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dreamvm_process::SelectedProcessBifEffect::GroupLeader(_) => {
                 Err(ResidentStatelessBifFailure::Dispatch)
             }
+            dreamvm_process::SelectedProcessBifEffect::SelfCodeCheck { module, ack } => {
+                let requester = self.process().pid.clone();
+                let request_route = self
+                    .context
+                    .state
+                    .prepare_resident_delivery_route(&requester)
+                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
+                    .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                let reply_route = self
+                    .context
+                    .state
+                    .prepare_transferable_resident_delivery_route(&requester)
+                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
+                    .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                let reply = reply_route
+                    .prepare_process_liveness_reply(ack)
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let request = request_route
+                    .prepare_internal_system_task_request(
+                        dreamvm_process::SystemTaskKind::CheckProcessCode { module },
+                        reply,
+                    )
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                Ok(PreparedSelectedProcessBifEffect {
+                    request: Some(request),
+                    failure_reply: None,
+                    pg_request: None,
+                    trace_delivered: None,
+                    relationship: None,
+                })
+            }
             dreamvm_process::SelectedProcessBifEffect::ProcessLiveness {
                 query,
                 target,

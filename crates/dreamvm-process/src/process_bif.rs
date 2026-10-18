@@ -883,6 +883,13 @@ pub enum SelectedProcessBifEffect {
         /// Lexical argument containing `{Tag, RequestId, Payload}`.
         request_argument: usize,
     },
+    /// Scan this caller's retained execution frames after its trap is durable.
+    SelfCodeCheck {
+        /// Validated module identity, independent of the lexical argument heap.
+        module: dreamvm_term::AtomIndex,
+        /// Existing rootless caller-ingress completion for the system task.
+        ack: dreamvm_resources::ProcessLivenessAck,
+    },
     /// Queue one ordered liveness request or deliver its immediate false reply.
     ProcessLiveness {
         /// Scalar observation selected by the lexical producer.
@@ -2158,6 +2165,25 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(wait)
     }
 
+    /// Stage a self scan through the canonical internal system-task owner.
+    ///
+    /// Publication follows durable trap admission. The existing target scan
+    /// observes the retained caller frames and charges that same process.
+    #[doc(hidden)]
+    // The caller maps opaque admission refusal to its selected terminal.
+    #[allow(clippy::result_unit_err)]
+    pub fn select_self_code_check(
+        &mut self,
+        module: dreamvm_term::AtomIndex,
+    ) -> Result<dreamvm_resources::ProcessLivenessWait, ()> {
+        if self.effect.is_some() {
+            return Err(());
+        }
+        let (ack, wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        self.effect = Some(SelectedProcessBifEffect::SelfCodeCheck { module, ack });
+        Ok(wait)
+    }
+
     /// Stage suspension control with a unique caller-ingress completion.
     #[doc(hidden)]
     // The caller maps opaque admission refusal to its selected terminal.
@@ -3065,6 +3091,7 @@ impl<'resident> ProcessBifContext<'resident> {
                     SelectedProcessBifEffect::PgHost { .. }
                     | SelectedProcessBifEffect::SocketSendfileDuplication(_)
                     | SelectedProcessBifEffect::ProcessLiveness { .. }
+                    | SelectedProcessBifEffect::SelfCodeCheck { .. }
                     | SelectedProcessBifEffect::ProcessSuspension { .. }
                     | SelectedProcessBifEffect::RecipientTimer { .. }
                     | SelectedProcessBifEffect::Introspection { .. }
