@@ -1,5 +1,5 @@
 -module(debugger_inspection_probe).
--export([main/0, disabled/0, outer/1, inner/1, hibernate/0, finish/2, flat_sizes/0, flat_thresholds/0, hibernate_value/1, spinning_context/0, spinning_shape/0, spinning/1, spin/2, inspect_spinning/1]).
+-export([main/0, disabled/0, outer/1, inner/1, hibernate/0, finish/2, flat_sizes/0, flat_thresholds/0, hibernate_value/1, spinning_context/0, spinning_shape/0, spinning/1, spin/2, inspect_spinning/1, native_spin/2, inspect_native_spinning/1]).
 -compile(nowarn_deprecated_catch).
 
 %% Ordinary suspension, not debugger registration or a breakpoint, grants
@@ -268,11 +268,15 @@ wait_function(Pid, Function, Deadline) ->
 
 %% The owning runtime control first proves actual target execution with or
 %% without its native service, then admits this original BEAM requester.
-inspect_spinning(Pid) ->
-    wait_function(Pid, {?MODULE, spin, 2}, erlang:monotonic_time(millisecond) + 5000),
+inspect_spinning(Pid) -> inspect_spinning(Pid, spin).
+
+inspect_native_spinning(Pid) -> inspect_spinning(Pid, native_spin).
+
+inspect_spinning(Pid, Function) ->
     Ref = monitor(process, Pid),
     true = erlang:suspend_process(Pid),
     {status, suspended} = process_info(Pid, status),
+    wait_function(Pid, {?MODULE, Function, 2}, erlang:monotonic_time(millisecond) + 5000),
     2 = erl_debugger:xregs_count(Pid),
     Marker = erl_debugger:peek_xreg(Pid, 0, 100),
     Counter = erl_debugger:peek_xreg(Pid, 1, 100),
@@ -284,7 +288,7 @@ inspect_spinning(Pid) ->
     undefined = erl_debugger:peek_xreg(Pid, 2, 100),
     Frames = erl_debugger:stack_frames(Pid, 100),
     Frames = erl_debugger:stack_frames(Pid, 100),
-    Shape = spinning_frames_shape(Frames),
+    Shape = spinning_frames_shape(Frames, Function),
     exit(Pid, kill),
     receive
         {'DOWN', Ref, process, Pid, Reason} ->
@@ -293,8 +297,8 @@ inspect_spinning(Pid) ->
     after 5000 -> error(inspected_spin_exit_timeout)
     end.
 
-spinning_frames_shape([{1, Info, Top}, {0, Internal, Bottom}]) ->
-    #{function := {?MODULE, spin, 2}, line := Line} = Info,
+spinning_frames_shape([{1, Info, Top}, {0, Internal, Bottom}], Function) ->
+    #{function := {?MODULE, Function, 2}, line := Line} = Info,
     2 = map_size(Info),
     #{code := Code, slots := []} = Top,
     2 = map_size(Top),
@@ -304,5 +308,9 @@ spinning_frames_shape([{1, Info, Top}, {0, Internal, Bottom}]) ->
     true = is_integer(Terminal) andalso Terminal > 0,
     false = Code =:= Terminal,
     '<terminate process normally>' = Internal,
-    [{1, [{function, {?MODULE, spin, 2}}, {line, Line}], #{code => {opaque, 1}, slots => []}},
+    [{1, [{function, {?MODULE, Function, 2}}, {line, Line}], #{code => {opaque, 1}, slots => []}},
      {0, Internal, #{code => {opaque, 0}, slots => []}}].
+
+%% Keep the compound fallback in spin/2 as an independent interpreted control.
+%% This scalar-only entry exercises the existing integer native product.
+native_spin(Marker, Count) when is_integer(Marker), Marker < 0, is_integer(Count) -> native_spin(Marker, Count + 1); native_spin(Marker, _Count) -> Marker.

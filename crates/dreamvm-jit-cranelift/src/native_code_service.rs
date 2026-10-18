@@ -6532,7 +6532,7 @@ mod tests {
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
-    fn real_scheduler_spinning_inspection(native: bool) -> erly_etf::Term {
+    fn real_scheduler_spinning_inspection(native: bool, target_function: &str) -> erly_etf::Term {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
@@ -6574,7 +6574,7 @@ mod tests {
             .expect("original generation");
         let function = scheduler
             .atom_table()
-            .intern("spin")
+            .intern(target_function)
             .expect("real loop entry");
         let entry = scheduler
             .prepare_selected_direct_entry(
@@ -6615,7 +6615,11 @@ mod tests {
         // The real BEAM requester now performs ordinary suspend/query/kill.
         let function = scheduler
             .atom_table()
-            .intern("inspect_spinning")
+            .intern(if target_function == "spin" {
+                "inspect_spinning"
+            } else {
+                "inspect_native_spinning"
+            })
             .expect("requester entry");
         let entry = scheduler
             .prepare_selected_direct_entry(function, &[erly_etf::Term::Pid(target.to_erly())])
@@ -6642,9 +6646,66 @@ mod tests {
     #[cfg(feature = "execution-word-jit")]
     #[test]
     fn real_scheduler_native_loop_inspection_matches_interpreter() {
-        let interpreted = real_scheduler_spinning_inspection(false);
-        let native = real_scheduler_spinning_inspection(true);
-        assert_eq!(native, interpreted);
+        use erly_etf::Term;
+        let atom = |name| Term::Atom(erly_symbols::Atom::known(name));
+        let list = |elements| Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        };
+        let expected = |function, line| {
+            let coordinate = |ordinal| {
+                Term::Map(vec![
+                    (
+                        atom("code"),
+                        Term::Tuple(vec![atom("opaque"), Term::SmallInteger(ordinal)]),
+                    ),
+                    (atom("slots"), Term::Nil),
+                ])
+            };
+            Term::Tuple(vec![
+                Term::SmallInteger(2),
+                list(vec![
+                    Term::Tuple(vec![atom("value"), Term::Integer(-7)]),
+                    Term::Tuple(vec![atom("value"), atom("counter")]),
+                ]),
+                list(vec![
+                    Term::Tuple(vec![
+                        Term::SmallInteger(1),
+                        list(vec![
+                            Term::Tuple(vec![
+                                atom("function"),
+                                Term::Tuple(vec![
+                                    atom("debugger_inspection_probe"),
+                                    atom(function),
+                                    Term::SmallInteger(2),
+                                ]),
+                            ]),
+                            Term::Tuple(vec![atom("line"), Term::Integer(line)]),
+                        ]),
+                        coordinate(1),
+                    ]),
+                    Term::Tuple(vec![
+                        Term::SmallInteger(0),
+                        atom("<terminate process normally>"),
+                        coordinate(0),
+                    ]),
+                ]),
+                atom("killed"),
+            ])
+        };
+        assert_eq!(
+            real_scheduler_spinning_inspection(false, "spin"),
+            expected("spin", 257)
+        );
+        let expected_native = expected("native_spin", 316);
+        assert_eq!(
+            real_scheduler_spinning_inspection(false, "native_spin"),
+            expected_native
+        );
+        assert_eq!(
+            real_scheduler_spinning_inspection(true, "native_spin"),
+            expected_native
+        );
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
