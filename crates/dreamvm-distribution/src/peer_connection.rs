@@ -139,6 +139,7 @@ enum InboundRelationship {
         reference: ErlRef,
         target: DreamPid,
         watcher: ErlPid,
+        should_insert: bool,
     },
     NamedMonitor {
         reference: ErlRef,
@@ -392,7 +393,7 @@ impl PeerConnection {
                 SelectedPreparedSendCommitFailure::Routability { error, frame },
             ));
         }
-        if let Some(child) = child {
+        let monitor_should_insert = if let Some(child) = child {
             if link_setup
                 && self
                     .dist_links
@@ -401,10 +402,21 @@ impl PeerConnection {
             {
                 return Err(SelectedPreparedSpawnReplyCommitFailure::RelationshipStorage { frame });
             }
-            if monitor_setup && self.dist_monitors.try_reserve_insert(request_ref).is_err() {
-                return Err(SelectedPreparedSpawnReplyCommitFailure::RelationshipStorage { frame });
+            if monitor_setup {
+                match self.dist_monitors.try_reserve_insert(request_ref) {
+                    Ok(should_insert) => should_insert,
+                    Err(_) => {
+                        return Err(SelectedPreparedSpawnReplyCommitFailure::RelationshipStorage {
+                            frame,
+                        });
+                    }
+                }
+            } else {
+                false
             }
-        }
+        } else {
+            false
+        };
         if self
             .out_queue
             .reserve_prepared_frame_notifications(None)
@@ -430,6 +442,7 @@ impl PeerConnection {
                             request_ref.clone(),
                             child.clone(),
                             remote_requester.clone(),
+                            monitor_should_insert,
                         );
                     }
                 }
@@ -1172,7 +1185,8 @@ impl PeerConnection {
                         reference,
                         target,
                         watcher,
-                    } => monitors.insert_prepared(reference, target, watcher),
+                        should_insert,
+                    } => monitors.insert_prepared(reference, target, watcher, should_insert),
                     InboundRelationship::NamedMonitor {
                         reference,
                         name,
@@ -1307,13 +1321,14 @@ impl PeerConnection {
                 },
                 Some(Inbound::MonitorP { to, .. }),
             ) if to.local_parts(domain).is_some() => {
-                monitors
+                let should_insert = monitors
                     .try_reserve_insert(ref_)
                     .map_err(|_| DistError::InboundStorageCapacity)?;
                 InboundRelationship::Monitor {
                     reference: ref_.clone(),
                     target: to.clone(),
                     watcher: from.clone(),
+                    should_insert,
                 }
             }
             (

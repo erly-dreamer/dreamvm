@@ -544,25 +544,32 @@ impl DistMonitorTable {
 
     /// Reserve the exact storage needed to insert one monitor without
     /// allocating. An already-recorded reference is idempotent and needs no
-    /// additional seat.
+    /// additional seat. The return value records whether publication should
+    /// append an entry, so the exclusive caller need not repeat this scan at
+    /// its synchronous commit point.
     pub(crate) fn try_reserve_insert(
         &mut self,
         ref_: &ErlRef,
-    ) -> Result<(), std::collections::TryReserveError> {
-        if !self.contains(ref_) {
+    ) -> Result<bool, std::collections::TryReserveError> {
+        let should_insert = !self.contains(ref_);
+        if should_insert {
             self.monitors.try_reserve(1)?;
         }
-        Ok(())
+        Ok(should_insert)
     }
 
     /// Publish one monitor after [`Self::try_reserve_insert`] succeeded.
+    /// `should_insert` is its result, retained across the synchronous
+    /// reserve-to-publication interval under the connection's exclusive
+    /// borrow.
     pub(crate) fn insert_prepared(
         &mut self,
         ref_: ErlRef,
         local_pid: DreamPid,
         watcher_pid: ErlPid,
+        should_insert: bool,
     ) {
-        if self.contains(&ref_) {
+        if !should_insert {
             return;
         }
         debug_assert!(self.monitors.len() < self.monitors.capacity());
@@ -1226,14 +1233,19 @@ mod tests {
         assert_eq!(links.len(), 1, "the prepared link commit is idempotent");
 
         let mut monitors = DistMonitorTable::new();
-        monitors
+        let should_insert = monitors
             .try_reserve_insert(&request_ref)
             .expect("one monitor seat is admitted");
-        monitors.insert_prepared(request_ref.clone(), child.clone(), requester.clone());
-        monitors
+        monitors.insert_prepared(
+            request_ref.clone(),
+            child.clone(),
+            requester.clone(),
+            should_insert,
+        );
+        let should_insert = monitors
             .try_reserve_insert(&request_ref)
             .expect("an existing monitor needs no new seat");
-        monitors.insert_prepared(request_ref.clone(), child, requester);
+        monitors.insert_prepared(request_ref.clone(), child, requester, should_insert);
         assert_eq!(
             monitors.len(),
             1,
