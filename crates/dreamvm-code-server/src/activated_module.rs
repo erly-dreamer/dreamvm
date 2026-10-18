@@ -1,7 +1,7 @@
 //! VM-qualified executable module generation.
 
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwapOption;
@@ -93,6 +93,9 @@ pub struct ActivatedExecutionModule {
     /// The BIF tables are fixed once a VM is running, so a site that missed
     /// both once misses them on every later call and can skip the lookups.
     plain_user_sites: OnceLock<Box<[AtomicBool]>>,
+    /// One interpreter-owned word per instruction offset for facts that are
+    /// fixed once a call site has been seen. Zero means not yet recorded.
+    site_facts: OnceLock<Box<[AtomicU64]>>,
 }
 
 /// What a call site resolved to, valid while the callable epoch it was
@@ -288,7 +291,34 @@ impl ActivatedExecutionModule {
             generation,
             remote_call_sites: OnceLock::new(),
             plain_user_sites: OnceLock::new(),
+            site_facts: OnceLock::new(),
         }))
+    }
+
+    /// The fact word the interpreter recorded for instruction `ip`, if any.
+    ///
+    /// The word is opaque here and never zero once recorded. It lives and dies
+    /// with this exact generation, so it cannot outlive the code it describes.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn site_fact(&self, ip: usize) -> Option<u64> {
+        let word = self.site_facts.get()?.get(ip)?.load(Ordering::Relaxed);
+        (word != 0).then_some(word)
+    }
+
+    /// Record a non-zero fact word for instruction `ip`.
+    #[doc(hidden)]
+    pub fn record_site_fact(&self, ip: usize, word: u64) {
+        debug_assert_ne!(word, 0, "zero means not recorded");
+        let facts = self.site_facts.get_or_init(|| {
+            (0..self.module.instructions.len())
+                .map(|_| AtomicU64::new(0))
+                .collect()
+        });
+        if let Some(slot) = facts.get(ip) {
+            slot.store(word, Ordering::Relaxed);
+        }
     }
 
     /// Whether the call at `ip` was recorded as naming no BIF.

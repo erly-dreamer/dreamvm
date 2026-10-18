@@ -3437,18 +3437,11 @@ impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
     ) -> Result<i32, NativeLocalCallEntryRefusal> {
         let owner = &self.request.owner;
         let module = owner.module();
-        let function = owner
-            .function_at_ip(source.offset.index())
-            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
-        if source.function.module != module.semantic_identity()
-            || source.function.entry != function.entry
-        {
-            return Err(NativeLocalCallEntryRefusal::Publication);
-        }
+        let offset = source.offset.index();
         let Some(
             instruction @ (Instruction::CallExt { dest, .. }
             | Instruction::CallExtOnly { dest, .. }),
-        ) = module.instructions.get(source.offset.index())
+        ) = module.instructions.get(offset)
         else {
             return Err(NativeLocalCallEntryRefusal::Publication);
         };
@@ -3457,17 +3450,37 @@ impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
             .bif_table
             .as_deref()
             .ok_or(NativeLocalCallEntryRefusal::Stale)?;
-        let target = dest
-            .bif_ref()
-            .and_then(|bif| table.saved_call_dispatch(bif))
-            .or_else(|| {
-                original_mfa_entry_dispatch(
-                    table,
-                    owner.atom(dest.module).atom(),
-                    owner.atom(dest.function).atom(),
-                    dest.arity,
-                )
-            });
+        // Which function owns the site and which original dispatch policy its
+        // target has are fixed for this generation and this VM's BIF tables, so
+        // they are worked out the first time the site is seen. The source is
+        // still checked against the recorded function on every call.
+        let activated = owner.activated_module();
+        let (entry, target) = match activated.site_fact(offset) {
+            Some(word) => unpack_entry_cost_fact(word),
+            None => {
+                let function = owner
+                    .function_at_ip(offset)
+                    .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+                let target = dest
+                    .bif_ref()
+                    .and_then(|bif| table.saved_call_dispatch(bif))
+                    .or_else(|| {
+                        original_mfa_entry_dispatch(
+                            table,
+                            owner.atom(dest.module).atom(),
+                            owner.atom(dest.function).atom(),
+                            dest.arity,
+                        )
+                    });
+                let entry = function.entry.0;
+                activated.record_site_fact(offset, pack_entry_cost_fact(entry, target));
+                (entry, target)
+            }
+        };
+        if source.function.module != module.semantic_identity() || source.function.entry.0 != entry
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
         Ok(select_original_entry_debit(
             P::CostModel::cost(instruction),
             true,
@@ -4820,4 +4833,31 @@ mod deferred_history_debit_tests {
             assert_eq!(retained.resume, 1);
         }
     }
+}
+
+/// A call site's function entry label and original dispatch policy, as one
+/// non-zero word: the policy in the low byte (0 for none), the entry above it,
+/// and a marker bit so that a recorded fact is never zero.
+fn pack_entry_cost_fact(entry: u32, target: Option<dreamvm_bif_erlang::SavedCallDispatch>) -> u64 {
+    use dreamvm_bif_erlang::SavedCallDispatch as D;
+    let code = match target {
+        None => 0,
+        Some(D::Unclassified) => 1,
+        Some(D::Ordinary) => 2,
+        Some(D::Heavy) => 3,
+        Some(D::YieldInstruction) => 4,
+    };
+    (1 << 63) | (u64::from(entry) << 8) | code
+}
+
+fn unpack_entry_cost_fact(word: u64) -> (u32, Option<dreamvm_bif_erlang::SavedCallDispatch>) {
+    use dreamvm_bif_erlang::SavedCallDispatch as D;
+    let target = match word & 0xff {
+        1 => Some(D::Unclassified),
+        2 => Some(D::Ordinary),
+        3 => Some(D::Heavy),
+        4 => Some(D::YieldInstruction),
+        _ => None,
+    };
+    (((word >> 8) & 0xffff_ffff) as u32, target)
 }
