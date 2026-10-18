@@ -70,6 +70,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 let raw_cost = table
                     .selected_cost(call.bif, args)
                     .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                // The call instruction (or, for the in-place `bif` and
+                // `gc_bif` opcodes, OTP's lack of any bump) owns the entry of
+                // an ordinary light BIF; only its body is charged here.
+                let raw_cost = if matches!(
+                    call.site,
+                    ResidentStatelessBifSite::CallExt
+                        | ResidentStatelessBifSite::CallExtOnly
+                        | ResidentStatelessBifSite::Bif
+                        | ResidentStatelessBifSite::GcBif
+                ) {
+                    table.external_call_body_cost(call.bif, raw_cost)
+                } else {
+                    raw_cost
+                };
                 let scaled = raw_cost
                     .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
                     .checked_div(P::COST_MULTIPLIER_DENOMINATOR)

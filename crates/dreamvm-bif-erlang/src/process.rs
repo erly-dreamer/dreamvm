@@ -6275,6 +6275,9 @@ pub fn selected_process_bif_link_anchor() -> usize {
 struct ProcessBifSlot {
     rustler_call: Option<dreamvm_process::process_bif::SelectedRustlerCall>,
     cost_model: SelectedBifCostModel,
+    /// Whether the call instruction owns this row's fixed-one entry baseline,
+    /// decided once at registration (see `BifTable::external_call_body_cost`).
+    owns_call_entry: bool,
     body: ProcessBifBody,
 }
 
@@ -6406,6 +6409,13 @@ impl ProcessBifTable {
             table.slots.push(ProcessBifSlot {
                 rustler_call: reg.rustler_call,
                 cost_model: resolved.model,
+                owns_call_entry: crate::dispatch::owns_call_entry_baseline_for(
+                    reg.module,
+                    reg.function,
+                    reg.arity,
+                    reg.native_impl,
+                    resolved.model,
+                ),
                 body: ProcessBifBody::Selected(reg.func),
             });
         }
@@ -6468,6 +6478,24 @@ impl ProcessBifTable {
             .iter()
             .filter(|entry| entry.visibility == BifVisibility::Public)
             .map(|entry| (entry.module, entry.function, entry.arity))
+    }
+
+    /// The cost a process row charges beyond the entry its call instruction
+    /// already paid: one less than declared when the row is an ordinary
+    /// canonical light BIF with the fixed one-reduction declaration, else the
+    /// full declared cost. Mirrors `BifTable::external_call_body_cost`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn external_call_body_cost(&self, idx: ProcessBifIndex, declared: u32) -> u32 {
+        if self
+            .slots
+            .get(idx.slot())
+            .is_some_and(|slot| slot.owns_call_entry)
+        {
+            declared.saturating_sub(1)
+        } else {
+            declared
+        }
     }
 
     /// Evaluate one converted process row against its lexical arguments.

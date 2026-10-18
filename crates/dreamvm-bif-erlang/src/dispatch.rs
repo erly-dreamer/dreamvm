@@ -364,9 +364,26 @@ fn original_saved_call_dispatch(
 /// custom provider, a heavy or yield export and a variable cost keep their full
 /// declared charge.
 fn owns_call_entry_baseline(entry: &BifRegistration) -> bool {
-    original_saved_call_dispatch(entry.module, entry.function, entry.arity, entry.native_impl)
+    owns_call_entry_baseline_for(
+        entry.module,
+        entry.function,
+        entry.arity,
+        entry.native_impl,
+        entry.cost_model,
+    )
+}
+
+/// [`owns_call_entry_baseline`] for a row known by its parts.
+pub(crate) fn owns_call_entry_baseline_for(
+    module: &str,
+    function: &str,
+    arity: u32,
+    native_impl: &str,
+    cost_model: dreamvm_bif_traits::BifCostModel,
+) -> bool {
+    original_saved_call_dispatch(module, function, arity, native_impl)
         == SavedCallDispatch::Ordinary
-        && entry.cost_model.constant() == Some(1)
+        && cost_model.constant() == Some(1)
 }
 
 /// BIF dispatch table built from the inventory-collected BIF registrations

@@ -1731,9 +1731,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .reduction_cost(bif, args)
                 .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
         };
+        // OTP's call instruction owns the entry reduction of a light BIF, and
+        // the in-place `bif` and `gc_bif` instructions bump none at all, so an
+        // ordinary canonical BIF with the fixed one-reduction declaration pays
+        // only its body at every one of these sites.
         let raw_cost = if matches!(
             site,
-            ResidentStatelessBifSite::CallExt | ResidentStatelessBifSite::CallExtOnly
+            ResidentStatelessBifSite::CallExt
+                | ResidentStatelessBifSite::CallExtOnly
+                | ResidentStatelessBifSite::Bif
+                | ResidentStatelessBifSite::GcBif
         ) {
             table.external_call_body_cost(bif, raw_cost)
         } else {
