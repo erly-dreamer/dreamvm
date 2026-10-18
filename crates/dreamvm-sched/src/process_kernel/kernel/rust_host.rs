@@ -1,0 +1,3447 @@
+//! Root Rust host admission, drive and heap collection.
+
+use crate::process_kernel::*;
+
+impl ProcessKernel {
+    /// Split one exact Rust-host resident from its opaque execution owner.
+    ///
+    /// This is deliberately separate from taskless absence authority. The
+    /// returned proof retains the exact active attachment entry and proves
+    /// that no stackful fiber shares the process while the Store heap scope is
+    /// live.
+    #[cfg(feature = "beam")]
+    pub(crate) fn split_rust_host_gc_owner<'scope>(
+        &'scope mut self,
+        pid: &'scope DreamPid,
+        directory: DirectoryGeneration,
+        purpose: crate::host_attachment::RustHostEffectPurpose,
+    ) -> Result<
+        (
+            &'scope mut ProcessState,
+            &'scope mut ResidentStore,
+            RustHostNativeOwnerAuthority<'scope>,
+        ),
+        RustHostGcBlock,
+    > {
+        self.split_rust_host_gc_owner_for_source(pid, directory, purpose, None, None)
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn split_rust_host_gc_owner_for_source<'scope>(
+        &'scope mut self,
+        pid: &'scope DreamPid,
+        directory: DirectoryGeneration,
+        purpose: crate::host_attachment::RustHostEffectPurpose,
+        retained_send: Option<HostAttachmentKey>,
+        owner_exit_prefix: Option<HostAttachmentKey>,
+    ) -> Result<
+        (
+            &'scope mut ProcessState,
+            &'scope mut ResidentStore,
+            RustHostNativeOwnerAuthority<'scope>,
+        ),
+        RustHostGcBlock,
+    > {
+        let Self {
+            state,
+            residents,
+            shutdown_authority: _,
+            services: _,
+            atom_table: _,
+            host_op_tx: _,
+            host_op_rx: _,
+            host_op_router: _,
+            bounded_tx: _,
+            bounded_rx: _,
+            external_ingress_active: _,
+            quiescence_wake: _,
+            pending_quiescence_acks: _,
+            pending_selected_timer_delivery: _,
+            pending_selected_off_vm_call: _,
+            pending_selected_off_vm_send: _,
+            pending_selected_host_relationship: _,
+            #[cfg(feature = "beam")]
+                prepared_selected_native_timers: _,
+            #[cfg(feature = "beam")]
+                selected_native_timer_owners: _,
+            pending_selected_off_vm_eval: _,
+            pending_selected_receive_traces: _,
+            query_tx: _,
+            query_rx: _,
+            query_router: _,
+            spawn_child_tx: _,
+            spawn_child_rx: _,
+            host_attachments,
+            file_device_service: _,
+            fibers,
+            #[cfg(test)]
+            native_gc_owner_proof_checks,
+            eval_pending: _,
+            live_node: _,
+            external_ingress_notify: _,
+            reply_scope: _,
+            resource_owner_registry: _,
+            gc_accounting: _,
+            vm_registries: _,
+            persistent_term_table: _,
+            exclusive_trace_probe: _,
+            selected_tracer_runtime: _,
+            selected_ingress_gate: _,
+            #[cfg(feature = "beam")]
+                beam_birth_routes: _,
+            beam_birth_cursor: _,
+            #[cfg(feature = "beam")]
+                online_transitions: _,
+            #[cfg(feature = "beam")]
+                migration_home: _,
+            #[cfg(feature = "beam")]
+                retained_spawn_child_request: _,
+        } = self;
+        #[cfg(test)]
+        {
+            *native_gc_owner_proof_checks = native_gc_owner_proof_checks.saturating_add(1);
+        }
+        if fibers.contains(pid) {
+            return Err(RustHostGcBlock::NativeFiber);
+        }
+        let attachment = if let Some(key) = owner_exit_prefix {
+            assert!(
+                purpose == crate::host_attachment::RustHostEffectPurpose::Live
+                    && retained_send.is_none(),
+                "owner-exit prefix roots do not grant callback or retained-send authority"
+            );
+            host_attachments.exact_owner_exit_root_authority(pid, directory, key)
+        } else {
+            match purpose {
+                crate::host_attachment::RustHostEffectPurpose::Live => match retained_send {
+                    Some(key) => {
+                        host_attachments.exact_retained_send_root_authority(pid, directory, key)
+                    }
+                    None => host_attachments.exact_active_root_authority(pid, directory),
+                },
+                crate::host_attachment::RustHostEffectPurpose::TerminalCallback => {
+                    host_attachments.exact_callback_root_authority(pid, directory)
+                }
+            }
+        }
+        .ok_or(RustHostGcBlock::MissingAttachment)?;
+        Ok((
+            state,
+            residents,
+            RustHostNativeOwnerAuthority {
+                attachment,
+                fibers,
+                pid,
+            },
+        ))
+    }
+
+    /// Build one retained Rust-host send under its exact keyed root scope.
+    ///
+    /// Destination preflight has already frozen liveness, alias reservation,
+    /// and trace-provider generation. This pass is the sole place the native
+    /// recipe may enter the sender heap. It either returns the common owned
+    /// send transaction, or preserves the exact plan/source for retry.
+    #[cfg(feature = "beam")]
+    pub(crate) fn prepare_rust_host_selected_send_source(
+        &mut self,
+        pid: &DreamPid,
+        directory: DirectoryGeneration,
+        key: HostAttachmentKey,
+        pending: crate::host_attachment::PendingSelectedRustHostSend,
+    ) -> RustHostSendSourceSettlement {
+        use crate::host_attachment::{
+            PendingSelectedRustHostSend, PendingSelectedRustHostSendState,
+        };
+        use crate::root_inventory::{
+            RootCountPlan, RootScope, RustHostOwnedBuildOutcome,
+            RustHostOwnedBuildPostcommitFailure, RustHostResidentSendDetachOutcome,
+            RustHostRootInventory,
+        };
+        use dreamvm_interp::SelectedSendFailure as Failure;
+
+        let purpose = pending.purpose();
+        let state = pending.into_state();
+        let (preflight, source_state, vm_registries) = match state {
+            PendingSelectedRustHostSendState::Build {
+                preflight,
+                owned,
+                plan,
+                retirement_incident,
+            } => (
+                preflight,
+                EitherRustHostSource::Build {
+                    owned,
+                    plan,
+                    retirement_incident,
+                },
+                None,
+            ),
+            PendingSelectedRustHostSendState::Owned {
+                preflight,
+                source,
+                retirement_incident,
+            } => (
+                preflight,
+                EitherRustHostSource::Owned {
+                    source,
+                    retirement_incident,
+                },
+                None,
+            ),
+            PendingSelectedRustHostSendState::Detaching {
+                preflight,
+                request,
+                retirement_incident,
+            } => (
+                preflight,
+                EitherRustHostSource::Detaching {
+                    request,
+                    retirement_incident,
+                },
+                self.vm_registries.clone(),
+            ),
+            other => {
+                let pending = PendingSelectedRustHostSend::from_state_for(purpose, other);
+                let incident = pending.retire_with_incident();
+                return RustHostSendSourceSettlement::Fatal {
+                    failure: Failure::StaleRequest,
+                    retirement_incident: incident.is_some(),
+                    incident,
+                };
+            }
+        };
+        let installed_detach = source_state.detach_request();
+        let ordinary_trace_count = preflight.ordinary_trace_count();
+        let (state_owner, residents, native_owner) = match self.split_rust_host_gc_owner_for_source(
+            pid,
+            directory,
+            purpose,
+            Some(key),
+            None,
+        ) {
+            Ok(parts) => parts,
+            Err(_) => {
+                if let Some(request) = installed_detach {
+                    let _ = self.with_resident_mut(pid, |process| {
+                        process.cancel_resident_send_source_detach(request)
+                    });
+                }
+                let pending = PendingSelectedRustHostSend::from_state_for(
+                    purpose,
+                    source_state.with_preflight(preflight),
+                );
+                let incident = pending.retire_with_incident();
+                return RustHostSendSourceSettlement::Fatal {
+                    failure: Failure::StaleRequest,
+                    retirement_incident: incident.is_some(),
+                    incident,
+                };
+            }
+        };
+        if native_owner.attachment_key() != key || native_owner.receive_trace_pending() {
+            return RustHostSendSourceSettlement::Retry(
+                PendingSelectedRustHostSend::from_state_for(
+                    purpose,
+                    source_state.with_preflight(preflight),
+                ),
+            );
+        }
+        let mut admitted = match purpose {
+            crate::host_attachment::RustHostEffectPurpose::Live => residents
+                .lease_pid(pid)
+                .expect("an exact RustHost attachment retains its resident")
+                .map(RustHostSendLease::Live),
+            crate::host_attachment::RustHostEffectPurpose::TerminalCallback => {
+                claim_deferred_selected_owner_exit(residents, pid)
+                    .ok()
+                    .flatten()
+                    .map(RustHostSendLease::Callback)
+            }
+        };
+        let Some(mut lease) = admitted.take() else {
+            drop(admitted);
+            if let Some(request) = installed_detach {
+                let _ = residents.with_resident_mut(pid, |process| {
+                    process.cancel_resident_send_source_detach(request)
+                });
+            }
+            let pending = PendingSelectedRustHostSend::from_state_for(
+                purpose,
+                source_state.with_preflight(preflight),
+            );
+            let incident = pending.retire_with_incident();
+            return RustHostSendSourceSettlement::Fatal {
+                failure: Failure::StaleRequest,
+                retirement_incident: incident.is_some(),
+                incident,
+            };
+        };
+        drop(admitted);
+        let atom_table = state_owner.atom_table();
+        let term_lease = state_owner.term_domain_lease();
+        let mut detach_started = false;
+        let prepared = lease.with_gc_scope(key, |process, mut heap_scope, mut store| {
+            let start = match source_state {
+                EitherRustHostSource::Build {
+                    owned,
+                    plan,
+                    retirement_incident: prior_retirement_incident,
+                } => {
+                    let root_plan = RootCountPlan::rust_host(process);
+                    let authorities = RustHostResidentRootAuthorities {
+                        state: state_owner.gc_root_authorities(),
+                        store: store.reborrow(),
+                    };
+                    let scope =
+                        RootScope::split_rust_host(process, authorities, native_owner.reborrow());
+                    let inventory = RustHostRootInventory::new(scope, root_plan);
+                    match inventory.build_owned_plan(
+                        &mut heap_scope,
+                        term_lease,
+                        atom_table,
+                        owned,
+                        plan,
+                    ) {
+                        RustHostOwnedBuildOutcome::Ready {
+                            source,
+                            retirement_incident,
+                        } => (source, prior_retirement_incident || retirement_incident),
+                        RustHostOwnedBuildOutcome::Precommit {
+                            owned,
+                            plan,
+                            failure,
+                        } => {
+                            let disposition = failure.into_disposition();
+                            let retirement_incident =
+                                prior_retirement_incident || disposition.retirement_incident;
+                            if disposition.hard_atom_cap {
+                                // A hard atom cap cannot recover on another scheduling pass.
+                                // Retire the unpublished source once before selecting its exit.
+                                if let Some(incident) = retire_selected_send_values((owned, plan)) {
+                                    return RustHostSourceBuildPass::Fatal {
+                                        failure: Failure::Publication,
+                                        retirement_incident: true,
+                                        incident: Some(incident),
+                                    };
+                                }
+                                if retirement_incident {
+                                    return RustHostSourceBuildPass::Fatal {
+                                        failure: Failure::Publication,
+                                        retirement_incident: true,
+                                        incident: None,
+                                    };
+                                }
+                                return RustHostSourceBuildPass::SystemLimit;
+                            }
+                            return RustHostSourceBuildPass::Retry(
+                                PendingSelectedRustHostSendState::Build {
+                                    preflight,
+                                    owned,
+                                    plan,
+                                    retirement_incident,
+                                },
+                            );
+                        }
+                        RustHostOwnedBuildOutcome::Postcommit {
+                            failure,
+                            retirement_incident,
+                        } => {
+                            let failure = match failure {
+                                RustHostOwnedBuildPostcommitFailure::Detach => Failure::Detach,
+                                RustHostOwnedBuildPostcommitFailure::Publication => {
+                                    Failure::Publication
+                                }
+                            };
+                            return RustHostSourceBuildPass::Fatal {
+                                failure,
+                                retirement_incident,
+                                incident: None,
+                            };
+                        }
+                    }
+                }
+                EitherRustHostSource::Owned {
+                    source,
+                    retirement_incident,
+                } => (source, retirement_incident),
+                EitherRustHostSource::Detaching {
+                    request,
+                    retirement_incident,
+                } => {
+                    let term_context = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
+                    let root_plan = RootCountPlan::rust_host(process);
+                    let authorities = RustHostResidentRootAuthorities {
+                        state: state_owner.gc_root_authorities(),
+                        store: store.reborrow(),
+                    };
+                    let scope =
+                        RootScope::split_rust_host(process, authorities, native_owner.reborrow());
+                    let inventory = RustHostRootInventory::new(scope, root_plan);
+                    return match inventory.advance_owned_send_source_detach(
+                        &term_context,
+                        term_lease,
+                        request,
+                    ) {
+                        Ok(RustHostResidentSendDetachOutcome::Retry { work_charged }) => {
+                            let reductions = u64::try_from(work_charged).unwrap_or(u64::MAX);
+                            process.reductions = process.reductions.saturating_add(reductions);
+                            if let Some(vm) = &vm_registries {
+                                vm.runtime_metrics.add_reductions(reductions);
+                            }
+                            RustHostSourceBuildPass::Retry(
+                                PendingSelectedRustHostSendState::Detaching {
+                                    preflight,
+                                    request,
+                                    retirement_incident,
+                                },
+                            )
+                        }
+                        Ok(RustHostResidentSendDetachOutcome::Ready {
+                            work_charged,
+                            sources,
+                        }) => {
+                            let reductions = u64::try_from(work_charged).unwrap_or(u64::MAX);
+                            process.reductions = process.reductions.saturating_add(reductions);
+                            if let Some(vm) = &vm_registries {
+                                vm.runtime_metrics.add_reductions(reductions);
+                            }
+                            RustHostSourceBuildPass::Ready(
+                                crate::task::PendingResidentSend::rust_host_prepared(
+                                    preflight,
+                                    sources,
+                                    retirement_incident,
+                                ),
+                            )
+                        }
+                        Err(failure)
+                            if failure.is_allocation_retry()
+                                && process.resident_send_source_detach_installed(request) =>
+                        {
+                            RustHostSourceBuildPass::Retry(
+                                PendingSelectedRustHostSendState::Detaching {
+                                    preflight,
+                                    request,
+                                    retirement_incident,
+                                },
+                            )
+                        }
+                        Err(_) => {
+                            let _ = process.cancel_resident_send_source_detach(request);
+                            RustHostSourceBuildPass::Fatal {
+                                failure: Failure::Detach,
+                                retirement_incident,
+                                incident: None,
+                            }
+                        }
+                    };
+                }
+            };
+
+            let term_context = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
+            let root_plan = RootCountPlan::rust_host(process);
+            let authorities = RustHostResidentRootAuthorities {
+                state: state_owner.gc_root_authorities(),
+                store: store.reborrow(),
+            };
+            let scope = RootScope::split_rust_host(process, authorities, native_owner.reborrow());
+            let inventory = RustHostRootInventory::new(scope, root_plan);
+            match inventory.start_owned_send_source_detach(
+                &term_context,
+                term_lease,
+                start.0,
+                ordinary_trace_count,
+            ) {
+                Ok(request) => {
+                    detach_started = true;
+                    RustHostSourceBuildPass::Retry(PendingSelectedRustHostSendState::Detaching {
+                        preflight,
+                        request,
+                        retirement_incident: start.1,
+                    })
+                }
+                Err(failure) if failure.failure.is_allocation_retry() => {
+                    RustHostSourceBuildPass::Retry(PendingSelectedRustHostSendState::Owned {
+                        preflight,
+                        source: failure.source,
+                        retirement_incident: start.1,
+                    })
+                }
+                Err(failure) => {
+                    drop(failure.source);
+                    RustHostSourceBuildPass::Fatal {
+                        failure: Failure::Detach,
+                        retirement_incident: start.1,
+                        incident: None,
+                    }
+                }
+            }
+        });
+        lease.finish();
+        match prepared {
+            Ok(RustHostSourceBuildPass::SystemLimit) => RustHostSendSourceSettlement::SystemLimit,
+            Ok(RustHostSourceBuildPass::Ready(pending)) => {
+                RustHostSendSourceSettlement::Ready(pending)
+            }
+            Ok(RustHostSourceBuildPass::Retry(state)) => {
+                let pending = PendingSelectedRustHostSend::from_state_for(purpose, state);
+                if detach_started {
+                    RustHostSendSourceSettlement::PhaseAdvanced(pending)
+                } else {
+                    RustHostSendSourceSettlement::Retry(pending)
+                }
+            }
+            Ok(RustHostSourceBuildPass::Fatal {
+                failure,
+                retirement_incident,
+                incident,
+            }) => RustHostSendSourceSettlement::Fatal {
+                failure,
+                retirement_incident,
+                incident,
+            },
+            Err(_) => {
+                if let Some(request) = installed_detach {
+                    let _ = residents.with_resident_mut(pid, |process| {
+                        process.cancel_resident_send_source_detach(request)
+                    });
+                }
+                RustHostSendSourceSettlement::Fatal {
+                    failure: Failure::StaleRequest,
+                    retirement_incident: false,
+                    incident: None,
+                }
+            }
+        }
+    }
+
+    /// Build one semantic hosted-exit reason under the exact RustHost root
+    /// inventory, returning the plan unchanged on recoverable pressure.
+    #[cfg(feature = "beam")]
+    fn prepare_rust_host_selected_exit_source(
+        &mut self,
+        pid: &DreamPid,
+        directory: DirectoryGeneration,
+        key: HostAttachmentKey,
+        owned: Vec<OwnedTerm>,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        prior_retirement_incident: bool,
+    ) -> RustHostExitSourceBuildPass {
+        use crate::root_inventory::{
+            RootCountPlan, RootScope, RustHostOwnedBuildOutcome, RustHostRootInventory,
+        };
+
+        let (state_owner, residents, native_owner) = match self.split_rust_host_gc_owner(
+            pid,
+            directory,
+            crate::host_attachment::RustHostEffectPurpose::Live,
+        ) {
+            Ok(parts) => parts,
+            Err(_) => return RustHostExitSourceBuildPass::Fatal,
+        };
+        if native_owner.attachment_key() != key || native_owner.receive_trace_pending() {
+            return RustHostExitSourceBuildPass::Retry {
+                owned,
+                plan,
+                retirement_incident: prior_retirement_incident,
+            };
+        }
+        let Some(mut lease) = residents
+            .lease_pid(pid)
+            .expect("an exact RustHost attachment retains its resident")
+        else {
+            return RustHostExitSourceBuildPass::Fatal;
+        };
+        let atom_table = state_owner.atom_table();
+        let term_lease = state_owner.term_domain_lease();
+        let prepared = lease.with_rust_host_gc_scope(key, |process, mut heap_scope, mut store| {
+            let root_plan = RootCountPlan::rust_host(process);
+            let authorities = RustHostResidentRootAuthorities {
+                state: state_owner.gc_root_authorities(),
+                store: store.reborrow(),
+            };
+            let scope = RootScope::split_rust_host(process, authorities, native_owner.reborrow());
+            let inventory = RustHostRootInventory::new(scope, root_plan);
+            match inventory.build_owned_plan(&mut heap_scope, term_lease, atom_table, owned, plan) {
+                RustHostOwnedBuildOutcome::Ready {
+                    source,
+                    retirement_incident,
+                } => {
+                    let had_retirement_incident = retirement_incident;
+                    RustHostExitSourceBuildPass::Ready {
+                        source,
+                        retirement_incident: prior_retirement_incident || had_retirement_incident,
+                    }
+                }
+                RustHostOwnedBuildOutcome::Precommit {
+                    plan,
+                    owned,
+                    failure: _,
+                } => RustHostExitSourceBuildPass::Retry {
+                    owned,
+                    plan,
+                    retirement_incident: prior_retirement_incident,
+                },
+                RustHostOwnedBuildOutcome::Postcommit {
+                    failure: _,
+                    retirement_incident,
+                } => {
+                    let _ = retirement_incident;
+                    RustHostExitSourceBuildPass::Fatal
+                }
+            }
+        });
+        lease.finish_parked();
+        prepared.unwrap_or(RustHostExitSourceBuildPass::Fatal)
+    }
+
+    /// Publish one selected mailbox payload into an active Rust host.
+    ///
+    /// A distribution inbox front has no resident Action. The exact active
+    /// attachment and Store lease are therefore the execution and root
+    /// authorities for this transaction. The regular Rust-host scanner sees
+    /// the published message on a later pass, after every heap borrow ends.
+    #[cfg(feature = "beam")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the retained payload, token purpose, delivery provenance and publication options join one exact owner transaction"
+    )]
+    pub(crate) fn publish_selected_rust_host_mailbox_payload(
+        &mut self,
+        target: &DreamPid,
+        payload: SelectedMailboxPayload,
+        token: dreamvm_process::InboxMessageTokenPurpose,
+        priority: bool,
+        wake_target: bool,
+        output_count: usize,
+        from: Option<dreamvm_resources::SelectedMessageFrom>,
+        monitor_down: Option<DreamRef>,
+    ) -> Result<Option<ResidentMailboxPublicationOutcome>, ResidentMailboxPublicationFailure> {
+        // The replacement body may already have acknowledged readiness while
+        // its original ReleaseDrive request remains in the startup FIFO. A
+        // retained off-VM call cuts off that FIFO, so waiting for the request
+        // here would deadlock its own receiver admission. Advance only the
+        // same already-released runtime gate, with the existing exact resident
+        // and attachment qualification. The queued request remains idempotent.
+        if let Some(generation) = self
+            .state
+            .pid_directory_handle()
+            .directory_generation(target)
+        {
+            self.release_runtime_host_gate_for_effect(target, generation);
+        }
+        let receive_vm = self.vm_registries.clone();
+        let Some((directory, key)) = self.host_attachments.active_identity(target) else {
+            return Err(ResidentMailboxPublicationFailure::RustHostOwner);
+        };
+        let atom_table = Arc::clone(&self.atom_table);
+        let (state, residents, native_owner) = self
+            .split_rust_host_gc_owner(target, directory, RustHostEffectPurpose::Live)
+            .map_err(|_| ResidentMailboxPublicationFailure::RustHostOwner)?;
+        let Some(mut lease) = residents
+            .lease_pid(target)
+            .map_err(|_| ResidentMailboxPublicationFailure::Resident)?
+        else {
+            return Ok(None);
+        };
+        let term_lease = state.term_domain_lease();
+        let state_roots = state.gc_root_authorities();
+        let transaction =
+            match lease.with_rust_host_gc_scope(key, |process, mut heap_scope, mut store_roots| {
+                if process.has_selected_receive_trace_holder() {
+                    return Err(ResidentMailboxPublicationFailure::TracePending);
+                }
+                let routes = if from.is_some() {
+                    prepare_selected_receive_trace_routes(receive_vm.as_deref(), process)
+                        .map_err(|_| ResidentMailboxPublicationFailure::OutputAllocation)?
+                } else {
+                    Vec::new()
+                };
+                let mut output = Vec::new();
+                output
+                    .try_reserve_exact(output_count)
+                    .map_err(|_| ResidentMailboxPublicationFailure::OutputAllocation)?;
+                output.resize(output_count, heap_scope.non_value());
+                let mut output = output.into_boxed_slice();
+                let reservation = match monitor_down {
+                    Some(reference) => process.inbox.reserve_monitor_down_message_insertion(
+                        reference,
+                        token,
+                        priority,
+                        output.len(),
+                    ),
+                    None => process
+                        .inbox
+                        .reserve_message_insertion(token, priority, output.len()),
+                }
+                .map_err(|_| ResidentMailboxPublicationFailure::Reservation)?;
+                let receive_trace = from.and_then(|from| {
+                    (!routes.is_empty()).then(|| dreamvm_process::SelectedPendingReceiveTrace {
+                        bookmark: reservation.selected_message_bookmark(),
+                        from,
+                        routes,
+                        message_source: None,
+                        batch_prepared: false,
+                    })
+                });
+                #[cfg(feature = "test-observability")]
+                if take_test_selected_rust_host_mailbox_prepublication_refusal() {
+                    process
+                        .inbox
+                        .cancel_message_insertion(reservation)
+                        .expect("the refused RustHost mailbox retains its reservation");
+                    return Err(ResidentMailboxPublicationFailure::OutputAllocation);
+                }
+
+                let destination = process.pid.clone();
+                let plan = RootCountPlan::rust_host(process);
+                let authorities = RustHostResidentRootAuthorities {
+                    state: state_roots,
+                    store: store_roots.reborrow(),
+                };
+                let scope =
+                    RootScope::split_rust_host(process, authorities, native_owner.reborrow());
+                let inventory = RustHostRootInventory::new(scope, plan);
+                let retirement_incident = match install_selected_mailbox_payload(
+                    &mut heap_scope,
+                    term_lease,
+                    inventory,
+                    &atom_table,
+                    payload,
+                    &mut output,
+                ) {
+                    Ok(retirement_incident) => retirement_incident,
+                    Err(error) => {
+                        process
+                            .inbox
+                            .cancel_message_insertion(reservation)
+                            .expect("an exclusive RustHost destination retains its reservation");
+                        return Err(error);
+                    }
+                };
+                process.inbox.publish_reserved_messages(reservation, output);
+                if let Some(receive_trace) = receive_trace {
+                    process.install_selected_receive_trace_holder(receive_trace);
+                }
+                let (wake, disposition) = ResidentCallbackContext::classify_delivery_wake(
+                    ResidentExecutionKind::RustHost,
+                    process,
+                    wake_target,
+                );
+                Ok((
+                    ResidentMailboxPublicationOutcome {
+                        target: destination,
+                        retirement_incident,
+                    },
+                    wake,
+                    disposition,
+                ))
+            }) {
+                Ok(transaction) => transaction,
+                Err(crate::resident_store::ResidentRootAuthorityBlock::Execution(_)) => {
+                    Err(ResidentMailboxPublicationFailure::UnsupportedExecution)
+                }
+            };
+
+        let (outcome, wake, disposition) = match transaction {
+            Ok(transaction) => transaction,
+            Err(failure) => {
+                finish_selected_lease_disposition(lease, PeerDisposition::Restore)
+                    .map_err(|_| ResidentMailboxPublicationFailure::Resident)?;
+                return Err(failure);
+            }
+        };
+        // A direct import has no arrival Action. Its trace holder must remain
+        // discoverable even when the native host is already runnable and no
+        // delivery wake is needed. Retain the pre-sized Service while the
+        // exact destination lease still owns the committed mailbox root.
+        if lease.process().has_selected_receive_trace_holder() {
+            lease.retain_immediate_general_service();
+        }
+        finish_selected_lease_disposition(lease, disposition)
+            .map_err(|_| ResidentMailboxPublicationFailure::Resident)?;
+        if wake == ResidentDeliveryWake::Owner {
+            // Direct host-mailbox import must hand the committed message to
+            // the restored owner's ordinary receive service.
+            self.nominate_pending_resident_service(&outcome.target, 0, dreamvm_timer::now_ms())
+                .expect("a published host mailbox retains its pre-reserved owner Service seat");
+        }
+        Ok(Some(outcome))
+    }
+
+    fn finish_selected_rust_host_fatal(
+        &mut self,
+        pid: &DreamPid,
+        fatal: dreamvm_rust_process::RustHostFatalExit,
+    ) {
+        let selected = match fatal {
+            dreamvm_rust_process::RustHostFatalExit::Closed => self
+                .select_owned_replacement_host_exit(
+                    pid,
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("closed")),
+                ),
+            dreamvm_rust_process::RustHostFatalExit::RustPanic(message) => {
+                self.select_live_panicked_host_exit(pid, message)
+            }
+        }
+        .expect("a selected Rust-host fatal retains exact terminal authority");
+        match selected {
+            ResidentTerminalStart::Ready(selected) => {
+                self.finish_selected_resident_terminal(selected)
+            }
+            ResidentTerminalStart::Prepared(prepared) => {
+                self.finish_prepared_selected_resident_terminal(prepared)
+            }
+            ResidentTerminalStart::Missing | ResidentTerminalStart::Deferred => {}
+        }
+    }
+
+    #[cfg(not(feature = "beam"))]
+    pub(crate) fn accept_selected_native_host_send(
+        &mut self,
+        from: DreamPid,
+        generation: Option<DirectoryGeneration>,
+        dest: SendDest,
+        source: SelectedHostSendSource,
+    ) {
+        self.accept_selected_native_host_send_for(
+            from,
+            generation,
+            dest,
+            source,
+            RustHostEffectPurpose::Live,
+        );
+    }
+
+    #[cfg(not(feature = "beam"))]
+    fn accept_selected_native_host_send_for(
+        &mut self,
+        from: DreamPid,
+        generation: Option<DirectoryGeneration>,
+        dest: SendDest,
+        source: SelectedHostSendSource,
+        purpose: RustHostEffectPurpose,
+    ) {
+        let valid_subject = from.local_parts(self.state().identity_domain()).is_some()
+            && match purpose {
+                RustHostEffectPurpose::Live => generation.is_none_or(|generation| {
+                    self.state()
+                        .pid_directory_handle()
+                        .directory_generation(&from)
+                        == Some(generation)
+                        && self.contains_resident(&from)
+                        && self
+                            .host_attachments
+                            .selected_native_effect_identity(&from)
+                            .map(|(active, _)| active)
+                            == Some(generation)
+                }),
+                RustHostEffectPurpose::TerminalCallback => generation.is_some_and(|generation| {
+                    self.hosted_callback_close_matches(&from, generation)
+                }),
+            };
+        if !valid_subject || self.selected_host_op_cutoff_active() {
+            if let Some(incident) = source.retire_with_incident() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return;
+        }
+        let dest = match dest {
+            SendDest::LocalName(name) => {
+                let Some(RegName::Pid(target)) =
+                    self.state().whereis_name(&AtomIndex::pack(name, 0, 0))
+                else {
+                    if let Some(incident) = source.retire_with_incident() {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return;
+                };
+                SendDest::LocalPid(target)
+            }
+            other => other,
+        };
+        self.pending_selected_off_vm_send = Some(PendingSelectedOffVmSend {
+            from,
+            purpose: PendingSelectedHostPublicationPurpose::NativeSend {
+                generation,
+                dest,
+                purpose,
+            },
+            state: PendingSelectedOffVmSendState::Semantic(source),
+        });
+    }
+
+    /// Check the terminal callback against its sole parked owner-exit authority.
+    pub(crate) fn hosted_callback_close_matches(
+        &mut self,
+        owner: &DreamPid,
+        generation: DirectoryGeneration,
+    ) -> bool {
+        let Ok(Some(claim)) = claim_deferred_selected_owner_exit(&mut self.residents, owner) else {
+            return false;
+        };
+        let prepared = claim
+            .prepared
+            .as_ref()
+            .expect("a callback claim retains its close");
+        let PreparedTerminalAttachment::RustHost(host) = &prepared.prepared.attachment else {
+            return false;
+        };
+        self.host_attachments
+            .terminal_callback_matches(host, owner, generation)
+    }
+
+    /// Consume one timer cancellation beside the exact deferred close.
+    pub(crate) fn cancel_hosted_callback_timer(
+        &mut self,
+        owner: DreamPid,
+        generation: DirectoryGeneration,
+        timer_ref: DreamRef,
+    ) {
+        if !self.hosted_callback_close_matches(&owner, generation) {
+            return;
+        }
+        self.access_selected_native_timer_admitted(owner, generation, timer_ref, true, None);
+    }
+
+    /// Publish one native-only host value through the selected resident owner.
+    /// The immutable owned value remains at the FIFO cutoff until every
+    /// destination allocation gate has passed; a retry never re-encodes it.
+    #[cfg(not(feature = "beam"))]
+    pub(crate) fn settle_selected_native_host_send(
+        &mut self,
+        from: DreamPid,
+        generation: Option<DirectoryGeneration>,
+        dest: SendDest,
+        message: OwnedTerm,
+        purpose: RustHostEffectPurpose,
+    ) -> bool {
+        let valid = match purpose {
+            RustHostEffectPurpose::Live => generation.is_none_or(|generation| {
+                self.state()
+                    .pid_directory_handle()
+                    .directory_generation(&from)
+                    == Some(generation)
+                    && self.contains_resident(&from)
+                    && self
+                        .host_attachments
+                        .selected_native_effect_identity(&from)
+                        .map(|(active, _)| active)
+                        == Some(generation)
+            }),
+            RustHostEffectPurpose::TerminalCallback => generation
+                .is_some_and(|generation| self.hosted_callback_close_matches(&from, generation)),
+        };
+        if !valid {
+            if let Some(incident) = retire_selected_send_values(message) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return true;
+        }
+        // Registry cleanup transfers monitored callers into the parked close.
+        // A protected terminal reply consumes that same sender before DOWN.
+        if purpose == RustHostEffectPurpose::TerminalCallback
+            && let Some(generation) = generation
+            && let SendDest::LocalAliasRef { alias_ref } | SendDest::AliasRef { alias_ref } = &dest
+            && alias_ref
+                .local_parts(self.state().identity_domain())
+                .is_some()
+        {
+            let directory = self.state().pid_directory_handle();
+            let completion = claim_deferred_selected_owner_exit(&mut self.residents, &from)
+                .ok()
+                .flatten()
+                .and_then(|mut claim| {
+                    let prepared = claim.prepared.as_mut().expect("callback retains its close");
+                    if prepared.prepared.directory != generation
+                        || !prepared
+                            .prepared
+                            .cleanup
+                            .owner_exit()
+                            .matches_resident_close(&directory, &from, generation)
+                    {
+                        return None;
+                    }
+                    prepared
+                        .prepared
+                        .cleanup
+                        .owner_exit_mut()
+                        .take_closed_caller_alias(alias_ref)
+                });
+            if let Some(completion) = completion {
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        completion.send_owned(message);
+                    }))
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return true;
+            }
+        }
+        let target = match dest.clone() {
+            SendDest::LocalPid(target) => Some((target, None)),
+            SendDest::LocalAliasRef { alias_ref } | SendDest::AliasRef { alias_ref }
+                if alias_ref
+                    .local_parts(self.state().identity_domain())
+                    .is_some() =>
+            {
+                if let Some(target) = self.state().resolve_alias(&alias_ref) {
+                    Some((target, Some(alias_ref)))
+                } else {
+                    let reservation = match self.state().reserve_selected_channel_alias(&alias_ref)
+                    {
+                        Ok(Some(reservation)) => reservation,
+                        Ok(None) => {
+                            if let Some(incident) = retire_selected_send_values(message) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            return true;
+                        }
+                        Err(()) => {
+                            self.retry_selected_native_host_send(
+                                from, generation, dest, message, purpose,
+                            );
+                            return true;
+                        }
+                    };
+                    match reservation.commit() {
+                        Some(sender) => {
+                            if let Err(incident) =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    sender.send_owned(message)
+                                }))
+                            {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                        }
+                        None => {
+                            if let Some(incident) = retire_selected_send_values(message) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                        }
+                    }
+                    return true;
+                }
+            }
+            SendDest::LocalName(name) => self
+                .state()
+                .whereis_name(&AtomIndex::pack(name, 0, 0))
+                .and_then(|target| match target {
+                    RegName::Pid(pid) => Some((pid, None)),
+                    RegName::Port(_) => None,
+                }),
+            _ => None,
+        };
+        let Some((target, alias)) = target else {
+            if let Some(incident) = retire_selected_send_values(message) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return true;
+        };
+        let route = match self.state().prepare_resident_delivery_route(&target) {
+            Ok(Some(route)) => route,
+            Ok(None) => {
+                if let Some(incident) = retire_selected_send_values(message) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return true;
+            }
+            Err(()) => {
+                self.retry_selected_native_host_send(from, generation, dest, message, purpose);
+                return true;
+            }
+        };
+        let mut roles = Vec::new();
+        if roles.try_reserve_exact(1).is_err() {
+            self.retry_selected_native_host_send(from, generation, dest, message, purpose);
+            return true;
+        }
+        let payload =
+            dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message.clone());
+        let delivery = if let Some(alias) = alias {
+            let recipe = payload.into_alias_signal_with_storage(
+                alias,
+                dreamvm_resources::SelectedMessageFrom::Process(from.clone()),
+                false,
+                roles,
+            );
+            match route.prepare_signal_recipe_recover(recipe) {
+                Ok(delivery) => delivery,
+                Err((route, recipe)) => {
+                    if let Some(incident) = retire_selected_send_values((route, recipe)) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    self.retry_selected_native_host_send(from, generation, dest, message, purpose);
+                    return true;
+                }
+            }
+        } else {
+            let staged = payload.into_local_message_with_storage(
+                false,
+                dreamvm_resources::SelectedMessageFrom::Process(from.clone()),
+                roles,
+            );
+            match route.prepare_user_message_recover(staged) {
+                Ok(delivery) => delivery,
+                Err((route, staged)) => {
+                    if let Some(incident) = retire_selected_send_values((route, staged)) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    self.retry_selected_native_host_send(from, generation, dest, message, purpose);
+                    return true;
+                }
+            }
+        };
+        let publication = self.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+        });
+        if let Err(incident) = publication {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        if let Some(incident) = retire_selected_send_values(message) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        true
+    }
+
+    #[cfg(not(feature = "beam"))]
+    fn retry_selected_native_host_send(
+        &mut self,
+        from: DreamPid,
+        generation: Option<DirectoryGeneration>,
+        dest: SendDest,
+        message: OwnedTerm,
+        purpose: RustHostEffectPurpose,
+    ) {
+        self.pending_selected_off_vm_send = Some(PendingSelectedOffVmSend {
+            from,
+            purpose: PendingSelectedHostPublicationPurpose::NativeSend {
+                generation,
+                dest,
+                purpose,
+            },
+            state: PendingSelectedOffVmSendState::Owned(message),
+        });
+    }
+
+    /// Admit one scheduler-owned root Rust host through a closed transaction.
+    ///
+    /// Process and attachment preparation remains private through every
+    /// capacity failure. The consuming tail publishes the resident and installs
+    /// its active execution attachment without yielding control. An optional
+    /// root gen-server name is registered immediately afterward; a collision
+    /// synchronously reaps the candidate before initialization, task start, or
+    /// PID escape and returns the exact active owner captured under the shared
+    /// registry lock.
+    #[doc(hidden)]
+    pub fn admit_root_rust_host<T: dreamvm_rust_process::RustProcess>(
+        &mut self,
+        process: T,
+        config: RootRustHostConfig,
+    ) -> Result<DreamPid, RootRustHostAdmissionError> {
+        self.admit_root_rust_host_with(process, config, None, || {})
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn admit_root_rust_host_with_static_placement<
+        T: dreamvm_rust_process::RustProcess,
+    >(
+        &mut self,
+        process: T,
+        config: RootRustHostConfig,
+        placement_directory: &MigrationOverride,
+    ) -> Result<DreamPid, RootRustHostAdmissionError> {
+        self.admit_root_rust_host_with(process, config, Some(placement_directory), || {})
+    }
+
+    pub(crate) fn admit_root_rust_host_with<T, F>(
+        &mut self,
+        process: T,
+        config: RootRustHostConfig,
+        placement_directory: Option<&MigrationOverride>,
+        before_publish: F,
+    ) -> Result<DreamPid, RootRustHostAdmissionError>
+    where
+        T: dreamvm_rust_process::RustProcess,
+        F: FnOnce(),
+    {
+        let RootRustHostConfig {
+            opts,
+            trap_exit,
+            native_type,
+            registration,
+        } = config;
+        let mut reserved = self
+            .reserve_direct_process(opts)
+            .map_err(|_| RootRustHostAdmissionError::ProcessLimit)?;
+        let pid = reserved.pid().clone();
+        let generation = reserved.directory_generation();
+        let (host, tracker) =
+            dreamvm_rust_process::prepare_reserved_rust_process(pid.clone(), process);
+        reserved.prepare_native_child(tracker, trap_exit, native_type);
+        let prepared = self
+            .host_attachments
+            .prepare_active(Box::new(host), generation)
+            .map_err(|_| RootRustHostAdmissionError::AttachmentCapacity)?;
+        let attachment_key = prepared.key();
+
+        let (published, placement_published) = self
+            .publish_reserved_native_process(
+                reserved,
+                ResidentExecution::Active(ActiveExecution::RustHost(attachment_key)),
+                PreparedResidentAttachment::ActiveRustHost(prepared),
+                placement_directory,
+                before_publish,
+            )
+            .map_err(|_| RootRustHostAdmissionError::ProcessLimit)?;
+        debug_assert_eq!(published, pid);
+
+        if let Some(name) = registration
+            && let Err(failure) = self.register_child_name(name, pid.clone())
+        {
+            let (reason, existing) = failure.into_parts();
+            let placement = placement_published.then(|| {
+                placement_directory.expect("a published static placement retains its directory")
+            });
+            self.reap_failed_hosted_service_start_with_placement(&pid, placement);
+            return Err(RootRustHostAdmissionError::Name { reason, existing });
+        }
+        Ok(pid)
+    }
+
+    pub(crate) fn prepare_pending_rust_host(
+        &mut self,
+        host: Box<dyn dreamvm_rust_process::DriveRustProcess>,
+        generation: dreamvm_process::DirectoryGeneration,
+        gate: crate::spawn_child::ChildDriveGate,
+    ) -> PreparedHostAttachment {
+        self.host_attachments
+            .prepare_pending(host, generation, gate)
+    }
+
+    pub(crate) fn rust_host_gate_matches(
+        &self,
+        pid: &DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        key: HostAttachmentKey,
+        gate: &crate::spawn_child::ChildDriveGate,
+    ) -> bool {
+        self.host_attachments
+            .pending_matches(pid, generation, key, gate)
+    }
+
+    pub(crate) fn activate_pending_rust_host(
+        &mut self,
+        pid: &DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        key: HostAttachmentKey,
+        gate: &crate::spawn_child::ChildDriveGate,
+    ) -> bool {
+        if !self.rust_host_gate_matches(pid, generation, key, gate) {
+            return false;
+        }
+        let directory = self.state.pid_directory_handle();
+        let Some(mut lease) = self.residents.lease_pid(pid).ok().flatten() else {
+            return false;
+        };
+        let activation = match directory.prepare_pending_spawn_activation(pid, generation) {
+            Ok(activation) => activation,
+            Err(_) => {
+                lease.finish_parked();
+                return false;
+            }
+        };
+        #[cfg(test)]
+        let kind = if take_pending_native_activation_mismatch() {
+            #[cfg(feature = "beam")]
+            {
+                crate::spawn_child::ChildExecutionKind::BeamFiber
+            }
+            #[cfg(not(feature = "beam"))]
+            {
+                crate::spawn_child::ChildExecutionKind::NativeFiber
+            }
+        } else {
+            crate::spawn_child::ChildExecutionKind::RustHost(key)
+        };
+        #[cfg(not(test))]
+        let kind = crate::spawn_child::ChildExecutionKind::RustHost(key);
+        if !lease.activate_pending_native_child(pid, generation, kind, gate) {
+            drop(activation);
+            lease.finish_parked();
+            return false;
+        }
+        activation.publish();
+        lease.finish_parked();
+        self.host_attachments.mark_active_gated(pid, key, gate);
+        self.residents
+            .nominate_pending_service(pid, 0, dreamvm_timer::now_ms())
+            .expect("an activated Rust host retains its preadmitted initial Service seat");
+        true
+    }
+
+    pub(crate) fn release_rust_host_gate(
+        &mut self,
+        pid: &DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        key: HostAttachmentKey,
+        gate: &crate::spawn_child::ChildDriveGate,
+    ) -> bool {
+        if self
+            .state()
+            .pid_directory_handle()
+            .directory_generation(pid)
+            != Some(generation)
+        {
+            return false;
+        }
+        self.host_attachments.release(pid, generation, key, gate)
+    }
+
+    pub(crate) fn rust_host_pids(&self) -> Vec<DreamPid> {
+        self.host_attachments
+            .pids()
+            .filter_map(|pid| self.resident_pid(pid))
+            .collect()
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn prepare_rust_host_selected_send_preflight_for(
+        &mut self,
+        pid: &DreamPid,
+        target: crate::task::PendingResidentSendTarget,
+        purpose: crate::host_attachment::RustHostEffectPurpose,
+    ) -> RustHostResidentSendPreflightOutcome {
+        use crate::task::{PendingResidentSendCompletion, PendingResidentSendPreflight};
+        use dreamvm_interp::SelectedSendFailure as Failure;
+
+        let Some(vm) = self.vm_registries.as_deref() else {
+            return RustHostResidentSendPreflightOutcome::Fatal {
+                target,
+                failure: Failure::ProgramGeneration,
+            };
+        };
+        let sender = match purpose {
+            crate::host_attachment::RustHostEffectPurpose::Live => self
+                .with_resident(pid, |process| {
+                    (process.pid.clone(), process.flags.sensitive)
+                }),
+            crate::host_attachment::RustHostEffectPurpose::TerminalCallback => {
+                claim_deferred_selected_owner_exit(&mut self.residents, pid)
+                    .ok()
+                    .flatten()
+                    .map(|claim| {
+                        let prepared = claim.prepared.as_ref().expect("callback retains its close");
+                        let process = &claim
+                            .lease
+                            .as_ref()
+                            .expect("callback retains its original resident")
+                            .body()
+                            .process;
+                        (prepared.pid().clone(), process.flags.sensitive)
+                    })
+            }
+        };
+        let Some((sender, sensitive)) = sender else {
+            return RustHostResidentSendPreflightOutcome::Fatal {
+                target,
+                failure: Failure::StaleRequest,
+            };
+        };
+        let routes = match if sensitive {
+            Ok(Vec::new())
+        } else {
+            dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
+                vm,
+                &sender,
+                dreamvm_trace::registry::SelectedMessageTraceClass::Send,
+            )
+        } {
+            Ok(routes) => routes,
+            Err(_) => return RustHostResidentSendPreflightOutcome::Retry(target),
+        };
+        let mut ordinary = Vec::new();
+        if ordinary.try_reserve_exact(routes.len()).is_err() {
+            return RustHostResidentSendPreflightOutcome::Retry(target);
+        }
+        // A parked close owns the channel sender after alias registry removal.
+        // Retain only correlation here; the final commit takes the sole sender.
+        let deferred_alias = if purpose
+            == crate::host_attachment::RustHostEffectPurpose::TerminalCallback
+        {
+            if let crate::task::PendingResidentSendTarget::Alias(alias) = &target {
+                claim_deferred_selected_owner_exit(&mut self.residents, pid)
+                    .ok()
+                    .flatten()
+                    .and_then(|claim| {
+                        let prepared = claim.prepared.as_ref().expect("callback retains its close");
+                        prepared
+                            .prepared
+                            .cleanup
+                            .owner_exit()
+                            .has_closed_caller_alias(alias)
+                            .then(|| (alias.clone(), prepared.prepared.directory))
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let prepared = match prepare_selected_send_destination_in(
+            &mut self.state,
+            &sender,
+            target,
+            dreamvm_interp::SelectedSendPolicy::default(),
+        ) {
+            Ok(prepared) => prepared,
+            Err(target) => return RustHostResidentSendPreflightOutcome::Retry(target),
+        };
+        let destination = match deferred_alias {
+            Some((alias, generation))
+                if matches!(
+                    &prepared.destination,
+                    crate::task::PendingResidentSendDestination::Dead
+                ) =>
+            {
+                crate::task::PendingResidentSendDestination::DeferredCallerAlias {
+                    alias,
+                    generation,
+                }
+            }
+            _ => prepared.destination,
+        };
+        RustHostResidentSendPreflightOutcome::Ready(PendingResidentSendPreflight {
+            completion: PendingResidentSendCompletion::RustHost,
+            destination,
+            trace_target: prepared.trace_target,
+            seq_trace_receiver: prepared.seq_trace_receiver,
+            operation: prepared.operation,
+            routes,
+            ordinary,
+        })
+    }
+
+    /// Return the exact rootless identity of the retained HostOp FIFO head.
+    #[cfg(feature = "beam")]
+    pub(crate) fn selected_rust_host_send_identity(
+        &self,
+    ) -> Option<(
+        DreamPid,
+        dreamvm_process::DirectoryGeneration,
+        HostAttachmentKey,
+    )> {
+        self.host_attachments.selected_send_identity()
+    }
+
+    /// Return the rootless identity of the hosted-exit source blocking later
+    /// HostOps.
+    pub(crate) fn selected_rust_host_exit_identity(
+        &self,
+    ) -> Option<(
+        DreamPid,
+        dreamvm_process::DirectoryGeneration,
+        HostAttachmentKey,
+    )> {
+        self.host_attachments.selected_hosted_exit_identity()
+    }
+
+    /// Advance one callback-owned hosted-exit source through semantic build
+    /// and owner-exit admission. The `Waiting` state remains as a rootless
+    /// HostOp cutoff until owner-exit preparation parks the complete close.
+    pub(crate) fn drive_rust_host_selected_exit(
+        &mut self,
+        expected_pid: &DreamPid,
+        expected_directory: dreamvm_process::DirectoryGeneration,
+        expected_key: HostAttachmentKey,
+    ) -> RustHostSelectedExitDrive {
+        use crate::host_attachment::{PendingSelectedHostedExit, PendingSelectedHostedExitState};
+
+        let Some((pid, directory, key, pending)) =
+            self.host_attachments.take_selected_hosted_exit()
+        else {
+            return RustHostSelectedExitDrive::Retired;
+        };
+        if pid != *expected_pid || directory != expected_directory || key != expected_key {
+            drop(pending);
+            return RustHostSelectedExitDrive::Retired;
+        }
+
+        let (state, ack) = pending.into_parts();
+        if !matches!(state, PendingSelectedHostedExitState::Waiting { .. })
+            && ack
+                .as_ref()
+                .is_some_and(dreamvm_node_substrate::SelectedHostedExitAck::is_closed)
+        {
+            drop(PendingSelectedHostedExit::from_parts(state, ack));
+            return RustHostSelectedExitDrive::Retired;
+        }
+        let next = match state {
+            PendingSelectedHostedExitState::Source(source) => match source {
+                source @ (dreamvm_node_substrate::SelectedHostedExitSource::Etf(_)
+                | dreamvm_node_substrate::SelectedHostedExitSource::Semantic(_)) => {
+                    let is_semantic = matches!(
+                        &source,
+                        dreamvm_node_substrate::SelectedHostedExitSource::Semantic(_)
+                    );
+                    let mut source = match source {
+                        dreamvm_node_substrate::SelectedHostedExitSource::Etf(source)
+                        | dreamvm_node_substrate::SelectedHostedExitSource::Semantic(source) => {
+                            source
+                        }
+                        dreamvm_node_substrate::SelectedHostedExitSource::Owned(_) => {
+                            unreachable!("the owned hosted-exit source was split above")
+                        }
+                    };
+                    match source.prepare_in(self.state().identity_domain()) {
+                        dreamvm_node_substrate::SelectedHostSendPreparation::Ready {
+                            owned,
+                            plan,
+                            retirement_incident,
+                        } => PendingSelectedHostedExitState::Build {
+                            owned,
+                            plan,
+                            retirement_incident,
+                        },
+                        dreamvm_node_substrate::SelectedHostSendPreparation::Retry => {
+                            PendingSelectedHostedExitState::Source(if is_semantic {
+                                dreamvm_node_substrate::SelectedHostedExitSource::Semantic(source)
+                            } else {
+                                dreamvm_node_substrate::SelectedHostedExitSource::Etf(source)
+                            })
+                        }
+                        dreamvm_node_substrate::SelectedHostSendPreparation::Fatal { incident } => {
+                            if let Some(incident) = incident {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            if let Some(ack) = &ack {
+                                let _ = ack.complete(
+                                    dreamvm_node_substrate::SelectedHostedExitBuildOutcome::Rejected,
+                                );
+                            }
+                            return RustHostSelectedExitDrive::Retired;
+                        }
+                    }
+                }
+                dreamvm_node_substrate::SelectedHostedExitSource::Owned(source) => {
+                    PendingSelectedHostedExitState::Owned(source)
+                }
+            },
+            PendingSelectedHostedExitState::Build {
+                owned,
+                plan,
+                retirement_incident,
+            } => {
+                #[cfg(feature = "beam")]
+                match self.prepare_rust_host_selected_exit_source(
+                    &pid,
+                    directory,
+                    key,
+                    owned,
+                    plan,
+                    retirement_incident,
+                ) {
+                    RustHostExitSourceBuildPass::Ready {
+                        source,
+                        retirement_incident,
+                    } => {
+                        report_running_resident_stateless_build_retirement(
+                            retirement_incident,
+                            "hosted exit source",
+                        );
+                        PendingSelectedHostedExitState::Owned(source)
+                    }
+                    RustHostExitSourceBuildPass::Retry {
+                        owned,
+                        plan,
+                        retirement_incident,
+                    } => PendingSelectedHostedExitState::Build {
+                        owned,
+                        plan,
+                        retirement_incident,
+                    },
+                    RustHostExitSourceBuildPass::Fatal => {
+                        if let Some(ack) = &ack {
+                            let _ = ack.complete(
+                                dreamvm_node_substrate::SelectedHostedExitBuildOutcome::Rejected,
+                            );
+                        }
+                        return RustHostSelectedExitDrive::Retired;
+                    }
+                }
+                #[cfg(not(feature = "beam"))]
+                match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                    self.state.term_domain_lease(),
+                    owned,
+                    plan,
+                    |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+                ) {
+                    Ok((source, build_retirement_incident)) => {
+                        if retirement_incident || build_retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::rust_host_exit",
+                                "selected hosted-exit source retirement contained a panic"
+                            );
+                        }
+                        PendingSelectedHostedExitState::Owned(source)
+                    }
+                    Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry {
+                        owned,
+                        plan,
+                    }) => PendingSelectedHostedExitState::Build {
+                        owned,
+                        plan,
+                        retirement_incident,
+                    },
+                    Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                        retirement_incident: build_retirement_incident,
+                    }) => {
+                        if retirement_incident || build_retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::rust_host_exit",
+                                "selected hosted-exit owner construction contained a panic"
+                            );
+                        }
+                        if let Some(ack) = &ack {
+                            let _ = ack.complete(
+                                dreamvm_node_substrate::SelectedHostedExitBuildOutcome::Rejected,
+                            );
+                        }
+                        return RustHostSelectedExitDrive::Retired;
+                    }
+                }
+            }
+            PendingSelectedHostedExitState::Owned(reason) => {
+                let callback_reason = ack.as_ref().map(|_| reason.clone());
+                let waiting = PendingSelectedHostedExit::from_parts(
+                    PendingSelectedHostedExitState::Waiting { callback_reason },
+                    ack.clone(),
+                );
+                if self
+                    .host_attachments
+                    .restore_selected_hosted_exit(&pid, directory, key, waiting)
+                    .is_err()
+                {
+                    let _ = reason;
+                    return RustHostSelectedExitDrive::Retired;
+                }
+                let selected = self.select_owned_replacement_host_exit(&pid, reason);
+                return match selected {
+                    Ok(ResidentTerminalStart::Missing) | Err(_) => {
+                        if let Some(ack) = &ack {
+                            let _ = ack.complete(
+                                dreamvm_node_substrate::SelectedHostedExitBuildOutcome::Rejected,
+                            );
+                        }
+                        self.host_attachments
+                            .complete_selected_hosted_exit_preparation(&pid);
+                        RustHostSelectedExitDrive::Retired
+                    }
+                    Ok(ResidentTerminalStart::Deferred) => {
+                        // Deferred also includes preparation retry. The exact
+                        // parked-close commit publishes readiness later.
+                        RustHostSelectedExitDrive::Installed
+                    }
+                    Ok(ResidentTerminalStart::Ready(selected)) => {
+                        if let Some(ack) = &ack {
+                            let _ = ack.complete(
+                                dreamvm_node_substrate::SelectedHostedExitBuildOutcome::Rejected,
+                            );
+                        }
+                        self.finish_selected_resident_terminal(selected);
+                        RustHostSelectedExitDrive::Installed
+                    }
+                    Ok(ResidentTerminalStart::Prepared(prepared)) => {
+                        if let Some(ack) = &ack {
+                            let _ = ack.complete(
+                                dreamvm_node_substrate::SelectedHostedExitBuildOutcome::Rejected,
+                            );
+                        }
+                        self.finish_prepared_selected_resident_terminal(prepared);
+                        RustHostSelectedExitDrive::Installed
+                    }
+                };
+            }
+            waiting @ PendingSelectedHostedExitState::Waiting { .. } => waiting,
+        };
+        match self.host_attachments.restore_selected_hosted_exit(
+            &pid,
+            directory,
+            key,
+            PendingSelectedHostedExit::from_parts(next, ack),
+        ) {
+            Ok(()) => RustHostSelectedExitDrive::Retry,
+            Err(pending) => {
+                drop(pending);
+                RustHostSelectedExitDrive::Retired
+            }
+        }
+    }
+
+    /// Advance one retained Rust-host send without borrowing a BEAM Task.
+    ///
+    /// The holder is withdrawn and restored internally. Every retry therefore
+    /// keeps the HostOp cutoff active, while a fatal result has already retired
+    /// the exact semantic or owned source. The caller owns only the later host
+    /// terminal decision and the returned first containment incident.
+    #[cfg(feature = "beam")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "normalization refusal retains the exact send holder for postlease retirement without allocating"
+    )]
+    pub(crate) fn drive_rust_host_selected_send(
+        &mut self,
+        mut port_table: Option<&mut dreamvm_port::PortTable>,
+        expected_pid: &DreamPid,
+        expected_directory: dreamvm_process::DirectoryGeneration,
+        expected_key: HostAttachmentKey,
+    ) -> RustHostSelectedSendDrive {
+        use crate::host_attachment::{
+            PendingSelectedRustHostSend, PendingSelectedRustHostSendState,
+        };
+        use dreamvm_interp::SelectedSendFailure as Failure;
+        use dreamvm_messaging::SelectedNodeReplyPreparation;
+
+        let Some((pid, directory, key, pending)) = self.host_attachments.take_selected_send()
+        else {
+            return RustHostSelectedSendDrive::Fatal {
+                failure: Failure::StaleRequest,
+                retirement_incident: false,
+                incident: None,
+            };
+        };
+        if pid != *expected_pid || directory != expected_directory || key != expected_key {
+            return self.restore_rust_host_selected_send(pid, directory, key, pending);
+        }
+
+        let purpose = pending.purpose();
+        let state = pending.into_state();
+        let mut phase_advanced = false;
+        let next = match state {
+            PendingSelectedRustHostSendState::Unprepared { target, source } => {
+                match self.prepare_rust_host_selected_send_preflight_for(&pid, target, purpose) {
+                    RustHostResidentSendPreflightOutcome::Ready(preflight) => {
+                        phase_advanced = true;
+                        PendingSelectedRustHostSendState::Preflight { preflight, source }
+                    }
+                    RustHostResidentSendPreflightOutcome::Retry(target) => {
+                        PendingSelectedRustHostSendState::Unprepared { target, source }
+                    }
+                    RustHostResidentSendPreflightOutcome::Fatal { target, failure } => {
+                        let pending = PendingSelectedRustHostSend::from_state_for(
+                            purpose,
+                            PendingSelectedRustHostSendState::Unprepared { target, source },
+                        );
+                        return Self::fatal_rust_host_selected_send(pending, failure, false, None);
+                    }
+                }
+            }
+            PendingSelectedRustHostSendState::Preflight { preflight, source } => match source {
+                crate::host_attachment::PendingSelectedRustHostSendSource::Reply(mut reply) => {
+                    match reply.prepare_in(self.state().identity_domain()) {
+                        SelectedNodeReplyPreparation::Ready {
+                            recipe,
+                            retirement_incident,
+                        } => {
+                            let (owned, plan) = recipe.into_parts();
+                            phase_advanced = true;
+                            PendingSelectedRustHostSendState::Build {
+                                preflight,
+                                owned,
+                                plan,
+                                retirement_incident,
+                            }
+                        }
+                        SelectedNodeReplyPreparation::Retry(_) => {
+                            PendingSelectedRustHostSendState::Preflight {
+                                preflight,
+                                source:
+                                    crate::host_attachment::PendingSelectedRustHostSendSource::Reply(
+                                        reply,
+                                    ),
+                            }
+                        }
+                        SelectedNodeReplyPreparation::Fatal {
+                            rejection: _,
+                            incident,
+                        } => {
+                            let pending = PendingSelectedRustHostSend::from_state_for(purpose,
+                                PendingSelectedRustHostSendState::Preflight {
+                                    preflight,
+                                    source: crate::host_attachment::PendingSelectedRustHostSendSource::Reply(
+                                        reply,
+                                    ),
+                                },
+                            );
+                            return Self::fatal_rust_host_selected_send(
+                                pending,
+                                Failure::Publication,
+                                incident.is_some(),
+                                incident,
+                            );
+                        }
+                    }
+                }
+                crate::host_attachment::PendingSelectedRustHostSendSource::Host(mut host) => {
+                    match host.prepare_in(self.state().identity_domain()) {
+                        dreamvm_node_substrate::SelectedHostSendPreparation::Ready {
+                            owned,
+                            plan,
+                            retirement_incident,
+                        } => {
+                            phase_advanced = true;
+                            PendingSelectedRustHostSendState::Build {
+                                preflight,
+                                owned,
+                                plan,
+                                retirement_incident,
+                            }
+                        }
+                        dreamvm_node_substrate::SelectedHostSendPreparation::Retry => {
+                            PendingSelectedRustHostSendState::Preflight {
+                                preflight,
+                                source:
+                                    crate::host_attachment::PendingSelectedRustHostSendSource::Host(
+                                        host,
+                                    ),
+                            }
+                        }
+                        dreamvm_node_substrate::SelectedHostSendPreparation::Fatal { incident } => {
+                            let pending = PendingSelectedRustHostSend::from_state_for(purpose,
+                                PendingSelectedRustHostSendState::Preflight {
+                                    preflight,
+                                    source: crate::host_attachment::PendingSelectedRustHostSendSource::Host(
+                                        host,
+                                    ),
+                                },
+                            );
+                            return Self::fatal_rust_host_selected_send(
+                                pending,
+                                Failure::Publication,
+                                incident.is_some(),
+                                incident,
+                            );
+                        }
+                    }
+                }
+            },
+            build @ (PendingSelectedRustHostSendState::Build { .. }
+            | PendingSelectedRustHostSendState::Owned { .. }
+            | PendingSelectedRustHostSendState::Detaching { .. }) => {
+                let pending = PendingSelectedRustHostSend::from_state_for(purpose, build);
+                match self.prepare_rust_host_selected_send_source(&pid, directory, key, pending) {
+                    RustHostSendSourceSettlement::SystemLimit => {
+                        return RustHostSelectedSendDrive::SystemLimit;
+                    }
+                    RustHostSendSourceSettlement::Ready(pending) => {
+                        phase_advanced = true;
+                        PendingSelectedRustHostSendState::Prepared(pending)
+                    }
+                    RustHostSendSourceSettlement::PhaseAdvanced(pending) => {
+                        // Installation owns the exact detach request before another
+                        // bounded slice; publication and pending slices still wait.
+                        return match self
+                            .restore_rust_host_selected_send(pid, directory, key, pending)
+                        {
+                            RustHostSelectedSendDrive::Retry => {
+                                RustHostSelectedSendDrive::PhaseAdvanced
+                            }
+                            outcome => outcome,
+                        };
+                    }
+                    RustHostSendSourceSettlement::Retry(pending) => {
+                        return self.restore_rust_host_selected_send(pid, directory, key, pending);
+                    }
+                    RustHostSendSourceSettlement::Fatal {
+                        failure,
+                        retirement_incident,
+                        incident,
+                    } => {
+                        return RustHostSelectedSendDrive::Fatal {
+                            failure,
+                            retirement_incident,
+                            incident,
+                        };
+                    }
+                }
+            }
+            PendingSelectedRustHostSendState::Prepared(pending) => {
+                if purpose == RustHostEffectPurpose::TerminalCallback
+                    && !self.hosted_callback_close_matches(&pid, directory)
+                {
+                    return Self::fatal_rust_host_selected_send(
+                        PendingSelectedRustHostSend::from_state_for(
+                            purpose,
+                            PendingSelectedRustHostSendState::Prepared(pending),
+                        ),
+                        Failure::StaleRequest,
+                        false,
+                        None,
+                    );
+                }
+
+                let normalized = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ActiveBeamKernelResidentScope::<'_>::prepare_rust_host_send_trace_sources(
+                        &pid,
+                        self.vm_registries.as_deref(),
+                        pending,
+                    )
+                }))
+                .unwrap_or_else(|incident| {
+                    Err(RustHostResidentSendSettlement::Fatal {
+                        failure: Failure::Publication,
+                        retirement_incident: true,
+                        incident: Some(incident),
+                    })
+                });
+                let settlement = match normalized {
+                    Err(settlement) => settlement,
+                    Ok(mut pending) => {
+                        match self.advance_rust_host_send_filters(
+                            &pid,
+                            directory,
+                            key,
+                            purpose,
+                            &mut pending,
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                return self.restore_rust_host_selected_send(
+                                    pid,
+                                    directory,
+                                    key,
+                                    PendingSelectedRustHostSend::from_state_for(
+                                        purpose,
+                                        PendingSelectedRustHostSendState::Prepared(pending),
+                                    ),
+                                );
+                            }
+                            Err(failure) => {
+                                return Self::fatal_rust_host_selected_send(
+                                    PendingSelectedRustHostSend::from_state_for(
+                                        purpose,
+                                        PendingSelectedRustHostSendState::Prepared(pending),
+                                    ),
+                                    failure,
+                                    false,
+                                    None,
+                                );
+                            }
+                        }
+                        let mut context = ResidentCallbackContext {
+                            state: &mut self.state,
+                            residents: ResidentAccess::Unleased(&mut self.residents),
+                            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                        };
+                        ActiveBeamKernelResidentScope::<'_>::settle_rust_host_selected_send_in(
+                            &mut context,
+                            port_table.as_deref_mut(),
+                            self.vm_registries.as_deref(),
+                            &pid,
+                            pending,
+                        )
+                    }
+                };
+                match settlement {
+                    RustHostResidentSendSettlement::Installed => {
+                        return RustHostSelectedSendDrive::Installed;
+                    }
+                    RustHostResidentSendSettlement::Retry(mut pending) => {
+                        let channel_committed = match self
+                            .advance_rust_host_send_trace_event(port_table, &mut pending)
+                        {
+                            Ok(committed) => committed,
+                            Err(incident) => {
+                                return Self::fatal_rust_host_selected_send(
+                                    PendingSelectedRustHostSend::from_state_for(
+                                        purpose,
+                                        PendingSelectedRustHostSendState::Prepared(pending),
+                                    ),
+                                    Failure::Publication,
+                                    incident.is_some(),
+                                    incident,
+                                );
+                            }
+                        };
+                        let restored = self.restore_rust_host_selected_send(
+                            pid,
+                            directory,
+                            key,
+                            PendingSelectedRustHostSend::from_state_for(
+                                purpose,
+                                PendingSelectedRustHostSendState::Prepared(pending),
+                            ),
+                        );
+                        return match restored {
+                            RustHostSelectedSendDrive::Retry if channel_committed => {
+                                RustHostSelectedSendDrive::PhaseAdvanced
+                            }
+                            outcome => outcome,
+                        };
+                    }
+                    RustHostResidentSendSettlement::FatalRetiring {
+                        retirement_incident,
+                        pending,
+                        failure,
+                        incident,
+                    } => {
+                        return Self::fatal_rust_host_selected_send(
+                            PendingSelectedRustHostSend::from_state_for(
+                                purpose,
+                                PendingSelectedRustHostSendState::Prepared(pending),
+                            ),
+                            failure,
+                            retirement_incident || incident.is_some(),
+                            incident,
+                        );
+                    }
+                    RustHostResidentSendSettlement::Fatal {
+                        failure,
+                        retirement_incident,
+                        incident,
+                    } => {
+                        return RustHostSelectedSendDrive::Fatal {
+                            failure,
+                            retirement_incident,
+                            incident,
+                        };
+                    }
+                }
+            }
+        };
+        let restored = self.restore_rust_host_selected_send(
+            pid,
+            directory,
+            key,
+            PendingSelectedRustHostSend::from_state_for(purpose, next),
+        );
+        match restored {
+            RustHostSelectedSendDrive::Retry if phase_advanced => {
+                RustHostSelectedSendDrive::PhaseAdvanced
+            }
+            outcome => outcome,
+        }
+    }
+
+    /// The host FIFO holder is withdrawn here, with no resident or registry loan.
+    /// True reports only a committed channel reply awaiting its final cleanup.
+    #[cfg(feature = "beam")]
+    fn advance_rust_host_send_trace_event(
+        &mut self,
+        port_table: Option<&mut dreamvm_port::PortTable>,
+        pending: &mut crate::task::PendingResidentSend,
+    ) -> Result<bool, Option<crate::host_attachment::HostPanic>> {
+        use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
+        use crate::task::PendingResidentOrdinarySendTrace as Trace;
+        match self.commit_selected_channel_reply_after_loan(pending) {
+            Ok(true) => return Ok(true),
+            // Cleanup capacity refusal precedes all channel publication effects.
+            Err(None) => return Ok(false),
+            Err(incident @ Some(_)) => return Err(incident),
+            Ok(false) => {}
+        }
+        let crate::task::PendingResidentSend::Prepared { ordinary, .. } = pending else {
+            return Ok(false);
+        };
+        if ordinary.iter().any(|entry| {
+            matches!(
+                entry,
+                Trace::RoutedPort(_) | Trace::PortBatch { .. } | Trace::PortBatched(_)
+            )
+        }) {
+            let Some(table) = port_table else {
+                return Err(None);
+            };
+            if self
+                .advance_selected_send_port_trace_prefix(table, ordinary)
+                .map_err(Some)?
+            {
+                return Ok(false);
+            }
+        }
+        let Some(index) = ordinary.iter().position(|entry| {
+            matches!(
+                entry,
+                Trace::CustomRecipe { .. } | Trace::ModuleEvent(_) | Trace::CallbackReady(_)
+            )
+        }) else {
+            return Ok(false);
+        };
+        let callback = matches!(ordinary[index], Trace::CallbackReady(_));
+        let Some((context, scheduler_id)) = self.selected_tracer_runtime() else {
+            return Err(None);
+        };
+        let mut event = pending
+            .take_custom_trace_event_at(index, scheduler_id)
+            .expect("the exact host custom route is qualified before extraction");
+        let outcome = if callback {
+            let mut environment = crate::SchedulerResourceCallbackEnv::new(self);
+            event.advance(&context, &mut environment, 256)
+        } else {
+            Ok(event.prepare(256))
+        };
+        let complete = matches!(outcome, Ok(Ok(Progress::Complete { .. })));
+        let failed = !matches!(outcome, Ok(Ok(_)));
+        if failed || (callback && complete) {
+            pending.restore_custom_trace_event(index, Trace::Dropped);
+            let mut incident = outcome.err();
+            if let Err(later) = event.retire() {
+                if incident.is_none() {
+                    incident = Some(later);
+                } else {
+                    crate::host_attachment::retire_panic_contained(later);
+                }
+            }
+            if failed || incident.is_some() {
+                Err(incident)
+            } else {
+                Ok(false)
+            }
+        } else {
+            let event = if callback {
+                Trace::CallbackReady(event)
+            } else if complete {
+                Trace::PreparedModuleEvent(event)
+            } else {
+                Trace::ModuleEvent(event)
+            };
+            pending.restore_custom_trace_event(index, event);
+            Ok(false)
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    fn restore_rust_host_selected_send(
+        &mut self,
+        pid: DreamPid,
+        directory: dreamvm_process::DirectoryGeneration,
+        key: HostAttachmentKey,
+        pending: crate::host_attachment::PendingSelectedRustHostSend,
+    ) -> RustHostSelectedSendDrive {
+        let detach_request = pending.detach_request();
+        match self
+            .host_attachments
+            .restore_selected_send(&pid, directory, key, pending)
+        {
+            Ok(()) => RustHostSelectedSendDrive::Retry,
+            Err(pending) => {
+                if let Some(request) = detach_request {
+                    let _ = self.with_resident_mut(&pid, |process| {
+                        process.cancel_resident_send_source_detach(request)
+                    });
+                }
+                Self::fatal_rust_host_selected_send(
+                    pending,
+                    dreamvm_interp::SelectedSendFailure::StaleRequest,
+                    false,
+                    None,
+                )
+            }
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    fn fatal_rust_host_selected_send(
+        pending: crate::host_attachment::PendingSelectedRustHostSend,
+        failure: dreamvm_interp::SelectedSendFailure,
+        mut retirement_incident: bool,
+        mut incident: Option<crate::host_attachment::HostPanic>,
+    ) -> RustHostSelectedSendDrive {
+        if let Some(later) = pending.retire_with_incident() {
+            retirement_incident = true;
+            if incident.is_none() {
+                incident = Some(later);
+            } else {
+                crate::host_attachment::retire_panic_contained(later);
+            }
+        }
+        RustHostSelectedSendDrive::Fatal {
+            failure,
+            retirement_incident,
+            incident,
+        }
+    }
+
+    /// Install one exact-generation semantic reply at the HostOp FIFO head.
+    #[cfg(feature = "beam")]
+    pub(crate) fn accept_selected_rust_host_reply_source(
+        &mut self,
+        subject: DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        target: dreamvm_messaging::runtime::ReplyTarget,
+        source: dreamvm_messaging::SelectedNodeSource,
+    ) {
+        let pending =
+            crate::host_attachment::PendingSelectedRustHostSend::unprepared_reply(target, source);
+        let rejected = if self
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&subject)
+            != Some(generation)
+            || !self.contains_resident(&subject)
+        {
+            Some(pending)
+        } else {
+            self.host_attachments
+                .install_selected_send(&subject, generation, pending)
+                .err()
+        };
+        if let Some(pending) = rejected
+            && let Some(incident) = pending.retire_with_incident()
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+
+    /// Accept a scoped native-only reply through the selected send owner.
+    #[cfg(not(feature = "beam"))]
+    pub(crate) fn accept_selected_rust_host_reply_source(
+        &mut self,
+        subject: DreamPid,
+        generation: DirectoryGeneration,
+        target: dreamvm_messaging::runtime::ReplyTarget,
+        source: dreamvm_messaging::SelectedNodeSource,
+    ) {
+        let dest = match target {
+            dreamvm_messaging::runtime::ReplyTarget::Pid(pid) => SendDest::LocalPid(pid),
+            dreamvm_messaging::runtime::ReplyTarget::Alias(alias_ref) => {
+                SendDest::LocalAliasRef { alias_ref }
+            }
+        };
+        self.accept_selected_native_host_send(
+            subject,
+            Some(generation),
+            dest,
+            SelectedHostSendSource::from_reply_source(source),
+        );
+    }
+
+    /// Install one generation-bound semantic host send at the HostOp FIFO
+    /// head. Registered-name resolution freezes the exact observed pid before
+    /// any source plan is prepared; a missing name has ordinary silent-send
+    /// semantics and retires the source without installing a holder.
+    #[cfg(feature = "beam")]
+    pub(crate) fn accept_selected_rust_host_send_source(
+        &mut self,
+        subject: DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        dest: SendDest,
+        source: dreamvm_node_substrate::SelectedHostSendSource,
+    ) {
+        self.accept_selected_rust_host_send_source_for(
+            subject,
+            generation,
+            dest,
+            source,
+            RustHostEffectPurpose::Live,
+        );
+    }
+
+    #[cfg(feature = "beam")]
+    fn accept_selected_rust_host_send_source_for(
+        &mut self,
+        subject: DreamPid,
+        generation: DirectoryGeneration,
+        dest: SendDest,
+        source: SelectedHostSendSource,
+        purpose: RustHostEffectPurpose,
+    ) {
+        use crate::task::PendingResidentSendTarget;
+
+        let valid = match purpose {
+            RustHostEffectPurpose::Live => {
+                self.state()
+                    .pid_directory_handle()
+                    .directory_generation(&subject)
+                    == Some(generation)
+                    && self.contains_resident(&subject)
+            }
+            RustHostEffectPurpose::TerminalCallback => {
+                self.hosted_callback_close_matches(&subject, generation)
+            }
+        };
+        if !valid {
+            drop(source);
+            return;
+        }
+
+        let target = match dest {
+            SendDest::LocalPid(pid) | SendDest::RemotePid(pid) => {
+                PendingResidentSendTarget::Pid(pid)
+            }
+            SendDest::LocalName(name) => {
+                let Some(RegName::Pid(target)) =
+                    self.state()
+                        .whereis_name(&AtomIndex::pack(name.clone(), 0, 0))
+                else {
+                    drop(source);
+                    return;
+                };
+                PendingResidentSendTarget::Registered { name, target }
+            }
+            SendDest::RemoteName { node, name } => PendingResidentSendTarget::RemoteRegistered {
+                name: AtomIndex::pack(name, 0, 0),
+                node: AtomIndex::pack(node.as_atom().clone(), 0, 0),
+                reply_ref: None,
+            },
+            SendDest::AliasRef { alias_ref } | SendDest::LocalAliasRef { alias_ref } => {
+                PendingResidentSendTarget::Alias(alias_ref)
+            }
+        };
+        let mut pending =
+            crate::host_attachment::PendingSelectedRustHostSend::unprepared_host(target, source);
+        if purpose == RustHostEffectPurpose::TerminalCallback {
+            pending = pending.for_terminal_callback();
+        }
+        let rejected = self
+            .host_attachments
+            .install_selected_send(&subject, generation, pending)
+            .err();
+        if let Some(pending) = rejected
+            && let Some(incident) = pending.retire_with_incident()
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+
+    /// Freeze one generation-bound native-only host send before preparation.
+    #[cfg(not(feature = "beam"))]
+    pub(crate) fn accept_selected_rust_host_send_source(
+        &mut self,
+        subject: DreamPid,
+        generation: DirectoryGeneration,
+        dest: SendDest,
+        source: SelectedHostSendSource,
+    ) {
+        self.accept_selected_native_host_send(subject, Some(generation), dest, source);
+    }
+
+    pub(crate) fn accept_hosted_callback_send_source(
+        &mut self,
+        subject: DreamPid,
+        generation: DirectoryGeneration,
+        dest: SendDest,
+        source: SelectedHostSendSource,
+    ) {
+        #[cfg(feature = "beam")]
+        self.accept_selected_rust_host_send_source_for(
+            subject,
+            generation,
+            dest,
+            source,
+            RustHostEffectPurpose::TerminalCallback,
+        );
+        #[cfg(not(feature = "beam"))]
+        self.accept_selected_native_host_send_for(
+            subject,
+            Some(generation),
+            dest,
+            source,
+            RustHostEffectPurpose::TerminalCallback,
+        );
+    }
+
+    /// Install one exact-generation callback-owned hosted-exit source at the
+    /// HostOp FIFO head.
+    pub(crate) fn accept_selected_rust_host_exit_source(
+        &mut self,
+        subject: DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        source: dreamvm_node_substrate::SelectedHostedExitSource,
+        ack: Option<dreamvm_node_substrate::SelectedHostedExitAck>,
+    ) {
+        let pending = crate::host_attachment::PendingSelectedHostedExit::source(source, ack);
+        let rejected = if self
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&subject)
+            != Some(generation)
+            || !self.contains_resident(&subject)
+        {
+            Some(pending)
+        } else {
+            self.host_attachments
+                .install_selected_hosted_exit(&subject, generation, pending)
+                .err()
+        };
+        drop(rejected);
+    }
+
+    /// Answer the original native owner's ordered process-information request.
+    #[cfg(feature = "beam")]
+    pub(crate) fn complete_rust_host_selected_introspect(
+        &mut self,
+        pid: &DreamPid,
+        port_table: Option<&dreamvm_port::PortTable>,
+    ) -> Result<bool, SelectedIntrospectTargetBuildFailure> {
+        use dreamvm_gc::{
+            ProcessDetachedTermBuildFailure,
+            ProcessRegionOwnedTermTermBuildPreparationFailure as ImportPreparationFailure,
+            ProcessRegionTermBuildPreparationFailure as BuildPreparationFailure,
+        };
+
+        let trace_vm = self.vm_registries.clone();
+        let Some((directory, key)) = self.host_attachments.active_identity(pid) else {
+            return Err(SelectedIntrospectTargetBuildFailure::Retry);
+        };
+        let Ok((state, residents, native_owner)) = self.split_rust_host_gc_owner(
+            pid,
+            directory,
+            crate::host_attachment::RustHostEffectPurpose::Live,
+        ) else {
+            return Err(SelectedIntrospectTargetBuildFailure::Retry);
+        };
+        let Some(mut lease) = residents
+            .lease_pid(pid)
+            .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?
+        else {
+            return Ok(false);
+        };
+        let term_lease = state.term_domain_lease();
+        let atom_table = state.arc_atom_table();
+        let registered_name = state.registered_name(pid);
+        let local_node = state.local_node().clone();
+        let source_preparation =
+            lease.with_rust_host_gc_scope(key, |process, mut heap_scope, mut store_roots| {
+                let Some(items) = process
+                    .rare_opt()
+                    .and_then(|rare| rare.pending_introspect.first())
+                    .map(|request| request.items.clone())
+                else {
+                    return Ok::<_, SelectedIntrospectTargetBuildFailure>(false);
+                };
+                if process.has_selected_taskless_introspect_source() {
+                    return Ok(true);
+                }
+                let Some(source) = items.selected_owned_source() else {
+                    return Ok(true);
+                };
+                let import_plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+                    let source = builder.existing(
+                        roots
+                            .first()
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    builder.select_result(source)
+                })
+                .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
+                process
+                    .begin_selected_taskless_introspect_source(heap_scope.nil())
+                    .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
+                let plan = RootCountPlan::rust_host(process);
+                let authorities = RustHostResidentRootAuthorities {
+                    state: state.gc_root_authorities(),
+                    store: store_roots.reborrow(),
+                };
+                let scope =
+                    RootScope::split_rust_host(process, authorities, native_owner.reborrow());
+                let inventory = RustHostRootInventory::new(scope, plan);
+                let mut retained_zero_roots = None;
+                let (prepared, preparation_failure) = match heap_scope
+                    .prepare_same_vm_owned_term_term_build(
+                        term_lease,
+                        vec![source],
+                        import_plan,
+                        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                        |admission| {
+                            let inventory = inventory.admit(admission).map_err(|_| ())?;
+                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                            retained_zero_roots = Some(zero_roots);
+                            Ok::<_, ()>(roots)
+                        },
+                    ) {
+                    Ok(prepared) => (Some(prepared), None),
+                    Err(failure) => (None, Some(failure)),
+                };
+                if let Some(failure) = preparation_failure {
+                    // End the complete root loan before restoring process-owned state.
+                    drop(prepared);
+                    drop(retained_zero_roots);
+                    match failure {
+                        ImportPreparationFailure::Inventory(_)
+                        | ImportPreparationFailure::Build(_)
+                        | ImportPreparationFailure::TermDomain(_)
+                        | ImportPreparationFailure::RootScratchAllocationFailure => {
+                            process.clear_selected_taskless_introspect_source();
+                            return Err(SelectedIntrospectTargetBuildFailure::Retry);
+                        }
+                    }
+                }
+                let prepared = prepared.expect("successful preparation retains its installer");
+
+                let retained_zero_roots = retained_zero_roots
+                    .expect("a taskless introspection source import admitted its inventory");
+                let commit = match prepared.install() {
+                    Ok(commit) => commit,
+                    Err(_) => {
+                        drop(retained_zero_roots);
+                        process.clear_selected_taskless_introspect_source();
+                        return Err(SelectedIntrospectTargetBuildFailure::Retry);
+                    }
+                };
+                let (built, _objects, _words, _retirement_incident) = commit.into_parts();
+                drop(retained_zero_roots);
+                process
+                    .selected_taskless_introspect_source_partition()
+                    .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?
+                    .publish(built);
+                Ok(true)
+            });
+        match source_preparation {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => {
+                lease
+                    .restore_origin()
+                    .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
+                return Ok(false);
+            }
+            Ok(Err(failure)) => {
+                lease
+                    .restore_origin()
+                    .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
+                return Err(failure);
+            }
+            Err(_) => {
+                lease
+                    .restore_origin()
+                    .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
+                return Err(SelectedIntrospectTargetBuildFailure::Retry);
+            }
+        }
+        let transaction = lease.with_rust_host_gc_scope(key,
+                |process,
+                 mut heap_scope,
+                 mut store_roots|
+                 -> Result<
+                    Option<(
+                        dreamvm_process::PreparedResidentSignalDelivery,
+                        dreamvm_process::SelectedIntrospectSourceRetirement,
+                    )>,
+                    SelectedIntrospectTargetBuildFailure,
+                > {
+                    let Some((items, observed_status)) = process
+                        .rare_opt()
+                        .and_then(|rare| rare.pending_introspect.first())
+                        .map(|request| {
+                            (
+                                request.items.clone(),
+                                request.observed_status.clone().expect(
+                                    "an admitted introspection request retains its target status",
+                                ),
+                            )
+                        })
+                    else {
+                        return Ok(None);
+                    };
+                    if let dreamvm_resources::IntrospectItems::TraceInfo { session } = items {
+                        let snapshot = trace_vm.as_deref().map_or(
+                            Err(dreamvm_resources::ResidentTraceInfoFailure::Unavailable),
+                            |vm| dreamvm_bif_erlang::trace::selected_process_trace_info_snapshot(vm, &process.pid, session),
+                        );
+                        let request = process.rare_mut().pending_introspect.remove(0);
+                        return Ok(Some(request.select_trace_info(snapshot)));
+                    }
+                    let mut parsed =
+                        parse_taskless_selected_introspect_request(process, &mut heap_scope, &items)
+                            .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
+                    #[cfg(not(feature = "process-info-selected-fields"))]
+                    let mut snapshot = process.selected_process_info_snapshot_at(
+                        heap_scope.observation(),
+                        &observed_status,
+                    );
+                    #[cfg(feature = "process-info-selected-fields")]
+                    let mut snapshot = process.selected_process_info_snapshot_fields_at(
+                        heap_scope.observation(), &observed_status, selected_process_info_fields(&parsed),
+                    );
+                    complete_selected_introspect_snapshot(&mut snapshot, &parsed, port_table, state)?;
+                    let mut pins = std::mem::take(&mut parsed.pins);
+                    let dictionary = dreamvm_interp::prepare_process_dictionary_introspection(
+                        process.native_process_dictionary(), &mut heap_scope, &parsed, &mut pins, snapshot.sensitive,
+                    ).map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
+                    let execution = dreamvm_interp::SelectedIntrospectExecutionSnapshot {
+                        current: None,
+                        frames: Vec::new(),
+                        backtrace: Vec::new(),
+                        stack_size: 0,
+                        catch_level: 0,
+                        dictionary: dictionary.dictionary,
+                        label_pin: dictionary.label_pin,
+                        lookup_value_pins: dictionary.lookup_value_pins,
+                    };
+                    let include_messages = !snapshot.sensitive
+                        && parsed.keys.iter().any(|key| {
+                            matches!(key, dreamvm_interp::SelectedIntrospectParsedKey::Atom(name) if name.as_str() == "messages")
+                        });
+                    let include_seq_trace = parsed.keys.iter().any(|key| {
+                        matches!(key, dreamvm_interp::SelectedIntrospectParsedKey::Atom(name) if name.as_str() == "sequential_trace_token")
+                    });
+                    let (process_pins, message_pins, seq_trace) = process
+                        .selected_process_info_pins(
+                            &mut heap_scope,
+                            pins.len(),
+                            include_messages,
+                            include_seq_trace,
+                        )
+                        .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
+                    pins.extend(process_pins);
+                    let build_plan = if matches!(items, dreamvm_resources::IntrospectItems::ProcessDisplay) {
+                        prepare_selected_process_display_plan("badarg")
+                    } else {
+                        prepare_selected_introspect_plan(
+                        parsed,
+                        execution,
+                        snapshot,
+                        registered_name,
+                        local_node,
+                        message_pins,
+                        seq_trace,
+                        pins.len(),
+                    )
+                    }
+                    .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
+                    let plan = RootCountPlan::rust_host(process);
+                    let authorities = RustHostResidentRootAuthorities {
+                        state: state.gc_root_authorities(),
+                        store: store_roots.reborrow(),
+                    };
+                    let scope = RootScope::split_rust_host(
+                        process,
+                        authorities,
+                        native_owner.reborrow(),
+                    );
+                    let inventory = RustHostRootInventory::new(scope, plan);
+                    let mut retained_zero_roots = None;
+                    let prepared = match heap_scope.prepare_term_build_with_pins(
+                        term_lease,
+                        build_plan,
+                        pins,
+                        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                        |admission| {
+                            let inventory = inventory.admit(admission).map_err(|_| ())?;
+                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                            retained_zero_roots = Some(zero_roots);
+                            Ok::<_, ()>(roots)
+                        },
+                    ) {
+                        Ok(prepared) => prepared,
+                        Err(BuildPreparationFailure::Inventory(_))
+                        | Err(BuildPreparationFailure::TermDomain(_))
+                        | Err(BuildPreparationFailure::Pins(_))
+                        | Err(BuildPreparationFailure::Plan(_))
+                        | Err(BuildPreparationFailure::RootScratchAllocationFailure) => {
+                            return Err(SelectedIntrospectTargetBuildFailure::Retry);
+                        }
+                    };
+                    let retained_zero_roots = retained_zero_roots
+                        .expect("a taskless introspection build admitted its inventory");
+                    let detached = match prepared.build_detached() {
+                        Ok((detached, _objects, _words, _retirement_incident)) => detached,
+                        Err(ProcessDetachedTermBuildFailure::Build(_)) => {
+                            return Err(SelectedIntrospectTargetBuildFailure::Retry);
+                        }
+                        Err(ProcessDetachedTermBuildFailure::Detach(_)) => {
+                            return Err(SelectedIntrospectTargetBuildFailure::Fatal);
+                        }
+                    };
+                    drop(retained_zero_roots);
+                    let request = process.rare_mut().pending_introspect.remove(0);
+                    let completion = request.select_result(detached);
+                    process.clear_selected_taskless_introspect_source();
+                    Ok(Some(completion))
+                },
+            );
+        let restored = lease.restore_origin();
+        let transaction = match transaction {
+            Ok(transaction) => transaction,
+            Err(_) => {
+                return if restored.is_err() {
+                    Err(SelectedIntrospectTargetBuildFailure::Fatal)
+                } else {
+                    Err(SelectedIntrospectTargetBuildFailure::Retry)
+                };
+            }
+        };
+        let completion = match transaction {
+            Ok(Some((reply, source))) => Some(SelectedIntrospectCompletion::new(reply, source)),
+            Ok(None) => None,
+            Err(failure) => {
+                return if restored.is_err() {
+                    Err(SelectedIntrospectTargetBuildFailure::Fatal)
+                } else {
+                    Err(failure)
+                };
+            }
+        };
+        let settled = completion
+            .map(|completion| {
+                self.with_resident_owner(|owner| {
+                    commit_selected_introspect_completion(owner, completion)
+                })
+            })
+            .transpose();
+        match (restored, settled) {
+            (_, Err(incident)) => Err(SelectedIntrospectTargetBuildFailure::Contained(incident)),
+            (Err(_), Ok(_)) => Err(SelectedIntrospectTargetBuildFailure::Fatal),
+            (Ok(()), Ok(Some(()))) => Ok(true),
+            (Ok(()), Ok(None)) => Ok(false),
+        }
+    }
+
+    /// Drive selected Rust hosts through the sole current-resident term scope.
+    ///
+    /// A token-carrying take stops before user code. The next pass resolves,
+    /// prepares, and publishes its receive event; callback dispatch therefore
+    /// cannot precede the event or repeat the mailbox removal. If an owner exit
+    /// was selected meanwhile, settlement releases that inventoried terminal
+    /// and a later scheduler phase closes the host before its retained callback.
+    /// Advance the original global native send and exit FIFO heads.
+    pub(crate) fn advance_selected_rust_host_operations(
+        &mut self,
+        #[cfg(feature = "beam")] mut port_table: Option<&mut dreamvm_port::PortTable>,
+    ) -> bool {
+        // A semantic send is the HostOp FIFO head. Advance it before any
+        // callback can run. Retry retains the exact holder and nominates a
+        // later host-service pass; a fatal source has already been retired and
+        // must select owner exit before the attachment can dispatch user code.
+        let mut progressed = false;
+        if let Some((pid, directory, key)) = self.selected_rust_host_exit_identity() {
+            match self.drive_rust_host_selected_exit(&pid, directory, key) {
+                RustHostSelectedExitDrive::Installed | RustHostSelectedExitDrive::Retry => {
+                    progressed = true;
+                }
+                RustHostSelectedExitDrive::Retired => {
+                    self.finish_selected_rust_host_fatal(
+                        &pid,
+                        dreamvm_rust_process::RustHostFatalExit::Closed,
+                    );
+                    progressed = true;
+                }
+            }
+        }
+
+        #[cfg(feature = "beam")]
+        if let Some((pid, directory, key)) = self.selected_rust_host_send_identity() {
+            // Only finite successful phase changes continue here. Refusals and
+            // detach slices still return to the existing scheduler retry wait.
+            let outcome = loop {
+                match self.drive_rust_host_selected_send(
+                    port_table.as_deref_mut(),
+                    &pid,
+                    directory,
+                    key,
+                ) {
+                    RustHostSelectedSendDrive::PhaseAdvanced => continue,
+                    outcome => break outcome,
+                }
+            };
+            match outcome {
+                RustHostSelectedSendDrive::PhaseAdvanced => {
+                    unreachable!("phase loop consumes advances")
+                }
+                RustHostSelectedSendDrive::SystemLimit => {
+                    let selected = self
+                        .select_owned_replacement_host_exit(
+                            &pid,
+                            OwnedTerm::portable_atom(erly_symbols::Atom::known("system_limit")),
+                        )
+                        .expect("an atom-cap terminal retains exact Rust-host authority");
+                    match selected {
+                        ResidentTerminalStart::Ready(selected) => {
+                            self.finish_selected_resident_terminal(selected)
+                        }
+                        ResidentTerminalStart::Prepared(prepared) => {
+                            self.finish_prepared_selected_resident_terminal(prepared)
+                        }
+                        ResidentTerminalStart::Missing | ResidentTerminalStart::Deferred => {}
+                    }
+                    progressed = true;
+                }
+                RustHostSelectedSendDrive::Installed | RustHostSelectedSendDrive::Retry => {
+                    progressed = true;
+                }
+                RustHostSelectedSendDrive::Fatal {
+                    failure,
+                    retirement_incident,
+                    incident,
+                } => {
+                    let fatal =
+                        rust_host_selected_send_fatal_exit(failure, retirement_incident, incident);
+                    self.finish_selected_rust_host_fatal(&pid, fatal);
+                    progressed = true;
+                }
+            }
+        }
+
+        progressed
+    }
+
+    pub(crate) fn drive_rust_host_with(
+        &mut self,
+        pid: &DreamPid,
+        observe: impl FnMut(&'static str, u32, Duration),
+    ) -> (bool, Vec<(DreamPid, ExitReason)>, bool) {
+        use crate::host_attachment::{
+            PendingSelectedNativeReceiveSettlement, SelectedHostDriveExit,
+            SelectedHostServiceOutcome, SelectedHostServiceWork,
+        };
+
+        if let Some(generation) = self.state.pid_directory_handle().directory_generation(pid) {
+            self.release_runtime_host_gate_for_effect(pid, generation);
+        }
+        let mut progressed = false;
+        let (host_progressed, selected_exits, mut retry) = {
+            let Self {
+                state,
+                residents,
+                host_attachments,
+                #[cfg(feature = "beam")]
+                vm_registries,
+                ..
+            } = self;
+            residents
+                .claim_current_thread()
+                .expect("Rust hosts run only on their resident Store home");
+            #[cfg(feature = "beam")]
+            let vm_registries = vm_registries.as_deref();
+            host_attachments.drive_selected_pid_with(
+                pid,
+                |pid, work| match work {
+                    SelectedHostServiceWork::Drive(host) => {
+                        // Selected owner-exit custody outranks user callbacks even
+                        // while terminal preparation still retains a live seat.
+                        if residents
+                            .resident_has_pending_owner_exit(pid)
+                            .expect("an installed host retains qualified terminal authority")
+                        {
+                            return SelectedHostServiceOutcome::Drive(None);
+                        }
+                        let Some(mut lease) = residents
+                            .lease_pid(pid)
+                            .expect("an installed Rust host has coherent resident authority")
+                        else {
+                            return SelectedHostServiceOutcome::Drive(None);
+                        };
+                        if lease.process().has_deferred_message_builders()
+                            || !lease.startup_drive_allowed()
+                            || matches!(
+                                lease.process().status,
+                                ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                            )
+                        {
+                            lease.finish_parked();
+                            return SelectedHostServiceOutcome::Drive(None);
+                        }
+                        let current_key = LocalPidKey::validated(state.identity_domain(), pid)
+                            .expect("an installed Rust host belongs to this VM");
+                        let outcome = lease.with_exact_resident(|resident, mut heap_scope| {
+                            let term_context =
+                                dreamvm_process::ProcessTermContext::new(&mut heap_scope);
+                            let mut context = ResidentCallbackContext {
+                                state: &mut *state,
+                                residents: ResidentAccess::Current(resident),
+                                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                            };
+                            ResidentOps::with_callbacks_with_current_heap(
+                                &mut context,
+                                &ResidentCallbackContext::CALLBACKS,
+                                CurrentResident::new(pid, &current_key),
+                                &term_context,
+                                |residents| host.drive(residents),
+                            )
+                        });
+                        if matches!(
+                            outcome.stop,
+                            dreamvm_rust_process::SelectedRustProcessDriveStop::MessageDispatched
+                        ) {
+                            // The callback already consumed its detached owner. A
+                            // later collection retry must not replay that callback.
+                            lease
+                                .process_mut()
+                                .request_gc(dreamvm_process::GcRequest::Major);
+                        }
+                        lease.finish_parked();
+                        SelectedHostServiceOutcome::Drive(Some(outcome))
+                    }
+                    SelectedHostServiceWork::Settle(pending) => {
+                        let prepared = match pending {
+                            PendingSelectedNativeReceiveSettlement::Native(trace) => {
+                                #[cfg(not(feature = "beam"))]
+                                {
+                                    // The native-only runtime has no system
+                                    // sequential tracer registry. The token
+                                    // therefore has no receive-event target.
+                                    drop(trace);
+                                    return SelectedHostServiceOutcome::Settle(Ok(()));
+                                }
+                                #[cfg(feature = "beam")]
+                                {
+                                    let Some(vm) = vm_registries else {
+                                        return SelectedHostServiceOutcome::Settle(Err(
+                                            PendingSelectedNativeReceiveSettlement::Native(trace),
+                                        ));
+                                    };
+                                    let (message, token) = trace.into_parts();
+                                    let Some((tracer, recipe)) =
+                                    dreamvm_bif_erlang::seq_trace::prepare_selected_receive_event(
+                                        vm, pid, message, token,
+                                    )
+                                else {
+                                    return SelectedHostServiceOutcome::Settle(Ok(()));
+                                };
+                                    (tracer, recipe)
+                                }
+                            }
+                            PendingSelectedNativeReceiveSettlement::Recipe { tracer, recipe } => {
+                                (tracer, recipe)
+                            }
+                        };
+                        let (tracer, recipe) = prepared;
+                        let route = match state.prepare_resident_delivery_route(&tracer) {
+                            Ok(Some(route)) => route,
+                            Ok(None) => {
+                                drop(recipe);
+                                return SelectedHostServiceOutcome::Settle(Ok(()));
+                            }
+                            Err(()) => {
+                                return SelectedHostServiceOutcome::Settle(Err(
+                                    PendingSelectedNativeReceiveSettlement::Recipe {
+                                        tracer,
+                                        recipe,
+                                    },
+                                ));
+                            }
+                        };
+                        let delivery = match route.prepare_seq_trace_receive(recipe) {
+                            Ok(delivery) => delivery,
+                            Err(error) => {
+                                return SelectedHostServiceOutcome::Settle(Err(
+                                    PendingSelectedNativeReceiveSettlement::Recipe {
+                                        tracer,
+                                        recipe: error.into_recipe(),
+                                    },
+                                ));
+                            }
+                        };
+                        let mut context = ResidentCallbackContext {
+                            state: &mut *state,
+                            residents: ResidentAccess::Unleased(&mut *residents),
+                            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                        };
+                        if let Err(incident) =
+                            dreamvm_process::commit_prepared_resident_signal_delivery(
+                                &mut context,
+                                delivery,
+                            )
+                        {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        SelectedHostServiceOutcome::Settle(Ok(()))
+                    }
+                },
+                observe,
+            )
+        };
+        progressed |= host_progressed;
+        self.collect_drained_rust_host_heap(pid);
+        retry |= self
+            .with_resident(pid, |process| {
+                process.flags.gc_request.is_some()
+                    && process.inbox.message_len() == 0
+                    && !process.has_deferred_message_builders()
+                    && !matches!(
+                        process.status,
+                        ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                    )
+            })
+            .unwrap_or(false);
+
+        for (pid, selected) in selected_exits {
+            match selected {
+                SelectedHostDriveExit::OwnerExitReady => {
+                    let released = self
+                        .residents
+                        .release_trace_blocked_owner_exit(&pid, dreamvm_timer::now_ms())
+                        .expect("a trace-blocked exit retains exact Store authority");
+                    assert!(released, "trace settlement releases its inventoried exit");
+                    progressed = true;
+                }
+                SelectedHostDriveExit::RustFatal(reason) => {
+                    self.finish_selected_rust_host_fatal(&pid, reason);
+                    progressed = true;
+                }
+            }
+        }
+        (progressed, Vec::new(), retry)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drive_rust_hosts_with(
+        &mut self,
+        #[cfg(feature = "beam")] port_table: Option<&mut dreamvm_port::PortTable>,
+        mut observe: impl FnMut(&'static str, u32, Duration),
+    ) -> (bool, Vec<(DreamPid, ExitReason)>) {
+        let mut progressed = self.advance_selected_rust_host_operations(
+            #[cfg(feature = "beam")]
+            port_table,
+        );
+        let mut fatal_exits = Vec::new();
+        for pid in self.rust_host_pids() {
+            let (step, exits, _) = self.drive_rust_host_with(&pid, &mut observe);
+            progressed |= step;
+            fatal_exits.extend(exits);
+        }
+        (progressed, fatal_exits)
+    }
+
+    /// Reclaim consumed host messages under the canonical complete root owner.
+    /// A refused collection leaves the process request intact and never invokes
+    /// a user callback. This runs only after the attachment drive borrow ends.
+    #[cfg(feature = "beam")]
+    fn collect_drained_rust_host_heap(&mut self, pid: &DreamPid) {
+        let accounting = Arc::clone(&self.gc_accounting);
+        let Some((directory, key)) = self.host_attachments.active_identity(pid) else {
+            return;
+        };
+        let Ok((state, residents, native_owner)) = self.split_rust_host_gc_owner(
+            pid,
+            directory,
+            crate::host_attachment::RustHostEffectPurpose::Live,
+        ) else {
+            return;
+        };
+        let Some(mut lease) = residents
+            .lease_pid(pid)
+            .expect("an active host has coherent resident authority")
+        else {
+            return;
+        };
+        let term_lease = state.term_domain_lease();
+        let collected = lease.with_rust_host_gc_scope(key, |process, mut heap, mut store| {
+            if process.flags.gc_request.is_none()
+                || process.inbox.message_len() != 0
+                || process.has_deferred_message_builders()
+                || matches!(
+                    process.status,
+                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                )
+            {
+                return None;
+            }
+            let min_heap_size = process.flags.min_heap_size;
+            let plan = RootCountPlan::rust_host(process);
+            let authorities = RustHostResidentRootAuthorities {
+                state: state.gc_root_authorities(),
+                store: store.reborrow(),
+            };
+            let scope = RootScope::split_rust_host(process, authorities, native_owner.reborrow());
+            let inventory = RustHostRootInventory::new(scope, plan);
+            let commit = {
+                let mut zero_roots = None;
+                let commit = heap.collect_with_region_root_inventory_and_max_heap_semantics(
+                    term_lease,
+                    dreamvm_term::RegionSetCollectionKind::Full,
+                    min_heap_size,
+                    0,
+                    |admission| {
+                        let inventory = inventory.admit(admission)?;
+                        let (roots, zero, post_collection) =
+                            inventory.into_process_region_collection_parts();
+                        zero_roots = Some(zero);
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                            roots,
+                            post_collection,
+                            None,
+                        ))
+                    },
+                );
+                match commit {
+                    Ok(commit) => commit,
+                    Err(dreamvm_gc::ProcessRegionCollectionFailure::Collection(
+                        dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
+                    )) => return None,
+                    Err(dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                        crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                    )) => return None,
+                    Err(failure) => return Some(Err(failure)),
+                }
+            };
+            let _ = process.take_gc_request();
+            let observation = heap.observation();
+            let max_heap = process.flags.max_heap_size.and_then(|limit| {
+                let excluded = commit.excluded;
+                let off_heap = process.flags.message_queue_data_off_heap;
+                let excluded_before = if off_heap {
+                    excluded
+                        .young_direct_words_before
+                        .saturating_add(excluded.old_direct_words_before)
+                } else {
+                    0
+                };
+                let excluded_after = if off_heap {
+                    excluded
+                        .young_direct_words_after
+                        .saturating_add(excluded.old_direct_words_after)
+                } else {
+                    0
+                };
+                let peak = commit
+                    .stats
+                    .young_kept
+                    .saturating_add(commit.stats.young_dropped)
+                    .saturating_add(commit.stats.old_kept)
+                    .saturating_add(commit.stats.old_dropped)
+                    .saturating_sub(excluded_before);
+                let live = observation
+                    .young_len
+                    .saturating_add(observation.old_len)
+                    .saturating_sub(excluded_after);
+                let logical = live
+                    .max(peak)
+                    .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
+                let reservation = if off_heap {
+                    observation.max_heap_young_limit.saturating_add(
+                        observation
+                            .old_len
+                            .saturating_sub(excluded.old_direct_words_after),
+                    )
+                } else {
+                    0
+                };
+                let mut total = reservation.max(logical);
+                // The admitted drain has no mailbox roots or message cells.
+                if process.flags.max_heap_size_include_shared_binaries {
+                    let shared = observation
+                        .bin_vheap
+                        .saturating_add(observation.bin_old_vheap)
+                        .saturating_sub(if off_heap {
+                            excluded
+                                .young_binary_words_after
+                                .saturating_add(excluded.old_binary_words_after)
+                        } else {
+                            0
+                        });
+                    total = total.saturating_add(shared);
+                }
+                (total > limit).then_some((
+                    total,
+                    limit,
+                    process.flags.max_heap_size_error_logger,
+                    process.flags.max_heap_size_kill,
+                ))
+            });
+            Some(Ok((commit.stats, commit.retirement_incident, max_heap)))
+        });
+        lease
+            .restore_origin()
+            .expect("host collection restores its exact membership");
+        let collected =
+            collected.expect("an exact RustHost collection retains its execution authority");
+        if let Some(collected) = collected {
+            let (stats, retirement_incident, max_heap) = collected
+                .expect("canonical RustHost collection preserves its complete root invariant");
+            accounting.record(&stats);
+            if retirement_incident {
+                tracing::error!(target: "dreamvm_sched::rust_host", "host collection committed after contained owner retirement panic");
+            }
+            if let Some((total, limit, error_logger, kill)) = max_heap {
+                if error_logger {
+                    tracing::error!(
+                        total_heap_words = total,
+                        limit_words = limit,
+                        kill,
+                        "max_heap_size limit reached"
+                    );
+                }
+                if kill {
+                    self.exit_process(pid, ExitReason::Killed);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn collect_drained_rust_host_heaps(&mut self) {
+        for pid in self.rust_host_pids() {
+            self.collect_drained_rust_host_heap(&pid);
+        }
+    }
+
+    /// Native-only composition uses the same collector and its existing
+    /// complete native process-word and zero-root holder admission.
+    #[cfg(not(feature = "beam"))]
+    fn collect_drained_rust_host_heap(&mut self, pid: &DreamPid) {
+        let Some((directory, _)) = self.host_attachments.active_identity(pid) else {
+            return;
+        };
+        let Self {
+            state,
+            residents,
+            host_attachments,
+            fibers,
+            ..
+        } = self;
+        let Some(holder) = native_selected_holder_root_authority(
+            ResidentExecutionKind::RustHost,
+            pid,
+            directory,
+            host_attachments,
+            fibers,
+        ) else {
+            return;
+        };
+        let Some(mut lease) = residents
+            .lease_pid(pid)
+            .expect("an active native host has coherent resident authority")
+        else {
+            return;
+        };
+        let term_lease = state.term_domain_lease();
+        let collected =
+            lease.with_native_selected_action_gc_scope(|process, mut heap, store, _action| {
+                if process.flags.gc_request.is_none()
+                    || process.inbox.message_len() != 0
+                    || process.has_deferred_message_builders()
+                    || matches!(
+                        process.status,
+                        ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                    )
+                {
+                    return None;
+                }
+                let min_heap_size = process.flags.min_heap_size;
+                let commit = {
+                    let mut zero_roots = None;
+                    let commit = heap.collect_with_region_root_inventory_and_max_heap_semantics(
+                        term_lease,
+                        dreamvm_term::RegionSetCollectionKind::Full,
+                        min_heap_size,
+                        0,
+                        |admission| {
+                            let (roots, zero) = admit_native_selected_process_roots(
+                                process,
+                                state.gc_root_authorities(),
+                                store,
+                                holder,
+                                admission,
+                            )?;
+                            zero_roots = Some(zero);
+                            Ok::<_, NativeSelectedRootAdmissionFailure>((
+                                roots,
+                                dreamvm_gc::ProcessRegionPostCollection::none(),
+                                None,
+                            ))
+                        },
+                    );
+                    match commit {
+                        Ok(commit) => commit,
+                        Err(dreamvm_gc::ProcessRegionCollectionFailure::Collection(
+                            dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
+                        )) => return None,
+                        // Only scratch refusal retries the unchanged collection request.
+                        Err(dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                            NativeSelectedRootAdmissionFailure::Allocation,
+                        )) => return None,
+                        Err(failure) => return Some(Err(failure)),
+                    }
+                };
+                let _ = process.take_gc_request();
+                let observation = heap.observation();
+                let max_heap = process.flags.max_heap_size.and_then(|limit| {
+                    let excluded = commit.excluded;
+                    let off_heap = process.flags.message_queue_data_off_heap;
+                    let excluded_before = if off_heap {
+                        excluded
+                            .young_direct_words_before
+                            .saturating_add(excluded.old_direct_words_before)
+                    } else {
+                        0
+                    };
+                    let excluded_after = if off_heap {
+                        excluded
+                            .young_direct_words_after
+                            .saturating_add(excluded.old_direct_words_after)
+                    } else {
+                        0
+                    };
+                    let peak = commit
+                        .stats
+                        .young_kept
+                        .saturating_add(commit.stats.young_dropped)
+                        .saturating_add(commit.stats.old_kept)
+                        .saturating_add(commit.stats.old_dropped)
+                        .saturating_sub(excluded_before);
+                    let live = observation
+                        .young_len
+                        .saturating_add(observation.old_len)
+                        .saturating_sub(excluded_after);
+                    let logical = live
+                        .max(peak)
+                        .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
+                    let reservation = if off_heap {
+                        observation.max_heap_young_limit.saturating_add(
+                            observation
+                                .old_len
+                                .saturating_sub(excluded.old_direct_words_after),
+                        )
+                    } else {
+                        0
+                    };
+                    let mut total = reservation.max(logical);
+                    // The admitted drain has no mailbox roots or message cells.
+                    if process.flags.max_heap_size_include_shared_binaries {
+                        let shared = observation
+                            .bin_vheap
+                            .saturating_add(observation.bin_old_vheap)
+                            .saturating_sub(if off_heap {
+                                excluded
+                                    .young_binary_words_after
+                                    .saturating_add(excluded.old_binary_words_after)
+                            } else {
+                                0
+                            });
+                        total = total.saturating_add(shared);
+                    }
+                    (total > limit).then_some((
+                        total,
+                        limit,
+                        process.flags.max_heap_size_error_logger,
+                        process.flags.max_heap_size_kill,
+                    ))
+                });
+                Some(Ok((commit.stats, commit.retirement_incident, max_heap)))
+            });
+        lease
+            .restore_origin()
+            .expect("native host collection restores exact membership");
+        let collected = collected.expect("native host collection retains its execution authority");
+        if let Some(collected) = collected {
+            let (stats, retirement_incident, max_heap) =
+                collected.expect("native host collection preserves its complete root invariant");
+            let _ = stats;
+            if retirement_incident {
+                tracing::error!(target: "dreamvm_sched::rust_host", "native host collection committed after contained owner retirement panic");
+            }
+            if let Some((total, limit, error_logger, kill)) = max_heap {
+                if error_logger {
+                    tracing::error!(
+                        total_heap_words = total,
+                        limit_words = limit,
+                        kill,
+                        "max_heap_size limit reached"
+                    );
+                }
+                if kill {
+                    self.exit_process(pid, ExitReason::Killed);
+                }
+            }
+        }
+    }
+
+    #[cfg(all(test, feature = "beam"))]
+    pub(crate) fn drive_hosts(&mut self) -> bool {
+        let (progressed, fatal_exits) = self.drive_rust_hosts_with(
+            #[cfg(feature = "beam")]
+            None,
+            |_, _, _| {},
+        );
+
+        for (pid, reason) in fatal_exits {
+            self.terminate_process(&pid, reason);
+        }
+        #[cfg(feature = "beam")]
+        let progressed = progressed | self.drive_file_device_service_with(|_, _, _| {});
+        progressed
+    }
+
+    /// Drive the same resident-owned Service frontier in native-only composition.
+    #[cfg(not(feature = "beam"))]
+    pub(crate) fn drive_hosts(&mut self) -> bool {
+        let mut progressed = self.advance_selected_rust_host_operations();
+        let now = dreamvm_timer::now_ms();
+        let candidates = self.residents.pending_len(PendingResidentKind::Service);
+        for _ in 0..candidates {
+            let Some(observed) = self.residents.pending_service_front() else {
+                break;
+            };
+            if observed.retry.retry_not_before_ms > now {
+                self.residents
+                    .renew_pending_service_front(
+                        &observed,
+                        observed.retry.attempt,
+                        observed.retry.retry_not_before_ms,
+                    )
+                    .expect("a deferred native Service retains its original membership");
+                continue;
+            }
+            let pid = observed.pid();
+            let drained = match self
+                .drain_native_selected_resident_staging(pid, ResidentStagedDrainIntent::Service)
+            {
+                ResidentStagedDrainOutcome::Missing => true,
+                ResidentStagedDrainOutcome::Drained {
+                    retirement_incident,
+                }
+                | ResidentStagedDrainOutcome::SignalBoundary {
+                    retirement_incident,
+                } => {
+                    if retirement_incident {
+                        tracing::error!(target: "dreamvm_sched::native_service",
+                            "native Service source retired after a contained panic");
+                    }
+                    self.drain_native_process_signals(pid);
+                    true
+                }
+                ResidentStagedDrainOutcome::Parked | ResidentStagedDrainOutcome::PendingSpawn => {
+                    false
+                }
+                ResidentStagedDrainOutcome::Fatal(fatal) => {
+                    self.finish_resident_staged_fatal(pid, fatal);
+                    true
+                }
+            };
+            let mut retry = !drained;
+            let mut step = false;
+            if drained && self.host_attachments.contains(pid) {
+                let (advanced, exits, host_retry) = self.drive_rust_host_with(pid, |_, _, _| {});
+                for (pid, reason) in exits {
+                    self.terminate_process(&pid, reason);
+                }
+                step = advanced;
+                retry |= host_retry || advanced;
+            }
+            retry |= self
+                .with_resident(pid, |process| {
+                    process.has_deferred_message_builders()
+                        || process.has_pending_selected_system_tasks()
+                })
+                .unwrap_or(false);
+            if retry {
+                let attempt = if step {
+                    0
+                } else {
+                    observed.retry.attempt.saturating_add(1)
+                };
+                let delay = if step {
+                    0
+                } else {
+                    selected_owner_exit_retry_delay_ms(attempt)
+                };
+                match self.residents.renew_pending_service_front(
+                    &observed,
+                    attempt,
+                    now.saturating_add(delay),
+                ) {
+                    Ok(()) | Err(ResidentSeatError::StaleDirectory) => {}
+                    Err(error) => {
+                        panic!("a native Service retry retains its original owner: {error:?}")
+                    }
+                }
+            } else {
+                let _ = self.residents.complete_pending_service_front(&observed);
+            }
+            progressed |= step;
+        }
+        progressed
+    }
+}

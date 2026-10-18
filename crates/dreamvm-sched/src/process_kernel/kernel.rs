@@ -7,4 +7,5 @@ mod parked;
 mod port;
 mod publish;
 mod residents;
+mod rust_host;
 mod test_hooks;
