@@ -17,7 +17,7 @@
 %% block), and has_reached_max_heap_size; erl_message.c
 %% erts_alloc_message_heap_state for the off-heap fragment placement.
 -module(max_heap_size_mailbox_accounting).
--export([run/0, park/0]).
+-export([run/0, park/0, shared_nonliteral/0, shared_receiver/1]).
 
 run() ->
     {probe(8192, on_heap, 15),
@@ -70,4 +70,33 @@ verdict(Monitor, Pid) ->
             after 5000 ->
                 down_timeout
             end
+    end.
+
+%% Ordinary local send flat-copies a nonliteral child on every incoming edge.
+%% The receiver reports its identity before its reply copies the values again.
+shared_nonliteral() ->
+    List = lists:seq(1, 10),
+    Message = {List, List},
+    Source = {erts_debug:same(element(1, Message), element(2, Message)),
+              erts_debug:flat_size(Message)},
+    {Pid, Monitor} = spawn_monitor(?MODULE, shared_receiver, [self()]),
+    receive {shared_ready, Pid} -> ok after 5000 -> error(shared_ready_timeout) end,
+    Pid ! Message,
+    Recipient = receive
+        {shared_result, Pid, Result} -> Result
+    after 5000 -> error(shared_result_timeout)
+    end,
+    receive
+        {'DOWN', Monitor, process, Pid, normal} -> {Source, Recipient}
+    after 5000 -> error(shared_down_timeout)
+    end.
+
+shared_receiver(Parent) ->
+    Parent ! {shared_ready, self()},
+    receive
+        Message = {First, Second} ->
+            Same = erts_debug:same(First, Second),
+            Flat = erts_debug:flat_size(Message),
+            Parent ! {shared_result, self(), {Same, Flat, First =:= Second, First, Second}}
+    after 5000 -> error(shared_receive_timeout)
     end.

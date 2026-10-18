@@ -28,24 +28,24 @@ fn compact_term(output: &str) -> String {
         .collect()
 }
 
-fn otp_command(otp: &OtpInstallation, fixture_dir: &Path) -> Command {
+fn otp_command(otp: &OtpInstallation, fixture_dir: &Path, entry: &str) -> Command {
     let mut command = Command::new(otp.executable("erl").expect("pinned erl"));
     command
         .args(["+S", "1:1", "-noshell", "-boot", "no_dot_erlang", "-pz"])
         .arg(fixture_dir)
-        .args([
-            "-eval",
-            "io:format(\"~0p~n\", [max_heap_size_mailbox_accounting:run()]), halt(0).",
-        ]);
+        .arg("-eval")
+        .arg(format!(
+            "io:format(\"~0p~n\", [max_heap_size_mailbox_accounting:{entry}()]), halt(0)."
+        ));
     command
 }
 
-fn dream_command(otp: &OtpInstallation, fixture: &Path) -> Command {
+fn dream_command(otp: &OtpInstallation, fixture: &Path, entry: &str) -> Command {
     let mut command = Command::new(support::dream_bin());
     command
         .arg("run")
         .arg(fixture)
-        .arg("max_heap_size_mailbox_accounting:run/0")
+        .arg(format!("max_heap_size_mailbox_accounting:{entry}/0"))
         .env("DREAM_OTP_ROOT", otp.root())
         .env("DREAM_SCHEDULERS", "1")
         .env("DREAM_LOG", "off")
@@ -53,7 +53,7 @@ fn dream_command(otp: &OtpInstallation, fixture: &Path) -> Command {
     command
 }
 
-fn assert_run(run: &support::Run, engine: &str) {
+fn assert_run(run: &support::Run, engine: &str, expected: &str) {
     assert!(
         !run.timed_out,
         "{engine} max-heap mailbox probe exceeded {WALL:?}\n\
@@ -70,7 +70,7 @@ fn assert_run(run: &support::Run, engine: &str) {
     );
     assert_eq!(
         compact_term(&run.stdout),
-        EXPECTED,
+        expected,
         "{engine} max-heap mailbox accounting drifted\nstderr:\n{}",
         run.stderr
     );
@@ -84,14 +84,29 @@ fn dream_on_heap_mailbox_kill_threshold_matches_otp() {
     let fixture = dreamvm_test_fixtures::fixture_path("max_heap_size_mailbox_accounting");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
 
-    let oracle = support::run_bounded(otp_command(&otp, fixture_dir), WALL);
-    assert_run(&oracle, "C BEAM");
+    let oracle = support::run_bounded(otp_command(&otp, fixture_dir, "run"), WALL);
+    assert_run(&oracle, "C BEAM", EXPECTED);
 
-    let dream = support::run_bounded(dream_command(&otp, &fixture), WALL);
-    assert_run(&dream, "DREAM");
+    let dream = support::run_bounded(dream_command(&otp, &fixture, "run"), WALL);
+    assert_run(&dream, "DREAM", EXPECTED);
     assert_eq!(
         compact_term(&dream.stdout),
         compact_term(&oracle.stdout),
         "DREAM max-heap mailbox accounting diverged from canonical C BEAM"
     );
+}
+
+#[test]
+fn incoming_nonliteral_shared_child_is_copied_on_every_edge() {
+    let Some(otp) = support::canonical_otp() else {
+        return;
+    };
+    let fixture = dreamvm_test_fixtures::fixture_path("max_heap_size_mailbox_accounting");
+    let fixture_dir = fixture.parent().expect("fixture has a parent directory");
+    let expected = "{{true,43},{false,43,true,[1,2,3,4,5,6,7,8,9,10],[1,2,3,4,5,6,7,8,9,10]}}";
+    let oracle = support::run_bounded(otp_command(&otp, fixture_dir, "shared_nonliteral"), WALL);
+    assert_run(&oracle, "C BEAM", expected);
+    let dream = support::run_bounded(dream_command(&otp, &fixture, "shared_nonliteral"), WALL);
+    assert_run(&dream, "DREAM", expected);
+    assert_eq!(compact_term(&dream.stdout), compact_term(&oracle.stdout));
 }
