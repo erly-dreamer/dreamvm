@@ -153,7 +153,7 @@ impl NativeRuntime {
             .spawn_service_blocking(ServiceSpec::typed(move || NativeCounter {
                 counters: Counters::default(),
                 stop_reason: NifOwnedTerm::portable_atom(atom("normal")),
-                terminated_tx,
+                terminated_tx: terminated_tx.clone(),
             }))
             .expect("typed counter service starts");
         Self {
