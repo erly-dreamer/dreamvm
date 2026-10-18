@@ -969,7 +969,10 @@ impl CodeServer {
         let entry = self.modules.get(name)?;
         match generation {
             ModuleGeneration::Current => entry.native_generation.as_ref(),
-            ModuleGeneration::Old => entry.native_generation_old.as_ref(),
+            ModuleGeneration::Old => entry
+                .old
+                .as_ref()
+                .and_then(|old| old.native_generation.as_ref()),
         }
         .map(|seal| seal.record.snapshot())
     }
@@ -993,7 +996,7 @@ impl CodeServer {
                 CallableGenerationLifecycle::Current,
             ),
             ModuleGeneration::Old => {
-                let generation = entry.callable_old.as_ref()?;
+                let generation = entry.old_callable()?;
                 if !generation.is_logically_resident() {
                     return None;
                 }

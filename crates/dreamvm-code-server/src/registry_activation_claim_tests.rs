@@ -1671,8 +1671,7 @@ fn native_generation_binding_idle_claim_and_admission_do_not_pin_activations() {
         .modules
         .get(&name)
         .unwrap()
-        .callable_old
-        .as_ref()
+        .old_callable()
         .unwrap();
     assert!(
         !old.has_live_leases(),
@@ -1687,8 +1686,7 @@ fn native_generation_binding_idle_claim_and_admission_do_not_pin_activations() {
             .modules
             .get(&name)
             .unwrap()
-            .callable_old
-            .as_ref()
+            .old_callable()
             .unwrap()
             .has_live_leases(),
         "actual invocation remains an active holder"
@@ -1700,8 +1698,7 @@ fn native_generation_binding_idle_claim_and_admission_do_not_pin_activations() {
             .modules
             .get(&name)
             .unwrap()
-            .callable_old
-            .as_ref()
+            .old_callable()
             .unwrap()
             .has_live_leases()
     );
@@ -1782,7 +1779,10 @@ fn native_generation_binding_cutoff_revision_exhaustion_fails_closed() {
         .modules
         .get(&name)
         .unwrap()
-        .native_generation_old
+        .old
+        .as_ref()
+        .unwrap()
+        .native_generation
         .as_ref()
         .unwrap()
         .record;

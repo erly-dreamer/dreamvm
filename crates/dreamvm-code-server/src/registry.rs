@@ -111,11 +111,11 @@ mod filename;
 pub use filename::LoadedFilename;
 
 mod entry;
-use entry::ModuleNifBinding;
 pub use entry::{
     ModuleEntry, ModuleNifLoadAttempt, ModuleNifLoadCompletion, PendingModule,
     PendingOnLoadExecutionLease, PendingOnLoadState, StagedModuleToken,
 };
+use entry::{ModuleNifBinding, OldGeneration};
 
 mod activation;
 pub(crate) use activation::ModuleActivationBindingAuthority;
@@ -146,7 +146,8 @@ pub use callable::{
     PrepareCallablePurge, PrepareFailedOnLoadPurgeError,
 };
 use callable::{
-    CallableGenerationIdentity, CallableGenerationRecord, CallableOldGeneration, SavedOldGeneration,
+    CallableGenerationIdentity, CallableGenerationRecord, CallableOldGeneration,
+    CallablePurgeControl, SavedOldGeneration,
 };
 
 mod results;
@@ -608,7 +609,7 @@ impl CodeServer {
                 record: Arc::clone(record),
             });
         }
-        if let Some(old) = entry.callable_old.as_ref()
+        if let Some(old) = entry.old_callable()
             && old.record().module.module().owns_local_fun(digest)
         {
             return match old {
@@ -852,8 +853,7 @@ impl CodeServer {
                     .is_some_and(|reservation| reservation.control.resolution().is_none())
                     || entry.effective_pending_present()
                     || entry
-                        .callable_old
-                        .as_ref()
+                        .old_callable()
                         .is_some_and(|old| old.is_retiring() && old.has_live_leases())
                     || (entry.curr.is_some() && self.has_old_code(name)))
             }
@@ -872,7 +872,7 @@ impl CodeServer {
         if entry.effective_pending_present() {
             return LoadBinaryStageState::PendingCandidate;
         }
-        match entry.effective_old().1 {
+        match entry.effective_old().map(|old| &old.callable) {
             Some(CallableOldGeneration::PurgePending { control, .. })
                 if control.current().is_none() =>
             {
@@ -978,16 +978,14 @@ impl CodeServer {
             Some(e) => e,
             None => return Ok(RollbackResult::NoPriorGeneration),
         };
-        if entry.old.is_none() {
+        let Some(old) = entry.old.take() else {
             return Ok(RollbackResult::NoPriorGeneration);
-        }
+        };
         if matches!(
-            entry.callable_old,
-            Some(
-                CallableOldGeneration::PurgePending { .. }
-                    | CallableOldGeneration::PurgeKilling { .. }
-            )
+            old.callable,
+            CallableOldGeneration::PurgePending { .. } | CallableOldGeneration::PurgeKilling { .. }
         ) {
+            entry.old = Some(old);
             return Ok(RollbackResult::PurgeInProgress);
         }
         // Re-promote old -> curr, discarding the current (rolled-back) version.
@@ -1015,15 +1013,22 @@ impl CodeServer {
         // rejected `on_load` retires its candidate: it was published and is
         // now being withdrawn.
         entry.callable = None;
-        entry.curr = entry.old.take();
-        entry.info = entry.info_old.take();
-        entry.source_path = entry.source_path_old.take();
-        entry.nif = entry.nif_old.take();
-        if let Some(callable) = entry.callable_old.take() {
-            entry.callable = Some(callable.restore_to_current());
-        }
-        entry.native_generation_record = entry.native_generation_record_old.take();
-        entry.native_generation = entry.native_generation_old.take().and_then(|seal| {
+        let OldGeneration {
+            module,
+            callable,
+            info,
+            source_path,
+            nif,
+            native_generation_record,
+            native_generation,
+        } = old;
+        entry.curr = Some(module);
+        entry.callable = Some(callable.restore_to_current());
+        entry.info = Some(info);
+        entry.source_path = source_path;
+        entry.nif = nif;
+        entry.native_generation_record = native_generation_record;
+        entry.native_generation = native_generation.and_then(|seal| {
             seal.record
                 .transition(CommittedGenerationLifecycle::Current)
                 .then_some(seal)
@@ -1069,14 +1074,8 @@ impl CodeServer {
             return None;
         }
         Some(OldCodeScanIdentity {
-            identity: self
-                .modules
-                .get(name)?
-                .callable_old
-                .as_ref()?
-                .record()
-                .identity,
-            module: self.modules.get(name)?.old.clone()?,
+            identity: self.modules.get(name)?.old_callable()?.record().identity,
+            module: Arc::clone(&self.modules.get(name)?.old.as_ref()?.module),
         })
     }
 
@@ -1360,10 +1359,14 @@ impl CodeServer {
                 .curr
                 .as_ref()
                 .map(|dm| (dm.module().instructions.len() * std::mem::size_of::<usize>()) as u64);
-            let old_size_bytes = old_is_resident
-                .then_some(entry.old.as_ref())
-                .flatten()
-                .map(|dm| (dm.module().instructions.len() * std::mem::size_of::<usize>()) as u64);
+            let old_size_bytes =
+                old_is_resident
+                    .then_some(entry.old.as_ref())
+                    .flatten()
+                    .map(|old| {
+                        (old.module.module().instructions.len() * std::mem::size_of::<usize>())
+                            as u64
+                    });
             out.push(ModuleSnapshot {
                 name,
                 current_size_bytes,

@@ -176,17 +176,10 @@ pub struct ModuleEntry {
     pub name: Atom,
     /// Current (active) generation.
     pub(super) curr: Option<Arc<ActivatedExecutionModule>>,
-    /// Old generation awaiting purge.
-    pub(super) old: Option<Arc<ActivatedExecutionModule>>,
     /// Durable format metadata for `curr`.
     ///
     /// Symmetric with `curr`: updated in step with `curr` on every load/upgrade.
     pub info: Option<LoadedModuleInfo>,
-    /// Durable format metadata for `old`.
-    ///
-    /// Symmetric with `old`: set when `curr` is promoted to `old`, cleared when
-    /// `old` is purged, and restored to `info` on rollback.
-    pub info_old: Option<LoadedModuleInfo>,
     /// The loaded-from filename for the current generation.
     ///
     /// Used by `code:is_loaded/1` to return the OTP-shaped `{file, Filename}`
@@ -198,31 +191,15 @@ pub struct ModuleEntry {
     /// `cover_compiled`. The [`LoadedFilename`] variant preserves the term type
     /// so `code:which/1` returns a charlist for paths and an atom for atoms.
     pub source_path: Option<LoadedFilename>,
-    /// The loaded-from filename recorded for the `old` generation.
-    ///
-    /// Symmetric with `source_path` the way `info_old` is symmetric with
-    /// `info`: set when `curr` is promoted to `old` (carrying that generation's
-    /// recorded filename), cleared when `old` is purged, and restored to
-    /// `source_path` on a rollback (`on_load` Keep=false or `rollback_to_old`).
-    /// Without this, a rolled-back module reports the newer filename through
-    /// `code:is_loaded/1` while running the older code, so the active
-    /// generation and the reported filename diverge.
-    pub source_path_old: Option<LoadedFilename>,
     /// Module-keyed Rustler registration loaded for `curr`.
     pub(super) nif: Option<ModuleNifBinding>,
-    /// Module-keyed Rustler registration loaded for `old`.
-    pub(super) nif_old: Option<ModuleNifBinding>,
     /// Exact code-server-owned native record for `curr`, including a prepared
     /// record whose sole receipt has not reached the postcommit seal point.
     pub(super) native_generation_record: Option<Arc<GenerationRecord>>,
-    /// Exact native record retained with `old`.
-    pub(super) native_generation_record_old: Option<Arc<GenerationRecord>>,
     /// Sole unissued native generation capability for `curr`, when this VM
     /// has a native-code service and the complete publication transaction
     /// reached its postcommit seal point.
     pub(super) native_generation: Option<CommittedGenerationSeal>,
-    /// Native generation capability retained with the exact `old` module.
-    pub(super) native_generation_old: Option<CommittedGenerationSeal>,
     /// Sole callable authority for the exact `curr` generation.
     ///
     /// Unlike the native seal this exists in every VM, including one with no
@@ -231,8 +208,8 @@ pub struct ModuleEntry {
     /// dropping it retires the generation, so an entry or code server that
     /// goes away cannot leave callable authority behind.
     pub(super) callable: Option<Arc<CallableGenerationRecord>>,
-    /// Callable authority retained with the exact `old` module.
-    pub(super) callable_old: Option<CallableOldGeneration>,
+    /// Old generation awaiting purge, with everything bound to it.
+    pub(super) old: Option<OldGeneration>,
     /// Candidate generation awaiting an `on_load` decision.
     ///
     /// Kept private so callers cannot publish or discard a candidate without
@@ -253,9 +230,13 @@ pub struct ModuleEntry {
 }
 
 impl ModuleEntry {
+    pub(super) fn old_callable(&self) -> Option<&CallableOldGeneration> {
+        self.old.as_ref().map(|old| &old.callable)
+    }
+
     fn has_restorable_failed_candidate(&self) -> bool {
         self.saved_old_during_on_load_purge.is_some()
-            && matches!(self.callable_old.as_ref(),
+            && matches!(self.old_callable(),
                 Some(CallableOldGeneration::PurgePending { control, .. })
                 if control.current() == Some(CallablePurgeResolution::Aborted))
     }
@@ -264,28 +245,28 @@ impl ModuleEntry {
         self.pending.is_some() || self.has_restorable_failed_candidate()
     }
 
-    pub(super) fn effective_old(&self) -> (bool, Option<&CallableOldGeneration>) {
+    pub(super) fn effective_old(&self) -> Option<&OldGeneration> {
         if self.has_restorable_failed_candidate() {
-            let saved = self
-                .saved_old_during_on_load_purge
+            self.saved_old_during_on_load_purge
                 .as_ref()
-                .expect("restorable candidate retains its saved lane");
-            (saved.module.is_some(), saved.callable.as_ref())
+                .expect("restorable candidate retains its saved lane")
+                .old
+                .as_ref()
         } else {
-            (self.old.is_some(), self.callable_old.as_ref())
+            self.old.as_ref()
         }
     }
 
     pub(super) fn effective_old_present(&self) -> bool {
-        let (present, callable) = self.effective_old();
-        present && callable.is_none_or(CallableOldGeneration::is_logically_resident)
+        self.effective_old()
+            .is_some_and(|old| old.callable.is_logically_resident())
     }
 
     pub(super) fn effective_purge_blocks_activation(&self) -> bool {
-        self.effective_old().1.is_some_and(|old| match old {
+        self.effective_old().is_some_and(|old| match &old.callable {
             CallableOldGeneration::Old(_) => false,
             CallableOldGeneration::PurgePending { control, .. } => control.current().is_none(),
-            CallableOldGeneration::PurgeKilling { .. } => old.is_logically_resident(),
+            CallableOldGeneration::PurgeKilling { .. } => old.callable.is_logically_resident(),
         })
     }
 
@@ -293,19 +274,13 @@ impl ModuleEntry {
         Self {
             name,
             curr: None,
-            old: None,
             info: None,
-            info_old: None,
             source_path: None,
-            source_path_old: None,
             nif: None,
-            nif_old: None,
             native_generation_record: None,
-            native_generation_record_old: None,
             native_generation: None,
-            native_generation_old: None,
             callable: None,
-            callable_old: None,
+            old: None,
             pending: None,
             saved_old_during_on_load_purge: None,
             activation_reservation: None,
@@ -327,7 +302,7 @@ impl ModuleEntry {
     /// retain or execute it.
     #[must_use]
     pub fn old_module(&self) -> Option<&ActivatedExecutionModule> {
-        self.old.as_deref()
+        self.old.as_ref().map(|old| old.module.as_ref())
     }
 
     /// Each callable record names exactly the generation in its own slot.
@@ -344,10 +319,9 @@ impl ModuleEntry {
             "the current callable record must name the current generation"
         );
         debug_assert!(
-            self.callable_old.as_ref().is_none_or(|generation| self
-                .old
+            self.old
                 .as_ref()
-                .is_some_and(|old| Arc::ptr_eq(old, &generation.record().module))),
+                .is_none_or(|old| Arc::ptr_eq(&old.module, &old.callable.record().module)),
             "the old callable record must name the old generation"
         );
     }
@@ -356,85 +330,195 @@ impl ModuleEntry {
     /// the empty old slot.
     ///
     /// OTP copies `Module::curr` to `Module::old` whole on delete and upgrade.
+    /// A published generation always carries its callable record and
+    /// metadata: every writer of `curr` sets all three together.
     pub(super) fn demote_current(&mut self) {
         debug_assert!(self.old.is_none(), "demotion requires an empty old slot");
+        let module = self
+            .curr
+            .take()
+            .expect("demotion requires a current generation");
+        let callable = self
+            .callable
+            .take()
+            .expect("a current generation carries its callable record");
+        let info = self
+            .info
+            .take()
+            .expect("a current generation carries its metadata");
         if self.native_generation.is_none()
             && let Some(record) = &self.native_generation_record
         {
             record.abandon_prepared();
         }
-        if let Some(callable) = self.callable.take() {
+        self.old = Some(OldGeneration {
+            module,
             // A demoted module keeps running the generation it was demoted
             // from, so its callable authority follows the module to `old`
             // rather than closing.
-            self.callable_old = Some(CallableOldGeneration::Old(callable));
-        }
-        self.old = self.curr.take();
-        self.info_old = self.info.take();
-        self.source_path_old = self.source_path.take();
-        self.nif_old = self.nif.take();
-        self.native_generation_record_old = self.native_generation_record.take();
-        self.native_generation_old = self.native_generation.take().and_then(|seal| {
-            seal.record
-                .transition(CommittedGenerationLifecycle::Old)
-                .then_some(seal)
+            callable: CallableOldGeneration::Old(callable),
+            info,
+            source_path: self.source_path.take(),
+            nif: self.nif.take(),
+            native_generation_record: self.native_generation_record.take(),
+            native_generation: self.native_generation.take().and_then(|seal| {
+                seal.record
+                    .transition(CommittedGenerationLifecycle::Old)
+                    .then_some(seal)
+            }),
         });
         self.debug_assert_callable_pairing();
     }
 
-    pub(super) fn take_old_lane(&mut self) -> SavedOldGeneration {
-        SavedOldGeneration {
-            module: self.old.take(),
-            info: self.info_old.take(),
-            source_path: self.source_path_old.take(),
-            nif: self.nif_old.take(),
-            native_generation_record: self.native_generation_record_old.take(),
-            native_generation: self.native_generation_old.take(),
-            callable: self.callable_old.take(),
+    /// Put a purge-aborted lane back where it belongs.
+    ///
+    /// The caller has already reopened `old.callable` as `Old`. An ordinary
+    /// lane simply stays; a failed on-load candidate returns to `pending` and
+    /// the ordinary lane it displaced is restored beneath it.
+    pub(super) fn reopen_aborted_purge(&mut self, old: OldGeneration) {
+        if let Some(saved) = self.saved_old_during_on_load_purge.take() {
+            self.pending = Some(old.into_failed_candidate());
+            self.old = saved.old;
+        } else {
+            self.old = Some(old);
         }
-    }
-
-    pub(super) fn restore_old_lane(&mut self, saved: SavedOldGeneration) {
-        self.old = saved.module;
-        self.info_old = saved.info;
-        self.source_path_old = saved.source_path;
-        self.nif_old = saved.nif;
-        self.native_generation_record_old = saved.native_generation_record;
-        self.native_generation_old = saved.native_generation;
-        self.callable_old = saved.callable;
         self.debug_assert_callable_pairing();
     }
+}
 
-    pub(super) fn restore_failed_on_load_candidate(
-        &mut self,
-        record: Arc<CallableGenerationRecord>,
-        saved_old: SavedOldGeneration,
-    ) {
-        let module = self
-            .old
-            .take()
-            .expect("a failed on-load purge retains its candidate owner");
-        debug_assert!(Arc::ptr_eq(&module, &record.module));
-        let info = self
-            .info_old
-            .take()
-            .expect("a failed on-load purge retains candidate metadata");
-        let source_path = self.source_path_old.take();
-        let nif = self.nif_old.take();
-        debug_assert!(self.native_generation_record_old.is_none());
-        debug_assert!(self.native_generation_old.is_none());
-        self.native_generation_record_old = None;
-        self.native_generation_old = None;
-        self.pending = Some(PendingModule {
+/// The retained old generation of one module: its code and every piece of
+/// metadata and authority bound to it.
+///
+/// OTP keeps the same unit as `Module::old` and copies it whole on delete,
+/// upgrade, and failed on-load purge. Holding the fields together means no
+/// transition can move the code without its metadata.
+///
+/// This type must not implement `Drop`: the purge-state transitions move
+/// `callable` out and back in place.
+#[derive(Debug)]
+pub(super) struct OldGeneration {
+    pub(super) module: Arc<ActivatedExecutionModule>,
+    pub(super) callable: CallableOldGeneration,
+    pub(super) info: LoadedModuleInfo,
+    /// The loaded-from filename recorded for this generation.
+    ///
+    /// Set when `curr` is demoted (carrying that generation's recorded
+    /// filename) and restored to `ModuleEntry::source_path` on a rollback.
+    /// Without this, a rolled-back module reports the newer filename through
+    /// `code:is_loaded/1` while running the older code, so the active
+    /// generation and the reported filename diverge.
+    pub(super) source_path: Option<LoadedFilename>,
+    pub(super) nif: Option<ModuleNifBinding>,
+    pub(super) native_generation_record: Option<Arc<GenerationRecord>>,
+    pub(super) native_generation: Option<CommittedGenerationSeal>,
+}
+
+impl OldGeneration {
+    /// A rejected on-load candidate occupying the old lane for hard purge.
+    pub(super) fn failed_on_load(
+        pending: PendingModule,
+        attempt: NonZeroU64,
+        control: Arc<CallablePurgeControl>,
+    ) -> Self {
+        let PendingModule {
             module,
-            callable: Arc::clone(&record),
+            callable,
             info,
             source_path,
             nif,
+            generation,
+            on_load,
+        } = pending;
+        debug_assert_eq!(on_load, Some(PendingOnLoadState::FailedAwaitingPurge));
+        debug_assert_eq!(callable.identity.generation, generation);
+        debug_assert!(Arc::ptr_eq(&callable.module, &module));
+        Self {
+            module,
+            callable: CallableOldGeneration::PurgePending {
+                record: callable,
+                attempt,
+                control,
+            },
+            info,
+            source_path,
+            nif,
+            native_generation_record: None,
+            native_generation: None,
+        }
+    }
+
+    /// The pending candidate this lane held before its purge was aborted.
+    pub(super) fn into_failed_candidate(self) -> PendingModule {
+        let Self {
+            module,
+            callable,
+            info,
+            source_path,
+            nif,
+            native_generation_record,
+            native_generation,
+        } = self;
+        debug_assert!(
+            native_generation_record.is_none() && native_generation.is_none(),
+            "a failed on-load candidate never carries native state"
+        );
+        let CallableOldGeneration::Old(record) = callable else {
+            unreachable!("an aborted failed candidate is reopened before it returns to pending")
+        };
+        debug_assert!(Arc::ptr_eq(&module, &record.module));
+        PendingModule {
+            module,
             generation: record.identity.generation,
+            callable: record,
+            info,
+            source_path,
+            nif,
             on_load: Some(PendingOnLoadState::FailedAwaitingPurge),
-        });
-        self.restore_old_lane(saved_old);
+        }
+    }
+
+    /// Retire this lane: resolve its purge, unlink its native state, and
+    /// drop its code.
+    pub(super) fn retire(self, resolution: CallablePurgeResolution) {
+        let Self {
+            module,
+            callable,
+            info,
+            source_path,
+            nif,
+            native_generation_record,
+            native_generation,
+        } = self;
+        drop((module, info, source_path));
+        match callable {
+            CallableOldGeneration::PurgePending {
+                record, control, ..
+            }
+            | CallableOldGeneration::PurgeKilling {
+                record, control, ..
+            } => {
+                control.resolve(resolution);
+                drop(record);
+            }
+            CallableOldGeneration::Old(record) => drop(record),
+        }
+        if let Some(mut nif) = nif {
+            nif.unlink_resource_types();
+        }
+        if native_generation.is_none()
+            && let Some(record) = &native_generation_record
+        {
+            record.abandon_prepared();
+        }
+        if let Some(seal) = native_generation
+            && seal
+                .record
+                .transition(CommittedGenerationLifecycle::Purging)
+        {
+            let _ = seal
+                .record
+                .transition(CommittedGenerationLifecycle::Retired);
+        }
     }
 }
 
@@ -664,8 +748,8 @@ impl CodeServer {
 
         if entry
             .old
-            .as_deref()
-            .is_some_and(|old| std::ptr::eq(old, caller))
+            .as_ref()
+            .is_some_and(|old| std::ptr::eq(old.module.as_ref(), caller))
         {
             return Ok(ModuleNifLoadResult::OldCode);
         }
@@ -690,7 +774,7 @@ impl CodeServer {
             let predecessor_has_nif = if entry.curr.is_some() {
                 entry.nif.is_some()
             } else {
-                entry.nif_old.is_some()
+                entry.old.as_ref().is_some_and(|old| old.nif.is_some())
             };
             if pending.nif.is_some() {
                 return Ok(ModuleNifLoadResult::Reload);
@@ -716,7 +800,7 @@ impl CodeServer {
             if entry.nif.is_some() {
                 return Ok(ModuleNifLoadResult::Reload);
             }
-            if entry.nif_old.is_some() {
+            if entry.old.as_ref().is_some_and(|old| old.nif.is_some()) {
                 return Ok(ModuleNifLoadResult::Upgrade);
             }
             entry.nif = Some(ModuleNifBinding::Loading { attempt_id });
@@ -921,10 +1005,10 @@ impl CodeServer {
             entry.nif.as_ref()
         } else if entry
             .old
-            .as_deref()
-            .is_some_and(|old| std::ptr::eq(old, module))
+            .as_ref()
+            .is_some_and(|old| std::ptr::eq(old.module.as_ref(), module))
         {
-            entry.nif_old.as_ref()
+            entry.old.as_ref().and_then(|old| old.nif.as_ref())
         } else if entry
             .pending
             .as_ref()

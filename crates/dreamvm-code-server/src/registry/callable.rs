@@ -4,7 +4,6 @@ use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use dreamvm_loader::LoadedModuleInfo;
 use erly_symbols::Atom;
 use thiserror::Error;
 
@@ -419,13 +418,7 @@ pub(super) enum CallableOldGeneration {
 /// code with mismatched metadata or authority.
 #[derive(Debug)]
 pub(super) struct SavedOldGeneration {
-    pub(super) module: Option<Arc<ActivatedExecutionModule>>,
-    pub(super) info: Option<LoadedModuleInfo>,
-    pub(super) source_path: Option<LoadedFilename>,
-    pub(super) nif: Option<ModuleNifBinding>,
-    pub(super) native_generation_record: Option<Arc<GenerationRecord>>,
-    pub(super) native_generation: Option<CommittedGenerationSeal>,
-    pub(super) callable: Option<CallableOldGeneration>,
+    pub(super) old: Option<OldGeneration>,
 }
 
 pub(super) const CALLABLE_PURGE_PENDING: u8 = 0;
@@ -605,7 +598,7 @@ impl CodeServer {
         let Some(entry) = self.modules.get(name) else {
             return Ok(PrepareCallablePurge::NoOldGeneration);
         };
-        let Some(old) = entry.callable_old.as_ref() else {
+        let Some(old) = entry.old_callable() else {
             return Ok(PrepareCallablePurge::NoOldGeneration);
         };
         match old {
@@ -635,11 +628,11 @@ impl CodeServer {
             .modules
             .get_mut(name)
             .expect("the observed old callable generation remains installed");
-        let old = entry
-            .callable_old
+        let mut old = entry
+            .old
             .take()
             .expect("the observed old callable generation remains installed");
-        let record = match old {
+        let record = match old.callable {
             CallableOldGeneration::Old(record) => record,
             CallableOldGeneration::PurgePending {
                 record, control, ..
@@ -662,20 +655,22 @@ impl CodeServer {
                         unreachable!("an observed old generation matched above")
                     }
                 };
-                entry.callable_old = Some(other);
+                old.callable = other;
+                entry.old = Some(old);
                 return Ok(pending);
             }
         };
         let generation = record.identity.generation;
         let control = Arc::new(CallablePurgeControl::new());
-        if let Some(record) = &entry.native_generation_record_old {
+        if let Some(record) = &old.native_generation_record {
             record.invalidate_binding_admission();
         }
-        entry.callable_old = Some(CallableOldGeneration::PurgePending {
+        old.callable = CallableOldGeneration::PurgePending {
             record,
             attempt,
             control: Arc::clone(&control),
-        });
+        };
+        entry.old = Some(old);
         Ok(PrepareCallablePurge::Prepared(CallablePurgeToken {
             module: name.clone(),
             code_server,
@@ -758,8 +753,7 @@ impl CodeServer {
             });
         }
         if entry
-            .callable_old
-            .as_ref()
+            .old_callable()
             .is_some_and(|old| !matches!(old, CallableOldGeneration::Old(_)) || old.is_retiring())
         {
             return Err(PrepareFailedOnLoadPurgeError::PurgeInProgress {
@@ -780,25 +774,22 @@ impl CodeServer {
             .take()
             .expect("the validated failed on-load candidate remains pending");
         let generation = pending.generation;
-        if let Some(record) = &entry.native_generation_record_old {
+        if let Some(record) = entry
+            .old
+            .as_ref()
+            .and_then(|old| old.native_generation_record.as_ref())
+        {
             record.invalidate_binding_admission();
         }
-        let saved_old = entry.take_old_lane();
-        let record = pending.callable;
-        debug_assert_eq!(record.identity.code_server, code_server);
-        debug_assert_eq!(record.identity.generation, generation);
-        debug_assert!(Arc::ptr_eq(&record.module, &pending.module));
-        entry.old = Some(pending.module);
-        entry.info_old = Some(pending.info);
-        entry.source_path_old = pending.source_path;
-        entry.nif_old = pending.nif;
-        entry.native_generation_record_old = None;
-        entry.native_generation_old = None;
-        entry.callable_old = Some(CallableOldGeneration::PurgePending {
-            record,
+        let saved_old = SavedOldGeneration {
+            old: entry.old.take(),
+        };
+        debug_assert_eq!(pending.callable.identity.code_server, code_server);
+        entry.old = Some(OldGeneration::failed_on_load(
+            pending,
             attempt,
-            control: Arc::clone(&control),
-        });
+            Arc::clone(&control),
+        ));
         entry.saved_old_during_on_load_purge = Some(saved_old);
         entry.debug_assert_callable_pairing();
         Ok(CallablePurgeToken {
@@ -825,34 +816,24 @@ impl CodeServer {
             .modules
             .get_mut(&token.module)
             .ok_or(CallablePurgeTokenError::Stale)?;
-        let pending = entry
-            .callable_old
-            .take()
-            .ok_or(CallablePurgeTokenError::Stale)?;
-        match pending {
+        let mut old = entry.old.take().ok_or(CallablePurgeTokenError::Stale)?;
+        match old.callable {
             CallableOldGeneration::PurgePending {
                 record,
                 attempt,
                 control,
-            } if record.identity.generation == token.generation && attempt == token.attempt => {
-                if !Arc::ptr_eq(&control, &token.control) {
-                    entry.callable_old = Some(CallableOldGeneration::PurgePending {
-                        record,
-                        attempt,
-                        control,
-                    });
-                    return Err(CallablePurgeTokenError::Stale);
-                }
+            } if record.identity.generation == token.generation
+                && attempt == token.attempt
+                && Arc::ptr_eq(&control, &token.control) =>
+            {
                 control.resolve(CallablePurgeResolution::Aborted);
-                if let Some(saved_old) = entry.saved_old_during_on_load_purge.take() {
-                    entry.restore_failed_on_load_candidate(record, saved_old);
-                } else {
-                    entry.callable_old = Some(CallableOldGeneration::Old(record));
-                }
+                old.callable = CallableOldGeneration::Old(record);
+                entry.reopen_aborted_purge(old);
                 Ok(())
             }
             other => {
-                entry.callable_old = Some(other);
+                old.callable = other;
+                entry.old = Some(old);
                 Err(CallablePurgeTokenError::Stale)
             }
         }
@@ -872,7 +853,7 @@ impl CodeServer {
         let matches = self
             .modules
             .get(&token.module)
-            .and_then(|entry| entry.callable_old.as_ref())
+            .and_then(ModuleEntry::old_callable)
             .is_some_and(|old| match old {
                 CallableOldGeneration::PurgePending {
                     record,
@@ -937,11 +918,8 @@ impl CodeServer {
             .modules
             .get_mut(&token.module)
             .ok_or(CallablePurgeTokenError::Stale)?;
-        let old = entry
-            .callable_old
-            .take()
-            .ok_or(CallablePurgeTokenError::Stale)?;
-        match old {
+        let mut old = entry.old.take().ok_or(CallablePurgeTokenError::Stale)?;
+        match old.callable {
             CallableOldGeneration::PurgePending {
                 record,
                 attempt,
@@ -951,15 +929,17 @@ impl CodeServer {
                 && Arc::ptr_eq(&control, &token.control)
                 && control.claim_killing() =>
             {
-                entry.callable_old = Some(CallableOldGeneration::PurgeKilling {
+                old.callable = CallableOldGeneration::PurgeKilling {
                     record,
                     attempt,
                     control,
-                });
+                };
+                entry.old = Some(old);
                 Ok(())
             }
             other => {
-                entry.callable_old = Some(other);
+                old.callable = other;
+                entry.old = Some(old);
                 Err(CallablePurgeTokenError::Stale)
             }
         }
@@ -978,7 +958,7 @@ impl CodeServer {
         let matches = self
             .modules
             .get(&token.module)
-            .and_then(|entry| entry.callable_old.as_ref())
+            .and_then(ModuleEntry::old_callable)
             .is_some_and(|old| {
                 matches!(
                     old,
@@ -1009,7 +989,7 @@ impl CodeServer {
         let matches = self
             .modules
             .get(&token.module)
-            .and_then(|entry| entry.callable_old.as_ref())
+            .and_then(ModuleEntry::old_callable)
             .is_some_and(|old| {
                 matches!(
                     old,
@@ -1044,7 +1024,7 @@ impl CodeServer {
         let aborted_pending = self
             .modules
             .get(name)
-            .and_then(|entry| entry.callable_old.as_ref())
+            .and_then(ModuleEntry::old_callable)
             .is_some_and(|old| {
                 matches!(
                     old,
@@ -1057,28 +1037,25 @@ impl CodeServer {
                 .modules
                 .get_mut(name)
                 .expect("the observed aborted purge remains registered");
-            let old = entry
-                .callable_old
+            let mut old = entry
+                .old
                 .take()
                 .expect("the observed aborted purge retains old callable code");
             let CallableOldGeneration::PurgePending {
                 record, control, ..
-            } = old
+            } = old.callable
             else {
                 unreachable!("the observed aborted purge remains pending")
             };
-            if let Some(saved_old) = entry.saved_old_during_on_load_purge.take() {
-                entry.restore_failed_on_load_candidate(record, saved_old);
-            } else {
-                debug_assert_eq!(control.current(), Some(CallablePurgeResolution::Aborted));
-                entry.callable_old = Some(CallableOldGeneration::Old(record));
-            }
+            debug_assert_eq!(control.current(), Some(CallablePurgeResolution::Aborted));
+            old.callable = CallableOldGeneration::Old(record);
+            entry.reopen_aborted_purge(old);
         }
 
         let completed = self
             .modules
             .get(name)
-            .and_then(|entry| entry.callable_old.as_ref())
+            .and_then(ModuleEntry::old_callable)
             .is_some_and(|old| {
                 matches!(
                     old,
@@ -1119,39 +1096,11 @@ impl CodeServer {
 
     fn clear_old_generation(&mut self, name: &Atom, resolution: CallablePurgeResolution) {
         let remove_entry = self.modules.get_mut(name).is_some_and(|entry| {
-            entry.old = None;
-            entry.info_old = None;
-            entry.source_path_old = None;
-            if let Some(old) = entry.callable_old.take() {
-                match old {
-                    CallableOldGeneration::PurgePending { control, .. }
-                    | CallableOldGeneration::PurgeKilling { control, .. } => {
-                        control.resolve(resolution);
-                    }
-                    CallableOldGeneration::Old(_) => {}
-                }
+            if let Some(old) = entry.old.take() {
+                old.retire(resolution);
             }
-            if let Some(nif) = &mut entry.nif_old {
-                nif.unlink_resource_types();
-            }
-            entry.nif_old = None;
-            if entry.native_generation_old.is_none()
-                && let Some(record) = &entry.native_generation_record_old
-            {
-                record.abandon_prepared();
-            }
-            if let Some(seal) = entry.native_generation_old.take()
-                && seal
-                    .record
-                    .transition(CommittedGenerationLifecycle::Purging)
-            {
-                let _ = seal
-                    .record
-                    .transition(CommittedGenerationLifecycle::Retired);
-            }
-            entry.native_generation_record_old = None;
             if let Some(saved_old) = entry.saved_old_during_on_load_purge.take() {
-                entry.restore_old_lane(saved_old);
+                entry.old = saved_old.old;
             }
             entry.debug_assert_callable_pairing();
             !entry.has_generation()

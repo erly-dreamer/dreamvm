@@ -144,11 +144,11 @@ impl CodeServer {
                 entry.native_generation.as_ref().ok_or(Error::Unsealed)?,
             )
         } else if let Some(old) = entry
-            .callable_old
+            .old
             .as_ref()
-            .filter(|old| Arc::ptr_eq(old.record(), callable))
+            .filter(|old| Arc::ptr_eq(old.callable.record(), callable))
         {
-            match old {
+            match &old.callable {
                 CallableOldGeneration::Old(_) => {}
                 CallableOldGeneration::PurgePending { control, .. }
                 | CallableOldGeneration::PurgeKilling { control, .. } => {
@@ -157,19 +157,12 @@ impl CodeServer {
                     }
                 }
             }
-            if !entry
-                .old
-                .as_ref()
-                .is_some_and(|module| Arc::ptr_eq(module, &callable.module))
-            {
+            if !Arc::ptr_eq(&old.module, &callable.module) {
                 return Err(Error::ForeignGeneration);
             }
             (
                 ModuleGeneration::Old,
-                entry
-                    .native_generation_old
-                    .as_ref()
-                    .ok_or(Error::Unsealed)?,
+                old.native_generation.as_ref().ok_or(Error::Unsealed)?,
             )
         } else {
             return Err(Error::ForeignGeneration);
@@ -233,7 +226,10 @@ impl CodeServer {
             .expect("validated exact module remains installed");
         let seal = match generation {
             ModuleGeneration::Current => entry.native_generation.as_mut(),
-            ModuleGeneration::Old => entry.native_generation_old.as_mut(),
+            ModuleGeneration::Old => entry
+                .old
+                .as_mut()
+                .and_then(|old| old.native_generation.as_mut()),
         }
         .expect("validated exact seal remains installed");
         seal.binding_open_issued = true;

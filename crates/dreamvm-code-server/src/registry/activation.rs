@@ -716,8 +716,9 @@ impl CodeServer {
                 }
                 if entry.nif.as_ref().is_some_and(ModuleNifBinding::is_loading)
                     || entry
-                        .nif_old
+                        .old
                         .as_ref()
+                        .and_then(|old| old.nif.as_ref())
                         .is_some_and(ModuleNifBinding::is_loading)
                 {
                     failures.push(StageModuleError::NifLoadInFlight {
@@ -729,8 +730,9 @@ impl CodeServer {
                     .as_ref()
                     .is_some_and(|record| record.is_prepared())
                     || entry
-                        .native_generation_record_old
+                        .old
                         .as_ref()
+                        .and_then(|old| old.native_generation_record.as_ref())
                         .is_some_and(|record| record.is_prepared())
                 {
                     failures.push(StageModuleError::PublicationInFlight {
