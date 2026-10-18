@@ -88,6 +88,33 @@ pub(crate) struct OwnedReadHalf {
     pub(super) socket: Arc<SocketDescriptor>,
     pub(super) role: Arc<std::sync::Mutex<TcpRole>>,
 }
+impl OwnedReadHalf {
+    pub(crate) fn poll_current_input(
+        &mut self,
+        cx: &mut Context<'_>,
+        bytes: &mut [u8],
+    ) -> Poll<std::io::Result<crate::ClassicTcpInputEvent>> {
+        let role_guard = self.role.lock().expect("TCP role mutex poisoned");
+        let role = *role_guard;
+        // Keep the role guard through the synchronous descriptor callback.
+        // FDOPEN and input use the same role -> selection lock order.
+        self.socket.poll_selected_input(
+            cx,
+            matches!(role, TcpRole::Listening | TcpRole::Connected),
+            |descriptor| match role {
+                TcpRole::Listening => descriptor
+                    .accept()
+                    .map(|socket| crate::ClassicTcpInputEvent::Accepted(socket.into())),
+                TcpRole::Connected => {
+                    nix::sys::socket::recv(descriptor.0, bytes, nix::sys::socket::MsgFlags::empty())
+                        .map(crate::ClassicTcpInputEvent::Bytes)
+                        .map_err(|error| std::io::Error::from_raw_os_error(error as i32))
+                }
+                TcpRole::Open | TcpRole::Connecting => Err(std::io::ErrorKind::WouldBlock.into()),
+            },
+        )
+    }
+}
 impl AsyncRead for OwnedReadHalf {
     fn poll_read(
         self: Pin<&mut Self>,

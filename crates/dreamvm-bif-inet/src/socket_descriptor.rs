@@ -518,6 +518,7 @@ impl ClassicSocket {
         cx: &mut std::task::Context<'_>,
         write: bool,
         read_enabled: bool,
+        retain_ready: bool,
         mut operation: impl FnMut(Nonowning) -> io::Result<T>,
     ) -> std::task::Poll<io::Result<T>> {
         use std::task::Poll;
@@ -597,9 +598,23 @@ impl ClassicSocket {
                         };
                     }
                 }
-                result => return Poll::Ready(result),
+                result => {
+                    if retain_ready {
+                        state.read_wait = Some(wait);
+                    }
+                    return Poll::Ready(result);
+                }
             }
         }
+    }
+
+    pub(crate) fn poll_selected_input<T>(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        enabled: bool,
+        operation: impl FnMut(Nonowning) -> io::Result<T>,
+    ) -> std::task::Poll<io::Result<T>> {
+        self.poll_io(cx, false, enabled, true, operation)
     }
 
     // An already admitted stream reader can remain selected while FDOPEN
@@ -613,7 +628,7 @@ impl ClassicSocket {
         if bytes.is_empty() {
             return std::task::Poll::Ready(Ok(0));
         }
-        self.poll_io(cx, false, read_enabled, |descriptor| {
+        self.poll_io(cx, false, read_enabled, false, |descriptor| {
             nix::sys::socket::recv(descriptor.0, bytes, nix::sys::socket::MsgFlags::empty())
                 .map_err(|error| io::Error::from_raw_os_error(error as i32))
         })
@@ -650,7 +665,7 @@ impl ClassicSocket {
             target_os = "fuchsia"
         )))]
         let flags = nix::sys::socket::MsgFlags::empty();
-        self.poll_io(cx, true, true, |descriptor| {
+        self.poll_io(cx, true, true, false, |descriptor| {
             Self::send(descriptor, bytes, flags)
         })
     }

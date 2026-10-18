@@ -111,6 +111,10 @@ pub(super) fn normalized_terminal(
 }
 
 impl SocketInner {
+    pub(crate) fn preflight_current_input(&self) -> Result<(), std::io::Error> {
+        self.preflight_io(IoDirection::Read)
+    }
+
     // inet_drv's prebound close withdraws selection without changing the
     // connected descriptor state. Passive reads may end while its external
     // socket still admits writes; owned sockets retain exit_on_close policy.

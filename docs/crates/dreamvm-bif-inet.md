@@ -1433,6 +1433,11 @@ claims that the behavior is permanently out of scope.
   unregistered active intent or a registered delivery-row ID; registered
   mode remains owned by that row. OPEN/listener promotion and role-aware
   option/input completion consumers are not yet switched to that backing.
+  The current-role input lender retains the original read-half loan and
+  selected readiness across ready input, while leaving token selection,
+  deadlines and delivery in the original Port operation bank. Its first
+  descriptor attempt follows the original read-half handoff; preparation
+  alone does not admit input. The operation-bank consumer remains unfinished.
   Post-timeout old-event buffering and accounting remain a separate
   compatibility obligation. Open, listener and datagram replacement
   transitions remain incomplete,

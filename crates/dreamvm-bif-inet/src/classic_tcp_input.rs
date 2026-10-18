@@ -1,0 +1,271 @@
+//! Current-role input lent to the original classic Port operation bank.
+
+use crate::classic_port::{ClassicPortResource, ClassicResource};
+use crate::resource::{OwnedReadHalf, SocketInner};
+use crate::socket_descriptor::ClassicReadSelection;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::Ordering;
+use std::task::{Context, Poll};
+use tokio::sync::{OwnedMutexGuard, futures::OwnedNotified};
+
+type HalfLoan = Pin<Box<dyn Future<Output = OwnedMutexGuard<Option<OwnedReadHalf>>> + Send>>;
+type Notification = Pin<Box<OwnedNotified>>;
+
+enum InputHalf {
+    Acquiring {
+        loan: HalfLoan,
+        changed: Notification,
+    },
+    Waiting(Notification),
+    Borrowed(OwnedMutexGuard<Option<OwnedReadHalf>>),
+}
+
+impl InputHalf {
+    fn acquire(inner: &SocketInner) -> Self {
+        Self::Acquiring {
+            loan: Box::pin(inner.read_half.clone().lock_owned()),
+            changed: Box::pin(inner.read_handoff.clone().notified_owned()),
+        }
+    }
+}
+
+/// One host input event; token selection and framing stay with its caller.
+#[doc(hidden)]
+pub enum ClassicTcpInputEvent {
+    /// A newly owned accepted socket, not yet a child Port.
+    Accepted(socket2::Socket),
+    /// Initialized bytes in the retained input buffer, or zero for EOF.
+    Bytes(usize),
+    /// The current input operation failed or the original Port closed.
+    Error(std::io::Error),
+}
+
+/// The original read half and selected event remain behind this same lender.
+/// No callback, token, deadline or delivery mode is copied into it.
+#[doc(hidden)]
+pub struct ClassicTcpInput {
+    inner: SocketInner,
+    // Withdraw the selection before lending the actual half to another owner.
+    selection: Option<ClassicReadSelection>,
+    half: Option<InputHalf>,
+    stopped: Notification,
+    buffer: Vec<u8>,
+}
+
+impl ClassicTcpInput {
+    fn prepare(inner: SocketInner) -> Result<Self, ()> {
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(4096).map_err(|_| ())?;
+        buffer.resize(4096, 0);
+        let half = Some(InputHalf::acquire(&inner));
+        let stopped = Box::pin(inner.shutdown.clone().notified_owned());
+        Ok(Self {
+            inner,
+            selection: None,
+            half,
+            stopped,
+            buffer,
+        })
+    }
+
+    /// Poll the original read half once using its current descriptor role.
+    /// Retain this same lender after a ready event if input remains selected.
+    ///
+    /// # Panics
+    /// Panics if the original read-half loan is internally incomplete.
+    pub fn poll_input(&mut self, cx: &mut Context<'_>) -> Poll<ClassicTcpInputEvent> {
+        loop {
+            // Register before checking durable terminal state. A close between
+            // polls cannot strand a read-half handoff or a selected input wait.
+            let stopped = self.stopped.as_mut().poll(cx);
+            if let Err(error) = self.inner.preflight_current_input() {
+                return Poll::Ready(ClassicTcpInputEvent::Error(error));
+            }
+            if stopped.is_ready() {
+                self.stopped = Box::pin(self.inner.shutdown.clone().notified_owned());
+                continue;
+            }
+            break;
+        }
+        loop {
+            match self.half.take().expect("original read-half loan") {
+                InputHalf::Acquiring {
+                    mut loan,
+                    mut changed,
+                } => {
+                    let handed_off = changed.as_mut().poll(cx);
+                    match loan.as_mut().poll(cx) {
+                        Poll::Pending => {
+                            self.half = Some(InputHalf::Acquiring { loan, changed });
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(guard) if guard.is_some() => {
+                            self.half = Some(InputHalf::Borrowed(guard));
+                        }
+                        Poll::Ready(guard) => {
+                            drop(guard);
+                            self.half = Some(if handed_off.is_ready() {
+                                InputHalf::acquire(&self.inner)
+                            } else {
+                                InputHalf::Waiting(changed)
+                            });
+                        }
+                    }
+                }
+                InputHalf::Waiting(mut changed) => match changed.as_mut().poll(cx) {
+                    Poll::Pending => {
+                        self.half = Some(InputHalf::Waiting(changed));
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(()) => self.half = Some(InputHalf::acquire(&self.inner)),
+                },
+                InputHalf::Borrowed(mut guard) => {
+                    if self.selection.is_none() {
+                        self.selection = Some(self.inner.socket_fd.begin_receive());
+                    }
+                    let half = guard.as_mut().expect("qualified original read half");
+                    let result = half.poll_current_input(cx, &mut self.buffer);
+                    self.half = Some(InputHalf::Borrowed(guard));
+                    return result.map(|result| match result {
+                        Ok(event) => event,
+                        Err(error) => ClassicTcpInputEvent::Error(error),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Whether the original operation still awaits its first descriptor attempt.
+    #[must_use]
+    pub fn admission_pending(&self) -> bool {
+        self.selection.is_none() || self.inner.socket_fd.read_admission_pending()
+    }
+
+    /// Borrow only initialized bytes reported by this owner's last input.
+    ///
+    /// # Panics
+    /// Panics if `length` exceeds the retained input buffer.
+    #[must_use]
+    pub fn bytes(&self, length: usize) -> &[u8] {
+        &self.buffer[..length]
+    }
+}
+
+impl ClassicPortResource {
+    /// Lend one input source from this exact original TCP allocation.
+    /// Its bank must exclude a second input lender before construction.
+    ///
+    /// # Errors
+    /// Refuses allocation, closed backing or a non-TCP original resource.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "refusal leaves the original Port bank unchanged"
+    )]
+    pub fn prepare_current_tcp_input(&self) -> Result<ClassicTcpInput, ()> {
+        let ClassicResource::Connected(resource) = self.original_resource() else {
+            return Err(());
+        };
+        let inner = resource
+            .with_value(|state| state.clone_inner())
+            .map_err(|_| ())?;
+        if inner.closed.load(Ordering::Acquire) {
+            return Err(());
+        }
+        ClassicTcpInput::prepare(inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource::{AcceptedStream, SocketState, TcpRole};
+    use crate::socket_descriptor::{ClassicSocket, Nonowning};
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    async fn input(source: &mut ClassicTcpInput) -> ClassicTcpInputEvent {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            std::future::poll_fn(|cx| source.poll_input(cx)),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn original_selection_survives_role_change_and_ready_input() {
+        let old = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let destination = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let donor = std::net::TcpStream::connect(destination.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = destination.accept().unwrap();
+        let socket = ClassicSocket::new(old.as_raw_fd(), (1, 1)).unwrap();
+        let state = SocketState::new_with_role(
+            AcceptedStream::External(socket.clone()),
+            None,
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+            TcpRole::Listening,
+        )
+        .unwrap();
+        let inner = state.clone_inner();
+        let mut source = ClassicTcpInput::prepare(inner.clone()).unwrap();
+        assert!(source.admission_pending());
+        assert!(std::future::poll_fn(|cx| Poll::Ready(source.poll_input(cx).is_pending())).await);
+        assert!(!source.admission_pending());
+        {
+            let mut role = inner.role.lock().unwrap();
+            socket.replace(donor.as_raw_fd(), (1, 1)).unwrap();
+            *role = TcpRole::Connected;
+        }
+        let observation = tokio::io::unix::AsyncFd::with_interest(
+            Nonowning(donor.as_raw_fd()),
+            tokio::io::Interest::READABLE,
+        )
+        .unwrap();
+        peer.write_all(b"first").unwrap();
+        let mut readable = tokio::time::timeout(Duration::from_secs(3), observation.readable())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                std::future::poll_fn(|cx| source.poll_input(cx))
+            )
+            .await
+            .is_err()
+        );
+        let first_client = std::net::TcpStream::connect(old.local_addr().unwrap()).unwrap();
+        let ClassicTcpInputEvent::Bytes(length) = input(&mut source).await else {
+            panic!("old readiness must read the current connected descriptor");
+        };
+        assert_eq!(source.bytes(length), b"first");
+        // Drain the original listener's readiness without consuming donor data.
+        let (first_child, _) = old.accept().unwrap();
+        readable.clear_ready();
+        drop(readable);
+        peer.write_all(b"second").unwrap();
+        let _readable = tokio::time::timeout(Duration::from_secs(3), observation.readable())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                std::future::poll_fn(|cx| source.poll_input(cx))
+            )
+            .await
+            .is_err()
+        );
+        let second_client = std::net::TcpStream::connect(old.local_addr().unwrap()).unwrap();
+        let ClassicTcpInputEvent::Bytes(length) = input(&mut source).await else {
+            panic!("successful input must retain its original selected event");
+        };
+        assert_eq!(source.bytes(length), b"second");
+        drop(source);
+        drop((second_client, first_child, first_client));
+    }
+}
