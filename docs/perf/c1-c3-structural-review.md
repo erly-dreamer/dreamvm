@@ -587,7 +587,7 @@ paired values and review limits are in the [run record](runs/c1-c3-broader-runti
 Sources: [`ProcessImpl` semantic consumers](../../crates/dreamvm-interp/src/lib.rs)
 (`shared_selected_semantic_pair`, `release_completed_lexical_semantic_read`,
 running map consumers), [`storage.rs` semantic sources](../../crates/dreamvm-term/src/execution_word/region_set/storage.rs),
-the [GC holder-root refresh](../../crates/dreamvm-gc/src/heap.rs), and
+the [GC holder-root refresh](../../crates/dreamvm-gc/src/heap/collection.rs), and
 [scheduler settlement](../../crates/dreamvm-sched/src/run_loop/mod.rs). The
 codec boundary is implemented by
 [`term_to_binary.rs`](../../crates/dreamvm-bif-erlang/src/term_to_binary.rs),

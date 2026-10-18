@@ -635,6 +635,31 @@ roots from being mislabeled as running-process roots.
 Hibernate's measured span includes compaction to the minimum footprint, part
 of what `erlang:hibernate/3` does.
 
+## Where code lives
+
+`src/heap.rs` holds the `ProcessHeap` state, its accounting and constructors,
+`ProcessTermScope` (the struct), the owner-transfer carriers, and the
+fault-injection hooks the tests arm. The rest of `ProcessTermScope` and its
+result types live in children of `heap`, one per capability:
+
+- `heap/sizing.rs`: OTP's heap-size table, binary virtual-heap policy and
+  collection limits.
+- `heap/collection.rs`: root-inventory collection, root admission and the
+  post-collection refresh.
+- `heap/scope_build.rs`: term, cons, tuple, record and writable-binary builds.
+- `heap/scope_install.rs`: installing module literals, owned terms, cohorts and
+  fragments.
+- `heap/scope_detach.rs`: detaching owned terms, cohorts and exit fanouts.
+- `heap/scope_map.rs`: map update points, semantic pairs, snapshots and
+  portable hashing.
+- `heap/scope_read.rs`: term reads, projections, pins and provided
+  stacktraces.
+- `heap/owner_transfer.rs`: owner-transfer storage and restore validation for
+  resumable scope sessions.
+
+The `*_tests.rs` files beside them are the former inline test modules of
+`heap`; their module paths are unchanged.
+
 ## Dependencies and exclusions
 
 The only runtime dependency is `dreamvm-term` at layer 4. Higher layers own
