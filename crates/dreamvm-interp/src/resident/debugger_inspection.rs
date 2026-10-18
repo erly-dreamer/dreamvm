@@ -246,6 +246,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::Dispatch)?
             .dispatch_borrow();
+        if let Some(context) = &self.debugger_x_context
+            && context.ip == self.ip
+            && self
+                .dispatch_module
+                .as_ref()
+                .is_some_and(|owner| Arc::ptr_eq(&context.owner, &owner.record))
+        {
+            return Ok(context.live);
+        }
         let mut ip = self.ip;
         while let Some(instruction) = owner.module().instructions.get(ip) {
             match instruction {
@@ -257,9 +266,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 | Instruction::WaitTimeout { .. } => return Ok(0),
                 _ => break,
             }
-        }
-        if std::env::var_os("DREAM_DEBUGGER_STOP_DIAGNOSTIC").is_some() {
-            eprintln!("unreified debugger X context at {}:{} {:?}", owner.module().module_name(), self.ip, owner.module().instructions.get(self.ip));
         }
         // Other execution stops still require their original context-save
         // contract. Allocated bank length and consumed GC hints are not one.

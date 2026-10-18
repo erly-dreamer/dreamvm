@@ -4288,6 +4288,23 @@ impl PendingLoadBinaryPurge {
     }
 }
 
+/// The original stopped register prefix and its exact dispatch generation.
+/// This retains no register words and cannot admit execution.
+struct SavedDebuggerXContext {
+    owner: Arc<ExecutionModuleOwnerRecord>,
+    ip: usize,
+    live: usize,
+}
+
+impl SavedDebuggerXContext {
+    fn assert_detached_root_contract(&self) {
+        let Self { owner, ip, live } = self;
+        let _: &Arc<ExecutionModuleOwnerRecord> = owner;
+        let _: &usize = ip;
+        let _: &usize = live;
+    }
+}
+
 /// Per-process interpreter state, generic over the pool's scheduling policy.
 ///
 /// `ProcessImpl<P>` carries a `PhantomData<P>` so the monomorphized dispatcher
@@ -4342,6 +4359,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// A negative correction preserves already completed ordinary overshoot
     /// when virtual work restores the normalized exhausted-budget floor.
     virtual_reduction_adjustment: i64,
+    debugger_x_context: Option<SavedDebuggerXContext>,
     /// Instruction pointer: offset into `DreamModule::instructions`.
     pub ip: usize,
     /// Process identity.
@@ -5885,6 +5903,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             call_stack: _call_stack,
             fcalls: _fcalls,
             virtual_reduction_adjustment: _virtual_reduction_adjustment,
+            debugger_x_context: _debugger_x_context,
             ip: _ip,
             pid: _pid,
             exception: _exception,
@@ -6030,6 +6049,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             _policy,
         } = self;
         let _ = _policy;
+        if let Some(context) = _debugger_x_context {
+            context.assert_detached_root_contract();
+        }
         let _: &Option<dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement> =
             _pending_on_load_trace_retirement;
         let _: &Option<ResidentEtsClearRetirementOwner> = _pending_ets_clear_retirement;
@@ -6329,6 +6351,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             module_catch_stack: Vec::new(),
             fcalls: P::SLOT_BUDGET,
             virtual_reduction_adjustment: 0,
+            debugger_x_context: None,
             ip: 0,
             pid,
             exception: None,
@@ -9761,6 +9784,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.ip = ip;
                 self.process.fcalls = fcalls;
 
+                // Direct local calls already hold the exact arranged argument
+                // prefix. Return retains its actual result in X0. Capture only
+                // these qualified contexts at this original stop producer;
+                // other stop families need their own admission contract.
+                self.process.debugger_x_context = match instr {
+                    Instruction::Call { arity, .. } | Instruction::CallOnly { arity, .. } => {
+                        Some(SavedDebuggerXContext {
+                            owner: Arc::clone(&self.cur_module.owner().record),
+                            ip,
+                            live: *arity as usize,
+                        })
+                    }
+                    Instruction::Return => Some(SavedDebuggerXContext {
+                        owner: Arc::clone(&self.cur_module.owner().record),
+                        ip,
+                        live: 1,
+                    }),
+                    _ => None,
+                };
+
                 let receive_candidate_active = self.process.has_active_resident_receive_candidate();
 
                 if !receive_candidate_active && let Some(ctx) = self.proc_ctx.as_deref_mut() {
@@ -9783,6 +9826,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     deferred_saved_call_refresh,
                 )
             });
+            // The stopped view expires before the original register bank can
+            // change. A later park must publish its own exact context.
+            self.process.debugger_x_context = None;
             match self.dispatch_instr(
                 instr,
                 &module_arc,

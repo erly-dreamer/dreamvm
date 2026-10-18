@@ -1969,6 +1969,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         callback: impl FnOnce(NativeLocalCallLoan<'loan, 'heap, P>) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
         self.validate_native_local_call_entry(request)?;
+        self.debugger_x_context = None;
         Ok(callback(NativeLocalCallLoan {
             process: self,
             heap: scope,

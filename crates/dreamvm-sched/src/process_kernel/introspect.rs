@@ -561,9 +561,6 @@ pub(crate) fn prepare_selected_introspect_plan(
     use dreamvm_term::OwnedBinaryBytes;
 
     if parsed.debugger.is_some() {
-        if std::env::var_os("DREAM_DEBUGGER_STOP_DIAGNOSTIC").is_some() {
-            eprintln!("debugger target {:?}: status {:?}, beam plan {}", process.pid, process.status, execution.debugger_plan.is_some());
-        }
         return match execution.debugger_plan {
             Some(plan) => Ok(plan),
             None => prepare_selected_process_display_plan("running"),

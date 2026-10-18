@@ -2536,6 +2536,16 @@ before exposing those registers. Hibernate's visible `M,F,Args` context can be
 reconstructed from its original target generation and retained argument roots;
 it must not be replaced by the target's argument prefix alone.
 
+The suspended-inspection prototype retains a rootless saved-X context at
+qualified direct local-call and Return stops. The original dispatcher records
+the arranged argument prefix or X0 result with its exact retained dispatch
+owner and IP before its signal/yield boundary. Ordinary dispatch and accepted
+native entry invalidate that stopped view before register mutation; resident
+custody moves it with the original interpreter. This does not establish the
+remaining dynamic-call, trap, internal-instruction or native stop contracts.
+Those producers must retain their actual admitted context before the complete
+inspection surface can be qualified.
+
 Frame inspection retains the original catch Y operand beside its existing
 handler continuation. Its absolute slot follows from that operand and the
 saved Y watermark, including after logical trimming. Code coordinates name
