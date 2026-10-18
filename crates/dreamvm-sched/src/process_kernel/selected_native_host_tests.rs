@@ -153,6 +153,13 @@ fn selected_native_host_send_retries_then_reply_delivers_to_real_resident() {
         1,
         "publication retires one source"
     );
+    assert!(matches!(
+        kernel.drain_native_selected_resident_staging(
+            &target,
+            crate::process_kernel::ResidentStagedDrainIntent::Service,
+        ),
+        crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
+    ));
     let sent = kernel
         .take_selected_native_fiber_message(&target)
         .expect("the selected mailbox detaches")
@@ -177,6 +184,13 @@ fn selected_native_host_send_retries_then_reply_delivers_to_real_resident() {
         },
     });
     drive_host_source(&mut kernel);
+    assert!(matches!(
+        kernel.drain_native_selected_resident_staging(
+            &target,
+            crate::process_kernel::ResidentStagedDrainIntent::Service,
+        ),
+        crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
+    ));
     let reply = kernel
         .take_selected_native_fiber_message(&target)
         .expect("the reply mailbox detaches")
