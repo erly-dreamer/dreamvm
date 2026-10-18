@@ -116,7 +116,8 @@ persistent_term_cases() ->
 %% value validation keeps its argument-specific branch. The time_offset flag
 %% is recognized only with finalize, so other values select badopt too.
 erlang_cases() ->
-    [{decode_packet, [xyz, not_binary, not_list]},
+    [{append, [a, b]},
+     {decode_packet, [xyz, not_binary, not_list]},
      {decode_packet, [xyz, <<>>, []]},
      {decode_packet, [xyz, not_binary, [bad_option]]},
      {decode_packet, [-1, <<>>, []]},

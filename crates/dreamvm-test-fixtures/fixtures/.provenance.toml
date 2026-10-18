@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-18T03:26:40Z"
-git_commit       = "cb44ac5d6d339197dbc7d47a71386ec32029bec3"
+generated_at     = "2026-10-18T03:47:44Z"
+git_commit       = "6605021d7bcc8d617eeb918c755ffcdd3f6435e1"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -45,7 +45,7 @@ bs_test_tail2_fixture = "8a69891fbd16d351685607d37dd1318900d63826bc0dee19f3b6bad
 bs_u64_fastpath = "8fe0d2c2e151a9736a2b4d4a94b5a46d704351bd80a42865486b490131179060"
 c12_sup_gen_server_driver = "1a06f4d7029268717df80c3e52be1bc76191dcfe349d307aaaa57286553cedc8"
 cacerts_vm_isolation_probe = "7e697e588c2cc86df3f2511847ed1cc7b68a0fe718c234cdb8e717170d954c01"
-call_ext_append_probe = "1b43950e91dd65ccb9d4abc2e0d374bee56ebad1a43edfdb10261af5f2f3c581"
+call_ext_append_probe = "3acb35094c9c13139da62c00ebc9d362b645a5ac2cbbc4d7a011503c3876d1fb"
 callext_bif_loop = "9ea501ffd0f0ef98d4c1332f25fcdceae3388322e8c4469c72a7dca76d7dd715"
 canonical_map_sort_consumer = "633c0cd30f97ad58c81be9eb3de5195e7c6196719c58e24f3760a48fa3eb34ed"
 cfg_reload_cb = "1e702703f12277c61cedeba9cb760878b11cfb05ebece32c8065206afe97df6a"
@@ -108,7 +108,7 @@ dist_exit_link_drv = "7b8588d84db28ec8c5b525c322ff20b9c596b229cb48881746de597f11
 dist_monitor_failure_probe = "e23c69e0d43176dde13a39b2a2fbc27fdcb8dfa14353543ef5202251d1bbaa91"
 dist_signal_order = "6df2429b72a499de48b5a06f5dc23c5b2a5972cf5d1279ae3ca179bf0d62146a"
 dist_spawn_placement_probe = "56705ffdaeeff15fa5594628eca85a2f295d50b7222b95d27835e1053141ac90"
-dream_error_info_probe = "532331af25e47c6af93fd81f357cc671fdd81f1c9ac8ff868223e1e885bc4c3b"
+dream_error_info_probe = "1f050916e5c5cb445cb768955d551e2de3c6b9381955b533b50dbbfd435b65a0"
 dream_inet_socket_opts_probe = "b37e219d073abd302b8e463eb988039d97f77a8efc906026d6030c8fb1b89a80"
 dream_reduction_model_probe = "b412b9f6b33beecdbd96d325ac0d8090c7975af0378eb6c2026f6a58cdd77518"
 dream_socket_ip_structured_opts_probe = "2579499609b5843a2ee0638d0ef530d7026095b8d482e282016eb1d426eb0e73"

@@ -20,6 +20,8 @@ const EXPECTED_OTP: &str =
     "{[1,2,3,4],tail,[1,2|tail],{error,badarg,{erlang,'++',[[1|tail],[2]]}}}\n";
 const EXPECTED_IDENTITY_CASES_OTP: &str =
     "{not_a_list,1,2,31,32,8193,{error,badarg,{erlang,'++',[[1|tail],[]]}}}\n";
+const EXPECTED_NAMED_CASE_OTP: &str =
+    "{[1,2,3,4],tail,[1,2|tail],{error,badarg,{erlang,append,[[1|tail],[2]]}},8193}";
 
 fn atom(name: &str) -> Term {
     Term::Atom(Atom::from_utf8(name.as_bytes()).expect("fixture atoms are valid"))
@@ -37,12 +39,16 @@ fn improper_list(values: impl IntoIterator<Item = Term>, tail: Term) -> Term {
 }
 
 fn expected_term() -> Term {
+    Term::Tuple(append_results("++"))
+}
+
+fn append_results(function: &str) -> Vec<Term> {
     let tail = atom("tail");
     let improper_left = improper_list([Term::SmallInteger(1)], tail.clone());
     let frame_args = list([improper_left, list([Term::SmallInteger(2)])]);
-    let frame = Term::Tuple(vec![atom("erlang"), atom("++"), frame_args]);
+    let frame = Term::Tuple(vec![atom("erlang"), atom(function), frame_args]);
     let error = Term::Tuple(vec![atom("error"), atom("badarg"), frame]);
-    Term::Tuple(vec![
+    vec![
         list([
             Term::SmallInteger(1),
             Term::SmallInteger(2),
@@ -52,7 +58,14 @@ fn expected_term() -> Term {
         tail.clone(),
         improper_list([Term::SmallInteger(1), Term::SmallInteger(2)], tail),
         error,
-    ])
+    ]
+}
+
+fn expected_named_cases_term() -> Term {
+    let mut results = append_results("append");
+    results.push(Term::Integer(8_193));
+    let case = Term::Tuple(results);
+    Term::Tuple(vec![case.clone(), case.clone(), case])
 }
 
 fn expected_identity_cases_term() -> Term {
@@ -88,7 +101,7 @@ fn configured_scheduler() -> (
     (scheduler, owner)
 }
 
-fn run_pinned_otp() -> Option<String> {
+fn run_pinned_otp(entry: &str) -> Option<String> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
         .root()
@@ -99,7 +112,7 @@ fn run_pinned_otp() -> Option<String> {
     let fixture_stem = fixture.with_extension("");
     let eval = format!(
         "{{module,call_ext_append_probe}} = code:load_abs(\"{}\"), \
-         io:format(\"~0p~n\", [call_ext_append_probe:run()]), halt().",
+         io:format(\"~0p~n\", [call_ext_append_probe:{entry}()]), halt().",
         fixture_stem.display(),
     );
     let output = Command::new(erl)
@@ -110,33 +123,6 @@ fn run_pinned_otp() -> Option<String> {
     assert!(
         output.status.success(),
         "OTP append oracle failed: {}",
-        String::from_utf8_lossy(&output.stderr),
-    );
-    Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
-}
-
-fn run_pinned_otp_identity_cases() -> Option<String> {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
-        .ok()?
-        .root()
-        .to_path_buf();
-    let erl = otp.join("bin/erl");
-    erl.is_file().then_some(())?;
-    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
-    let fixture_stem = fixture.with_extension("");
-    let eval = format!(
-        "{{module,call_ext_append_probe}} = code:load_abs(\"{}\"), \
-         io:format(\"~0p~n\", [call_ext_append_probe:run_identity_cases()]), halt().",
-        fixture_stem.display(),
-    );
-    let output = Command::new(erl)
-        .args(["-noshell", "-eval"])
-        .arg(eval)
-        .output()
-        .expect("run pinned OTP append identity oracle");
-    assert!(
-        output.status.success(),
-        "OTP append identity oracle failed: {}",
         String::from_utf8_lossy(&output.stderr),
     );
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
@@ -254,7 +240,7 @@ fn selected_call_ext_append_matches_pinned_otp() {
                     .visit_consuming(&mut visitor)
                     .unwrap_or_else(|_| panic!("selected append result has the exact OTP shape"));
                 assert_eq!(visitor.0, expected_tokens(expected_term()));
-                let Some(otp) = run_pinned_otp() else {
+                let Some(otp) = run_pinned_otp("run") else {
                     eprintln!("pinned OTP unavailable; append oracle excluded precisely");
                     return;
                 };
@@ -288,7 +274,7 @@ fn selected_nil_rhs_append_cases_match_pinned_otp() {
                     .visit_consuming(&mut visitor)
                     .unwrap_or_else(|_| panic!("selected append boundary result has exact shape"));
                 assert_eq!(visitor.0, expected_tokens(expected_identity_cases_term()));
-                let Some(otp) = run_pinned_otp_identity_cases() else {
+                let Some(otp) = run_pinned_otp("run_identity_cases") else {
                     eprintln!("pinned OTP unavailable; append identity oracle excluded precisely");
                     return;
                 };
@@ -308,4 +294,39 @@ fn selected_nil_rhs_append_cases_match_pinned_otp() {
         }
     }
     panic!("selected append identity fixture exceeded its scheduler budget")
+}
+
+#[test]
+fn selected_named_append_routes_match_pinned_otp() {
+    let Some(otp) = run_pinned_otp("run_named_cases") else {
+        eprintln!("pinned OTP unavailable; named append oracle excluded precisely");
+        return;
+    };
+    assert_eq!(otp, format!("{{{0},{0},{0}}}\n", EXPECTED_NAMED_CASE_OTP));
+
+    let (mut scheduler, owner) = configured_scheduler();
+    let entry = spawn_function(&mut scheduler, owner, "run_named_cases");
+    for _ in 0..DRIVE_BUDGET {
+        match scheduler.run_one() {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
+                let mut visitor = TokenVisitor::default();
+                value
+                    .visit_consuming(&mut visitor)
+                    .unwrap_or_else(|_| panic!("named append result has exact shape"));
+                assert_eq!(visitor.0, expected_tokens(expected_named_cases_term()));
+                return;
+            }
+            RunResult::Exited(pid, reason, _) if pid == entry => {
+                panic!("named append fixture exited abnormally: {reason:?}")
+            }
+            RunResult::Exception(pid, error) if pid == entry => {
+                panic!("named append fixture raised outside its catcher: {error:?}")
+            }
+            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                panic!("node terminated while driving named append fixture")
+            }
+            _ => {}
+        }
+    }
+    panic!("named append fixture exceeded its scheduler budget")
 }

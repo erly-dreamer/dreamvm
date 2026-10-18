@@ -5,7 +5,9 @@
 %% The result pins a proper append, the empty-left identity, an improper-right
 %% result, and the exact BIF frame for an improper left operand.
 -module(call_ext_append_probe).
--export([run/0, run_identity_cases/0, append/2, append_tail/2]).
+-export([run/0, run_identity_cases/0, run_named_cases/0,
+         append/2, append_tail/2, named_append/2,
+         named_apply_fun/3, named_apply_mfa/4]).
 
 run() ->
     {
@@ -29,6 +31,42 @@ run_identity_cases() ->
         length(append(sequence(8193), [])),
         append_error([1 | tail], [])
     }.
+
+%% The named BIF shares the operator's value and error contract. Exported
+%% dynamic helpers retain real fun and variable-MFA invocation instructions.
+run_named_cases() ->
+    {named_cases(fun named_append/2),
+     named_cases(fun(Left, Right) ->
+                     named_apply_fun(fun erlang:append/2, Left, Right)
+                 end),
+     named_cases(fun(Left, Right) ->
+                     named_apply_mfa(erlang, append, Left, Right)
+                 end)}.
+
+named_cases(Fun) ->
+    {Fun([1, 2], [3, 4]),
+     Fun([], tail),
+     Fun([1, 2], tail),
+     named_error(Fun),
+     length(Fun(sequence(8193), []))}.
+
+named_error(Fun) ->
+    try Fun([1 | tail], [2]) of
+        Value -> {value, Value}
+    catch
+        error:Reason:Stack ->
+            {error, Reason, normalize_frame(hd(Stack))}
+    end.
+
+named_append(Left, Right) ->
+    Appended = erlang:append(Left, Right),
+    identity(Appended).
+
+named_apply_fun(Fun, Left, Right) ->
+    Fun(Left, Right).
+
+named_apply_mfa(Module, Function, Left, Right) ->
+    apply(Module, Function, [Left, Right]).
 
 append(Left, Right) ->
     Appended = Left ++ Right,
