@@ -855,6 +855,25 @@ fn classic_port_accept_and_receive_use_original_loaded_backend() {
 }
 
 #[test]
+fn classic_udp_receive_uses_original_loaded_backend() {
+    let stock = verdict(&run_descriptor_fixture("wrapper_udp_backend", false));
+    assert_eq!(
+        stock,
+        concat!(
+            "WRAPPER_UDP_BACKEND={",
+            "{{backend_recv2,true,2},{backend_recv,true,3,0}},",
+            "{{backend_recv2,true,4},{backend_recv,true,5,0}},",
+            "{{backend_recv2,true,6},{backend_recv,true,7,0}},",
+            "{undef,undef},{undef,undef},true}"
+        )
+    );
+    assert_eq!(
+        verdict(&run_descriptor_fixture("wrapper_udp_backend", true)),
+        stock
+    );
+}
+
+#[test]
 fn linked_prim_inet_setopts_settles_buffered_input_before_reply() {
     let stock = verdict(&run_descriptor_fixture("setopts_input", false));
     assert_eq!(

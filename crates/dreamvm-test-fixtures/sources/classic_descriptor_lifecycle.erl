@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, output_reply/0, output_command_trapped/0, output_command_killed/0, wrapper_backend/0, accept/2, recv/3, invoke_accept/3, invoke_recv/4]).
+-export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, output_reply/0, output_command_trapped/0, output_command_killed/0, wrapper_backend/0, wrapper_udp_backend/0, accept/2, recv/2, recv/3, invoke_accept/3, invoke_recv/4, invoke_recv2/3]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -387,9 +387,60 @@ wrapper_backend() ->
     ok=gen_tcp:close(L),
     io:format("WRAPPER_BACKEND=~0p~n",[{Direct,Fun,Dynamic,Missing,Absent}]).
 
+%% UDP Port receives select the actual backend before consuming any packet.
+wrapper_udp_backend() ->
+    {ok,S}=gen_udp:open(0,[binary,{active,false}]),{ok,P}=inet:port(S),
+    {ok,Sender}=gen_udp:open(0,[binary,{active,false}]),
+    Original=erlang:port_get_data(S),
+    ok=gen_udp:send(Sender,{127,0,0,1},P,<<"kept">>),
+    try
+        true=erlang:port_set_data(S,?MODULE),
+        Direct={gen_udp:recv(S,2),gen_udp:recv(S,3,0)},
+        {{backend_recv2,true,2},{backend_recv,true,3,0}}=Direct,
+        Recv2=fun gen_udp:recv/2,Recv3=fun gen_udp:recv/3,
+        Fun={invoke_recv2(Recv2,S,4),invoke_recv(Recv3,S,5,0)},
+        Dynamic={wrapper_apply(gen_udp,recv,[S,6]),
+                 wrapper_apply(gen_udp,recv,[S,7,0])},
+        true=erlang:port_set_data(S,classic_descriptor_missing_backend),
+        Missing={udp_missing_backend([S,8]),udp_missing_backend([S,9,0])},
+        true=erlang:port_set_data(S,Original),
+        Paths=code:get_path(),
+        code:unstick_mod(gen_udp),code:delete(gen_udp),code:purge(gen_udp),
+        true=code:set_path([]),
+        Absent=try
+            {udp_missing_wrapper([S,10]),udp_missing_wrapper([S,11,0])}
+        after
+            true=code:set_path(Paths)
+        end,
+        {ok,{{127,0,0,1},_,<<"kept">>}}=gen_udp:recv(S,0,3000),
+        io:format("WRAPPER_UDP_BACKEND=~0p~n",[{Direct,Fun,Dynamic,Missing,Absent,true}])
+    after
+        true=erlang:port_set_data(S,Original),
+        gen_udp:close(S),gen_udp:close(Sender)
+    end.
+
+udp_missing_backend(Arguments) ->
+    try wrapper_apply(gen_udp,recv,Arguments) of
+        Unexpected -> {unexpected_return,Unexpected}
+    catch
+        error:undef:Stack ->
+            [{classic_descriptor_missing_backend,recv,Arguments,[]}|_]=Stack,
+            undef
+    end.
+
+udp_missing_wrapper(Arguments) ->
+    try wrapper_apply(gen_udp,recv,Arguments) of
+        Unexpected -> {unexpected_return,Unexpected}
+    catch
+        error:undef:Stack ->
+            [{gen_udp,recv,Arguments,[]}|_]=Stack,
+            undef
+    end.
+
 %% Unknown exported parameters retain real call_fun instructions.
 invoke_accept(Fun,Socket,Timeout) -> Fun(Socket,Timeout).
 invoke_recv(Fun,Socket,Length,Timeout) -> Fun(Socket,Length,Timeout).
+invoke_recv2(Fun,Socket,Length) -> Fun(Socket,Length).
 
 wrapper_apply(Module,Function,Arguments) ->
     erlang:apply(Module,Function,Arguments).
@@ -413,6 +464,7 @@ missing_wrapper(Function,Arguments) ->
     end.
 
 accept(Socket,Timeout) -> {backend_accept,is_port(Socket),Timeout}.
+recv(Socket,Length) -> {backend_recv2,is_port(Socket),Length}.
 recv(Socket,Length,Timeout) -> {backend_recv,is_port(Socket),Length,Timeout}.
 
 %% An AF_UNIX donor keeps output blocked until its real peer reads. TCP ACKs
