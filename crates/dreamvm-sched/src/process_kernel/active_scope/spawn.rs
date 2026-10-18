@@ -1494,8 +1494,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         let parent_event_count = routes.len() * if linked { 2 } else { 1 };
         let child_route_count = child_routes.len();
-        let trace_module = module.clone();
-        let trace_function = function.clone();
         let source = {
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan = RootCountPlan::running(
@@ -1644,14 +1642,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             None
         };
         let atom_table = self.context.state.atom_table();
-        let module = atom_table
+        let module_index = atom_table
             .intern(module.as_str())
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-        let function = atom_table
+        let function_index = atom_table
             .intern(function.as_str())
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
         let mut intent = Some(dreamvm_process::SpawnIntent::resident_mfa(
-            module, function, arguments,
+            module_index,
+            function_index,
+            arguments,
         ));
         let (built, mut spawn_reply, mut spawn_label, retirement_incident) = self
             .build_selected_local_spawn_results(
@@ -1719,8 +1719,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &observer,
                 &child,
                 reference,
-                trace_module.clone(),
-                trace_function.clone(),
+                module.clone(),
+                function.clone(),
                 arity,
                 trace_arguments
                     .as_ref()
@@ -1754,8 +1754,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     dreamvm_process::ResidentCallTraceRecipe::spawn_event(
                         observer.clone(),
                         child.clone(),
-                        trace_module.clone(),
-                        trace_function.clone(),
+                        module.clone(),
+                        function.clone(),
                         trace_arguments
                             .as_ref()
                             .expect("a spawn route retains its authored arguments")
@@ -1773,8 +1773,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     dreamvm_process::ResidentCallTraceRecipe::spawned_event(
                         child.clone(),
                         observer.clone(),
-                        trace_module.clone(),
-                        trace_function.clone(),
+                        module.clone(),
+                        function.clone(),
                         trace_arguments
                             .as_ref()
                             .expect("a spawned route retains its authored arguments")
