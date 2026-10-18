@@ -13,8 +13,8 @@
 mod support;
 
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use dreamvm_test_toolchain::OtpInstallation;
 
@@ -22,41 +22,6 @@ const WALL: Duration = Duration::from_secs(30);
 const EXPECTED: &str = "{waiting,suspended,suspended,held,true,suspended,held,suspended,held,\
                         [one,{down,killed},two,{payload,[1,2,3,4,5],[a,{b,c}]}],\
                         normal,waiting,suspended,killed,false}";
-
-struct Run {
-    status: ExitStatus,
-    stdout: String,
-    stderr: String,
-    timed_out: bool,
-}
-
-fn run_bounded(mut command: Command) -> Run {
-    let started = Instant::now();
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn parked-receive suspension probe");
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll suspension probe") {
-            Some(_) => break,
-            None if started.elapsed() >= WALL => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(10)),
-        }
-    }
-    let output = child.wait_with_output().expect("collect suspension probe");
-    Run {
-        status: output.status,
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        timed_out,
-    }
-}
 
 fn compact_term(output: &str) -> String {
     output
@@ -102,7 +67,7 @@ fn dream_command(otp: &OtpInstallation, fixture: &Path, schedulers: &str, entry:
     command
 }
 
-fn assert_run(run: &Run, engine: &str, expected: &str) {
+fn assert_run(run: &support::Run, engine: &str, expected: &str) {
     assert!(
         !run.timed_out,
         "{engine} parked-receive suspension probe exceeded {WALL:?}\n\
@@ -132,11 +97,11 @@ fn parked_receive_suspend_matches_canonical_otp() {
     let fixture = dreamvm_test_fixtures::fixture_path("waiting_suspend");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
 
-    let oracle = run_bounded(otp_command(&otp, fixture_dir, "run", "1:1"));
+    let oracle = support::run_bounded(otp_command(&otp, fixture_dir, "run", "1:1"), WALL);
     assert_run(&oracle, "C BEAM", EXPECTED);
 
     for schedulers in ["1", "2"] {
-        let dream = run_bounded(dream_command(&otp, &fixture, schedulers, "run"));
+        let dream = support::run_bounded(dream_command(&otp, &fixture, schedulers, "run"), WALL);
         let engine = format!("DREAM with {schedulers} schedulers");
         assert_run(&dream, &engine, EXPECTED);
         assert_eq!(
@@ -155,10 +120,16 @@ fn suspended_recipient_timer_refs_match_canonical_otp() {
     let fixture = dreamvm_test_fixtures::fixture_path("waiting_suspend");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
     let expected = "{true,true,true,true,true,suspended,true,true,delivered,true,delivered}";
-    let oracle = run_bounded(otp_command(&otp, fixture_dir, "timer_refs_run", "1:1"));
+    let oracle = support::run_bounded(
+        otp_command(&otp, fixture_dir, "timer_refs_run", "1:1"),
+        WALL,
+    );
     assert_run(&oracle, "C BEAM timer refs", expected);
     for schedulers in ["1", "2"] {
-        let dream = run_bounded(dream_command(&otp, &fixture, schedulers, "timer_refs_run"));
+        let dream = support::run_bounded(
+            dream_command(&otp, &fixture, schedulers, "timer_refs_run"),
+            WALL,
+        );
         assert_run(
             &dream,
             &format!("DREAM timer refs with {schedulers} schedulers"),
@@ -176,15 +147,16 @@ fn suspended_receive_remaining_duration_matches_canonical_otp() {
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
     let expected =
         "{{held,suspended,continued,true,normal},{held,suspended,continued,true,normal}}";
-    let oracle = run_bounded(otp_command(&otp, fixture_dir, "remaining_timer_run", "1:1"));
+    let oracle = support::run_bounded(
+        otp_command(&otp, fixture_dir, "remaining_timer_run", "1:1"),
+        WALL,
+    );
     assert_run(&oracle, "C BEAM remaining receive", expected);
     for schedulers in ["1", "2"] {
-        let dream = run_bounded(dream_command(
-            &otp,
-            &fixture,
-            schedulers,
-            "remaining_timer_run",
-        ));
+        let dream = support::run_bounded(
+            dream_command(&otp, &fixture, schedulers, "remaining_timer_run"),
+            WALL,
+        );
         assert_run(
             &dream,
             &format!("DREAM remaining receive with {schedulers} schedulers"),
@@ -201,10 +173,16 @@ fn moved_recipient_timer_refs_match_canonical_otp() {
     let fixture = dreamvm_test_fixtures::fixture_path("waiting_suspend");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
     let expected = "{true,true,true,true,delivered,true,true}";
-    let oracle = run_bounded(otp_command(&otp, fixture_dir, "moved_timer_run", "2:2"));
+    let oracle = support::run_bounded(
+        otp_command(&otp, fixture_dir, "moved_timer_run", "2:2"),
+        WALL,
+    );
     assert_run(&oracle, "C BEAM moved recipient", expected);
     for schedulers in ["1", "2"] {
-        let dream = run_bounded(dream_command(&otp, &fixture, schedulers, "moved_timer_run"));
+        let dream = support::run_bounded(
+            dream_command(&otp, &fixture, schedulers, "moved_timer_run"),
+            WALL,
+        );
         assert_run(
             &dream,
             &format!("DREAM moved recipient with {schedulers} schedulers"),

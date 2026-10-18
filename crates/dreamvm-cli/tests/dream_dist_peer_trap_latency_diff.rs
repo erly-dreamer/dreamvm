@@ -14,8 +14,8 @@ mod support;
 
 use dreamvm_test_toolchain::{OtpInstallation, SpawnedEpmd};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 use support::{dream_bin, otp_root, scaled, tempfile, tool_bin, toolchain_path};
 
@@ -55,46 +55,7 @@ impl Drop for PeerGuard {
     }
 }
 
-struct Run {
-    status: ExitStatus,
-    stdout: String,
-    stderr: String,
-    elapsed: Duration,
-    timed_out: bool,
-}
-
-fn run_bounded(mut command: Command, wall: Duration) -> Run {
-    let started = Instant::now();
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded quiet-peer probe");
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll bounded quiet-peer probe") {
-            Some(_) => break,
-            None if started.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(25)),
-        }
-    }
-    let output = child
-        .wait_with_output()
-        .expect("collect bounded quiet-peer probe");
-    Run {
-        status: output.status,
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        elapsed: started.elapsed(),
-        timed_out,
-    }
-}
-
-fn assert_completed(label: &str, run: &Run) {
+fn assert_completed(label: &str, run: &support::Run) {
     assert!(
         !run.timed_out,
         "{label} exceeded its wall bound after {:?}:\nstdout:\n{}\nstderr:\n{}",
@@ -142,7 +103,7 @@ fn lookup(rows: &[Sample], phase: &str, row: &str) -> f64 {
         .unwrap_or_else(|| panic!("missing {phase}/{row} timing row: {rows:#?}"))
 }
 
-fn assert_no_quiet_peer_park(label: &str, run: &Run) -> Vec<(String, f64)> {
+fn assert_no_quiet_peer_park(label: &str, run: &support::Run) -> Vec<(String, f64)> {
     assert_completed(label, run);
     let rows = samples(&run.stdout);
     assert_eq!(
@@ -259,7 +220,7 @@ fn quiet_peer_does_not_park_traps_or_receive_timers() {
             "-eval",
             &probe_eval("quietref", peer_short_name, cookie, &probe_file),
         ]);
-    let oracle = run_bounded(oracle, Duration::from_secs(30));
+    let oracle = support::run_bounded(oracle, Duration::from_secs(30));
     let oracle_deltas = assert_no_quiet_peer_park("pinned OTP 29.0.5", &oracle);
 
     let mut dream = Command::new(dream_bin());
@@ -277,7 +238,7 @@ fn quiet_peer_does_not_park_traps_or_receive_timers() {
             "-eval",
             &probe_eval("quietdream", peer_short_name, cookie, &probe_file),
         ]);
-    let dream = run_bounded(dream, scaled(Duration::from_secs(12)));
+    let dream = support::run_bounded(dream, scaled(Duration::from_secs(12)));
     let dream_deltas = assert_no_quiet_peer_park("DREAM", &dream);
 
     eprintln!("quiet-peer added latency (us): OTP {oracle_deltas:?}; DREAM {dream_deltas:?}");

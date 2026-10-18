@@ -15,8 +15,8 @@
 mod support;
 
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use dreamvm_test_toolchain::{OtpInstallation, SpawnedEpmd};
 
@@ -32,41 +32,6 @@ const MONITOR_EXPECTED: &str = "[{monitor_noproc,true},\
 {node_alive,true},{net_kernel_alive,true},{file_server_alive,true},\
 {file_server_roundtrip,true},{kernel_sup_alive,true},\
 {application_controller_alive,true}]";
-
-struct Run {
-    status: ExitStatus,
-    stdout: String,
-    stderr: String,
-    timed_out: bool,
-}
-
-fn run_bounded(mut command: Command) -> Run {
-    let started = Instant::now();
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn self-node parity probe");
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll self-node parity probe") {
-            Some(_) => break,
-            None if started.elapsed() >= WALL => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(10)),
-        }
-    }
-    let output = child.wait_with_output().expect("collect self-node probe");
-    Run {
-        status: output.status,
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        timed_out,
-    }
-}
 
 fn compact_term(output: &str) -> String {
     output
@@ -115,7 +80,7 @@ fn dream_command(
     command
 }
 
-fn assert_run(run: &Run, engine: &str, function: &str, expected: &str) {
+fn assert_run(run: &support::Run, engine: &str, function: &str, expected: &str) {
     assert!(
         !run.timed_out,
         "{engine} self_node_routing:{function}/0 exceeded {WALL:?}\n\
@@ -146,22 +111,16 @@ fn assert_case(function: &str, expected: &str, otp_name: &str, dream_name: &str)
     let fixture = dreamvm_test_fixtures::fixture_path("self_node_routing");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
 
-    let oracle = run_bounded(otp_command(
-        &otp,
-        epmd_port,
-        fixture_dir,
-        otp_name,
-        function,
-    ));
+    let oracle = support::run_bounded(
+        otp_command(&otp, epmd_port, fixture_dir, otp_name, function),
+        WALL,
+    );
     assert_run(&oracle, "C BEAM", function, expected);
 
-    let dream = run_bounded(dream_command(
-        &otp,
-        epmd_port,
-        fixture_dir,
-        dream_name,
-        function,
-    ));
+    let dream = support::run_bounded(
+        dream_command(&otp, epmd_port, fixture_dir, dream_name, function),
+        WALL,
+    );
     assert_run(&dream, "DREAM", function, expected);
     assert_eq!(
         compact_term(&dream.stdout),

@@ -48,8 +48,8 @@ mod support;
 use support::{executable_tempfile, otp_root};
 
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 /// Generous next to the ~10s the probe needs on either engine, and far under
 /// nextest's slow-timeout, so a parked receive reports as a test failure naming
@@ -175,43 +175,6 @@ wait_first_receiver(P, N) ->
     end.
 "#;
 
-struct Run {
-    text: String,
-    timed_out: bool,
-    elapsed: Duration,
-}
-
-fn run_bounded(mut command: Command) -> Run {
-    let started = Instant::now();
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn probe");
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll probe") {
-            Some(_) => break,
-            None if started.elapsed() >= WALL => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(100)),
-        }
-    }
-    let out = child.wait_with_output().expect("collect probe");
-    Run {
-        text: format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ),
-        timed_out,
-        elapsed: started.elapsed(),
-    }
-}
-
 /// Keep only the compared verdict lines, matched by leading tag so no logging
 /// line can be mistaken for one.
 fn verdicts(text: &str) -> String {
@@ -259,17 +222,18 @@ fn closing_a_tcp_socket_ends_its_receives_like_otp() {
     // Bound to a local: a `TempFile` deletes its path when it drops.
     let script = executable_tempfile("tcp-close-recv-probe", ".escript", PROBE_SRC);
 
-    let oracle = run_bounded(escript_command(&script, false, &otp_root));
+    let oracle = support::run_bounded(escript_command(&script, false, &otp_root), WALL);
     assert!(
         !oracle.timed_out,
         "the OTP oracle must not hang (took {:?}):\n{}",
-        oracle.elapsed, oracle.text
+        oracle.elapsed,
+        oracle.combined()
     );
 
     // State the oracle's claim explicitly. Without this, a future OTP that
     // stopped answering `closed` would leave the comparison below passing while
     // silently testing something else.
-    let oracle_verdicts = verdicts(&oracle.text);
+    let oracle_verdicts = verdicts(&oracle.combined());
     for tag in TAGS {
         let expected = format!("{tag} -> {{error,closed}}");
         assert!(
@@ -278,34 +242,35 @@ fn closing_a_tcp_socket_ends_its_receives_like_otp() {
         );
     }
 
-    let dream = run_bounded(escript_command(&script, true, &otp_root));
+    let dream = support::run_bounded(escript_command(&script, true, &otp_root), WALL);
     assert!(
         !dream.timed_out,
         "DREAM hung closing a connected TCP socket (ran {:?} before the {WALL:?} \
          bound). Output so far:\n{}",
-        dream.elapsed, dream.text
+        dream.elapsed,
+        dream.combined()
     );
     assert_eq!(
-        verdicts(&dream.text),
+        verdicts(&dream.combined()),
         oracle_verdicts,
         "a closed TCP socket must answer a parked receive exactly as OTP's does\n\
          === DREAM ===\n{}\n=== ORACLE ===\n{}",
-        dream.text,
-        oracle.text
+        dream.combined(),
+        oracle.combined()
     );
 
     let expected = "{{error,closed},{error,ealready}}";
     assert_eq!(
-        verdict(&oracle.text, TWO_RECVS_TAG),
+        verdict(&oracle.combined(), TWO_RECVS_TAG),
         expected,
         "{}",
-        oracle.text
+        oracle.combined()
     );
     assert_eq!(
-        verdict(&dream.text, TWO_RECVS_TAG),
+        verdict(&dream.combined(), TWO_RECVS_TAG),
         expected,
         "DREAM: {}\nOTP: {}",
-        dream.text,
-        oracle.text
+        dream.combined(),
+        oracle.combined()
     );
 }

@@ -13,46 +13,12 @@
 mod support;
 
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use dreamvm_test_toolchain::OtpInstallation;
 
 const WALL: Duration = Duration::from_secs(20);
-
-struct Run {
-    status: ExitStatus,
-    output: String,
-    timed_out: bool,
-}
-
-fn run_bounded(mut command: Command) -> Run {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().expect("spawn os:cmd probe");
-    let deadline = Instant::now() + WALL;
-    let timed_out = loop {
-        match child.try_wait().expect("poll os:cmd probe") {
-            Some(_) => break false,
-            None if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            None => {
-                let _ = child.kill();
-                break true;
-            }
-        }
-    };
-    let output = child.wait_with_output().expect("collect os:cmd probe");
-    Run {
-        status: output.status,
-        output: format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ),
-        timed_out,
-    }
-}
 
 fn otp_command(
     otp: &OtpInstallation,
@@ -90,20 +56,24 @@ fn dream_command(
     command
 }
 
-fn require_complete(label: &str, run: &Run, rows: usize) -> Vec<String> {
-    assert!(!run.timed_out, "{label} exceeded {WALL:?}:\n{}", run.output);
+fn require_complete(label: &str, run: &support::Run, rows: usize) -> Vec<String> {
+    assert!(
+        !run.timed_out,
+        "{label} exceeded {WALL:?}:\n{}",
+        run.combined()
+    );
     assert!(
         run.status.success(),
         "{label} failed with {}:\n{}",
         run.status,
-        run.output
+        run.combined()
     );
-    let result = support::result_lines(&run.output);
+    let result = support::result_lines(&run.combined());
     assert_eq!(
         result.len(),
         rows,
         "{label} produced an incomplete transcript:\n{}",
-        run.output
+        run.combined()
     );
     result
 }
@@ -116,14 +86,15 @@ fn os_cmd_framing_and_status_match_otp() {
     let fixture = dreamvm_test_fixtures::fixture_path("os_cmd_trap_parity");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
     let directory = support::tempdir("os-cmd-surface");
-    let otp_run = run_bounded(otp_command(&otp, fixture_dir, "surface", &directory));
+    let otp_run = support::run_bounded(otp_command(&otp, fixture_dir, "surface", &directory), WALL);
     let expected = require_complete("OTP os:cmd surface", &otp_run, 25);
-    let dream_run = run_bounded(dream_command(&otp, &fixture, "surface", &directory));
+    let dream_run =
+        support::run_bounded(dream_command(&otp, &fixture, "surface", &directory), WALL);
     let actual = require_complete("DREAM os:cmd surface", &dream_run, 25);
     support::assert_result_lines_match(
         &actual,
         &expected,
-        &dream_run.output,
+        &dream_run.combined(),
         "os:cmd framed surface",
     );
 }
@@ -137,14 +108,20 @@ fn os_cmd_wait_and_caller_lifecycle_match_otp() {
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
     let otp_directory = support::tempdir("otp-os-cmd-lifecycle");
     let dream_directory = support::tempdir("dream-os-cmd-lifecycle");
-    let otp_run = run_bounded(otp_command(&otp, fixture_dir, "lifecycle", &otp_directory));
+    let otp_run = support::run_bounded(
+        otp_command(&otp, fixture_dir, "lifecycle", &otp_directory),
+        WALL,
+    );
     let expected = require_complete("OTP os:cmd lifecycle", &otp_run, 6);
-    let dream_run = run_bounded(dream_command(&otp, &fixture, "lifecycle", &dream_directory));
+    let dream_run = support::run_bounded(
+        dream_command(&otp, &fixture, "lifecycle", &dream_directory),
+        WALL,
+    );
     let actual = require_complete("DREAM os:cmd lifecycle", &dream_run, 6);
     support::assert_result_lines_match(
         &actual,
         &expected,
-        &dream_run.output,
+        &dream_run.combined(),
         "os:cmd caller lifecycle",
     );
 }

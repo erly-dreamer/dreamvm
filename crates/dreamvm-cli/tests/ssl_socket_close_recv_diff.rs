@@ -27,8 +27,8 @@ mod support;
 use support::{TempFile, executable_tempfile, otp_root, tempfile};
 
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
 
@@ -278,43 +278,6 @@ fn mint_self_signed() -> (TempFile, TempFile) {
     )
 }
 
-struct Run {
-    text: String,
-    timed_out: bool,
-    elapsed: Duration,
-}
-
-fn run_bounded(mut command: Command) -> Run {
-    let started = Instant::now();
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn probe");
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll probe") {
-            Some(_) => break,
-            None if started.elapsed() >= WALL => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(100)),
-        }
-    }
-    let out = child.wait_with_output().expect("collect probe");
-    Run {
-        text: format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ),
-        timed_out,
-        elapsed: started.elapsed(),
-    }
-}
-
 /// Keep only this shape's verdict lines, matched by leading tag so no compiler
 /// or logging line can be mistaken for one.
 fn verdicts(text: &str, shape: &Shape) -> String {
@@ -366,16 +329,19 @@ fn closing_a_tls_socket_ends_its_receives_like_otp() {
     let script = executable_tempfile("ssl-socket-close-probe", ".escript", PROBE_SRC);
 
     for shape in SHAPES {
-        let oracle = run_bounded(escript_command(
-            &script, false, &otp_root, &cert, &key, shape.name,
-        ));
+        let oracle = support::run_bounded(
+            escript_command(&script, false, &otp_root, &cert, &key, shape.name),
+            WALL,
+        );
         assert!(
             !oracle.timed_out,
             "the OTP oracle must not hang on `{}` (took {:?}):\n{}",
-            shape.name, oracle.elapsed, oracle.text
+            shape.name,
+            oracle.elapsed,
+            oracle.combined()
         );
 
-        let oracle_verdicts = verdicts(&oracle.text, shape);
+        let oracle_verdicts = verdicts(&oracle.combined(), shape);
         let expected = shape
             .verdicts
             .iter()
@@ -383,27 +349,32 @@ fn closing_a_tls_socket_ends_its_receives_like_otp() {
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(
-            oracle_verdicts, expected,
+            oracle_verdicts,
+            expected,
             "OTP oracle drifted on `{}`\nOTP said:\n{}",
-            shape.name, oracle.text
+            shape.name,
+            oracle.combined()
         );
 
-        let dream = run_bounded(escript_command(
-            &script, true, &otp_root, &cert, &key, shape.name,
-        ));
+        let dream = support::run_bounded(
+            escript_command(&script, true, &otp_root, &cert, &key, shape.name),
+            WALL,
+        );
         assert!(
             !dream.timed_out,
             "DREAM hung on `{}` (ran {:?} before the {WALL:?} bound). Output so far:\n{}",
-            shape.name, dream.elapsed, dream.text
+            shape.name,
+            dream.elapsed,
+            dream.combined()
         );
         assert_eq!(
-            verdicts(&dream.text, shape),
+            verdicts(&dream.combined(), shape),
             oracle_verdicts,
             "a closed TLS socket must answer a parked receive exactly as OTP's does (`{}`)\n\
              === DREAM ===\n{}\n=== ORACLE ===\n{}",
             shape.name,
-            dream.text,
-            oracle.text
+            dream.combined(),
+            oracle.combined()
         );
     }
 }

@@ -41,8 +41,8 @@ mod support;
 use support::{otp_root, tempdir};
 
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 /// The retry loops are infinite, so an unbounded run would trade a named
 /// failure for a stuck CI job. Generous next to the <1s each probe needs on
@@ -124,43 +124,6 @@ pid_status(N) ->
     end.
 "#;
 
-struct Run {
-    text: String,
-    timed_out: bool,
-    elapsed: Duration,
-}
-
-fn run_bounded(mut command: Command) -> Run {
-    let started = Instant::now();
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn probe");
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll probe") {
-            Some(_) => break,
-            None if started.elapsed() >= WALL => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(100)),
-        }
-    }
-    let out = child.wait_with_output().expect("collect probe");
-    Run {
-        text: format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ),
-        timed_out,
-        elapsed: started.elapsed(),
-    }
-}
-
 /// Keep only the probe's verdict lines. C BEAM logs a warning report when
 /// internal state is enabled; that banner is not part of the comparison.
 fn verdicts(text: &str) -> String {
@@ -192,7 +155,7 @@ impl Probe {
         Some(Self { otp_root, dir })
     }
 
-    fn run(&self, binary: PathBuf, dream: bool, entry: &str) -> Run {
+    fn run(&self, binary: PathBuf, dream: bool, entry: &str) -> support::Run {
         let mut command = Command::new(binary);
         if dream {
             command.arg("erl");
@@ -204,26 +167,28 @@ impl Probe {
             .env("DREAM_OTP_ROOT", &self.otp_root)
             .env("DREAM_LOG", "off")
             .env("RUST_LOG", "off");
-        run_bounded(command)
+        support::run_bounded(command, WALL)
     }
 
-    fn oracle(&self, entry: &str) -> Run {
+    fn oracle(&self, entry: &str) -> support::Run {
         let run = self.run(self.otp_root.join("bin").join("erl"), false, entry);
         assert!(
             !run.timed_out,
             "the OTP oracle must not hang on {entry} (took {:?}):\n{}",
-            run.elapsed, run.text
+            run.elapsed,
+            run.combined()
         );
         run
     }
 
-    fn dream(&self, entry: &str) -> Run {
+    fn dream(&self, entry: &str) -> support::Run {
         let run = self.run(support::dream_bin(), true, entry);
         assert!(
             !run.timed_out,
             "DREAM hung on {entry} -- the `undef` retry loop is back (ran {:?} \
              before the {WALL:?} bound). Output so far:\n{}",
-            run.elapsed, run.text
+            run.elapsed,
+            run.combined()
         );
         run
     }
@@ -238,7 +203,7 @@ fn dream_config_function_branches_match_otp() {
         return;
     };
     let oracle = probe.oracle("config_funs");
-    let oracle_verdicts = verdicts(&oracle.text);
+    let oracle_verdicts = verdicts(&oracle.combined());
 
     // State the oracle's claim explicitly. An OTP built WITH
     // `ETS_DBG_FORCE_TRAP` would answer `ok`, and the comparison below would
@@ -250,12 +215,12 @@ fn dream_config_function_branches_match_otp() {
 
     let dream = probe.dream("config_funs");
     assert_eq!(
-        verdicts(&dream.text),
+        verdicts(&dream.combined()),
         oracle_verdicts,
         "DREAM must take the same branch a released C BEAM takes; an `undef` \
          here auto-skips all of ets_SUITE\n=== DREAM ===\n{}\n=== ORACLE ===\n{}",
-        dream.text,
-        oracle.text
+        dream.combined(),
+        oracle.combined()
     );
 }
 
@@ -269,20 +234,20 @@ fn dream_wait_key_answers_badarg_rather_than_looping() {
     };
     let oracle = probe.oracle("wait_dealloc");
     assert!(
-        verdicts(&oracle.text).contains("wait_dealloc -> waited"),
+        verdicts(&oracle.combined()).contains("wait_dealloc -> waited"),
         "the pinned OTP must support the `wait` internal state; it said:\n{}",
-        oracle.text
+        oracle.combined()
     );
 
     let dream = probe.dream("wait_dealloc");
     assert!(
-        verdicts(&dream.text).contains("wait_dealloc -> slept"),
+        verdicts(&dream.combined()).contains("wait_dealloc -> slept"),
         "an unsupported `wait` must be badarg -- the suite's documented \
          \"this emulator does not have the wait internal state\" path -- not \
          an `undef` the caller retries forever;\n=== DREAM ===\n{}\n\
          === ORACLE ===\n{}",
-        dream.text,
-        oracle.text
+        dream.combined(),
+        oracle.combined()
     );
 }
 
@@ -295,17 +260,17 @@ fn dream_unknown_get_internal_state_key_answers_badarg_rather_than_looping() {
     };
     let oracle = probe.oracle("pid_status");
     assert!(
-        verdicts(&oracle.text).contains("pid_status -> {status,"),
+        verdicts(&oracle.combined()).contains("pid_status -> {status,"),
         "the pinned OTP must support `{{process_status, Pid}}`; it said:\n{}",
-        oracle.text
+        oracle.combined()
     );
 
     let dream = probe.dream("pid_status");
     assert!(
-        verdicts(&dream.text).contains("pid_status -> unavailable"),
+        verdicts(&dream.combined()).contains("pid_status -> unavailable"),
         "an unknown get_internal_state key must be badarg, not an `undef` the \
          caller retries forever;\n=== DREAM ===\n{}\n=== ORACLE ===\n{}",
-        dream.text,
-        oracle.text
+        dream.combined(),
+        oracle.combined()
     );
 }

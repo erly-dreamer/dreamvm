@@ -44,8 +44,8 @@ mod support;
 use support::{executable_tempfile, otp_root};
 
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 /// Generous next to the ~15s the probe needs on either engine, and far under
 /// nextest's slow-timeout, so a parked receive reports as a test failure naming
@@ -223,43 +223,6 @@ sctp_owner_close_wakes_recv() ->
     io:format("sctp_owner_close_wakes_recv -> ~p~n", [R]).
 "#;
 
-struct Run {
-    text: String,
-    timed_out: bool,
-    elapsed: Duration,
-}
-
-fn run_bounded(mut command: Command, wall: Duration) -> Run {
-    let started = Instant::now();
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn probe");
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll probe") {
-            Some(_) => break,
-            None if started.elapsed() >= wall => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(100)),
-        }
-    }
-    let out = child.wait_with_output().expect("collect probe");
-    Run {
-        text: format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ),
-        timed_out,
-        elapsed: started.elapsed(),
-    }
-}
-
 /// Keep only the compared verdict lines, matched by leading tag so no compiler
 /// or logging line can be mistaken for one.
 fn verdicts(text: &str, tags: &[&str]) -> String {
@@ -316,11 +279,12 @@ fn closing_a_datagram_socket_ends_its_receives_like_otp() {
     // Bound to a local: a `TempFile` deletes its path when it drops.
     let script = executable_tempfile("udp-sctp-close-recv-probe", ".escript", PROBE_SRC);
 
-    let oracle = run_bounded(escript_command(&script, false, &otp_root), WALL);
+    let oracle = support::run_bounded(escript_command(&script, false, &otp_root), WALL);
     assert!(
         !oracle.timed_out,
         "the OTP oracle must not hang (took {:?}):\n{}",
-        oracle.elapsed, oracle.text
+        oracle.elapsed,
+        oracle.combined()
     );
 
     // Which shapes this oracle can actually speak to. Missing SCTP verdicts are
@@ -328,7 +292,10 @@ fn closing_a_datagram_socket_ends_its_receives_like_otp() {
     // not of DREAM, so they narrow the comparison instead of failing it. The
     // five UDP shapes are the bulk of this probe and stay compared either way.
     let mut compared: Vec<&str> = UDP_TAGS.to_vec();
-    if SCTP_TAGS.iter().all(|tag| has_verdict(&oracle.text, tag)) {
+    if SCTP_TAGS
+        .iter()
+        .all(|tag| has_verdict(&oracle.combined(), tag))
+    {
         compared.extend_from_slice(&SCTP_TAGS);
     } else {
         eprintln!(
@@ -345,7 +312,7 @@ fn closing_a_datagram_socket_ends_its_receives_like_otp() {
     // State the oracle's claim explicitly. Without this, a future OTP that
     // stopped answering `closed` would leave the comparison below passing while
     // silently testing something else.
-    let oracle_verdicts = verdicts(&oracle.text, &compared);
+    let oracle_verdicts = verdicts(&oracle.combined(), &compared);
     for tag in &compared {
         let expected = format!("{tag} -> {{error,closed}}");
         assert!(
@@ -354,36 +321,37 @@ fn closing_a_datagram_socket_ends_its_receives_like_otp() {
         );
     }
 
-    let dream = run_bounded(escript_command(&script, true, &otp_root), WALL);
+    let dream = support::run_bounded(escript_command(&script, true, &otp_root), WALL);
     assert!(
         !dream.timed_out,
         "DREAM hung closing a datagram socket (ran {:?} before the {WALL:?} bound). \
          Output so far:\n{}",
-        dream.elapsed, dream.text
+        dream.elapsed,
+        dream.combined()
     );
     assert_eq!(
-        verdicts(&dream.text, &compared),
+        verdicts(&dream.combined(), &compared),
         oracle_verdicts,
         "a closed datagram socket must answer a parked receive exactly as OTP's does\n\
          === DREAM ===\n{}\n=== ORACLE ===\n{}",
-        dream.text,
-        oracle.text
+        dream.combined(),
+        oracle.combined()
     );
 
     // Both answers belong to the same original descriptor operation boundary.
     let expected = "{{error,closed},{error,ealready}}";
     assert_eq!(
-        verdict(&oracle.text, TWO_RECVS_TAG),
+        verdict(&oracle.combined(), TWO_RECVS_TAG),
         expected,
         "{}",
-        oracle.text
+        oracle.combined()
     );
     assert_eq!(
-        verdict(&dream.text, TWO_RECVS_TAG),
+        verdict(&dream.combined(), TWO_RECVS_TAG),
         expected,
         "DREAM: {}\nOTP: {}",
-        dream.text,
-        oracle.text
+        dream.combined(),
+        oracle.combined()
     );
 }
 
@@ -493,63 +461,68 @@ fn passive_receive_slot_preserves_original_completion_and_reuse() {
         return;
     };
     let script = executable_tempfile("passive-receive-slot", ".escript", RECEIVE_SLOT_SRC);
-    let oracle = run_bounded(
+    let oracle = support::run_bounded(
         escript_command(&script, false, &otp_root),
         Duration::from_secs(30),
     );
     assert!(
         !oracle.timed_out,
         "OTP receive slot stalled: {}",
-        oracle.text
+        oracle.combined()
     );
     let expected = "{{error,ealready},{ok,<<\"first\">>},{error,timeout},{ok,<<\"next\">>}}";
     for tag in ["tcp_slot", "udp_slot"] {
-        assert_eq!(verdict(&oracle.text, tag), expected, "{}", oracle.text);
+        assert_eq!(
+            verdict(&oracle.combined(), tag),
+            expected,
+            "{}",
+            oracle.combined()
+        );
     }
     for tag in ["tcp_orphan", "udp_orphan"] {
         assert_eq!(
-            verdict(&oracle.text, tag),
+            verdict(&oracle.combined(), tag),
             "{{error,ealready},{error,timeout}}",
             "{}",
-            oracle.text
+            oracle.combined()
         );
     }
     for tag in ["tcp_owner_close", "udp_owner_close"] {
         assert_eq!(
-            verdict(&oracle.text, tag),
+            verdict(&oracle.combined(), tag),
             "{error,closed}",
             "{}",
-            oracle.text
+            oracle.combined()
         );
     }
     assert_eq!(
-        verdict(&oracle.text, "accept_queue"),
+        verdict(&oracle.combined(), "accept_queue"),
         "{ok,ok}",
         "{}",
-        oracle.text
+        oracle.combined()
     );
-    let sctp = verdict(&oracle.text, "sctp_slot");
+    let sctp = verdict(&oracle.combined(), "sctp_slot");
     assert!(
         sctp == "unsupported" || sctp == "{{error,ealready},{error,closed}}",
         "{}",
-        oracle.text
+        oracle.combined()
     );
-    let dream = run_bounded(
+    let dream = support::run_bounded(
         escript_command(&script, true, &otp_root),
         Duration::from_secs(30),
     );
     assert!(
         !dream.timed_out,
         "DREAM receive slot stalled: {}",
-        dream.text
+        dream.combined()
     );
     for tag in ["tcp_slot", "udp_slot"] {
         assert_eq!(
-            verdict(&dream.text, tag),
+            verdict(&dream.combined(), tag),
             expected,
             "DREAM: {}\nOTP: {}",
-            dream.text,
-            oracle.text
+            dream.combined(),
+            oracle.combined()
         );
     }
     for tag in [
@@ -560,20 +533,20 @@ fn passive_receive_slot_preserves_original_completion_and_reuse() {
         "accept_queue",
     ] {
         assert_eq!(
-            verdict(&dream.text, tag),
-            verdict(&oracle.text, tag),
+            verdict(&dream.combined(), tag),
+            verdict(&oracle.combined(), tag),
             "DREAM: {}\nOTP: {}",
-            dream.text,
-            oracle.text
+            dream.combined(),
+            oracle.combined()
         );
     }
     if sctp != "unsupported" {
         assert_eq!(
-            verdict(&dream.text, "sctp_slot"),
+            verdict(&dream.combined(), "sctp_slot"),
             sctp,
             "DREAM: {}\nOTP: {}",
-            dream.text,
-            oracle.text
+            dream.combined(),
+            oracle.combined()
         );
     } else {
         eprintln!("Pinned OTP lacks classic SCTP support; TCP and UDP remain paired");

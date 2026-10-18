@@ -13,50 +13,13 @@
 mod support;
 
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use dreamvm_test_toolchain::OtpInstallation;
 
 const WALL: Duration = Duration::from_secs(30);
 const EXPECTED: &str = "{alive,killed,alive}";
-
-struct Run {
-    status: ExitStatus,
-    stdout: String,
-    stderr: String,
-    timed_out: bool,
-}
-
-fn run_bounded(mut command: Command) -> Run {
-    let started = Instant::now();
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn max-heap mailbox probe");
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll max-heap mailbox probe") {
-            Some(_) => break,
-            None if started.elapsed() >= WALL => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(10)),
-        }
-    }
-    let output = child
-        .wait_with_output()
-        .expect("collect max-heap mailbox probe");
-    Run {
-        status: output.status,
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        timed_out,
-    }
-}
 
 fn compact_term(output: &str) -> String {
     output
@@ -90,7 +53,7 @@ fn dream_command(otp: &OtpInstallation, fixture: &Path) -> Command {
     command
 }
 
-fn assert_run(run: &Run, engine: &str) {
+fn assert_run(run: &support::Run, engine: &str) {
     assert!(
         !run.timed_out,
         "{engine} max-heap mailbox probe exceeded {WALL:?}\n\
@@ -121,10 +84,10 @@ fn dream_on_heap_mailbox_kill_threshold_matches_otp() {
     let fixture = dreamvm_test_fixtures::fixture_path("max_heap_size_mailbox_accounting");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
 
-    let oracle = run_bounded(otp_command(&otp, fixture_dir));
+    let oracle = support::run_bounded(otp_command(&otp, fixture_dir), WALL);
     assert_run(&oracle, "C BEAM");
 
-    let dream = run_bounded(dream_command(&otp, &fixture));
+    let dream = support::run_bounded(dream_command(&otp, &fixture), WALL);
     assert_run(&dream, "DREAM");
     assert_eq!(
         compact_term(&dream.stdout),

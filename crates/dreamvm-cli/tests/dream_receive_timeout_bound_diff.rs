@@ -15,8 +15,8 @@
 mod support;
 
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use dreamvm_test_toolchain::OtpInstallation;
 
@@ -25,43 +25,6 @@ const EXPECTED: &str = "[{negative,timeout_value},{noninteger,timeout_value},\
 {over_32,timeout_value},{bigint,timeout_value},\
 {queued_match_precedes_invalid,matched},{max_32,accepted},\
 {bif_timers_wider,true}]";
-
-struct Run {
-    status: ExitStatus,
-    stdout: String,
-    stderr: String,
-    timed_out: bool,
-}
-
-fn run_bounded(mut command: Command) -> Run {
-    let started = Instant::now();
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn receive-timeout probe");
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll receive-timeout probe") {
-            Some(_) => break,
-            None if started.elapsed() >= WALL => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(10)),
-        }
-    }
-    let output = child
-        .wait_with_output()
-        .expect("collect receive-timeout probe");
-    Run {
-        status: output.status,
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        timed_out,
-    }
-}
 
 fn compact_term(output: &str) -> String {
     output
@@ -102,7 +65,7 @@ fn receive_timeout_domain_matches_canonical_otp() {
     let fixture = dreamvm_test_fixtures::fixture_path("wait_timeout_test");
     let fixture_dir = fixture.parent().expect("fixture has a parent directory");
 
-    let oracle = run_bounded(otp_command(&otp, fixture_dir));
+    let oracle = support::run_bounded(otp_command(&otp, fixture_dir), WALL);
     assert!(!oracle.timed_out, "C BEAM oracle exceeded {WALL:?}");
     assert!(
         oracle.status.success(),
@@ -115,7 +78,7 @@ fn receive_timeout_domain_matches_canonical_otp() {
         "pinned C BEAM receive-timeout contract drifted"
     );
 
-    let dream = run_bounded(dream_command(&otp, &fixture));
+    let dream = support::run_bounded(dream_command(&otp, &fixture), WALL);
     assert!(
         !dream.timed_out,
         "DREAM exceeded {WALL:?}; an invalid receive may have parked"

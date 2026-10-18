@@ -19,8 +19,8 @@
 
 mod support;
 
-use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use dreamvm_test_toolchain::OtpInstallation;
 
@@ -102,43 +102,6 @@ emit(Tag, Value) ->
     io:format("~p|~0p~n", [Tag, Value]).
 "#;
 
-struct Run {
-    status: ExitStatus,
-    output: String,
-    timed_out: bool,
-}
-
-fn run_bounded(mut command: Command) -> Run {
-    let started = Instant::now();
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn device-cwd probe");
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll device-cwd probe") {
-            Some(_) => break,
-            None if started.elapsed() >= WALL => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(10)),
-        }
-    }
-    let output = child.wait_with_output().expect("collect device-cwd probe");
-    Run {
-        status: output.status,
-        output: format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ),
-        timed_out,
-    }
-}
-
 fn otp_command(
     otp: &OtpInstallation,
     script: &std::path::Path,
@@ -183,7 +146,10 @@ fn file_device_cwd_matches_canonical_otp_without_restarting_file_server() {
         .expect("write code-index flip fixture");
     let flip_root = flip_beam.with_extension("");
 
-    let oracle_visibility = run_bounded(otp_command(&otp, &visibility_script, Some(&flip_root)));
+    let oracle_visibility = support::run_bounded(
+        otp_command(&otp, &visibility_script, Some(&flip_root)),
+        WALL,
+    );
     assert!(
         !oracle_visibility.timed_out,
         "C BEAM visibility oracle exceeded {WALL:?}"
@@ -191,16 +157,16 @@ fn file_device_cwd_matches_canonical_otp_without_restarting_file_server() {
     assert!(
         oracle_visibility.status.success(),
         "C BEAM visibility oracle failed:\n{}",
-        oracle_visibility.output
+        oracle_visibility.combined()
     );
-    let oracle = run_bounded(otp_command(&otp, &script, None));
+    let oracle = support::run_bounded(otp_command(&otp, &script, None), WALL);
     assert!(!oracle.timed_out, "C BEAM device oracle exceeded {WALL:?}");
     assert!(
         oracle.status.success(),
         "C BEAM device oracle failed:\n{}",
-        oracle.output
+        oracle.combined()
     );
-    let oracle_output = format!("{}{}", oracle_visibility.output, oracle.output);
+    let oracle_output = format!("{}{}", oracle_visibility.combined(), oracle.combined());
     let expected = support::result_lines(&oracle_output);
     assert_eq!(
         expected.len(),
@@ -249,7 +215,10 @@ fn file_device_cwd_matches_canonical_otp_without_restarting_file_server() {
         "C BEAM device-cwd oracle drifted"
     );
 
-    let dream_visibility = run_bounded(dream_command(&otp, &visibility_script, Some(&flip_root)));
+    let dream_visibility = support::run_bounded(
+        dream_command(&otp, &visibility_script, Some(&flip_root)),
+        WALL,
+    );
     assert!(
         !dream_visibility.timed_out,
         "DREAM visibility probe exceeded {WALL:?}"
@@ -257,15 +226,19 @@ fn file_device_cwd_matches_canonical_otp_without_restarting_file_server() {
     assert!(
         dream_visibility.status.success(),
         "DREAM visibility probe failed:\n{}",
-        dream_visibility.output
+        dream_visibility.combined()
     );
-    let dream = run_bounded(dream_command(&otp, &script, None));
+    let dream = support::run_bounded(dream_command(&otp, &script, None), WALL);
     assert!(
         !dream.timed_out,
         "DREAM exceeded {WALL:?}; file_server_2 may have restarted"
     );
-    assert!(dream.status.success(), "DREAM failed:\n{}", dream.output);
-    let dream_output = format!("{}{}", dream_visibility.output, dream.output);
+    assert!(
+        dream.status.success(),
+        "DREAM failed:\n{}",
+        dream.combined()
+    );
+    let dream_output = format!("{}{}", dream_visibility.combined(), dream.combined());
     let actual = support::result_lines(&dream_output);
     support::assert_result_lines_match(
         &actual,
