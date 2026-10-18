@@ -316,7 +316,7 @@ fn service_inbound(
         return;
     }
     if let Some(ref_) = notification_ref(&etf)
-        && let Some((subscriber, _scope)) = subscribers.get(&ref_)
+        && let Some((subscriber, _scope)) = subscribers.get(ref_)
     {
         // The receiver is dropped only if the scheduler tore the bridge down;
         // a send failure then means the host is shutting down anyway.
@@ -725,10 +725,10 @@ fn map_host_error(err: PgError, tx: &DreamSubstrateTx, pids: &[ErlPid]) -> HostR
 /// OTP `pg:notify/5` always builds the notification as a 4-tuple whose
 /// first element is the subscription reference; matching on that shape lets the
 /// task route by `Ref` without re-decoding the whole tuple.
-fn notification_ref(term: &EtfTerm) -> Option<ErlRef> {
+fn notification_ref(term: &EtfTerm) -> Option<&ErlRef> {
     match term {
         EtfTerm::Tuple(elems) if elems.len() == 4 => match &elems[0] {
-            EtfTerm::Reference(r) => Some(r.clone()),
+            EtfTerm::Reference(r) => Some(r),
             _ => None,
         },
         _ => None,
