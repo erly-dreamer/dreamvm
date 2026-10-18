@@ -877,6 +877,37 @@ and one-way registry activation. A closed `use_registry` read uses its frozen
 snapshot. Encoded read-only or unknown numeric options raise OTP's
 `otp_socket_option` exception envelope.
 
+Where the code lives, under `src/socket_nif/` (`src/socket_nif.rs` holds the
+module doc, the shared imports and the module index):
+
+- `registry.rs`: slots, socket states, counters and the per-VM registry.
+- `endpoint.rs`: socket endpoints and sockaddr encoding and decoding.
+- `capability.rs`: `supports`, `is_supported`, `info` and `use_registry`.
+- `option_tables.rs`: the declarative option tables and option-name lookup.
+- `options.rs`: option level and value parsing, plain and structured get and
+  set.
+- `select.rs`: select registration, operation queues and readiness arming.
+- `errno.rs`: `errno` names, I/O reasons and the message-flag table.
+- `transfer.rs`: non-blocking reads and writes, send, sendv, sendto, sendmsg,
+  recv and cancel.
+- `ioctl.rs`: the `ioctl/2,3,4` wrappers over `crate::socket_ioctl`.
+- `lifecycle.rs`: open, close, listen, accept, connect, bind, shutdown,
+  sockname and peername.
+- `socket_meta_selected.rs`: process-rooted socket metadata ownership and
+  final publication.
+- `socket_options_selected.rs`: descriptor-local OTP socket options and their
+  result publication.
+- `socket_recvfrom_selected.rs`: one-message receive with retained host facts
+  and the socket's read FIFO.
+- `socket_sendfile_selected.rs`: sendfile leaves sharing the socket's sole
+  writer FIFO.
+- `socket_sendmmsg_selected.rs`: `prim_socket:nif_sendmmsg/4` over the
+  retained message-list root.
+- `socket_setopt_host_selected.rs`: one-shot host socket options admitted
+  before the descriptor syscall.
+- `socket_exit_perf.rs`: the `socket-exit-bench` component qualification.
+- `tests.rs`: the module's unit tests.
+
 Socket OTP metadata accepts an unrestricted value under the current
 controller and open-descriptor check. Its yielding setter retains one
 argument root and detaches that exact graph once under the complete running
