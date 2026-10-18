@@ -55,39 +55,27 @@
 //! that with `{badkey, Line}` / `{unsupported, Line}` off the module's location
 //! table, which is what DREAM answers too.
 //!
-//! ## Residual (substrate-blocked; documented, not implemented here)
+//! ## Suspended-process inspection
 //!
-//! One class remains `nif_error(undef)` (its preloaded `erl_debugger.beam`
-//! body), for a precise substrate reason:
+//! `xregs_count/1`, `peek_xreg/3`, `stack_frames/2`, and
+//! `peek_stack_frame_slot/4` query an actually suspended nonself local process.
+//! They use its original register bank, retained executing code generation,
+//! logical call frames and frame slots. Frame code coordinates are opaque:
+//! callers may compare them, but cannot dereference them or supply them as
+//! execution addresses. A running or absent target returns `running`.
 //!
-//! 1. **Suspended-process register / stack inspection** -- `stack_frames/2`,
-//!    `peek_stack_frame_slot/4`, `xregs_count/1`, `peek_xreg/3`. OTP reads a
-//!    process suspended INSIDE `erts_internal:breakpoint/4`: the emulator's
-//!    `i_enabled_line_breakpoint` saves the live X registers into a cleanup
-//!    stack frame and calls `breakpoint/4`, which blocks in `receive`
-//!    (`beam_bp.c` `erts_line_breakpoint_hit__prepare_call`). The debugger then
-//!    walks `rp->stop` (CP-and-Y-interleaved stack), `rp->arg_reg` / `rp->arity`
-//!    (the live X count), and reports each frame's `code` as a *raw machine
-//!    address*. DREAM's breakpoint suspend is a native park of the *caller*
-//!    frame (`DispatchStep::Wait` from `op_line_marker` /
-//!    `try_debugger_breakpoint_hit`): it never enters `breakpoint/4`, never
-//!    builds the xreg-saving cleanup frame, keeps `call_stack` + `y_stack` as
-//!    separate structures (not one CP/Y-interleaved stack), and tracks no
-//!    live-X-register count. So a DREAM-suspended process's state does not
-//!    correspond to what OTP's `rp->stop` / `arg_reg` / `arity` hold at the same
-//!    logical point, and `code` has no address analogue. Reconstructing OTP's
-//!    tuple shape from DREAM's differently-structured state would be a
-//!    false-parity mock, so these stay `undef` until DREAM models the OTP
-//!    suspend-frame substrate.
+//! Receive and hibernate stops, admitted local BEAM calls, and selected native
+//! call-source stops have inspection context. Other call, BIF continuation and
+//! internal-pressure stops still need their execution context retained at the
+//! original producer. Inspection across every suspended execution family is
+//! therefore incomplete; a register bank's capacity or GC root prefix does not
+//! define its observable X-register extent.
 //!
-//! The attach / set-breakpoint / AUTO-HIT / suspend / resume loop, breakpoint
-//! enumeration, and the error taxonomy are complete without it.
+//! Load-time instrumentation snapshots and their `{unsupported, Module}`
+//! verdict also remain incomplete. The registration, breakpoint and
+//! enumeration operations above retain their existing behavior.
 //!
 //! OTP source: `erts/emulator/beam/erl_debugger.c`.
-//!
-//! The selected build retains `supported/0` and registration operations in this module.
-//! Its breakpoint and enumeration calls are handled by interpreter intercepts;
-//! instrumentation and stack-inspection BIFs remain a documented compatibility gap.
 
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 
