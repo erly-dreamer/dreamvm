@@ -1,5 +1,6 @@
 -module(ets_match_spec_nesting_probe).
--export([main/1, sparse/1]).
+-export([main/1, sparse/1, apply_replay/1]).
+-export([call_fun/4, call_mfa/5, call_list/3, call_fun_list/2]).
 
 outcome(Fun) ->
     try Fun() of
@@ -246,3 +247,42 @@ sparse(_) ->
     print(sparse_many_labels,
           {ets:match_spec_run([value], ets:match_spec_compile(ManyTable)),
            erlang:match_spec_test([value], ManyTrace, trace)}).
+
+%% Keep the original exception_SUITE non-matching input alongside a match and
+%% a compiler diagnostic. Exported helpers retain each actual call instruction
+%% family instead of letting the compiler specialize their callable arguments.
+apply_replay(_) ->
+    Spec = [{{'$1', '$2', '$3'}, [], ['$$']}],
+    Calls = [
+        {direct, fun(A, S) -> erlang:match_spec_test(A, S, table) end},
+        {external_fun,
+         fun(A, S) -> call_fun(fun erlang:match_spec_test/3, A, S, table) end},
+        {variable_apply,
+         fun(A, S) -> call_mfa(erlang, match_spec_test, A, S, table) end},
+        {list_apply3,
+         fun(A, S) -> call_list(erlang, match_spec_test, [A, S, table]) end},
+        {list_apply2,
+         fun(A, S) -> call_fun_list(fun erlang:match_spec_test/3,
+                                    [A, S, table]) end},
+        {nested_apply3,
+         fun(A, S) -> call_list(erlang, apply,
+                                [erlang, match_spec_test, [A, S, table]]) end}
+    ],
+    lists:foreach(
+      fun({Name, Call}) ->
+          print(Name, {replay_outcome(fun() -> Call(abc, Spec) end),
+                       replay_outcome(fun() -> Call({a, b, c}, Spec) end),
+                       replay_outcome(fun() -> Call(abc, not_a_list) end)})
+      end, Calls).
+
+replay_outcome(Call) ->
+    try Call()
+    catch
+        error:Reason -> {unexpected_error, Reason}
+    end.
+
+call_fun(Fun, Against, Spec, Dialect) -> Fun(Against, Spec, Dialect).
+call_mfa(Module, Function, Against, Spec, Dialect) ->
+    Module:Function(Against, Spec, Dialect).
+call_list(Module, Function, Arguments) -> erlang:apply(Module, Function, Arguments).
+call_fun_list(Fun, Arguments) -> erlang:apply(Fun, Arguments).

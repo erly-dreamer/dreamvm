@@ -263,3 +263,31 @@ fn sparse_match_variables_rewrite_the_complete_execution_source_like_otp() {
     let dream = run_nesting_fixture(installation.root(), true, "sparse");
     assert_eq!(dream, otp, "complete sparse match-spec source diverged");
 }
+
+#[test]
+fn match_spec_test_retains_arguments_and_results_through_apply_replay() {
+    let Some(installation) = canonical_otp() else {
+        return;
+    };
+    let otp = run_nesting_fixture(installation.root(), false, "apply_replay");
+    let row = "{{ok,false,[],[]},{ok,[a,b,c],[],[]},{error,[{error,\"Match programs are not in a list.\"}]}}";
+    let expected = [
+        "direct",
+        "external_fun",
+        "variable_apply",
+        "list_apply3",
+        "list_apply2",
+        "nested_apply3",
+    ]
+    .map(|name| format!("{name}|{row}"));
+    assert_eq!(
+        otp.lines().collect::<Vec<_>>(),
+        expected,
+        "pinned OTP match-spec apply baseline changed: {otp}",
+    );
+    let dream = run_nesting_fixture(installation.root(), true, "apply_replay");
+    assert_eq!(
+        dream, otp,
+        "match-spec argument or result custody diverged through apply replay",
+    );
+}
