@@ -214,12 +214,12 @@ the service may bind it.
   postcommit generation seal but has no route that can open or publish a native
   binding. The code server never mints `BindingOpen`.
 - Evidence: [`PendingModule`, `StagedModuleToken`, `ModuleEntry`,
-  `ModuleGeneration`, `CodeServer::stage_module`,
-  `CodeServer::commit_staged_modules_for_publication`,
+  `ModuleGeneration`, `CodeServer::commit_staged_modules_for_publication`,
   `CodeServer::finish_generation_publication`,
   `CodeServer::commit_staged_module`, `CodeServer::abort_staged_module`,
-  `CodeServer::load_module`, `CodeServer::ensure_loaded`, and
-  `CodeServer::lookup_current`](../../../crates/dreamvm-code-server/src/registry.rs).
+  `CodeServer::ensure_loaded`](../../../crates/dreamvm-code-server/src/registry.rs)
+  (removed: `CodeServer::stage_module`, `CodeServer::load_module`,
+  `CodeServer::lookup_current`).
 - Current authority: the move-only `StagedModuleToken` authorizes finalization
   of one pending candidate in one code server. The publication-aware commit
   prevalidates a complete batch, reserves exact native generation records and
@@ -259,8 +259,13 @@ the service may bind it.
 ### N04: explicit `code` operations
 
 - Frontier: `TRIGGER`.
-- Evidence: [`CodeServiceOperation` and `CodeService`](../../../crates/dreamvm-interp/src/code_service.rs),
-  [`Dispatcher::normalized_code_service_operation`](../../../crates/dreamvm-interp/src/lib.rs),
+- Evidence: [`CodeServiceOperation` and
+  `CodeService`](../../../crates/dreamvm-interp/src/code_service.rs),
+  `CodeServiceOperation` submissions in
+  [`intercept/runtime_bif.rs`](../../../crates/dreamvm-interp/src/intercept/runtime_bif.rs),
+  [`intercept/service_intercepts.rs`](../../../crates/dreamvm-interp/src/intercept/service_intercepts.rs),
+  and
+  [`selected_atomic_load.rs`](../../../crates/dreamvm-interp/src/selected_atomic_load.rs),
   and [`SchedulerCodeService::submit`, `prepare_operation`,
   `Scheduler::drive_code_operations`, `apply_prepared_code_operation`,
   `install_single_code_operation`, `install_ensure_many`, `install_atomic`, and
@@ -290,10 +295,12 @@ the service may bind it.
 ### N05: automatic loading and single-flight finalization
 
 - Frontier: `TRIGGER`.
-- Evidence: [`AutoloadCoordinator`, `FlightId`, and `HookFinalization`](../../../crates/dreamvm-sched/src/autoload.rs),
-  plus [`prepare_autoload_module`, `Scheduler::request_module_autoload`,
-  `submit_autoload_preparation`, `commit_autoload_candidate`, and
-  `publish_current_code_server_module`](../../../crates/dreamvm-sched/src/run_loop/module_load.rs).
+- Evidence: [`AutoloadCoordinator`,
+  `FlightId`](../../../crates/dreamvm-sched/src/autoload.rs) (removed:
+  `HookFinalization`), plus [`prepare_autoload_module`,
+  `Scheduler::request_module_autoload`,
+  `submit_autoload_preparation`](../../../crates/dreamvm-sched/src/run_loop/module_load.rs)
+  (removed: `commit_autoload_candidate`, `publish_current_code_server_module`).
 - Current authority: the scheduler deduplicates preparation, uses N03 for a new
   candidate, then publishes the current module into scheduler dispatch. The
   new-candidate path retains its exact commit receipt and finishes the seal only
@@ -319,12 +326,13 @@ the service may bind it.
 ### N06: scheduler module-registry and direct assembly publication
 
 - Frontier: `TRIGGER`.
-- Evidence: [`ModuleRegistry::register`, `ModuleRegistry::remove`, and
-  `commit_etf_entries_for_modules`](../../../crates/dreamvm-sched/src/module_registry.rs),
-  plus [`Scheduler::register_module`, `try_register_module`,
-  `try_register_dispatch_only_module`, and
-  `unregister_module`](../../../crates/dreamvm-sched/src/beam.rs), and the
-  construction-only embedded-support join in
+- Evidence: [`ModuleRegistry::register`,
+  `ModuleRegistry::remove`](../../../crates/dreamvm-sched/src/module_registry.rs)
+  (removed: `commit_etf_entries_for_modules`), plus
+  [`Scheduler::register_module`, `try_register_module`,
+  `unregister_module`](../../../crates/dreamvm-sched/src/beam.rs) (removed:
+  `try_register_dispatch_only_module`), and the construction-only
+  embedded-support join in
   [`Environment::new`](../../../crates/dreamvm-sched/src/environment.rs).
 - Current authority: scheduler construction admits the fixed BEAM-visible
   embedded support set into its fresh CodeServer with the exact dispatch
@@ -384,8 +392,10 @@ the service may bind it.
 ### N08: external fun decode, closure entry, and dynamic apply
 
 - Frontier: `TRIGGER`.
-- Evidence: [`resolve_wire_decoded_local_fun`, `ProcessImpl::setup_closure_entry`,
-  `apply_fun_inner`, `prepare_apply2_dispatch`, and `inline_load_module`](../../../crates/dreamvm-interp/src/lib.rs).
+- Evidence: [`resolve_selected_wire_local_fun`,
+  `acquire_selected_local_fun_generation`, `classify_selected_apply_list`,
+  `project_selected_apply_target`, and
+  `signal_local_fun_autoload`](../../../crates/dreamvm-interp/src/lib.rs).
 - Current authority: local fun decode binds to a loaded module and lambda;
   external `fun M:F/A` and apply resolve through the process module table and
   can autoload current code. They do not publish native text directly, but the
@@ -438,8 +448,10 @@ the service may bind it.
 ### N10: spawn intent and apply trampoline
 
 - Frontier: `TRIGGER`.
-- Evidence: [`SpawnIntent::Mfa`, `BadArityFun`, and `BadFunTuple`](../../../crates/dreamvm-process/src/process.rs),
-  plus [`spawn_apply_trampoline` and `drain_spawn_intents`](../../../crates/dreamvm-sched/src/run_loop/drain.rs).
+- Evidence: [`SpawnIntent::Mfa`, `BadArityFun`, and
+  `BadFunTuple`](../../../crates/dreamvm-process/src/process.rs), plus
+  [`drain_spawn_intents`](../../../crates/dreamvm-sched/src/run_loop/drain.rs)
+  (removed: `spawn_apply_trampoline`).
 - Current authority: process/scheduler code validates spawn intent, resolves
   current bytecode or fun state, and creates a process. The child later reaches
   ordinary call and JIT selection.
@@ -466,9 +478,7 @@ the service may bind it.
   [`CodeServer::commit_pending_on_load_for_publication`,
   `mark_pending_on_load_failed`, and
   `prepare_failed_on_load_purge`](../../../crates/dreamvm-code-server/src/registry.rs),
-  [`Dispatcher::try_purge_orchestrate`, `splice_module_table`,
-  `desplice_module_table`, `splice_and_track_loaded`, and
-  `splice_autoloaded_module`](../../../crates/dreamvm-interp/src/lib.rs), and
+  [`Dispatcher::try_purge_orchestrate`](../../../crates/dreamvm-interp/src/intercept/purge.rs), and
   [`Scheduler::unregister_module`](../../../crates/dreamvm-sched/src/beam.rs).
 - Current authority: code-server slots own current/old bytecode state; process
   scans gate purge; module snapshots and epochs remove current dispatch. The
@@ -519,9 +529,9 @@ the service may bind it.
 ### N13: process-global JIT factory installation
 
 - Frontier: `OPEN` because it enables later publication with no VM authority.
-- Evidence: [`LeafJitHook`, `LEAF_JIT_FACTORY`, `LEAF_JIT_HOOK`,
-  `register_leaf_jit_factory`, and `with_leaf_jit_hook`](../../../crates/dreamvm-interp/src/lib.rs),
-  plus [`initialize_runtime_support`](../../../crates/dreamvm-cli/src/lib.rs).
+- Evidence: (removed: `LeafJitHook`, `LEAF_JIT_FACTORY`, `LEAF_JIT_HOOK`,
+  `register_leaf_jit_factory`, `with_leaf_jit_hook`), plus
+  [`initialize_runtime_support`](../../../crates/dreamvm-cli/src/lib.rs).
 - Current authority: the CLI installs one process-global first-wins factory.
   Each thread lazily owns one hook, compiler, and cache, independent of the VM
   that first calls it.
@@ -582,7 +592,7 @@ the service may bind it.
 - Evidence: [`materialize_static_application_artifacts`,
   `linked_static_artifacts`, `encode_static_artifact_link_plan`, and
   `generate_static_artifact_catalog`](../../../crates/dreamvm-cli/src/build_cmd.rs),
-  plus [`register_static_artifacts`](../../../crates/dreamvm-cli/src/lib.rs).
+  plus (removed: `register_static_artifacts`).
 - Current authority: the CLI writes exact object/manifest pairs, constructs a
   link plan, emits Rust descriptors for linker-retained entries/materials, and
   arranges process startup registration. Current products carry canonical
@@ -648,9 +658,9 @@ the service may bind it.
 
 - Frontier: `OPEN` because callable linked addresses become discoverable
   without text-owner or VM-generation authority.
-- Evidence: [`install_linked_static_artifacts`, `LINKED_STATIC_ARTIFACTS`,
-  `StaticArtifactCatalog::reconcile`, and
-  `linked_static_artifacts`](../../../crates/dreamvm-jit-cranelift/src/static_catalog.rs).
+- Evidence: (removed: `install_linked_static_artifacts`,
+  `LINKED_STATIC_ARTIFACTS`, `StaticArtifactCatalog::reconcile`,
+  `linked_static_artifacts`).
 - Current authority: one process-global first-wins catalog validates descriptors
   against the generated executable's complete runtime identity and concrete
   ABI provider tuple before indexing registrations by raw BEAM SHA. Claimed
@@ -682,9 +692,8 @@ the service may bind it.
 ### N18: retained static reconciliation, materialization, and publication
 
 - Frontier: `OPEN`.
-- Evidence: [`StaticArtifactCatalog::bind_entry` and `materialize_definition`](../../../crates/dreamvm-jit-cranelift/src/static_catalog.rs),
-  plus [`CraneliftLeafJit::install_static_entry`, `static_entries`, and
-  `static_fallbacks`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs).
+- Evidence: (removed: `StaticArtifactCatalog::bind_entry`, `materialize_definition`),
+  plus (removed: `CraneliftLeafJit::install_static_entry`, `static_entries`, `static_fallbacks`).
 - Current authority: binding checks exact raw source, current module-table
   equality, BIF fingerprint, manifest graph, and epoch before and after a
   publication loop. It rebuilds VM-local materials and `CodeBinding` values,
@@ -721,9 +730,11 @@ the service may bind it.
 ### N19: ordinary JIT compiler entry points
 
 - Frontier: `OPEN` because successful compilation immediately reaches N20.
-- Evidence: [`JitCompiler::compile_function`,
-  `compile_function_with_diagnostics`, `compile_function_with_ext_diagnostics`,
-  `compile_function_with_ext`, and `compile_process_function`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs).
+- Evidence:
+  [`JitCompiler::compile_function`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs)
+  (removed: `compile_function_with_diagnostics`,
+  `compile_function_with_ext_diagnostics`, `compile_function_with_ext`,
+  `compile_process_function`).
 - Current authority: a per-hook `JitCompiler` owns one Cranelift `JITModule` and
   its executable arena. Public compile methods accept a `DreamModule` and MFA,
   with no VM generation or publication capability argument.
@@ -758,11 +769,12 @@ the service may bind it.
 ### N20: finalization and `publish_compiled`
 
 - Frontier: `OPEN`.
-- Evidence: [`finalize_definitions_checked`, `compile_one`,
-  `compile_process_one`, `compile_one_ext`, `compile_scc`,
-  `compile_fused_non_tail_direct_scc`, `compile_fused_non_tail_shared_scc`,
-  `compile_fused_tail_scc`, `build_native_target`, and
-  `publish_compiled`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs).
+- Evidence: [`compile_one`,
+  `compile_scc`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs)
+  (removed: `finalize_definitions_checked`, `compile_process_one`,
+  `compile_one_ext`, `compile_fused_non_tail_direct_scc`,
+  `compile_fused_non_tail_shared_scc`, `compile_fused_tail_scc`,
+  `build_native_target`, `publish_compiled`).
 - Current authority: each compile shape finalizes definitions, obtains raw
   entry pointers, constructs `NativeTarget`, and registers binding by address.
   `publish_compiled` receives no code-server or VM capability.
@@ -805,10 +817,10 @@ the service may bind it.
 ### N21: hot late compilation in the leaf hook
 
 - Frontier: `OPEN`.
-- Evidence: [`CraneliftLeafJit::try_call`, `try_process_call`,
-  `try_retained_process_call`, and `resume_native_recursion`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs),
-  entered through [`Dispatcher::try_jit_local_leaf`, `try_jit_ext_leaf`, and
-  `resume_native_recursion`](../../../crates/dreamvm-interp/src/lib.rs).
+- Evidence: (removed: `CraneliftLeafJit::try_call`, `try_process_call`,
+  `try_retained_process_call`, `resume_native_recursion`), entered through
+  (removed: `Dispatcher::try_jit_local_leaf`, `try_jit_ext_leaf`,
+  `resume_native_recursion`).
 - Current authority: hotness and cache state on one scheduler thread decide
   when to compile. The hook checks module-table currentness and epoch around
   retained binding, but dynamic compilation can complete after the request
@@ -833,9 +845,8 @@ the service may bind it.
 ### N22: dynamic cache identity and selection
 
 - Frontier: `OPEN`.
-- Evidence: [`RuntimeModuleIdentity`, `CacheKey`, `cache_key_is_current`,
-  `module_is_current`, and
-  `JitCache`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs).
+- Evidence: (removed: `RuntimeModuleIdentity`, `CacheKey`,
+  `cache_key_is_current`, `module_is_current`, `JitCache`).
 - Current authority: raw source SHA or process-local synthetic generation plus
   MFA distinguishes cache entries. Current external selection compares the
   module table. Cache insertion retains compiled roots and recursion groups.
@@ -858,9 +869,11 @@ the service may bind it.
 ### N23: code context, materialization, helper, import, and literal binding
 
 - Frontier: `OPEN`.
-- Evidence: [`JitRuntimeCtx`, `JitCodeCtx`, `MaterializationStore`,
-  `LocalContextBinding`, `CodeBindingSpec`, `CodeBindingGroup`, `CodeBinding`,
-  and `PublishedNativeTarget`](../../../crates/dreamvm-jit-cranelift/src/context.rs).
+- Evidence:
+  [`MaterializationStore`](../../../crates/dreamvm-jit-cranelift/src/context.rs)
+  (removed: `JitRuntimeCtx`, `JitCodeCtx`, `LocalContextBinding`,
+  `CodeBindingSpec`, `CodeBindingGroup`, `CodeBinding`,
+  `PublishedNativeTarget`).
 - Current authority: `CodeBinding::batch` owns stable code contexts, runtime
   contexts, material stores, local-context addresses, epoch owners, dispatch
   slots, slot owners, and external binding edges. `CodeBinding` is only a group
@@ -892,7 +905,7 @@ the service may bind it.
 - Evidence: `DispatchSlot::install`, `install_target`, `reset`, and
   `clear_target_ptr_if`, plus `DispatchTable::install`, `install_target`,
   `reset_all`, and `clear_all_entries` (retired dispatch.rs),
-  and [`NativeTarget`](../../../crates/dreamvm-native-code/src/abi.rs).
+  and (removed: `NativeTarget`).
 - Current authority: each hook owns address-stable atomic target/generation
   slots. Installation can resolve a raw pointer through the global registry or
   accept an `Arc<PublishedNativeTarget>`. Generation is the numeric code-load
@@ -917,9 +930,8 @@ the service may bind it.
 ### N25: raw-address binding registry
 
 - Frontier: `OPEN`.
-- Evidence: [`binding_registry`, `register_binding`, `unregister_binding`,
-  `registered_code_ctx`, and
-  `registered_native_target`](../../../crates/dreamvm-jit-cranelift/src/context.rs).
+- Evidence: (removed: `binding_registry`, `register_binding`,
+  `unregister_binding`, `registered_code_ctx`, `registered_native_target`).
 - Current authority: one process-global mutex maps executable addresses to raw
   context and target pointers. Registration assumes live addresses never
   collide. Unsafe lookup reconstructs an `Arc` strong reference while holding
@@ -940,9 +952,10 @@ the service may bind it.
 ### N26: dynamic graveyard and static demotion
 
 - Frontier: `RETIRE`.
-- Evidence: [`JitCache::retire_key`, `JitCache::clear`, the `retired`
-  graveyard, `demote_recursion_set`, and
-  `CraneliftLeafJit::demote_entry_set`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs).
+- Evidence:
+  [`JitCache::clear`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs)
+  (removed: `JitCache::retire_key`, `retired`, `demote_recursion_set`,
+  `CraneliftLeafJit::demote_entry_set`).
 - Current authority: demotion clears eligible dispatch and moves dynamic
   `CompiledFunction` owners into a graveyard until the next whole epoch clear.
   Static entries move into scheduler-local fallback state. Executable JIT text
@@ -965,7 +978,7 @@ the service may bind it.
 - Frontier: `RETIRE` and `OPEN` where a numeric epoch substitutes for binding
   authority.
 - Evidence: [`CodeLoadEpoch`](../../../crates/dreamvm-interp/src/lib.rs),
-  [`CraneliftLeafJit::sync_epoch`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs),
+  (removed: `CraneliftLeafJit::sync_epoch`),
   and module/epoch bumps in [`ModuleRegistry`](../../../crates/dreamvm-sched/src/module_registry.rs)
   and [`Scheduler`](../../../crates/dreamvm-sched/src/beam.rs).
 - Current authority: an `Arc<CodeLoadEpoch>` distinguishes reused thread-local
@@ -990,9 +1003,8 @@ the service may bind it.
 ### N28: hook selection and native invocation
 
 - Frontier: `OPEN`.
-- Evidence: [`CraneliftLeafJit::try_call`, `try_process_call`, and
-  `resume_native_recursion`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs),
-  implementing [`LeafJitHook`](../../../crates/dreamvm-interp/src/lib.rs).
+- Evidence: (removed: `CraneliftLeafJit::try_call`, `try_process_call`, `resume_native_recursion`),
+  implementing (removed: `LeafJitHook`).
 - Current authority: the hook selects retained static or dynamic handles from
   scheduler-local maps and passes raw entry/context pairs into the invocation
   helper. Cache owners retain the binding indirectly during the synchronous
@@ -1015,7 +1027,7 @@ the service may bind it.
 ### N29: standalone compile, cache, and invoke helper
 
 - Frontier: `OPEN`.
-- Evidence: [`run_or_interpret`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs).
+- Evidence: (removed: `run_or_interpret`).
 - Current authority: in the default and legacy-native profiles, direct callers
   compile, insert into `JitCache`, and invoke native text without a live
   scheduler, code server, VM generation, or module table. This is useful for
@@ -1040,8 +1052,10 @@ the service may bind it.
 ### N30: public raw-pointer execution and inert binding fallback
 
 - Frontier: `OPEN`.
-- Evidence: [`execute_jit` and `execute_jit_in_epoch`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs),
-  plus [`CodeBinding::inert` and `registered_code_ctx`](../../../crates/dreamvm-jit-cranelift/src/context.rs).
+- Evidence:
+  [`execute_jit`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs)
+  (removed: `execute_jit_in_epoch`), plus (removed: `CodeBinding::inert`,
+  `registered_code_ctx`).
 - Current authority: `execute_jit` accepts a raw pointer under a documented
   caller contract, recovers context through the global address map, and falls
   back to an inert binding when no registration exists. The internal helper
@@ -1062,8 +1076,9 @@ the service may bind it.
 ### N31: shared generated ABI and raw native target
 
 - Frontier: `OPEN` at construction and call sites.
-- Evidence: [`AbiHeader`, `NativeFrame`, `RuntimeCtx`, `CodeCtx`, `NativeEntry`,
-  and `NativeTarget`](../../../crates/dreamvm-native-code/src/abi.rs).
+- Evidence: [`AbiHeader`](../../../crates/dreamvm-native-code/src/abi.rs)
+  (removed: `NativeFrame`, `RuntimeCtx`, `CodeCtx`, `NativeEntry`,
+  `NativeTarget`).
 - Current authority: the backend-neutral crate defines layout/version checks
   and the unsafe generated entry type. `NativeTarget` atomically pairs entry and
   context but owns neither text nor binding lifetime.
@@ -1086,10 +1101,10 @@ the service may bind it.
 
 - Frontier: `OPEN` because current generated calls borrow raw frame/context
   pointers without a typed binding lease.
-- Evidence: `runtime_helper_bindings` and the generated ABI shims (retired shims.rs),
-  [`NativeHelper`, `RuntimeHelperBinding`, and
-  `validate_runtime_helper_table`](../../../crates/dreamvm-native-code/src/helper.rs),
-  and the material/context owners in
+- Evidence: `runtime_helper_bindings` and the generated ABI shims (retired
+  shims.rs), [`NativeHelper`](../../../crates/dreamvm-native-code/src/helper.rs)
+  (removed: `RuntimeHelperBinding`, `validate_runtime_helper_table`), and the
+  material/context owners in
   [`context.rs`](../../../crates/dreamvm-jit-cranelift/src/context.rs).
 - Current authority: a process-lifetime helper table resolves shim addresses;
   `JitCodeCtx` supplies material addresses, local contexts, slots, runtime epoch,
@@ -1141,7 +1156,7 @@ the service may bind it.
 ### N34: native code and cache observation
 
 - Frontier: `OBSERVE`.
-- Evidence: [`JitCodeObservation`](../../../crates/dreamvm-jit-cranelift/src/code_observation.rs),
+- Evidence: (removed: `JitCodeObservation`),
   and compiler diagnostic records in
   [`compiler.rs`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs).
 - Current authority: feature-gated diagnostics report finalized definitions,
@@ -1188,11 +1203,10 @@ the service may bind it.
 ### N36: hook, compiler, VM, and process shutdown
 
 - Frontier: `RETIRE`, with an `OPEN` ownership gap.
-- Evidence: [`JitCache::drop`, `CompiledFunction::drop`, `CraneliftLeafJit`, and
-  `JitCompiler`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs),
-  thread-local hook ownership in
-  [`with_leaf_jit_hook`](../../../crates/dreamvm-interp/src/lib.rs), and the
-  process-global static catalog in
+- Evidence: [`JitCache::drop`,
+  `CompiledFunction::drop`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs)
+  (removed: `CraneliftLeafJit`, `JitCompiler`), thread-local hook ownership in
+  (removed: `with_leaf_jit_hook`), and the process-global static catalog in
   [`static_catalog.rs`](../../../crates/dreamvm-jit-cranelift/src/static_catalog.rs).
 - Current authority: cache drop clears dispatch cycles; compiled-function drop
   unregisters addresses; compiler drop releases its whole executable arena.
@@ -1223,9 +1237,8 @@ the service may bind it.
 
 - Frontier: `OPEN` and `RETIRE`; this is the aggregate C0 bridge and C4
   deletion row.
-- Evidence: [`JitCache`, `CompiledFunction`, retained-static maps, and
-  `CraneliftLeafJit`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs),
-  [`CodeBinding`, `PublishedNativeTarget`, and raw-address recovery`](../../../crates/dreamvm-jit-cranelift/src/context.rs),
+- Evidence: (removed: `JitCache`, `CompiledFunction`, `CraneliftLeafJit`),
+  (removed: `CodeBinding`, `PublishedNativeTarget`),
   and `DispatchTable` (retired dispatch.rs).
 - Current authority: ADR 0042 names the existing per-hook aggregate
   `LegacyPerHookBindingV1`. It is a documentation classification, not a Rust
@@ -1303,7 +1316,7 @@ an address into callable code.
 
 ### U02: pointer-to-entry conversion
 
-- Evidence: [`build_native_target`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs).
+- Evidence: (removed: `build_native_target`).
 - Gate: `unsafe-jit` and local `allow(unsafe_code)`.
 - Authority gap and fail-closed rule: transmuting a finalized address proves
   only the expected backend signature. It must follow exact
@@ -1316,8 +1329,8 @@ an address into callable code.
 
 ### U03: raw entry invocation
 
-- Evidence: [`execute_jit_in_epoch`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs)
-  and [`NativeEntry`](../../../crates/dreamvm-native-code/src/abi.rs).
+- Evidence: (removed: `execute_jit_in_epoch`)
+  and (removed: `NativeEntry`).
 - Gate: `unsafe-jit` and local unsafe allowance.
 - Authority gap and fail-closed rule: raw transfer of control must be dominated
   by ABI validation, text ownership, exact binding, process run authority, and a
@@ -1329,7 +1342,7 @@ an address into callable code.
 
 ### U04: address-registry `Arc` reconstruction
 
-- Evidence: [`registered_native_target`](../../../crates/dreamvm-jit-cranelift/src/context.rs).
+- Evidence: (removed: `registered_native_target`).
 - Gate: `unsafe-jit` and local unsafe allowance.
 - Authority gap and fail-closed rule: incrementing a strong count from a stored
   raw pointer relies on registry locking and unregister ordering, not typed
@@ -1341,8 +1354,9 @@ an address into callable code.
 
 ### U05: compiled-function thread traits
 
-- Evidence: unsafe [`Send` and `Sync` implementations for
-  `CompiledFunction`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs).
+- Evidence: unsafe
+  [`Send`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs) (removed:
+  `Sync`, `CompiledFunction`).
 - Gate: `unsafe-jit` and local unsafe allowance.
 - Authority gap and fail-closed rule: raw pointers remain valid only while the
   compiler arena and context owners live. Moving the wrapper cannot substitute
