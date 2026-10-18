@@ -16,13 +16,20 @@
 //! function, per the v0.7 native-record scope), so this validates the interp
 //! path with the production heap and root inventory. The `gc_stress`
 //! case constructs 1000 records and forces a collection to prove the moving
-//! collector traces record field values (arc-A discipline).
+//! collector traces record field values (arc-A discipline). The bounded
+//! repeated-update case also runs its real fixture calls against pinned OTP.
 
 #[path = "support/portable_terms.rs"]
 mod portable_terms;
 use portable_terms::*;
 
+use std::fs;
+use std::process::Command;
+
+use dreamvm::Vm;
+use dreamvm_test_fixtures::fixture_bytes;
 use dreamvm_test_harness::Harness;
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term;
 
 fn harness() -> Harness {
@@ -102,6 +109,115 @@ fn update_preserves_unchanged_fields() {
     // OTP: native_records:update(1, 7) => {7, 99}
     // (P0 = #point{x=1, y=99}; P1 = P0#point{x=7}; {P1.x, P1.y})
     assert_returns(&h, "update", &[integer(1), integer(7)], "{7, 99}");
+}
+
+#[test]
+fn repeated_native_record_updates_match_pinned_otp() {
+    const ROWS: [(&str, i64, &str); 6] = [
+        ("update_register_fixed", 1, "{0, 1, 1, 99}"),
+        ("update_register_fixed", 512, "{0, 131328, 1, 99}"),
+        (
+            "update_literal_fixed",
+            1,
+            "{0, 1, {f17_literal, [17, {nested, 29}]}, 99}",
+        ),
+        (
+            "update_literal_fixed",
+            512,
+            "{0, 512, {f17_literal, [17, {nested, 29}]}, 99}",
+        ),
+        ("create_fixed", 1, "{0, 1}"),
+        ("create_fixed", 512, "{0, 131328}"),
+    ];
+
+    let otp = OtpInstallation::discover().expect("pinned OTP must be installed");
+    otp.require_pinned_version()
+        .expect("OTP version must match the workspace pin");
+    otp.require_canonical_beam().expect("oracle must be C BEAM");
+
+    let directory = tempfile::tempdir().expect("temporary OTP oracle directory");
+    let beam_path = directory.path().join("native_records.beam");
+    let output_path = directory.path().join("native-record-results.etf");
+    fs::write(&beam_path, fixture_bytes("native_records"))
+        .expect("write the exact committed native_records fixture");
+    let eval = concat!(
+        "[Beam,Output]=init:get_plain_arguments(),",
+        "{ok,Bytes}=file:read_file(Beam),",
+        "{module,native_records}=code:load_binary(native_records,Beam,Bytes),",
+        "Rows=[native_records:update_register_fixed(1),",
+        "native_records:update_register_fixed(512),",
+        "native_records:update_literal_fixed(1),",
+        "native_records:update_literal_fixed(512),",
+        "native_records:create_fixed(1),",
+        "native_records:create_fixed(512)],",
+        "ok=file:write_file(Output,term_to_binary(Rows)),halt(0)."
+    );
+    let erl = otp.executable("erl").expect("pinned erl executable");
+    #[cfg(unix)]
+    let mut command = {
+        let mut command = Command::new("timeout");
+        command.args(["--kill-after=5s", "20s"]).arg(erl);
+        command
+    };
+    #[cfg(not(unix))]
+    let mut command = Command::new(erl);
+    let path = std::env::var_os("PATH").expect("PATH is required to start OTP tools");
+    let oracle = command
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", directory.path())
+        .env("TMPDIR", directory.path())
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .args([
+            "+S",
+            "1:1",
+            "-noshell",
+            "-boot",
+            "no_dot_erlang",
+            "-eval",
+            eval,
+            "-extra",
+        ])
+        .arg(&beam_path)
+        .arg(&output_path)
+        .current_dir(directory.path())
+        .output()
+        .expect("run pinned OTP native-record oracle");
+    assert!(
+        oracle.status.success(),
+        "pinned OTP rejected the committed fixture: {}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    let otp_rows = erly_etf::decode_with_prefix(
+        &fs::read(&output_path).expect("OTP must write every fixed-work result"),
+    )
+    .expect("OTP output must be one ETF term");
+    let Term::List {
+        elements: otp_rows,
+        tail,
+    } = otp_rows
+    else {
+        panic!("OTP results must be a proper list");
+    };
+    assert_eq!(tail.as_ref(), &Term::Nil);
+    assert_eq!(otp_rows.len(), ROWS.len());
+
+    let mut vm = Vm::new();
+    vm.load_bytes(fixture_bytes("native_records"))
+        .expect("committed native_records fixture must load");
+    for ((function, iterations, notation), otp_row) in ROWS.into_iter().zip(otp_rows) {
+        let args = [integer(iterations)];
+        let actual = vm
+            .run_scheduled_etf("native_records", function, &args)
+            .map(dreamvm_etf::owned_to_etf)
+            .unwrap_or_else(|error| panic!("DREAM {function}/{iterations} failed: {error}"))
+            .expect("fixed-work record result must project to ETF");
+        let expected = dreamvm_test_harness::parse_term_notation(notation)
+            .expect("fixed OTP result notation must parse");
+        assert_eq!(actual, expected, "DREAM {function}/{iterations}");
+        assert_eq!(actual, otp_row, "DREAM and OTP {function}/{iterations}");
+    }
 }
 
 // ---------------------------------------------------------------------------

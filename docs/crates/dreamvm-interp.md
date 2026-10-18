@@ -2143,8 +2143,14 @@ The direct default-off `native-record-admission-buffer-reuse` candidate uses
 exact-capacity caller vectors as the admitted activated and root buffers,
 growing the root vector for its final nil seat after destination reservation.
 Non-exact caller vectors retain the ordinary exact-buffer preparation. This
-private experiment changes no public contract and still requires a matched
-real-record comparison before adoption.
+private experiment changes no public contract. The maintainer-only
+`native_record_admission` Harness bench drives repeated updates of a live
+OTP 29 native record: one update supplies a changing register value, another
+supplies a compound module literal, and repeated creation is the adjacent
+control. The `native_records` integration test compares tiny and steady loop
+results with pinned OTP. The new opcode reachability still needs inspection in
+the lowered fixture, and the candidate remains unqualified until the matched
+real-fixture comparison is complete.
 
 ## Exceptions and stack traces
 

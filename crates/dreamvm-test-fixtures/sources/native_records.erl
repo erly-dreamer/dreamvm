@@ -17,7 +17,8 @@
          ext_mk_get/2, accessible/1,
          err_novalue/0, err_badfield_create/0, err_badfield_update/1,
          err_badfield_read/0, err_badrecord_read/1, err_badrecord_update/1,
-         gc_stress/1]).
+         gc_stress/1,
+         update_register_fixed/1, update_literal_fixed/1, create_fixed/1]).
 
 %% Local (unexported) records.
 -record #point{x=0, y=0}.
@@ -47,6 +48,38 @@ update(X, NewX) ->
     P0 = #point{x=X, y=99},
     P1 = P0#point{x=NewX},
     {P1#point.x, P1#point.y}.
+
+%% --- bounded repeated native-record updates for the owning Interp bench --
+%% The two update loops keep a live record in the recursive loop state. The
+%% register case supplies a changing X-register value; the literal case
+%% repeatedly supplies one compound module literal. The create loop is the
+%% neighboring opcode-shape control and does not update an existing record.
+update_register_fixed(N) when is_integer(N), N >= 0 ->
+    update_register_fixed(N, #point{x=0, y=99}, 0).
+
+update_register_fixed(0, P, Sum) ->
+    {0, Sum, P#point.x, P#point.y};
+update_register_fixed(N, P, Sum) ->
+    P1 = P#point{x=N},
+    update_register_fixed(N - 1, P1, Sum + N).
+
+update_literal_fixed(N) when is_integer(N), N >= 0 ->
+    update_literal_fixed(N, #point{x=0, y=99}, 0).
+
+update_literal_fixed(0, P, Count) ->
+    {0, Count, P#point.x, P#point.y};
+update_literal_fixed(N, P, Count) ->
+    P1 = P#point{x={f17_literal, [17, {nested, 29}]}},
+    update_literal_fixed(N - 1, P1, Count + 1).
+
+create_fixed(N) when is_integer(N), N >= 0 ->
+    create_fixed(N, 0).
+
+create_fixed(0, Sum) ->
+    {0, Sum};
+create_fixed(N, Sum) ->
+    P = #point{x=N, y=99},
+    create_fixed(N - 1, Sum + P#point.x).
 
 %% --- pattern match on record name (is_native_record) -------------------
 rname(a) -> nm(#point{x=1, y=2});
