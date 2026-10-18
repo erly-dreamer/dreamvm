@@ -103,10 +103,6 @@ pub(crate) struct RunningYieldingResumeDestination<'resume, 'scope> {
     pub(crate) task: &'resume mut crate::Task<crate::LatencyPolicy>,
     pub(crate) heap_scope: &'resume mut dreamvm_gc::ProcessTermScope<'scope>,
     pub(crate) environment: &'resume crate::Environment,
-    /// The continuation bills its own work at OTP's rate, so the destination
-    /// bills neither the physical precharge of building a graph nor the engine
-    /// work of ordering a map snapshot a second time.
-    pub(crate) work_accounted: bool,
 }
 
 #[cfg(feature = "beam")]
@@ -475,7 +471,7 @@ impl RunningYieldingResumeDestination<'_, '_> {
                 Attempt::NeedsGrowth(pending) => pending,
             };
             let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
-            let slab_extent = self.task.interp.resident_yielding_root_storage_extent()?;
+            self.task.interp.resident_yielding_root_storage_extent()?;
             let root_plan = RootCountPlan::running(
                 self.resident.process(),
                 &self.task.interp,
@@ -483,51 +479,9 @@ impl RunningYieldingResumeDestination<'_, '_> {
                 y_extent,
                 self.task.parked_apply_task(),
             );
-            // Some signal and deferred-build entries retain no roots. Their
-            // physical extents still participate in immutable and mutable walks.
-            let process = self.resident.process();
-            let process_walk_extent = process
-                .inbox
-                .entry_count()
-                .saturating_add(process.inbox.pending_signal_len())
-                .saturating_add(
-                    process
-                        .rare_opt()
-                        .map_or(0, |rare| rare.deferred_message_builders.len()),
-                );
-            // Charge the entire completed count pass before growth preparation
-            // can refuse, including holders and physical holes outside X/Y.
-            let count_work = x_extent
-                .saturating_add(y_extent)
-                .saturating_add(root_plan.capacity())
-                .saturating_add(slab_extent)
-                .saturating_add(process_walk_extent.saturating_mul(2));
-            let count_reductions = u32::try_from(count_work.div_ceil(32)).unwrap_or(u32::MAX);
-            self.task
-                .interp
-                .charge_resident_yielding_engine_reductions(self.work_accounted, count_reductions);
             self.heap_scope
-                .charge_bounded_cons_growth_attempt(lease, &pending, root_plan.capacity(), |work| {
-                    let reductions = u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX);
-                    self.task.interp.charge_resident_yielding_engine_reductions(
-                        self.work_accounted,
-                        reductions,
-                    );
-                })
+                .charge_bounded_cons_growth_attempt(lease, &pending, root_plan.capacity(), |_| {})
                 .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
-            // Inventory refusal can follow a partial slot enumeration. Charge
-            // the entire exact traversal bound before lending mutable roots.
-            let inventory_work = root_plan
-                .capacity()
-                .saturating_mul(2)
-                .saturating_add(slab_extent)
-                .saturating_add(process_walk_extent.saturating_mul(2));
-            let inventory_reductions =
-                u32::try_from(inventory_work.div_ceil(32)).unwrap_or(u32::MAX);
-            self.task.interp.charge_resident_yielding_engine_reductions(
-                self.work_accounted,
-                inventory_reductions,
-            );
             let authority = self
                 .task
                 .interp
@@ -609,10 +563,6 @@ impl RunningYieldingResumeDestination<'_, '_> {
         }
         // Charge the selected holder walk before qualifying its local pins.
         // The same cohort may fit without admitting unrelated owner roots.
-        self.task.interp.charge_resident_yielding_engine_reductions(
-            self.work_accounted,
-            u32::try_from(local_roots.len().saturating_mul(2).div_ceil(32)).unwrap_or(u32::MAX),
-        );
         let pins = match self
             .task
             .interp
@@ -633,23 +583,13 @@ impl RunningYieldingResumeDestination<'_, '_> {
         let lease = self.resident.context.state.term_domain_lease();
         let precharge = self
             .heap_scope
-            .charge_bounded_term_tail_attempt(lease, pins.len(), &plan, |work| {
-                self.task.interp.charge_resident_yielding_engine_reductions(
-                    self.work_accounted,
-                    u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
-                );
-            })
+            .charge_bounded_term_tail_attempt(lease, pins.len(), &plan, |_| {})
             .and_then(|bounded| {
                 if bounded {
                     Ok(true)
                 } else {
                     self.heap_scope
-                        .charge_term_build_attempt(lease, pins.len(), &plan, |work| {
-                            self.task.interp.charge_resident_yielding_engine_reductions(
-                                self.work_accounted,
-                                u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
-                            );
-                        })
+                        .charge_term_build_attempt(lease, pins.len(), &plan, |_| {})
                         .map(|()| false)
                 }
             });
@@ -712,12 +652,7 @@ impl RunningYieldingResumeDestination<'_, '_> {
                     self.resident.context.state.term_domain_lease(),
                     root_plan.capacity(),
                     &pending,
-                    |work| {
-                        self.task.interp.charge_resident_yielding_engine_reductions(
-                            self.work_accounted,
-                            u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
-                        );
-                    },
+                    |_| {},
                 )
                 .is_err()
         {
@@ -730,8 +665,8 @@ impl RunningYieldingResumeDestination<'_, '_> {
             }
             return Err(dreamvm_error::YieldingResumeFailure::Build);
         }
-        let slab_extent = match self.task.interp.resident_yielding_root_storage_extent() {
-            Ok(extent) => extent,
+        match self.task.interp.resident_yielding_root_storage_extent() {
+            Ok(_) => {}
             Err(failure) => {
                 if let Some(incident) = retire_selected_send_values(pending) {
                     crate::host_attachment::retire_panic_contained(incident);
@@ -743,25 +678,6 @@ impl RunningYieldingResumeDestination<'_, '_> {
                 return Err(failure);
             }
         };
-        let process = self.resident.process();
-        let process_walk_extent = process
-            .inbox
-            .entry_count()
-            .saturating_add(process.inbox.pending_signal_len())
-            .saturating_add(
-                process
-                    .rare_opt()
-                    .map_or(0, |rare| rare.deferred_message_builders.len()),
-            );
-        let inventory_work = x_extent
-            .saturating_add(y_extent)
-            .saturating_add(root_plan.capacity())
-            .saturating_add(slab_extent)
-            .saturating_add(process_walk_extent.saturating_mul(2));
-        self.task.interp.charge_resident_yielding_engine_reductions(
-            self.work_accounted,
-            u32::try_from(inventory_work.saturating_mul(2).div_ceil(32)).unwrap_or(u32::MAX),
-        );
         let mut pending = Some(pending);
         let outcome = self.resident.with_running_root_inventory(
             self.task,
@@ -854,23 +770,13 @@ impl RunningYieldingResumeDestination<'_, '_> {
         let lease = self.resident.context.state.term_domain_lease();
         let precharge = self
             .heap_scope
-            .charge_bounded_term_tail_attempt(lease, pins.len(), &plan, |work| {
-                self.task.interp.charge_resident_yielding_engine_reductions(
-                    self.work_accounted,
-                    u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
-                );
-            })
+            .charge_bounded_term_tail_attempt(lease, pins.len(), &plan, |_| {})
             .and_then(|bounded| {
                 if bounded {
                     Ok(true)
                 } else {
                     self.heap_scope
-                        .charge_term_build_attempt(lease, pins.len(), &plan, |work| {
-                            self.task.interp.charge_resident_yielding_engine_reductions(
-                                self.work_accounted,
-                                u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
-                            );
-                        })
+                        .charge_term_build_attempt(lease, pins.len(), &plan, |_| {})
                         .map(|()| false)
                 }
             });
@@ -914,12 +820,7 @@ impl RunningYieldingResumeDestination<'_, '_> {
                     lease,
                     root_plan.capacity(),
                     pending.as_ref().expect("one tail miss retains its receipt"),
-                    |work| {
-                        self.task.interp.charge_resident_yielding_engine_reductions(
-                            self.work_accounted,
-                            u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
-                        );
-                    },
+                    |_| {},
                 )
                 .is_err()
         {
@@ -932,29 +833,6 @@ impl RunningYieldingResumeDestination<'_, '_> {
             }
             return Err(dreamvm_error::YieldingResumeFailure::Build);
         }
-        let process = self.resident.process();
-        let process_walk_extent = process
-            .inbox
-            .entry_count()
-            .saturating_add(process.inbox.pending_signal_len())
-            .saturating_add(
-                process
-                    .rare_opt()
-                    .map_or(0, |rare| rare.deferred_message_builders.len()),
-            );
-        let inventory_work = x_extent
-            .saturating_add(y_extent)
-            .saturating_add(root_plan.capacity())
-            .saturating_add(
-                self.task
-                    .interp
-                    .optional_resident_yielding_root_storage_extent(),
-            )
-            .saturating_add(process_walk_extent.saturating_mul(2));
-        self.task.interp.charge_resident_yielding_engine_reductions(
-            self.work_accounted,
-            u32::try_from(inventory_work.saturating_mul(2).div_ceil(32)).unwrap_or(u32::MAX),
-        );
         let outcome = lexical_authority
             .consume(|capability| {
                 self.resident.with_running_root_inventory(
@@ -1444,10 +1322,6 @@ pub(crate) fn drive_running_yielding_semantic_pair(
 
 #[cfg(feature = "beam")]
 impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestination<'_, '_> {
-    fn set_work_accounted(&mut self, accounted: bool) {
-        self.work_accounted = accounted;
-    }
-
     fn admit_trace_transaction(
         &mut self,
     ) -> Result<
@@ -2891,17 +2765,13 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                                 .interp
                                 .finish_resident_yielding_map_snapshot_semantic_root(admission)?;
                             // The scoped read has ended and its exact root role
-                            // has committed. Preserve the original minimum debit
-                            // before renewing, including a later build refusal.
+                            // has committed. Renew the zero-work admission, up
+                            // to a fixed count, instead of ending the slice.
                             if work_charged == 0
                                 && renewed_zero_work_admissions < 128
                                 && self.task.interp.fcalls > 1
                             {
                                 renewed_zero_work_admissions += 1;
-                                self.task.interp.charge_resident_yielding_engine_reductions(
-                                    self.work_accounted,
-                                    1,
-                                );
                                 continue;
                             }
                         }
@@ -2937,14 +2807,11 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                         )?;
                     return pending(work_charged);
                 }
-                Progress::Ready { work_charged, .. } => {
+                Progress::Ready { .. } => {
                     // The semantic loan has ended and the exact ready entry is
-                    // retained. Charge destination-owned work before a build
-                    // can refuse, then publish through the same inventory path.
-                    self.task.interp.charge_resident_yielding_engine_reductions(
-                        self.work_accounted,
-                        u32::try_from(work_charged.max(1)).unwrap_or(u32::MAX),
-                    );
+                    // retained. Publish it through the same inventory path. The
+                    // ordering work is the BIF's own and OTP bills it at the BIF's
+                    // rate, so the snapshot adds no reductions of its own.
                     break;
                 }
                 Progress::End { work_charged: _ } => {

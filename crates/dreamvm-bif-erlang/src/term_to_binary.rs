@@ -2619,19 +2619,6 @@ impl SelectedEtfContinuation {
         context: &mut YieldingResumeContext<'_>,
         base_reductions: u32,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        // The codec bills the term it walks at OTP's rate. The engine work of
-        // building the result and ordering a map is not billed again.
-        context.set_work_accounted(true);
-        let step = self.resume_accounted(context, base_reductions);
-        context.set_work_accounted(false);
-        step
-    }
-
-    fn resume_accounted(
-        &mut self,
-        context: &mut YieldingResumeContext<'_>,
-        base_reductions: u32,
-    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         if self.options.is_some() {
             match self.parse_one_option(context)? {
                 SelectedEtfOptionStep::Pending => {
