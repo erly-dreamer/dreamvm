@@ -80,6 +80,7 @@ fn run_counts() -> Vec<EtfTerm> {
     );
 
     let mut result: Option<EtfTerm> = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     for _ in 0..1_000_000 {
         match sched.run_one() {
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
@@ -101,7 +102,16 @@ fn run_counts() -> Vec<EtfTerm> {
                 }
                 other => panic!("trace_pattern_count:run/0 fault: {other:?}"),
             },
-            RunResult::Drained => break,
+            // `trace_pattern/3` waits on the trace code barrier, so the
+            // process is not runnable for a moment. `Drained` only says
+            // nothing is runnable now; park and keep going until the deadline.
+            RunResult::Drained => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "trace_pattern_count:run/0 never returned within 30s"
+                );
+                sched.park_for_io_public(1);
+            }
             _ => {}
         }
     }
