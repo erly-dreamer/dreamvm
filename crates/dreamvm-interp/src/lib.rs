@@ -17004,6 +17004,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             && !is_apply_instruction
             && Self::module_may_intercept(module_name)
         {
+            if std::env::var_os("DREAM_DEBUGGER_DIAGNOSTIC").is_some() {
+                eprintln!("DEBUGGER coarse stop {module_name}:{func_name}/{arity} ip={} fcalls={}", self.process.ip, self.process.fcalls);
+            }
             return MfaDispatchOutcome::Handled(Err(InterpError::Yielded {
                 resume_ip: self.process.ip,
             }));
