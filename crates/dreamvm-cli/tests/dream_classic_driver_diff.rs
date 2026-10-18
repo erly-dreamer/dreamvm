@@ -904,3 +904,33 @@ fn classic_tcp_output_replies_at_original_queue_admission_and_low_watermark() {
         stock
     );
 }
+
+/// Both controls enter the same real TCP busy phase as the output-reply law.
+/// The original busy reply stays separate from the later suspended command.
+#[cfg(target_os = "linux")]
+#[test]
+fn classic_tcp_busy_command_preserves_trapped_exit_and_same_call_site() {
+    let stock = verdict(&run_descriptor_fixture("output_command_trapped", false));
+    assert_eq!(
+        stock,
+        "OUTPUT_COMMAND_trapped={ok,{error,timeout},false,quiet,ok,ok}"
+    );
+    assert_eq!(
+        verdict(&run_descriptor_fixture("output_command_trapped", true)),
+        stock
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn classic_tcp_busy_command_retires_after_caller_kill() {
+    let stock = verdict(&run_descriptor_fixture("output_command_killed", false));
+    assert_eq!(
+        stock,
+        "OUTPUT_COMMAND_killed={ok,{error,timeout},false,quiet,ok,killed}"
+    );
+    assert_eq!(
+        verdict(&run_descriptor_fixture("output_command_killed", true)),
+        stock
+    );
+}

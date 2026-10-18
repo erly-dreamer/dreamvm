@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, output_reply/0, wrapper_backend/0, accept/2, recv/3, invoke_accept/3, invoke_recv/4]).
+-export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, output_reply/0, output_command_trapped/0, output_command_killed/0, wrapper_backend/0, accept/2, recv/3, invoke_accept/3, invoke_recv/4]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -482,7 +482,10 @@ connect_output_alive(A,Acc,Limit) ->
 
 %% A retired wrapper leaves its real Unix donor's kernel queue full. The
 %% donor's own driver queue is still empty when its first command is admitted.
-output_reply() ->
+output_reply() -> output_reply(normal).
+output_command_trapped() -> output_reply(trapped).
+output_command_killed() -> output_reply(killed).
+output_reply(Mode) ->
     Total=1048576,
     Path=filename:join(filename:dirname(code:which(?MODULE)),
         "output-reply-"++integer_to_list(erlang:unique_integer([positive]))),
@@ -528,19 +531,72 @@ output_reply() ->
     receive {output_busy,Sender}->ok after 3000->error(busy_admission_timeout) end,
     NoSuspend=erlang:port_command(C,<<>>,[nosuspend]),
     Quiet=receive {output_reply,Sender,Early}->{early,Early} after 0->quiet end,
-    ok=output_reply_bytes(A,<<>>,Total+11),
+    %% The original busy append remains separately owned by Sender. A new
+    %% ordinary command parks before its callback can replace that reply.
+    Command=case Mode of
+        normal -> none;
+        _ ->
+            {CW,CM}=spawn_monitor(fun() ->
+                process_flag(trap_exit,true),
+                output_command_repeat(C,3),
+                receive {'EXIT',Parent,busy_exit}->ok
+                after 3000->error(command_exit_missing) end,
+                Parent!{command_done,self()}
+            end),
+            ok=output_command_suspended(CW,erlang:monotonic_time(millisecond)+3000),
+            case Mode of
+                trapped -> true=exit(CW,busy_exit);
+                killed ->
+                    true=exit(CW,kill),
+                    receive {'DOWN',CM,process,CW,killed}->ok
+                    after 3000->error(command_kill_missing) end
+            end,
+            {CW,CM}
+    end,
+    Tail=case Mode of
+        trapped -> <<"onetwoaliveretryretryretry">>;
+        _ -> <<"onetwoalive">>
+    end,
+    ok=output_reply_bytes(A,<<>>,Total+byte_size(Tail),Tail),
+    CommandResult=case {Mode,Command} of
+        {normal,none} -> none;
+        {killed,_} -> killed;
+        {trapped,{CW1,CM1}} ->
+            receive {command_done,CW1}->ok after 3000->error(command_done_missing) end,
+            receive {'DOWN',CM1,process,CW1,normal}->ok
+            after 3000->error(command_retirement_missing) end
+    end,
     Result=receive {output_reply,Sender,Value}->Value after 3000->missing end,
     receive {'DOWN',SM,process,Sender,normal}->ok after 3000->error(sender_timeout) end,
-    io:format("OUTPUT_REPLY=~0p~n",[{First,Zero,NoSuspend,Quiet,Result,true}]),
+    case Mode of
+        normal -> io:format("OUTPUT_REPLY=~0p~n",[{First,Zero,NoSuspend,Quiet,Result,true}]);
+        _ -> io:format("OUTPUT_COMMAND_~p=~0p~n",[Mode,{First,Zero,NoSuspend,Quiet,Result,CommandResult}])
+    end,
     gen_tcp:close(C),gen_tcp:close(A),gen_tcp:close(L),ok=file:delete(Path).
 
-output_reply_bytes(A,Acc,Limit) ->
+output_command_repeat(_,0) -> ok;
+output_command_repeat(C,N) ->
+    ok=gen_tcp:send(C,<<"retry">>),
+    output_command_repeat(C,N-1).
+
+output_command_suspended(W,D) ->
+    case process_info(W,status) of
+        {status,suspended} -> ok;
+        Other ->
+            case erlang:monotonic_time(millisecond)<D of
+                true -> erlang:yield(),output_command_suspended(W,D);
+                false -> error({command_not_suspended,Other})
+            end
+    end.
+
+output_reply_bytes(A,Acc,Limit,Tail) ->
+    Size=byte_size(Tail),
     case Acc of
-        <<Prefix:(byte_size(Acc)-11)/binary,"onetwoalive">> when byte_size(Acc)>=11 ->
+        <<Prefix:(byte_size(Acc)-Size)/binary,Tail:Size/binary>> when byte_size(Acc)>=Size ->
             true=(Prefix=:=binary:copy(<<113>>,byte_size(Prefix))),ok;
         _ ->
             true=(byte_size(Acc)<Limit),
             {ok,B}=gen_tcp:recv(A,0,3000),
             true=(byte_size(Acc)+byte_size(B)=<Limit),
-            output_reply_bytes(A,<<Acc/binary,B/binary>>,Limit)
+            output_reply_bytes(A,<<Acc/binary,B/binary>>,Limit,Tail)
     end.

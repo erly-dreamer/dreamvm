@@ -190,6 +190,13 @@ delivers a frame, `active` already reads back as `false` when the call returns.
 An invalid option suffix preserves its accepted prefix without running the
 successful callback's buffered-input trigger.
 
+A TCP send into an empty driver queue can acknowledge accepted bytes while
+physical output is still blocked. Later output waits at the configured busy
+watermarks. A busy append with zero send timeout reports `{error, timeout}`;
+`port_command/3` with `nosuspend` returns `false` before decoding command data.
+A blocked ordinary command survives a trapped exit and retries its original
+bytes when output drains. Killing its caller retires the unsent command.
+
 Other descriptor-state transitions remain in the
 [linked-driver compatibility gaps](otp-parity-gaps.md).
 

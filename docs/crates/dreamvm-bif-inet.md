@@ -2149,6 +2149,15 @@ low watermark. A high-watermark append with zero send timeout returns timeout
 without setting busy or attempting a physical write. Native Resource sends
 continue to wait for physical completion.
 
+The original output-reply control now qualifies immediate empty-queue
+acknowledgement, explicit zero-timeout reply, busy-before-malformed-nosuspend
+refusal and ordered retained tails. Ordinary command controls retain a
+separately admitted busy reply while a fourth command is suspended; trapped
+exit recovery revisits the same call instruction, and caller kill retires
+that unsent command. The old-output-ready CONNECT arm still returns timeout
+where pinned OTP returns ok, despite the matching current peername failure.
+That mismatch remains distinct from these output-admission results.
+
 The complete CONNECT differential and FDOPEN's distinction between driver
 state BUSY and the Port busy flag remain unqualified by these real-socket
 admission laws. The original full role/token/timer/output boundary remains

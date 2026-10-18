@@ -16,6 +16,16 @@ teardown precedence. Packet overflow executes the canonical Port exit
 transaction after input admission, retaining its original close trace and
 link cohort through refusal and completion.
 
+Ordinary `port_command` checks the same current busy state before command
+source decoding. `nosuspend` returns false without interpreting malformed
+input. A waiting command keeps its exact unsent call and original settlement
+request in the existing Home purpose. The sole pending trap is taken on Ready
+and synchronously consumes that retained phase before reoffer; the resume IP
+is only a crosscheck. Trappable exits preserve it, while fatal cancellation
+and failed resume retire the original source outside owner loans. Reoffer
+requalifies synchronous command eligibility rather than reusing its old
+execution disposition. No accepted driver callback is repeated.
+
 Selected private port control returns the raw `badarg` sentinel for absent
 registered targets, invalid iodata and semantic callback refusals. The same
 original request installs that terminal before the loaded public wrapper
