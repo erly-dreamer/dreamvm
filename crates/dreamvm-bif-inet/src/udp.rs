@@ -1431,15 +1431,35 @@ fn spawn_udp_reader(
                     Ok(token) => token,
                     Err(()) => break 'reader,
                 };
-                let budget = inner.active_budget.load(Ordering::SeqCst);
-                if budget == 0 {
-                    continue 'reader;
-                }
-                let Some(datagram) = inner.take_parked() else {
-                    continue;
+                let (datagram, read_wake) = {
+                    let _active = inner
+                        .active_transition
+                        .lock()
+                        .expect("udp active transition poisoned");
+                    let budget = inner.active_budget.load(Ordering::SeqCst);
+                    if budget == 0 {
+                        continue 'reader;
+                    }
+                    let Some(datagram) = inner.take_parked() else {
+                        continue;
+                    };
+                    if budget > 0 {
+                        inner.active_budget.store(budget - 1, Ordering::SeqCst);
+                    }
+                    let read_wake = if budget == 1 {
+                        match inner.sock_handle.as_ref() {
+                            DatagramSocket::External(socket) => {
+                                socket.set_read_interest(false, false)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    (datagram, read_wake)
                 };
-                if budget > 0 {
-                    inner.active_budget.store(budget - 1, Ordering::SeqCst);
+                if let Some(wake) = read_wake {
+                    wake.wake();
                 }
                 if let Some(token) = &activity {
                     let _ = token.activate();
@@ -1460,6 +1480,7 @@ fn spawn_udp_reader(
                     biased;
                     () = &mut closed => break,
                     () = &mut reconnect_changed => continue,
+                    () = inner.arm_changed.notified() => continue,
                 }
             }
 
@@ -3714,6 +3735,35 @@ pub fn bif_udp_recv_3_selected<'call>(
     selected_udp_recv_admit(call, args, resource, timeout_ms)
 }
 
+// A passive future may retire after SETOPTS handed current input to active
+// delivery. Its guard must not withdraw that current active selection.
+struct UdpPassiveReadSelection<'a> {
+    inner: &'a UdpInner,
+    selection: Option<crate::socket_descriptor::ClassicReadSelection>,
+}
+impl Drop for UdpPassiveReadSelection<'_> {
+    fn drop(&mut self) {
+        let Some(selection) = self.selection.take() else {
+            return;
+        };
+        let _active = self
+            .inner
+            .active_transition
+            .lock()
+            .expect("udp active transition poisoned");
+        if self
+            .inner
+            .active_budget
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0
+        {
+            selection.preserve_current();
+        } else {
+            drop(selection);
+        }
+    }
+}
+
 /// Receive one datagram for the passive path, ending early if the socket is
 /// closed under the caller.
 ///
@@ -3724,7 +3774,7 @@ async fn udp_recv(
     inner: &UdpInner,
     _max_len: Option<usize>,
 ) -> Result<ReceivedDatagram, std::io::Error> {
-    let _selection = if let DatagramSocket::External(socket) = inner.sock_handle.as_ref() {
+    let selection = if let DatagramSocket::External(socket) = inner.sock_handle.as_ref() {
         loop {
             let changed = inner.reconnect.changed.notified();
             tokio::pin!(changed);
@@ -3749,6 +3799,7 @@ async fn udp_recv(
     } else {
         None
     };
+    let _selection = UdpPassiveReadSelection { inner, selection };
     loop {
         if matches!(inner.sock_handle.as_ref(), DatagramSocket::External(_)) {
             let changed = inner.reconnect.changed.notified();
@@ -5825,6 +5876,120 @@ mod concurrent_active_tests {
             bind_selected_udp_socket(0, &local, false),
             Ok(DatagramSocket::Unix(_))
         ));
+    }
+
+    fn canonical_passive_socket() -> Resource<UdpSocketState> {
+        let socket = match bind_selected_udp_socket(0, &OpenOpts::default(), true) {
+            Ok(socket) => socket,
+            Err(_) => panic!("canonical UDP bind"),
+        };
+        Resource::new_unregistered(UdpSocketState::with_mode(
+            socket,
+            None,
+            true,
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        ))
+    }
+
+    #[tokio::test]
+    async fn canonical_zero_deadline_follows_original_receive_attempt() {
+        let socket = canonical_passive_socket();
+        let inner = socket.with_value(UdpSocketState::clone_inner).unwrap();
+        let Some(Endpoint::Inet(address)) = inner.sock_handle.local_endpoint() else {
+            panic!("bound original endpoint")
+        };
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender
+            .send_to(b"ready", (Ipv4Addr::LOCALHOST, address.port()))
+            .unwrap();
+        let ready = prepare_classic_datagram_receive(&socket, Some(0)).unwrap();
+        assert!(inner.passive_receive.admission_pending());
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), ready.start())
+            .await
+            .expect("original ready receive deadline");
+        assert_eq!(result.io.unwrap().2, b"ready");
+        let empty = prepare_classic_datagram_receive(&socket, Some(0)).unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), empty.start())
+            .await
+            .expect("original empty receive deadline");
+        assert_eq!(result.io.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(inner.passive_receive.acquire().is_some());
+        udp_socket_close(&inner);
+    }
+
+    #[tokio::test]
+    async fn canonical_passive_receive_retires_original_active_reader_attempt() {
+        let socket = canonical_passive_socket();
+        let inner = socket.with_value(UdpSocketState::clone_inner).unwrap();
+        inner.arm_budget(ActiveMode::True);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        spawn_udp_reader(
+            inner.clone(),
+            tx,
+            socket_delivery::waker(),
+            &tokio::runtime::Handle::current(),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if inner.reconnect.state.lock().unwrap().reader_receiving {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("original active attempt admitted");
+        {
+            let _active = inner.active_transition.lock().unwrap();
+            inner.arm_budget(ActiveMode::Passive);
+        }
+        let receive = prepare_classic_datagram_receive(&socket, Some(0)).unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), receive.start())
+            .await
+            .expect("original passive handoff deadline");
+        assert_eq!(result.io.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(!inner.reconnect.state.lock().unwrap().reader_receiving);
+        assert!(inner.passive_receive.acquire().is_some());
+        udp_socket_close(&inner);
+    }
+
+    #[tokio::test]
+    async fn canonical_passive_retirement_preserves_current_active_selection() {
+        use std::future::Future;
+        let resource = canonical_passive_socket();
+        let inner = resource.with_value(UdpSocketState::clone_inner).unwrap();
+        let mut receive = Box::pin(udp_recv(&inner, None));
+        std::future::poll_fn(|cx| {
+            assert!(receive.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        {
+            let _active = inner.active_transition.lock().unwrap();
+            inner.arm_budget(ActiveMode::True);
+        }
+        drop(receive);
+        let DatagramSocket::External(socket) = inner.sock_handle.as_ref() else {
+            panic!("canonical descriptor")
+        };
+        assert!(socket.has_selected_read());
+        let Some(Endpoint::Inet(address)) = inner.sock_handle.local_endpoint() else {
+            panic!("bound original endpoint")
+        };
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender
+            .send_to(b"active", (Ipv4Addr::LOCALHOST, address.port()))
+            .unwrap();
+        let mut scratch = [0; 32];
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            udp_recv_canonical_datagram(&inner, socket, false, &mut scratch),
+        )
+        .await
+        .expect("active callback deadline")
+        .unwrap();
+        assert_eq!(result.2, b"active");
+        udp_socket_close(&inner);
     }
 
     /// Two processes set `{active, 2}` on a never-active socket at once. The

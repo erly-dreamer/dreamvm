@@ -404,10 +404,20 @@ impl ClassicConnectSelection {
 }
 
 /// Retires the exact passive selection before its original slot is released.
-pub(crate) struct ClassicReadSelection(std::sync::Arc<ClassicSocket>);
+pub(crate) struct ClassicReadSelection(Option<std::sync::Arc<ClassicSocket>>);
+impl ClassicReadSelection {
+    // Current active input still owns this driver selection after a passive
+    // operation retires. Release only the passive guard, not that selection.
+    pub(crate) fn preserve_current(mut self) {
+        drop(self.0.take());
+    }
+}
 impl Drop for ClassicReadSelection {
     fn drop(&mut self) {
-        let mut state = self.0.selection.lock().expect("classic selection poisoned");
+        let Some(socket) = self.0.take() else {
+            return;
+        };
+        let mut state = socket.selection.lock().expect("classic selection poisoned");
         let current = state.descriptor.0;
         state
             .selected_read
@@ -607,7 +617,7 @@ impl ClassicSocket {
             phase: SelectionPhase::Initial(state.descriptor),
             waker: None,
         });
-        ClassicReadSelection(self.clone())
+        ClassicReadSelection(Some(self.clone()))
     }
 
     /// Lend an already admitted driver selection without replacing its phase.
@@ -621,7 +631,7 @@ impl ClassicSocket {
                 waker: None,
             });
         }
-        ClassicReadSelection(self.clone())
+        ClassicReadSelection(Some(self.clone()))
     }
 
     /// Admit fallible physical registration before active-mode publication.

@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 enum DescriptorAction {
     Replace(FdopenDescriptor),
-    ReplaceDatagram(crate::udp::UdpInner, FdopenDescriptor),
+    ReplaceDatagram(
+        dreamvm_resources::Resource<crate::udp::UdpSocketState>,
+        FdopenDescriptor,
+    ),
     Ignore(bool),
     Bind {
         address: socket2::SockAddr,
@@ -51,10 +54,15 @@ impl PreparedClassicDescriptorControl {
         } else {
             match self.action {
                 DescriptorAction::Error(error) => Err(error),
-                DescriptorAction::ReplaceDatagram(inner, descriptor) => descriptor
-                    .inspect()
-                    .map_err(error_name)
-                    .and_then(|_| inner.replace_original_descriptor(descriptor)),
+                DescriptorAction::ReplaceDatagram(socket, descriptor) => {
+                    descriptor.inspect().map_err(error_name).and_then(|_| {
+                        // End the Resource loan before taking active/descriptor locks.
+                        let inner = socket
+                            .with_value(crate::udp::UdpSocketState::clone_inner)
+                            .map_err(|_| "einval")?;
+                        inner.replace_original_descriptor(descriptor)
+                    })
+                }
                 DescriptorAction::Replace(descriptor) => descriptor
                     .inspect()
                     .map_err(error_name)
@@ -200,9 +208,9 @@ impl ClassicPortResource {
                     )
                 })
                 .map_err(|_| ())?,
-            ClassicResource::Datagram(socket) if operation == 0x03f1_a30d => socket
-                .with_value(|state| (None, None, None, Some(state.clone_inner())))
-                .map_err(|_| ())?,
+            ClassicResource::Datagram(socket) if operation == 0x03f1_a30d => {
+                (None, None, None, Some(socket.clone()))
+            }
             _ => (None, None, None, None),
         };
         let action = if let Some(inner) = datagram {
