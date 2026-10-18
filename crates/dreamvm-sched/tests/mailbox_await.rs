@@ -462,7 +462,7 @@ fn watched_reply_applies_seq_trace_receive_semantics() {
             false,
             false,
             false,
-            Some(tracer.clone()),
+            Some(tracer.clone().into()),
         );
         s.sched
             .dist_inbox_sender()
