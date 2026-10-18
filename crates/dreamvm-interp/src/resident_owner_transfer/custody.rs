@@ -4467,21 +4467,14 @@ impl crate::resident_owner_transfer::Custody for SelectedTracePatternCompileHold
 
 pub(crate) struct SelectedTracePatternCompileOwnerOwnerFlight {
     live: crate::resident_owner_transfer::Flight<Vec<SelectedTracePatternCompileHolder>>,
-    cleanup: crate::resident_owner_transfer::Flight<Vec<SelectedTracePatternCompileHolder>>,
 }
 
 impl crate::resident_owner_transfer::Custody for SelectedTracePatternCompileOwner {
     type Flight = SelectedTracePatternCompileOwnerOwnerFlight;
 
-    type Forward = (
-        crate::resident_owner_transfer::Forward<Vec<SelectedTracePatternCompileHolder>>,
-        crate::resident_owner_transfer::Forward<Vec<SelectedTracePatternCompileHolder>>,
-    );
+    type Forward = crate::resident_owner_transfer::Forward<Vec<SelectedTracePatternCompileHolder>>;
 
-    type Inverse = (
-        crate::resident_owner_transfer::Inverse<Vec<SelectedTracePatternCompileHolder>>,
-        crate::resident_owner_transfer::Inverse<Vec<SelectedTracePatternCompileHolder>>,
-    );
+    type Inverse = crate::resident_owner_transfer::Inverse<Vec<SelectedTracePatternCompileHolder>>;
 
     fn prepare(
         &self,
@@ -4491,12 +4484,9 @@ impl crate::resident_owner_transfer::Custody for SelectedTracePatternCompileOwne
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (live_forward, live_inverse) = <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::prepare(&self.live, scope, lease)?;
-        let (cleanup_forward, cleanup_inverse) = <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::prepare(&self.cleanup, scope, lease)?;
-        Ok((
-            (live_forward, cleanup_forward),
-            (live_inverse, cleanup_inverse),
-        ))
+        <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::prepare(
+            &self.live, scope, lease,
+        )
     }
 
     fn prepare_restore(
@@ -4504,9 +4494,9 @@ impl crate::resident_owner_transfer::Custody for SelectedTracePatternCompileOwne
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let live_storage = <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.live, scope, lease)?;
-        let cleanup_storage = <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.cleanup, scope, lease)?;
-        Ok((live_storage, cleanup_storage))
+        <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(
+            &source.live, scope, lease,
+        )
     }
 
     fn validate_restore(
@@ -4514,21 +4504,23 @@ impl crate::resident_owner_transfer::Custody for SelectedTracePatternCompileOwne
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::validate_restore(&source.live, scope, lease)?;
-        <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::validate_restore(&source.cleanup, scope, lease)?;
-        Ok(())
+        <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::validate_restore(
+            &source.live, scope, lease,
+        )
     }
 
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (live_storage, cleanup_storage) = storage;
-        let SelectedTracePatternCompileOwner { live, cleanup } = self;
-        SelectedTracePatternCompileOwnerOwnerFlight { live: <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::withdraw(live, live_storage), cleanup: <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::withdraw(cleanup, cleanup_storage) }
+        let SelectedTracePatternCompileOwner { live } = self;
+        SelectedTracePatternCompileOwnerOwnerFlight {
+            live: <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::withdraw(live, storage),
+        }
     }
 
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (live_storage, cleanup_storage) = storage;
-        let SelectedTracePatternCompileOwnerOwnerFlight { live, cleanup } = source;
-        SelectedTracePatternCompileOwner { live: <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::restore(live, live_storage), cleanup: <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::restore(cleanup, cleanup_storage) }
+        let SelectedTracePatternCompileOwnerOwnerFlight { live } = source;
+        SelectedTracePatternCompileOwner {
+            live: <Vec<SelectedTracePatternCompileHolder> as crate::resident_owner_transfer::Custody>::restore(live, storage),
+        }
     }
 }
 

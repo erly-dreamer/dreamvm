@@ -47,7 +47,7 @@ pub(crate) enum SelectedTracePatternCompileState {
 /// Original trace-pattern operation awaiting guard-free contained retirement.
 #[doc(hidden)]
 pub enum OwnedTracePatternStateRetirement {
-    /// Complete original holder and its preadmitted cleanup backing.
+    /// Complete original holder.
     Holder(SelectedTracePatternCompileOwner),
 }
 
@@ -71,7 +71,6 @@ pub struct SelectedTracePatternCompileHolder {
 #[doc(hidden)]
 pub struct SelectedTracePatternCompileOwner {
     pub(crate) live: Vec<SelectedTracePatternCompileHolder>,
-    pub(crate) cleanup: Vec<SelectedTracePatternCompileHolder>,
 }
 
 impl core::ops::Deref for SelectedTracePatternCompileOwner {
@@ -97,19 +96,16 @@ impl SelectedTracePatternCompileOwner {
         holder: SelectedTracePatternCompileHolder,
     ) -> Result<Self, SelectedTracePatternCompileHolder> {
         let mut live = Vec::new();
-        let mut cleanup = Vec::new();
-        if live.try_reserve_exact(1).is_err() || cleanup.try_reserve_exact(1).is_err() {
+        if live.try_reserve_exact(1).is_err() {
             return Err(holder);
         }
         live.push(holder);
-        Ok(Self { live, cleanup })
+        Ok(Self { live })
     }
 
-    pub(crate) fn retire(mut self) -> std::thread::Result<()> {
-        self.cleanup
-            .push(self.live.pop().expect("one original trace-pattern holder"));
+    pub(crate) fn retire(self) -> std::thread::Result<()> {
         let mut first = None;
-        for mut holder in self.cleanup {
+        for mut holder in self.live {
             if let Some(admission) = holder.plan.meta_admission.take() {
                 let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     admission.retire()
