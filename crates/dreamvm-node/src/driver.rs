@@ -74,8 +74,15 @@ impl PeerReadPolicy {
         match self {
             Self::Fixed(window) => window,
             Self::Adaptive => {
-                let has_runnable_work = has_outbound_work || scheduler.has_runnable_work();
+                let scheduler_has_work = scheduler.has_runnable_work();
                 let has_pollable_traps = scheduler.has_pollable_traps();
+                if has_outbound_work && !scheduler_has_work && !has_pollable_traps {
+                    // Only an outbound head turn is waiting: it needs another
+                    // drive call, not a peer read. Blocking a read window here
+                    // delays the very turn that is pending.
+                    return Duration::ZERO;
+                }
+                let has_runnable_work = has_outbound_work || scheduler_has_work;
                 let time_until_next_timer = if has_runnable_work || has_pollable_traps {
                     None
                 } else {
