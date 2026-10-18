@@ -3,6 +3,8 @@
 
 mod support;
 
+use std::process::Command;
+use std::time::Duration;
 use support::{otp_root, run_dream_escript, run_otp_escript, tempdir};
 
 const PROBE: &str = "#!/usr/bin/env escript\n\
@@ -45,4 +47,64 @@ fn dream_internal_binary_integer_protocol_matches_pinned_otp() {
         Some(expected),
         "DREAM changed the internal small-integer protocol: {dream}"
     );
+}
+
+#[test]
+fn rebuilt_integer_boxing_identity_matches_pinned_otp() {
+    let Some(otp) = support::canonical_otp() else {
+        return;
+    };
+    let directory = tempdir("integer-boxing-identity");
+    let module = "erts_internal_integer_oracle";
+    let fixture = directory.join(format!("{module}.beam"));
+    std::fs::write(&fixture, dreamvm_test_fixtures::fixture_bytes(module))
+        .expect("stage the committed integer fixture");
+    let wall = Duration::from_secs(30);
+    let mut reference = Command::new(otp.executable("erl").expect("pinned erl"));
+    reference
+        .args(["+S", "1:1", "-noshell", "-boot", "no_dot_erlang", "-pz"])
+        .arg(&directory)
+        .args([
+            "-eval",
+            &format!("io:format(\"~0p~n\", [{module}:identity()]), halt(0)."),
+        ]);
+    let oracle = support::run_bounded(reference, wall);
+    assert!(
+        !oracle.timed_out && oracle.status.success(),
+        "pinned integer identity failed: {:?}, timeout: {}\n{}\n{}",
+        oracle.status,
+        oracle.timed_out,
+        oracle.stdout,
+        oracle.stderr
+    );
+    assert_eq!(
+        oracle.stdout.trim(),
+        concat!(
+            "[{576460752303423487,true,true,true},",
+            "{576460752303423488,true,true,false},",
+            "{1152921504606846975,true,true,false},",
+            "{1152921504606846976,true,true,false},",
+            "{1208925819614629174706176,true,true,false}]",
+        ),
+        "pinned integer identity changed"
+    );
+    let mut command = Command::new(support::dream_bin());
+    command
+        .arg("run")
+        .arg(&fixture)
+        .arg(format!("{module}:identity/0"))
+        .env("DREAM_OTP_ROOT", otp.root())
+        .env("DREAM_SCHEDULERS", "1")
+        .env("DREAM_LOG", "off")
+        .env("RUST_LOG", "off");
+    let dream = support::run_bounded(command, wall);
+    assert!(
+        !dream.timed_out && dream.status.success(),
+        "DREAM integer identity failed: {:?}, timeout: {}\n{}\n{}",
+        dream.status,
+        dream.timed_out,
+        dream.stdout,
+        dream.stderr
+    );
+    assert_eq!(dream.stdout.trim(), oracle.stdout.trim());
 }
