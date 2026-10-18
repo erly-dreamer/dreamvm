@@ -109,6 +109,7 @@ fn run_fixture(
     module: &str,
     function: &str,
     count: Option<usize>,
+    second_arg: Option<usize>,
     service_polls: &mut usize,
     diagnostic: &WorkerDiagnostic,
     round: Option<usize>,
@@ -121,6 +122,7 @@ fn run_fixture(
         .unwrap();
     let args = count
         .into_iter()
+        .chain(second_arg)
         .map(|n| OwnedTerm::portable_small(n as i64).unwrap())
         .collect();
     let entry = crate::EntryPoint {
@@ -180,6 +182,7 @@ fn compute(
         "jit_tailchain",
         "run",
         Some(count),
+        None,
         service_polls,
         diagnostic,
         None,
@@ -211,6 +214,13 @@ pub(crate) fn run_from_env() {
         "port-read" => Work::PortRead,
         _ => panic!("unknown sender capture workload"),
     };
+    let port_trace_mode = (work == Work::PortRead).then(|| {
+        match read("DREAM_HOST_CAPTURE_PORT_TRACE").as_str() {
+            "none" => 0,
+            "send" => 1,
+            other => panic!("unknown port read trace mode: {other}"),
+        }
+    });
     let total: usize = read("DREAM_HOST_CAPTURE_TOTAL").parse().unwrap();
     let peer_total: usize = read("DREAM_HOST_CAPTURE_PEER_TOTAL").parse().unwrap();
     let cpus: Vec<usize> = read("DREAM_HOST_CAPTURE_CPUS")
@@ -334,14 +344,14 @@ pub(crate) fn run_from_env() {
                     }
                     Work::Monitor => {
                         for round in 0..total {
-                            assert!(matches!(run_fixture(&mut scheduler, "system_monitor_large_heap", "run", None, &mut service_polls, &diagnostic, Some(round)),
+                            assert!(matches!(run_fixture(&mut scheduler, "system_monitor_large_heap", "run", None, None, &mut service_polls, &diagnostic, Some(round)),
                                 erly_etf::Term::Atom(ref atom) if atom.as_str()=="pass"));
                         }
                         format!("owner=0:monitor-receipts={total}")
                     }
                     Work::Port => {
                         for round in 0..total {
-                            let result = run_fixture(&mut scheduler, "trace_port_lifecycle", "run", None, &mut service_polls, &diagnostic, Some(round));
+                            let result = run_fixture(&mut scheduler, "trace_port_lifecycle", "run", None, None, &mut service_polls, &diagnostic, Some(round));
                             assert!(matches!(&result, erly_etf::Term::Tuple(items) if items.len()==7 && items.iter().all(|item|
                                 matches!(item, erly_etf::Term::Atom(atom) if atom.as_str()=="true"))));
                         }
@@ -353,6 +363,7 @@ pub(crate) fn run_from_env() {
                             "trace_port_lifecycle",
                             "read_probe",
                             Some(total),
+                            port_trace_mode,
                             &mut service_polls,
                             &diagnostic,
                             None,
@@ -362,7 +373,10 @@ pub(crate) fn run_from_env() {
                                 || matches!(result, erly_etf::Term::SmallInteger(count) if usize::from(count) == total),
                             "the real Port echo/trace consumer returns its exact fixed count: {result:?}"
                         );
-                        format!("owner=0:port-read-episodes={total}")
+                        let trace_mode = port_trace_mode.expect("fixed port trace mode");
+                        format!(
+                            "owner=0:port-command-echo-receipts={total}:trace-mode={trace_mode}"
+                        )
                     }
                 };
                 if matches!(work, Work::Monitor | Work::Port | Work::PortRead) {
@@ -412,6 +426,12 @@ pub(crate) fn run_from_env() {
         "work={work:?} owners={} total={total} peer_total={peer_total}",
         cpus.len()
     );
+    if let Some(trace_mode) = port_trace_mode {
+        println!(
+            "port_trace_mode={}",
+            if trace_mode == 0 { "none" } else { "send" }
+        );
+    }
     println!(
         "slots_and_service_polls={:?}",
         results

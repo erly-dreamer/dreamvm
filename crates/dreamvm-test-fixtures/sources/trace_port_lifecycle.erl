@@ -1,7 +1,7 @@
 %% Pinned-OTP future-Port default inheritance and original birth/close events.
 %% tcp_inet is an actual pinned driver, without a child executable or network I/O.
 -module(trace_port_lifecycle).
--export([run/0, read_probe/1, start_probe/2, early_link_close/0, early_unlinked_close/0,
+-export([run/0, read_probe/2, start_probe/2, early_link_close/0, early_unlinked_close/0,
          early_priority_close/0]).
 
 run() ->
@@ -38,28 +38,40 @@ run() ->
      Tracer =:= {tracer, Me}, Open, Closed, Cleared =:= {flags, []},
      ControlSend}.
 
-%% Repeated real pipe commands exercise port read episodes with one active
-%% SEND trace session. The output trace and owner message must retain the exact
-%% bytes and FIFO order for every echo.
-read_probe(Count) when is_integer(Count), Count >= 0 ->
+%% Each receipt covers one real pipe command and echoed output with exact bytes.
+%% Mode 0 has no trace session; mode 1 adds one SEND session and validates each
+%% trace before its echo. Count is command/echo receipts, not OS callback count;
+%% the final port_close/1 result is checked without a separate process census.
+read_probe(Count, TraceMode) when is_integer(Count), Count >= 0,
+                                  (TraceMode =:= 0 orelse TraceMode =:= 1) ->
     Port = open_port({spawn_executable, "/bin/cat"}, [binary]),
-    1 = erlang:trace(Port, true, [send, {tracer, self()}]),
-    read_probe_loop(Port, Count, Count),
-    1 = erlang:trace(Port, false, [send]),
+    case TraceMode of
+        1 -> 1 = erlang:trace(Port, true, [send, {tracer, self()}]);
+        0 -> ok
+    end,
+    read_probe_loop(Port, Count, Count, TraceMode),
+    case TraceMode of
+        1 -> 1 = erlang:trace(Port, false, [send]);
+        0 -> ok
+    end,
     true = erlang:port_close(Port),
     Count.
 
-read_probe_loop(_Port, 0, _Sequence) -> ok;
-read_probe_loop(Port, Remaining, Sequence) ->
+read_probe_loop(_Port, 0, _Sequence, _TraceMode) -> ok;
+read_probe_loop(Port, Remaining, Sequence, TraceMode) ->
     Payload = <<Sequence:32/unsigned-big>>,
     true = erlang:port_command(Port, Payload),
-    Trace = {trace, Port, send, {Port, {data, Payload}}, self()},
     Output = {Port, {data, Payload}},
-    ActualTrace = receive TraceEvent -> TraceEvent after 1000 -> timeout end,
+    case TraceMode of
+        1 ->
+            ExpectedTrace = {trace, Port, send, {Port, {data, Payload}}, self()},
+            ActualTrace = receive TraceEvent -> TraceEvent after 1000 -> timeout end,
+            ExpectedTrace = ActualTrace;
+        0 -> ok
+    end,
     ActualOutput = receive OutputEvent -> OutputEvent after 1000 -> timeout end,
-    Trace = ActualTrace,
     Output = ActualOutput,
-    read_probe_loop(Port, Remaining - 1, Sequence - 1).
+    read_probe_loop(Port, Remaining - 1, Sequence - 1, TraceMode).
 
 %% The private Home proof configures tracing before spawning this real caller.
 %% Its result remains live until the test supplies the original close request.
