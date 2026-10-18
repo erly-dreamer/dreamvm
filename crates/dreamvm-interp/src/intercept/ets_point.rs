@@ -185,18 +185,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         )));
                     };
                     if operation == ResidentEtsOperation::RunMatchSpec {
-                        let list =
+                        let list_shape =
                             with_selected_resident_term(terms, self.process.x_regs[0], |term| {
-                                if term.is_nil() {
-                                    Ok(true)
+                                let empty = term.is_nil();
+                                let valid_list = if empty {
+                                    true
                                 } else {
                                     term.with_cons(|_, _| ())
                                         .map(|cell| cell.is_some())
-                                        .map_err(|_| ())
-                                }
+                                        .map_err(|_| ())?
+                                };
+                                Ok((valid_list, empty))
                             });
-                        let valid_list = match list {
-                            Ok(valid) => valid,
+                        let (valid_list, empty) = match list_shape {
+                            Ok(shape) => shape,
                             Err(_) => {
                                 return Some(Err(InterpError::EtsSettlementFailed(
                                     ResidentEtsFailure::Projection,
@@ -229,18 +231,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     .stage = ResidentEtsStage::Badarg;
                                 continue;
                             }
-                            Err(_) => {
-                                return Some(Err(InterpError::EtsSettlementFailed(
-                                    ResidentEtsFailure::Projection,
-                                )));
-                            }
-                        };
-                        let empty = match with_selected_resident_term(
-                            terms,
-                            self.process.x_regs[0],
-                            |term| Ok(term.is_nil()),
-                        ) {
-                            Ok(empty) => empty,
                             Err(_) => {
                                 return Some(Err(InterpError::EtsSettlementFailed(
                                     ResidentEtsFailure::Projection,
