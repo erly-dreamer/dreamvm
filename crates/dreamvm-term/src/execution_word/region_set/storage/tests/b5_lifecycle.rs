@@ -1367,6 +1367,7 @@ fn b5_miri_stopped_growth_rewrites_aliases_and_shared_dag_from_new_provenance() 
             previous: before.descriptor,
             replacement: CanonicalDescriptor {
                 young_len: 4,
+                young_fragment_words: 0,
                 young_survivor_words: 0,
                 young_capacity: RELOCATION_GROWTH.young_capacity,
                 old_len: 2,
@@ -4341,6 +4342,7 @@ fn b5_empty_first_growth_preserves_zero_live_lengths_and_canonical_spare_capacit
         first.report.replacement,
         CanonicalDescriptor {
             young_len: 0,
+            young_fragment_words: 0,
             young_survivor_words: 0,
             young_capacity: 3,
             old_len: 0,
@@ -5562,6 +5564,7 @@ proptest! {
             success.report.replacement,
             CanonicalDescriptor {
                 young_len,
+                young_fragment_words: 0,
                 young_survivor_words: 0,
                 young_capacity: growth.young_capacity,
                 old_len,

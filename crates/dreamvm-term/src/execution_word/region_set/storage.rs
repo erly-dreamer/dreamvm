@@ -250,7 +250,8 @@ const B5_FORMAT_TAG: u64 = 0b001;
 const B5_FORMAT_TAG_MASK: u64 = 0b111;
 const DESCRIPTOR_KIND_SHIFT: u32 = 56;
 const DESCRIPTOR_WORD_OFFSET_MASK: u64 = (1_u64 << DESCRIPTOR_KIND_SHIFT) - 1;
-const STARTS_PER_BYTE: usize = 4;
+const START_BITS: usize = 4;
+const STARTS_PER_BYTE: usize = 8 / START_BITS;
 const BINARY_INLINE_BITS_LIMIT: u64 = 512;
 const BEAM_WORD_BYTES: usize = size_of::<u64>();
 
@@ -1769,6 +1770,27 @@ struct ColdDescriptorSlot {
     generation: DescriptorSlotGeneration,
     locator: PackedDescriptorRecordLocator,
     age: HeapObjectAge,
+    placement: HeapObjectPlacement,
+}
+
+/// Original allocation placement, independent of age and slot reuse.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+enum HeapObjectPlacement {
+    #[default]
+    Heap,
+    Fragment,
+}
+
+impl HeapObjectPlacement {
+    fn after_collection(self, mode: B5CollectionMode) -> Self {
+        match mode {
+            B5CollectionMode::Preserve => self,
+            B5CollectionMode::Minor | B5CollectionMode::Full | B5CollectionMode::Hibernate => {
+                Self::Heap
+            }
+        }
+    }
 }
 
 /// Allocation age within this process heap, independent of slot reuse.
@@ -1840,6 +1862,8 @@ const _: () = {
 #[repr(C)]
 struct CanonicalDescriptor {
     young_len: usize,
+    // Actual direct words originally placed in fragments, outside heap checks.
+    young_fragment_words: usize,
     // Original object-boundary ordinal, preserved across stopped growth.
     young_survivor_words: usize,
     young_capacity: usize,
@@ -1902,7 +1926,7 @@ const _: () = {
     assert!(align_of::<PublicationTargetMarker>() == 8);
     assert!(size_of::<B5Header>() == 56);
     assert!(align_of::<B5Header>() == 8);
-    assert!(size_of::<CanonicalDescriptor>() == 56);
+    assert!(size_of::<CanonicalDescriptor>() == 64);
     assert!(align_of::<CanonicalDescriptor>() == 8);
 };
 
@@ -6627,10 +6651,11 @@ struct DirectCollectionPlan {
     source_start: usize,
     source_end: usize,
     destination_by_source_start: Vec<usize>,
-    destination_starts: Vec<DirectStartShape>,
+    destination_starts: Vec<DirectStartMetadata>,
     destination_space: DirectSpace,
     destination_offset: usize,
     live_words: usize,
+    fragment_words: usize,
     live_objects: usize,
 }
 
@@ -6703,6 +6728,41 @@ impl DirectStartShape {
             3 => Ok(Self::Cons),
             _ => unreachable!("two packed bits cover every start shape"),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirectStartMetadata {
+    shape: DirectStartShape,
+    placement: HeapObjectPlacement,
+}
+
+impl DirectStartMetadata {
+    fn heap(shape: DirectStartShape) -> Self {
+        Self {
+            shape,
+            placement: HeapObjectPlacement::Heap,
+        }
+    }
+
+    fn bits(self) -> u8 {
+        self.shape as u8 | ((self.placement == HeapObjectPlacement::Fragment) as u8) << 2
+    }
+
+    fn from_bits(bits: u8) -> Result<Self, B5ProjectionRejection> {
+        let shape = DirectStartShape::from_bits(bits & 0b11)?;
+        let placement = if bits & 0b0100 == 0 {
+            HeapObjectPlacement::Heap
+        } else {
+            if !matches!(shape, DirectStartShape::Boxed | DirectStartShape::Cons) {
+                return Err(B5ProjectionRejection::InvalidCanonicalDescriptor);
+            }
+            HeapObjectPlacement::Fragment
+        };
+        if bits & 0b1000 != 0 {
+            return Err(B5ProjectionRejection::InvalidCanonicalDescriptor);
+        }
+        Ok(Self { shape, placement })
     }
 }
 
@@ -6920,6 +6980,7 @@ impl B5LayoutPlan {
 
         let descriptor = (!input.is_header_only()).then_some(CanonicalDescriptor {
             young_len: input.young.len(),
+            young_fragment_words: 0,
             young_survivor_words: 0,
             young_capacity: input.young.capacity(),
             old_len: input.old.len(),
@@ -7087,6 +7148,7 @@ impl B5LayoutPlan {
     fn canonical_descriptor(&self, input: &FreshB5Input) -> Option<CanonicalDescriptor> {
         self.descriptor_offset.map(|_| CanonicalDescriptor {
             young_len: input.young.len(),
+            young_fragment_words: 0,
             young_survivor_words: 0,
             young_capacity: input.young.capacity(),
             old_len: input.old.len(),
@@ -7861,11 +7923,11 @@ impl<'owner> LiveB5Source<'owner> {
         })
     }
 
-    fn start(
+    fn start_metadata(
         &self,
         space: DirectSpace,
         index: usize,
-    ) -> Result<DirectStartShape, B5RelocationRejection> {
+    ) -> Result<DirectStartMetadata, B5RelocationRejection> {
         let (capacity, offset, bytes) = match space {
             DirectSpace::Young => (
                 self.descriptor.young_capacity,
@@ -7881,7 +7943,15 @@ impl<'owner> LiveB5Source<'owner> {
         if index >= capacity {
             return Err(B5ProjectionRejection::IndexOutOfBounds.into());
         }
-        read_start_shape(self.base, offset, bytes, index).map_err(Into::into)
+        read_start_metadata(self.base, offset, bytes, index).map_err(Into::into)
+    }
+
+    fn start(
+        &self,
+        space: DirectSpace,
+        index: usize,
+    ) -> Result<DirectStartShape, B5RelocationRejection> {
+        self.start_metadata(space, index).map(|start| start.shape)
     }
 
     fn slot(&self, index: usize) -> Result<ColdDescriptorSlot, B5RelocationRejection> {
@@ -8804,6 +8874,9 @@ fn validate_canonical_descriptor(
     descriptor: CanonicalDescriptor,
 ) -> Result<(), B5ProjectionRejection> {
     if descriptor.young_len > descriptor.young_capacity {
+        return Err(B5ProjectionRejection::InvalidCanonicalDescriptor);
+    }
+    if descriptor.young_fragment_words > descriptor.young_len {
         return Err(B5ProjectionRejection::InvalidCanonicalDescriptor);
     }
     if descriptor.young_survivor_words > descriptor.young_len {
@@ -11242,7 +11315,7 @@ impl RegionSetOwner {
                 let packed = base
                     .as_ptr()
                     .add(direct.young_starts_offset + index / STARTS_PER_BYTE);
-                let shift = (index % STARTS_PER_BYTE) * 2;
+                let shift = (index % STARTS_PER_BYTE) * START_BITS;
                 packed.write(packed.read() | ((shape as u8) << shift));
             }
             base.as_ptr()
@@ -11367,7 +11440,7 @@ impl RegionSetOwner {
                 let packed = base
                     .as_ptr()
                     .add(direct.young_starts_offset + index / STARTS_PER_BYTE);
-                let shift = (index % STARTS_PER_BYTE) * 2;
+                let shift = (index % STARTS_PER_BYTE) * START_BITS;
                 packed.write(packed.read() | ((shape as u8) << shift));
             }
             base.as_ptr()
@@ -11477,12 +11550,14 @@ impl RegionSetOwner {
             locator: PackedDescriptorRecordLocator::new(result_plan.kind, result_plan.offset)
                 .expect("the prepared map record has a checked locator"),
             age: HeapObjectAge::Fresh,
+            placement: HeapObjectPlacement::Heap,
         };
         let origin_slot = origin_plan.map(|plan| ColdDescriptorSlot {
             generation: DescriptorSlotGeneration::INITIAL,
             locator: PackedDescriptorRecordLocator::new(plan.kind, plan.offset)
                 .expect("the prepared origin record has a checked locator"),
             age: HeapObjectAge::Fresh,
+            placement: HeapObjectPlacement::Heap,
         });
         let (_, descriptor_offset) = Layout::new::<B5Header>()
             .extend(Layout::new::<CanonicalDescriptor>())
@@ -11862,6 +11937,7 @@ impl RegionSetOwner {
                 generation: DescriptorSlotGeneration::INITIAL,
                 locator,
                 age,
+                placement: HeapObjectPlacement::Heap,
             };
             let slots_offset = draft
                 .plan
@@ -11956,6 +12032,7 @@ impl RegionSetOwner {
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let descriptor = CanonicalDescriptor {
             young_len,
+            young_fragment_words: source.descriptor.young_fragment_words,
             young_survivor_words: source.descriptor.young_survivor_words,
             young_capacity: if young_len > source.descriptor.young_capacity {
                 Self::term_build_growth_capacity(source.descriptor, plan.direct_words)?
@@ -15030,9 +15107,9 @@ fn initialize_relocated_start_bytes(
     for byte_index in 0..bytes {
         let packed = pack_start_byte(byte_index, |index| {
             let shape = if index < live_len {
-                source.start(space, index)?
+                source.start_metadata(space, index)?
             } else {
-                DirectStartShape::Vacant
+                DirectStartMetadata::heap(DirectStartShape::Vacant)
             };
             Ok::<_, B5RelocationRejection>((index < capacity).then_some(shape))
         })?;
@@ -15172,6 +15249,9 @@ fn initialize_relocated_descriptors(
         let destination_age = collection.map_or(source_slot.age, |collection| {
             source_slot.age.after_collection(collection.mode)
         });
+        let destination_placement = collection.map_or(source_slot.placement, |collection| {
+            source_slot.placement.after_collection(collection.mode)
+        });
         if source_plan.kind == DescriptorRecordKind::HamtMap {
             // SAFETY: the validated source plan selects this complete detached
             // store edge for the duration of the source borrow.
@@ -15214,6 +15294,7 @@ fn initialize_relocated_descriptors(
                 destination_index,
                 destination_generation,
                 destination_age,
+                destination_placement,
                 destination_plan,
                 faults,
             )?;
@@ -15530,6 +15611,7 @@ fn initialize_relocated_descriptors(
             destination_index,
             destination_generation,
             destination_age,
+            destination_placement,
             destination_plan,
             faults,
         )?;
@@ -15638,12 +15720,14 @@ fn initialize_relocated_descriptor_slot(
     index: usize,
     generation: DescriptorSlotGeneration,
     age: HeapObjectAge,
+    placement: HeapObjectPlacement,
     destination_plan: DescriptorRecordPlan,
     faults: &RelocationFaultSelector,
 ) -> Result<(), B5RelocationRejection> {
     let slot = ColdDescriptorSlot {
         generation,
         age,
+        placement,
         locator: PackedDescriptorRecordLocator::new(
             destination_plan.kind,
             destination_plan.offset,
@@ -15696,6 +15780,7 @@ fn initialize_fragment_descriptor(
         index,
         DescriptorSlotGeneration::INITIAL,
         HeapObjectAge::Fresh,
+        HeapObjectPlacement::Heap,
         record_plan,
         &RelocationFaultSelector::default(),
     )
@@ -15740,6 +15825,7 @@ fn initialize_fragment_hamt_descriptor(
         index,
         DescriptorSlotGeneration::INITIAL,
         HeapObjectAge::Fresh,
+        HeapObjectPlacement::Heap,
         record_plan,
         &RelocationFaultSelector::default(),
     )
@@ -16694,6 +16780,7 @@ fn install_initial_term_build_descriptor(
         destination_index,
         DescriptorSlotGeneration::INITIAL,
         HeapObjectAge::Fresh,
+        HeapObjectPlacement::Heap,
         destination_plan,
         faults,
     )
@@ -17918,15 +18005,16 @@ fn initialize_term_build_starts(
             }
             let shape = if index < source.descriptor.young_len {
                 source
-                    .start(DirectSpace::Young, index)
+                    .start_metadata(DirectSpace::Young, index)
                     .map_err(map_term_build_relocation_rejection)?
             } else if index < young_len {
                 plan.direct_starts
                     .get(index - source.descriptor.young_len)
                     .copied()
+                    .map(DirectStartMetadata::heap)
                     .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?
             } else {
-                DirectStartShape::Vacant
+                DirectStartMetadata::heap(DirectStartShape::Vacant)
             };
             Ok::<_, RegionSetTermBuildRejection>(Some(shape))
         })?;
@@ -18283,15 +18371,16 @@ fn initialize_fragment_starts(
             }
             let shape = if index < source.descriptor.young_len {
                 source
-                    .start(DirectSpace::Young, index)
+                    .start_metadata(DirectSpace::Young, index)
                     .map_err(map_fragment_relocation_rejection)?
             } else if index < young_len {
                 plan.direct_starts
                     .get(index - source.descriptor.young_len)
                     .copied()
+                    .map(DirectStartMetadata::heap)
                     .ok_or(FragmentHeapCopyRejection::Capacity)?
             } else {
-                DirectStartShape::Vacant
+                DirectStartMetadata::heap(DirectStartShape::Vacant)
             };
             Ok::<_, FragmentHeapCopyRejection>(Some(shape))
         })?;
@@ -18341,15 +18430,16 @@ fn initialize_multi_fragment_starts(
             }
             let shape = if index < source.descriptor.young_len {
                 source
-                    .start(DirectSpace::Young, index)
+                    .start_metadata(DirectSpace::Young, index)
                     .map_err(map_fragment_relocation_rejection)?
             } else if index < young_len {
                 imported_starts
                     .next()
                     .copied()
+                    .map(DirectStartMetadata::heap)
                     .ok_or(FragmentHeapCopyRejection::Capacity)?
             } else {
-                DirectStartShape::Vacant
+                DirectStartMetadata::heap(DirectStartShape::Vacant)
             };
             Ok::<_, FragmentHeapCopyRejection>(Some(shape))
         })?;
@@ -21296,19 +21386,19 @@ fn initialize_direct_words(
     Ok(())
 }
 
-/// Pack the two-bit start shapes of one prefix byte.
+/// Pack one prefix byte of object starts and original placement.
 ///
 /// `shape_at` yields `None` for a slot past the capacity, whose bits stay zero.
 #[inline]
 fn pack_start_byte<E>(
     byte_index: usize,
-    mut shape_at: impl FnMut(usize) -> Result<Option<DirectStartShape>, E>,
+    mut shape_at: impl FnMut(usize) -> Result<Option<DirectStartMetadata>, E>,
 ) -> Result<u8, E> {
     let mut packed = 0_u8;
     for within_byte in 0..STARTS_PER_BYTE {
         let index = byte_index * STARTS_PER_BYTE + within_byte;
         if let Some(shape) = shape_at(index)? {
-            packed |= (shape as u8) << (within_byte * 2);
+            packed |= shape.bits() << (within_byte * START_BITS);
         }
     }
     Ok(packed)
@@ -21336,7 +21426,7 @@ fn initialize_start_bytes(
                 .get(index)
                 .copied()
                 .unwrap_or(DirectStartShape::Vacant);
-            packed |= (shape as u8) << (within_byte * 2);
+            packed |= (shape as u8) << (within_byte * START_BITS);
         }
         // SAFETY: the checked byte section reserves this exact prefix byte.
         unsafe { draft.base().as_ptr().add(offset + byte_index).write(packed) };
@@ -21355,12 +21445,12 @@ fn initialize_start_bytes(
     Ok(())
 }
 
-fn read_start_shape(
+fn read_start_metadata(
     base: NonNull<u8>,
     starts_offset: usize,
     start_bytes: usize,
     index: usize,
-) -> Result<DirectStartShape, B5ProjectionRejection> {
+) -> Result<DirectStartMetadata, B5ProjectionRejection> {
     let byte_index = index / STARTS_PER_BYTE;
     if byte_index >= start_bytes {
         return Err(B5ProjectionRejection::AllocationExtentMismatch);
@@ -21368,8 +21458,17 @@ fn read_start_shape(
     // SAFETY: the packed-byte index is within the validated section, and the
     // pointer is derived from the live allocation base.
     let packed = unsafe { base.as_ptr().add(starts_offset + byte_index).read() };
-    let shift = (index % STARTS_PER_BYTE) * 2;
-    DirectStartShape::from_bits((packed >> shift) & 0b11)
+    let shift = (index % STARTS_PER_BYTE) * START_BITS;
+    DirectStartMetadata::from_bits((packed >> shift) & 0b1111)
+}
+
+fn read_start_shape(
+    base: NonNull<u8>,
+    starts_offset: usize,
+    start_bytes: usize,
+    index: usize,
+) -> Result<DirectStartShape, B5ProjectionRejection> {
+    read_start_metadata(base, starts_offset, start_bytes, index).map(|start| start.shape)
 }
 
 fn read_canonical_descriptor(

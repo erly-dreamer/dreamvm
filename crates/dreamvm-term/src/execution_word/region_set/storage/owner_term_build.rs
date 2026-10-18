@@ -1819,6 +1819,7 @@ impl RegionSetOwner {
                     locator: PackedDescriptorRecordLocator::new(typed_plan.kind, typed_plan.offset)
                         .map_err(map_term_build_build_rejection)?,
                     age: HeapObjectAge::Fresh,
+                    placement: HeapObjectPlacement::Heap,
                 };
                 records.push((
                     typed_plan,
@@ -2218,6 +2219,7 @@ impl RegionSetOwner {
             locator: PackedDescriptorRecordLocator::new(kind, offset)
                 .map_err(map_term_build_build_rejection)?,
             age: HeapObjectAge::Fresh,
+            placement: HeapObjectPlacement::Heap,
         };
         let context_word = ExecutionWord::external(
             ExternalKind::Boxed,

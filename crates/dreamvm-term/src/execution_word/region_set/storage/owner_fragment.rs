@@ -1515,6 +1515,7 @@ impl RegionSetOwner {
         // completes the canonical replacement within this install call.
         let descriptor = CanonicalDescriptor {
             young_len,
+            young_fragment_words: source.descriptor.young_fragment_words,
             young_survivor_words: source.descriptor.young_survivor_words,
             young_capacity: if young_len > source.descriptor.young_capacity {
                 Self::term_build_growth_capacity(source.descriptor, plan.direct_words)
@@ -2202,6 +2203,7 @@ impl RegionSetOwner {
         };
         let descriptor = CanonicalDescriptor {
             young_len: next_direct,
+            young_fragment_words: source.descriptor.young_fragment_words,
             young_survivor_words: source.descriptor.young_survivor_words,
             young_capacity,
             old_len: source.descriptor.old_len,
@@ -2646,6 +2648,7 @@ impl RegionSetOwner {
                     locator: PackedDescriptorRecordLocator::new(record.kind, record.offset)
                         .map_err(map_fragment_build_rejection)?,
                     age: HeapObjectAge::Fresh,
+                    placement: HeapObjectPlacement::Heap,
                 };
                 // Retained root loci were qualified above. The published prefix
                 // is unchanged; the added object has no children or leases.

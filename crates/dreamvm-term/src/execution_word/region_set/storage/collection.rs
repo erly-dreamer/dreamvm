@@ -276,6 +276,7 @@ impl RegionSetOwner {
 
         let replacement_descriptor = CanonicalDescriptor {
             young_len: source.descriptor.young_len,
+            young_fragment_words: source.descriptor.young_fragment_words,
             young_survivor_words: source.descriptor.young_survivor_words,
             young_capacity: growth.young_capacity,
             old_len: source.descriptor.old_len,
@@ -1016,6 +1017,7 @@ impl B5CollectionPlan {
             reachability.object_marks(DirectSpace::Old),
             old_destination,
             0,
+            mode,
         )?;
         let survivor_end = source.descriptor.young_survivor_words;
         if survivor_end < source.descriptor.young_len
@@ -1038,6 +1040,7 @@ impl B5CollectionPlan {
             reachability.object_marks(DirectSpace::Young),
             survivor_destination,
             survivor_offset,
+            mode,
         )?;
         let allocation_offset = [&old, &young_survivors]
             .into_iter()
@@ -1051,6 +1054,7 @@ impl B5CollectionPlan {
             reachability.object_marks(DirectSpace::Young),
             DirectSpace::Young,
             allocation_offset,
+            mode,
         )?;
 
         let mut destination_by_source_slot = Vec::new();
@@ -1128,7 +1132,11 @@ impl B5CollectionPlan {
         Ok(words)
     }
 
-    pub(super) fn destination_start(&self, space: DirectSpace, index: usize) -> DirectStartShape {
+    pub(super) fn destination_start(
+        &self,
+        space: DirectSpace,
+        index: usize,
+    ) -> DirectStartMetadata {
         for plan in self.direct_plans() {
             if plan.destination_space != space || index < plan.destination_offset {
                 continue;
@@ -1141,7 +1149,7 @@ impl B5CollectionPlan {
                 return shape;
             }
         }
-        DirectStartShape::Vacant
+        DirectStartMetadata::heap(DirectStartShape::Vacant)
     }
 
     fn replacement_descriptor(
@@ -1172,6 +1180,12 @@ impl B5CollectionPlan {
         };
         Ok(CanonicalDescriptor {
             young_len,
+            young_fragment_words: self
+                .direct_plans()
+                .into_iter()
+                .filter(|plan| plan.destination_space == DirectSpace::Young)
+                .map(|plan| plan.fragment_words)
+                .sum(),
             young_survivor_words: match self.mode {
                 B5CollectionMode::Preserve => self.young_survivors.live_words,
                 _ => young_len,
@@ -1221,6 +1235,7 @@ impl DirectCollectionPlan {
         marks: &[u8],
         destination_space: DirectSpace,
         destination_offset: usize,
+        mode: B5CollectionMode,
     ) -> Result<Self, B5RelocationRejection> {
         let live_len = direct_live_len(source, space);
         if marks.len() != live_len
@@ -1241,8 +1256,10 @@ impl DirectCollectionPlan {
 
         let mut source_index = source_range.start;
         let mut live_objects = 0_usize;
+        let mut fragment_words = 0_usize;
         while source_index < source_range.end {
-            let shape = source.start(space, source_index)?;
+            let mut start = source.start_metadata(space, source_index)?;
+            start.placement = start.placement.after_collection(mode);
             let end = direct_object_end(source, space, source_index)?;
             if end > source_range.end {
                 return Err(B5RelocationRejection::CandidateReachabilityMismatch);
@@ -1255,9 +1272,14 @@ impl DirectCollectionPlan {
                     .checked_add(destination_starts.len())
                     .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
                 destination_by_source_start[source_index - source_range.start] = destination_index;
-                destination_starts.push(shape);
+                if start.placement == HeapObjectPlacement::Fragment {
+                    fragment_words = fragment_words
+                        .checked_add(span)
+                        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                }
+                destination_starts.push(start);
                 destination_starts.extend(std::iter::repeat_n(
-                    DirectStartShape::Interior,
+                    DirectStartMetadata::heap(DirectStartShape::Interior),
                     span.saturating_sub(1),
                 ));
                 live_objects = live_objects
@@ -1277,6 +1299,7 @@ impl DirectCollectionPlan {
             destination_space,
             destination_offset,
             live_words,
+            fragment_words,
             live_objects,
         })
     }

@@ -1412,6 +1412,7 @@ impl RegionSetOwner {
             .ok_or(RegionSetMapUpdatePointRejection::Allocation)?;
         let descriptor_layout = CanonicalDescriptor {
             young_len: source.descriptor.young_len,
+            young_fragment_words: source.descriptor.young_fragment_words,
             young_survivor_words: source.descriptor.young_survivor_words,
             young_capacity: source.descriptor.young_capacity,
             old_len: source.descriptor.old_len,
@@ -1519,6 +1520,7 @@ impl RegionSetOwner {
             new_result_index,
             DescriptorSlotGeneration::INITIAL,
             HeapObjectAge::Fresh,
+            HeapObjectPlacement::Heap,
             result_plan,
             faults,
         )
@@ -1539,6 +1541,7 @@ impl RegionSetOwner {
                 new_origin_index,
                 DescriptorSlotGeneration::INITIAL,
                 HeapObjectAge::Fresh,
+                HeapObjectPlacement::Heap,
                 origin_plan,
                 faults,
             )
@@ -1778,6 +1781,7 @@ impl RegionSetOwner {
                         generation: DescriptorSlotGeneration::INITIAL,
                         locator,
                         age: HeapObjectAge::Fresh,
+                        placement: HeapObjectPlacement::Heap,
                     },
                 ));
                 faults
@@ -1814,6 +1818,7 @@ impl RegionSetOwner {
         let source = LiveB5Source::open(self).map_err(map_map_update_point_relocation_rejection)?;
         let descriptor_layout = CanonicalDescriptor {
             young_len: source.descriptor.young_len,
+            young_fragment_words: source.descriptor.young_fragment_words,
             young_survivor_words: source.descriptor.young_survivor_words,
             young_capacity: source.descriptor.young_capacity,
             old_len: source.descriptor.old_len,
@@ -1975,6 +1980,7 @@ impl RegionSetOwner {
             new_result_index,
             DescriptorSlotGeneration::INITIAL,
             HeapObjectAge::Fresh,
+            HeapObjectPlacement::Heap,
             result_plan,
             faults,
         )
@@ -2340,6 +2346,7 @@ impl RegionSetOwner {
                             generation: DescriptorSlotGeneration::INITIAL,
                             locator,
                             age: HeapObjectAge::Fresh,
+                            placement: HeapObjectPlacement::Heap,
                         },
                     ));
                 }
@@ -2386,6 +2393,7 @@ impl RegionSetOwner {
 
         let descriptor_layout = CanonicalDescriptor {
             young_len: source.descriptor.young_len,
+            young_fragment_words: source.descriptor.young_fragment_words,
             young_survivor_words: source.descriptor.young_survivor_words,
             young_capacity: source.descriptor.young_capacity,
             old_len: source.descriptor.old_len,
@@ -2492,6 +2500,7 @@ impl RegionSetOwner {
             new_result_index,
             DescriptorSlotGeneration::INITIAL,
             HeapObjectAge::Fresh,
+            HeapObjectPlacement::Heap,
             result_plan,
             faults,
         )
@@ -2563,6 +2572,7 @@ impl RegionSetOwner {
                 origin_index,
                 DescriptorSlotGeneration::INITIAL,
                 HeapObjectAge::Fresh,
+                HeapObjectPlacement::Heap,
                 origin_plan,
                 faults,
             )

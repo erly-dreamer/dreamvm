@@ -4489,6 +4489,7 @@ fn assert_relocated_root_rejection(
 fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
     let boundary_descriptor = CanonicalDescriptor {
         young_len: 0,
+        young_fragment_words: 0,
         young_survivor_words: 0,
         young_capacity: 0,
         old_len: 0,

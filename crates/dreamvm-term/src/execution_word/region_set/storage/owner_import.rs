@@ -2998,6 +2998,7 @@ impl RegionSetOwner {
                         generation: DescriptorSlotGeneration::INITIAL,
                         locator,
                         age: HeapObjectAge::Fresh,
+                        placement: HeapObjectPlacement::Heap,
                     },
                 ));
                 ordinal += 1;
